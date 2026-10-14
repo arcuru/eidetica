@@ -14,7 +14,7 @@ use crate::{
     crdt::{CRDT, Codec, Doc},
     entry::{EntryBuilder, ID},
     store::{
-        PASSWORD_TYPE, Registry, Store, StoreError, StructuredStore,
+        PASSWORD_TYPE, Registry, Store, StoreError, StructuredStore, is_password_type,
         attribution::{self, ConfigState, RowDelta, TypeEvent},
         schema::{ContributionType, StructuredState, StructuredType},
         state,
@@ -586,7 +586,7 @@ impl Transaction {
                 .iter()
                 .map(|n| &registrations.types[n])
                 .chain(staged.iter())
-                .any(|event| matches!(event, TypeEvent::Declared(id) if id == PASSWORD_TYPE))
+                .any(|event| matches!(event, TypeEvent::Declared(id) if is_password_type(id)))
         {
             return Err(StoreError::InvalidOperation {
                 store: store.into(),
@@ -627,8 +627,7 @@ impl Transaction {
         Ok(())
     }
 
-    /// Publish initialization as one operation with respect to commit. Literal
-    /// Stores patch only config; legacy registrations replace the staged path.
+    /// Publish the current wrapper Type, config and encryptor together at freeze.
     pub(crate) fn initialize_encrypted_store(
         &self,
         store: &str,
@@ -642,12 +641,12 @@ impl Transaction {
             .ok_or(TransactionError::TransactionAlreadyCommitted)?;
         let mut row = Doc::new();
         row.set("config", config);
+        row.set("type", PASSWORD_TYPE);
         if literal {
             let mut patch = Doc::new();
             patch.set_literal(store, row);
             self.merge_registry_patch(builder, INDEX, patch, Some(store))?;
         } else {
-            row.set("type", PASSWORD_TYPE);
             let mut rows = builder
                 .data(INDEX)
                 .ok()
@@ -792,7 +791,7 @@ impl Transaction {
         } else {
             outer_type
         };
-        if id == PASSWORD_TYPE || !checks.iter().all(|accepts| accepts(&id)) {
+        if is_password_type(&id) || !checks.iter().all(|accepts| accepts(&id)) {
             return Err(unresolved(
                 store,
                 "staged bytes have no encoder Type compatible with the declaration",
@@ -815,7 +814,7 @@ impl Transaction {
             .staged(&positions, builder.data(INDEX).ok().map(Vec::as_slice))?;
         // Structured config writers stage public patches. Unlocking a wrapper
         // does not protect a patch already in the frozen Entry.
-        if registration.type_id == PASSWORD_TYPE && !config_writers.is_empty() {
+        if is_password_type(&registration.type_id) && !config_writers.is_empty() {
             return Err(unresolved(
                 store,
                 "wrapped configuration must be changed through PasswordStore",
@@ -967,7 +966,7 @@ impl Transaction {
     pub(crate) async fn check_settings_type(&self, store: &str, literal: bool) -> Result<()> {
         let cut = self.current_writer_cut(store, literal).await?;
         if cut.types.len() > 1
-            || (matches!(cut.types.as_slice(), [TypeEvent::Declared(id)] if id == PASSWORD_TYPE)
+            || (matches!(cut.types.as_slice(), [TypeEvent::Declared(id)] if is_password_type(id))
                 && cut.configs.len() > 1)
         {
             return Err(unresolved(store, "concurrent declarations disagree"));
