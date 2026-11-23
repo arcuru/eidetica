@@ -1589,21 +1589,14 @@ impl Instance {
             .await?;
         // Connected writes are published only by the daemon. Locally even
         // Unverified/Failed insertion can change an opt-in selected frontier.
-        let joins = if self.backend().local_engine().is_some() {
-            Some(
-                self.publish_write(
-                    tree_id,
-                    source,
-                    verification == VerificationStatus::Verified,
-                )
-                .await?,
+        if self.backend().local_engine().is_some() {
+            self.publish_write(
+                guard,
+                tree_id,
+                source,
+                verification == VerificationStatus::Verified,
             )
-        } else {
-            None
-        };
-        drop(guard);
-        if let Some(mut joins) = joins {
-            while joins.join_next().await.is_some() {}
+            .await?;
         }
         Ok(())
     }
@@ -1613,7 +1606,8 @@ impl Instance {
     /// frontiers independently of application callback delivery.
     ///
     /// A storage failure stops ingestion and is returned to the caller. Entries
-    /// already stored remain available to a later retry; this is not rollback.
+    /// already stored remain available to a later retry and are published to
+    /// opt-in watches; this is not rollback.
     /// Returns the number of supplied entries successfully persisted.
     ///
     /// Serialized per-tree against [`Self::put_entry`] and other concurrent
@@ -1648,16 +1642,26 @@ impl Instance {
         }
 
         // Store the batch under the tree lock; release before calling
-        // `verify`, which acquires its own lock for the pass + fire.
+        // `verify`, which acquires its own lock for verification and publication.
         let stored_count = {
-            let lock = self.tree_lock(tree_id);
-            let _guard = lock.lock().await;
-            let count = entries.len();
+            let guard = self.tree_lock(tree_id).lock_owned().await;
+            let mut count = 0;
+            let mut ingestion = Ok(());
             for entry in entries {
-                self.backend().put(entry).await?;
+                if let Err(error) = self.backend().put(entry).await {
+                    ingestion = Err(error);
+                    break;
+                }
+                count += 1;
             }
-            self.publish_write(tree_id, WriteSource::Remote, false)
-                .await?;
+            let publication = if count > 0 {
+                self.publish_write(guard, tree_id, WriteSource::Remote, false)
+                    .await
+            } else {
+                Ok(())
+            };
+            // Report the storage error even if publication also failed.
+            ingestion.and(publication)?;
             count
         };
 
@@ -1666,9 +1670,7 @@ impl Instance {
         // one batched `Verified` event for the promotions. Sync-ingest
         // subscribers see the promotion without needing to schedule
         // their own verify pass.
-        if stored_count > 0 {
-            Database::open(self, tree_id).await?.verify().await?;
-        }
+        Database::open(self, tree_id).await?.verify().await?;
 
         Ok(stored_count)
     }
@@ -1723,15 +1725,16 @@ impl Instance {
             .await
     }
 
-    /// Publish retained selected frontiers under the tree lock. No history
-    /// traversal, auto-verification, or user closure invocation occurs here.
-    /// Internal hooks are drained only after the caller releases the lock.
+    /// Publish retained selected frontiers under the tree lock, then release
+    /// it before running internal hooks. Application workers cross the lock
+    /// boundary independently before invoking user callbacks.
     pub(crate) async fn publish_write(
         &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         tree_id: &ID,
         source: WriteSource,
         run_hooks: bool,
-    ) -> Result<tokio::task::JoinSet<()>> {
+    ) -> Result<()> {
         let entries = self
             .inner
             .write_callbacks
@@ -1757,8 +1760,9 @@ impl Instance {
             };
             entry.offer(selected.clone());
         }
-        let mut joins = tokio::task::JoinSet::new();
+        drop(guard);
         if run_hooks {
+            let mut joins = tokio::task::JoinSet::new();
             let hooks = self
                 .inner
                 .global_write_callbacks
@@ -1775,8 +1779,9 @@ impl Instance {
                     }
                 });
             }
+            while joins.join_next().await.is_some() {}
         }
-        Ok(joins)
+        Ok(())
     }
 
     /// Downgrade to a weak reference.

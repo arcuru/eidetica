@@ -3,6 +3,7 @@
 use std::{
     any::Any,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -14,7 +15,7 @@ use super::{
     protocol::{BootstrapResponse, IncrementalResponse, SyncResponse, SyncTreeRequest},
 };
 use crate::{
-    Database, Entry, Instance, NewAccount, Result, Snapshot,
+    Database, Entry, Error, Instance, NewAccount, Result, Snapshot, WriteCallback, WriteSource,
     auth::{Permission, crypto::generate_keypair},
     backend::{
         BackendImpl, InstanceMetadata, InstanceSecrets, RecordMutations, RecordPage, RecordRange,
@@ -482,6 +483,134 @@ async fn join_transfer_propagates_put_and_promotion_failures() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+async fn watch_frontier(
+    db: &Database,
+) -> Result<(WriteCallback, mpsc::UnboundedReceiver<Snapshot>)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let watch = db
+        .on_write(move |snapshot, _| {
+            tx.send(snapshot.clone()).unwrap();
+            async { Ok(()) }
+        })
+        .await?;
+    Ok((watch, rx))
+}
+
+async fn next_frontier(rx: &mut mpsc::UnboundedReceiver<Snapshot>) -> Snapshot {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("watch missed a frontier change on a quiet tree")
+        .expect("watch closed")
+}
+
+#[tokio::test]
+async fn partial_remote_ingestion_publishes_committed_frontier() -> Result<()> {
+    let (_source, tree, entries) = source().await?;
+    let [root, first, last] = entries.as_slice() else {
+        panic!("expected a signed chain of three entries");
+    };
+    let (local, _sync, fault) = destination(Arc::new(InMemory::new())).await?;
+    local
+        .put_entry(
+            &tree,
+            VerificationStatus::Verified,
+            root.clone(),
+            WriteSource::Remote,
+        )
+        .await?;
+    let db = Database::open(&local, &tree).await?;
+    let (_verified, mut verified) = watch_frontier(&db).await?;
+    let (_opted, mut opted) = watch_frontier(&db.allow_unverified()).await?;
+    let initial = Snapshot::new(vec![tree.clone()]);
+    assert_eq!(next_frontier(&mut verified).await, initial);
+    assert_eq!(next_frontier(&mut opted).await, initial);
+
+    *fault.lock().unwrap() = Some((Fault::Put, last.id()));
+    let result = local
+        .put_remote_entries(&tree, vec![first.clone(), last.clone()])
+        .await;
+    assert!(matches!(result, Err(Error::Io(e)) if e.to_string() == "injected put failure"));
+    let backend = local.require_local_engine()?;
+    assert_eq!(
+        backend.get_verification_status(&first.id()).await?,
+        VerificationStatus::Unverified
+    );
+    assert!(matches!(backend.get(&last.id()).await, Err(e) if e.is_not_found()));
+    // No read through Database::snapshot or later write can repair the missing event.
+    assert_eq!(
+        next_frontier(&mut opted).await,
+        Snapshot::new(vec![first.id()])
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), verified.recv())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_verification_publishes_committed_frontier() -> Result<()> {
+    let (_source, tree, entries) = source().await?;
+    let [root, first, last] = entries.as_slice() else {
+        panic!("expected a signed chain of three entries");
+    };
+    let (local, _sync, fault) = destination(Arc::new(InMemory::new())).await?;
+    local
+        .put_entry(
+            &tree,
+            VerificationStatus::Verified,
+            root.clone(),
+            WriteSource::Remote,
+        )
+        .await?;
+    let db = Database::open(&local, &tree).await?;
+    let (_watch, mut updates) = watch_frontier(&db).await?;
+    assert_eq!(
+        next_frontier(&mut updates).await,
+        Snapshot::new(vec![tree.clone()])
+    );
+    let (tx, mut hooks) = mpsc::unbounded_channel();
+    local.register_global_write_callback(move |source, db| {
+        let db = db.clone();
+        let tx = tx.clone();
+        async move {
+            let lock = db.instance()?.tree_lock(db.root_id());
+            drop(
+                tokio::time::timeout(Duration::from_secs(5), lock.lock())
+                    .await
+                    .expect("publisher held the tree lock while waiting for sync"),
+            );
+            tx.send((source, db.verified_frontier().await?)).unwrap();
+            Ok(())
+        }
+    });
+    let backend = local.require_local_engine()?;
+    backend.put(first.clone()).await?;
+    backend.put(last.clone()).await?;
+    *fault.lock().unwrap() = Some((Fault::Promote, last.id()));
+    let result = db.verify_with_source(WriteSource::Local).await;
+    assert!(matches!(result, Err(Error::Io(e)) if e.to_string() == "injected promotion failure"));
+    assert_eq!(
+        backend.get_verification_status(&first.id()).await?,
+        VerificationStatus::Verified
+    );
+    assert_eq!(
+        backend.get_verification_status(&last.id()).await?,
+        VerificationStatus::Unverified
+    );
+    assert_eq!(
+        next_frontier(&mut updates).await,
+        Snapshot::new(vec![first.id()])
+    );
+    assert_eq!(
+        hooks.try_recv().unwrap(),
+        (WriteSource::Local, vec![first.id()])
+    );
+    assert!(hooks.try_recv().is_err());
     Ok(())
 }
 
