@@ -2029,20 +2029,19 @@ impl Database {
 
         let instance = self.instance()?;
 
-        // Hold the per-tree write lock for the whole pass + fire so the
-        // promoted-batch event serialises against concurrent
-        // `put_entry` fires on this tree. Callers must not hold this
+        // Hold the per-tree write lock through frontier publication so the
+        // pass is ordered with concurrent writes. Callers must not hold this
         // lock when calling `verify`. (The two main callers,
         // `put_remote_entries` and the service `SubmitSignedEntry`
         // handler, release their own lock before calling verify.)
-        let lock = instance.tree_lock(self.root_id());
-        let _guard = lock.lock().await;
+        let guard = instance.tree_lock(self.root_id()).lock_owned().await;
 
         // Suppress the access-time auto-verify hook for the whole pass:
         // validation reads the database (delegation → settings → tips) and
         // must not recurse back into verification.
-        let (report, any_promoted) = IN_VERIFY
-            .scope(true, async move {
+        let mut report = VerifyReport::default();
+        let verification = IN_VERIFY
+            .scope(true, async {
                 let backend = instance.require_local_engine()?;
 
                 // 1. Outer boundary of the Unverified region: raw DAG
@@ -2124,8 +2123,6 @@ impl Database {
                 // 4. Process parents-before-children. Same per-entry
                 //    logic as the legacy `get_tree`-walk verify, just
                 //    bounded to the Unverified region.
-                let mut report = VerifyReport::default();
-                let mut any_promoted = false;
                 for id in &order {
                     let entry = unverified.get(id).expect("topo id is in set");
                     match self.get_historical_settings_for_entry(entry).await? {
@@ -2154,7 +2151,6 @@ impl Database {
                                     .update_verification_status(id, VerificationStatus::Verified)
                                     .await?;
                                 report.verified += 1;
-                                any_promoted = true;
                             } else {
                                 backend
                                     .update_verification_status(id, VerificationStatus::Failed)
@@ -2165,18 +2161,21 @@ impl Database {
                     }
                 }
 
-                Ok::<_, crate::Error>((report, any_promoted))
+                Ok(())
             })
-            .await?;
+            .await;
 
-        // Failure changes the opt-in frontier too. Mailboxes suppress any
-        // unchanged view; sync remains independent and runs only on promotion.
-        let mut joins = self
-            .instance()?
-            .publish_write(self.root_id(), source, any_promoted)
-            .await?;
-        drop(_guard);
-        while joins.join_next().await.is_some() {}
+        // Status updates commit individually. Publish any earlier promotions
+        // or rejections even if the pass hit a later error. Rejections can
+        // move the opt-in frontier, but only promotions trigger sync hooks.
+        let publication = if verification.is_ok() || report.verified > 0 || report.failed > 0 {
+            instance
+                .publish_write(guard, self.root_id(), source, report.verified > 0)
+                .await
+        } else {
+            Ok(())
+        };
+        verification.and(publication)?;
 
         Ok(report)
     }
