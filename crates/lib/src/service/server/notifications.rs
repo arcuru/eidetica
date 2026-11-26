@@ -275,7 +275,7 @@ mod tests {
                     }}
                 })
             };
-            let read = async {
+            let read = async move {
                 peer.read_exact(&mut vec![0; filled]).await.unwrap();
                 let mut frames = Vec::new();
                 for _ in 0..10 {
@@ -312,9 +312,10 @@ mod tests {
                         notice(&other, 3, "other tree 4095"),
                     ]
                 );
+                peer
             };
             let read_and_close = async {
-                let (tx, ()) = tokio::join!(&mut third, read);
+                let (tx, mut peer) = tokio::join!(&mut third, read);
                 drop(replacement);
                 drop(other_db);
                 drop(opt_in);
