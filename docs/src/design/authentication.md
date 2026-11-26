@@ -33,7 +33,7 @@ This document outlines the authentication and authorization scheme for Eidetica,
     - [Key Status Semantics](#key-status-semantics)
     - [Priority System](#priority-system)
     - [Key Naming and Aliasing](#key-naming-and-aliasing)
-  - [Delegation (Delegated Databases)](#delegation-delegated-databases)
+  - [Delegation (Delegated Authentication)](#delegation-delegated-authentication)
     - [Concept and Benefits](#concept-and-benefits)
     - [Structure](#structure)
     - [Permission Clamping](#permission-clamping)
@@ -75,7 +75,7 @@ This document outlines the authentication and authorization scheme for Eidetica,
 
 Eidetica's authentication scheme is designed to leverage the same CRDT and Merkle-DAG principles that power the core database while providing robust access control for distributed environments. Unlike traditional authentication systems, this design must handle authorization conflicts that can arise from network partitions and concurrent modifications to access control rules.
 
-Databases operate in one of two authentication modes: **unsigned mode** (no authentication configured) or **signed mode** (authentication required). This design supports both security-critical databases requiring signed operations, unsigned and typically local-only databases for higher performance, and unsigned 'overlay' trees that can be computed from signed trees.
+The public database API signs new history. The native validator also recognizes unauthenticated histories; that distinction is not a database creation option.
 
 The authentication system is **not** implemented as a pure consumer of the database API but is tightly integrated with the core system. This integration enables efficient validation and conflict resolution during entry creation and database merging operations.
 
@@ -109,63 +109,31 @@ See [runnable creation examples](../user_guide/authentication_guide.md#creating-
 
 ### Unsigned Mode (No Authentication)
 
-Databases are in **unsigned mode** when created without authentication configuration. In this mode:
-
-- The `_settings.auth` key is either missing or contains an empty `Doc` (`{"auth": {}}`)
-- Both states are equivalent and treated identically by the system
-- **Unsigned operations succeed at the low-level validator**: normal transaction APIs still require a signing key
-- **No validation overhead**: Authentication validation is skipped for performance
-- **Suitable for**: Local-only databases, temporary workspaces, development environments, overlay networks
-
-Unsigned mode enables use cases where authentication overhead is unnecessary, such as:
-
-- Local computation that never needs to sync
-- Development and testing environments
-- Temporary scratch databases
-- The upcoming "overlays" feature (see below)
+At the native validation boundary, missing or empty Auth in an unauthenticated history allows an unsigned Entry.
+An unsigned Entry has no signature and no signing-key hint. A hint without a signature, or a signature without a hint, is malformed.
+The validator checks the Entry's authentication shape and whether Auth is configured before accepting it without a signature check.
+The [DAG and settings-frontier checks](verification.md#store-parent-frontiers) still apply; this is not a no-validation mode.
+There is no public unsigned `Database::create` or `Transaction::commit` workflow.
 
 ### Signed Mode (Mandatory Authentication)
 
-Once authentication is configured, databases are in **signed mode** where:
-
-- The `_settings.auth` key configures keys, delegations or a global permission
-- **All operations require valid signatures**: Only authenticated and transactions are valid
-- **Fail-safe validation**: Corrupted or deleted auth configuration causes all transactions to fail
-- **Permanent transition**: Cannot return to unsigned mode (would require creating a new database)
-
-In signed mode, unsigned operations will fail with an authentication error. The system enforces mandatory authentication to maintain security guarantees once authentication has been established.
-
-**Fail-Safe Behavior**:
-
-The validation system uses two-layer protection to prevent and detect authentication corruption:
-
-1. **Proactive Prevention** (Layer 1): Transactions that would corrupt or delete auth configuration fail during `commit()`, before the entry enters the Merkle DAG
-2. **Reactive Fail-Safe** (Layer 2): If auth is already corrupted (from older code versions or external manipulation), all subsequent operations on top of the corrupted state are also invalid
-
-**Validation States**:
-
-| Auth State        | `_settings.auth` Value      | Unsigned Operations | Authenticated Operations | Status            |
-| ----------------- | --------------------------- | ------------------- | ------------------------ | ----------------- |
-| **Unsigned Mode** | Missing or `{}` (empty Doc) | ✓ Allowed           | Genesis bootstrap only   | Valid             |
-| **Signed Mode**   | Valid key configuration     | ✗ Rejected          | ✓ Validated              | Valid             |
-| **Corrupted**     | Wrong type (String, etc.)   | ✗ PREVENTED         | ✗ PREVENTED              | Cannot be created |
-| **Deleted**       | Tombstone (was deleted)     | ✗ PREVENTED         | ✗ PREVENTED              | Cannot be created |
-
-**Note**: Corrupted and Deleted states shown in the table are **theoretical** - the system prevents their creation through proactive validation. The fail-safe layer (Layer 2) remains as defense-in-depth against historical corruption or external DAG manipulation.
-
-This defense-in-depth approach ensures that corrupted authentication configuration cannot be created or exploited to bypass security. See [Authentication Reference](../internal/authentication.md) for detailed implementation information.
+Direct keys, delegations or an active global grant configure authentication.
+An unsigned Entry then fails validation. A signed Entry needs an active signer whose effective permission covers the write.
+The settings come from the Entry's causal boundary, not the verifier's latest view; genuine genesis is the exception described above.
+Malformed or deleted Auth is rejected, not treated as an unauthenticated history.
+Removing or corrupting Auth is not a supported way to switch an existing authenticated database to unsigned transactions.
+See the [validation seams](../internal/authentication.md#validation-seams) for the distinction between authentication, DAG checks and backend promotion.
 
 ### Future: Overlay Databases
 
-The unsigned mode design enables a planned feature called "overlays", computed databases that can be calculated from multiple machines.
-
-The idea is that an "overlay" adds information to a database, backups for example, that can be reconstructed entirely from the original database.
+An overlay would represent data that can be computed again from other databases.
+This is future work, not a way to create unsigned databases through the current API.
 
 ## Design Goals and Principles
 
 ### Primary Goals
 
-1. **Flexible Authentication**: Support both unsigned mode for local-only work and signed mode for distributed collaboration
+1. **Causal Authorization**: Validate signed writes using the authorization available at the Entry's causal boundary
 2. **Distributed Consistency**: Authentication rules must merge deterministically across network partitions
 3. **Cryptographic Security**: All authentication based on Ed25519 public/private key cryptography
 4. **Hierarchical Access Control**: Support admin, read/write, and read-only permission levels
@@ -205,131 +173,22 @@ Eidetica implements a three-tier permission model:
 
 ### Key Structure
 
-The current implementation supports direct authentication keys stored in the `_settings.auth` configuration. Each key consists of:
-
-```mermaid
-classDiagram
-    class AuthKey {
-        String pubkey
-        Permission permissions
-        KeyStatus status
-    }
-
-    class Permission {
-        <<enumeration>>
-        Admin(priority: u32)
-        Write(priority: u32)
-        Read
-    }
-
-    class KeyStatus {
-        <<enumeration>>
-        Active
-        Revoked
-    }
-
-    AuthKey --> Permission
-    AuthKey --> KeyStatus
-```
-
-**Note**: Both direct keys and delegated databases are fully implemented and functional, including `DelegatedTreeRef`, `PermissionBounds`, and `TreeReference` types.
+`AuthKey` contains optional `name` metadata, a `Permission`, and a `KeyStatus` (`Active` or `Revoked`).
+The public key is the index of a direct record, not a field in `AuthKey`.
 
 ### Direct Key Example
 
-Keys are stored by their public key string under the `keys` sub-object. Names are optional metadata on each key.
-
-```json
-{
-  "_settings": {
-    "auth": {
-      "keys": {
-        "ed25519:PExACKOW0L7bKAM9mK_mH3L5EDwszC437uRzTqAbxpk": {
-          "name": "laptop",
-          "permissions": { "Write": 10 },
-          "status": "Active"
-        },
-        "ed25519:QJ7bKAM9mK_mH3L5EDwszC437uRzTqAbxpkPExACKOW0L": {
-          "name": "desktop",
-          "permissions": "Read",
-          "status": "Active"
-        },
-        "*": {
-          "permissions": "Read",
-          "status": "Active"
-        }
-      }
-    },
-    "name": "My Database"
-  }
-}
-```
-
-**Note**: The wildcard key `*` enables global permissions for anyone. Wildcard keys:
-
-- Can have any permission level: "read", "write:N", or "admin:N"
-- Are commonly used for world-readable databases (with "read" permissions) but can grant broader access
-- Can be revoked like any other key
-- Can be included in delegated databases (if you delegate to a database with a wildcard, that's valid)
-- **Cannot be used in delegation paths** - intermediate steps reference tree IDs (content hashes), and the final step must resolve to a named key with an actual Ed25519 public key
-- **Apply via fallback**: permission resolution looks up the acting pubkey directly first; only on a miss does it fall through to the wildcard slot. So a named member of the tree always gets their explicit grant, even if it's narrower than the wildcard's; the wildcard fires only for callers who aren't otherwise listed
+`SettingsStore::set_auth_key` writes an `AuthKey` to `_settings.auth.keys.<pubkey>`.
+`SettingsStore::set_global_auth_key` writes a separate `AuthKey` to `_settings.auth.global`.
+The wildcard `*` labels that global grant in displays; it is not a key in `auth.keys`.
+For a concrete settings Doc projection, see [Adding Users](../user_guide/authentication_guide.md#adding-users).
 
 ### Entry Signing Format
 
-Normal transaction APIs require signing. Low-level unsigned entries are accepted only when no authentication is configured at their causal boundary.
-The authentication information is embedded in the entry structure:
-
-```json
-{
-  "tree": {
-    "root": "tree_root_id",
-    "parents": ["parent_entry_id"]
-  },
-  "subtrees": [
-    {
-      "name": "users",
-      "parents": ["parent_entry_id"],
-      "data": "{\"user_data\": \"example\"}"
-    }
-  ],
-  "sig": {
-    "sig": "ed25519_signature_base64_encoded",
-    "key": {
-      "Direct": {
-        "hint": {
-          "pubkey": "ed25519:PExACKOW0L7bKAM9mK_mH3L5EDwszC437uRzTqAbxpk"
-        }
-      }
-    }
-  }
-}
-```
-
-The `sig.key` enum contains a `Direct` or `Delegation` variant, with explicit `hint` fields for key lookup:
-
-- **`pubkey`**: Direct public key string (e.g., `"ed25519:..."`)
-- **`name`**: Key name hint for lookup by name
-
-For global permissions, a direct hint sets `is_global: true` and carries the actual signer's public key.
-
-For delegation paths, the key includes a `path` array of delegation steps:
-
-```json
-{
-  "sig": {
-    "sig": "ed25519_signature_base64_encoded",
-    "key": {
-      "Delegation": {
-        "path": [
-          { "tree": "delegated_tree_root_id", "tips": ["tip1", "tip2"] }
-        ],
-        "hint": { "pubkey": "ed25519:final_signer_pubkey" }
-      }
-    }
-  }
-}
-```
-
-The `auth.signature` field contains the base64-encoded Ed25519 signature of the entry's content hash. It serializes as `sig` inside the entry's `sig` map, which is the on-disk name.
+An Entry stores its `AuthInfo` under `sig` in the serialized form. Its signature is the nested `sig` string, and `key` is a `SigKey`.
+`SigKey` uses Serde's external tags: `Direct` contains `hint`; `Delegation` contains `path` and `hint`.
+The signing identity selects a grant and a concrete verifying key, not the private key itself.
+See the [key lookup rules](#key-naming-and-aliasing) and the [serialized delegation example](../user_guide/authentication_guide.md#multi-level-delegation).
 
 ## Key Management
 
@@ -386,75 +245,15 @@ Regression coverage: `crates/lib/tests/it/auth/priority_enforcement.rs` (local r
 
 ### Key Naming and Aliasing
 
-Auth settings contain two types of data:
+Names are labels on key records, not independent grants. Several public keys may share a label.
+`AuthSettings::find_keys_by_name` returns all matches sorted by public key; the order is not a signer choice.
 
-1. **Signing keys** - Stored under `keys.{pubkey}`, with optional `name` metadata
-2. **Delegation references** - Stored under `delegations.{root_id}`, pointing to other databases by their root entry ID
+- A direct `pubkey` hint selects that exact record in `auth.keys`.
+- A name-only hint searches the record labels. Validation considers active candidates and checks the signature and permission against the same concrete key.
+- A direct global hint (`is_global: true`) selects `auth.global` and carries the actual signer's `pubkey` for verification. This is an explicit identity, not the result of a failed direct hint lookup.
+- A delegated hint is resolved in the final database in the path and cannot select the global grant.
 
-Keys are always stored by their public key string. The `name` field is optional metadata that enables:
-
-- **Readable lookups** - Find keys by friendly name like `"alice_laptop"`
-- **Name collisions** - Multiple keys can have the same name; validation tries each until signature verifies
-
-**Example**: Keys stored by pubkey with optional names
-
-```json
-{
-  "_settings": {
-    "auth": {
-      "keys": {
-        "ed25519:abc123...": {
-          "name": "alice_laptop",
-          "permissions": { "Admin": 0 },
-          "status": "Active"
-        },
-        "ed25519:def456...": {
-          "name": "alice_laptop",
-          "permissions": { "Write": 10 },
-          "status": "Active"
-        }
-      },
-      "delegations": {
-        "team@example.com": {
-          "permission_bounds": { "max": { "Write": 10 } },
-          "tree": { "root": "bafyr4i...", "tips": ["bafyr4i..."] }
-        }
-      }
-    }
-  }
-}
-```
-
-Note: Two keys can have the same `name`. When resolving a name hint, the system returns all matching keys and tries each until the signature verifies.
-
-**Key Lookup Patterns**:
-
-When an entry's signature needs to be verified, the system resolves the `sig.key` hint:
-
-1. **By pubkey**: If `pubkey` field is set, lookup key at `keys.{pubkey}`
-2. **By name**: If `name` field is set, find all keys where `key.name == name`, try each until signature verifies
-3. **Global**: If pubkey starts with `"*:"`, check global `keys.*` permission and use actual pubkey after `*:` for verification
-
-**Example API Usage**:
-
-```rust,ignore
-// Bootstrap creates database with signing key stored by pubkey
-let key_id = user.get_default_key()?;
-let database = user.create_database(Doc::new(), &key_id).await?;
-// Auth now contains: { "keys": { "ed25519:abc123...": AuthKey(...) } }
-
-// Optionally add a friendly name to the key
-let transaction = database.new_transaction()?;
-let settings = transaction.get_settings()?;
-let auth = settings.get_auth_settings().await?;
-let key = auth.get_key_by_pubkey(&key_id)?;
-settings.set_auth_key(&key_id, AuthKey::active(
-    Some("alice_laptop"),  // Add friendly name
-    key.permissions().clone(),
-)).await?;
-transaction.commit()?;
-// Auth now contains: { "keys": { "ed25519:abc123...": AuthKey(name="alice_laptop", ...) } }
-```
+Discovery is separate from hint resolution: `Database::find_sigkeys` can return both an active direct grant and an active global grant for the same public key, sorted with other usable candidates by permission.
 
 ## Delegation (Delegated Authentication)
 
@@ -488,7 +287,7 @@ See the [user-guide example](../user_guide/authentication_guide.md#basic-delegat
 
 ### Permission Clamping
 
-Permissions from delegated databases are clamped based on the `permission-bounds` field in the main database's reference:
+Permissions from delegated databases are clamped using `permission_bounds` on each `DelegatedTreeRef`:
 
 - **max** (required): The maximum permission level that keys from the delegated database can have
   - Must be <= the permissions of the key adding the delegated database reference
@@ -498,16 +297,7 @@ Permissions from delegated databases are clamped based on the `permission-bounds
 
 The effective priority is derived from the **effective permission returned after clamping**. If the delegated key's permission already lies within the `min`/`max` bounds its original priority value is preserved; when a permission is clamped to a bound the bound's priority value becomes the effective priority:
 
-```mermaid
-graph LR
-    A["Delegated Database: admin:5"] --> B["Main Database: max=write:10, min=read"] --> C["Effective: write:10"]
-    D["Delegated Database: write:8"] --> B --> E["Effective: write:8"]
-    F["Delegated Database: read"] --> B --> G["Effective: read"]
-
-    H["Delegated Database: admin:5"] --> I["Main Database: max=read (no min)"] --> J["Effective: read"]
-    K["Delegated Database: read"] --> I --> L["Effective: read"]
-    M["Delegated Database: write:20"] --> N["Main Database: max=admin:15, min=write:25"] --> O["Effective: write:25"]
-```
+For example, with `max: Write(10)` and no minimum, `Admin(5)` and `Write(8)` are capped at `Write(10)`; `Write(20)` and `Read` are unchanged.
 
 **Clamping Rules**:
 
@@ -517,51 +307,15 @@ graph LR
   - If min is not specified, no minimum bound is applied
 - The max bound must be <= permissions of the key that added the delegated database reference
 - Effective priority = priority embedded in the **effective permission** produced by clamping. This is either the delegated key's priority (when already inside the bounds) or the priority that comes from the `min`/`max` bound that performed the clamp.
-- Delegated database admin permissions only apply within that delegated database
-- Permission clamping occurs at each level of delegation chains
+- For a chain, combine the lowest `max` and the highest specified `min`, then clamp the final member's permission. If the combined `min` exceeds `max`, only the ceiling applies.
 - Note: There is no "none" permission level - absence of permissions means no access
 
 ### Multi-Level References
 
-Delegated databases can reference other delegated databases, creating delegation chains:
-
-The serialized authentication fragment has an ordered path and a final hint:
-
-```json
-{
-  "sig": {
-    "sig": "signature_bytes",
-    "key": {
-      "Delegation": {
-        "path": [
-          { "tree": "middle_root_ID", "tips": ["middle_tip_ID"] },
-          { "tree": "identity_root_ID", "tips": ["identity_tip_ID"] }
-        ],
-        "hint": { "name": "laptop" }
-      }
-    }
-  }
-}
-```
-
-**Delegation Chain Rules**:
-
-- Each path step names a root ID and a nonempty claimed snapshot
-- The final hint identifies a concrete signer by public key or name, not the global wildcard
-- Declarations are resolved from each preceding database's historical settings
-- The path is a flat list; it is not recursive wire data
-
-**Path Traversal**:
-
-- Steps with `tips` → lookup **delegation by root tree ID** in current DB → find DelegatedTreeRef → jump to referenced database
-- Final hint → lookup **signing key** by pubkey or name in final DB → find AuthKey → get Ed25519 public key for signature verification
-- **Delegation steps** reference trees by their root entry ID; the **final hint** references a key in the last database's auth settings
-
-**Permission and Validation**:
-
-- Permission clamping applies at each level using the min/max function
-- Priority at each step is the priority inside the permission value that survives the clamp at that level (outer reference, inner key, or bound, depending on which one is selected by the clamping rules)
-- Tips must be valid at each level of the chain for the delegation to be valid
+The `SigKey::Delegation` path is a flat, ordered array of `(tree, tips)` steps.
+Each step finds a declaration by root ID in the preceding database's historical Auth and selects a nonempty claimed snapshot in the next database.
+Only the final hint looks up a concrete public key or name; a wildcard is not a delegated member.
+The [two-hop signed write](../user_guide/authentication_guide.md#multi-level-delegation) serializes the actual Entry's `SigKey` after commit.
 
 ### Delegated Database References
 
@@ -825,15 +579,10 @@ graph TD
 
 ### Authentication Validation Process
 
-The current validation process:
-
-1. **Extract Authentication Info**: Parse the `auth` field from the entry
-2. **Resolve Key Name**: Lookup the direct key in `_settings.auth`
-3. **Check Key Status**: Verify the key is Active (not Revoked)
-4. **Validate Signature**: Verify the Ed25519 signature against the entry content hash
-5. **Check Permissions**: Ensure the key has sufficient permissions for the operation
-
-**Current features include**: Direct key validation, delegated database resolution, snapshot-pinned tip validation (tree-membership checks plus committed and causal inherited floors described in §Implementation Status), and permission clamping.
+`AuthValidator::validate_entry` rejects malformed signature states and distinguishes the native modes above.
+For a signed Entry, the validator resolves the supplied `SigKey` at the applicable Auth boundary, including delegated proof when needed.
+It checks each active candidate's signature and then its permission for the operation. A settings write also checks the old and resulting grants it changes.
+A candidate with sufficient permission cannot authorize a signature made by another key with the same name.
 
 ### Verification Status vs. Signature Validity
 
@@ -877,32 +626,10 @@ Eidetica servers require proof of read permissions before allowing database sync
 
 ### Authenticated Bootstrap Protocol
 
-The authenticated bootstrap protocol enables devices to join existing databases without prior local state while requesting authentication access:
-
-**Bootstrap Flow**:
-
-1. **Bootstrap Detection**: Empty tips in SyncTreeRequest signals bootstrap needed
-2. **Auth Request**: Client includes requesting key, key name, and requested permission
-3. **Global Permission Check**: Server checks if global `*` wildcard permission satisfies request
-4. **Immediate Approval**: If global permission exists and satisfies, access granted immediately
-5. **Manual Approval Queue**: If no global permission, request stored for admin review
-6. **Database Transfer**: Complete database state sent with approval confirmation
-7. **Access Granted**: Client receives database and can make authenticated operations
-
-**Protocol Extensions**:
-
-- `SyncTreeRequest` includes: `requesting_key`, `requesting_key_name`, `requested_permission`
-- `BootstrapResponse` includes: `key_approved`, `granted_permission`
-- `BootstrapPending` response for manual approval scenarios
-- AccountSession API: `user.request_database_access()` for authenticated bootstrap scenarios
-
-**Security**:
-
-- Ed25519 key cryptography for secure identity
-- Permission levels maintained (Read/Write/Admin)
-- Global wildcard permissions for automatic approval (secure by configuration)
-- Manual approval queue for controlled access (secure by default)
-- Immutable audit trail of all key additions in database history
+A signed request proves possession of the requested key. A sufficient current grant can allow transfer without adding a key.
+Otherwise a valid request on an eligible protected database can return Pending; an authorized decision may approve or reject it.
+The caller retries explicitly after approval. Pending and rejection do not return an authorized database handle.
+See the [bootstrap design](bootstrap.md) for protocol details and the [client workflow](../user_guide/bootstrap.md#client-workflow) for caller-visible outcomes.
 
 ### CRDT Metadata Considerations
 
@@ -939,16 +666,10 @@ The current system uses entry metadata to reference settings tips. With authenti
 
 #### Storage Format
 
-Authentication configuration is stored in `_settings.auth` as a Doc CRDT:
-
-```rust,ignore
-// Key storage structure
-AuthKey {
-    pubkey: String,           // Ed25519 public key
-    permissions: Permission,  // Admin(u32), Write(u32), or Read
-    status: KeyStatus,        // Active or Revoked
-}
-```
+Auth settings are a Doc CRDT, not Serde's direct representation of the Rust structs.
+For example, `Permission::Write(10)` in a settings record is a nested Doc with `type: "Write"` and `priority: 10`, not Serde's `{"Write": 10}` or the string `write:10`.
+An `AuthKey` in the Doc has `status: "Active"` or `"Revoked"` and an optional `name`.
+Use typed settings setters rather than building a raw settings delta from JSON.
 
 ## Future Considerations
 

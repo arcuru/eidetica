@@ -15,7 +15,10 @@ owns the offline reset and dependency-first recovery procedure.
 | Authenticated history   | Keys, delegations or global permission | Rejected                            | Signature and permission checks required       |
 | Corrupt or deleted auth | Wrong type or tombstone                | Rejected                            | Rejected                                       |
 
-Normal transaction APIs require a signing key.
+The public `Database::create` and `Transaction::commit` paths require a signing key;
+unauthenticated is a native validation state, not a public write mode.
+Unsigned validation still checks signature shape and whether Auth is configured.
+The surrounding verification path still checks DAG structure and settings pins.
 A non-genesis write cannot use newly staged settings to authorize itself.
 Transactions prevent auth corruption before storage; remote verification also
 rejects corrupt historical auth.
@@ -55,11 +58,16 @@ See the [user examples and failure outcomes](../user_guide/authentication_guide.
 | Write      | No            | Yes   | Yes  | Lower number has higher privilege |
 | Read       | No            | No    | Yes  | None                              |
 
-Direct keys live in `_settings.auth.keys`, indexed by public key; a name is a hint,
-not an identity. The wildcard supplies global permission for an actual signer.
+`SettingsStore` writes direct grants under `_settings.auth.keys.<pubkey>` and the
+separate wildcard grant under `_settings.auth.global`. A name is optional metadata;
+a name-only hint can yield several candidates. The validator checks both signature
+and permission against the same active candidate. A direct global hint selects the
+global grant explicitly and supplies the actual verifying key.
 Delegations live in `_settings.auth.delegations`, indexed by database root ID.
-At each delegation step permission is clamped to its configured minimum/maximum;
-the final hint must resolve a concrete key, not the wildcard.
+An Entry's `SigKey::Delegation` supplies an ordered list of roots and claimed tips;
+its final hint resolves a concrete key, not the wildcard. The resolver combines the
+path's bounds before clamping the member's permission. See the
+[typed settings and signed path examples](../user_guide/authentication_guide.md#key-names-and-storage).
 Priority authorizes administrative actions; it does not change Doc merge ordering.
 A settings write is valid only if the signer's effective permission is at least the
 old and new permission of every key, delegation (by bounds) or global grant whose

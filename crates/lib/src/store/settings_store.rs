@@ -187,8 +187,9 @@ impl SettingsStore {
     /// - If the pubkey doesn't exist: creates the key entry
     /// - If the pubkey exists: updates the key with new permissions/status/name
     ///
-    /// Keys are stored by pubkey (the cryptographic public key string).
-    /// The AuthKey contains optional name metadata and permission information.
+    /// Direct grants are stored at `auth.keys.<pubkey>`. `AuthKey` carries the
+    /// permission, status, and optional display name. Different public keys may
+    /// share a name; a name is not an upsert key.
     ///
     /// Writes are incremental: only the specific key path is written to the
     /// entry, not the full auth state. The CRDT merge produces the correct

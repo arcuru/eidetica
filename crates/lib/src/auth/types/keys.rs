@@ -12,12 +12,12 @@ use crate::entry::ID;
 
 /// Authentication key configuration stored in _settings.auth
 ///
-/// Keys are indexed by pubkey in AuthSettings. The name field is optional
-/// metadata that can be used as a hint in signatures.
+/// Direct grants are indexed by public key under `auth.keys`. The separate
+/// `auth.global` grant also uses this type. A record's optional name is metadata,
+/// not its storage key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthKey {
-    /// Optional human-readable name for this key
-    /// Multiple keys can share the same name (aliases)
+    /// Optional display name. Multiple public keys can share it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Permission level for this key
@@ -196,9 +196,9 @@ fn is_false(v: &bool) -> bool {
 
 /// Key hint for resolving the signer
 ///
-/// Contains explicit fields for each hint type. Exactly one hint field
-/// should be set. The hint is used to look up the actual public key
-/// in AuthSettings for signature verification.
+/// A direct hint selects a public key or searches by name. If both are present,
+/// lookup uses the public key. A global hint sets `is_global` and carries the
+/// actual signer's public key. A delegation's final hint cannot be global.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct KeyHint {
     /// Public key hint (e.g. Ed25519 verifying key)
@@ -252,7 +252,8 @@ impl KeyHint {
 
     /// Check if any hint field is set
     ///
-    /// Returns `true` if at least one of `pubkey`, `name`, or `is_global` is set.
+    /// Returns `true` if `pubkey` or `name` is set. `is_global` alone does not
+    /// identify a signer.
     ///
     /// # Unsigned Entry Detection
     ///
@@ -261,8 +262,8 @@ impl KeyHint {
     /// - The `SigKey` is `Direct` with an empty hint (`!hint.is_set()`)
     /// - The signature field is `None`
     ///
-    /// This allows databases to operate without authentication when no auth keys are
-    /// configured, supporting both authenticated and unauthenticated use cases.
+    /// This distinguishes unsigned entries at the native validation boundary;
+    /// it does not provide an unsigned transaction API.
     ///
     /// ```
     /// # use eidetica::auth::types::KeyHint;
@@ -306,8 +307,8 @@ impl KeyHint {
 /// # Serialization Format
 ///
 /// Uses externally tagged serialization (serde default):
-/// - Direct: `{"Direct": {"pubkey": "ed25519:..."}}`
-/// - Delegation: `{"Delegation": {"path": [...], "hint": {...}}}`
+/// - `Direct` contains a `hint` object.
+/// - `Delegation` contains a `path` of root IDs and claimed tips, plus a final `hint` object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SigKey {
     /// Direct reference to a key in the current tree's _settings.auth

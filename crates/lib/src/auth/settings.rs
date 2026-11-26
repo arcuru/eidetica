@@ -1,8 +1,8 @@
 //! Authentication settings management for Eidetica
 //!
 //! This module provides a wrapper around Doc for managing authentication
-//! settings. Keys are indexed by pubkey to prevent collision bugs.
-//! Names are optional metadata that can be used as hints in signatures.
+//! settings. Public keys index direct grants; optional display names may repeat
+//! and can be used as lookup hints in signatures.
 
 use std::collections::HashMap;
 
@@ -264,14 +264,13 @@ impl AuthSettings {
     /// Resolve a key hint to matching authentication info
     ///
     /// Returns Vec of ResolvedAuth. For pubkey hints, returns at most one.
-    /// For name hints, may return multiple if names collide. Caller should try each
-    /// until signature verifies.
+    /// A name-only hint may return multiple candidates. For entry validation the
+    /// same active candidate must verify the signature and authorize the operation.
     ///
     /// # Name Collision Handling
     ///
     /// When multiple keys share the same name, all matching keys are returned.
-    /// The caller (typically `validate_entry`) should iterate through the matches
-    /// and attempt signature verification with each until one succeeds.
+    /// The order is deterministic, but it does not identify the signer.
     pub fn resolve_hint(&self, hint: &KeyHint) -> Result<Vec<ResolvedAuth>> {
         // Handle global permission
         if hint.is_global() {
