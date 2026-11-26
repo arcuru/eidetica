@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use tokio::io::AsyncWrite;
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -37,6 +38,9 @@ use crate::service::protocol::{
 use crate::state::{StateAdmission, StateError, StateReader};
 use crate::sync::{SyncError, protocol::SyncTreeRequest};
 
+mod notifications;
+use notifications::{NotificationLane, Registration};
+
 /// Connection identifier. Monotonic per server-run; reused only after
 /// `AtomicU64` wraps (effectively never on a real daemon). Purely
 /// diagnostic now — registry-based routing went away in the per-db
@@ -47,6 +51,8 @@ type ConnectionId = u64;
 const TOKEN_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 /// Bound retry bookkeeping even for empty chunks, which cost no record bytes.
 const MAX_STAGING_CHUNKS: usize = 4096;
+/// The request loop waits for space without holding a tree lock.
+const RESPONSE_QUEUE_CAPACITY: usize = 1;
 
 /// One server-issued Store-state capability, bound to the session that minted
 /// it. `published` distinguishes a readable view from a staging namespace that
@@ -60,13 +66,22 @@ struct SessionStaging {
     last_used: Instant,
 }
 
-/// Per-connection writer and session capabilities. Each subscription ID owns
-/// one handle-scoped callback; dropping the connection releases every handle.
+struct Subscription {
+    tree: ID,
+    identity: SigKey,
+    scope: ReadScope,
+    // Release the transport slot before cancelling the core watch. A callback
+    // that is already offering a frame cannot reinsert it after this drop.
+    _registration: Registration,
+    _callback: WriteCallback,
+}
+
+/// Per-connection notification lane and session capabilities.
 struct ConnectionContext {
     conn_id: ConnectionId,
-    tx: mpsc::UnboundedSender<ServerFrame>,
+    notifications: Arc<NotificationLane>,
     instance: Instance,
-    subscribed: std::sync::Mutex<HashMap<u64, (ID, SigKey, ReadScope, WriteCallback)>>,
+    subscribed: std::sync::Mutex<HashMap<u64, Subscription>>,
     staging: std::sync::Mutex<HashMap<String, SessionStaging>>,
     staging_idle_ttl: Duration,
     published_view_idle_ttl: Duration,
@@ -74,9 +89,7 @@ struct ConnectionContext {
 }
 
 impl ConnectionContext {
-    fn subscribed_lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<u64, (ID, SigKey, ReadScope, WriteCallback)>> {
+    fn subscribed_lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Subscription>> {
         self.subscribed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -115,7 +128,7 @@ impl ConnectionContext {
 }
 
 /// RAII cleanup: on connection drop (clean EOF, error, or panic), drop every
-/// subscription's `WriteCallback`, which unregisters and cancels its watch.
+/// subscription, releasing its pending frames and cancelling its watch.
 /// Holds an `Arc<ConnectionContext>` rather than borrowing so the cleanup path
 /// is identical for every exit case.
 struct ConnectionGuard {
@@ -604,23 +617,12 @@ impl Drop for ServiceServer {
 
 /// Handle a single client connection.
 ///
-/// I/O is split across two tasks:
+/// The request loop and writer run concurrently within this handler. The
+/// request loop owns the subscriptions; the writer interleaves FIFO responses
+/// with coalesced notifications, writing each frame completely before the next.
 ///
-/// - **Writer task** (spawned below) owns the `WriteHalf` and drains an
-///   `mpsc::UnboundedReceiver<ServerFrame>` into `write_frame` in
-///   submission order. Responses (dispatched from the request loop) and
-///   server-pushed notifications (from subscribed per-db callbacks both
-///   capture clones of the same `frame_tx`, so a single connection-local
-///   order is preserved.
-///
-/// - **This task** owns the `ReadHalf`, runs the auth/request loop, and
-///   sends `ServerFrame::Response(...)` into the channel. It also holds
-///   a [`ConnectionGuard`] whose Drop unregisters every subscription this
-///   connection made on every exit path (clean EOF, error, or panic).
-///
-/// Handshake still runs inline on the read side first; the writer task is
-/// not started until the handshake succeeds, so a version-mismatch close
-/// uses the simpler inline writer path.
+/// Handshake I/O runs inline before either loop starts, including when the
+/// peer's version does not match.
 async fn handle_connection(
     stream: tokio::net::UnixStream,
     instance: Instance,
@@ -665,45 +667,11 @@ async fn handle_connection(
     };
     write_frame(&mut writer, &ack).await?;
 
-    // 2. Spin up the per-connection writer task.
-    //
-    // TODO(backpressure): this channel is `unbounded`, so a stalled client
-    // reader buffers frames in daemon memory without limit. Socket access is
-    // fully trusted, so an unresponsive reader is a client bug rather than an
-    // adversarial input. Before serving untrusted clients this
-    // needs a bound + drop policy. Complication: this single channel
-    // carries both `Response` and `Notification` frames. Naive bounding
-    // is wrong — dropping a `Response` breaks request/response
-    // correlation. Two viable shapes for the follow-up:
-    //
-    //   a) **Split**: separate `response_tx` (bounded, block-send) from
-    //      `notification_tx` (bounded, drop-oldest); writer `select!`s
-    //      with response priority. Cleanest semantics but touches every
-    //      `frame_tx.clone()` site and the cleanup-ordering comment at
-    //      the end of this function needs migration.
-    //
-    //   b) **Variant-aware drop**: bound the single channel; on full,
-    //      `try_send` returns `Full(frame)`; reject if Notification,
-    //      block if Response. Less plumbing, policy duplicated per send
-    //      site.
-    //
-    // Snapshot watches permit latest-wins coalescing per subscription ID,
-    // preserving the ordered initial Snapshot. Bounding this shared transport
-    // must also preserve the non-droppable response lane; it is separate from
-    // the bounded core watch mailboxes.
-    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<ServerFrame>();
-    let writer_task = tokio::spawn(async move {
-        while let Some(frame) = frame_rx.recv().await {
-            if let Err(e) = write_frame(&mut writer, &frame).await {
-                tracing::debug!(conn_id, "Connection writer error: {e}");
-                break;
-            }
-        }
-    });
-
+    let (response_tx, response_rx) = mpsc::channel(RESPONSE_QUEUE_CAPACITY);
+    let notifications = Arc::new(NotificationLane::default());
     let ctx = Arc::new(ConnectionContext {
         conn_id,
-        tx: frame_tx.clone(),
+        notifications: notifications.clone(),
         instance: instance.clone(),
         subscribed: std::sync::Mutex::new(HashMap::new()),
         staging: std::sync::Mutex::new(HashMap::new()),
@@ -713,78 +681,86 @@ async fn handle_connection(
     });
     let guard = ConnectionGuard { ctx: ctx.clone() };
 
-    // 3. Request/response loop with per-connection auth state. Responses
-    //    travel through the writer channel as `ServerFrame::Response`.
-    let mut state = ConnectionState::PreAuth;
-    let loop_result: crate::Result<()> = async {
-        loop {
-            // Keep a partially read frame across the expiry timer; restarting
-            // read_frame on a timer tick would lose its framing boundary.
-            let frame = async {
+    let requests = async move {
+        let mut state = ConnectionState::PreAuth;
+        let result: crate::Result<()> = async {
+            loop {
+                // Keep a partially read frame across staging expiry. A writer
+                // failure may end an idle read, but not a dispatched request.
                 let read = read_frame(&mut reader);
                 tokio::pin!(read);
-                while let Some(deadline) = ctx.next_staging_expiry() {
+                let frame = loop {
+                    let expiry = async {
+                        match ctx.next_staging_expiry() {
+                            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     tokio::select! {
-                        frame = &mut read => return frame,
-                        _ = tokio::time::sleep_until(deadline.into()) => ctx.cleanup_expired().await,
+                        _ = response_tx.closed() => break None,
+                        result = &mut read => break result?,
+                        _ = expiry => ctx.cleanup_expired().await,
                     }
+                };
+                let request: IncomingRequest = match frame {
+                    Some(req) => req,
+                    None => break, // Clean EOF or writer exited.
+                };
+                let response = match request {
+                    IncomingRequest::Known(request) => {
+                        dispatch(&instance, &mut state, &ctx, *request).await
+                    }
+                    IncomingRequest::Unsupported => ServiceResponse::Unsupported,
+                };
+                if response_tx.send(Box::new(response)).await.is_err() {
+                    break; // Writer exited.
                 }
-                read.await
-            }.await?;
-            let request: IncomingRequest = match frame {
-                Some(req) => req,
-                None => break, // Clean EOF
-            };
-
-            let response = match request {
-                IncomingRequest::Known(request) => {
-                    dispatch(&instance, &mut state, &ctx, *request).await
-                }
-                IncomingRequest::Unsupported => ServiceResponse::Unsupported,
-            };
-            if frame_tx
-                .send(ServerFrame::Response(Box::new(response)))
-                .is_err()
-            {
-                // Writer task has exited; nothing more we can send.
-                break;
             }
+            Ok(())
         }
-        Ok(())
+        .await;
+        // Release every watch before draining responses on a peer half-close.
+        drop(guard);
+        drop(response_tx);
+        result
+    };
+
+    let (requests, written) = tokio::join!(
+        requests,
+        write_connection(&mut writer, response_rx, &notifications),
+    );
+    requests.and(written)
+}
+
+async fn write_connection(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut responses: mpsc::Receiver<Box<ServiceResponse>>,
+    notifications: &NotificationLane,
+) -> crate::Result<()> {
+    let mut last_was_response = false;
+    loop {
+        // Prefer a waiting response unless we just sent one and there's a
+        // pending notification. Neither lane can starve the other.
+        let notice = if last_was_response {
+            notifications.pop()
+        } else {
+            None
+        };
+        let frame = if let Some(notice) = notice {
+            ServerFrame::Notification(notice)
+        } else {
+            tokio::select! {
+                biased;
+                response = responses.recv() => match response {
+                    Some(response) => ServerFrame::Response(response),
+                    None => return Ok(()),
+                },
+                notice = notifications.recv() => ServerFrame::Notification(notice),
+            }
+        };
+        last_was_response = matches!(frame, ServerFrame::Response(_));
+        write_frame(writer, &frame).await?;
     }
-    .await;
-
-    // Cleanup ordering matters — every clone of `frame_tx` must be
-    // dropped before `writer_task.await` can complete (the task is
-    // waiting on `frame_rx.recv()`, which only returns `None` when no
-    // senders remain):
-    //
-    // 1. Drop the local `frame_tx` (this fn's own clone).
-    // 2. Drop `guard`, which runs `ConnectionGuard::drop` and calls
-    //    `Instance::remove_write_callback(tree_id, id)` for every
-    //    subscription this connection registered. Each removed callback
-    //    Arc drops its captured `tx` clone. (No-op when nothing was
-    //    subscribed — e.g. handshake-then-malformed-frame paths.)
-    // 3. Drop `ctx` — releases `ctx.tx`, the last sender clone held
-    //    on the request-loop side.
-    // 4. The writer task's `recv()` returns `None`; the task exits and
-    //    `writer_task.await` finishes.
-    //
-    // Cancellation aborts callback workers. An already-running synchronous
-    // send can still finish; the writer drains it before releasing the socket.
-    drop(frame_tx);
-    drop(guard);
-    drop(ctx);
-    let _ = writer_task.await;
-
-    // Session teardown: subscription cleanup ran via the guard's Drop.
-    // The unified CRDT-state cache lives in `BackendImpl` and is bounded
-    // by its own eviction policy (byte-bounded LRU on the in-memory
-    // backend; disk-bounded on SQL). Per-user cache slots survive
-    // disconnect intentionally so a reconnecting client recovers
-    // materialized state from tier 2 without recomputing from entries.
-
-    loop_result
 }
 
 /// Dispatch a service request to the appropriate Instance/Backend method.
@@ -1525,8 +1501,8 @@ async fn dispatch_database_op(
         } => {
             // Read permission and session-key possession were checked by the
             // dispatcher. Bind a reused ID to exactly the original scope.
-            if let Some((tree, acting, view, _)) = ctx.subscribed_lock().get(&subscription_id) {
-                if tree == &root_id && acting == identity && *view == scope {
+            if let Some(sub) = ctx.subscribed_lock().get(&subscription_id) {
+                if sub.tree == root_id && &sub.identity == identity && sub.scope == scope {
                     return Ok(ServiceResponse::Ok);
                 }
                 return Err(std::io::Error::new(
@@ -1539,15 +1515,19 @@ async fn dispatch_database_op(
             if scope == ReadScope::AllowUnverified {
                 db = db.allow_unverified();
             }
-            let tx = ctx.tx.clone();
+            let lane = ctx.notifications.clone();
+            let registration = lane.register();
+            let key = registration.key;
             let callback = db
                 .on_write(move |snapshot, db| {
-                    let frame = ServerFrame::Notification(Notification::DatabaseWrite {
-                        root_id: db.root_id().clone(),
-                        subscription_id,
-                        snapshot: snapshot.clone(),
-                    });
-                    let _ = tx.send(frame);
+                    lane.offer(
+                        key,
+                        Notification::DatabaseWrite {
+                            root_id: db.root_id().clone(),
+                            subscription_id,
+                            snapshot: snapshot.clone(),
+                        },
+                    );
                     async { Ok(()) }
                 })
                 .await?;
@@ -1555,14 +1535,20 @@ async fn dispatch_database_op(
             // orders initial delivery and later frames outside the tree lock.
             ctx.subscribed_lock().insert(
                 subscription_id,
-                (root_id, identity.clone(), scope, callback),
+                Subscription {
+                    tree: root_id,
+                    identity: identity.clone(),
+                    scope,
+                    _registration: registration,
+                    _callback: callback,
+                },
             );
             Ok(ServiceResponse::Ok)
         }
         DatabaseOp::UnsubscribeWrites { subscription_id } => {
             let mut subs = ctx.subscribed_lock();
-            if let Some((tree, acting, _, _)) = subs.get(&subscription_id) {
-                if tree != &root_id || acting != identity {
+            if let Some(sub) = subs.get(&subscription_id) {
+                if sub.tree != root_id || &sub.identity != identity {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "subscription scope mismatch",

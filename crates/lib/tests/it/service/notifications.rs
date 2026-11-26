@@ -1,6 +1,5 @@
 //! End-to-end v0.1 Snapshot watches: distinct registration/view/identity,
-//! initial ordering, coalescing and cancellation. Shared socket backlog
-//! bounding remains a separate transport concern.
+//! initial ordering, coalescing and cancellation.
 
 use std::{
     sync::{

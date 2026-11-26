@@ -192,6 +192,31 @@ async fn v0_unknown_requests_have_no_effects_across_auth_states() {
         serde_json::to_value(server.backend().get_instance_metadata().await.unwrap()).unwrap(),
         metadata_before
     );
+
+    // Closing only the request side must still drain pipelined responses.
+    send_raw(&mut writer, r#""FutureOperation""#).await;
+    write_frame(&mut writer, &known_read).await.unwrap();
+    send_raw(&mut writer, r#""FutureOperation""#).await;
+    writer.shutdown().await.unwrap();
+    assert!(matches!(
+        response(&mut reader).await,
+        ServiceResponse::Unsupported
+    ));
+    assert!(matches!(response(&mut reader).await, ServiceResponse::Ids(tips) if tips == before));
+    assert!(matches!(
+        response(&mut reader).await,
+        ServiceResponse::Unsupported
+    ));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame::<_, ServerFrame>(&mut reader)
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none()
+    );
 }
 
 #[tokio::test]
