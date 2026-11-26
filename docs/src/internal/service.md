@@ -398,7 +398,8 @@ The daemon alone publishes connected watches.
 Each `SubscribeWrites { subscription_id, scope }` has its own connection-local ID and binds the original tree, acting identity and `ReadScope`.
 It owns a normal daemon-side watch whose worker sends `Notification::DatabaseWrite { root_id, subscription_id, snapshot }` in registration order.
 The connection's writer lane retains at most the pinned initial Snapshot and one latest pending update per live registration; after taking the initial frame it retains only the latter slot.
-The writer visits ready registrations in round-robin order and handles at most one additional notification frame in flight per connection, beyond bytes already written to the socket.
+The writer serves ready registrations in arrival order, giving each one frame before it goes to the back of the line.
+It handles at most one additional notification frame in flight per connection, beyond bytes already written to the socket.
 Intermediate updates may be replaced while the writer waits for socket capacity; the initial Snapshot still goes first.
 Different subscribers may coalesce different intermediate frontiers; there is no identical-every-transition promise across clients.
 The socket reader routes each Snapshot directly to its exact bounded local mailbox, never invoking or awaiting user code and without a second client notification queue.
@@ -571,5 +572,4 @@ This is a **fully trusted local-client** v1. Filesystem access to the socket gra
 
 - **PAKE for network transport**: `TrustedLogin` is safe only because the socket is filesystem-gated. A network transport must replace it with a password-authenticated key exchange.
 - **Sync delegation**: as above.
-- **Notification backpressure**: the per-connection writer channel is `mpsc::unbounded_channel`; a stalled client reader buffers notifications in memory. The transport follow-up must coalesce latest-wins per subscription while preserving initial delivery and non-droppable responses.
 - **Derived-key caching**: cache the Argon2id-derived encryption key in an OS secret store with a TTL, evolving the daemon into an ssh-agent-like key agent to eliminate repeated password prompts for CLI tools.

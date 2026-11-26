@@ -1,8 +1,7 @@
 //! Connection-local notification lane. The single socket writer takes one
 //! frame at a time; producers never wait for socket capacity.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound::{Excluded, Unbounded};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -19,10 +18,10 @@ pub(super) struct NotificationLane {
 struct State {
     // Internal keys are never reused, even if a wire ID is reused. An old
     // callback's synchronous prefix may finish after cancellation.
-    next_key: u64,
+    next_ticket: u64,
     slots: BTreeMap<u64, Pending>,
-    ready: BTreeSet<u64>,
-    last_served: Option<u64>,
+    // FIFO by readiness ticket, with O(log n) removal on cancellation.
+    ready: BTreeMap<u64, u64>,
 }
 
 #[derive(Default)]
@@ -30,13 +29,32 @@ struct Pending {
     offered_initial: bool,
     initial: Option<Notification>,
     latest: Option<Notification>,
+    ready_at: Option<u64>,
+}
+
+impl State {
+    fn ticket(&mut self) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket = ticket
+            .checked_add(1)
+            .expect("exhausted notification tickets");
+        ticket
+    }
+
+    fn enqueue(&mut self, key: u64) {
+        let ticket = self.ticket();
+        self.slots
+            .get_mut(&key)
+            .expect("live registration")
+            .ready_at = Some(ticket);
+        self.ready.insert(ticket, key);
+    }
 }
 
 impl NotificationLane {
     pub(super) fn register(self: &Arc<Self>) -> Registration {
         let mut state = self.state.lock().unwrap();
-        let key = state.next_key;
-        state.next_key = key.checked_add(1).expect("exhausted notification keys");
+        let key = state.ticket();
         state.slots.insert(key, Pending::default());
         Registration {
             lane: self.clone(),
@@ -53,7 +71,8 @@ impl NotificationLane {
                 slot.offered_initial = true;
                 slot.initial = Some(notification);
             }
-            if state.ready.insert(key) {
+            if slot.ready_at.is_none() {
+                state.enqueue(key);
                 drop(state);
                 self.wake.notify_one();
             }
@@ -62,22 +81,19 @@ impl NotificationLane {
 
     pub(super) fn pop(&self) -> Option<Notification> {
         let mut state = self.state.lock().unwrap();
-        // Round-robin over ready registrations, not all live subscriptions.
-        // A continuously updated watch cannot monopolize the writer.
-        let key = *state
-            .last_served
-            .and_then(|last| state.ready.range((Excluded(last), Unbounded)).next())
-            .or_else(|| state.ready.first())?;
+        let (_, key) = state.ready.pop_first()?;
         let slot = state.slots.get_mut(&key).expect("ready registration");
+        slot.ready_at = None;
         let next = slot
             .initial
             .take()
             .or_else(|| slot.latest.take())
             .expect("ready registration has a frame");
-        if slot.latest.is_none() {
-            state.ready.remove(&key);
+        if slot.latest.is_some() {
+            // The pinned initial was taken; its update goes behind already
+            // waiting watches but ahead of future arrivals.
+            state.enqueue(key);
         }
-        state.last_served = Some(key);
         Some(next)
     }
 
@@ -103,8 +119,9 @@ pub(super) struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut state = self.lane.state.lock().unwrap();
-        state.ready.remove(&self.key);
-        state.slots.remove(&self.key);
+        if let Some(ticket) = state.slots.remove(&self.key).and_then(|slot| slot.ready_at) {
+            state.ready.remove(&ticket);
+        }
     }
 }
 
@@ -123,6 +140,38 @@ mod tests {
             server::{RESPONSE_QUEUE_CAPACITY, write_connection},
         },
     };
+
+    #[test]
+    fn snapshot_watch_ready_registration_is_not_overtaken_by_new_watches() {
+        let lane = Arc::new(NotificationLane::default());
+        let first = lane.register();
+        let offer = |registration: &Registration, subscription_id| {
+            lane.offer(
+                registration.key,
+                Notification::DatabaseWrite {
+                    root_id: ID::from_bytes("tree"),
+                    subscription_id,
+                    snapshot: Snapshot::EMPTY,
+                },
+            );
+        };
+        let pop = || match lane.pop().unwrap() {
+            Notification::DatabaseWrite {
+                subscription_id, ..
+            } => subscription_id,
+        };
+        offer(&first, 1);
+        assert_eq!(pop(), 1);
+        let second = lane.register();
+        offer(&second, 2);
+        offer(&first, 1);
+        assert_eq!(pop(), 2);
+        let newcomer = lane.register();
+        offer(&newcomer, 3);
+        assert_eq!(pop(), 1, "waiting watch must precede a new arrival");
+        assert_eq!(pop(), 3);
+        assert!(lane.pop().is_none());
+    }
 
     #[tokio::test]
     async fn snapshot_watch_stalled_socket_pins_initial_coalesces_and_keeps_responses() {
