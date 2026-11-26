@@ -105,6 +105,29 @@ impl ConnectionContext {
             .min()
     }
 
+    /// Service private-build expiry while waiting for socket input or for
+    /// response capacity, without restarting a partial read or pending send.
+    async fn with_staging_expiry<F: Future>(&self, operation: F) -> F::Output {
+        tokio::pin!(operation);
+        while let Some(deadline) = self.next_staging_expiry() {
+            tokio::select! {
+                result = &mut operation => return result,
+                _ = tokio::time::sleep_until(deadline.into()) => self.cleanup_expired().await,
+            }
+        }
+        operation.await
+    }
+
+    async fn send_response(
+        &self,
+        responses: &mpsc::Sender<Box<ServiceResponse>>,
+        response: ServiceResponse,
+    ) -> bool {
+        self.with_staging_expiry(responses.send(Box::new(response)))
+            .await
+            .is_ok()
+    }
+
     /// Drop idle capabilities and reclaim their underlying private builds.
     async fn cleanup_expired(&self) {
         let now = Instant::now();
@@ -685,23 +708,16 @@ async fn handle_connection(
         let mut state = ConnectionState::PreAuth;
         let result: crate::Result<()> = async {
             loop {
-                // Keep a partially read frame across staging expiry. A writer
-                // failure may end an idle read, but not a dispatched request.
-                let read = read_frame(&mut reader);
-                tokio::pin!(read);
-                let frame = loop {
-                    let expiry = async {
-                        match ctx.next_staging_expiry() {
-                            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-                            None => std::future::pending().await,
+                // A writer failure may end an idle read, but not cancel a
+                // dispatched request or interrupt an expiry cleanup.
+                let frame = ctx
+                    .with_staging_expiry(async {
+                        tokio::select! {
+                            _ = response_tx.closed() => Ok(None),
+                            frame = read_frame(&mut reader) => frame,
                         }
-                    };
-                    tokio::select! {
-                        _ = response_tx.closed() => break None,
-                        result = &mut read => break result?,
-                        _ = expiry => ctx.cleanup_expired().await,
-                    }
-                };
+                    })
+                    .await?;
                 let request: IncomingRequest = match frame {
                     Some(req) => req,
                     None => break, // Clean EOF or writer exited.
@@ -712,7 +728,7 @@ async fn handle_connection(
                     }
                     IncomingRequest::Unsupported => ServiceResponse::Unsupported,
                 };
-                if response_tx.send(Box::new(response)).await.is_err() {
+                if !ctx.send_response(&response_tx, response).await {
                     break; // Writer exited.
                 }
             }
@@ -2096,6 +2112,95 @@ mod tests {
         drop(tx);
         task.await.unwrap().unwrap();
         assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn pending_response_does_not_suspend_private_build_expiry() {
+        use crate::backend::ProjectionDescriptor;
+
+        let (instance, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            crate::NewAccount::passwordless("admin"),
+        )
+        .await
+        .unwrap();
+        let database = ID::from_bytes("test database");
+        let token = instance
+            .backend()
+            .begin_store_state_staging(StoreStateRequest {
+                database: database.clone(),
+                store: "watch test".into(),
+                lifecycle: StoreStateLifecycle::Derived,
+                scope: CacheScope::Shared,
+                projection: ProjectionDescriptor {
+                    name: "test".into(),
+                    version: 1,
+                },
+                source_key: vec![42],
+            })
+            .await
+            .unwrap();
+        let check_build = || {
+            instance
+                .backend()
+                .stage_store_state_records(&token, Default::default())
+        };
+        check_build().await.unwrap();
+
+        let ctx = ConnectionContext {
+            conn_id: 0,
+            notifications: Arc::default(),
+            instance: instance.clone(),
+            subscribed: Default::default(),
+            staging: std::sync::Mutex::new(HashMap::from([(
+                "build".into(),
+                SessionStaging {
+                    backend: token.clone(),
+                    login_id: "test".into(),
+                    database,
+                    published: false,
+                    chunks: HashMap::new(),
+                    last_used: Instant::now(),
+                },
+            )])),
+            staging_idle_ttl: Duration::from_millis(30),
+            published_view_idle_ttl: TOKEN_IDLE_TTL,
+            capabilities: Capabilities {
+                credentials: false,
+                state_admission: None,
+            },
+        };
+
+        let (responses, mut writer) = mpsc::channel(RESPONSE_QUEUE_CAPACITY);
+        responses.try_send(Box::new(ServiceResponse::Ok)).unwrap();
+        let send = ctx.send_response(&responses, ServiceResponse::Unsupported);
+        let observe_before_drain = async {
+            loop {
+                match check_build().await {
+                    Ok(()) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Err(crate::Error::Backend(err))
+                        if matches!(*err, BackendError::InvalidStoreStateStagingToken) =>
+                    {
+                        break;
+                    }
+                    result => panic!("unexpected build status: {result:?}"),
+                }
+            }
+            assert!(matches!(
+                writer.recv().await.as_deref(),
+                Some(ServiceResponse::Ok)
+            ));
+            assert!(matches!(
+                writer.recv().await.as_deref(),
+                Some(ServiceResponse::Unsupported)
+            ));
+        };
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(send, observe_before_drain)
+        })
+        .await
+        .expect("expired build survived while the response FIFO was full");
+        assert!(sent);
     }
 
     #[tokio::test]
