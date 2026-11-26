@@ -59,7 +59,7 @@ The unstable service protocol is v0.1: handshakes and acknowledgments require `p
 Both values must match before any operation is sent.
 Legacy v0 peers without a revision and peers with another revision are rejected; upgrade clients and daemon together.
 There is no capability negotiation, downgrade, or legacy watch fallback.
-The peer-to-peer sync protocol is unchanged.
+Snapshot notification coalescing changes only scheduling, not the v0.1 frame format, version, or peer-to-peer sync protocol.
 
 Updated service peers tolerate additions at four named extension points:
 
@@ -124,7 +124,7 @@ sequenceDiagram
 `RemoteConnection::retire(&self)` exposes the same connection-local teardown used
 on transport failure and last-handle Drop. It first fences requests, then uses
 an owned duplicate Unix socket descriptor to synchronously shut down **both**
-directions, drains pending response slots, closes notification dispatch lanes,
+directions, drains pending response slots, cancels attached watches,
 and aborts the reader task. It never acquires the async writer mutex or sends an
 RPC. A blocked frame write wakes with a native I/O error; queued calls fail the
 closed check before writing. Retained clones cannot keep the failed transport
@@ -397,9 +397,14 @@ Errors and panics are logged; there is no automatic replay on failure.
 The daemon alone publishes connected watches.
 Each `SubscribeWrites { subscription_id, scope }` has its own connection-local ID and binds the original tree, acting identity and `ReadScope`.
 It owns a normal daemon-side watch whose worker sends `Notification::DatabaseWrite { root_id, subscription_id, snapshot }` in registration order.
+The connection's writer lane retains at most the pinned initial Snapshot and one latest pending update per live registration; after taking the initial frame it retains only the latter slot.
+The writer visits ready registrations in round-robin order and handles at most one additional notification frame in flight per connection, beyond bytes already written to the socket.
+Intermediate updates may be replaced while the writer waits for socket capacity; the initial Snapshot still goes first.
 Different subscribers may coalesce different intermediate frontiers; there is no identical-every-transition promise across clients.
-The socket reader routes each Snapshot directly to its exact local mailbox, never invoking or awaiting user code.
-Responses retain their separate FIFO request association.
+The socket reader routes each Snapshot directly to its exact bounded local mailbox, never invoking or awaiting user code and without a second client notification queue.
+The separate FIFO holds one queued response, beyond the frame being written and the response the request loop may be waiting to enqueue.
+Responses are never coalesced or dropped to make room for notifications; waiting for space holds no tree lock.
+The writer alternates when both lanes have work, so responses can overtake notifications but neither lane starves the other.
 No duplicate local fire follows a connected client's commit.
 
 Read permission and session-key possession are checked at subscription time.
@@ -410,11 +415,12 @@ Dropping a callback cancels its local pending and in-flight work immediately.
 The client sweep sends cancellation for that ID after the grace period; IDs are not reused by a replacement registration, so a delayed unsubscribe cannot cancel its successor.
 The sweep first waits behind any authenticated request on the connection; only an unanswered cancellation after it is sent retires the connection.
 Cancellation matches the original tree and proven identity within the authenticated connection, even if that identity no longer has Read permission.
+Unsubscribe releases that registration's queued frames; a frame already being written can still arrive before the unsubscribe response.
 Client teardown (explicit retirement or last user-facing transport handle drop)
 shuts down the socket and aborts the reader without waiting for retained write
 owners. Retirement cancels attached watches, and disconnect drops all daemon-side
-handles.
-The shared daemon writer queue is still unbounded: core mailbox bounds do not claim transport backpressure or a fixed global memory cap for unlimited subscriptions.
+handles and their pending frames.
+These bounds scale with the number of live subscriptions; they are not a fixed global memory cap.
 See [Write Callbacks](../user_guide/transactions.md#write-callbacks) for caller usage.
 
 ## Store state
