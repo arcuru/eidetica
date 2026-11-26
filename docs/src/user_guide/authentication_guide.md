@@ -4,7 +4,7 @@ How to use Eidetica's authentication system for securing your data.
 
 ## Quick Start
 
-Every Eidetica database requires authentication. Here's the minimal setup:
+The ordinary database API creates signed histories. Here is how to create a database and start a signed transaction:
 
 ```rust
 # extern crate eidetica;
@@ -32,7 +32,7 @@ settings.set("name", "my_database");
 let default_key = user.get_default_key()?;
 let database = user.create_database(settings, &default_key).await?;
 
-// All operations are now authenticated
+// The database handle has a signing key
 let txn = database.new_transaction().await?;
 // ... make changes ...
 txn.commit().await?;  // Automatically signed
@@ -165,7 +165,9 @@ The [internal flow](../internal/authentication.md#explicit-genesis-flow) and [de
 
 ## Key Concepts
 
-**Mandatory Authentication**: Every entry must be signed - no exceptions.
+**Signing**: The ordinary database API creates and commits Entries using an actual signing key.
+A global grant changes which key can act, not whether a write has to be signed.
+Low-level verification also recognizes [unauthenticated histories](../internal/authentication.md#authentication-states); there is no unsigned transaction mode in the public API.
 
 **First Account Becomes Admin**: Whoever is named in the [`NewAccount`] passed to `Instance::connect_or_create` (URL-based) or [`Instance::create_backend`] (pre-built backend) is the instance's first user **and** is automatically granted `Admin(0)` on the system databases (`_users`, `_databases`). There is no hidden default account: production deployments run `eidetica daemon init --username <NAME> [--password PASS | --passwordless]` with explicit credentials. Subsequent users are created by an existing admin via `admin.admin().await?.create_account(NewAccount::…)` and land as non-admins until promoted.
 
@@ -191,36 +193,55 @@ For explicit caller-held keys and daemon-independent signing, see [credential bu
 
 ### Adding Users
 
-Give other users access to your database:
+Use an Admin handle to set a public key's grant and commit the settings transaction.
+This example gives two different public keys the same display name but different permissions.
+Only the Write key can commit a data change.
 
 ```rust
-# extern crate eidetica;
-# extern crate tokio;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc, store::SettingsStore};
-# use eidetica::auth::{AuthKey, Permission};
-# use eidetica::auth::crypto::generate_keypair;
-#
+use eidetica::{Database, Instance, backend::database::InMemory, crdt::Doc, database::DatabaseKey, store::DocStore};
+use eidetica::auth::{AuthKey, Permission, crypto::PrivateKey};
 # #[tokio::main]
-# async fn main() -> eidetica::Result<()> {
-# // Setup database for testing
-# let (instance, mut user) = eidetica::Instance::create_backend(
-#     Box::new(Sqlite::in_memory().await?),
-#     eidetica::NewAccount::passwordless("alice"),
-# ).await?;
-# let mut settings = Doc::new();
-# settings.set("name", "auth_example");
-# let default_key = user.get_default_key()?;
-# let database = user.create_database(settings, &default_key).await?;
-# let transaction = database.new_transaction().await?;
-# // Generate a keypair for the new user
-# let (_alice_signing_key, alice_verifying_key) = generate_keypair();
-let settings_store = transaction.get_settings()?;
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let (instance, _) = Instance::create_backend(
+    Box::new(InMemory::new()), eidetica::NewAccount::passwordless("example"),
+).await?;
+let db = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+let writer = PrivateKey::generate();
+let reader = PrivateKey::generate();
+let writer_key = writer.public_key();
+let reader_key = reader.public_key();
+let tx = db.new_transaction().await?;
+let settings = tx.get_settings()?;
+settings.set_auth_key(&writer_key, AuthKey::active(Some("device"), Permission::Write(10))).await?;
+settings.set_auth_key(&reader_key, AuthKey::active(Some("device"), Permission::Read)).await?;
+tx.commit().await?;
 
-// Add a user with write access (indexed by pubkey, name is optional metadata)
-let user_key = AuthKey::active(Some("alice_laptop"), Permission::Write(10));
-settings_store.set_auth_key(&alice_verifying_key, user_key).await?;
+let settings = db.get_settings().await?;
+let auth = settings.auth_snapshot().await?;
+assert_eq!(auth.find_keys_by_name("device").len(), 2);
+assert_eq!(settings.get_auth_key(&writer_key).await?.permissions(), &Permission::Write(10));
+assert_eq!(settings.get_auth_key(&reader_key).await?.permissions(), &Permission::Read);
 
-transaction.commit().await?;
+// This is a JSON view of the Auth Doc, not the serde encoding of AuthKey.
+let json: serde_json::Value = serde_json::from_str(&auth.as_doc().to_json_string())?;
+assert_eq!(json["keys"][writer_key.to_string()], serde_json::json!({
+    "name": "device", "permissions": { "type": "Write", "priority": 10 }, "status": "Active"
+}));
+
+// Use a name hint to exercise lookup when two records share a label.
+let tx = db.clone().with_key(DatabaseKey::with_name(writer, "device")).new_transaction().await?;
+tx.get_store::<DocStore>("notes").await?.set("message", "signed by writer").await?;
+let entry = db.get_entry(&tx.commit().await?).await?;
+assert!(entry.auth().key.has_name_hint("device"));
+eidetica::auth::crypto::verify_entry_signature(&entry, &writer_key)?;
+
+let tx = db.with_key(DatabaseKey::with_name(reader, "device")).new_transaction().await?;
+tx.get_store::<DocStore>("notes").await?.set("message", "not authorized").await?;
+assert!(matches!(
+    tx.commit().await,
+    Err(eidetica::Error::Transaction(error))
+        if matches!(*error, eidetica::transaction::TransactionError::EntryValidationFailed)
+));
 # Ok(())
 # }
 ```
@@ -250,8 +271,7 @@ Allow anyone to read your database:
 # let transaction = database.new_transaction().await?;
 let settings_store = transaction.get_settings()?;
 
-// Global permission for public read access
-// Any valid signature is accepted
+// This global permission allows reads, not writes.
 let public_key = AuthKey::active(None, Permission::Read);
 settings_store.set_global_auth_key(public_key).await?;
 
@@ -267,7 +287,8 @@ Create a collaborative database where anyone can read and write without individu
 ```rust
 # extern crate eidetica;
 # extern crate tokio;
-# use eidetica::{Instance, backend::database::Sqlite};
+# use eidetica::{Instance, backend::database::Sqlite, database::DatabaseKey, store::DocStore};
+# use eidetica::auth::crypto::PrivateKey;
 # use eidetica::store::SettingsStore;
 # use eidetica::auth::{AuthKey, Permission};
 # use eidetica::crdt::Doc;
@@ -292,50 +313,27 @@ let collaborative_key = AuthKey::active(None, Permission::Write(10));
 settings_store.set_global_auth_key(collaborative_key).await?;
 
 transaction.commit().await?;
+
+# let auth = database.get_settings().await?.auth_snapshot().await?;
+# let json: serde_json::Value = serde_json::from_str(&auth.as_doc().to_json_string()).unwrap();
+# assert_eq!(json["global"]["permissions"]["type"], "Write");
+# assert!(json["keys"].get("*").is_none());
+// An unlisted signer selects the top-level global grant explicitly.
+let signer = PrivateKey::generate();
+let pubkey = signer.public_key();
+let database = database.with_key(DatabaseKey::global(signer));
+let txn = database.new_transaction().await?;
+txn.get_store::<DocStore>("notes").await?.set("message", "public contribution").await?;
+let entry = database.get_entry(&txn.commit().await?).await?;
+assert!(entry.auth().key.is_global());
+eidetica::auth::crypto::verify_entry_signature(&entry, &pubkey)?;
 # Ok(())
 # }
 ```
 
-**How it works**:
-
-1. Any device can bootstrap without approval (global permission grants access)
-2. Devices discover available SigKeys using `Database::find_sigkeys()`
-3. Select a SigKey from the available options (will include `"*"` for global permissions)
-4. Open the database with the selected SigKey
-5. All transactions automatically use the configured permissions
-6. No individual keys are added to the database's auth settings
-
-**Example of opening a collaborative database**:
-
-<!-- Code block ignored: Requires existing database with collaborative permissions setup -->
-
-```rust,ignore
-use eidetica::{Instance, backend::database::Sqlite};
-
-let instance = Instance::open_backend(Box::new(Sqlite::in_memory().await?)).await?;
-
-// Log in as an existing user
-let mut user = instance.login_account("bob", "").await?;
-
-let database_root_id = /* ID from existing collaborative database */;
-
-// Open the database — the AccountSession resolves the signing key automatically
-let database = user.open_database(&database_root_id).await?;
-
-// Create transactions as usual — automatically signed with the user's key
-let txn = database.new_transaction().await?;
-// ... make changes ...
-txn.commit().await?;
-```
-
-This is ideal for:
-
-- Team collaboration spaces
-- Shared notes and documents
-- Public wikis
-- Development/testing environments
-
-**Security note**: Use appropriate permission levels. `Write(10)` allows Write and Read operations but not Admin operations (managing keys and settings).
+Use a global Write grant only if any holder of a signing key should be able to change the data.
+It grants no authority to change settings or manage keys.
+For opening the database on another device, see [global permission bootstrap](bootstrap.md#global-permission-bootstrap).
 
 ### Revoking Access
 
@@ -514,103 +512,16 @@ transaction.commit().await?;
 # }
 ```
 
-Now any key in Alice's personal database can access the project database, with permissions clamped to the specified bounds.
+An active member key in Alice's database can act through this declaration by signing with the matching path and a valid snapshot.
+The project clamps that key's effective permission to the declared bounds.
 
 When a peer first receives a project entry signed through this delegation, it may not yet hold Alice's database. Sync fetches the required historical snapshots from the same peer, including nested delegated proofs, before retrying the project entry. These dependency replicas are durable and may be served onward within authenticated snapshot bounds and the project's sync policy. Tracking Alice's database directly later reuses the same local replica and applies the direct tracking settings.
 
 ### Understanding Delegation Paths
 
-**Critical concept**: A delegation path traverses through databases using **two different types of identifiers**:
-
-1. **Root tree IDs** - Identify delegated databases (DelegatedTreeRef stored by root ID)
-2. **Key hints** - Identify signing keys (by pubkey or name) in the final database
-
-#### Delegated Tree References
-
-Delegations are stored in the **delegating database's** auth settings by the delegated tree's **root entry ID**:
-
-```rust
-# extern crate eidetica;
-# extern crate tokio;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
-# use eidetica::auth::{DelegatedTreeRef, Permission, PermissionBounds, TreeReference};
-# use eidetica::store::SettingsStore;
-#
-# #[tokio::main]
-# async fn main() -> eidetica::Result<()> {
-# let (instance, mut user) = eidetica::Instance::create_backend(
-#     Box::new(Sqlite::in_memory().await?),
-#     eidetica::NewAccount::passwordless("alice"),
-# ).await?;
-# let default_key = user.get_default_key()?;
-# let alice_db = user.create_database(Doc::new(), &default_key).await?;
-# let alice_root = alice_db.root_id().clone();
-# let alice_tips = alice_db.snapshot().await?.into_tips();
-# let project_db = user.create_database(Doc::new(), &default_key).await?;
-# let transaction = project_db.new_transaction().await?;
-# let settings = transaction.get_settings()?;
-// In project database: delegation stored by Alice's database root ID
-settings.add_delegated_tree(DelegatedTreeRef {
-    tree: TreeReference {
-        root: alice_root,  // <- Root ID used as storage key
-        tips: alice_tips,
-    },
-    permission_bounds: PermissionBounds {
-        max: Permission::Write(15),
-        min: Some(Permission::Read),
-    },
-}).await?;
-# transaction.commit().await?;
-# Ok(())
-# }
-```
-
-This creates an entry in the project database's auth settings:
-
-- **Key**: The root entry ID of Alice's database (a CID string, e.g., `bafyr4i...`)
-- **Value**: DelegatedTreeRef with permission bounds and tree reference
-
-#### Signing Key Names
-
-These are names in the **delegated database's** auth settings that point to **public keys**:
-
-```rust
-# extern crate eidetica;
-# extern crate tokio;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
-# use eidetica::auth::{AuthKey, Permission};
-# use eidetica::store::SettingsStore;
-#
-# #[tokio::main]
-# async fn main() -> eidetica::Result<()> {
-# let (instance, mut user) = eidetica::Instance::create_backend(
-#     Box::new(Sqlite::in_memory().await?),
-#     eidetica::NewAccount::passwordless("alice"),
-# ).await?;
-# let default_key_id = user.get_default_key()?;
-# let alice_db = user.create_database(Doc::new(), &default_key_id).await?;
-# let transaction = alice_db.new_transaction().await?;
-# let settings = transaction.get_settings()?;
-// In Alice's database: keys are indexed by pubkey
-// (The default key was added automatically during bootstrap)
-// We can update it with a descriptive name
-settings.set_auth_key(
-    &default_key_id,
-    AuthKey::active(
-        Some("alice_work"),  // Optional name metadata
-        Permission::Write(10),
-    )
-).await?;
-# transaction.commit().await?;
-# Ok(())
-# }
-```
-
-This updates the entry in Alice's database auth settings:
-
-- **Key**: Indexed by the pubkey string (e.g., `"ed25519:ABC..."`)
-- **Name**: `"alice_work"` (optional human-readable metadata)
-- **Permissions**: The access level for this key
+A declaration is stored in the delegating database at `_settings.auth.delegations.<root-ID>`.
+Each `DelegationStep` has the next database's root Entry ID (`tree`) and that database's claimed snapshot (`tips`).
+Use a final `KeyHint` to select the concrete member in the last database. A key name never selects a database, and a global grant is not membership.
 
 ### Using Delegated Keys
 
@@ -623,108 +534,100 @@ See the canonical [causal rules and examples](../design/authentication.md#causal
 Sync acquires and locally verifies required dependencies before retrying parents.
 For offline recovery or unavailable peers, [verify dependencies first and retry](cli.md#re-verification-after-reset-or-incomplete-proof).
 
-A delegation path is a sequence of steps that traverses from the delegating database to the signing key:
+Bind the path to the private key using `DatabaseKey::with_identity`.
+For a database already present on an embedded instance, use that key with `Database::with_key`, then create and commit the transaction normally.
+`Database::find_sigkeys` can discover single-hop delegation candidates for a public key; for a nested chain, supply the full path.
+
+### Permission Clamping
+
+A reference's `max` caps the member's permission. An optional `min` can raise an active member's permission.
+For a chain, the resolver combines the bounds before clamping the final member's permission.
+For example, with `max: Write(15)` and `min: Some(Read)`, both `Admin(5)` and `Write(10)` become `Write(15)`; `Write(20)` and `Read` are unchanged.
+Compare permission kind first (`Admin` > `Write` > `Read`), then priority within a kind (lower number is stronger).
+
+### Multi-Level Delegation
+
+Here Project delegates to Team, and Team delegates to Members.
+Use an Admin of each delegating database to commit its declaration. The member holds a private key registered in Members, not in Project.
+All three databases and both proof snapshots are already Verified on this instance before the member signs.
 
 ```rust
-# extern crate eidetica;
-# extern crate tokio;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
-# use eidetica::auth::{SigKey, DelegationStep};
-# use eidetica::store::DocStore;
-#
+use eidetica::{Database, Instance, backend::database::InMemory, crdt::Doc, database::DatabaseKey, store::DocStore};
+use eidetica::auth::{AuthKey, DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey, TreeReference};
+use eidetica::auth::crypto::PrivateKey;
 # #[tokio::main]
-# async fn main() -> eidetica::Result<()> {
-# let (instance, mut user) = eidetica::Instance::create_backend(
-#     Box::new(Sqlite::in_memory().await?),
-#     eidetica::NewAccount::passwordless("alice"),
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let (instance, _) = Instance::create_backend(
+#     Box::new(InMemory::new()), eidetica::NewAccount::passwordless("example"),
 # ).await?;
-# let default_key = user.get_default_key()?;
-# let project_db = user.create_database(Doc::new(), &default_key).await?;
-# let user_db = user.create_database(Doc::new(), &default_key).await?;
-# let user_tips = user_db.snapshot().await?.into_tips();
-// Create a delegation path:
-// - path: list of delegated trees to traverse (by root ID)
-// - hint: identifies the final signer in the last delegated tree
-let delegation_path = SigKey::Delegation {
-    path: vec![
-        // Step: Traverse to Alice's database (using its root ID)
-        DelegationStep {
-            tree: user_db.root_id().clone(),  // Root ID of delegated database
-            tips: user_tips,  // Tips for Alice's database
-        },
-    ],
-    // Final signer hint - resolved in Alice's database auth settings
-    hint: eidetica::auth::KeyHint::from_name("alice_laptop"),
-};
+# let members = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+# let team = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+# let project = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+let member = PrivateKey::generate();
+let member_key = member.public_key();
+let tx = members.new_transaction().await?;
+tx.get_settings()?.set_auth_key(&member_key, AuthKey::active(Some("laptop"), Permission::Write(10))).await?;
+tx.commit().await?;
 
-// Use the delegation path to create an authenticated transaction
-// Note: This requires the actual signing key to be available
-// project_database.new_transaction_with_sig_key(delegation_path)?;
+let mut path = Vec::new();
+for (parent, child) in [(&team, &members), (&project, &team)] {
+    let tree = TreeReference {
+        root: child.root_id().clone(),
+        tips: child.snapshot().await?.into_tips(),
+    };
+    path.push(DelegationStep { tree: tree.root.clone(), tips: tree.tips.clone() });
+    let tx = parent.new_transaction().await?;
+    tx.get_settings()?.add_delegated_tree(DelegatedTreeRef {
+        tree,
+        permission_bounds: PermissionBounds { max: Permission::Write(15), min: None },
+    }).await?;
+    tx.commit().await?;
+}
+path.reverse(); // From Project's first hop (Team) to the final database (Members).
+let identity = SigKey::Delegation { path, hint: KeyHint::from_pubkey(&member_key) };
+let project = project.with_key(DatabaseKey::with_identity(member, identity.clone()));
+assert_eq!(project.current_permission().await?, Permission::Write(15));
+let tx = project.new_transaction().await?;
+tx.get_store::<DocStore>("notes").await?.set("message", "signed through Team").await?;
+let id = tx.commit().await?;
+assert!(project.verify_entry_signature(&id).await?);
+
+// Serialize the SigKey from the committed Entry, not the declaration in settings.
+let entry = project.get_entry(&id).await?;
+let json = serde_json::to_value(&entry.auth().key)?;
+assert_eq!(json["Delegation"]["path"][0]["tree"], team.root_id().to_string());
+assert_eq!(json["Delegation"]["path"][1]["tree"], members.root_id().to_string());
+assert_eq!(json["Delegation"]["hint"]["pubkey"], member_key.to_string());
+println!("{}", serde_json::to_string_pretty(&json)?);
+assert_eq!(serde_json::from_value::<SigKey>(json)?, identity);
 # Ok(())
 # }
 ```
 
-**Path traversal**:
+Example output (IDs and key vary each run):
 
-1. Start in **project database** auth settings
-2. Look up root ID in path → finds DelegatedTreeRef (stored by that root ID) → jumps to **Alice's database**
-3. Use `hint` to find the signer: look up `"alice_laptop"` (by name) → finds AuthKey → gets **Ed25519 public key**
-4. Use that public key to verify the entry signature
-
-### Permission Clamping
-
-Permissions from delegated databases are automatically clamped:
-
-```text
-Account DB key: Admin(5)  →  Project DB clamps to: Write(15)  (max bound)
-Account DB key: Write(10) →  Project DB keeps:      Write(10) (within bounds)
-Account DB key: Read      →  Project DB keeps:      Read      (above min bound)
-```
-
-**Rules**:
-
-- If delegated permission > max bound: lowered to max
-- If delegated permission < min bound: raised to min (if specified)
-- Permissions within bounds are preserved
-- Admin permissions only apply within the delegated database
-
-This makes it convenient to reuse the same validation rules across both databases. Only an Admin can grant permissions to a database by modifying the Auth Settings, but we can grant lower access to an Account, and allow it to use any key they want, by granting access to an Account-controlled database and giving **that** the desired permissions. The Account can then manage its own keys using its own Admin keys, under exactly the same rules.
-
-### Multi-Level Delegation
-
-Delegated databases can themselves delegate to other databases, creating chains:
-
-```rust,ignore
-// Entry signed through a delegation chain:
+```json
 {
-  "auth": {
-    "sig": "...",
-    "key": [
+  "Delegation": {
+    "hint": {
+      "pubkey": "ed25519:ttMQG/A2xpeFQ0UIybA9ZNKeh0eLeiDxg5aSV8UyMSQ="
+    },
+    "path": [
       {
-        "key": "team@example.com",      // Step 1: Delegation ref in Main DB → Team DB
-        "tips": ["team_db_tip"]
+        "tips": ["bafyr4iahotn6gzqzehmcbajjt4se4tbfpin64m6ixzvkyb3qpjufasu4lu"],
+        "tree": "bafyr4ig5hmwhhgpxuvu7kibtbno7k3xf62qzt62m4cqfjgm2h473caas2y"
       },
       {
-        "key": "alice@example.com",     // Step 2: Delegation ref in Team DB → Alice's DB
-        "tips": ["alice_db_tip"]
-      },
-      {
-        "key": "alice_laptop",          // Step 3: Signing key in Alice's DB → pubkey
-        // No tips - this is a pubkey, not a tree
+        "tips": ["bafyr4iegnme5xvwheha2zoagaxeiodx6mhn4b65dtqg5cievhuu3f6hicy"],
+        "tree": "bafyr4iaxcnbd6g54ctqclxxsyjfck6p2c6vpaak66mapfuibhfmzbqjiqq"
       }
     ]
   }
 }
 ```
 
-**Path traversal**:
-
-1. Look up `"team@example.com"` in **Main DB** → finds DelegatedTreeRef → jump to **Team DB**
-2. Look up `"alice@example.com"` in **Team DB** → finds DelegatedTreeRef → jump to **Alice's DB**
-3. Look up `"alice_laptop"` in **Alice's DB** → finds AuthKey → get **Ed25519 public key**
-4. Use that public key to verify the signature
-
-Each level applies its own permission clamping, with the final effective permission being the **minimum** across all levels.
+The first step names Team and the second names Members. Every `tree` and element of `tips` is an Entry ID; `hint.pubkey` is the signer's Ed25519 public key.
+This JSON is the Entry's `sig.key`, not the settings Doc or the full Entry, which is stored as DAG-CBOR.
 
 ### Common Delegation Patterns
 
@@ -751,39 +654,20 @@ Project A ───┐
 Project B ───┘
 ```
 
-### Key Aliasing
+### Key Names and Storage
 
-Auth settings can contain multiple names for the same public key with different permissions:
+In the `_settings` Store, Auth records have three locations:
 
-```json
-{
-  "_settings": {
-    "auth": {
-      "Ed25519:abc123...": {
-        "pubkey": "Ed25519:abc123...",
-        "permissions": "admin:0",
-        "status": "active"
-      },
-      "alice_work": {
-        "pubkey": "Ed25519:abc123...",
-        "permissions": "write:10",
-        "status": "active"
-      },
-      "alice_readonly": {
-        "pubkey": "Ed25519:abc123...",
-        "permissions": "read",
-        "status": "active"
-      }
-    }
-  }
-}
-```
+| Path                         | What it stores                                                                           |
+| ---------------------------- | ---------------------------------------------------------------------------------------- |
+| `auth.keys.<pubkey>`         | One `AuthKey` per public key. The optional `name` is part of the value.                  |
+| `auth.global`                | A separate global `AuthKey`; `*` is a display label, not a key stored under `auth.keys`. |
+| `auth.delegations.<root-ID>` | A `DelegatedTreeRef` for another database, with bounds and a configured snapshot.        |
 
-This allows:
-
-- The same key to have different permission contexts
-- Readable key names for human-friendly lookups
-- Fine-grained access control based on how the key is referenced
+`set_auth_key` adds or replaces the record for the supplied public key.
+Two different keys can share a name, as in [Adding Users](#adding-users), but one key does not get separate grants under multiple names.
+A name-only signature hint can return several candidates; the signature and that candidate's active grant determine whether the operation is allowed.
+Use the public key for exact lookup, renaming and revocation.
 
 ### Causal settings pins and ordinary Store branches
 
@@ -814,7 +698,7 @@ Clearing only the derived cache is not a substitute.
 
 ### See Also
 
-- [Delegation Design](../design/authentication.md#delegation-delegated-databases) - Technical details
+- [Delegation Design](../design/authentication.md#delegation-delegated-authentication) - Technical details
 - [Permission System](../design/authentication.md#permission-hierarchy) - How permissions work
 
 ## Troubleshooting
@@ -825,11 +709,8 @@ Clearing only the derived cache is not a substitute.
 - The key status is Active (not Revoked)
 - The key has sufficient permissions for the operation
 
-**"Key name conflict"**: When using `set_auth_key()` with different public key:
-
-- `set_auth_key()` provides upsert behavior for same public key
-- Returns KeyNameConflict error if key name exists with different public key
-- Use `get_auth_key()` to check existing key before deciding action
+**Several keys share a name**: `auth_snapshot().await?.find_keys_by_name(name)` lists the matching records.
+Do not take the first match as the signer's identity. Use `get_auth_key(&public_key)` when you know the key, or [verify the signature against the candidates](#historical-signatures-and-operating-keys) to identify the actual signer.
 
 **Settings commit rejected with `EntryValidationFailed`**: Changing a key, delegation or global permission requires:
 
@@ -843,113 +724,25 @@ Raw fragments that leave malformed grants or auth containers are rejected, even 
 Partial updates remain allowed when the resulting grant is complete and valid.
 See the [priority rules and regression coverage](../design/authentication.md#priority-system).
 
-**Multi-device conflicts**: During bootstrap sync between devices:
-
-- If same key name with same public key: Operation succeeds (safe)
-- If same key name with different public key: Operation fails (prevents conflicts)
-- Consider using device-specific key names like "alice_laptop", "alice_phone"
-
-**Network partitions**: Authentication changes merge automatically using Last-Write-Wins. The most recent change takes precedence.
-
 ## Bootstrap Security Policy
-
-When new devices join existing databases through bootstrap synchronization, Eidetica provides two approval methods to balance security and convenience.
-
-### Bootstrap Approval Methods
-
-Eidetica supports two bootstrap approval approaches, checked in this order:
-
-1. **Global Wildcard Permissions** - Databases with global '\*' permissions automatically approve bootstrap requests if the requested permission is satisfied
-2. **Manual Approval** - Default secure behavior requiring admin approval for each device
 
 ### Default Security Behavior
 
-By default, bootstrap requests are **rejected** for security:
+For `AccountSession::join`, use a ticket for a sync-enabled database, a local signing key and the desired permission.
+A ticket locates the database; it does not grant access.
+An existing sufficient grant, including an active global grant, can authorize the request without manual approval.
 
-<!-- Code block ignored: Requires network connectivity to peer server -->
+On a protected database, a valid signed request without sufficient permission can return `SyncError::BootstrapPending`.
+Pending means the peer queued the request for review, not that it rejected the request or opened a database for you.
+A Pending call does not record a new local key mapping or sync preference.
+After an authorized Admin approves it, explicitly retry `join` with the same key, requested permission and sync settings.
+On success use the returned `Database`; for example, a `Write(5)` grant permits a signed data transaction but not an Auth settings change.
+Approval alone does not finish the join, and a user-key grant does not enroll the daemon's device key for later private background replication.
 
-```rust,ignore
-use eidetica::{sync::DatabaseTicket, account::types::SyncSettings};
-
-// Bootstrap will fail without explicit policy configuration
-user.request_database_access(
-    &sync,
-    &ticket,
-    &key_id,  // Account's key ID
-    Permission::Write(100),
-    SyncSettings::disabled(),
-    None,
-).await; // Returns PermissionDenied error
-```
-
-### Global Wildcard Permissions (Recommended for Collaboration)
-
-The simplest approach for collaborative databases is to use global wildcard permissions:
-
-```rust
-# extern crate eidetica;
-# extern crate tokio;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc, store::SettingsStore};
-# use eidetica::auth::{AuthKey, Permission};
-# use eidetica::auth::crypto::generate_keypair;
-#
-# #[tokio::main]
-# async fn main() -> eidetica::Result<()> {
-# let (instance, mut user) = eidetica::Instance::create_backend(
-#     Box::new(Sqlite::in_memory().await?),
-#     eidetica::NewAccount::passwordless("alice"),
-# ).await?;
-# let mut settings = Doc::new();
-# settings.set("name", "wildcard_example");
-# let default_key = user.get_default_key()?;
-# let database = user.create_database(settings, &default_key).await?;
-# let (_admin_signing_key, admin_verifying_key) = generate_keypair();
-let transaction = database.new_transaction().await?;
-let settings_store = transaction.get_settings()?;
-
-// Add admin key
-settings_store.set_auth_key(&admin_verifying_key, AuthKey::active(
-    Some("admin"),
-    Permission::Admin(1),
-)).await?;
-
-// Add global wildcard permission for automatic bootstrap
-settings_store.set_global_auth_key(AuthKey::active(
-    None,
-    Permission::Write(10),  // Allows Read and Write(11+) requests
-)).await?;
-
-transaction.commit().await?;
-# Ok(())
-# }
-```
-
-**Benefits**:
-
-- No per-device key management required
-- Immediate bootstrap approval
-- Simple configuration - one permission setting controls all devices
-- See [Bootstrap Guide](bootstrap.md#global-permission-bootstrap) for details
-
-### Manual Approval Process
-
-For controlled access scenarios, use manual approval to review each bootstrap request:
-
-**Security Recommendations**:
-
-- **Development/Testing**: Use global wildcard permissions for convenience
-- **Production**: Use manual approval for controlled access
-- **Team Collaboration**: Use global wildcard permissions with appropriate permission levels
-- **Public Databases**: Use global wildcard permissions for open access, or manual approval for controlled access
-
-### Bootstrap Flow
-
-1. **Client Request**: Device requests access with public key and permission level
-2. **Global Permission Check**: Server checks if global '\*' permission satisfies request
-3. **Global Permission Approval**: If global permission exists and satisfies request, access is granted immediately
-4. **Manual Approval Queue**: If no global permission, request is queued for admin review
-5. **Admin Decision**: Admin explicitly approves or rejects the request
-6. **Database Access**: Approved devices can read/write according to granted permissions
+`SyncError::BootstrapRejected` is terminal for that request. Do not keep retrying it as though it were Pending.
+Transport, proof and other errors are separate from these two outcomes.
+Follow the [Bootstrap Guide's client workflow](bootstrap.md#client-workflow) for the calls and retry limits, and its [manual approval workflow](bootstrap.md#manual-approval-workflow) for the authorized decision.
+The connected regressions `connected_join_pending_then_approved_retry_opens_database` and `connected_join_reports_rejection` in `crates/lib/tests/it/service_ticket_join.rs` exercise these outcomes, including the accepted write after retry.
 
 ## See Also
 

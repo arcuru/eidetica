@@ -1,7 +1,7 @@
 //! String conversion implementations for authentication types
 //!
-//! This module provides conversions between authentication types and strings
-//! for serialization and human-readable representation.
+//! These strings are for textual APIs and display. They are not the Auth
+//! settings Doc representation or the Serde representation of the types.
 
 use super::permissions::{KeyStatus, Permission};
 use crate::auth::errors::AuthError;
