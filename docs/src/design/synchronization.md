@@ -1,6 +1,8 @@
 > ✅ **Status: Implemented**
 >
-> This design is fully implemented and functional.
+> The sync engine, transports, bootstrap approval and declarative registration described here are implemented.
+> [Selective sync design direction](#selective-sync-design-direction) and the other items under
+> [Future Evolution](#future-evolution) are not.
 
 # Synchronization Design Document
 
@@ -28,12 +30,17 @@ This document outlines the design principles, architecture decisions, and implem
 
 **Problem:** Traditional distributed databases require complex setup procedures for new nodes to join existing networks. Peers must either start with empty databases or go through complex initialization.
 
-**Solution:** Eidetica's bootstrap-first sync protocol enables **zero-state joining**:
+**Solution:** Eidetica's bootstrap-first sync protocol lets a peer with no local copy of a database join it with the same request that later performs incremental sync:
 
-- **Single API call** handles both bootstrap and incremental sync
-- **Automatic detection** determines whether full bootstrap or incremental whole-Entry transfer is needed
-- **No setup required** - new devices can immediately join existing databases
-- **Bidirectional capability** - any peer can bootstrap from any other peer
+- **Single protocol** handles both bootstrap and incremental sync for one database
+- **Automatic detection** determines whether full bootstrap or incremental whole-Entry transfer is needed from the requester's tips
+- **Bidirectional capability** - any peer that serves a database can bootstrap another
+
+Joining still needs a registered transport, a reachable address (usually from a ticket), and
+authorization: the request is signed, and a protected database answers `BootstrapPending` until
+an administrator approves the key. Approval does not complete the requester's join; the requester
+retries. Later replication needs the configuration described in
+[Ongoing Replication](../user_guide/synchronization_guide.md#ongoing-replication).
 
 **Use Cases Enabled:**
 
@@ -282,15 +289,22 @@ pub struct IrohTransport {
 
 **Decision:** Automatically register peers during handshake and track tree/peer relationships when peers request trees
 
-**Peer Registration:** Captures advertised addresses from handshake plus actual remote address from transport connection for NAT traversal.
+**Peer Registration:** Records advertised addresses from the handshake and the remote address when the transport supplies one. These are routing hints, not proof that a peer is reachable.
 
-**Relationship Tracking:** Each sync request includes the peer's device public key, enabling automatic tracking of tree/peer relationships. This enables bidirectional `sync_on_commit` without manual setup.
+**Relationship Tracking:** A served tree request records a relationship for the requesting peer's device key, and a successful outgoing tree sync records one for the responder.
+A Pending bootstrap records none.
+A relationship selects which peers receive queued commits and periodic rounds; it does not authorize them.
+Commits are queued only when the database's combined preferences enable `sync_on_commit`, and a peer's pulls succeed only when the signing key is authorized on that database.
 
 ### 7. Declarative Sync API
 
 **Decision:** Provide `register_sync_peer()` for declaring sync intent with `SyncHandle` for status tracking
 
-Applications register sync relationships once; the background engine handles synchronization automatically. Status tracking via polling (async events planned for future).
+`register_sync_peer()` records the peer, its address hints and a relationship in one local write; it performs no network exchange.
+Transfer happens on the background engine's next periodic round, signed with the device key; `SyncPeerInfo::auth` is not stored.
+`SyncHandle::status()` (and `Sync::get_sync_status`) reports whether this instance holds any local entries for the database and when the last successful round with the peer finished.
+Neither is convergence: `has_local_data` is true for a locally created database, and `wait_for_initial_sync()` only polls until it is true.
+Status is polled; there are no async events.
 
 ### 8. Persistent State Management
 
@@ -370,14 +384,13 @@ The TransportManager routes requests to the appropriate transport based on addre
 #### 1. Entry Commit Flow
 
 ```text
-1. Application calls database.new_transaction().commit()
+1. Application commits a transaction
 2. Transaction stores entry in backend
-3. Transaction triggers write callbacks with Entry, Database, and Instance
-4. Callback invokes sync.queue_entry_for_sync()
-5. Sync sends QueueEntry command to BackgroundSync via channel
-6. BackgroundSync fetches entry from backend
-7. Entry sent immediately to peer via transport
-8. Failed sends added to retry queue
+3. The internal write hook calls Sync::on_local_write for the database
+4. Combined preferences must enable sync and sync_on_commit; otherwise stop
+5. For each related peer, Verified frontier delta IDs are queued (SyncQueue)
+6. BackgroundSync drains the queue about every 5 seconds and sends batches
+7. Failed sends are added to the in-memory retry queue
 ```
 
 #### 2. Peer Connection Flow
@@ -387,7 +400,7 @@ The TransportManager routes requests to the appropriate transport based on addre
 2. Sync creates HandshakeRequest with device info
 3. Transport sends handshake to peer
 4. Peer responds with HandshakeResponse
-5. Both peers verify signatures and protocol versions
+5. Initiator verifies the responder's challenge signature and protocol version
 6. Successful peers are registered in PeerManager
 7. Connection state updated to Connected
 ```
@@ -409,28 +422,34 @@ The TransportManager routes requests to the appropriate transport based on addre
 The BackgroundSync engine processes commands sent from the frontend:
 
 - **SendEntries**: Direct entry transmission to peer
-- **QueueEntry**: Entry committed, needs sync
-- **AddPeer/RemovePeer**: Peer registry management
-- **CreateRelationship**: Database-peer sync mapping
-- **StartServer/StopServer**: Transport server control
-- **ConnectToPeer**: Establish peer connection
 - **SyncWithPeer**: Trigger bidirectional sync
+- **AddTransport**: Register a named transport
+- **StartServer/StopServer**: Transport server control
+- **GetServerAddress/GetAllServerAddresses**: Listener addresses
+- **ConnectToPeer**: Handshake with an address
+- **SendRequest**: Send one sync request and return its response
+- **Flush**: Drain the commit queue and retry queue now
 - **Shutdown**: Graceful termination
+
+Peers and relationships are written to the sync database by the frontend, not through commands;
+committed entries reach the engine through the shared `SyncQueue`.
 
 #### Processing Model
 
-**Immediate processing:** Commands handled as received
+**Commands** are handled as received; request-response commands use oneshot channels.
 
-- No batching delays or queue buildup
-- Failed operations go to retry queue
-- Fire-and-forget for most operations
-- Request-response via oneshot channels when needed
+**Timers** (in `sync/background/mod.rs`):
+
+- Commit queue drained about every 5 seconds, batching entries per peer
+- Periodic round every 300 seconds, or the smallest tracked `interval_seconds`, rechecked each minute
+- Retry queue checked every 30 seconds
+- The connection health check is a placeholder; there is no automatic reconnection
 
 **Retry queue:** Failed sends with exponential backoff
 
-- 2^attempts seconds delay (max 64s)
-- Configurable max attempts before dropping
-- Processed every 30 seconds by timer
+- 2^attempts seconds delay (2s to 64s; the first retry waits 2s)
+- Dropped after 10 attempts
+- In memory; periodic tip comparison recovers unsent entries after a restart
 
 #### Error Handling Strategy
 
@@ -446,18 +465,8 @@ The BackgroundSync engine processes commands sent from the frontend:
 - Authentication failures
 - Protocol incompatibilities
 
-**Recovery mechanisms:**
-
-```rust,ignore
-// Automatic retry tracking
-entry.mark_attempted(Some(error.to_string()));
-
-// Cleanup failed entries periodically
-queue.cleanup_failed_entries(max_retries)?;
-
-// Metrics for monitoring
-let stats = queue.get_sync_statistics()?;
-```
+**Recovery:** a failed periodic round is logged and retried on the next round.
+Queue and retry state are not persisted and expose no metrics API.
 
 ### Transport Layer Design
 
@@ -531,21 +540,22 @@ Both transports expose `get_server_address()` for addresses used in
 
 **Device Identity:**
 
-- Each database instance has an Ed25519 keypair
+- Each instance has an Ed25519 device keypair
 - Public key serves as device identifier
-- Private key signs all sync operations
+- The device key answers handshake challenges and, by default, signs tree requests;
+  a caller can sign a tree request with a granted user key instead (`sync_tree_with_peer_as`)
 
 **Peer Verification:**
 
-- Handshake includes signature challenge
-- Both peers verify counterpart signatures
-- Only verified peers allowed to sync
+- The initiator sends a challenge; the responder signs it with its device key
+- The initiator verifies that signature and records the responder's key.
+  The responder's returned challenge is not answered: the responder registers the initiator under the key it claims, and the handshake alone does not authenticate it
+- Each tree request carries a separate signed proof; the responder authorizes reads against that signing key
 
 **Entry Authentication:**
 
-- All entries signed by creating device
-- Receiving peer verifies signatures
-- Invalid signatures rejected
+- Entries are signed by the writer's key (for example a user key granted on the database), not necessarily the sending device
+- The receiver verifies signatures and permissions locally; see Verification on Receipt
 
 #### Verification on Receipt
 
@@ -890,6 +900,9 @@ needs and how peers verify a contribution when other payloads are absent.
 5. **Sharding:** Horizontal scaling techniques
 
 ## Success Metrics
+
+These are design targets, not measured or guaranteed properties of the current implementation.
+The benchmarks under `crates/lib/benches/` do not establish them.
 
 ### Performance Targets
 

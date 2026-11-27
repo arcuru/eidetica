@@ -1,60 +1,213 @@
 # Synchronization Guide
 
-Eidetica's sync system enables real-time data synchronization between distributed peers.
+Eidetica's sync system exchanges whole signed Entries between peers over one or more transports.
+This guide walks through sharing an ordinary database with another independently authorized peer,
+the access-request outcomes that peer can observe, and the configuration that later replication needs.
 
-## Quick Start
+## Embedded Sync and Daemon-Owned Sync
 
-### 1. Enable Sync
+An application uses sync in one of two ways:
+
+- **Embedded**: the process owns an `Instance` and calls `instance.enable_sync()`.
+  `instance.sync()` returns the `Sync` handle; the application registers transports,
+  starts listeners and calls sync operations itself.
+  The background engine runs inside this process and stops with it.
+- **Daemon-owned**: the process connects to a service daemon with `Instance::connect`.
+  The connected client has no `Sync` handle (`instance.sync()` is `None`); the daemon owns
+  transports, network exchanges and background replication.
+  `AccountSession::join` and `Database::share`/`ticket` work the same way on both, and the
+  user's private key stays in the client process.
+  See [Service Architecture](../internal/service.md).
+
+The walkthrough below uses two embedded instances in one process so it can run as a test.
+The same calls apply when each peer is a separate process or host.
+
+## Two-Peer Walkthrough
+
+This example is compiled and executed by the book tests.
+The owner listens on an ephemeral loopback HTTP port; the joiner uses HTTP without opening a listener.
 
 ```rust
 # extern crate eidetica;
 # extern crate tokio;
-# use eidetica::{Instance, backend::database::Sqlite};
+# use eidetica::{
+#     Error, Instance, NewAccount,
+#     account::types::SyncSettings,
+#     auth::Permission,
+#     backend::database::InMemory,
+#     crdt::Doc,
+#     store::DocStore,
+#     sync::{SyncError, transports::http::HttpTransport},
+# };
+#
+# fn is_pending(error: &Error) -> bool {
+#     matches!(error, Error::Sync(e) if matches!(**e, SyncError::BootstrapPending { .. }))
+# }
+# fn is_rejected(error: &Error) -> bool {
+#     matches!(error, Error::Sync(e) if matches!(**e, SyncError::BootstrapRejected { .. }))
+# }
 #
 # #[tokio::main]
 # async fn main() -> eidetica::Result<()> {
-# let backend = Box::new(Sqlite::in_memory().await?);
-let (instance, mut user) = Instance::create_backend(
-    backend,
-    eidetica::NewAccount::passwordless("alice"),
-).await?;
-instance.enable_sync().await?;
+// --- Owner: enable sync, register a transport and accept connections.
+let (owner_instance, mut owner) =
+    Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+        .await?;
+owner_instance.enable_sync().await?;
+let owner_sync = owner_instance.sync().expect("sync enabled");
+owner_sync
+    .register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+    .await?;
+owner_sync.accept_connections().await?;
 
-// Create and login a user via the bootstrapped admin
+// Create a database, write to it, and share it.
+let owner_key = owner.get_default_key()?;
+let room = owner.create_database(Doc::new(), &owner_key).await?;
+room.with_transaction(|tx| async move {
+    tx.get_store::<DocStore>("messages")
+        .await?
+        .set_string("welcome", "hello from the owner")
+        .await
+})
+.await?;
+room.share().await?; // durable preference: serve this database
+let ticket = room.ticket().await?; // point-in-time locator, not a grant
+
+// --- Joiner: a separate instance with its own account and key.
+let (joiner_instance, mut joiner) =
+    Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("joiner"))
+        .await?;
+joiner_instance.enable_sync().await?;
+let joiner_sync = joiner_instance.sync().expect("sync enabled");
+// Outbound requests need a registered transport; no listener is required.
+joiner_sync
+    .register_transport("http", HttpTransport::builder())
+    .await?;
+let joiner_key = joiner.get_default_key()?;
+
+// The room's auth settings do not cover the joiner's key, so the request waits.
+let first = joiner
+    .join(&ticket, &joiner_key, Permission::Write(10), SyncSettings::enabled(), None)
+    .await
+    .unwrap_err();
+assert!(is_pending(&first));
+assert!(joiner.open_database(room.root_id()).await.is_err());
+
+// --- Owner: inspect and approve the signed request.
+let requests = owner.pending_bootstrap_requests(&owner_sync).await?;
+assert_eq!(requests.len(), 1);
+let (request_id, request) = &requests[0];
+assert_eq!(request.requesting_pubkey, joiner_key);
+owner
+    .approve_bootstrap_request(&owner_sync, request_id, &owner_key)
+    .await?;
+
+// --- Joiner: approval does not complete the join; retry with the same arguments.
+let joined = joiner
+    .join(&ticket, &joiner_key, Permission::Write(10), SyncSettings::enabled(), None)
+    .await?;
+let welcome = joined
+    .get_store_viewer::<DocStore>("messages")
+    .await?
+    .get_string("welcome")
+    .await?;
+assert_eq!(welcome, "hello from the owner");
+
+// The joiner's write is signed with its granted user key.
+joined
+    .with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("messages")
+            .await?
+            .set_string("reply", "hello from the joiner")
+            .await
+    })
+    .await?;
+
+// Approval granted the joiner's user key, not its instance device key, so a
+// sync signed by the device key (the default) is refused.
+assert!(joiner_sync
+    .sync_tree_with_peer(&owner_instance.id(), room.root_id())
+    .await
+    .is_err());
+
+// Sync explicitly as the granted user key. The owner verifies the received
+// entry against its own auth settings before exposing it.
+let joiner_signer = joiner.get_signing_key(&joiner_key)?;
+joiner_sync
+    .sync_tree_with_peer_as(&owner_instance.id(), room.root_id(), Some(&joiner_signer))
+    .await?;
+let reply = room
+    .get_store_viewer::<DocStore>("messages")
+    .await?
+    .get_string("reply")
+    .await?;
+assert_eq!(reply, "hello from the joiner");
+
+// --- A request the owner rejects.
+let (other_instance, mut other) =
+    Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("other"))
+        .await?;
+other_instance.enable_sync().await?;
+other_instance
+    .sync()
+    .expect("sync enabled")
+    .register_transport("http", HttpTransport::builder())
+    .await?;
+let other_key = other.get_default_key()?;
+let pending = other
+    .join(&ticket, &other_key, Permission::Write(10), SyncSettings::enabled(), None)
+    .await
+    .unwrap_err();
+assert!(is_pending(&pending));
+let requests = owner.pending_bootstrap_requests(&owner_sync).await?;
+let (request_id, _) = &requests[0];
+owner
+    .reject_bootstrap_request(&owner_sync, request_id, &owner_key)
+    .await?;
+let rejected = other
+    .join(&ticket, &other_key, Permission::Write(10), SyncSettings::enabled(), None)
+    .await
+    .unwrap_err();
+assert!(is_rejected(&rejected));
+assert!(!other_instance.has_database(room.root_id()).await);
+#
+# owner_sync.stop_server().await?;
 # Ok(())
 # }
 ```
 
-### 2. Start a Server
+### What each step establishes
 
-```rust,ignore
-use eidetica::sync::transports::http::HttpTransport;
+- **`share()`** stores this user's durable signed preference to serve the database.
+  A peer receives `Tree not found` for a database that no local user shares.
+  The preference is not the daemon's applied runtime state; see [Database Sharing](database_management.md).
+- **`ticket()`** returns a locator: the database ID plus the addresses currently advertised.
+  It grants nothing. It may contain no addresses when no listener is running.
+- **`join`** signs a request with the joiner's key and asks for `requested_permission`.
+  The outcome is one of:
+  - **Success**: the database is synced, the key mapping and `sync_settings` are recorded,
+    and an opened `Database` is returned.
+  - **`SyncError::BootstrapPending`**: approval is required.
+    Nothing is recorded in the joiner's Account.
+    Retrying while pending reuses the same request.
+  - **`SyncError::BootstrapRejected`**: an administrator rejected the request; nothing is recorded.
+  - A network or sync error when no ticket address answered.
+- **Approval** is performed by a key with Admin permission on the database and adds the requested
+  key to the database's auth settings. It does not finish the joiner's local join:
+  nothing resumes a join automatically, so the joiner calls `join` again.
+- **A granted user key is not device authority.** The joiner's background engine signs requests
+  with the instance's device key, which the approval did not add.
+  The example therefore syncs explicitly with `sync_tree_with_peer_as(..., Some(&signer))`.
+  Ongoing background replication needs the device key authorized separately, or a global
+  permission that covers it.
 
-let sync = instance.sync().unwrap();
+When a global (`*`) grant already covers the requested permission, a new request can
+succeed without manual approval. See [Bootstrapping](bootstrap.md) for both approval
+methods and their trust tradeoffs.
 
-// Register transport with bind address and start accepting connections
-sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:8080")).await?;
-sync.accept_connections().await?;
-```
-
-### 3. Connect and Sync
-
-```rust,ignore
-use eidetica::sync::{Address, DatabaseTicket};
-
-// Using a typed Address
-sync.sync_with_peer(&Address::http("127.0.0.1:8080"), Some(&tree_id)).await?;
-
-// Or using a ticket (contains both address and database ID)
-let ticket: DatabaseTicket = "eidetica:?db=bafyr4i...&pr=http:127.0.0.1:8080".parse()?;
-sync.sync_with_ticket(&ticket).await?;
-```
-
-The system automatically detects whether you need full bootstrap or incremental sync.
-Tickets embed the database ID, so `sync_with_ticket` requires no separate tree ID.
-
-Transfer and acceptance are separate: received whole Entries start `Unverified`.
-Missing main/settings/delegated proof stays pending until it arrives and a later
+Received entries start `Unverified`. Reads expose the Verified frontier, and a read triggers a
+verification pass, which is why the owner sees the reply only after checking it against its own
+auth settings. Missing main/settings/delegated proof stays pending until it arrives and a later
 verification pass succeeds. Store-only sparse verification is not implemented.
 Main links observe history, while ordinary Store links consume contributions;
 omitting an observed ordinary tip leaves it available to reads. `_settings`
@@ -62,38 +215,126 @@ still requires its exact causal pre-write frontier and signed pin. See
 [Store-parent frontiers](../design/verification.md#store-parent-frontiers) and the
 [verification examples](examples_snippets.md#10-verifying-synced-data).
 
-### 4. Share a Database
+## Ongoing Replication
 
-Sharing has two caller-visible operations: save this user's durable signed
-preference, and separately create a point-in-time locator. The daemon's combined
-configuration remains internal:
+A successful join or sync performs one exchange.
+Later exchanges happen only when they are configured:
 
-```rust,ignore
-database.share().await?;
+| Mechanism                | Requires                                                                                                                          |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| Explicit sync            | A call such as `sync_tree_with_peer_as`, `sync_with_ticket` or `sync_with_peer`                                                   |
+| Sync on commit           | A running background engine, a user preference with `sync_enabled` and `sync_on_commit`, and a peer relationship for the database |
+| Periodic sync            | A running background engine, an `Active` peer with a relationship for the database                                                |
+| Background authorization | The remote database authorizes this instance's device key (directly, by delegation or globally)                                   |
 
-assert!(database.is_shared().await?);
+A peer relationship is recorded by a successful tree sync with that peer, by
+`register_sync_peer`, or by `add_tree_sync`.
+A Pending join records no relationship on either side.
 
-let ticket = database.ticket().await?;
-println!("Send this locator to your peer: {ticket}");
+Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
+
+- `enable_sync()` starts the engine; it sends nothing until a transport is registered.
+- Committed entries are queued for each related peer and sent in batches about every 5 seconds.
+  Queued means not acknowledged; the queue is held in memory.
+- Periodic sync runs every 300 seconds by default, or at the smallest `interval_seconds`
+  among tracked databases (checked once a minute). Each round syncs every `Active` peer's
+  related databases in both directions.
+- Failed sends enter an in-memory retry queue checked every 30 seconds, with exponential backoff
+  from 2 to 64 seconds. A batch is dropped after 10 attempts. After a restart, periodic DAG
+  comparison, not the queue, recovers unsent entries.
+- There is no connection health check or automatic reconnection beyond these rounds.
+
+These timers schedule attempts; they do not guarantee delivery, ordering or latency.
+
+### Sync Settings
+
+`SyncSettings` records one user's preference for a database:
+
+```rust
+# extern crate eidetica;
+# extern crate tokio;
+# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
+# use eidetica::account::types::SyncSettings;
+#
+# #[tokio::main]
+# async fn main() -> eidetica::Result<()> {
+# let backend = Box::new(Sqlite::in_memory().await?);
+# let (instance, _) = Instance::connect_or_create_backend(
+#     backend,
+#     eidetica::NewAccount::passwordless("admin"),
+# ).await?;
+# instance.enable_sync().await?;
+# let admin = instance.login_account("admin", "").await?;
+# admin.admin().await?.create_account(eidetica::NewAccount::passwordless("alice")).await?;
+# let mut user = instance.login_account("alice", "").await?;
+# let key = user.get_default_key()?;
+# let db = user.create_database(Doc::new(), &key).await?;
+# let db_id = db.root_id().clone();
+// Share, queue on every commit, and request a 60s periodic interval
+user.track_database(
+    db_id,
+    &user.get_default_key()?,
+    SyncSettings::on_commit().with_interval(60),
+).await?;
+# Ok(())
+# }
 ```
 
-A successful write acknowledges durable intent, not daemon reconciliation or
-network readiness. If the connection fails while committing, the write may have
-succeeded; reading the user-scoped settings or retrying is safe. A ticket is a
-point-in-time locator and may contain no addresses when the owner is not currently
-advertising one. See [Database Sharing](database_management.md) for settings,
-ticket, and migration details.
+The instance combines all local users' preferences for a database: sync is enabled or
+sync-on-commit is on if any user wants it, and the shortest interval wins.
+Preferences describe intent; they do not register a peer or authorize a key.
 
-A peer who receives the ticket calls `sync.sync_with_ticket(&ticket)` as
-shown in step 3. The ticket identifies the database and address hints; it does
-not grant access, so protected databases still require authorization or the
-bootstrap approval flow.
+### Declarative peer registration
+
+`register_sync_peer` records a peer, its address hints and a relationship for one database,
+then returns a `SyncHandle`. It performs no network exchange; the background engine syncs on its
+next periodic round, signing with the device key. The `auth` field is not stored.
+
+```rust
+# extern crate eidetica;
+# extern crate tokio;
+# use eidetica::sync::{SyncPeerInfo, Address};
+# use eidetica::auth::PublicKey;
+# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
+#
+# #[tokio::main]
+# async fn main() -> eidetica::Result<()> {
+# let backend = Box::new(Sqlite::in_memory().await?);
+# let (instance, mut user) = Instance::create_backend(
+#     backend,
+#     eidetica::NewAccount::passwordless("alice"),
+# ).await?;
+# instance.enable_sync().await?;
+# let default_key = user.get_default_key()?;
+# let db = user.create_database(Doc::new(), &default_key).await?;
+# let tree_id = db.root_id().clone();
+# let sync = instance.sync().expect("Sync enabled");
+# let peer_pubkey = PublicKey::random();
+let handle = sync.register_sync_peer(SyncPeerInfo {
+    peer_pubkey,
+    tree_id,
+    addresses: vec![Address::http("peer.example.com:8080")],
+    auth: None,
+    display_name: Some("Peer Device".to_string()),
+}).await?;
+
+// Status is local: whether this instance holds any entries for the database,
+// and when the engine last completed a round with the peer.
+let status = handle.status().await?;
+assert!(status.has_local_data); // the database was created locally
+assert!(status.last_sync.is_none());
+# Ok(())
+# }
+```
+
+`has_local_data` is not convergence. `SyncHandle::wait_for_initial_sync` polls until any local
+data exists and has no timeout; wrap it in one if the peer may be unreachable.
 
 ## Connection Architecture
 
 The sync system separates **outbound** and **inbound** connection handling:
 
-- **Outbound** (`sync_with_peer()`): Works immediately after `register_transport()`. No server needed.
+- **Outbound** (`sync_with_peer()`, `join`): Works immediately after `register_transport()`. No server needed.
 - **Inbound** (`accept_connections()`): Must be called to accept incoming connections.
 
 ```text
@@ -113,11 +354,8 @@ accept_connections()
     │ - Inbound works
 ```
 
-This separation provides:
-
-- **Security by default**: Nodes don't accept incoming connections unless explicitly enabled
-- **Zero-config outbound**: Applications can sync data immediately without server setup
-- **Flexible deployment**: Support client-only, server-only, or full peer-to-peer modes
+Nodes don't accept incoming connections unless explicitly enabled, and client-only,
+server-only and full peer-to-peer deployments use the same API.
 
 ## Transport Options
 
@@ -125,7 +363,9 @@ Eidetica supports multiple transports simultaneously, allowing peers to be reach
 
 ### HTTP
 
-Simple REST-based sync. Good for development and fixed-IP deployments.
+Simple request/response sync. Good for development, loopback and fixed-address deployments.
+
+<!-- Code block ignored: binds a fixed port; the walkthrough above binds 127.0.0.1:0 and runs -->
 
 ```rust,ignore
 use eidetica::sync::transports::http::HttpTransport;
@@ -134,16 +374,18 @@ sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:8080"))
 sync.accept_connections().await?;
 ```
 
-### Iroh P2P (Recommended)
+### Iroh P2P
 
-QUIC-based with NAT traversal. Works through firewalls.
+QUIC-based transport addressed by endpoint ID, with relay support.
+
+<!-- Code block ignored: default Iroh settings contact public relay and DNS services -->
 
 ```rust,ignore
 use eidetica::sync::transports::iroh::IrohTransport;
 
 sync.register_transport("iroh", IrohTransport::builder()).await?;
 sync.accept_connections().await?;
-let my_address = sync.get_server_address_async().await?;  // Share this with peers
+let my_address = sync.get_server_address_for("iroh").await?;  // Share this with peers
 ```
 
 Eidetica uses iroh's native default features and N0 networking settings, including relay selection and router port mapping.
@@ -151,8 +393,11 @@ Unset relay settings also honor iroh's `IROH_FORCE_STAGING_RELAYS` environment s
 By default, Iroh advertises and resolves addresses on the local network using mDNS, and publishes to and resolves from n0's DNS service (via DNS and HTTPS).
 Known peers can be reached by endpoint ID even when their ticket's direct addresses are missing or stale.
 This address lookup does not discover databases or grant access to them.
+Reachability across NATs and firewalls depends on iroh's relays and hole punching in the actual network; Eidetica's tests do not exercise cross-network traversal.
 
 For same-host or same-LAN sync without public lookup or relay services:
+
+<!-- Code block ignored: transport setup shown in isolation; behavior covered by the Iroh transport tests -->
 
 ```rust,ignore
 use iroh::{RelayMode, endpoint::PortmapperConfig};
@@ -175,146 +420,41 @@ Supply the overrides again when constructing or registering the transport after 
 
 ### Multiple Transports
 
-Enable multiple transports for maximum connectivity:
+Register each transport under its own name; `accept_connections()` starts all of them:
 
-<!-- Code block ignored: Requires network connectivity for transport setup -->
+<!-- Code block ignored: default Iroh settings contact public relay and DNS services -->
 
 ```rust,ignore
 use eidetica::sync::transports::http::HttpTransport;
 use eidetica::sync::transports::iroh::IrohTransport;
 
-// Register both HTTP (for local network) and Iroh (for P2P)
 sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0")).await?;
 sync.register_transport("iroh", IrohTransport::builder()).await?;
-
-// Start servers on all transports
 sync.accept_connections().await?;
 
-// Get all server addresses
-let addresses = sync.get_all_server_addresses_async().await?;
-for (transport_name, addr) in addresses {
-    println!("{}: {}", transport_name, addr);
+for (transport_name, addr) in sync.get_all_server_addresses().await? {
+    println!("{transport_name}: {addr}");
 }
 ```
 
-Requests are automatically routed to the appropriate transport based on address type.
-
-## Declarative Sync API
-
-For persistent sync relationships:
-
-```rust
-# extern crate eidetica;
-# extern crate tokio;
-# use eidetica::sync::{SyncPeerInfo, Address};
-# use eidetica::auth::PublicKey;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
-#
-# #[tokio::main]
-# async fn main() -> eidetica::Result<()> {
-# let backend = Box::new(Sqlite::in_memory().await?);
-# let (instance, _) = Instance::connect_or_create_backend(
-#     backend,
-#     eidetica::NewAccount::passwordless("admin"),
-# ).await?;
-# instance.enable_sync().await?;
-# let admin = instance.login_account("admin", "").await?;
-# admin.admin().await?.create_account(eidetica::NewAccount::passwordless("alice")).await?;
-# let mut user = instance.login_account("alice", "").await?;
-# let default_key = user.get_default_key()?;
-# let db = user.create_database(Doc::new(), &default_key).await?;
-# let tree_id = db.root_id().clone();
-# let sync = instance.sync().expect("Sync enabled");
-# let peer_pubkey = PublicKey::random();
-// Register a peer for automatic background sync
-let handle = sync.register_sync_peer(SyncPeerInfo {
-    peer_pubkey,
-    tree_id,
-    addresses: vec![Address {
-        transport_type: "http".to_string(),
-        address: "http://peer.example.com:8080".to_string(),
-    }],
-    auth: None,
-    display_name: Some("Peer Device".to_string()),
-}).await?;
-# Ok(())
-# }
-```
-
-Background sync happens automatically. Check status with `handle.status()?`.
-
-## Sync Settings
-
-Configure per-database sync behavior:
-
-```rust
-# extern crate eidetica;
-# extern crate tokio;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
-# use eidetica::account::types::SyncSettings;
-#
-# #[tokio::main]
-# async fn main() -> eidetica::Result<()> {
-# let backend = Box::new(Sqlite::in_memory().await?);
-# let (instance, _) = Instance::connect_or_create_backend(
-#     backend,
-#     eidetica::NewAccount::passwordless("admin"),
-# ).await?;
-# instance.enable_sync().await?;
-# let admin = instance.login_account("admin", "").await?;
-# admin.admin().await?.create_account(eidetica::NewAccount::passwordless("alice")).await?;
-# let mut user = instance.login_account("alice", "").await?;
-# let key = user.get_default_key()?;
-# let db = user.create_database(Doc::new(), &key).await?;
-# let db_id = db.root_id().clone();
-// Track this database with sync on every commit + periodic sync every 60s
-user.track_database(
-    db_id,
-    &user.get_default_key()?,
-    SyncSettings::on_commit().with_interval(60),
-).await?;
-# Ok(())
-# }
-```
-
-## Authenticated Bootstrap
-
-For joining databases that require authentication:
-
-```rust,ignore
-use eidetica::{sync::DatabaseTicket, account::types::SyncSettings};
-
-// Request database access through AccountSession API
-user.request_database_access(
-    &sync,
-    &ticket,
-    &key_id,  // Account's key ID from user.add_private_key()
-    eidetica::auth::Permission::Write,
-    SyncSettings::on_commit(),
-    None,
-).await?;
-```
-
-See [Bootstrap Guide](bootstrap.md) for approval workflows.
-
-## Automatic Behavior
-
-Once configured, the sync system handles:
-
-- **Immediate sync** on commit (if `sync_on_commit: true`)
-- **Periodic sync** at configured intervals
-- **Retry** with exponential backoff for failed sends
-- **Bidirectional transfer** in each sync operation
+Requests are routed to the first registered transport that can handle the address type.
+A ticket lists one address per running listener; `sync_with_ticket` and `join` race bounded
+handshakes against those hints and use the first usable route.
 
 ## Troubleshooting
 
-| Issue                     | Solution                                                        |
-| ------------------------- | --------------------------------------------------------------- |
-| "No transport enabled"    | Call `register_transport()` with HTTP or Iroh transport builder |
-| Can't receive connections | Call `accept_connections()` to start servers                    |
-| Sync not happening        | Check peer status, network connectivity                         |
-| Auth failures             | Verify keys are configured, protocol versions match             |
+| Symptom                              | Check                                                                                                            |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `NoTransportForAddress`              | Call `register_transport()` for that address type before sync operations                                         |
+| Peers can't connect to you           | Call `accept_connections()`; the ticket only lists running listeners                                             |
+| `Tree not found` from the peer       | No user on the peer shares that database (`share()` / `SyncSettings::enabled()`)                                 |
+| `BootstrapPending`                   | An administrator must approve; then call `join` again with the same arguments                                    |
+| `BootstrapRejected`                  | The request was rejected; a retry with the same key and permission stays rejected                                |
+| Join works but later sync is refused | The device key is not authorized; sync as the granted user key or authorize the device                           |
+| Commits don't propagate              | Need `sync_on_commit`, a peer relationship and an `Active` peer; see [Ongoing Replication](#ongoing-replication) |
+| Received data not visible            | Entries stay `Unverified` until their pinned `_settings` arrive and verify                                       |
 
 ## Example
 
-See the [Chat Example](https://github.com/arcuru/eidetica/blob/main/examples/chat/README.md) for a complete working application demonstrating multi-transport sync, bootstrap, and real-time updates.
+The [Chat Example](https://github.com/arcuru/eidetica/blob/main/examples/chat/README.md) runs the
+same share, ticket and join sequence between two terminal processes.

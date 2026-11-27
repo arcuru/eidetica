@@ -178,7 +178,10 @@ pub struct SyncPeerInfo {
     pub tree_id: ID,
     /// Initial address hints where the peer might be found
     pub addresses: Vec<Address>,
-    /// Optional authentication parameters for bootstrap
+    /// Optional authentication parameters for bootstrap.
+    ///
+    /// Not stored by [`Sync::register_sync_peer()`]; background rounds sign
+    /// with this instance's device key.
     pub auth: Option<AuthParams>,
     /// Optional display name for the peer
     pub display_name: Option<String>,
@@ -207,10 +210,12 @@ impl SyncHandle {
         self.sync.add_peer_address(&self.peer_pubkey, address).await
     }
 
-    /// Block until initial sync completes (has local data).
+    /// Wait until this instance holds any local data for the tree.
     ///
-    /// This is a convenience method for backwards compatibility.
-    /// The sync happens in the background, this just polls until data arrives.
+    /// Polls [`status()`](Self::status) until `has_local_data` is true. That is
+    /// not convergence with the peer, and it is already true for a locally
+    /// created database. There is no timeout; wrap the call in one if the peer
+    /// may be unreachable or may refuse the device key.
     pub async fn wait_for_initial_sync(&self) -> Result<()> {
         loop {
             let status = self.status().await?;
