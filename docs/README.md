@@ -77,28 +77,28 @@ let (_instance, _) =
 
 ### Illustration Examples
 
-Template for examples that demonstrate concepts but can't be tested due to external requirements:
+Template for examples that demonstrate concepts but can't be tested due to external requirements.
+Name the reason, and point to where the same workflow is executed:
 
-<!-- Code block ignored: Requires network connectivity for peer synchronization -->
+<!-- Code block ignored: Binds a public interface and needs a second host; the loopback two-peer walkthrough in user_guide/synchronization_guide.md runs the same calls -->
 
 ```rust,ignore
-use eidetica::{Instance, backend::database::Sqlite};
+use eidetica::sync::transports::http::HttpTransport;
 
-// Start a sync server
+// Host A: listen on a reachable interface and share a database
 let sync = instance.sync().unwrap();
 sync.register_transport("http", HttpTransport::builder().bind("0.0.0.0:8080")).await?;
 sync.accept_connections().await?;
+database.share().await?;
+let ticket = database.ticket().await?; // eidetica:?db=bafyr4i...&pr=http:192.168.1.1:8080
 
-// Generate a shareable ticket URI for this database
-let ticket = sync.create_ticket(&database.root_id()).await?;
-println!("Share this: {ticket}"); // eidetica:?db=bafyr4i...&pr=http:192.168.1.1:8080
-
-// Connect from another instance using the ticket
-let client_sync = client_instance.sync().unwrap();
-client_sync.sync_with_ticket(&ticket).await?;
-
-// Data automatically synchronizes between peers
+// Host B: the ticket locates the database; host A's auth settings decide access
+let database = user
+    .join(&ticket, &key, Permission::Write(10), SyncSettings::on_commit(), None)
+    .await?; // or SyncError::BootstrapPending until an administrator approves
 ```
+
+Prefer a runnable loopback version (bind `127.0.0.1:0`) when the behavior does not depend on a real network.
 
 ### Guidelines
 
