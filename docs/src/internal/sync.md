@@ -123,7 +123,15 @@ graph LR
     TM --> Iroh[Iroh Transport]
 ```
 
-The Sync module queues operations for a background thread, which uses a `TransportManager` to route requests to the appropriate transport based on address type. Failed sends are retried with exponential backoff.
+`Instance::enable_sync` creates the Sync module and starts its background engine with no transports.
+The Sync module queues operations for that engine, which uses a `TransportManager` to route requests to the appropriate transport based on address type.
+Failed sends are retried from an in-memory queue with exponential backoff (2–64 seconds, 10 attempts).
+Periodic rounds (300 seconds by default, or the smallest tracked `interval_seconds`) sync every `Active` peer's related trees.
+The connection health check is a placeholder.
+
+A process that connects to a service daemon (`Instance::connect`) runs no Sync module of its own;
+the daemon's instance owns transports, queues and rounds, and the client signs only the request proofs it is asked for.
+See [Service](service.md).
 
 ### Multi-Transport Support
 
@@ -132,14 +140,25 @@ The `TransportManager` enables simultaneous use of multiple transports:
 - **Address-based routing**: Each transport declares which addresses it can handle via `can_handle_address()`
 - **First-match routing**: Requests are routed to the first transport that can handle the address
 - **Independent servers**: Each transport runs its own server on different ports/protocols
-- **Unified API**: `accept_connections()` starts all registered transports, `get_all_server_addresses_async()` returns all addresses
+- **Unified API**: `accept_connections()` starts all registered transports, `get_all_server_addresses()` returns all addresses
+
+## Authorization and Relationships
+
+A ticket or address locates a peer; it grants nothing.
+Each tree request carries a signed proof, and the responder authorizes the read against that signing key.
+The background engine signs with the device key, so a database that granted only a user key
+(the usual result of an approved join) refuses background pulls until the device key is authorized
+or a global permission covers it. `sync_tree_with_peer_as` signs with a supplied key instead.
+
+Peer relationships (`relationships/{peer}/{database}` in the sync database) choose which peers receive
+queued commits and periodic rounds. A successful outgoing tree sync, a successful non-HTTP
+incoming tree sync, `register_sync_peer` and `add_tree_sync` record one. Inbound HTTP does not
+register requesting peers, addresses or relationships, and a Pending bootstrap records no relationship.
 
 ## Current Limitations
 
-The sync system is currently simple and 1:1. Each peer connection requires manual setup with explicit peer addresses. Planned improvements include:
-
-- Peer discovery
-- Address sharing and relay coordination
-- Multi-peer sync orchestration
+- Peers are reached at explicit addresses or ticket hints; `discover_peer_trees` returns an empty list.
+- Each peer and tree is synced independently; there is no multi-peer orchestration or relay coordination.
+- Joins and retries are caller-driven; nothing resumes them after restart or approval.
 
 See [Bootstrap System](bootstrap.md) for the key exchange flow when joining a database.
