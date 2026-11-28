@@ -701,6 +701,42 @@ async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
 }
 
 #[tokio::test]
+async fn test_scoped_omitted_settings_is_invalid_even_with_a_missing_parent() {
+    let f = Fixture::new().await;
+    let a = f.first().await;
+    let missing = f.entry(&[f.db.root_id().clone()], "other", &[], 2, None);
+    let parents = [a.id(), missing.id()];
+    let valid = f.entry(&parents, "data", &[a.id()], 3, None);
+    let empty_pin = f.build_entry(&parents, 3, |entry| {
+        entry.set_subtree_parents_mut("data", vec![a.id()]);
+        entry.set_metadata_mut(br#"{"settings_tips":[],"entropy":null}"#.to_vec());
+    });
+    let empty_settings_parents = f.build_entry(&parents, 3, |entry| {
+        let mut delta = Doc::new();
+        delta.set("name", "updated");
+        entry.set_subtree_data_mut("_settings", serde_json::to_vec(&delta).unwrap());
+    });
+    for entry in [&valid, &empty_pin, &empty_settings_parents] {
+        f.instance.backend().put(entry.clone()).await.unwrap();
+    }
+    let valid_cut = Snapshot::from([valid.id()]);
+    let pending = f.db.verify_scoped(&valid_cut, Selection::All).await.unwrap();
+    assert_eq!(pending.outcome, ScopedOutcome::Pending);
+    for entry in [&empty_pin, &empty_settings_parents] {
+        let cut = Snapshot::from([entry.id()]);
+        let report = f.db.verify_scoped(&cut, Selection::All).await.unwrap();
+        assert_eq!(
+            report.entries[&entry.id()].shared,
+            Decision::Invalid(Rejection::HistoricalAuthority)
+        );
+        assert_eq!(report.outcome, ScopedOutcome::InvalidContext);
+    }
+    f.ingest(&missing, VerificationStatus::Verified).await;
+    let settled = f.db.verify_scoped(&valid_cut, Selection::All).await.unwrap();
+    assert_eq!(settled.outcome, ScopedOutcome::FullCutSettled);
+}
+
+#[tokio::test]
 async fn test_scoped_authoring_pins_named_tips_not_other_accepted_branches() {
     let f = Fixture::new().await;
     let tx = f.db.new_transaction().await.unwrap();
