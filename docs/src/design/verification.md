@@ -485,3 +485,41 @@ weaken local validation or silently reinterpret existing statuses.
 - [Synchronization](synchronization.md#verification-on-receipt) — receipt and local verification.
 - [Bootstrap & Access Control](bootstrap.md#verification-of-transferred-entries) — transferred Entries and genesis trust.
 - [Internal authentication](../internal/authentication.md#invariant-to-regression-map) — implementation seams and regression filters.
+
+## Explicit scoped verification of local history
+
+`Database::verify_scoped` evaluates a supplied main-tree cut using whole Entries
+already held by the local engine. The scoped result records shared historical
+authority and Store contributions separately. Shared authority includes causal
+Settings and System edges; an ordinary Store rejection does not erase a signed,
+authorized Settings change or a valid sibling Store contribution. An ordinary
+child that explicitly names a rejected Store parent is rejected in that Store;
+no edge is substituted. Missing evidence is pending, not a rejection.
+
+A `Named` selection checks the union of the named Store-parent closures. It
+makes no discovery claim about independent Store branches at the same main
+cut. `All` inventories the whole supplied main cut and reports rejected
+contributions separately. Within either scope, only accepted children consume
+Store tips. `snapshot_scoped` does not replace a rejected named endpoint with an
+older tip. Typed reads use the same frozen cut and checked System registry, and
+fold accepted Store history in the native Store order without reusing the legacy
+materialization cache. A scoped transaction can author ordinary data at its
+pinned Store endpoints and Settings cut; registry and Settings edits remain on
+their separate transaction paths. A scoped watch delivers an initial report then
+coalesces changes, including evidence transitions at a fixed main cut.
+
+Legacy `verify`, default snapshots, `ReadScope::Verified`, and sync inventory
+continue to describe the whole-Entry Verified prefix. They are not promotion
+channels for scoped facts. Live authority can see locally accepted shared
+Settings, including a mixed revocation absent from the legacy data prefix, at
+each delegation hop. A historical verdict remains distinct from live access.
+The connected service does not expose scoped read or verification operations;
+these methods return `Unsupported` rather than serving a different boundary.
+No wire proof, evidence-only Entry, or sparse transport is added.
+
+The scoped decisions and accepted shared tips persist locally (SQL schema v6,
+InMemory file v5). Migration leaves that plane empty; the legacy labels are
+preserved as legacy, not converted into scoped proof. Rebuild scoped decisions
+at the desired cut, checking any required source authority before retry. A trust
+reset clears scoped proof state and invalidates earlier scoped handles as well as
+legacy trust; immutable Entry bytes and authoritative Store state are retained.

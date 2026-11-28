@@ -120,6 +120,10 @@ pub enum Error {
     #[error(transparent)]
     Transaction(Box<transaction::TransactionError>),
 
+    /// An exact scoped verification or read boundary could not be used.
+    #[error(transparent)]
+    Scoped(#[from] database::scoped::ScopedError),
+
     /// Serving a snapshot-bound State request failed.
     #[error(transparent)]
     State(state::StateError),
@@ -196,6 +200,7 @@ impl Error {
             Error::Store(_) => "store",
             Error::Transaction(_) => "transaction",
             Error::State(_) => "state",
+            Error::Scoped(_) => "database",
             Error::Sync(_) => "sync",
             Error::Entry(_) => "entry",
             Error::Id(_) => "id",

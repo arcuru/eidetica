@@ -3,11 +3,10 @@
 //! This module contains the database schema used by SQL backends.
 //! The schema is designed to be portable between SQLite and Postgres.
 //!
-//! Mainline v0 migrates directly to v5 in one transaction. v2 adds cache
-//! accounting, v3 adds empty local account storage, and v4 reconstructs only
-//! the non-Failed frontier. Version 1 was an unsupported prefix-tracking
-//! candidate and is refused before schema writes. Ordinary v5 opens do not
-//! reconstruct history.
+//! Supported mainline formats migrate directly to v6 in one transaction. v6
+//! adds a separate scoped decision plane without recasting legacy labels.
+//! Version 1 was an unsupported prefix-tracking candidate and is refused
+//! before schema writes. Ordinary v6 opens do not reconstruct history.
 
 use crate::Result;
 use crate::backend::errors::BackendError;
@@ -20,7 +19,7 @@ mod tests;
 /// Internal SQL format revision counter, independent of release versions and
 /// the InMemory persistence counter. Increment for changes requiring migration,
 /// with an explicit forward path from each supported stored format.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub(super) const CREATE_STORE_STATE_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS store_state_namespaces (
@@ -124,6 +123,20 @@ pub const CREATE_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS non_failed_tips (
         tree_id TEXT NOT NULL,
         entry_id TEXT NOT NULL,
+        PRIMARY KEY (tree_id, entry_id)
+    )",
+    // Scoped decisions are separate from the legacy status and frontier.
+    "CREATE TABLE IF NOT EXISTS scoped_generation (
+        singleton BIGINT PRIMARY KEY CHECK (singleton = 1),
+        generation BIGINT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS scoped_decisions (
+        entry_id TEXT PRIMARY KEY NOT NULL REFERENCES entries(id),
+        decision TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS scoped_shared_tips (
+        tree_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL REFERENCES entries(id),
         PRIMARY KEY (tree_id, entry_id)
     )",
     // Instance metadata (singleton row pattern)
@@ -291,8 +304,16 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
             super::verified::repair_in_tx(&mut tx, &crate::entry::ID::parse(&tree)?).await?;
         }
     }
+    if row != Some((SCHEMA_VERSION,)) {
+        sqlx::query("INSERT INTO scoped_generation (singleton, generation) VALUES (1, 0) ON CONFLICT (singleton) DO NOTHING")
+            .execute(&mut *tx)
+            .await
+            .sql_context("Failed to initialize scoped decisions")?;
+    }
     if matches!(row, Some((0 | 2 | 3 | 4,))) {
         super::non_failed::rebuild_all_in_tx(&mut tx).await?;
+    }
+    if matches!(row, Some((0 | 2 | 3 | 4 | 5,))) {
         sqlx::query("UPDATE schema_version SET version = $1")
             .bind(SCHEMA_VERSION)
             .execute(&mut *tx)
@@ -359,6 +380,9 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
         ("local_accounts", &["name", "data"]),
         ("verified_tips", &["tree_id", "entry_id"]),
         ("non_failed_tips", &["tree_id", "entry_id"]),
+        ("scoped_generation", &["singleton", "generation"]),
+        ("scoped_decisions", &["entry_id", "decision"]),
+        ("scoped_shared_tips", &["tree_id", "entry_id"]),
         (
             "store_state_namespaces",
             &[
@@ -391,6 +415,10 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
         // empty does not migrate or delete their legacy keys.
         if (*table == "local_accounts" && version.is_some_and(|v| v < 4))
             || (*table == "non_failed_tips" && version.is_some_and(|v| v < 5))
+            || (matches!(
+                *table,
+                "scoped_generation" | "scoped_decisions" | "scoped_shared_tips"
+            ) && version.is_some_and(|v| v < 6))
         {
             continue;
         }

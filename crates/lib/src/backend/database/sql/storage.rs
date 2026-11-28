@@ -635,6 +635,7 @@ pub async fn reset_local_verification(backend: &SqlxBackend) -> Result<()> {
         .execute(&mut *tx)
         .await
         .sql_context("Failed to clear retained verified frontier")?;
+    super::scoped::invalidate(&mut tx).await?;
     super::non_failed::rebuild_all_in_tx(&mut tx).await?;
     tx.commit()
         .await
@@ -755,6 +756,14 @@ pub async fn get_verification_status(backend: &SqlxBackend, id: &ID) -> Result<V
 /// An entry already held is left untouched (content and status): a re-`put`
 /// never demotes a prior local promotion.
 pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
+    put_with_decision(backend, entry, None).await
+}
+
+pub(super) async fn put_with_decision(
+    backend: &SqlxBackend,
+    entry: Entry,
+    scoped: Option<(i64, crate::database::scoped::ScopedEntry)>,
+) -> Result<()> {
     // Validate entry before storing
     entry.validate()?;
 
@@ -807,6 +816,9 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
     // Put and failure must agree on same-tree child eligibility. In particular,
     // a failure cannot restore a parent tip while insertion consumes it.
     super::verified::lock_tree(backend, &mut tx, &tree_id).await?;
+    if let Some((generation, _)) = scoped.as_ref() {
+        super::scoped::lock_generation(&mut tx, *generation).await?;
+    }
 
     // Check if entry already exists - entries are content-addressable and immutable
     let existing_status: Option<(i64,)> =
@@ -824,6 +836,12 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
         // not demote a prior local `Verified` promotion back to `Unverified`.
         // Status is owned solely by the local validation pass via
         // `update_verification_status`.
+        if let Some((_, decision)) = scoped {
+            super::scoped::write_decisions(&mut tx, &[(id, decision)]).await?;
+            tx.commit()
+                .await
+                .sql_context("Commit scoped decision for existing Entry")?;
+        }
         return Ok(());
     }
 
@@ -891,6 +909,9 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
     // Update tips incrementally
     update_tips_for_entry(backend, &mut tx, &tree_id, &entry).await?;
     super::non_failed::inserted(&mut tx, &tree_id, &entry).await?;
+    if let Some((_, decision)) = scoped {
+        super::scoped::write_decisions(&mut tx, &[(id, decision)]).await?;
+    }
 
     tx.commit()
         .await

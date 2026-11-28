@@ -7,6 +7,7 @@ use eidetica::{
     },
     backend::VerificationStatus,
     crdt::Doc,
+    database::scoped::{Decision, EntryVerification, Rejection, ScopedOutcome, Selection},
     entry::ID,
     store::DocStore,
 };
@@ -45,7 +46,20 @@ impl Fixture {
     ) -> Entry {
         let mut data = Doc::new();
         data.set(format!("entry_{height}"), "present");
-        let entry = Entry::builder(self.db.root_id().clone())
+        self.build_entry(main, height, |builder| {
+            builder.set_subtree_data_mut(store, serde_json::to_vec(&data).unwrap());
+            builder.set_subtree_parents_mut(store, parents.to_vec());
+            builder.set_subtree_height_mut(store, store_height);
+        })
+    }
+
+    fn build_entry(
+        &self,
+        main: &[ID],
+        height: u64,
+        configure: impl FnOnce(&mut eidetica::entry::EntryBuilder),
+    ) -> Entry {
+        let mut builder = Entry::builder(self.db.root_id().clone())
             .set_parents(main.to_vec())
             .set_height(height)
             .set_metadata(
@@ -53,10 +67,9 @@ impl Fixture {
                     "settings_tips": [self.db.root_id()], "entropy": null
                 }))
                 .unwrap(),
-            )
-            .set_subtree_data(store, serde_json::to_vec(&data).unwrap())
-            .set_subtree_parents(store, parents.to_vec())
-            .set_subtree_height(store, store_height)
+            );
+        configure(&mut builder);
+        let entry = builder
             .build()
             .unwrap()
             .with_auth(|auth| auth.key = SigKey::from_pubkey(&self.key.public_key()))
@@ -425,6 +438,12 @@ async fn test_store_verification_branch_survives_reopen() {
             .get("entry_2")
             .await
             .unwrap();
+        let cut = Snapshot::from([c.id()]);
+        let scoped =
+            f.db.verify_scoped(&cut, named("data", c.id()))
+                .await
+                .unwrap();
+        assert_eq!(scoped.entries[&b.id()].stores["data"], Decision::Unchecked);
         let root = f.db.root_id().clone();
         let key = f.key.clone();
         if mode == "memory" {
@@ -464,6 +483,22 @@ async fn test_store_verification_branch_survives_reopen() {
             }
             _ => unreachable!(),
         };
+        // Observe the stored decision before any verifier can regenerate it.
+        assert_eq!(
+            reopened
+                .scoped_decision(&c.id(), scoped.generation)
+                .await
+                .unwrap()
+                .unwrap(),
+            scoped.entries[&c.id()]
+        );
+        assert_eq!(
+            reopened
+                .scoped_shared_snapshot(&root, scoped.generation)
+                .await
+                .unwrap(),
+            cut
+        );
         let instance = Instance::open_backend(reopened).await.unwrap();
         let db = Database::open(&instance, &root)
             .await
@@ -508,4 +543,288 @@ async fn test_store_verification_branch_survives_reopen() {
             eidetica::crdt::doc::Value::Text("present".into())
         );
     }
+}
+
+fn named(name: &str, tip: ID) -> Selection {
+    Selection::Named([(name.into(), Snapshot::from([tip]))].into())
+}
+
+#[tokio::test]
+async fn test_scoped_rejection_does_not_consume_tips_or_poison_other_stores() {
+    let f = Fixture::new().await;
+    let a = f.first().await;
+    let sibling = f.entry(&[f.db.root_id().clone()], "data", &[], 2, None);
+    let wrong = f.entry(&[a.id()], "other", &[], 3, None);
+    let mixed = |id: ID| {
+        f.build_entry(&[wrong.id()], 4, |entry| {
+            entry.set_subtree_parents_mut("data", vec![a.id(), id]);
+            entry.set_subtree_parents_mut("other", vec![wrong.id()]);
+        })
+    };
+    f.ingest(&sibling, VerificationStatus::Verified).await;
+    f.ingest(&wrong, VerificationStatus::Verified).await;
+    let cross = mixed(sibling.id());
+    let wrong_store = mixed(wrong.id());
+    let child = f.entry(&[cross.id()], "data", &[cross.id()], 5, None);
+    for entry in [&cross, &wrong_store, &child] {
+        f.ingest(entry, VerificationStatus::Failed).await;
+    }
+    let cut = Snapshot::from([child.id(), sibling.id(), wrong_store.id()]);
+    let report = f.db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert_eq!(report.outcome, ScopedOutcome::FullCutSettled);
+    assert_eq!(
+        report.entries[&cross.id()].verification(),
+        EntryVerification::PartiallyVerified
+    );
+    assert_eq!(
+        report.entries[&cross.id()].stores["data"],
+        Decision::Invalid(Rejection::OutsideMain(sibling.id()))
+    );
+    assert_eq!(
+        report.entries[&wrong_store.id()].stores["data"],
+        Decision::Invalid(Rejection::StoreParent(wrong.id()))
+    );
+    assert_eq!(
+        report.entries[&child.id()].stores["data"],
+        Decision::Invalid(Rejection::StoreParent(cross.id()))
+    );
+    assert_eq!(
+        report.accepted_tips["data"],
+        Snapshot::from([a.id(), sibling.id()])
+    );
+    assert_eq!(
+        report.accepted_tips["other"],
+        Snapshot::from([cross.id(), wrong_store.id()])
+    );
+    let named_report =
+        f.db.verify_scoped(&cut, named("data", child.id()))
+            .await
+            .unwrap();
+    assert_eq!(named_report.outcome, ScopedOutcome::RejectedEndpoints);
+    assert_eq!(named_report.accepted_tips["data"], Snapshot::from([a.id()]));
+    assert!(
+        f.db.snapshot_scoped(&cut, named("data", child.id()))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.db.verify_scoped(&cut, named("other", cross.id()))
+            .await
+            .unwrap()
+            .outcome,
+        ScopedOutcome::NamedSatisfied
+    );
+    // No side effect promoted either partial Entry into legacy access.
+    assert_eq!(f.status(&cross).await, VerificationStatus::Failed);
+}
+
+#[tokio::test]
+async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
+    let f = Fixture::new().await;
+    let tx = f.db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("data")
+        .await
+        .unwrap()
+        .set("a", "base")
+        .await
+        .unwrap();
+    let a = tx.commit().await.unwrap();
+    let b = f.entry(
+        std::slice::from_ref(&a),
+        "data",
+        std::slice::from_ref(&a),
+        2,
+        None,
+    );
+    let c = f.entry(&[b.id()], "data", &[a], 3, None);
+    let desc = f.entry(&[c.id()], "data", &[b.id()], 4, None);
+    let cut = Snapshot::from([c.id(), desc.id()]);
+    f.ingest(&c, VerificationStatus::Unverified).await;
+    f.ingest(&desc, VerificationStatus::Unverified).await;
+    let pending =
+        f.db.verify_scoped(&cut, named("data", desc.id()))
+            .await
+            .unwrap();
+    assert_eq!(pending.outcome, ScopedOutcome::Pending);
+    assert!(matches!(
+        pending.entries[&desc.id()].stores["data"],
+        Decision::Pending(_)
+    ));
+    f.ingest(&b, VerificationStatus::Verified).await;
+    let named_view =
+        f.db.snapshot_scoped(&cut, named("data", c.id()))
+            .await
+            .unwrap();
+    assert_eq!(
+        named_view.report().entries[&b.id()].stores["data"],
+        Decision::Unchecked
+    );
+    let all_view = f.db.snapshot_scoped(&cut, Selection::All).await.unwrap();
+    assert_eq!(
+        all_view.report().entries[&desc.id()].stores["data"],
+        Decision::Accepted
+    );
+    for (view, sees_b, sees_desc) in [
+        (&named_view, false, false),
+        (&all_view, true, true),
+        (&named_view, false, false),
+    ] {
+        let tx = f.db.transaction_scoped(view).await.unwrap();
+        let store = tx.get_store::<DocStore>("data").await.unwrap();
+        assert_eq!(store.get_string("a").await.unwrap(), "base");
+        assert_eq!(store.get_string("entry_3").await.unwrap(), "present");
+        assert_eq!(store.try_get("entry_2").await.unwrap().is_some(), sees_b);
+        assert_eq!(store.try_get("entry_4").await.unwrap().is_some(), sees_desc);
+        if !sees_b {
+            assert!(tx.get_store::<DocStore>("other").await.is_err());
+        }
+    }
+    // Reset must not leave an old view usable, even though its bytes survive.
+    let engine = f.instance.backend().local_engine().unwrap();
+    engine.reset_local_verification().await.unwrap();
+    assert!(f.db.transaction_scoped(&named_view).await.is_err());
+    assert!(
+        engine
+            .scoped_decision(&c.id(), engine.scoped_generation().await.unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_scoped_authoring_pins_named_tips_not_other_accepted_branches() {
+    let f = Fixture::new().await;
+    let tx = f.db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("data")
+        .await
+        .unwrap()
+        .set("a", "base")
+        .await
+        .unwrap();
+    let a = tx.commit().await.unwrap();
+    let b = f.entry(
+        std::slice::from_ref(&a),
+        "data",
+        std::slice::from_ref(&a),
+        2,
+        None,
+    );
+    let c = f.entry(&[b.id()], "data", &[a], 3, None);
+    f.ingest(&b, VerificationStatus::Verified).await;
+    f.ingest(&c, VerificationStatus::Verified).await;
+    let cut = Snapshot::from([c.id()]);
+    let view =
+        f.db.snapshot_scoped(&cut, named("data", c.id()))
+            .await
+            .unwrap();
+    let tx = f.db.transaction_scoped(&view).await.unwrap();
+    tx.get_store::<DocStore>("data")
+        .await
+        .unwrap()
+        .set("from_scope", "yes")
+        .await
+        .unwrap();
+    // A concurrent main head and independent Store branch must not re-pin that write.
+    let concurrent = f.entry(&[c.id()], "data", &[], 9, None);
+    f.ingest(&concurrent, VerificationStatus::Verified).await;
+    let result = tx.commit().await.unwrap();
+    let entry = f.db.get_entry(&result).await.unwrap();
+    assert_eq!(entry.parents().unwrap(), [c.id()]);
+    assert_eq!(entry.subtree_parents("data").unwrap(), [c.id()]);
+    let engine = f.instance.backend().local_engine().unwrap();
+    assert_eq!(
+        engine
+            .scoped_decision(&result, view.report().generation)
+            .await
+            .unwrap()
+            .unwrap()
+            .verification(),
+        EntryVerification::Verified
+    );
+    assert_eq!(
+        engine.get_verification_status(&result).await.unwrap(),
+        VerificationStatus::Unverified
+    );
+    assert!(
+        !engine
+            .verified_snapshot(f.db.root_id())
+            .await
+            .unwrap()
+            .contains(&result)
+    );
+}
+
+#[tokio::test]
+async fn test_scoped_watch_retries_pending_evidence_at_the_same_main_cut() {
+    use eidetica::database::scoped::WatchTarget;
+    let f = Fixture::new().await;
+    let a = f.first().await;
+    let b = f.entry(&[a.id()], "data", &[a.id()], 2, None);
+    let c = f.entry(&[b.id()], "data", &[b.id()], 3, None);
+    f.ingest(&c, VerificationStatus::Unverified).await;
+    let cut = Snapshot::from([c.id()]);
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let watch =
+        f.db.on_write_scoped(
+            WatchTarget::Fixed(cut.clone()),
+            named("data", c.id()),
+            move |report, read_only| {
+                assert!(read_only.auth_identity().is_none());
+                let send = send.clone();
+                let report = report.clone();
+                let db = read_only.clone();
+                async move {
+                    // This waits on the verification lock; invocation under that
+                    // lock would never reach the assertion in the test.
+                    let fresh = db
+                        .verify_scoped(&report.original, report.selection.clone())
+                        .await?;
+                    send.send((report, fresh.outcome)).unwrap();
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+    assert_eq!(
+        tokio::time::timeout(timeout, receive.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .outcome,
+        ScopedOutcome::Pending
+    );
+    f.ingest(&b, VerificationStatus::Verified).await;
+    let (report, confirmed) = tokio::time::timeout(timeout, receive.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.original, cut);
+    assert_eq!(report.outcome, ScopedOutcome::NamedSatisfied);
+    assert_eq!(confirmed, ScopedOutcome::NamedSatisfied);
+    drop(watch);
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn test_scoped_connected_engine_refuses_instead_of_falling_back() {
+    use crate::helpers::test_instance_with_user_and_key;
+    use eidetica::{Error, database::scoped::ScopedError};
+    if std::env::var("TEST_BACKEND").as_deref() != Ok("service") {
+        return;
+    }
+    let (_instance, mut account, key) = test_instance_with_user_and_key("scoped", None).await;
+    let db = account.create_database(Doc::new(), &key).await.unwrap();
+    let legacy = db.snapshot().await.unwrap();
+    assert!(
+        !legacy.is_empty(),
+        "control: the real legacy service cut is readable"
+    );
+    assert!(matches!(
+        db.verify_scoped(&legacy, Selection::All).await,
+        Err(Error::Scoped(ScopedError::Unsupported))
+    ));
 }

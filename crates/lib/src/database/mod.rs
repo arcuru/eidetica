@@ -33,6 +33,7 @@ use crate::{
     sync::DatabaseTicket,
 };
 
+pub mod scoped;
 #[cfg(test)]
 mod tests;
 mod validation;
@@ -627,9 +628,23 @@ impl Database {
                 }
                 backend.verified_snapshot(self.root_id()).await?
             }
-            None => self.snapshot().await?, // The service returns its Verified frontier.
+            None => self.snapshot().await?, // The service owns live authorization remotely.
         };
-        self.auth_settings_at(&snapshot).await
+        self.live_auth_settings_at(&snapshot).await
+    }
+
+    pub(crate) async fn live_auth_settings_at(&self, legacy: &Snapshot) -> Result<AuthSettings> {
+        let instance = self.instance()?;
+        if let Some(engine) = instance.backend().local_engine() {
+            let (cut, evidence) = scoped::live_boundary(&*engine, self.root_id(), legacy).await?;
+            if evidence.is_some() {
+                use crate::auth::validation::floors::DerivedFloors;
+                DerivedFloors::proof_on_with(&*engine, self.root_id(), &cut, evidence).await?;
+                let entries = engine.get_tree_from_tips(self.root_id(), &cut).await?;
+                return scoped::strict_settings(&entries);
+            }
+        }
+        self.auth_settings_at(legacy).await
     }
 
     pub(crate) async fn auth_settings_at(&self, snapshot: &Snapshot) -> Result<AuthSettings> {
