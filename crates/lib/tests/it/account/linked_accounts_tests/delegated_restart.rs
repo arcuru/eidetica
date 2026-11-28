@@ -65,6 +65,20 @@ async fn exercise_restart(connected: bool) -> Result<()> {
     Box::pin(first.enable_sync()).await?;
     start_sync_server(&first.sync().unwrap()).await;
     let ticket = team.database().share_ticket().await?;
+    owner
+        .track_database(root, &owner_key, SyncSettings::disabled())
+        .await?;
+    owner
+        .track_database(unrelated_id, &owner_key, SyncSettings::disabled())
+        .await?;
+    let sharing = owner.open_database_with_key(root, &owner_key).await?;
+    let group_ticket = sharing.share_ticket().await?;
+    let unrelated_ticket = owner
+        .open_database_with_key(unrelated_id, &owner_key)
+        .await?
+        .share_ticket()
+        .await?;
+    let _initial = write(group.database(), "from sharing installation").await?;
     let dir = tempfile::tempdir()?;
     #[cfg(unix)]
     {
@@ -96,6 +110,12 @@ async fn exercise_restart(connected: bool) -> Result<()> {
                 let key = local
                     .add_private_key(Some("Group installation key"))
                     .await?;
+                assert_ne!(key, owner_key);
+                // The public Identity can be replicated before the new key
+                // becomes a concrete member. Its proof alone is not authority.
+                second.sync().unwrap().sync_with_ticket(&ticket).await?;
+                assert!(second.has_database(team.root_id()).await);
+                assert!(team.keys().await?.get_key_by_pubkey(&key).is_err());
                 let membership = Permission::Write(5);
                 assert!(matches!(
                     Box::pin(local.register_identity(
@@ -133,13 +153,44 @@ async fn exercise_restart(connected: bool) -> Result<()> {
                 };
                 assert!(!second.has_database(root).await);
 
-                // Stage verified local replicas as a fixture. This test exercises
-                // reopening, not P2P disclosure of either private Account.
-                transfer_verified(&first, &second, root).await?;
-                transfer_verified(&first, &second, unrelated_id).await?;
+                assert!(member.fetch_account(&unrelated_ticket).await.is_err());
+                assert!(!second.has_database(unrelated_id).await);
+                sharing.stop_sharing().await?;
+                assert!(member.fetch_account(&group_ticket).await.is_err());
+                assert!(!second.has_database(root).await);
+                sharing.share().await?;
+                let fetched = member.fetch_account(&group_ticket).await?;
+                assert_eq!(fetched.id(), root);
+                assert_eq!(fetched.get_name().await?, "Group");
+                assert_eq!(
+                    fetched.database().snapshot().await?,
+                    group.database().snapshot().await?
+                );
+                assert!(second.has_database(root).await);
+                assert!(!second.has_database(unrelated_id).await);
+                let first_sync = first.sync().unwrap();
+                let second_sync = second.sync().unwrap();
+                assert!(first_sync.get_tree_peers(root).await?.is_empty());
+                assert!(second_sync.get_tree_peers(root).await?.is_empty());
+                assert!(
+                    owner
+                        .pending_access_requests(root, &owner_key)
+                        .await?
+                        .is_empty()
+                );
+                assert!(
+                    owner
+                        .pending_access_requests(unrelated_id, &owner_key)
+                        .await?
+                        .is_empty()
+                );
                 assert!(local.key_mapping(&key, root)?.is_none());
-                let path = member.delegation_key().await?;
-                assert_eq!(member.open_account(root).await?.id(), root);
+                let path = fetched
+                    .database()
+                    .auth_identity()
+                    .expect("explicit Identity path")
+                    .clone();
+                assert_eq!(path, member.delegation_key().await?);
                 local.map_key(&key, root, path.clone()).await?;
                 local.logout()?;
                 Ok((key, path))
@@ -153,12 +204,19 @@ async fn exercise_restart(connected: bool) -> Result<()> {
     };
 
     let second = Instance::open_backend(Box::new(Sqlite::open(&db_path).await?)).await?;
+    Box::pin(second.enable_sync()).await?;
+    second
+        .sync()
+        .unwrap()
+        .register_transport("http", HttpTransport::builder())
+        .await?;
     with_client(
         &second,
         connected.then_some(socket_after.as_path()),
         async |client, url| {
             let local = client.login_account("recipient", password).await?;
             assert_ne!(local.account().id(), root);
+            let member = local.activate_identity("team").await?;
             let path = local.key_mapping(&key, root)?.expect("saved path");
             assert_eq!(path, exact_path);
             let signer = AccountSigner::new(
@@ -209,6 +267,25 @@ async fn exercise_restart(connected: bool) -> Result<()> {
             reopened.logout()?;
 
             team.revoke_key(&key).await?;
+            // B has not replicated the removal yet. A knows it and refuses a
+            // fresh pull even though the target Account's Auth is unchanged.
+            assert!(member.fetch_account(&group_ticket).await.is_err());
+            assert_eq!(
+                group
+                    .database()
+                    .get_settings()
+                    .await?
+                    .auth_snapshot()
+                    .await?
+                    .as_doc(),
+                original_auth.as_doc()
+            );
+            assert!(
+                owner
+                    .pending_access_requests(root, &owner_key)
+                    .await?
+                    .is_empty()
+            );
             transfer_verified(&first, &second, team.root_id()).await?;
             let access = match &url {
                 Some(url) => signer.connect(url).await?,

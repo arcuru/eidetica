@@ -984,6 +984,11 @@ impl BackendImpl for InMemory {
             .unwrap_or(Snapshot::EMPTY))
     }
 
+    async fn verified_pull_frontiers(&self, trees: [&ID; 3]) -> Result<[Snapshot; 3]> {
+        let inner = self.inner.read().unwrap();
+        Ok(trees.map(|tree| storage::verified_snapshot(&inner, tree)))
+    }
+
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
         #[cfg(test)]
         self.record_read(ReadEvent::General("verified_snapshot"));

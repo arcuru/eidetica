@@ -82,7 +82,7 @@ pub(crate) struct SpentRequestNonces {
 }
 
 impl SpentRequestNonces {
-    fn consume(&self, instance: &Instance, auth: &SyncRequestAuth) -> Result<()> {
+    pub(super) fn consume(&self, instance: &Instance, auth: &SyncRequestAuth) -> Result<()> {
         let mut spent = self
             .timestamps
             .lock()
@@ -108,7 +108,7 @@ impl SpentRequestNonces {
 /// Default implementation of SyncHandler with database backend access.
 pub struct SyncHandlerImpl {
     instance: WeakInstance,
-    sync_tree_id: ID,
+    pub(super) sync_tree_id: ID,
 }
 
 impl SyncHandlerImpl {
@@ -389,7 +389,7 @@ impl SyncHandlerImpl {
     ///
     /// # Returns
     /// A Database instance for the sync tree with device key authentication.
-    async fn get_sync_tree(&self) -> Result<Database> {
+    pub(super) async fn get_sync_tree(&self) -> Result<Database> {
         // Load sync tree with the device key
         let instance = self.instance()?;
         let signing_key = instance.signing_key()?.clone();
@@ -542,6 +542,10 @@ impl SyncHandler for SyncHandlerImpl {
             SyncRequest::SyncTree(sync_req) => {
                 debug!(tree_id = %sync_req.tree_id, tips_count = sync_req.our_tips.len(), "Received sync tree request");
                 self.handle_sync_tree(sync_req, context).await
+            }
+            SyncRequest::DelegatedPullProbeV1(challenge) => self.delegated_pull_probe(challenge),
+            SyncRequest::DelegatedPullV1(pull) => {
+                self.serve_delegated_pull(pull, async || {}).await
             }
             SyncRequest::SendEntries(entries) => {
                 // Process and store the received entries

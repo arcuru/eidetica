@@ -62,6 +62,7 @@ enum AuthorityState<'a, 'b> {
     CommittedPointers,
     CurrentAccepted,
     CurrentIndexed(&'a mut StoreTipObservation<'b>),
+    AcceptedSingleHop(&'a Snapshot),
 }
 
 /// Delegation resolver for handling complex delegation paths
@@ -149,6 +150,26 @@ impl DelegationResolver {
             auth_settings,
             observation.instance(),
             AuthorityState::CurrentIndexed(observation),
+        )
+        .await
+    }
+
+    /// Live rules at an Identity frontier selected by the caller's coherent
+    /// backend read. The caller must recheck that frontier before disclosure.
+    pub(crate) async fn resolve_live_single_hop_at(
+        &mut self,
+        step: &DelegationStep,
+        snapshot: &Snapshot,
+        hint: &KeyHint,
+        auth: &AuthSettings,
+        instance: &Instance,
+    ) -> Result<Vec<ResolvedAuth>> {
+        self.resolve_delegation_path_inner(
+            std::slice::from_ref(step),
+            hint,
+            auth,
+            instance,
+            AuthorityState::AcceptedSingleHop(snapshot),
         )
         .await
     }
@@ -274,6 +295,7 @@ impl DelegationResolver {
             let snapshot = match &authority {
                 AuthorityState::ClaimedSnapshot(_) => Snapshot::from(&step.tips),
                 AuthorityState::CommittedPointers => floor.clone(),
+                AuthorityState::AcceptedSingleHop(snapshot) => (*snapshot).clone(),
                 AuthorityState::CurrentAccepted => {
                     current_backend.verified_snapshot(&root_id).await?
                 }

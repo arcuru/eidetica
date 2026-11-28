@@ -52,6 +52,14 @@ The same protocol handles both cases:
 - **Empty tips** (new database): Peer sends complete Tree from root
 - **Has tips** (existing database): Peer sends only missing entries
 
+### Foreground delegated Account pull
+
+`Identity::fetch_account` uses a separate opt-in v1 peer exchange, not the ordinary handshake or `SyncTree`. The route probe proves that the answering peer supports v1 without listing roots or recording peer state. The request signs the Read-only mode, peer key, target root, one Identity root, bounded proof hints, timestamp and single-use nonce. Unknown operations and unexpected responses fail without falling back to ordinary bootstrap or creating a pending request.
+
+The serving peer captures the retained Verified Account, Identity and local sync-policy frontiers together. It checks the exact declaration at the Account cut, the committed locally Verified Identity floor, and the active concrete member and effective bounds at the captured current Identity cut. Caller tips must refer to verified ancestry of that Identity; they never select the authority cut. It assembles only the Account cut's complete, parent-first Verified closure, bounded to one transport response. Before handing any success payload to the transport, it compares all three canonical tip sets in one backend observation. Missing proof, an incomplete closure, a changed cut, or lack of a coherent backend read refuses the whole response.
+
+That observation is the authorization point, not completion of socket I/O. A removal already reflected there prevents release, while a later change does not recall a committed response. Equal tips do not detect an intervening change that returned to the same cut. This is neither globally fresh revocation nor authorization to request a historical cut or fetch Identity dependency history. The recipient validates the supplied closure and uses the existing Entry verification path; the exchange never sends entries back or registers a tree for replication.
+
 ## Transport Options
 
 - **HTTP**: REST API for server-based sync

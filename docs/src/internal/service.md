@@ -221,6 +221,8 @@ The top-level request enum is intentionally flat, keeping the pre-auth surface v
 | `SessionKeyRegister { pubkey, signature }`                | Post-auth — return the signed challenge; on success `pubkey` joins the connection's session keyset          |
 | `TicketBootstrapPrepare { ticket }`                       | Post-auth — select a ticket route; see [Ticket Bootstrap](#ticket-bootstrap)                                |
 | `TicketBootstrap(Box<TicketBootstrapRequest>)`            | Post-auth — send a client-signed bootstrap request through the daemon's sync engine                         |
+| `DelegatedPullPrepareV1 { ticket }`                       | Post-auth — probe a [delegated pull](sync.md#foreground-delegated-account-pull) route                       |
+| `DelegatedPullV1(Box<DelegatedPullRequest>)`              | Post-auth — relay the caller's v1 Read proof and verify the returned closure                                |
 | `RegisterLocalAccount { login_id, account_info }`         | Post-auth — native login registration, gated by instance-admin on `_users` Auth                             |
 | `ListLocalAccounts`                                       | Post-auth — instance-admin-gated login names, no credentials                                                |
 | `LocalAccountState { login_id }`                          | Post-auth — read only the exact authenticated login's native record                                         |
@@ -292,6 +294,7 @@ Published views and private builds use opaque random tokens stored only in the c
 | `SessionKeyChallenge { challenge }`                           | Challenge bytes the client signs to register an additional key      |
 | `TicketBootstrapRoute { address, peer, tips }`                | Selected route, answering peer, and empty tips                      |
 | `TicketBootstrapOutcome(TicketBootstrapOutcome)`              | `Complete`, `Pending { .. }`, or `Rejected { .. }`                  |
+| `DelegatedPullRouteV1 { address, peer }`                      | Selected peer-authenticated v1 route                                |
 | `LocalAccounts(Vec<String>)`                                  | Installation-local login names                                      |
 | `LocalAccountState(Option<Vec<u8>>)`                          | Exact native account-state bytes, scoped to the authenticated login |
 | `LocalAccountStateExchanged(bool)`                            | Whether observed-byte replacement succeeded                         |
@@ -327,6 +330,10 @@ Continuing replication is the daemon's, and its sync requests are signed with th
 A database that grants only the joining user key, with no global grant, therefore needs separate device-key authorization for later pulls.
 `join` does not enroll a device or promise ongoing private background authority.
 The wildcard-authorized replication test covers global access, not private device enrollment.
+
+### Delegated Account pull
+
+`Identity::fetch_account` uses `DelegatedPullPrepareV1` and `DelegatedPullV1` instead of `TicketBootstrap`. The former returns a v1-proven peer and address. The latter takes the peer-bound Read proof, not a private key. The daemon requires that exact key to be proven in the session, verifies the signed path and answering peer, and requires the local verified Identity proof; a held target also needs live Read on that same path. The daemon returns `Ok` after a complete verified import and local authority check, not the entries or a pending approval. Neither side adds a grant or enables background sync. A client or daemon without v1 support fails rather than using `TicketBootstrap` as a fallback.
 
 ## Session Keyset
 

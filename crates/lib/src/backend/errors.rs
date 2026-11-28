@@ -43,6 +43,10 @@ pub enum BackendError {
     #[error("Atomic verification repair is not supported by this backend")]
     VerificationRepairUnsupported,
 
+    /// This backend cannot observe multiple Verified frontiers atomically.
+    #[error("Coherent Verified frontier reads are not supported by this backend")]
+    CoherentFrontiersUnsupported,
+
     /// A staging token does not identify a private unpublished build.
     #[error("Invalid or expired Store-state staging token")]
     InvalidStoreStateStagingToken,
