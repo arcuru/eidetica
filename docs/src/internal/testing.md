@@ -89,6 +89,12 @@ latency separately when explicitly run with `SHISTORY_BASELINE_BIN`.
 
 ## Local-network Iroh sync
 
+For direct-address fixtures, enable Eidetica's `testing` feature in your dev-dependencies and register `IrohTransport::builder().loopback_for_tests(port)` on each peer.
+The method is not available in ordinary builds.
+It binds only `127.0.0.1`, disables relays, address lookup, port mapping and network probes, and advertises a complete Iroh ticket.
+Use `0` for a single lifetime, or resupply the same nonzero UDP port with the same named registration and persisted backend to reuse the ticket after restart.
+The port is not persisted, and an occupied port fails startup rather than silently selecting another one.
+
 `test_iroh_mdns_same_host_sync` bootstraps a signed database between two Instances using an endpoint-ID-only ticket, with relays and public address lookup disabled.
 It requires multicast, so the sandboxed backend matrix skips it; `nix build .#integration.mdns` runs it explicitly in a LAN-only NixOS VM with no public DNS.
 The VM test is part of `just nix full`.

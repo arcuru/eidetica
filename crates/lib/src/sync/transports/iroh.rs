@@ -3,16 +3,20 @@
 //! This module provides peer-to-peer sync communication using
 //! Iroh's QUIC-based networking with hole punching and relay servers.
 
+#[cfg(any(test, feature = "testing"))]
+use std::net::{Ipv4Addr, SocketAddr};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::timeout};
 
 use async_trait::async_trait;
 use iroh::{
-    Endpoint, RelayMode, SecretKey,
+    Endpoint, EndpointAddr, RelayMode, SecretKey,
     endpoint::{
         Builder as EndpointBuilder, Connection, PortmapperConfig, RecvStream, SendStream, presets,
     },
 };
+#[cfg(any(test, feature = "testing"))]
+use iroh::{NetReportConfig, TransportAddr, endpoint::BindOpts};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 use serde::{Deserialize, Serialize};
@@ -219,6 +223,8 @@ pub struct IrohTransportBuilder {
     portmapper_config: Option<PortmapperConfig>,
     mdns: bool,
     n0_dns: bool,
+    #[cfg(any(test, feature = "testing"))]
+    loopback_test_port: Option<u16>,
 }
 
 impl IrohTransportBuilder {
@@ -238,6 +244,8 @@ impl IrohTransportBuilder {
             portmapper_config: None,
             mdns: true,
             n0_dns: true,
+            #[cfg(any(test, feature = "testing"))]
+            loopback_test_port: None,
         }
     }
 
@@ -315,6 +323,21 @@ impl IrohTransportBuilder {
         self
     }
 
+    /// Bind only `127.0.0.1:port` for direct-address tests, with no fallback.
+    ///
+    /// Disables relays, all address lookup, router port mapping, and network probes
+    /// regardless of other networking options. Use the advertised ticket to dial.
+    /// A port of `0` advertises the port assigned by the OS. For stable tickets
+    /// across restarts, keep the same identity and resupply the same nonzero port:
+    /// this setting is not persisted.
+    ///
+    /// Available with the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn loopback_for_tests(mut self, port: u16) -> Self {
+        self.loopback_test_port = Some(port);
+        self
+    }
+
     /// Set the secret key for persistent node identity.
     ///
     /// When a secret key is provided, the node will have the same
@@ -362,6 +385,8 @@ impl IrohTransportBuilder {
                 portmapper_config: self.portmapper_config,
                 mdns: self.mdns,
                 n0_dns: self.n0_dns,
+                #[cfg(any(test, feature = "testing"))]
+                loopback_test_port: self.loopback_test_port,
             },
         })
     }
@@ -420,19 +445,7 @@ impl TransportBuilder for IrohTransportBuilder {
             }
         };
 
-        let transport = IrohTransport {
-            endpoint: Arc::new(Mutex::new(None)),
-            server_state: ServerState::new(),
-            runtime_config: IrohRuntimeConfig {
-                relay_mode: self.relay_mode,
-                secret_key: Some(secret_key),
-                portmapper_config: self.portmapper_config,
-                mdns: self.mdns,
-                n0_dns: self.n0_dns,
-            },
-        };
-
-        Ok((transport, updated))
+        Ok((self.secret_key(secret_key).build()?, updated))
     }
 }
 
@@ -449,6 +462,8 @@ struct IrohRuntimeConfig {
     portmapper_config: Option<PortmapperConfig>,
     mdns: bool,
     n0_dns: bool,
+    #[cfg(any(test, feature = "testing"))]
+    loopback_test_port: Option<u16>,
 }
 
 /// Iroh transport implementation using QUIC peer-to-peer networking.
@@ -551,24 +566,44 @@ impl IrohTransport {
     }
 
     /// Configure the endpoint without binding sockets or starting discovery.
-    fn endpoint_builder(&self) -> EndpointBuilder {
-        let mut builder = Endpoint::builder(presets::N0).alpns(vec![SYNC_ALPN.to_vec()]);
+    fn endpoint_builder(&self) -> Result<EndpointBuilder> {
+        let production_builder = || {
+            let mut builder = Endpoint::builder(presets::N0);
+            if let Some(relay_mode) = &self.runtime_config.relay_mode {
+                builder = builder.relay_mode(relay_mode.clone());
+            }
+            if let Some(config) = &self.runtime_config.portmapper_config {
+                builder = builder.portmapper_config(config.clone());
+            }
+            if !self.runtime_config.n0_dns {
+                builder = builder.clear_address_lookup();
+            }
+            builder
+        };
+        #[cfg(any(test, feature = "testing"))]
+        let mut builder = if let Some(port) = self.runtime_config.loopback_test_port {
+            // Minimal installs crypto but no relays or lookup. Clear both wildcard
+            // sockets and give the required loopback bind no non-loopback default route.
+            Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .portmapper_config(PortmapperConfig::Disabled)
+                .net_report_config(NetReportConfig::minimal())
+                .bind_addr_with_opts(
+                    (Ipv4Addr::LOCALHOST, port),
+                    BindOpts::default().set_prefix_len(8),
+                )
+                .map_err(|e| SyncError::TransportInit(format!("Invalid Iroh loopback bind: {e}")))?
+        } else {
+            production_builder()
+        };
+        #[cfg(not(any(test, feature = "testing")))]
+        let mut builder = production_builder();
 
-        if let Some(relay_mode) = &self.runtime_config.relay_mode {
-            builder = builder.relay_mode(relay_mode.clone());
-        }
         if let Some(secret_key) = &self.runtime_config.secret_key {
             builder = builder.secret_key(secret_key.clone());
         }
-        if let Some(config) = &self.runtime_config.portmapper_config {
-            builder = builder.portmapper_config(config.clone());
-        }
 
-        if !self.runtime_config.n0_dns {
-            builder = builder.clear_address_lookup();
-        }
-
-        builder
+        Ok(builder.alpns(vec![SYNC_ALPN.to_vec()]))
     }
 
     /// Initialize the Iroh endpoint if not already done.
@@ -576,11 +611,29 @@ impl IrohTransport {
         let mut endpoint_lock = self.endpoint.lock().await;
 
         if endpoint_lock.is_none() {
-            let endpoint = self.endpoint_builder().bind().await.map_err(|e| {
+            let endpoint = self.endpoint_builder()?.bind().await.map_err(|e| {
                 SyncError::TransportInit(format!("Failed to create Iroh endpoint: {e}"))
             })?;
 
-            if self.runtime_config.mdns {
+            let mdns = self.runtime_config.mdns;
+            #[cfg(any(test, feature = "testing"))]
+            let mdns = if let Some(port) = self.runtime_config.loopback_test_port {
+                let bound = endpoint.bound_sockets();
+                if !matches!(bound.as_slice(), [SocketAddr::V4(addr)]
+                    if *addr.ip() == Ipv4Addr::LOCALHOST
+                        && addr.port() != 0 && (port == 0 || port == addr.port()))
+                {
+                    endpoint.close().await;
+                    return Err(SyncError::TransportInit(format!(
+                        "Expected one Iroh loopback socket on 127.0.0.1:{port}, bound {bound:?}"
+                    ))
+                    .into());
+                }
+                false
+            } else {
+                mdns
+            };
+            if mdns {
                 // Multicast can be unavailable in sandboxes and restricted networks.
                 // Register after binding to use the actual identity without changing N0 defaults.
                 match MdnsAddressLookup::builder().build(endpoint.id()) {
@@ -596,6 +649,19 @@ impl IrohTransport {
         }
 
         Ok(endpoint_lock.as_ref().unwrap().clone())
+    }
+
+    fn advertised_endpoint_addr(&self, endpoint: &Endpoint) -> EndpointAddr {
+        #[cfg(any(test, feature = "testing"))]
+        if self.runtime_config.loopback_test_port.is_some() {
+            // The bound socket is ready even before Iroh's address watcher reports it.
+            return EndpointAddr::from_parts(
+                endpoint.id(),
+                endpoint.bound_sockets().into_iter().map(TransportAddr::Ip),
+            );
+        }
+        // Don't wait for online(): relays connect asynchronously.
+        endpoint.addr()
     }
 
     /// Start the server request handling loop.
@@ -736,14 +802,8 @@ impl SyncTransport for IrohTransport {
     async fn start_server(&self, handler: Arc<dyn SyncHandler>) -> Result<()> {
         let start = self.server_state.begin_start("iroh-endpoint")?;
 
-        // Ensure we have an endpoint and get EndpointAddr with direct addresses
         let endpoint = self.ensure_endpoint().await?;
-        let endpoint_clone = endpoint.clone();
-
-        // Get the EndpointAddr with direct addresses
-        // Note: We don't wait for online() - direct addresses are available immediately
-        // after bind(), and relay connections happen asynchronously in the background.
-        let endpoint_addr = endpoint.addr();
+        let endpoint_addr = self.advertised_endpoint_addr(&endpoint);
         let endpoint_addr_str = EndpointTicket::new(endpoint_addr).encode_string();
 
         // Create server coordination channels
@@ -751,7 +811,7 @@ impl SyncTransport for IrohTransport {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
         // Start server loop
-        self.start_server_loop(endpoint_clone, ready_tx, shutdown_rx, handler)
+        self.start_server_loop(endpoint, ready_tx, shutdown_rx, handler)
             .await?;
 
         // Wait for server to be ready using shared utility
@@ -867,12 +927,11 @@ impl SyncTransport for IrohTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroh::{EndpointAddr, TransportAddr};
 
     // Iroh exposes these settings through Builder's Debug, but has no getters.
     // Inspect only configuration markers, without binding or printing key material.
     fn assert_endpoint_portmapper(transport: &IrohTransport, expected: PortmapperConfig) {
-        let config = format!("{:?}", transport.endpoint_builder());
+        let config = format!("{:?}", transport.endpoint_builder().unwrap());
         assert!(config.contains(&format!("portmapper_config: {expected:?}")));
         assert!(config.contains(&format!("alpn_protocols: {:?}", vec![SYNC_ALPN.to_vec()])));
     }
@@ -894,8 +953,9 @@ mod tests {
             assert!(transport.runtime_config.relay_mode.is_none());
             assert!(transport.runtime_config.mdns);
             assert!(transport.runtime_config.n0_dns);
+            assert!(transport.runtime_config.loopback_test_port.is_none());
             assert_endpoint_portmapper(&transport, PortmapperConfig::default());
-            let config = format!("{:?}", transport.endpoint_builder());
+            let config = format!("{:?}", transport.endpoint_builder().unwrap());
             let default_relays = iroh::endpoint::default_relay_mode().relay_map();
             assert!(config.contains(&format!("relay_map: {default_relays:?}")));
         }
@@ -959,7 +1019,7 @@ mod tests {
                 transport.runtime_config.relay_mode,
                 Some(RelayMode::Disabled)
             ));
-            let config = format!("{:?}", transport.endpoint_builder());
+            let config = format!("{:?}", transport.endpoint_builder().unwrap());
             assert!(
                 !config.contains("Relay {"),
                 "explicit disabled relay reaches endpoint setup"
@@ -1009,6 +1069,38 @@ mod tests {
                 endpoint.close().await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_iroh_loopback_required_bind_and_networking() {
+        let occupied = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let requested = occupied.local_addr().unwrap();
+        let transport = IrohTransport::builder()
+            .loopback_for_tests(requested.port())
+            .relay_mode(RelayMode::Default)
+            .portmapper_config(PortmapperConfig::default())
+            .mdns(true)
+            .n0_dns(true)
+            .build()
+            .unwrap();
+
+        assert_endpoint_portmapper(&transport, PortmapperConfig::Disabled);
+        // Check configuration as well as runtime state: no home relay yet does
+        // not on its own prove no relay is configured.
+        let config = format!("{:?}", transport.endpoint_builder().unwrap());
+        assert!(!config.contains("Relay {"));
+        assert!(config.contains("https_probes: false"));
+        assert!(config.contains("captive_portal_check: false"));
+
+        assert!(matches!(transport.ensure_endpoint().await,
+            Err(crate::Error::Sync(error)) if matches!(*error, SyncError::TransportInit(_))));
+        drop(occupied);
+
+        let endpoint = transport.ensure_endpoint().await.unwrap();
+        assert_eq!(endpoint.bound_sockets(), [requested]);
+        assert!(endpoint.address_lookup().unwrap().is_empty());
+        assert_eq!(endpoint.addr().relay_urls().count(), 0);
+        endpoint.close().await;
     }
 
     /// Round-trip: EndpointAddr → EndpointTicket string → EndpointAddr
