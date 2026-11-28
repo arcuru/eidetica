@@ -378,6 +378,12 @@ impl BackendImpl for SplitBackend {
         self.primary.scoped_shared_snapshot(tree, generation).await
     }
 
+    async fn scoped_required_snapshot(&self, tree: &ID, generation: i64) -> Result<Snapshot> {
+        self.primary
+            .scoped_required_snapshot(tree, generation)
+            .await
+    }
+
     async fn scoped_decision(&self, id: &ID, generation: i64) -> Result<Option<ScopedEntry>> {
         self.primary.scoped_decision(id, generation).await
     }

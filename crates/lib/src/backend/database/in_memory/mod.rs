@@ -78,6 +78,7 @@ pub(crate) struct InMemoryInner {
     pub(crate) scoped: HashMap<ID, ScopedEntry>,
     pub(crate) scoped_generation: i64,
     pub(crate) scoped_tips: HashMap<ID, HashSet<ID>>,
+    pub(crate) scoped_required: HashMap<ID, HashSet<ID>>,
     /// Instance metadata containing device public key and system database IDs.
     ///
     /// When `None`, the backend is uninitialized. When `Some`, contains the
@@ -101,6 +102,14 @@ pub(crate) struct InMemoryInner {
 }
 
 impl InMemoryInner {
+    fn invalidate_scoped(&mut self) {
+        for (tree, tips) in self.scoped_tips.drain() {
+            self.scoped_required.entry(tree).or_default().extend(tips);
+        }
+        self.scoped.clear();
+        self.scoped_generation += 1;
+    }
+
     fn publish_scoped(&mut self, id: &ID, decision: ScopedEntry) -> Result<()> {
         let eligible = decision.shared == Decision::Accepted
             && self
@@ -333,6 +342,7 @@ impl InMemory {
                 scoped: HashMap::new(),
                 scoped_generation: 0,
                 scoped_tips: HashMap::new(),
+                scoped_required: HashMap::new(),
                 instance_metadata: None,
                 instance_secrets: None,
                 local_accounts: BTreeMap::new(),
@@ -901,6 +911,22 @@ impl BackendImpl for InMemory {
         ))
     }
 
+    async fn scoped_required_snapshot(&self, tree: &ID, generation: i64) -> Result<Snapshot> {
+        let inner = self.inner.read().unwrap();
+        if generation != inner.scoped_generation {
+            return Err(ScopedError::StaleView.into());
+        }
+        Ok(Snapshot::new(
+            inner
+                .scoped_required
+                .get(tree)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+        ))
+    }
+
     async fn scoped_decision(&self, id: &ID, generation: i64) -> Result<Option<ScopedEntry>> {
         let inner = self.inner.read().unwrap();
         if generation != inner.scoped_generation {
@@ -957,9 +983,7 @@ impl BackendImpl for InMemory {
         // reset atomically, so no reader observes a stale retained frontier.
         inner.verified.clear();
         inner.verified_index_parents.clear();
-        inner.scoped.clear();
-        inner.scoped_tips.clear();
-        inner.scoped_generation += 1;
+        inner.invalidate_scoped();
         inner.non_failed = non_failed;
         // The ordinary clear unlinks a generation for active readers. A reset
         // instead requires exclusive offline ownership and drops all disposable
@@ -1078,9 +1102,7 @@ impl BackendImpl for InMemory {
             && verification_status != VerificationStatus::Verified;
         storage::update_verification_status(&mut inner, id, verification_status)?;
         if demoted {
-            inner.scoped.clear();
-            inner.scoped_tips.clear();
-            inner.scoped_generation += 1;
+            inner.invalidate_scoped();
         }
         Ok(())
     }
@@ -1164,9 +1186,7 @@ impl BackendImpl for InMemory {
         let mut inner = self.inner.write().unwrap();
         let result = storage::repair_verification(&mut inner, tree)?;
         if result.demoted > 0 {
-            inner.scoped.clear();
-            inner.scoped_tips.clear();
-            inner.scoped_generation += 1;
+            inner.invalidate_scoped();
         }
         Ok(result)
     }
