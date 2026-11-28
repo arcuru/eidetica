@@ -3,11 +3,11 @@
 //! This module contains the database schema used by SQL backends.
 //! The schema is designed to be portable between SQLite and Postgres.
 //!
-//! Mainline v0 migrates directly to v9 in one transaction. v6 rebuilds raw
-//! tips from the existing tree and Store edges; v7 backfills verified INDEX
-//! ancestry; v9 backfills the verified Store frontier. Versions 1 and 8 were
-//! unsupported drafts and are refused before schema writes. Ordinary opens do
-//! not reconstruct history.
+//! Mainline formats migrate directly to v10 in one transaction. v6 rebuilds raw
+//! tips, v7 backfills verified INDEX ancestry, v9 backfills the verified Store
+//! frontier and v10 adds scoped decisions. Versions 1 and 8 were unsupported
+//! drafts and are refused before schema writes. Ordinary opens do not
+//! reconstruct history.
 
 use crate::Result;
 use crate::backend::errors::BackendError;
@@ -21,7 +21,7 @@ mod tests;
 /// Internal SQL format revision counter, independent of release versions and
 /// the InMemory persistence counter. Increment for changes requiring migration,
 /// with an explicit forward path from each supported stored format.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 pub(super) const CREATE_STORE_STATE_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS store_state_namespaces (
@@ -140,6 +140,20 @@ pub const CREATE_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS non_failed_tips (
         tree_id TEXT NOT NULL,
         entry_id TEXT NOT NULL,
+        PRIMARY KEY (tree_id, entry_id)
+    )",
+    // Scoped decisions are separate from the legacy status and frontier.
+    "CREATE TABLE IF NOT EXISTS scoped_generation (
+        singleton BIGINT PRIMARY KEY CHECK (singleton = 1),
+        generation BIGINT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS scoped_decisions (
+        entry_id TEXT PRIMARY KEY NOT NULL REFERENCES entries(id),
+        decision TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS scoped_shared_tips (
+        tree_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL REFERENCES entries(id),
         PRIMARY KEY (tree_id, entry_id)
     )",
     // Instance metadata (singleton row pattern)
@@ -309,6 +323,12 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     if matches!(row, Some((0 | 2 | 3 | 4 | 5 | 6,))) {
         super::index_parents::migrate_in_tx(&mut tx, row == Some((0,))).await?;
     }
+    if row != Some((SCHEMA_VERSION,)) {
+        sqlx::query("INSERT INTO scoped_generation (singleton, generation) VALUES (1, 0) ON CONFLICT (singleton) DO NOTHING")
+            .execute(&mut *tx)
+            .await
+            .sql_context("Failed to initialize scoped decisions")?;
+    }
     if matches!(row, Some((0 | 2 | 3 | 4,))) {
         super::non_failed::rebuild_all_in_tx(&mut tx).await?;
     }
@@ -317,6 +337,8 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     }
     if matches!(row, Some((0 | 2..=7,))) {
         rebuild_verified_store_tips(&mut tx).await?;
+    }
+    if matches!(row, Some((0 | 2..=7 | 9,))) {
         sqlx::query("UPDATE schema_version SET version = $1")
             .bind(SCHEMA_VERSION)
             .execute(&mut *tx)
@@ -436,6 +458,9 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
             &["tree_id", "entry_id", "has_index", "nearest_parents"],
         ),
         ("non_failed_tips", &["tree_id", "entry_id"]),
+        ("scoped_generation", &["singleton", "generation"]),
+        ("scoped_decisions", &["entry_id", "decision"]),
+        ("scoped_shared_tips", &["tree_id", "entry_id"]),
         (
             "store_state_namespaces",
             &[
@@ -470,6 +495,10 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
             || (*table == "non_failed_tips" && version.is_some_and(|v| v < 5))
             || (*table == "verified_index_parents" && version.is_some_and(|v| v < 7))
             || (*table == "verified_store_tips" && version.is_some_and(|v| v < 9))
+            || (matches!(
+                *table,
+                "scoped_generation" | "scoped_decisions" | "scoped_shared_tips"
+            ) && version.is_some_and(|v| v < 10))
         {
             continue;
         }

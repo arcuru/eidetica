@@ -165,6 +165,7 @@ pub async fn update_verification_status(
         // rebuilds tips once. Any decoding/storage failure rolls back everything.
         if current == VerificationStatus::Verified {
             repair_in_tx(&mut tx, &tree).await?;
+            super::scoped::invalidate(&mut tx).await?;
         }
     }
     tx.commit()
@@ -177,6 +178,9 @@ pub async fn repair_verification(backend: &SqlxBackend, tree: &ID) -> Result<Ver
     let mut tx = begin_write_tx(backend).await?;
     lock_tree(backend, &mut tx, tree).await?;
     let result = repair_in_tx(&mut tx, tree).await?;
+    if result.demoted > 0 {
+        super::scoped::invalidate(&mut tx).await?;
+    }
     super::non_failed::rebuild_in_tx(&mut tx, tree).await?;
     tx.commit()
         .await

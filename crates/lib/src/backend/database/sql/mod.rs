@@ -26,6 +26,7 @@ mod index_parents;
 #[cfg(feature = "sqlite")]
 mod maintenance;
 mod non_failed;
+mod scoped;
 #[cfg(feature = "sqlite")]
 mod sqlite_cache;
 #[cfg(all(test, feature = "sqlite", unix))]
@@ -62,7 +63,6 @@ use sqlx::any::AnyPoolOptions;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AnyPool, Executor};
 
-use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
     BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
@@ -71,6 +71,7 @@ use crate::backend::{
 };
 use crate::entry::{Entry, ID};
 use crate::snapshot::Snapshot;
+use crate::{Result, database::scoped::ScopedEntry};
 
 use super::recency::RecencyState;
 
@@ -1362,6 +1363,30 @@ impl BackendImpl for SqlxBackend {
 
     async fn clear_derived_store_state(&self) -> Result<()> {
         storage::clear_derived_store_state(self).await
+    }
+
+    async fn scoped_generation(&self) -> Result<i64> {
+        scoped::generation(self).await
+    }
+
+    async fn scoped_shared_snapshot(&self, tree: &ID, generation: i64) -> Result<Snapshot> {
+        scoped::shared_snapshot(self, tree, generation).await
+    }
+
+    async fn scoped_decision(&self, id: &ID, generation: i64) -> Result<Option<ScopedEntry>> {
+        scoped::decision(self, id, generation).await
+    }
+
+    async fn publish_scoped_decisions(
+        &self,
+        generation: i64,
+        entries: &[(ID, ScopedEntry)],
+    ) -> Result<()> {
+        scoped::publish(self, generation, entries).await
+    }
+
+    async fn put_scoped(&self, generation: i64, entry: Entry, decision: ScopedEntry) -> Result<()> {
+        storage::put_with_decision(self, entry, Some((generation, decision))).await
     }
 
     async fn reset_local_verification(&self) -> Result<()> {
