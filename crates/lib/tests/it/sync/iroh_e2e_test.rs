@@ -15,6 +15,143 @@ use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 
 use super::helpers;
 
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_iroh_loopback_ticket_survives_restart() -> eidetica::Result<()> {
+    use std::{
+        net::{Ipv4Addr, SocketAddr, UdpSocket},
+        sync::Arc,
+    };
+
+    use eidetica::{FixedClock, Instance, NewAccount, backend::database::Sqlite, crdt::Doc};
+    use iroh::TransportAddr;
+
+    fn decode_loopback_ticket(encoded: &str) -> EndpointAddr {
+        let ticket = <EndpointTicket as Ticket>::decode_string(encoded).unwrap();
+        let addr = ticket.endpoint_addr();
+        assert_eq!(addr.addrs.len(), 1);
+        assert!(
+            matches!(addr.addrs.first(), Some(TransportAddr::Ip(SocketAddr::V4(ip)))
+            if *ip.ip() == Ipv4Addr::LOCALHOST && ip.port() != 0)
+        );
+        addr.clone()
+    }
+
+    let (client, client_user, client_key, client_sync) =
+        helpers::setup_sync_enabled_client("loopback_client", "client_key").await;
+    client_sync
+        .register_transport("iroh", IrohTransport::builder().loopback_for_tests(0))
+        .await?;
+    client_sync.accept_connections().await?;
+    let client_addresses = client_sync.get_all_server_addresses().await?;
+    let [(transport_type, client_ticket)] = client_addresses.as_slice() else {
+        panic!("expected only one advertised client transport: {client_addresses:?}");
+    };
+    assert_eq!(transport_type, "iroh");
+    let client_endpoint = decode_loopback_ticket(client_ticket);
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("loopback.sqlite");
+    // The client helper uses a FixedClock; bootstrap rejects wall-clock skew.
+    let server_clock = Arc::new(FixedClock::default());
+    let (port, original_ticket, entry_id) = {
+        let (server, mut owner) = Instance::create_backend_with_clock(
+            Box::new(Sqlite::open(&path).await?),
+            server_clock.clone(),
+            NewAccount::passwordless("loopback_server"),
+        )
+        .await?;
+        server.enable_sync().await?;
+        let server_sync = server.sync().unwrap();
+        let db = owner
+            .create_database(Doc::new(), &owner.get_default_key()?)
+            .await?;
+        crate::helpers::add_auth_key(
+            &db,
+            &client_key,
+            AuthKey::active(Some("client_key"), Permission::Read),
+        )
+        .await;
+        let tx = db.new_transaction().await?;
+        tx.get_store::<DocStore>("messages")
+            .await?
+            .set("message", "read after restart")
+            .await?;
+        let entry_id = tx.commit().await?;
+        db.share().await?;
+
+        // Choose an available UDP port, then explicitly reuse it on both starts.
+        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        server_sync
+            .register_transport("iroh", IrohTransport::builder().loopback_for_tests(port))
+            .await?;
+        server_sync.accept_connections().await?;
+        let ticket = db
+            .ticket()
+            .await?
+            .to_string()
+            .parse::<eidetica::sync::DatabaseTicket>()?;
+        server_sync.stop_server().await?;
+        (port, ticket, entry_id)
+    };
+
+    let [original_address] = original_ticket.addresses() else {
+        panic!("expected only one Iroh hint in the original database ticket");
+    };
+    assert_eq!(original_address.transport_type, "iroh");
+    let original_endpoint = decode_loopback_ticket(&original_address.address);
+    assert_ne!(client_endpoint.id, original_endpoint.id);
+    assert_eq!(original_endpoint.ip_addrs().next().unwrap().port(), port);
+
+    let server =
+        Instance::open_backend_with_clock(Box::new(Sqlite::open(&path).await?), server_clock)
+            .await?;
+    server.enable_sync().await?;
+    let server_sync = server.sync().unwrap();
+    server_sync
+        .register_transport("iroh", IrohTransport::builder().loopback_for_tests(port))
+        .await?;
+    server_sync.accept_connections().await?;
+    assert_eq!(
+        decode_loopback_ticket(&server_sync.get_server_address_for("iroh").await?),
+        original_endpoint,
+        "both listener port and endpoint identity must survive restart",
+    );
+
+    assert!(!client.has_database(original_ticket.database_id()).await);
+    let signing_key = client_user.get_signing_key(&client_key)?;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        client_sync.bootstrap_with_ticket(
+            &original_ticket,
+            &signing_key,
+            "client_key",
+            Permission::Read,
+            None,
+        ),
+    )
+    .await
+    .expect("bootstrap should complete using only the original loopback ticket")?;
+    assert!(client.has_entry(&entry_id).await);
+    let replica = Database::open(&client, original_ticket.database_id())
+        .await?
+        .with_key(signing_key);
+    let tx = replica.new_transaction().await?;
+    assert_eq!(
+        tx.get_store::<DocStore>("messages")
+            .await?
+            .get("message")
+            .await?,
+        "read after restart",
+    );
+
+    client_sync.stop_server().await?;
+    server_sync.stop_server().await?;
+    Ok(())
+}
+
 /// Bootstrap a signed database between two same-host Instances using only mDNS.
 /// No ticket IPs, relay URLs, public DNS/HTTPS lookup, or HTTP fallback can help.
 #[tokio::test]
