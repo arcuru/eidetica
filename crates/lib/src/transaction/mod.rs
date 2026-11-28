@@ -1815,7 +1815,8 @@ impl Transaction {
                 guard.is_none(),
                 "scoped commit must acquire its own tree lock"
             );
-            return self.db.commit_scoped_entry(view, entry).await;
+            // Keep the cold verifier off the legacy commit future's stack.
+            return Box::pin(self.db.commit_scoped_entry(view, entry)).await;
         }
 
         // Validate authentication (all entries must be authenticated)

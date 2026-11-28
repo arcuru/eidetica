@@ -64,8 +64,9 @@ impl AuthValidator {
         auth_settings: &AuthSettings,
         instance: Option<&Instance>,
     ) -> Result<bool> {
-        self.validate_entry_with_evidence(entry, auth_settings, instance, None)
-            .await
+        // The shared resolver can reconstruct delegated floors and Settings;
+        // don't inline its whole future into every legacy transaction.
+        Box::pin(self.validate_entry_with_evidence(entry, auth_settings, instance, None)).await
     }
 
     pub(crate) async fn validate_entry_with_evidence(

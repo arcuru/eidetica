@@ -1459,7 +1459,18 @@ async fn non_failed_v4_migration_and_current_reopen_preserve_accounts_and_trust(
             .await
             .unwrap();
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(5,)]);
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    assert!(
+        backend
+            .scoped_shared_snapshot(&tree, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        backend.scoped_decision(&tree, 0).await.unwrap().is_none(),
+        "legacy Verified is not migrated into scoped proof"
+    );
     assert_eq!(
         backend.local_account_record("app").await.unwrap().unwrap(),
         b"encrypted"
