@@ -30,8 +30,11 @@ The internal write hook owns a checkpoint per peer and database, independently
 of application notifications. The first queueing includes the Verified ancestry;
 later queueing walks from the current Verified frontier to the last queued one.
 An unchanged frontier queues nothing. These checkpoints mean queued, not
-acknowledged, and are volatile like the queue. Periodic DAG comparison recovers
-restart gaps without relying on an application's last processed Snapshot.
+acknowledged, and are volatile like the queue. The receiver's automatic v0
+pull compares tips even when no more writes arrive; it can repair a lost final
+broadcast without replaying that send. The
+[automatic reconciliation schedule](../design/synchronization.md#automatic-reconciliation)
+keeps due-times, backoff, and budget diagnostics in memory, not in the sync DAG.
 
 Explicit sends and queued/retried batches recheck local verification before
 submitting entry payloads to the transport. A non-Verified or unheld entry refuses
@@ -126,7 +129,7 @@ graph LR
 `Instance::enable_sync` creates the Sync module and starts its background engine with no transports.
 The Sync module queues operations for that engine, which uses a `TransportManager` to route requests to the appropriate transport based on address type.
 Failed sends are retried from an in-memory queue with exponential backoff (2–64 seconds, 10 attempts).
-Periodic rounds (300 seconds by default, or the smallest tracked `interval_seconds`) sync every `Active` peer's related trees.
+Periodic pulls are scheduled per database and `Active` peer (300 seconds by default).
 The connection health check is a placeholder.
 
 A process that connects to a service daemon (`Instance::connect`) runs no Sync module of its own;
