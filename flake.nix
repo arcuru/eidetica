@@ -99,7 +99,7 @@
         };
 
         # Import package groups
-        mainPkgs = import ./nix/packages/main.nix {inherit craneLib releaseArgs releaseCargoExtraArgs binDebugArgs;};
+        mainPkgs = import ./nix/packages/main.nix {inherit craneLib releaseArgs binDebugArgs;};
 
         testPkgs = import ./nix/packages/test.nix {inherit craneLib debugArgs minimalDebugArgs baseArgs pkgs lib;};
         coveragePkgs = import ./nix/packages/coverage.nix {inherit craneLibNightly baseArgsNightly fenixNightly toolChainNightly eidLib pkgs lib;};
