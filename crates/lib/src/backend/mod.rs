@@ -783,6 +783,8 @@ pub trait BackendImpl: Send + Sync + Any {
     /// ancestor. Those histories merge from the empty base, the same way the
     /// main tree already merges two disjoint roots into a diamond. Callers
     /// materialize from a default state and fold the full ancestry.
+    /// A missing entry encountered by the search returns [`BackendError::EntryNotFound`].
+    /// Finding a base does not establish that history below it is complete.
     async fn find_merge_base(&self, tree: &ID, store: &str, entry_ids: &[ID])
     -> Result<Option<ID>>;
 
@@ -987,6 +989,8 @@ pub trait BackendImpl: Send + Sync + Any {
     /// Retrieves all entries belonging to a specific store at the given snapshot, sorted topologically.
     ///
     /// Returns entries that are ancestors of the provided store snapshot's tips.
+    /// A missing tip or ancestor returns [`BackendError::EntryNotFound`]; a
+    /// known tip outside the tree or store contributes no entries.
     ///
     /// # Arguments
     /// * `tree` - The root ID of the parent tree.
@@ -1020,6 +1024,7 @@ pub trait BackendImpl: Send + Sync + Any {
     /// This function correctly handles diamond patterns by finding ALL entries that are
     /// reachable from any of the to_ids by following parents back to from_id, not just single paths.
     /// The results are deduplicated and sorted by height then ID for deterministic CRDT merge ordering.
+    /// A missing entry in the walked segment returns [`BackendError::EntryNotFound`].
     ///
     /// # Arguments
     /// * `tree_id` - The ID of the tree containing the entries

@@ -2444,6 +2444,52 @@ async fn remote_snapshot_at_preserves_missing_boundary_error() {
     assert!(error.is_not_found(), "{error}");
 }
 
+#[tokio::test]
+async fn remote_store_entries_retries_missing_parent() -> eidetica::Result<()> {
+    use eidetica::{Error, backend::BackendError};
+
+    let (socket_path, _shutdown, server, _dir) = start_test_server().await;
+    let (client, root, identity) = setup_db(&server, &socket_path, "alice").await;
+    let parent = Entry::builder(root.clone())
+        .add_parent(root.clone())
+        .set_height(1)
+        .set_subtree_data("data", b"parent")
+        .build()?;
+    let child = Entry::builder(root.clone())
+        .add_parent(parent.id())
+        .set_height(2)
+        .set_subtree_data("data", b"child")
+        .add_subtree_parent("data", parent.id())
+        .build()?;
+    let child_id = child.id();
+    let parent_id = parent.id();
+    server.backend().put(child).await?;
+
+    let conn = remote_conn(&client);
+    let read = || {
+        conn.get_store_entries(
+            root.clone(),
+            identity.clone(),
+            "data".into(),
+            vec![child_id.clone()],
+            ReadScope::AllowUnverified,
+        )
+    };
+    let err = read()
+        .await
+        .expect_err("the RPC must not return a partial history");
+    assert!(
+        matches!(&err, Error::Backend(error)
+        if matches!(error.as_ref(), BackendError::EntryNotFound { id } if id == &parent_id)),
+        "expected the missing parent from the daemon, got {err:?}"
+    );
+
+    server.backend().put(parent).await?;
+    let ids: Vec<_> = read().await?.iter().map(Entry::id).collect();
+    assert_eq!(ids, vec![parent_id, child_id]);
+    Ok(())
+}
+
 mod historical_signatures;
 
 #[tokio::test]

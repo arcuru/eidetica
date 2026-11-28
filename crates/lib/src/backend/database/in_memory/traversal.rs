@@ -344,12 +344,9 @@ fn collect_ancestors(inner: &InMemoryInner, subtree: &str, entry: &ID) -> Result
         }
         ancestors.insert(current.clone());
 
-        if let Ok(entry_data) = super::storage::get(inner, &current)
-            && let Ok(parents) = entry_data.subtree_parents(subtree)
-        {
-            for parent in parents {
-                queue.push_back(parent);
-            }
+        let entry_data = super::storage::get(inner, &current)?;
+        if let Ok(parents) = entry_data.subtree_parents(subtree) {
+            queue.extend(parents);
         }
     }
 

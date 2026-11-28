@@ -544,39 +544,19 @@ pub(crate) fn store_at(
     let mut to_process = std::collections::VecDeque::new();
     let mut processed = std::collections::HashSet::new();
 
-    // Initialize with tips
-    for tip in tips {
-        if let Some(entry) = inner.entries.get(tip) {
-            // Only include entries that are part of both the tree and the subtree
-            if entry.in_tree(tree) && entry.in_subtree(subtree) {
-                to_process.push_back(tip.clone());
-            }
-        }
-    }
-
-    // Process entries in breadth-first order
+    to_process.extend(tips.iter().cloned());
     while let Some(current_id) = to_process.pop_front() {
-        // Skip if already processed
-        if processed.contains(&current_id) {
+        if !processed.insert(current_id.clone()) {
             continue;
         }
 
-        if let Some(entry) = inner.entries.get(&current_id) {
-            // Entry must be in both the tree and subtree to be included
-            if entry.in_tree(tree) && entry.in_subtree(subtree) {
-                // Add subtree parents to be processed
-                if let Ok(store_parents) = entry.subtree_parents(subtree) {
-                    for parent in store_parents {
-                        if !processed.contains(&parent) {
-                            to_process.push_back(parent);
-                        }
-                    }
-                }
-
-                // Include this entry in the result
-                result.push(entry.clone());
-                processed.insert(current_id);
-            }
+        let entry = inner
+            .entries
+            .get(&current_id)
+            .ok_or(BackendError::EntryNotFound { id: current_id })?;
+        if entry.in_tree(tree) && entry.in_subtree(subtree) {
+            to_process.extend(entry.subtree_parents(subtree)?);
+            result.push(entry.clone());
         }
     }
 

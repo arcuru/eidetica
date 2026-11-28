@@ -339,7 +339,10 @@ async fn fold_doc(backend: &dyn BackendImpl, context: &ReadContext, store: &str)
     let tips = backend
         .store_snapshot_at(database, store, context.snapshot())
         .await?;
-    let entries = backend.store_at(database, store, &tips).await?;
+    let entries = match backend.store_at(database, store, &tips).await {
+        Err(err) if err.is_not_found() => return Err(StateError::UnavailableHistory.into()),
+        result => result?,
+    };
     let mut ids: Vec<_> = entries.iter().map(crate::Entry::id).collect();
     ids.sort_unstable();
     // Store links are not the main DAG: do not fold a missing link as empty or
