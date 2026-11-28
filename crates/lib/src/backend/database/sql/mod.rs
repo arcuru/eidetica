@@ -1326,7 +1326,11 @@ impl BackendImpl for SqlxBackend {
     }
 
     async fn scoped_shared_snapshot(&self, tree: &ID, generation: i64) -> Result<Snapshot> {
-        scoped::shared_snapshot(self, tree, generation).await
+        scoped::snapshot(self, tree, generation, false).await
+    }
+
+    async fn scoped_required_snapshot(&self, tree: &ID, generation: i64) -> Result<Snapshot> {
+        scoped::snapshot(self, tree, generation, true).await
     }
 
     async fn scoped_decision(&self, id: &ID, generation: i64) -> Result<Option<ScopedEntry>> {

@@ -523,3 +523,5 @@ preserved as legacy, not converted into scoped proof. Rebuild scoped decisions
 at the desired cut, checking any required source authority before retry. A trust
 reset clears scoped proof state and invalidates earlier scoped handles as well as
 legacy trust; immutable Entry bytes and authoritative Store state are retained.
+Previously checked shared tips become rebuild requirements, not proof: a live
+check cannot fall back to an older grant while that newer evidence is unsettled.

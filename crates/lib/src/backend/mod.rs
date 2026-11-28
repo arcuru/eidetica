@@ -411,6 +411,13 @@ pub trait BackendImpl: Send + Sync + Any {
         Err(crate::database::scoped::ScopedError::Unsupported.into())
     }
 
+    /// Prior shared tips that current evidence must cover before live access.
+    /// These are obligations after a trust reset, not trusted decisions.
+    #[doc(hidden)]
+    async fn scoped_required_snapshot(&self, _tree: &ID, _generation: i64) -> Result<Snapshot> {
+        Err(crate::database::scoped::ScopedError::Unsupported.into())
+    }
+
     /// Retrieve a locally recorded decision, never an imported peer receipt.
     #[doc(hidden)]
     async fn scoped_decision(&self, _id: &ID, _generation: i64) -> Result<Option<ScopedEntry>> {

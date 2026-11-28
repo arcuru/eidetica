@@ -278,6 +278,19 @@ pub(crate) async fn live_boundary(
         Err(e) => return Err(e),
     };
     let shared = engine.scoped_shared_snapshot(database, generation).await?;
+    let required = engine
+        .scoped_required_snapshot(database, generation)
+        .await?;
+    if !required.is_empty()
+        && engine
+            .check_targets_reachable_from(database, &shared, &required)
+            .await?
+            != crate::backend::Reachability::Reachable
+    {
+        // An old exact historical query can rebuild its own proof, but it
+        // cannot retire a newer live-authority obligation after trust loss.
+        return Err(ScopedError::UnavailableView.into());
+    }
     if shared.is_empty() {
         return Ok((legacy.clone(), None));
     }

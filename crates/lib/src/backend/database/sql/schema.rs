@@ -139,6 +139,11 @@ pub const CREATE_TABLES: &[&str] = &[
         entry_id TEXT NOT NULL REFERENCES entries(id),
         PRIMARY KEY (tree_id, entry_id)
     )",
+    "CREATE TABLE IF NOT EXISTS scoped_required_tips (
+        tree_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL REFERENCES entries(id),
+        PRIMARY KEY (tree_id, entry_id)
+    )",
     // Instance metadata (singleton row pattern)
     // Contains device key and system database IDs.
     // Uses singleton=1 constraint to ensure only one row exists.
@@ -383,6 +388,7 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
         ("scoped_generation", &["singleton", "generation"]),
         ("scoped_decisions", &["entry_id", "decision"]),
         ("scoped_shared_tips", &["tree_id", "entry_id"]),
+        ("scoped_required_tips", &["tree_id", "entry_id"]),
         (
             "store_state_namespaces",
             &[
@@ -417,7 +423,10 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
             || (*table == "non_failed_tips" && version.is_some_and(|v| v < 5))
             || (matches!(
                 *table,
-                "scoped_generation" | "scoped_decisions" | "scoped_shared_tips"
+                "scoped_generation"
+                    | "scoped_decisions"
+                    | "scoped_shared_tips"
+                    | "scoped_required_tips"
             ) && version.is_some_and(|v| v < 6))
         {
             continue;

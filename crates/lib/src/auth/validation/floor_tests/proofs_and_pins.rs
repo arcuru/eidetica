@@ -663,6 +663,44 @@ async fn scoped_mixed_revocation_rejects_descendant_with_old_settings_pin() {
         member_db.current_permission().await.is_err(),
         "live authority must not use the stale legacy display prefix"
     );
+    let unrelated = Database::create(&fx.instance, PrivateKey::generate(), Doc::new())
+        .await
+        .unwrap();
+    fx.instance
+        .demote_to_unverified(unrelated.root_id(), unrelated.root_id())
+        .await
+        .unwrap();
+    assert!(
+        member_db.current_permission().await.is_err(),
+        "losing scoped proofs must not resurrect a revoked live grant"
+    );
+    assert!(
+        fx.target.current_permission().await.is_err(),
+        "a missing current authority cut fails closed"
+    );
+    fx.identity
+        .verify_scoped(&Snapshot::from(&fx.i1), Selection::All)
+        .await
+        .unwrap();
+    fx.target
+        .verify_scoped(&Snapshot::from([grant.clone()]), Selection::All)
+        .await
+        .unwrap();
+    assert!(
+        member_db.current_permission().await.is_err(),
+        "rechecking an older cut does not restore live authority"
+    );
+    assert_eq!(
+        fx.target
+            .verify_scoped(&Snapshot::from([revocation.id()]), Selection::All)
+            .await
+            .unwrap()
+            .outcome,
+        ScopedOutcome::FullCutSettled
+    );
+    assert!(fx.target.current_permission().await.unwrap().can_admin());
+    assert!(member_db.current_permission().await.is_err());
+
     assert_eq!(
         fx.target
             .verify_scoped(&Snapshot::from([grant]), Selection::All)
