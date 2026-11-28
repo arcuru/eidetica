@@ -167,6 +167,44 @@ The embedded and Unix-connected versions of this flow both run in [`linked_accou
 nix develop -c nix run .#test-inmemory -- -E 'test(test_owned_app_embedded) | test(test_owned_app_service)'
 ```
 
+## Reopen a local replica through a selected Identity
+
+If a private Account and its proof history are already verified on this installation, an active member of an Identity it delegates to can reopen that Account without a direct Account grant or a new daemon login. This is a local reopen, not a way to fetch a private Account from a ticket. Fetching public Identity proof alone does not make a key a member; use [Identity registration and approval](identity_guide.md#join-an-existing-identity-from-another-installation) first.
+
+On the recipient's existing local login, call `member.open_account(&target_id).await?` to check access. Take the path from `member.delegation_key().await?` and save it with `local.map_key(member.key_id(), &target_id, path).await?`.
+
+The login's encrypted bundle already holds the key. The mapping stores the exact path in trusted installation-local metadata, not in the encrypted bundle or the replicated Account. Saving it does not change Auth or enable daemon sync for the target.
+
+After an embedded or daemon restart, unlock the same local login. Reuse the saved mapping only if it matches the target, key and Identity you selected. If the mapping is missing or different, stop rather than using a reference or a direct key.
+
+```rust,no_run
+use eidetica::{ID, Instance, Result, AccountSession, account::AccountSigner,
+    auth::{SigKey, crypto::PublicKey}, database::DatabaseKey};
+
+async fn reopen_group(
+    login: &AccountSession, instance: &Instance, service_url: Option<&str>,
+    target: &ID, identity: &ID, key: &PublicKey,
+) -> Result<Option<AccountSession>> {
+    let Some(path) = login.key_mapping(key, target)? else {
+        return Ok(None); // This key has no saved selection for this target.
+    };
+    if !matches!(&path, SigKey::Delegation { path: steps, hint }
+        if steps.len() == 1 && &steps[0].tree == identity && hint.pubkey.as_ref() == Some(key))
+    {
+        return Ok(None); // Not the expected Identity and key; don't try another path.
+    }
+    let signer = AccountSigner::new(target.clone(),
+        DatabaseKey::with_identity(login.get_signing_key(key)?, path));
+    let access = match service_url {
+        Some(url) => signer.connect(url).await?, // Same daemon, separate proof-only connection.
+        None => instance.clone(),
+    };
+    Ok(Some(AccountSession::from_signer(&access, signer).await?))
+}
+```
+
+The returned session opens exactly the target Account. Current accepted Auth still controls access: a saved path is not an entitlement and cannot restore revoked membership. A write also needs applicable permission and proof for its own history; if a saved path no longer supplies the proof the verifier needs, explicitly reselect and verify it rather than falling back to another signer.
+
 ## Handle partial setup without creating duplicates
 
 Run first-time setup through one designated writer. An existing alias or login name is an error, not permission to replace it. After genesis, provisioning registers the local login and then writes the Account reference. These are separate writes, not one transaction. `Error::created_database_id()` reports a known committed root on later failure. When linking fails after registration, keep that root and login; after checking the alias, repair it with `set_reference`. For other errors or a lost connection, read back the login and link before retrying. If the generated app key is unavailable and no login was registered, an authorized owner can grant a fresh key on the **existing root**, then register it. Do not create a replacement simply because a lookup failed.
