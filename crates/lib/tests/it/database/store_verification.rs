@@ -682,6 +682,14 @@ async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
     // Reset must not leave an old view usable, even though its bytes survive.
     let engine = f.instance.backend().local_engine().unwrap();
     engine.reset_local_verification().await.unwrap();
+    assert_eq!(
+        engine
+            .scoped_required_snapshot(f.db.root_id(), engine.scoped_generation().await.unwrap())
+            .await
+            .unwrap(),
+        Snapshot::from([desc.id()])
+    );
+
     assert!(f.db.transaction_scoped(&named_view).await.is_err());
     assert!(
         engine

@@ -100,6 +100,7 @@ struct ScopedState {
     decisions: HashMap<ID, ScopedEntry>,
     generation: i64,
     tips: HashMap<ID, HashSet<ID>>,
+    required: HashMap<ID, HashSet<ID>>,
 }
 
 impl Serialize for InMemory {
@@ -120,6 +121,7 @@ impl Serialize for InMemory {
                     decisions: inner.scoped.clone(),
                     generation: inner.scoped_generation,
                     tips: inner.scoped_tips.clone(),
+                    required: inner.scoped_required.clone(),
                 }),
                 instance_metadata: inner.instance_metadata.clone(),
                 instance_secrets: inner.instance_secrets.clone(),
@@ -157,6 +159,7 @@ impl<'de> Deserialize<'de> for InMemory {
                 decisions: HashMap::new(),
                 generation: 0,
                 tips: HashMap::new(),
+                required: HashMap::new(),
             }
         };
         let mut inner = InMemoryInner {
@@ -169,6 +172,7 @@ impl<'de> Deserialize<'de> for InMemory {
             scoped: scoped.decisions,
             scoped_generation: scoped.generation,
             scoped_tips: scoped.tips,
+            scoped_required: scoped.required,
             instance_metadata: serializable.instance_metadata,
             instance_secrets: serializable.instance_secrets,
             local_accounts: serializable.local_accounts,

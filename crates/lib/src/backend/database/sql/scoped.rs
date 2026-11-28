@@ -15,19 +15,24 @@ pub(super) async fn generation(backend: &SqlxBackend) -> Result<i64> {
         .sql_context("Failed to read scoped trust generation")
 }
 
-pub(super) async fn shared_snapshot(
+pub(super) async fn snapshot(
     backend: &SqlxBackend,
     tree: &ID,
     generation: i64,
+    required: bool,
 ) -> Result<Snapshot> {
-    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+    let query = if required {
         "SELECT g.generation, t.entry_id FROM scoped_generation g
-         LEFT JOIN scoped_shared_tips t ON t.tree_id = $1 WHERE g.singleton = 1",
-    )
-    .bind(tree.to_string())
-    .fetch_all(backend.pool())
-    .await
-    .sql_context("Read retained shared authority tips")?;
+         LEFT JOIN scoped_required_tips t ON t.tree_id = $1 WHERE g.singleton = 1"
+    } else {
+        "SELECT g.generation, t.entry_id FROM scoped_generation g
+         LEFT JOIN scoped_shared_tips t ON t.tree_id = $1 WHERE g.singleton = 1"
+    };
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(query)
+        .bind(tree.to_string())
+        .fetch_all(backend.pool())
+        .await
+        .sql_context("Read retained shared authority tips")?;
     if rows.first().map(|row| row.0) != Some(generation) {
         return Err(ScopedError::StaleView.into());
     }
@@ -138,6 +143,16 @@ pub(super) async fn invalidate(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Res
         .execute(&mut **tx)
         .await
         .sql_context("Advance scoped trust generation")?;
+    // A previous shared cut may have removed a live grant. Dropping its
+    // proof must not let a stale legacy prefix grant that access again.
+    sqlx::query(
+        "INSERT INTO scoped_required_tips (tree_id, entry_id)
+                 SELECT tree_id, entry_id FROM scoped_shared_tips WHERE TRUE
+                 ON CONFLICT (tree_id, entry_id) DO NOTHING",
+    )
+    .execute(&mut **tx)
+    .await
+    .sql_context("Retain shared authority rebuild requirements")?;
     sqlx::query("DELETE FROM scoped_shared_tips")
         .execute(&mut **tx)
         .await
