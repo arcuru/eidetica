@@ -24,7 +24,7 @@ use crate::{
 
 /// Ordinary Store scope at an explicit database cut. An empty endpoint set
 /// says nothing about whether other contributions to that Store exist.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum Selection {
     All,
     Named(BTreeMap<String, Snapshot>),
@@ -115,7 +115,7 @@ impl ScopedEntry {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum ScopedOutcome {
     Pending,
     InvalidContext,
@@ -126,7 +126,7 @@ pub enum ScopedOutcome {
     FullCutSettled,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScopedReport {
     pub database: ID,
     pub original: Snapshot,
@@ -140,6 +140,16 @@ pub struct ScopedReport {
     /// (All). Diagnostic only when the request did not succeed.
     pub accepted_tips: BTreeMap<String, Snapshot>,
     system_tips: BTreeMap<String, Snapshot>,
+}
+
+impl ScopedReport {
+    /// Identify this exact local observation, including its trust generation
+    /// and verdicts. Compare for equality within this report format, not for
+    /// order or freshness. This is not an Entry ID or protocol proof.
+    pub fn revision(&self) -> Result<ID> {
+        let bytes = serde_json::to_vec(&("eidetica-scoped-report-v1", self))?;
+        Ok(ID::from_bytes(bytes))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -876,7 +886,38 @@ async fn shared(
     if entry.auth().malformed_reason().is_some() {
         return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
     }
+    let pin = match entry.metadata() {
+        Some(raw) => match serde_json::from_slice::<crate::transaction::EntryMetadata>(raw) {
+            Ok(md) => Some(md.settings_snapshot),
+            Err(_) => {
+                needs.push(Need::SettingsPin { entry: entry.id() });
+                None
+            }
+        },
+        None => Some(Snapshot::EMPTY),
+    };
+    let writes_settings = entry.in_subtree(SETTINGS);
+    let settings_parents = writes_settings
+        .then(|| entry.subtree_parents(SETTINGS).map(Snapshot::from))
+        .transpose()?;
     if !needs.is_empty() {
+        // More main ancestry may replace a known Settings tip but cannot make
+        // the frontier empty. An unrelated missing branch cannot repair this.
+        if (pin.as_ref().is_some_and(Snapshot::is_empty)
+            || settings_parents.as_ref().is_some_and(Snapshot::is_empty))
+            && past.iter().any(|id| {
+                history
+                    .entries
+                    .get(id)
+                    .is_some_and(|e| e.in_subtree(SETTINGS))
+                    && evidence
+                        .staged
+                        .and_then(|entries| entries.get(id))
+                        .is_some_and(|fact| fact.shared == Decision::Accepted)
+            })
+        {
+            return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
+        }
         return Ok(Decision::pending(needs));
     }
     let ancestry = history
@@ -885,31 +926,18 @@ async fn shared(
         .filter(|id| past.contains(*id))
         .map(|id| &history.entries[id]);
     let expected = causal_settings_frontier(ancestry, parents)?;
-    let pin = match entry.metadata() {
-        Some(raw) => match serde_json::from_slice::<crate::transaction::EntryMetadata>(raw) {
-            Ok(md) => md.settings_snapshot,
-            Err(_) => {
-                return Ok(Decision::pending(vec![Need::SettingsPin {
-                    entry: entry.id(),
-                }]));
-            }
-        },
-        None => Snapshot::EMPTY,
-    };
-    if pin != expected
-        || (entry.in_subtree(SETTINGS)
-            && Snapshot::from(entry.subtree_parents(SETTINGS)?) != expected)
+    if pin.as_ref() != Some(&expected) || settings_parents.as_ref().is_some_and(|p| p != &expected)
     {
         return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
     }
     let mut settings = engine.store_at(database, SETTINGS, &expected).await?;
-    if entry.is_root() && entry.in_subtree(SETTINGS) {
+    if entry.is_root() && writes_settings {
         settings.push(entry.clone());
     }
     let Some(auth) = checked_settings(&settings)? else {
         return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
     };
-    if entry.in_subtree(SETTINGS) && !entry.is_root() {
+    if writes_settings && !entry.is_root() {
         settings.push(entry.clone());
         if checked_settings(&settings)?.is_none() {
             return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
