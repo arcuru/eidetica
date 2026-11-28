@@ -4,7 +4,7 @@
 //! the in-memory database state to/from JSON files.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{Mutex, RwLock},
 };
@@ -18,14 +18,16 @@ use crate::{
         DerivedCachePolicy, InstanceMetadata, InstanceSecrets, VerificationStatus,
         database::recency::RecencyState, errors::BackendError,
     },
+    database::scoped::ScopedEntry,
     entry::{Entry, ID},
 };
 
 /// Internal JSON format revision counter, independent of release versions and
 /// the SQL schema counter. v0 reconstructs verification on load; v2 persists
 /// Verified tips; v3 adds local account records; v4 retains the non-Failed
-/// frontier and child counts. Unreleased v1 prefix files are refused.
-const PERSISTENCE_VERSION: u8 = 4;
+/// frontier and child counts. v5 adds separate scoped trust state. Unreleased
+/// v1 prefix files are refused.
+const PERSISTENCE_VERSION: u8 = 5;
 
 /// Helper to check if version is default (0) for serde skip_serializing_if
 fn is_v0(v: &u8) -> bool {
@@ -39,7 +41,7 @@ where
 {
     use serde::Deserialize;
     let version = u8::deserialize(deserializer)?;
-    if !matches!(version, 0 | 2 | 3 | PERSISTENCE_VERSION) {
+    if !matches!(version, 0 | 2 | 3 | 4 | PERSISTENCE_VERSION) {
         return Err(serde::de::Error::custom(format!(
             "unsupported persistence version {version}; newest supported version \
              is {PERSISTENCE_VERSION} (v0 files rebuild retained state on load)"
@@ -62,6 +64,8 @@ struct SerializableDatabase {
     entries: HashMap<ID, Entry>,
     #[serde(default)]
     verification_status: HashMap<ID, VerificationStatus>,
+    #[serde(default)]
+    scoped: Option<ScopedState>,
     /// Instance metadata containing device public key and system database IDs
     #[serde(default)]
     instance_metadata: Option<InstanceMetadata>,
@@ -91,6 +95,13 @@ struct SerializableDatabase {
     non_failed: Option<HashMap<ID, NonFailedState>>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ScopedState {
+    decisions: HashMap<ID, ScopedEntry>,
+    generation: i64,
+    tips: HashMap<ID, HashSet<ID>>,
+}
+
 impl Serialize for InMemory {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -105,6 +116,11 @@ impl Serialize for InMemory {
                 version: PERSISTENCE_VERSION,
                 entries: inner.entries.clone(),
                 verification_status: inner.verification_status.clone(),
+                scoped: Some(ScopedState {
+                    decisions: inner.scoped.clone(),
+                    generation: inner.scoped_generation,
+                    tips: inner.scoped_tips.clone(),
+                }),
                 instance_metadata: inner.instance_metadata.clone(),
                 instance_secrets: inner.instance_secrets.clone(),
                 local_accounts: inner.local_accounts.clone(),
@@ -132,6 +148,17 @@ impl<'de> Deserialize<'de> for InMemory {
                 "unsupported experimental v3 non-Failed persistence layout",
             ));
         }
+        let scoped = if serializable.version == PERSISTENCE_VERSION {
+            serializable
+                .scoped
+                .ok_or_else(|| serde::de::Error::custom("missing scoped trust state"))?
+        } else {
+            ScopedState {
+                decisions: HashMap::new(),
+                generation: 0,
+                tips: HashMap::new(),
+            }
+        };
         let mut inner = InMemoryInner {
             #[cfg(feature = "testing")]
             main_ancestry_walks: Default::default(),
@@ -139,6 +166,9 @@ impl<'de> Deserialize<'de> for InMemory {
             // Derived and staging Store-state records are disposable.
             store_state_namespaces: HashMap::new(),
             verification_status: serializable.verification_status,
+            scoped: scoped.decisions,
+            scoped_generation: scoped.generation,
+            scoped_tips: scoped.tips,
             instance_metadata: serializable.instance_metadata,
             instance_secrets: serializable.instance_secrets,
             local_accounts: serializable.local_accounts,
@@ -163,7 +193,7 @@ impl<'de> Deserialize<'de> for InMemory {
             }
         }
 
-        if serializable.version < PERSISTENCE_VERSION {
+        if serializable.version < 4 {
             inner.non_failed = super::storage::rebuild_all_non_failed(&inner, false)
                 .map_err(serde::de::Error::custom)?;
         }
@@ -311,7 +341,7 @@ mod persistence_tests {
         assert_eq!(before.tips(), std::slice::from_ref(&a_id));
 
         let value = serde_json::to_value(&backend).expect("serializes");
-        assert_eq!(value["_v"], 4);
+        assert_eq!(value["_v"], PERSISTENCE_VERSION);
         assert!(value.get("verified").is_some());
 
         let loaded: InMemory = serde_json::from_value(value).expect("deserializes");

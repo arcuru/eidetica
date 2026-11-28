@@ -142,6 +142,7 @@ fn error_kind_name(err: &crate::Error) -> String {
             .split_once(|c: char| !c.is_alphanumeric())
             .map_or_else(|| format!("{e:?}"), |(name, _)| name.to_string()),
         crate::Error::State(e) => format!("{e:?}"),
+        crate::Error::Scoped(e) => format!("{e:?}"),
         crate::Error::Sync(e) => format!("{e:?}")
             .split_once(|c: char| !c.is_alphanumeric())
             .map_or_else(|| format!("{e:?}"), |(name, _)| name.to_string()),
@@ -319,6 +320,7 @@ mod tests {
             crate::Error::Store(_) => {}
             crate::Error::Transaction(_) => {}
             crate::Error::State(_) => {}
+            crate::Error::Scoped(_) => {}
             crate::Error::Sync(_) => {}
             crate::Error::Entry(_) => {}
             crate::Error::Id(_) => {}

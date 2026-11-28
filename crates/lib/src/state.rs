@@ -286,7 +286,7 @@ impl<'a> StateReader<'a> {
 
     async fn authorize_current_cut(&self, db: &Database, verified: &Snapshot) -> Result<()> {
         let settings = db
-            .auth_settings_at(verified)
+            .live_auth_settings_at(verified)
             .await
             .map_err(|_| StateError::Denied)?;
         // Every resolved permission grants at least Read. The current target cut

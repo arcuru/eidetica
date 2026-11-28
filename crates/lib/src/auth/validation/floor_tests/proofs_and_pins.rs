@@ -516,3 +516,233 @@ async fn non_genesis_settings_write_cannot_bootstrap_its_own_signer() {
         VerificationStatus::Failed
     );
 }
+
+#[tokio::test]
+async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor() {
+    use crate::{
+        Snapshot,
+        database::scoped::{Decision, ScopedOutcome, Selection},
+    };
+    let fx = fixture().await;
+    let advanced = fx.via_identity(&fx.tips().await, &fx.i1).await;
+    let cut = Snapshot::from([advanced.id()]);
+    assert_eq!(
+        fx.submit_remote(advanced.clone()).await,
+        VerificationStatus::Verified
+    );
+    let before = fx.target.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert_eq!(
+        before.outcome,
+        ScopedOutcome::Pending,
+        "legacy labels are not scoped evidence"
+    );
+    assert!(matches!(
+        before.entries[&advanced.id()].shared,
+        Decision::Pending(_)
+    ));
+    assert_eq!(
+        fx.identity
+            .verify_scoped(&Snapshot::from(&fx.i1), Selection::All)
+            .await
+            .unwrap()
+            .outcome,
+        ScopedOutcome::FullCutSettled
+    );
+    assert_eq!(
+        fx.target
+            .verify_scoped(&cut, Selection::All)
+            .await
+            .unwrap()
+            .outcome,
+        ScopedOutcome::FullCutSettled
+    );
+
+    let regressed = fx.via_identity(&[advanced.id()], &fx.i0).await;
+    assert_eq!(
+        fx.submit_remote(regressed.clone()).await,
+        VerificationStatus::Failed
+    );
+    let report = fx
+        .target
+        .verify_scoped(&Snapshot::from([regressed.id()]), Selection::All)
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, ScopedOutcome::InvalidContext);
+    assert!(matches!(
+        report.entries[&regressed.id()].shared,
+        Decision::Invalid(_)
+    ));
+}
+
+#[tokio::test]
+async fn scoped_mixed_revocation_rejects_descendant_with_old_settings_pin() {
+    use crate::{
+        Snapshot,
+        database::scoped::{Decision, ScopedOutcome, Selection},
+    };
+    let fx = fixture().await;
+    fx.identity
+        .verify_scoped(&Snapshot::from(&fx.i1), Selection::All)
+        .await
+        .unwrap();
+    let pubkey = fx.member.public_key();
+    let tx = fx.target.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_auth_key(
+            &pubkey,
+            AuthKey::active(Some("direct-member"), Permission::Write(5)),
+        )
+        .await
+        .unwrap();
+    let grant = tx.commit().await.unwrap();
+    let member_db = fx.target.clone().with_key(fx.member.clone());
+    assert_eq!(
+        member_db.current_permission().await.unwrap(),
+        Permission::Write(5)
+    );
+
+    // Prepare the native revocation delta once; add an unrelated ordinary
+    // contribution with an impossible parent and sign the complete bundle.
+    let tx = fx.target.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .revoke_auth_key(&pubkey)
+        .await
+        .unwrap();
+    let delta = tx.get_local_data::<Doc>(SETTINGS).unwrap().unwrap();
+    let metadata =
+        serde_json::to_vec(&serde_json::json!({"settings_tips": [grant.clone()], "entropy": null}))
+            .unwrap();
+    let revocation = Entry::builder(fx.target.root_id().clone())
+        .set_parents(vec![grant.clone()])
+        .set_height(fx.height_after(std::slice::from_ref(&grant)).await)
+        .set_subtree_data(SETTINGS, serde_json::to_vec(&delta).unwrap())
+        .set_subtree_parents(SETTINGS, vec![grant.clone()])
+        .set_subtree_parents("other", vec![ID::from_bytes("absent-ordinary-parent")])
+        .set_metadata(metadata)
+        .build()
+        .unwrap();
+    let revocation = Fixture::sign(
+        revocation,
+        SigKey::from_pubkey(&fx.target_admin.public_key()),
+        &fx.target_admin,
+    );
+    assert_eq!(
+        fx.submit_remote(revocation.clone()).await,
+        VerificationStatus::Failed
+    );
+    let stale = fx
+        .data_entry_with_pin(&[revocation.id()], std::slice::from_ref(&grant))
+        .await;
+    let stale = Fixture::sign(stale, SigKey::from_pubkey(&pubkey), &fx.member);
+    assert_eq!(
+        fx.submit_remote(stale.clone()).await,
+        VerificationStatus::Failed
+    );
+    let report = fx
+        .target
+        .verify_scoped(&Snapshot::from([stale.id()]), Selection::All)
+        .await
+        .unwrap();
+    assert_eq!(report.entries[&revocation.id()].shared, Decision::Accepted);
+    assert!(matches!(
+        report.entries[&revocation.id()].stores["other"],
+        Decision::Invalid(_)
+    ));
+    assert!(matches!(
+        report.entries[&stale.id()].shared,
+        Decision::Invalid(_)
+    ));
+    assert_eq!(report.outcome, ScopedOutcome::InvalidContext);
+    assert_eq!(
+        fx.target.snapshot().await.unwrap(),
+        Snapshot::from([grant.clone()])
+    );
+    assert!(
+        member_db.current_permission().await.is_err(),
+        "live authority must not use the stale legacy display prefix"
+    );
+    assert_eq!(
+        fx.target
+            .verify_scoped(&Snapshot::from([grant]), Selection::All)
+            .await
+            .unwrap()
+            .outcome,
+        ScopedOutcome::FullCutSettled
+    );
+}
+
+#[tokio::test]
+async fn scoped_source_revocation_cuts_off_live_delegation_only() {
+    use crate::{
+        Snapshot,
+        database::{
+            DatabaseKey,
+            scoped::{ScopedOutcome, Selection},
+        },
+    };
+    let fx = fixture().await;
+    let prior = fx.via_identity(&fx.tips().await, &fx.i1).await;
+    let live = fx.target.clone().with_key(DatabaseKey::with_identity(
+        fx.member.clone(),
+        prior.auth().key.clone(),
+    ));
+    assert!(live.current_permission().await.is_ok());
+    assert_eq!(
+        fx.submit_remote(prior.clone()).await,
+        VerificationStatus::Verified
+    );
+    let tx = fx.identity.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .revoke_auth_key(&fx.member_pub)
+        .await
+        .unwrap();
+    let delta = tx.get_local_data::<Doc>(SETTINGS).unwrap().unwrap();
+    let metadata =
+        serde_json::to_vec(&serde_json::json!({"settings_tips": fx.i1, "entropy": null})).unwrap();
+    let revocation = Entry::builder(fx.identity.root_id().clone())
+        .set_parents(fx.i1.clone())
+        .set_height(fx.height_after(&fx.i1).await)
+        .set_subtree_data(SETTINGS, serde_json::to_vec(&delta).unwrap())
+        .set_subtree_parents(SETTINGS, fx.i1.clone())
+        .set_subtree_parents("data", vec![ID::from_bytes("absent-source-store-parent")])
+        .set_metadata(metadata)
+        .build()
+        .unwrap();
+    let identity_admin = fx.instance.signing_key().unwrap();
+    let revocation = Fixture::sign(
+        revocation,
+        SigKey::from_pubkey(&identity_admin.public_key()),
+        identity_admin,
+    );
+    fx.instance
+        .put_remote_entries(fx.identity.root_id(), vec![revocation.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.identity.snapshot().await.unwrap(),
+        Snapshot::from(&fx.i1)
+    );
+    assert_eq!(
+        fx.identity
+            .verify_scoped(&Snapshot::from([revocation.id()]), Selection::All)
+            .await
+            .unwrap()
+            .outcome,
+        ScopedOutcome::FullCutSettled
+    );
+    assert!(
+        live.current_permission().await.is_err(),
+        "live delegation follows current shared authority, not the caller's old source cut"
+    );
+    assert_eq!(
+        fx.target
+            .verify_scoped(&Snapshot::from([prior.id()]), Selection::All)
+            .await
+            .unwrap()
+            .outcome,
+        ScopedOutcome::FullCutSettled
+    );
+}

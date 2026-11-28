@@ -70,7 +70,7 @@ impl KeyResolver {
         sig_key: &SigKey,
         auth_settings: &AuthSettings,
         instance: Option<&Instance>,
-        floors: &mut DerivedFloors,
+        floors: &mut DerivedFloors<'_>,
     ) -> Result<Vec<ResolvedAuth>> {
         match sig_key {
             SigKey::Direct { hint } => self.resolve_direct_key(hint, auth_settings),
