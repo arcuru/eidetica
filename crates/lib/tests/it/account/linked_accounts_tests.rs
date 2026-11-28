@@ -466,18 +466,21 @@ async fn exercise_owned_app(
     second_sync
         .register_transport("http", HttpTransport::builder())
         .await?;
-    owner.database().share().await?;
-    team.database().share().await?;
-    let team_ticket = team.ticket().await?;
+    let owner_ticket = owner.database().share_ticket().await?;
+    let team_ticket = team.database().share_ticket().await?;
     // Explicitly fetch public proof for the Account's delegated genesis, and
     // public data for the separate Identity we will later use. Neither is membership.
-    Box::pin(second_sync.sync_with_ticket(&owner.ticket().await?)).await?;
+    Box::pin(second_sync.sync_with_ticket(&owner_ticket)).await?;
     Box::pin(second_sync.sync_with_ticket(&team_ticket)).await?;
     assert!(!second_host.has_database(&app_id).await);
 
-    app.track_database(&app_id, &app_key, SyncSettings::enabled())
+    app.track_database(&app_id, &app_key, SyncSettings::disabled())
         .await?;
-    let account_ticket = app.open_database(&app_id).await?.ticket().await?;
+    let account_ticket = app
+        .open_database_with_key(&app_id, &app_key)
+        .await?
+        .share_ticket()
+        .await?;
     let second_admin_client = connect(second_host, second_url).await?;
     let mut second_admin = second_admin_client.login_account("admin", "").await?;
     let second_id = Box::pin(exercise_account_requests(
