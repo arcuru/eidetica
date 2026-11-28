@@ -507,6 +507,8 @@ materialization cache. A scoped transaction can author ordinary data at its
 pinned Store endpoints and Settings cut; registry and Settings edits remain on
 their separate transaction paths. A scoped watch delivers an initial report then
 coalesces changes, including evidence transitions at a fixed main cut.
+Compare report revisions for equality to detect a changed observation, not to
+infer order or freshness.
 
 Legacy `verify`, default snapshots, `ReadScope::Verified`, and sync inventory
 continue to describe the whole-Entry Verified prefix. They are not promotion
