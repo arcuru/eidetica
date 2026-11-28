@@ -70,14 +70,6 @@
 
   # Artifact caches must match both profile and resolved dependency features.
 
-  # Release deps (workspace-wide, used by lib, bin, and min-versions)
-  cargoArtifactsRelease = craneLib.buildDepsOnly (baseArgs
-    // {
-      pname = "release";
-      CARGO_PROFILE = "release";
-      cargoExtraArgs = "--workspace --all-features";
-    });
-
   # Bench deps - uses buildDepsOnly with bench stubs injected via dummy hook
   # The dummy source from crane doesn't include bench files, so we add them
   cargoArtifactsBench = craneLib.buildDepsOnly (baseArgs
@@ -212,21 +204,32 @@
       CARGO_BUILD_TARGET = "x86_64-unknown-linux-gnu";
     });
 
-  # Release arguments for all release builds (lib, bin, min-versions)
-  releaseArgs =
-    baseArgs
-    // {
-      cargoArtifacts = cargoArtifactsRelease;
-      CARGO_PROFILE = "release";
-    };
-
-  # The production binary's feature policy. The release build and the guard
-  # share this value, and the assertion rejects broad feature activation before
-  # either can drift into it.
+  # The production binary's feature policy is shared by the release build,
+  # its dependency cache, and the release-features guard.
   releaseCargoExtraArgs = let
     args = "-p eidetica-bin";
   in
     assert !(lib.hasInfix "--all-features" args); args;
+
+  releaseArgs = let
+    args =
+      baseArgs
+      // {
+        CARGO_PROFILE = "release";
+        cargoExtraArgs = releaseCargoExtraArgs;
+      };
+  in
+    args
+    // {
+      # Stage only compiled dependencies for the binary. Checking or compiling
+      # tests against Crane's dummy sources does not check the real workspace.
+      cargoArtifacts = craneLib.buildDepsOnly (args
+        // {
+          pname = "release";
+          cargoCheckCommand = "true";
+          doCheck = false;
+        });
+    };
 
   # Bench arguments (uses bench profile artifacts)
   benchArgs =
@@ -279,7 +282,6 @@ in {
     craneLibNightly
     baseArgs
     baseArgsNightly
-    cargoArtifactsRelease
     cargoArtifactsBench
     cargoArtifactsDebug
     cargoArtifactsDebugNightly

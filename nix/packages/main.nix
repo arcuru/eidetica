@@ -2,13 +2,11 @@
 {
   craneLib,
   releaseArgs,
-  releaseCargoExtraArgs,
   binDebugArgs,
 }: let
   eidetica-bin = craneLib.buildPackage (releaseArgs
     // {
       pname = "eidetica-bin";
-      cargoExtraArgs = releaseCargoExtraArgs;
       doCheck = false; # Tests run separately with nextest
       meta = {
         description = "Eidetica binary";
