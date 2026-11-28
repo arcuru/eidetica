@@ -720,7 +720,10 @@ async fn test_scoped_omitted_settings_is_invalid_even_with_a_missing_parent() {
         f.instance.backend().put(entry.clone()).await.unwrap();
     }
     let valid_cut = Snapshot::from([valid.id()]);
-    let pending = f.db.verify_scoped(&valid_cut, Selection::All).await.unwrap();
+    let pending =
+        f.db.verify_scoped(&valid_cut, Selection::All)
+            .await
+            .unwrap();
     assert_eq!(pending.outcome, ScopedOutcome::Pending);
     for entry in [&empty_pin, &empty_settings_parents] {
         let cut = Snapshot::from([entry.id()]);
@@ -732,7 +735,10 @@ async fn test_scoped_omitted_settings_is_invalid_even_with_a_missing_parent() {
         assert_eq!(report.outcome, ScopedOutcome::InvalidContext);
     }
     f.ingest(&missing, VerificationStatus::Verified).await;
-    let settled = f.db.verify_scoped(&valid_cut, Selection::All).await.unwrap();
+    let settled =
+        f.db.verify_scoped(&valid_cut, Selection::All)
+            .await
+            .unwrap();
     assert_eq!(settled.outcome, ScopedOutcome::FullCutSettled);
 }
 
@@ -832,15 +838,11 @@ async fn test_scoped_watch_retries_pending_evidence_at_the_same_main_cut() {
         .await
         .unwrap();
     let timeout = std::time::Duration::from_secs(5);
-    assert_eq!(
-        tokio::time::timeout(timeout, receive.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .0
-            .outcome,
-        ScopedOutcome::Pending
-    );
+    let (first, _) = tokio::time::timeout(timeout, receive.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.outcome, ScopedOutcome::Pending);
     f.ingest(&b, VerificationStatus::Verified).await;
     let (report, confirmed) = tokio::time::timeout(timeout, receive.recv())
         .await
@@ -849,6 +851,13 @@ async fn test_scoped_watch_retries_pending_evidence_at_the_same_main_cut() {
     assert_eq!(report.original, cut);
     assert_eq!(report.outcome, ScopedOutcome::NamedSatisfied);
     assert_eq!(confirmed, ScopedOutcome::NamedSatisfied);
+    assert_eq!(first.generation, report.generation);
+    assert_ne!(first.revision().unwrap(), report.revision().unwrap());
+    let reread =
+        f.db.verify_scoped(&cut, named("data", c.id()))
+            .await
+            .unwrap();
+    assert_eq!(report.revision().unwrap(), reread.revision().unwrap());
     drop(watch);
 }
 
