@@ -179,7 +179,7 @@ With that active member handle, fetch the **separate** Account ticket. This work
 use eidetica::{Account, AccountSession, Result, account::Identity, sync::DatabaseTicket};
 
 async fn fetch_group(
-    local: &AccountSession, member: &Identity, account_ticket: &DatabaseTicket,
+    local: &mut AccountSession, member: &Identity, account_ticket: &DatabaseTicket,
 ) -> Result<Account> {
     let account = member.fetch_account(account_ticket).await?;
     let path = account.database().auth_identity().expect("explicit Identity path").clone();
