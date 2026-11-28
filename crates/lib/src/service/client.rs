@@ -863,6 +863,50 @@ impl RemoteConnection {
         }
     }
 
+    pub(crate) async fn pull_delegated(
+        &self,
+        ticket: &crate::sync::DatabaseTicket,
+        key: &PrivateKey,
+        identity: &ID,
+        hints: &Snapshot,
+        now_millis: u64,
+    ) -> crate::Result<()> {
+        use super::protocol::DelegatedPullRequest;
+        use crate::sync::protocol::DelegatedPull;
+
+        self.register_session_key(key).await?;
+        let response = self
+            .request_ok(ServiceRequest::DelegatedPullPrepareV1 {
+                ticket: ticket.clone(),
+            })
+            .await?;
+        let (address, peer) = match response {
+            ServiceResponse::DelegatedPullRouteV1 { address, peer } => (address, peer),
+            other => return Err(unexpected_response("DelegatedPullRouteV1", &other)),
+        };
+        let pull = DelegatedPull::sign(
+            key,
+            &peer,
+            ticket.database_id().clone(),
+            identity.clone(),
+            hints.clone(),
+            now_millis,
+        );
+        match self
+            .request_ok(ServiceRequest::DelegatedPullV1(Box::new(
+                DelegatedPullRequest {
+                    address,
+                    peer,
+                    pull,
+                },
+            )))
+            .await?
+        {
+            ServiceResponse::Ok => Ok(()),
+            other => Err(unexpected_response("Ok", &other)),
+        }
+    }
+
     pub(crate) async fn pending_access_requests(
         &self,
         root_id: &ID,

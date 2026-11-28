@@ -854,26 +854,7 @@ impl Sync {
             .is_some_and(SyncRequestAuth::requires_direct_key);
         let request = SyncRequest::SyncTree(request);
 
-        // Send request via background sync command
-        let (tx, rx) = oneshot::channel();
-        self.background_tx
-            .get()
-            .ok_or(SyncError::NoTransportEnabled)?
-            .send(SyncCommand::SendRequest {
-                span: tracing::Span::current(),
-                address: address.clone(),
-                request: Box::new(request),
-                response: tx,
-            })
-            .await
-            .map_err(|_| {
-                SyncError::CommandSendError("Background sync command channel closed".to_string())
-            })?;
-
-        // Wait for response
-        let response = rx.await.map_err(|_| {
-            SyncError::CommandSendError("Background sync response channel closed".to_string())
-        })??;
+        let response = self.send_request_at(address, request).await?;
 
         // Handle the response (same logic as existing sync_tree_with_peer)
         match response {
@@ -985,10 +966,37 @@ impl Sync {
         Ok(())
     }
 
+    pub(super) async fn send_request_at(
+        &self,
+        address: &Address,
+        request: SyncRequest,
+    ) -> Result<SyncResponse> {
+        // Send request via background sync command
+        let (tx, rx) = oneshot::channel();
+        self.background_tx
+            .get()
+            .ok_or(SyncError::NoTransportEnabled)?
+            .send(SyncCommand::SendRequest {
+                span: tracing::Span::current(),
+                address: address.clone(),
+                request: Box::new(request),
+                response: tx,
+            })
+            .await
+            .map_err(|_| {
+                SyncError::CommandSendError("Background sync command channel closed".to_string())
+            })?;
+
+        // Wait for response
+        rx.await.map_err(|_| {
+            SyncError::CommandSendError("Background sync response channel closed".to_string())
+        })?
+    }
+
     /// Require the finite supplied closure to be locally verified. Verification
     /// is prefix-closed, so a Verified supplied entry also proves its ancestry;
     /// an omitted remote branch is not something this exchange can detect.
-    async fn store_verified_response_entries(
+    pub(super) async fn store_verified_response_entries(
         &self,
         tree_id: &ID,
         entries: Vec<Entry>,
@@ -1134,6 +1142,17 @@ impl Sync {
         expected: Option<&PublicKey>,
         operation: &mut SyncOperation,
     ) -> Result<(Address, PublicKey)> {
+        self.select_address_using(addresses, expected, operation, false)
+            .await
+    }
+
+    pub(super) async fn select_address_using(
+        &self,
+        addresses: &[Address],
+        expected: Option<&PublicKey>,
+        operation: &mut SyncOperation,
+        delegated_pull: bool,
+    ) -> Result<(Address, PublicKey)> {
         operation.routes(addresses.len(), addresses.len());
         if addresses.is_empty() {
             return Err(SyncError::InvalidAddress("Ticket has no address hints".into()).into());
@@ -1152,13 +1171,20 @@ impl Sync {
             let sync = self.clone();
             let addr = addr.clone();
             let addr_info = addr.clone();
-            let cancel = cancel.subscribe();
+            let mut cancel = cancel.subscribe();
             tokio::spawn(
                 async move {
-                    let result = tokio::time::timeout(
-                        Self::ADDRESS_ATTEMPT_TIMEOUT,
-                        sync.connect_to_peer_with_cancel(&addr, cancel),
-                    )
+                    let result = tokio::time::timeout(Self::ADDRESS_ATTEMPT_TIMEOUT, async {
+                        if delegated_pull {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.changed() => Err(SyncError::Network("route probe canceled".into()).into()),
+                                outcome = sync.probe_delegated_pull_peer(&addr) => outcome,
+                            }
+                        } else {
+                            sync.connect_to_peer_with_cancel(&addr, cancel).await
+                        }
+                    })
                     .await;
                     let attempt_timed_out = result.is_err();
                     let result = match result {

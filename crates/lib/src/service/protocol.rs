@@ -43,7 +43,10 @@ use crate::entry::{Entry, ID};
 use crate::service::error::ServiceError;
 use crate::snapshot::Snapshot;
 pub use crate::state::ReadScope;
-use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
+use crate::sync::{
+    Address, DatabaseTicket,
+    protocol::{DelegatedPull, SyncRequestAuth},
+};
 
 /// Protocol version. Version 0 indicates an unstable protocol that may change
 /// without notice between releases. The required revision below makes this
@@ -315,6 +318,14 @@ pub struct TicketBootstrapRequest {
     pub auth: SyncRequestAuth,
 }
 
+/// Relay the caller's signed v1 pull only to the selected peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegatedPullRequest {
+    pub(crate) address: Address,
+    pub(crate) peer: PublicKey,
+    pub(crate) pull: DelegatedPull,
+}
+
 /// Outcome of a [`ServiceRequest::TicketBootstrap`] request.
 ///
 /// Pending and rejected are ordinary protocol outcomes, not transport
@@ -413,6 +424,10 @@ pub enum ServiceRequest {
     /// through its own sync engine. The proof's key must already be in the
     /// connection's session keyset (see `SessionKeyRegister`).
     TicketBootstrap(Box<TicketBootstrapRequest>),
+    /// Find a v1 delegated-pull route without joining or registering any peer.
+    DelegatedPullPrepareV1 { ticket: DatabaseTicket },
+    /// Relay a session-bound, signed one-hop pull and import a verified closure.
+    DelegatedPullV1(Box<DelegatedPullRequest>),
     /// Pending shared access requests, visible only to a current target Admin.
     AccessRequests { root_id: ID, identity: SigKey },
     /// Finalize approval only after a sufficient target grant exists, or reject.
@@ -560,6 +575,11 @@ pub enum ServiceResponse {
     LocalAccountStateExchanged(bool),
     /// Result of a ticket bootstrap (response to `TicketBootstrap`).
     TicketBootstrapOutcome(TicketBootstrapOutcome),
+    /// Answer from a peer that supports delegated pull v1.
+    DelegatedPullRouteV1 {
+        address: Address,
+        peer: PublicKey,
+    },
     AccessRequests(Vec<(String, crate::sync::BootstrapRequest)>),
 }
 
@@ -579,6 +599,8 @@ const REQUEST_VARIANTS: &[&str] = &[
     "SessionKeyRegister",
     "TicketBootstrapPrepare",
     "TicketBootstrap",
+    "DelegatedPullPrepareV1",
+    "DelegatedPullV1",
     "AccessRequests",
     "FinishAccessRequest",
     "AuthenticatedDb",
@@ -632,6 +654,7 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "SessionKeyChallenge",
     "TicketBootstrapRoute",
     "TicketBootstrapOutcome",
+    "DelegatedPullRouteV1",
     "AccessRequests",
 ];
 

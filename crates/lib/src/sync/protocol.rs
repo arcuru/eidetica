@@ -288,6 +288,44 @@ mod request_auth_tests {
     use super::*;
 
     #[test]
+    fn delegated_pull_proof_binds_its_wire_mode_and_fields() -> crate::Result<()> {
+        let key = PrivateKey::generate();
+        let peer = PrivateKey::generate().public_key();
+        let tree = ID::from_bytes("account");
+        let identity = ID::from_bytes("identity");
+        let tips = Snapshot::from([ID::from_bytes("tip")]);
+        let pull = DelegatedPull::sign(&key, &peer, tree, identity, tips, 100);
+        let wire = serde_json::to_vec(&SyncRequest::DelegatedPullV1(pull.clone())).unwrap();
+        let SyncRequest::DelegatedPullV1(decoded) = serde_json::from_slice(&wire).unwrap() else {
+            panic!("unexpected request mode");
+        };
+        decoded.verify(&peer)?;
+        assert!(
+            decoded
+                .verify(&PrivateKey::generate().public_key())
+                .is_err()
+        );
+        assert!(
+            decoded
+                .auth
+                .verify(&peer, &decoded.tree, &decoded.hints)
+                .is_err()
+        );
+        for change in [
+            |p: &mut DelegatedPull| p.tree = ID::from_bytes("other account"),
+            |p: &mut DelegatedPull| p.identity = ID::from_bytes("other identity"),
+            |p: &mut DelegatedPull| p.hints = Snapshot::from([ID::from_bytes("other tip")]),
+            |p: &mut DelegatedPull| p.auth.timestamp_ms += 1,
+            |p: &mut DelegatedPull| p.auth.nonce[0] ^= 1,
+        ] {
+            let mut changed = decoded.clone();
+            change(&mut changed);
+            assert!(changed.verify(&peer).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn membership_proof_binds_mode_and_permission() {
         let key = PrivateKey::generate();
         let peer = PrivateKey::generate().public_key();
@@ -323,6 +361,121 @@ mod request_auth_tests {
                 .is_none()
         );
         assert!(ordinary.verify(&peer, &root, &tips).is_ok());
+    }
+}
+
+/// A read-only v1 pull of a server-selected cut along exactly one Identity.
+/// The concrete member is always the proof key; there is no name, wildcard,
+/// requested grant or client-selected Account cut.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedPull {
+    pub(crate) tree: ID,
+    pub(crate) identity: ID,
+    pub(crate) hints: Snapshot,
+    pub(crate) auth: SyncRequestAuth,
+}
+
+/// A peer's proof that it supports delegated pull v1, without registering
+/// either installation or listing any roots.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DelegatedPullPeer {
+    pub(super) key: PublicKey,
+    pub(super) signature: Vec<u8>,
+}
+
+/// A complete, parent-first closure for the selected target cut.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DelegatedPullEntries {
+    pub(super) tips: Snapshot,
+    pub(super) entries: Vec<Entry>,
+}
+
+pub(super) fn delegated_probe_bytes(challenge: &[u8]) -> Vec<u8> {
+    [
+        b"eidetica/sync/delegated-pull/peer/v1\0".as_slice(),
+        challenge,
+    ]
+    .concat()
+}
+
+impl DelegatedPull {
+    pub(crate) fn sign(
+        key: &PrivateKey,
+        peer: &PublicKey,
+        tree: ID,
+        identity: ID,
+        hints: Snapshot,
+        timestamp_ms: u64,
+    ) -> Self {
+        let mut pull = Self {
+            tree,
+            identity,
+            hints,
+            auth: SyncRequestAuth {
+                key: key.public_key(),
+                timestamp_ms,
+                nonce: generate_challenge(),
+                signature: Vec::new(),
+                membership: false,
+            },
+        };
+        pull.auth.signature = create_challenge_response(pull.signing_bytes(peer), key);
+        pull
+    }
+
+    pub(crate) fn step(&self) -> crate::auth::types::DelegationStep {
+        crate::auth::types::DelegationStep {
+            tree: self.identity.clone(),
+            tips: self.hints.tips().to_vec(),
+        }
+    }
+
+    pub(crate) fn identity(&self) -> crate::auth::SigKey {
+        crate::auth::SigKey::Delegation {
+            path: vec![self.step()],
+            hint: crate::auth::types::KeyHint::from_pubkey(&self.auth.key),
+        }
+    }
+
+    pub(crate) fn verify(&self, peer: &PublicKey) -> crate::Result<()> {
+        use crate::auth::validation::delegation::MAX_DELEGATION_TIPS;
+        if self.tree == self.identity
+            || self.hints.is_empty()
+            || self.hints.len() > MAX_DELEGATION_TIPS
+            || self.auth.membership
+            || self.auth.nonce.len() != crate::auth::CHALLENGE_SIZE
+        {
+            return Err(super::SyncError::AuthenticationFailed(
+                "invalid delegated pull proof".into(),
+            )
+            .into());
+        }
+        verify_challenge_response(
+            self.signing_bytes(peer),
+            &self.auth.signature,
+            &self.auth.key,
+        )
+        .map_err(|_| {
+            super::SyncError::AuthenticationFailed("invalid delegated pull proof".into()).into()
+        })
+    }
+
+    fn signing_bytes(&self, peer: &PublicKey) -> Vec<u8> {
+        // All variable-width fields are length-prefixed. The mode and the
+        // required right (Read) are constants of this versioned proof domain.
+        let mut bytes = b"eidetica/sync/delegated-pull/read/v1\0".to_vec();
+        let mut push = |field: &[u8]| {
+            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(field);
+        };
+        push(peer.to_string().as_bytes());
+        push(self.tree.to_string().as_bytes());
+        push(self.identity.to_string().as_bytes());
+        push(&self.hints.cache_key_bytes());
+        push(&self.auth.timestamp_ms.to_be_bytes());
+        push(&self.auth.nonce);
+        bytes
     }
 }
 
@@ -362,6 +515,10 @@ pub enum SyncRequest {
     SyncTree(SyncTreeRequest),
     /// Send entries for synchronization (backward compatibility)
     SendEntries(Vec<Entry>),
+    /// Side-effect-free challenge for the opt-in delegated pull protocol v1.
+    DelegatedPullProbeV1(Vec<u8>),
+    /// Fetch a private cut without a grant, peer tracking or send-back.
+    DelegatedPullV1(DelegatedPull),
 }
 
 /// Response messages returned from a sync peer.
@@ -392,16 +549,21 @@ pub enum SyncResponse {
     Ack,
     /// Number of entries received (for multiple entries)
     Count(usize),
+    /// Proof of the serving peer's identity for delegated pull v1.
+    DelegatedPullPeerV1(DelegatedPullPeer),
+    /// Verified target ancestry, with no approval outcome or incremental path.
+    DelegatedPullEntriesV1(DelegatedPullEntries),
     /// Error response
     Error(String),
 }
 
-/// Current protocol version - 0 indicates unstable.
+/// Version of the ordinary handshake and tree exchange - 0 indicates unstable.
 ///
 /// `#[non_exhaustive]` does not protect wire compatibility: a peer on an older
 /// version fails to deserialize an unknown variant. Adding a variant to any
 /// serialized type in this protocol (handshake, sync requests/responses) is a
-/// version bump, not a backward-compatible addition. See
+/// version bump, not a backward-compatible addition. Independently versioned
+/// opt-in requests use their own probe, never the v0 handshake or a fallback. See
 /// [`crate::instance::WriteSource`] for the same rule on the service wire.
 pub const PROTOCOL_VERSION: u32 = 0;
 

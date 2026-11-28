@@ -1358,6 +1358,10 @@ impl BackendImpl for SqlxBackend {
         non_failed::snapshot(self, tree).await
     }
 
+    async fn verified_pull_frontiers(&self, trees: [&ID; 3]) -> Result<[Snapshot; 3]> {
+        verified::verified_pull_frontiers(self, trees).await
+    }
+
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
         verified::verified_snapshot(self, tree).await
     }

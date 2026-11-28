@@ -62,6 +62,33 @@ pub async fn verified_snapshot(backend: &SqlxBackend, tree: &ID) -> Result<Snaps
     ))
 }
 
+pub async fn verified_pull_frontiers(
+    backend: &SqlxBackend,
+    trees: [&ID; 3],
+) -> Result<[Snapshot; 3]> {
+    let [a, i, p] = trees.map(ToString::to_string);
+    // A single statement observes all three trees under one MVCC snapshot
+    // on Postgres as well as SQLite, including at Read Committed.
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT tree_id, entry_id FROM verified_tips WHERE tree_id IN ($1, $2, $3)")
+            .bind(&a)
+            .bind(&i)
+            .bind(&p)
+            .fetch_all(backend.pool())
+            .await
+            .sql_context("Failed to read coherent verified frontiers")?;
+    let mut tips: [Vec<ID>; 3] = Default::default();
+    for (tree, entry) in rows {
+        let id = ID::parse(&entry)?;
+        for (key, bucket) in [&a, &i, &p].into_iter().zip(&mut tips) {
+            if *key == tree {
+                bucket.push(id.clone());
+            }
+        }
+    }
+    Ok(tips.map(Snapshot::new))
+}
+
 pub async fn update_verification_status(
     backend: &SqlxBackend,
     id: &ID,

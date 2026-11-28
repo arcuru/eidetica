@@ -66,7 +66,7 @@ const MAX_REQUEST_AGE_MS: u64 = 60_000;
 /// Default implementation of SyncHandler with database backend access.
 pub struct SyncHandlerImpl {
     instance: WeakInstance,
-    sync_tree_id: ID,
+    pub(super) sync_tree_id: ID,
     /// Nonces spent within the freshness window, keyed by the claiming key.
     ///
     /// Makes each signature single-use: without this, anyone who observes a
@@ -98,7 +98,18 @@ impl SyncHandlerImpl {
     fn authenticate_request(&self, request: &SyncTreeRequest) -> Result<PublicKey> {
         let key = self.verify_request_signature(request)?;
         let auth = request.auth.as_ref().expect("signature was verified");
+        self.spend_nonce(auth)?;
+        Ok(key)
+    }
+
+    pub(super) fn spend_nonce(&self, auth: &SyncRequestAuth) -> Result<()> {
         let now = self.instance()?.clock().now_millis();
+        if now.abs_diff(auth.timestamp_ms) > MAX_REQUEST_AGE_MS {
+            return Err(SyncError::AuthenticationFailed(
+                "request timestamp outside the freshness window".into(),
+            )
+            .into());
+        }
 
         // The map holds one entry per verified request in the last window, so
         // it is bounded by request rate, not by uptime. Cap it if a peer can
@@ -117,7 +128,7 @@ impl SyncHandlerImpl {
             );
         }
 
-        Ok(key)
+        Ok(())
     }
 
     /// Verify possession without consuming the request nonce.
@@ -184,7 +195,7 @@ impl SyncHandlerImpl {
     ///
     /// # Returns
     /// A Database instance for the sync tree with device key authentication.
-    async fn get_sync_tree(&self) -> Result<Database> {
+    pub(super) async fn get_sync_tree(&self) -> Result<Database> {
         // Load sync tree with the device key
         let instance = self.instance()?;
         let signing_key = instance.signing_key()?.clone();
@@ -328,6 +339,10 @@ impl SyncHandler for SyncHandlerImpl {
             SyncRequest::SyncTree(sync_req) => {
                 debug!(tree_id = %sync_req.tree_id, tips_count = sync_req.our_tips.len(), "Received sync tree request");
                 self.handle_sync_tree(sync_req, context).await
+            }
+            SyncRequest::DelegatedPullProbeV1(challenge) => self.delegated_pull_probe(challenge),
+            SyncRequest::DelegatedPullV1(pull) => {
+                self.serve_delegated_pull(pull, async || {}).await
             }
             SyncRequest::SendEntries(entries) => {
                 // Process and store the received entries
