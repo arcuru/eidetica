@@ -988,6 +988,16 @@ impl Database {
         self.set_shared(true).await
     }
 
+    /// Enable sharing for this tracked root and return its ordinary bootstrap ticket.
+    ///
+    /// The ticket locates this database; it does not grant the recipient access.
+    /// If ticket creation fails after sharing was enabled, sharing remains enabled.
+    /// Retry [`Self::ticket`] or explicitly call [`Self::stop_sharing`].
+    pub async fn share_ticket(&self) -> Result<DatabaseTicket> {
+        self.share().await?;
+        self.ticket().await
+    }
+
     /// Disable this handle owner's sharing preference.
     pub async fn stop_sharing(&self) -> Result<()> {
         self.set_shared(false).await
