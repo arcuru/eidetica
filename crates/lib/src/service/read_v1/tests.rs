@@ -100,6 +100,8 @@ fn test_v1_proof_matches_independent_vector_and_binds_context() {
 enum Script {
     MissingTerminal,
     LostTrailers,
+    StatusBeforeStart,
+    StatusAfterData,
     IntactCar,
     OmittedRoot,
     OversizedSection,
@@ -144,12 +146,19 @@ impl reads_server::Reads for Script {
             plan.key.verify(&plan.transcript(&challenge), &proof).unwrap();
             let final_input = input.message().await?;
             assert!(final_input.is_none());
+            if matches!(script, Script::StatusBeforeStart) {
+                Err(Status::permission_denied("test status without terminal"))?;
+            }
             let context = plan.wire_context(PRODUCER, &Snapshot::EMPTY);
             yield frame(Frame::Start(context.clone()));
             match script {
-                Script::MissingTerminal | Script::LostTrailers => {
+                Script::MissingTerminal | Script::LostTrailers | Script::StatusAfterData => {
                     yield frame(Frame::Data(Bytes::from_static(br#"{"children":{}}"#)));
                     if matches!(script, Script::MissingTerminal) { return; }
+                    if matches!(script, Script::StatusAfterData) {
+                        tokio::task::yield_now().await;
+                        Err(Status::resource_exhausted("test status without terminal"))?;
+                    }
                 }
                 Script::IntactCar | Script::OmittedRoot | Script::OversizedSection => {
                     let mut car = hex::decode(super::car_fixture::CAR).unwrap();
@@ -169,6 +178,7 @@ impl reads_server::Reads for Script {
                         yield frame(Frame::Data(Bytes::copy_from_slice(&[byte])));
                     }
                 }
+                Script::StatusBeforeStart => unreachable!(),
             }
             yield frame(Frame::End(End { outcome: Outcome::Complete.into(), context: Some(context) }));
             if matches!(script, Script::LostTrailers) {
@@ -212,7 +222,19 @@ fn fixture_context() -> (DatabaseKey, ID, Snapshot) {
 
 #[tokio::test]
 async fn test_v1_sdk_requires_terminal_and_clean_grpc_status() {
-    for script in [Script::MissingTerminal, Script::LostTrailers] {
+    exercise(Script::StatusBeforeStart, async |client| {
+        let (key, db, at) = fixture_context();
+        assert!(matches!(
+            client.read_state(&key, &db, &at, "data").await,
+            Err(ReadError::Incomplete)
+        ));
+    })
+    .await;
+    for script in [
+        Script::MissingTerminal,
+        Script::LostTrailers,
+        Script::StatusAfterData,
+    ] {
         exercise(script, async |client| {
             let (key, db, at) = fixture_context();
             let mut stream = client.read_state(&key, &db, &at, "data").await.unwrap();

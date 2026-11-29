@@ -99,6 +99,14 @@ async fn test_v1_state_pins_context_and_isolates_signers_and_native_logins() -> 
             .value
             .is_empty()
     );
+    let earlier_history = client
+        .history(&member, root, old.at.snapshot())
+        .await?
+        .collect_complete()
+        .await?;
+    assert_eq!(earlier_history.context, old);
+    assert_eq!(earlier_history.value.len(), 1);
+    assert_eq!(earlier_history.value[0].id_ref(), root);
 
     let writer = db.clone();
     let key = member.public_key();
@@ -132,13 +140,22 @@ async fn test_v1_state_pins_context_and_isolates_signers_and_native_logins() -> 
         client.capture(&member, root).await,
         Err(ReadError::Denied)
     ));
-    assert!(matches!(
-        client.history(&member, root, before.at.snapshot()).await,
-        Err(ReadError::Denied)
-    ));
+    let history = client
+        .history(&member, root, before.at.snapshot())
+        .await?
+        .collect_complete()
+        .await?;
+    assert_eq!(history.context, before);
+    assert_eq!(history.value.len(), 2);
+    assert_eq!(history.value[0].id_ref(), &before.at.snapshot().tips()[0]);
+    assert_eq!(history.value[1].id_ref(), root);
     for cut in [old.at.snapshot(), latest.at.snapshot()] {
         assert!(matches!(
             client.read_state(&member, root, cut, "_index").await,
+            Err(ReadError::Denied)
+        ));
+        assert!(matches!(
+            client.history(&member, root, cut).await,
             Err(ReadError::Denied)
         ));
     }
@@ -257,7 +274,14 @@ async fn test_v1_car_covers_all_branches_at_one_cut() -> TestResult {
     let path = dir.path().join("read.sock");
     let (instance, owner) = instance().await?;
     let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
-    let base = db.snapshot().await?;
+    let trunk = db.new_transaction().await?;
+    trunk
+        .get_store::<DocStore>("notes")
+        .await?
+        .set("trunk", "common parent")
+        .await?;
+    let trunk = trunk.commit().await?;
+    let base = Snapshot::from([trunk.clone()]);
     let a = db.new_transaction_at(&base).await?;
     let b = db.new_transaction_at(&base).await?;
     a.get_store::<DocStore>("notes")
@@ -275,23 +299,31 @@ async fn test_v1_car_covers_all_branches_at_one_cut() -> TestResult {
     let client = ReadClient::connect(&path).await?;
     let cut = client.capture(&owner, root).await?;
     assert_eq!(cut.at.snapshot(), &Snapshot::from([a.clone(), b.clone()]));
+    let state = || client.read_state(&owner, root, cut.at.snapshot(), "notes");
+    let current = state().await?.collect_complete().await?;
+    assert_eq!(current.value.get_as::<&str>("trunk"), Some("common parent"));
+    assert_eq!(current.value.get_as::<&str>("b"), Some("independent"));
+    assert_eq!(current.value.get_as::<&str>("a").unwrap().len(), 300_000);
     let mut stream = client.history(&owner, root, cut.at.snapshot()).await?;
     let first = stream.next_entry().await?.unwrap();
     assert!(first.id() == a || first.id() == b);
     db.with_transaction(|tx| async move { tx.get_settings()?.set_name("advanced").await })
         .await?;
+    let historical = state().await?.collect_complete().await?;
+    assert_eq!(historical.context, current.context);
+    assert_eq!(historical.value, current.value);
     let mut blocks = vec![first];
     while let Some(entry) = stream.next_entry().await? {
         blocks.push(entry);
     }
     assert_eq!(stream.finish()?, cut);
-    for id in [root, &a, &b] {
+    for id in [root, &trunk, &a, &b] {
         let streamed = blocks.iter().find(|entry| entry.id_ref() == id).unwrap();
         let local = db.get_entry(id).await?;
         assert_eq!(streamed.canonical_bytes()?, local.canonical_bytes()?);
         assert!(db.verify_entry_signature(id).await?);
     }
-    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks.len(), 4);
     let delivered = client
         .history(&owner, root, cut.at.snapshot())
         .await?
@@ -585,6 +617,13 @@ async fn test_v1_state_delegation_uses_current_or_committed_authority() -> TestR
         .collect_complete()
         .await?;
     assert_eq!(still_readable.context.source, granted);
+    let history = client
+        .history(&member, db.root_id(), granted.at.snapshot())
+        .await?
+        .collect_complete()
+        .await?;
+    assert_eq!(history.context, granted);
+    assert!(history.value.iter().any(|entry| entry.id_ref() == db.root_id()));
     assert!(matches!(
         client
             .read_state(&member, db.root_id(), before.at.snapshot(), "_index")
