@@ -214,6 +214,9 @@ impl ReadClient {
         let challenge = match receive(&mut body, deadline).await? {
             Some(read_frame::Frame::Challenge(challenge)) => challenge,
             Some(read_frame::Frame::End(end)) => {
+                // An early outcome asks for no proof. Close the request half
+                // before waiting for the response's final status.
+                drop(send);
                 return Err(early_end(&mut body, deadline, end).await);
             }
             _ => return Err(ReadError::Incomplete),

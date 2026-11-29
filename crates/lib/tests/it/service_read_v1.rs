@@ -524,10 +524,8 @@ async fn test_v1_cold_work_budgets() -> TestResult {
         assert!(stream.next_entry().await?.is_some());
         stalled.push(stream);
     }
-    assert!(matches!(
-        client.capture(&owner, root).await,
-        Err(ReadError::Limit)
-    ));
+    let saturated = timeout(Duration::from_secs(5), client.capture(&owner, root)).await?;
+    assert!(matches!(saturated, Err(ReadError::Limit)), "{saturated:?}");
     let control = timeout(Duration::from_secs(2), ReadClient::connect(&path)).await??;
     let after_stall = memory.bounded_entry_read_counts();
     assert!(after_stall.0 - before_stall.0 < 128);

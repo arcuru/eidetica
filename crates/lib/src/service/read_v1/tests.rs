@@ -98,6 +98,7 @@ fn test_v1_proof_matches_independent_vector_and_binds_context() {
 
 #[derive(Clone, Copy)]
 enum Script {
+    EarlyLimit,
     MissingTerminal,
     LostTrailers,
     StatusBeforeStart,
@@ -138,6 +139,12 @@ impl reads_server::Reads for Script {
             };
             let plan = Plan::parse(query).unwrap();
             let frame = |frame| ReadFrame { frame: Some(frame) };
+            if matches!(script, Script::EarlyLimit) {
+                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+                let after_end = input.message().await?;
+                assert!(after_end.is_none());
+                return;
+            }
             let challenge = challenge();
             yield frame(Frame::Challenge(challenge.clone()));
             let Some(read_input::Frame::Signature(proof)) = input.message().await?.and_then(|m| m.frame) else {
@@ -178,7 +185,7 @@ impl reads_server::Reads for Script {
                         yield frame(Frame::Data(Bytes::copy_from_slice(&[byte])));
                     }
                 }
-                Script::StatusBeforeStart => unreachable!(),
+                Script::EarlyLimit | Script::StatusBeforeStart => unreachable!(),
             }
             yield frame(Frame::End(End { outcome: Outcome::Complete.into(), context: Some(context) }));
             if matches!(script, Script::LostTrailers) {
@@ -256,6 +263,16 @@ async fn test_v1_sdk_requires_terminal_and_clean_grpc_status() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn test_v1_sdk_half_closes_after_early_terminal() {
+    exercise(Script::EarlyLimit, async |client| {
+        let (key, db, _) = fixture_context();
+        let result = timeout(Duration::from_secs(3), client.capture(&key, &db)).await;
+        assert!(matches!(result, Ok(Err(ReadError::Limit))), "{result:?}");
+    })
+    .await;
 }
 
 #[tokio::test]
