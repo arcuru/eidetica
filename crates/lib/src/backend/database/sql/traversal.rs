@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use crate::backend::errors::BackendError;
+use crate::backend::{IndexedStore, VerificationStatus, errors::BackendError};
 use crate::entry::{Entry, ID};
 use crate::{Result, Snapshot};
 
@@ -114,44 +114,54 @@ pub async fn try_verified_store_snapshot(
     )))
 }
 
-pub(super) async fn indexed_store_tips_at(
+pub(super) async fn indexed_store_at(
     backend: &SqlxBackend,
     tree: &ID,
     store: &str,
     at: &Snapshot,
-    max_tips: usize,
-) -> Result<Option<Snapshot>> {
-    // Limit the lookup itself, not just the result we give the reader. One
-    // statement snapshot keeps all three indexes consistent under advancement.
-    let rows: Vec<(i32, String)> = sqlx::query_as(
-        "SELECT 0, entry_id FROM tips WHERE tree_id = $1 AND store_name = ''
+    max_entries: usize,
+) -> Result<Option<IndexedStore>> {
+    if at.is_empty() {
+        return Ok(None);
+    }
+    // Raw SQL tips can be suppressed by out-of-order Store links, even from
+    // another tree. Use the named Store's membership index instead. Take
+    // both views in one statement and cap the rows before checking statuses.
+    let rows: Vec<(i32, String, i64)> = sqlx::query_as(
+        "WITH frontier AS (
+             SELECT entry_id FROM verified_tips WHERE tree_id = $1 LIMIT $3
+         ), members AS (
+             SELECT entry_id FROM subtrees WHERE tree_id = $1 AND store_name = $2 LIMIT $4
+         )
+         SELECT 0, entry_id, CAST(0 AS BIGINT) FROM frontier
          UNION ALL
-         SELECT 1, entry_id FROM verified_tips WHERE tree_id = $1
-         UNION ALL
-         SELECT 2, entry_id FROM tips WHERE tree_id = $1 AND store_name = $2
-         LIMIT $3",
+         SELECT 1, members.entry_id, entries.verification_status
+         FROM members JOIN entries ON entries.id = members.entry_id",
     )
     .bind(tree.to_string())
     .bind(store)
-    .bind(i64::try_from(max_tips.saturating_mul(3).saturating_add(1)).unwrap_or(i64::MAX))
+    .bind(i64::try_from(at.len().saturating_add(1)).unwrap_or(i64::MAX))
+    .bind(i64::try_from(max_entries.saturating_add(1)).unwrap_or(i64::MAX))
     .fetch_all(backend.pool())
     .await
-    .sql_context("Failed to read bounded indexed Store tips")?;
-    let [mut raw, mut verified, mut store_tips] = [Vec::new(), Vec::new(), Vec::new()];
-    for (kind, id) in rows {
-        match kind {
-            0 => raw.push(ID::parse(&id)?),
-            1 => verified.push(ID::parse(&id)?),
-            _ => store_tips.push(ID::parse(&id)?),
+    .sql_context("Failed to read bounded indexed Store membership")?;
+    let mut verified = Vec::new();
+    let mut members = Vec::new();
+    let mut indexed = 0;
+    for (kind, id, status) in rows {
+        if kind == 0 {
+            verified.push(ID::parse(&id)?);
+        } else {
+            indexed += 1;
+            if VerificationStatus::from_db_int(status)? == VerificationStatus::Verified {
+                members.push(ID::parse(&id)?);
+            }
         }
     }
-    if at.is_empty() || Snapshot::new(raw) != *at || Snapshot::new(verified) != *at {
+    if indexed > max_entries || Snapshot::new(verified) != *at {
         return Ok(None);
     }
-    if store_tips.len() > max_tips {
-        return Err(crate::state::StateError::Limit.into());
-    }
-    Ok(Some(Snapshot::new(store_tips)))
+    Ok(Some(IndexedStore::Members(members)))
 }
 
 /// Get store tips that are reachable from the given main tree entries.

@@ -57,9 +57,9 @@ use sqlx::{AnyPool, Executor};
 use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
-    BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
-    RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-    VerificationStatus,
+    BackendImpl, DerivedCachePolicy, IndexedStore, InstanceMetadata, InstanceSecrets,
+    RecordMutations, RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle,
+    StoreStateRequest, VerificationStatus,
 };
 use crate::entry::{Entry, ID};
 use crate::snapshot::Snapshot;
@@ -1366,14 +1366,14 @@ impl BackendImpl for SqlxBackend {
         ))
     }
 
-    async fn indexed_store_tips_at(
+    async fn indexed_store_at(
         &self,
         tree: &ID,
         store: &str,
         at: &Snapshot,
-        max_tips: usize,
-    ) -> Result<Option<Snapshot>> {
-        traversal::indexed_store_tips_at(self, tree, store, at, max_tips).await
+        max_entries: usize,
+    ) -> Result<Option<IndexedStore>> {
+        traversal::indexed_store_at(self, tree, store, at, max_entries).await
     }
 
     async fn get_verification_status(&self, id: &ID) -> Result<VerificationStatus> {

@@ -24,7 +24,7 @@ use crate::{
     Result,
     auth::{
         crypto::{PrivateKey, sign_entry},
-        types::AuthInfo,
+        types::{AuthInfo, SigKey},
     },
     constants::ROOT,
     store::StoreError,
@@ -279,8 +279,68 @@ impl Entry {
         &self.identity_and_size().0
     }
 
-    pub(crate) fn canonical_len(&self) -> usize {
-        self.identity_and_size().1
+    /// Return the canonical length if this Entry fits the request. After a
+    /// JSON restart the memo may be cold. Bound the size of the encoder's
+    /// temporary map buffers before invoking it, not just its output writer.
+    pub(crate) fn bounded_canonical_len(&self, max_bytes: usize) -> Option<usize> {
+        if self.id_cache.0.get().is_none() {
+            self.check_encoding_input(max_bytes)?;
+        }
+        let size = self.identity_and_size().1;
+        (size <= max_bytes).then_some(size)
+    }
+
+    fn check_encoding_input(&self, mut remaining: usize) -> Option<()> {
+        // Lower bound: every variable-sized string and byte slice, and at
+        // least one encoded byte per collection element. This costs no
+        // payload scan or copy and bounds a near-limit encode by O(max_bytes).
+        fn charge_bytes(remaining: &mut usize, size: usize) -> Option<()> {
+            *remaining = remaining.checked_sub(size)?;
+            Some(())
+        }
+        fn charge_links(remaining: &mut usize, ids: &[ID]) -> Option<()> {
+            if ids.len() > *remaining {
+                return None;
+            }
+            for id in ids {
+                // A DAG-CBOR CID also has a tag, byte-string header and
+                // identity byte. The empty ID is encoded as null instead.
+                charge_bytes(
+                    remaining,
+                    id.as_cid().map_or(1, |cid| cid.encoded_len() + 4),
+                )?;
+            }
+            Some(())
+        }
+        charge_links(&mut remaining, &self.tree.parents)?;
+        charge_bytes(
+            &mut remaining,
+            self.tree.metadata.as_ref().map_or(0, Vec::len),
+        )?;
+        // Each node includes at least the map, name and parents headers and
+        // field names. A coarse lower bound avoids mirroring the codec.
+        charge_bytes(&mut remaining, self.subtrees.len().saturating_mul(8))?;
+        for subtree in &self.subtrees {
+            charge_bytes(&mut remaining, subtree.name.len())?;
+            charge_links(&mut remaining, &subtree.parents)?;
+            charge_bytes(&mut remaining, subtree.data.as_ref().map_or(0, Vec::len))?;
+        }
+        charge_bytes(
+            &mut remaining,
+            self.auth.signature.as_ref().map_or(0, String::len),
+        )?;
+        charge_bytes(
+            &mut remaining,
+            self.auth.hint().name.as_ref().map_or(0, String::len),
+        )?;
+        if let SigKey::Delegation { path, .. } = &self.auth.key {
+            charge_bytes(&mut remaining, path.len().saturating_mul(8))?;
+            for step in path {
+                charge_links(&mut remaining, std::slice::from_ref(&step.tree))?;
+                charge_links(&mut remaining, &step.tips)?;
+            }
+        }
+        Some(())
     }
 
     fn identity_and_size(&self) -> &(ID, usize) {

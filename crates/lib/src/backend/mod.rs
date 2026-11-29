@@ -264,6 +264,14 @@ pub use errors::BackendError;
 pub(crate) use split::derived_cache_storage_via;
 pub use split::{DerivedCacheStorage, SplitBackend};
 
+/// Bounded index coverage for a named Store at an exact Verified root cut.
+pub enum IndexedStore {
+    /// Complete Store frontier. Every Store ancestor belongs to the cut.
+    Tips(Snapshot),
+    /// Every Store contribution at the cut. Do not follow links outside this set.
+    Members(Vec<ID>),
+}
+
 /// Verdict of a bounded, tree-scoped reachability query
 /// ([`check_targets_reachable_from`](BackendImpl::check_targets_reachable_from)).
 ///
@@ -526,16 +534,16 @@ pub trait BackendImpl: Send + Sync + Any {
         Err(crate::state::StateError::Refused.into())
     }
 
-    /// Optional bounded indexed lookup for a specific root cut. Only return
-    /// Store tips if the indexed raw and retained Verified root frontiers both
-    /// match `at` in one backend view. `None` requests an ancestry walk.
-    async fn indexed_store_tips_at(
+    /// Optional bounded index coverage for a specific root cut. Verify that
+    /// the index covers exactly `at` in one backend view. `None` requests a
+    /// bounded main-ancestry walk.
+    async fn indexed_store_at(
         &self,
         _tree: &ID,
         _store: &str,
         _at: &Snapshot,
-        _max_tips: usize,
-    ) -> Result<Option<Snapshot>> {
+        _max_entries: usize,
+    ) -> Result<Option<IndexedStore>> {
         Ok(None)
     }
 

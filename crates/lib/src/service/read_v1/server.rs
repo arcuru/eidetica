@@ -112,11 +112,12 @@ impl reads_server::Reads for ReadService {
     ) -> Result<Response<ReadFrames>, Status> {
         // Acquire before waiting on an untrusted request stream. Capability
         // reads bypass this pool and so can't queue behind bulk producers.
-        let permit = self
-            .reads
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("active read limit"))?;
+        let Ok(permit) = self.reads.clone().try_acquire_owned() else {
+            // Domain outcomes require an End frame and OK trailers, even
+            // when admission fails before we read or authenticate the query.
+            let frames = futures_util::stream::iter([Ok(terminal(Outcome::Limit, None))]);
+            return Ok(Response::new(Box::pin(frames)));
+        };
         let mut input = request.into_inner();
         let instance = self.instance.clone();
         let admission = self.admission.clone();
@@ -260,7 +261,7 @@ fn produce(
                 context
             }
             Operation::History { at } => {
-                reader.authorize_history(&plan.context(at)).await.map_err(engine_error)?;
+                reader.authorize_explicit_cut(&plan.context(at)).await.map_err(engine_error)?;
                 let backend = instance.require_local_engine().map_err(engine_error)?;
                 let context = plan.wire_context(producer, at);
                 yield frame(read_frame::Frame::Start(context.clone()));

@@ -166,13 +166,6 @@ impl<'de> Deserialize<'de> for InMemory {
                 .map_err(serde::de::Error::custom)?;
         }
 
-        // Prime encoded lengths while opening the already materialized file.
-        // A bounded service point read must be able to reject a large Entry
-        // before cloning or re-encoding it, including after a restart.
-        for entry in inner.entries.values() {
-            let _ = entry.canonical_len();
-        }
-
         Ok(InMemory {
             inner: RwLock::new(inner),
             store_state_point_reads: std::sync::atomic::AtomicUsize::new(0),

@@ -198,14 +198,39 @@ impl<'a> StateReader<'a> {
     pub async fn read_doc(&self, context: &ReadContext, store: &str) -> Result<ComputedDoc> {
         self.admit(context.database(), StateOperation::ReadDoc { store })?;
         let backend = self.instance.require_local_engine()?;
+        if let Some(settings) = self.authorize_explicit_cut(context).await?
+            && store == SETTINGS
+        {
+            return Ok(ComputedDoc {
+                context: context.clone(),
+                store: store.to_owned(),
+                value: settings,
+            });
+        }
+        self.compute_doc(&*backend, context, store).await
+    }
+
+    /// Authorize an explicit Verified cut for either State or whole-Entry
+    /// History. Return the already folded Settings only on historical Read.
+    pub(crate) async fn authorize_explicit_cut(
+        &self,
+        context: &ReadContext,
+    ) -> Result<Option<Doc>> {
+        let backend = self.instance.require_local_engine()?;
         let verified = self.verified_database(context.database()).await?;
-        let current_read = match self.authorize_current(context.database(), &verified).await {
-            Err(error) if is_admission_failure(&error) => return Err(error),
-            result => result,
+        let settings = self.current_settings(context.database(), &verified).await?;
+        let current_read = match self.authorize_settings(&settings, false).await {
+            Ok(()) => true,
+            Err(crate::Error::State(StateError::Denied)) => false,
+            Err(error) => return Err(error),
         };
         if context.scope() != ReadScope::Verified {
-            current_read?;
-            return Err(StateError::UnsupportedProjection.into());
+            return Err(if current_read {
+                StateError::UnsupportedProjection
+            } else {
+                StateError::Denied
+            }
+            .into());
         }
 
         let boundary = if context.snapshot().is_empty() {
@@ -221,27 +246,20 @@ impl<'a> StateReader<'a> {
         } else {
             Ok(())
         };
-        if current_read.is_ok() {
+        if current_read {
             boundary?;
-        } else {
-            // Without current Read, don't report boundary details until the
-            // requested cut has itself been validated and authorized.
-            boundary.map_err(deny_except_admission)?;
-            let settings = self
-                .fold(&*backend, context, SETTINGS)
-                .await
-                .map_err(deny_except_admission)?;
-            self.authorize_settings(&auth_from_doc(&settings), true)
-                .await?;
-            if store == SETTINGS {
-                return Ok(ComputedDoc {
-                    context: context.clone(),
-                    store: store.to_owned(),
-                    value: settings,
-                });
-            }
+            return Ok(None);
         }
-        self.compute_doc(&*backend, context, store).await
+        // Without current Read, don't report boundary details until the
+        // requested cut has itself been validated and authorized.
+        boundary.map_err(deny_except_admission)?;
+        let settings = self
+            .fold(&*backend, context, SETTINGS)
+            .await
+            .map_err(deny_except_admission)?;
+        self.authorize_settings(&auth_from_doc(&settings), true)
+            .await?;
+        Ok(Some(settings))
     }
 
     // Keep the legacy JSON adapter's implicit-latest shape out of new State
@@ -264,7 +282,8 @@ impl<'a> StateReader<'a> {
 
     async fn authorize(&self, database: &ID) -> Result<VerifiedDatabase> {
         let verified = self.verified_database(database).await?;
-        self.authorize_current(database, &verified).await?;
+        let settings = self.current_settings(database, &verified).await?;
+        self.authorize_settings(&settings, false).await?;
         Ok(verified)
     }
 
@@ -297,15 +316,19 @@ impl<'a> StateReader<'a> {
         Ok(VerifiedDatabase { at, legacy })
     }
 
-    async fn authorize_current(&self, database: &ID, verified: &VerifiedDatabase) -> Result<()> {
-        let settings = if let Some(work) = self.work {
+    async fn current_settings(
+        &self,
+        database: &ID,
+        verified: &VerifiedDatabase,
+    ) -> Result<AuthSettings> {
+        if let Some(work) = self.work {
             let backend = self.instance.require_local_engine()?;
-            auth_from_doc(
+            Ok(auth_from_doc(
                 &work
                     .fold(&*backend, database, &verified.at, SETTINGS, false)
                     .await
                     .map_err(deny_except_admission)?,
-            )
+            ))
         } else {
             verified
                 .legacy
@@ -313,9 +336,8 @@ impl<'a> StateReader<'a> {
                 .ok_or(StateError::Denied)?
                 .auth_settings_at(&verified.at)
                 .await
-                .map_err(|_| StateError::Denied)?
-        };
-        self.authorize_settings(&settings, false).await
+                .map_err(deny_except_admission)
+        }
     }
 
     async fn authorize_settings(&self, settings: &AuthSettings, at_cut: bool) -> Result<()> {
@@ -331,26 +353,6 @@ impl<'a> StateReader<'a> {
         )
         .await
         .map_err(deny_except_admission)?;
-        Ok(())
-    }
-
-    /// History delivery does not inherit the historical State grant rule.
-    #[cfg(all(unix, feature = "service"))]
-    pub(crate) async fn authorize_history(&self, context: &ReadContext) -> Result<()> {
-        let verified = self.authorize(context.database()).await?;
-        if context.scope() != ReadScope::Verified || context.snapshot().is_empty() {
-            return Err(StateError::InvalidBoundary.into());
-        }
-        if context.snapshot() != &verified.at {
-            let backend = self.instance.require_local_engine()?;
-            self.require_reachable(
-                &*backend,
-                context.database(),
-                &verified.at,
-                context.snapshot().tips(),
-            )
-            .await?;
-        }
         Ok(())
     }
 

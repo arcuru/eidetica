@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Result,
     backend::{
-        BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
-        RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-        VerificationStatus, errors::BackendError, private_cache,
+        BackendImpl, DerivedCachePolicy, IndexedStore, InstanceMetadata, InstanceSecrets,
+        RecordMutations, RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle,
+        StoreStateRequest, VerificationStatus, errors::BackendError, private_cache,
     },
     entry::{Entry, ID},
     snapshot::Snapshot,
@@ -836,10 +836,9 @@ impl BackendImpl for InMemory {
             .entries
             .get(id)
             .ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
-        let size = entry.canonical_len();
-        if size > max_bytes {
-            return Err(crate::state::StateError::Limit.into());
-        }
+        let size = entry
+            .bounded_canonical_len(max_bytes)
+            .ok_or(crate::state::StateError::Limit)?;
         #[cfg(feature = "testing")]
         {
             self.bounded_reads.fetch_add(1, Ordering::Relaxed);
@@ -860,13 +859,13 @@ impl BackendImpl for InMemory {
         Ok(storage::verified_snapshot(&inner, tree))
     }
 
-    async fn indexed_store_tips_at(
+    async fn indexed_store_at(
         &self,
         tree: &ID,
         store: &str,
         at: &Snapshot,
-        max_tips: usize,
-    ) -> Result<Option<Snapshot>> {
+        max_entries: usize,
+    ) -> Result<Option<IndexedStore>> {
         let inner = self.inner.read().unwrap();
         let Some((raw, verified)) = inner.tips.get(tree).zip(inner.verified.get(tree)) else {
             return Ok(None);
@@ -881,12 +880,15 @@ impl BackendImpl for InMemory {
             return Ok(None);
         }
         let Some(tips) = raw.subtree_tips.get(store) else {
-            return Ok(Some(Snapshot::EMPTY));
+            // Older JSON files may not have retained a per-Store index.
+            return Ok(None);
         };
-        if tips.len() > max_tips {
+        if tips.len() > max_entries {
             return Err(crate::state::StateError::Limit.into());
         }
-        Ok(Some(Snapshot::new(tips.iter().cloned().collect())))
+        Ok(Some(IndexedStore::Tips(Snapshot::new(
+            tips.iter().cloned().collect(),
+        ))))
     }
 
     /// Gets the verification status of an entry.

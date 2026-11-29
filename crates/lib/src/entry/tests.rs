@@ -675,6 +675,41 @@ fn test_id_memo_is_not_serialized() {
     );
 }
 
+#[tokio::test]
+async fn test_v1_bounded_entry_size_stays_lazy_after_json_restart() {
+    use crate::{
+        Error,
+        backend::{BackendImpl, database::InMemory},
+        state::StateError,
+    };
+
+    let backend = InMemory::new();
+    let entry = Entry::root_builder()
+        .set_subtree_data("large", vec![42; 8192])
+        .build()
+        .unwrap();
+    let id = entry.id();
+    let length = entry.canonical_bytes().unwrap().len();
+    backend.put(entry).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("entries.json");
+    backend.save_to_file(&path).unwrap();
+    let loaded = InMemory::load_from_file(&path).await.unwrap();
+    assert!(loaded.get(&id).await.unwrap().id_cache.0.get().is_none());
+    assert!(matches!(
+        loaded.get_bounded(&id, 4096).await,
+        Err(Error::State(StateError::Limit))
+    ));
+    assert!(loaded.get(&id).await.unwrap().id_cache.0.get().is_none());
+    let (entry, measured) = loaded.get_bounded(&id, length).await.unwrap();
+    assert_eq!(measured, length);
+    assert_eq!(entry.id(), id);
+    assert!(matches!(
+        loaded.get_bounded(&id, length - 1).await,
+        Err(Error::State(StateError::Limit))
+    ));
+}
+
 const WIRE_FORMAT_GOLDEN: &str = "a363736967a1636b6579a166446972656374a16468696e74a06474726565a264726f6f74d82a58250001551e2092a2b787a06d7272df43eaf87acc3b9c1d315d79d599d61c285983483e43199867706172656e747381d82a58250001551e20ebdea6058df2230dc25b7a7c7b487b470c508c2e0a5119c96893c443de3a9e7968737562747265657381a364646174614576616c7565646e616d65647465737467706172656e747380";
 const WIRE_FORMAT_GOLDEN_ID: &str = "bafyr4if5qqizbeab6d2g5swlaa7mw5cvo554v6jb3pvfd5s6nmdmjc6qdu";
 

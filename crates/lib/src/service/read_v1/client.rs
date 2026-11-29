@@ -7,7 +7,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
-    Code, Status, Streaming,
+    Streaming,
     transport::{Channel, Endpoint},
 };
 
@@ -67,7 +67,7 @@ impl ReadClient {
         )
         .await
         .map_err(|_| ReadError::Incomplete)?
-        .map_err(status_error)?
+        .map_err(|_| ReadError::Incomplete)?
         .into_inner();
         let Capabilities {
             revision,
@@ -116,6 +116,7 @@ impl ReadClient {
     }
 
     /// Read a supported built-in Doc projection at an explicit Verified cut.
+    /// Requires Read at the cut or at the server's latest Verified frontier.
     /// Stream chunks are provisional; only `finish` after exhaustion succeeds.
     pub async fn read_state(
         &self,
@@ -149,8 +150,9 @@ impl ReadClient {
     }
 
     /// Stream canonical Entries of all branches at an explicit Verified cut.
-    /// Current Read is required. Received Entries are candidates for local
-    /// signature/authority validation, not independently Verified history.
+    /// Requires Read at the cut or at the server's latest Verified frontier.
+    /// Received Entries are candidates for local signature/authority
+    /// validation, not independently Verified history.
     pub async fn history(
         &self,
         key: &DatabaseKey,
@@ -207,7 +209,7 @@ impl ReadClient {
         let mut body = timeout_at(deadline, rpc.read(request))
             .await
             .map_err(|_| ReadError::Incomplete)?
-            .map_err(status_error)?
+            .map_err(|_| ReadError::Incomplete)?
             .into_inner();
         let challenge = match receive(&mut body, deadline).await? {
             Some(read_frame::Frame::Challenge(challenge)) => challenge,
@@ -258,16 +260,6 @@ fn array(bytes: Vec<u8>) -> Result<[u8; 16], ReadError> {
         .map_err(|_| ReadError::InvalidData("bad producer identity"))
 }
 
-fn status_error(status: Status) -> ReadError {
-    match status.code() {
-        Code::ResourceExhausted => ReadError::Limit,
-        Code::Unimplemented => ReadError::Unsupported,
-        Code::PermissionDenied | Code::Unauthenticated => ReadError::Denied,
-        Code::InvalidArgument => ReadError::InvalidData("invalid request or frame"),
-        _ => ReadError::Incomplete,
-    }
-}
-
 async fn receive(
     body: &mut Streaming<ReadFrame>,
     deadline: Instant,
@@ -275,7 +267,7 @@ async fn receive(
     timeout_at(deadline, body.message())
         .await
         .map_err(|_| ReadError::Incomplete)?
-        .map_err(status_error)?
+        .map_err(|_| ReadError::Incomplete)?
         .map(|m| m.frame.ok_or(ReadError::InvalidData("unknown frame")))
         .transpose()
 }

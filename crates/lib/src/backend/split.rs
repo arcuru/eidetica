@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use crate::{
     Result,
     backend::{
-        BackendImpl, InstanceMetadata, InstanceSecrets, Reachability, RecordMutations, RecordPage,
-        RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-        VerificationRepair, VerificationStatus, errors::BackendError,
+        BackendImpl, IndexedStore, InstanceMetadata, InstanceSecrets, Reachability,
+        RecordMutations, RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle,
+        StoreStateRequest, VerificationRepair, VerificationStatus, errors::BackendError,
     },
     entry::{Entry, ID},
     snapshot::Snapshot,
@@ -386,15 +386,15 @@ impl BackendImpl for SplitBackend {
         self.primary.verified_snapshot_bounded(tree, max_tips).await
     }
 
-    async fn indexed_store_tips_at(
+    async fn indexed_store_at(
         &self,
         tree: &ID,
         store: &str,
         at: &Snapshot,
-        max_tips: usize,
-    ) -> Result<Option<Snapshot>> {
+        max_entries: usize,
+    ) -> Result<Option<IndexedStore>> {
         self.primary
-            .indexed_store_tips_at(tree, store, at, max_tips)
+            .indexed_store_at(tree, store, at, max_entries)
             .await
     }
 

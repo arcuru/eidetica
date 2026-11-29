@@ -7,6 +7,7 @@ service Reads {
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
   // Server: Challenge, then Start and Data, then End and clean OK trailers.
   // A typed failure can End the stream without Start or after provisional Data.
+  // A gRPC error status alone is not a typed read outcome.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
 }
 
@@ -31,6 +32,7 @@ message ReadInput {
 // Snapshot is a root cut; tip sets normalize to sorted (CID tuple) unique IDs.
 message Snapshot { repeated string tips = 1; }
 message Capture {}
+// State and History require Read at the current Verified frontier or at `at`.
 message State {
   Snapshot at = 1;
   string store = 2;

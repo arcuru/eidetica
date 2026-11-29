@@ -238,7 +238,7 @@ async fn test_v1_state_refuses_before_and_after_provisional_data() -> TestResult
         .with_state_admission(Arc::new(move |_, op| {
             !matches!(op, StateOperation::ReadDoc { .. })
                 || policy
-                    .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                    .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
                     .is_ok()
         })));
     let client = ReadClient::connect(&path).await?;
@@ -307,8 +307,14 @@ async fn test_v1_car_covers_all_branches_at_one_cut() -> TestResult {
     let mut stream = client.history(&owner, root, cut.at.snapshot()).await?;
     let first = stream.next_entry().await?.unwrap();
     assert!(first.id() == a || first.id() == b);
-    db.with_transaction(|tx| async move { tx.get_settings()?.set_name("advanced").await })
-        .await?;
+    db.with_transaction(|tx| async move {
+        tx.get_settings()?.set_name("advanced").await?;
+        tx.get_store::<DocStore>("notes")
+            .await?
+            .set("later", "not in the requested cut")
+            .await
+    })
+    .await?;
     let historical = state().await?.collect_complete().await?;
     assert_eq!(historical.context, current.context);
     assert_eq!(historical.value, current.value);
@@ -402,7 +408,15 @@ async fn test_v1_cold_work_budgets() -> TestResult {
             .set_subtree_data("store-0", delta.encode()?)
             .set_auth(AuthInfo::from_pubkey(&owner.public_key()));
         if height > 1 {
-            builder = builder.add_subtree_parent("store-0", parent);
+            builder = builder.add_subtree_parent("store-0", parent.clone());
+        }
+        if height <= 2 {
+            let mut delta = Doc::new();
+            delta.set(format!("small-{height}"), height as i64);
+            builder = builder.set_subtree_data("store-1", delta.encode()?);
+            if height == 2 {
+                builder = builder.add_subtree_parent("store-1", parent);
+            }
         }
         if height == LONG {
             builder = builder.set_subtree_data("_index", registry.clone());
@@ -441,7 +455,25 @@ async fn test_v1_cold_work_budgets() -> TestResult {
     assert_eq!(memory.bounded_entry_read_counts(), after_capture);
     policy.store(1, Relaxed);
 
-    // Cancel after positive backend progress, before the cold index can finish.
+    // The same large unrelated history that limits store-0 must not be read
+    // for a small current projection, including its Store parents.
+    let small = client
+        .read_state(&owner, root, cut.at.snapshot(), "store-1")
+        .await?
+        .collect_complete()
+        .await?;
+    assert_eq!(small.context.source, cut);
+    assert_eq!(small.value.get_as::<i64>("small-1"), Some(1));
+    assert_eq!(small.value.get_as::<i64>("small-2"), Some(2));
+    let after_small = memory.bounded_entry_read_counts();
+    assert_eq!(after_small.0 - after_capture.0, 5);
+    eprintln!(
+        "read-v1 current small Store: {} point reads/{} bytes",
+        after_small.0 - after_capture.0,
+        after_small.1 - after_capture.1
+    );
+
+    // Cancel after positive backend progress, before the large Store fold can finish.
     let pending = {
         let client = client.clone();
         let at = cut.at.snapshot().clone();
@@ -450,7 +482,7 @@ async fn test_v1_cold_work_budgets() -> TestResult {
         tokio::spawn(async move { client.read_state(&owner, &root, &at, "store-0").await })
     };
     timeout(Duration::from_secs(3), async {
-        while memory.bounded_entry_read_counts().0 - after_capture.0 < 20 {
+        while memory.bounded_entry_read_counts().0 - after_small.0 < 20 {
             tokio::task::yield_now().await;
         }
     })
@@ -461,8 +493,8 @@ async fn test_v1_cold_work_budgets() -> TestResult {
     // probes below verify permits are not leaked by the canceled request.
     client.capture(&owner, root).await?;
     let after_cancel = memory.bounded_entry_read_counts();
-    assert!(after_cancel.0 - after_capture.0 < 256);
-    assert!(after_cancel.1 - after_capture.1 < 12 * MIB);
+    assert!(after_cancel.0 - after_small.0 < 256);
+    assert!(after_cancel.1 - after_small.1 < 12 * MIB);
 
     let before_limited = memory.bounded_entry_read_counts();
     assert!(matches!(state().await, Err(ReadError::Limit)));
@@ -475,8 +507,8 @@ async fn test_v1_cold_work_budgets() -> TestResult {
         registry.len(),
         LONG + 1,
         corpus_bytes,
-        after_cancel.0 - after_capture.0,
-        after_cancel.1 - after_capture.1,
+        after_cancel.0 - after_small.0,
+        after_cancel.1 - after_small.1,
         after_limited.0 - before_limited.0,
         after_limited.1 - before_limited.1,
         baseline_hwm,
@@ -623,7 +655,12 @@ async fn test_v1_state_delegation_uses_current_or_committed_authority() -> TestR
         .collect_complete()
         .await?;
     assert_eq!(history.context, granted);
-    assert!(history.value.iter().any(|entry| entry.id_ref() == db.root_id()));
+    assert!(
+        history
+            .value
+            .iter()
+            .any(|entry| entry.id_ref() == db.root_id())
+    );
     assert!(matches!(
         client
             .read_state(&member, db.root_id(), before.at.snapshot(), "_index")
