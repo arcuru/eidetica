@@ -315,8 +315,9 @@ async fn automatic_refusal_waits_for_normal_deadline_without_holding_up_sibling(
     assert!(!recipient.instance.has_entry(&change).await);
     tokio::time::sleep(Duration::from_secs(20)).await;
     let intervening = trace.output();
-    assert!(starts(&intervening) >= 3);
-    assert_eq!(pull_count(&intervening, &healthy), starts(&intervening));
+    // A round can start just before the observation ends but send its
+    // request afterward. Count the healthy requests actually observed.
+    assert!(pull_count(&intervening, &healthy) >= 3);
     assert!(recipient.instance.has_entry(&change).await);
     assert_eq!(pull_count(&intervening, &denied), 0, "no early ride-along");
 
