@@ -1744,23 +1744,28 @@ impl Instance {
             .cloned()
             .unwrap_or_default();
         let backend = self.require_local_engine()?;
-        let mut verified = None;
-        let mut non_failed = None;
-        for entry in entries {
-            let selected = if entry.database.includes_unverified() {
-                if non_failed.is_none() {
-                    non_failed = Some(backend.non_failed_snapshot(tree_id).await?);
-                }
-                non_failed.as_ref().unwrap()
-            } else {
-                if verified.is_none() {
-                    verified = Some(backend.verified_snapshot(tree_id).await?);
-                }
-                verified.as_ref().unwrap()
-            };
-            entry.offer(selected.clone());
+        let watch_result = async {
+            let mut verified = None;
+            let mut non_failed = None;
+            for entry in entries {
+                let selected = if entry.database.includes_unverified() {
+                    if non_failed.is_none() {
+                        non_failed = Some(backend.non_failed_snapshot(tree_id).await?);
+                    }
+                    non_failed.as_ref().unwrap()
+                } else {
+                    if verified.is_none() {
+                        verified = Some(backend.verified_snapshot(tree_id).await?);
+                    }
+                    verified.as_ref().unwrap()
+                };
+                entry.offer(selected.clone());
+            }
+            Ok(())
         }
+        .await;
         drop(guard);
+        // Watch reads can fail after the write commits. Still notify sync of eligible writes.
         if run_hooks {
             let mut joins = tokio::task::JoinSet::new();
             let hooks = self
@@ -1781,7 +1786,7 @@ impl Instance {
             }
             while joins.join_next().await.is_some() {}
         }
-        Ok(())
+        watch_result
     }
 
     /// Downgrade to a weak reference.

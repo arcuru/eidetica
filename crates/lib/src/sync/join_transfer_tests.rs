@@ -31,6 +31,7 @@ use crate::{
 enum Fault {
     Put,
     Promote,
+    WatchSnapshot,
     PutTree,
     PromoteTree,
     AckTree,
@@ -38,7 +39,7 @@ enum Fault {
     AckLocalState,
 }
 
-/// Only the named write fails; all reads use the real backend, including caches.
+/// Only the named operation fails; all other operations use the real backend.
 struct FaultBackend {
     inner: Arc<dyn BackendImpl>,
     fault: Arc<Mutex<Option<(Fault, ID)>>>,
@@ -128,6 +129,15 @@ impl BackendImpl for FaultBackend {
         self.inner.get_entries_by_verification_status(status).await
     }
     async fn non_failed_snapshot(&self, tree: &ID) -> Result<Snapshot> {
+        if self
+            .fault
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(op, id)| matches!(op, Fault::WatchSnapshot) && id == tree)
+        {
+            return Err(std::io::Error::other("injected watch snapshot failure").into());
+        }
         self.inner.non_failed_snapshot(tree).await
     }
     async fn snapshot(&self, tree: &ID) -> Result<Snapshot> {
@@ -549,6 +559,69 @@ async fn partial_remote_ingestion_publishes_committed_frontier() -> Result<()> {
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn watch_snapshot_failure_still_notifies_sync_hook() -> Result<()> {
+    let (_source, tree, entries) = source().await?;
+    let [root, first, _] = entries.as_slice() else {
+        panic!("expected a signed chain of three entries");
+    };
+    let (local, _sync, fault) = destination(Arc::new(InMemory::new())).await?;
+    local
+        .put_entry(
+            &tree,
+            VerificationStatus::Verified,
+            root.clone(),
+            WriteSource::Remote,
+        )
+        .await?;
+    let db = Database::open(&local, &tree).await?.allow_unverified();
+    let (_watch, mut updates) = watch_frontier(&db).await?;
+    assert_eq!(
+        next_frontier(&mut updates).await,
+        Snapshot::new(vec![tree.clone()])
+    );
+
+    let (tx, mut hooks) = mpsc::unbounded_channel();
+    local.register_global_write_callback(move |source, db| {
+        let db = db.clone();
+        let tx = tx.clone();
+        async move {
+            let instance = db.instance()?;
+            let lock = instance.tree_lock(db.root_id());
+            let _guard = lock.try_lock().expect("sync hook ran under the tree lock");
+            tx.send((source, db.verified_frontier().await?)).unwrap();
+            Ok(())
+        }
+    });
+
+    *fault.lock().unwrap() = Some((Fault::WatchSnapshot, tree.clone()));
+    let result = local
+        .put_entry(
+            &tree,
+            VerificationStatus::Verified,
+            first.clone(),
+            WriteSource::Local,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::Io(e)) if e.to_string() == "injected watch snapshot failure")
+    );
+    assert_eq!(
+        local
+            .require_local_engine()?
+            .get_verification_status(&first.id())
+            .await?,
+        VerificationStatus::Verified
+    );
+    // Hooks are joined before put_entry returns, so no later write or wait is needed.
+    assert_eq!(
+        hooks.try_recv().expect("missing sync hook"),
+        (WriteSource::Local, vec![first.id()])
+    );
+    assert_eq!(hooks.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     Ok(())
 }
 
