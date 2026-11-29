@@ -554,6 +554,12 @@ in {
 
         entrypoint = json.loads(machine.succeed("podman image inspect eidetica:dev"))[0]["Config"]["Cmd"][0]
 
+        # Inspect the image defaults without masking them with bind mounts.
+        defaults = machine.succeed(
+            "podman run --rm eidetica:dev ${pkgs.coreutils}/bin/stat -c '%F %u:%g %a' /config /data /cache"
+        ).splitlines()
+        assert defaults == ["directory 1000:1000 755"] * 3, f"unexpected image directory metadata: {defaults}"
+
         def owned(path):
             machine.succeed(f"mkdir -p {path}; chown 1000:1000 {path}")
             return path

@@ -128,25 +128,24 @@
   '';
 
   # OCI container image
-  eidetica-image = pkgs.dockerTools.buildImage {
+  eidetica-image = pkgs.dockerTools.buildLayeredImage {
     name = "eidetica";
     tag = "dev";
     created = "now";
 
-    copyToRoot = pkgs.buildEnv {
-      name = "image-root";
-      paths = [eidetica-bin licenseFile entrypoint] ++ nonRootUserSetup;
-      pathsToLink = ["/bin" "/etc" "/"];
-    };
+    contents = [eidetica-bin licenseFile entrypoint] ++ nonRootUserSetup;
+    maxLayers = 2; # One store closure layer and one customization layer.
 
     # Image-owned defaults are writable by the packaged UID/GID: /config for
     # configuration, /data for primary storage, /cache for disposable records.
     # Bind mounts retain their administrator-provisioned permissions; startup
-    # never changes them.
-    runAsRoot = ''
-      #!${pkgs.runtimeShell}
-      mkdir -p /config /data /cache
-      chown 1000:1000 /config /data /cache
+    # never changes them. fakeroot records ownership in the layer tarball
+    # without a KVM guest, which is unavailable to the ARM publisher.
+    fakeRootCommands = ''
+      # Keep /tmp for HOME; the old VM builder created it implicitly.
+      mkdir -p config data cache tmp
+      chmod 0755 config data cache tmp
+      chown 1000:1000 config data cache
     '';
 
     config = {
