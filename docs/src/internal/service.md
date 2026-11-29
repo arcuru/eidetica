@@ -8,7 +8,8 @@ The service module (`crate::service`) enables running Eidetica as a local daemon
 graph LR
     C1[Client Process 1] -->|Unix Socket| S[Service Server]
     C2[Client Process 2] -->|Unix Socket| S
-    D[Web dashboard] -->|web routes only| I[Instance]
+    G[Standalone web dashboard] -->|Unix Socket per login| S
+    D[Combined web dashboard] -->|in-process calls| I[Instance]
     S --> I[Instance]
     I --> B[Backend: SQLite/InMemory]
 ```
@@ -166,7 +167,12 @@ Client-side signing over the Unix service socket. All socket logins store and se
 
 Caller-owned signers can use [`AccountSigner`](account_credentials.md#service-execution) without a daemon-held login bundle.
 A proof-only connection carries a generated cache scope, not a registered local-login identity.
-The optional dashboard remains an explicit daemon-side signing exception.
+The combined dashboard (`eidetica daemon --dashboard`) remains an explicit
+daemon-side signing exception. `eidetica-dashboard` is instead a separate
+Service client. It renders pages from the same Account, Identity, Database,
+and Store operations as other applications; there are no dashboard-specific
+wire requests. It retires a login's connection on logout or idle expiry,
+without assuming that already dispatched operations rolled back.
 
 The socket directory is the local trust boundary.
 An existing parent must be owned by the daemon user, not writable by group or others, and reached without symlinked path components.

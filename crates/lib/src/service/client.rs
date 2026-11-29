@@ -452,6 +452,12 @@ impl RemoteConnection {
         self.inner.mark_dead();
     }
 
+    /// Whether this connection has observed a transport failure or been retired.
+    /// A false result is not a liveness probe; a subsequent operation may fail.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
     /// Attach an `Instance` to this connection so the reader task can
     /// dispatch incoming [`Notification::DatabaseWrite`]s into the
     /// instance's callback registry. Called exactly once by
@@ -924,7 +930,7 @@ impl RemoteConnection {
     /// Callers must bound the wait with a timeout.
     #[cfg(feature = "testing")]
     pub async fn wait_closed_for_test(&self) {
-        while !self.inner.closed.load(Ordering::Acquire) {
+        while !self.is_closed() {
             tokio::task::yield_now().await;
         }
     }

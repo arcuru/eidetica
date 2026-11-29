@@ -156,9 +156,13 @@ pub(super) async fn browse(
         return Redirect::to("/login").into_response();
     };
     let user = user.read().await;
-    let location = Location::parse(query.as_deref().unwrap_or_default());
+    browse_session(&user, query.as_deref()).await
+}
+
+pub(crate) async fn browse_session(user: &AccountSession, query: Option<&str>) -> Response {
+    let location = Location::parse(query.unwrap_or_default());
     let content = match &location {
-        Some(location) => content(&state, &user, location).await,
+        Some(location) => content(user, location).await,
         None => None,
     };
     let (status, content) = match content {
@@ -192,7 +196,7 @@ pub(super) async fn browse(
         .into_response()
 }
 
-async fn content(state: &AppState, user: &AccountSession, location: &Location) -> Option<String> {
+async fn content(user: &AccountSession, location: &Location) -> Option<String> {
     let identity = match &location.identity {
         Some(selection) => {
             // Pure lookup; neither install a key nor update the session's selected member.
@@ -221,7 +225,7 @@ async fn content(state: &AppState, user: &AccountSession, location: &Location) -
         // Resolve only the selected edge. Re-check its expected root before opening it.
         if seen.contains(&&link.root)
             || !matches_reference(parent, "accounts", link).await
-            || !browsable_root(state, &link.root).await
+            || !browsable_root(user, &link.root).await
         {
             return None;
         }
@@ -246,7 +250,7 @@ async fn content(state: &AppState, user: &AccountSession, location: &Location) -
         let namespace = location.namespace.as_deref()?;
         if seen.contains(&&link.root)
             || !matches_reference(account, namespace, link).await
-            || !browsable_root(state, &link.root).await
+            || !browsable_root(user, &link.root).await
             || identity.root_id() == &link.root
         {
             return None;
@@ -307,9 +311,9 @@ async fn matches_reference(account: &Account, namespace: &str, link: &Link) -> b
     matches!(account.reference(namespace, &link.name).await, Ok(Some(root)) if root == link.root)
 }
 
-async fn browsable_root(state: &AppState, root: &ID) -> bool {
+async fn browsable_root(user: &AccountSession, root: &ID) -> bool {
     // Instance administration does not make its internal stores part of this browser.
-    matches!(state.instance.backend().get_instance_metadata().await, Ok(Some(meta))
+    matches!(user.backend().get_instance_metadata().await, Ok(Some(meta))
         if &meta.users_db != root && &meta.databases_db != root && meta.sync_db.as_ref() != Some(root))
 }
 
@@ -403,7 +407,11 @@ async fn data_preview(
     link: &Link,
 ) -> Result<Option<String>> {
     let tx = database.new_transaction().await?;
-    database.current_permission().await?;
+    // For a connected handle, the daemon checks the exact delegated path on
+    // each read. Re-resolving it in the client would need unrelated tree reads.
+    if database.instance()?.remote_connection().is_none() {
+        database.current_permission().await?;
+    }
     let settings = tx.get_settings()?.get_all().await?;
     // Legacy personal Accounts stored credentials in ordinary Tables. Check the
     // root's original kind too: editing current settings cannot opt these in.
