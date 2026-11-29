@@ -23,7 +23,6 @@ use super::{ReadError, car, wire::*};
 const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const STATE_ENTRIES: usize = 2048;
-const ACTIVE_READS: usize = 4;
 
 /// Owner of a distinct, read-only Unix socket. Uses the same path, locking and
 /// permission rules as the existing local service; does not open another backend.

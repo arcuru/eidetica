@@ -27,6 +27,7 @@ use super::{
 };
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(35);
+const STREAM_WINDOW: u32 = 2 * wire::CHUNK_BYTES as u32;
 
 /// Client of a read-only v1 Unix endpoint. No login, credential bundle or
 /// signer is stored in the connection. Each RPC proves its supplied key.
@@ -55,8 +56,10 @@ impl ReadClient {
             .ok_or(ReadError::InvalidData("non-UTF-8 socket path"))?;
         let endpoint = Endpoint::from_shared(format!("unix:{path}"))?
             .connect_timeout(Duration::from_secs(3))
-            .initial_stream_window_size(Some(2 * wire::CHUNK_BYTES as u32))
-            .initial_connection_window_size(Some(8 * wire::CHUNK_BYTES as u32));
+            .initial_stream_window_size(Some(STREAM_WINDOW))
+            // Leave room for control and early terminal frames even if
+            // every admitted bulk stream fills its own receive window.
+            .initial_connection_window_size(Some((wire::ACTIVE_READS as u32 + 1) * STREAM_WINDOW));
         let channel = endpoint.connect().await?;
         let mut rpc = ReadsClient::new(channel)
             .max_decoding_message_size(wire::MESSAGE_BYTES)

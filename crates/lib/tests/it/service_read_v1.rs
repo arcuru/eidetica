@@ -524,7 +524,9 @@ async fn test_v1_cold_work_budgets() -> TestResult {
         assert!(stream.next_entry().await?.is_some());
         stalled.push(stream);
     }
-    let saturated = timeout(Duration::from_secs(5), client.capture(&owner, root)).await?;
+    let saturated = timeout(Duration::from_secs(5), client.capture(&owner, root))
+        .await
+        .expect("same-channel admission response stalled behind bulk streams");
     assert!(matches!(saturated, Err(ReadError::Limit)), "{saturated:?}");
     let control = timeout(Duration::from_secs(2), ReadClient::connect(&path)).await??;
     let after_stall = memory.bounded_entry_read_counts();
