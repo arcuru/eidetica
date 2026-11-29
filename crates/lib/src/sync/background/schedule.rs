@@ -27,6 +27,7 @@ struct Pair {
     configured: u64,
     due: Instant,
     completed: Option<Instant>,
+    failed_poll: bool,
     jitter: f64,
     last_attempt_ms: Option<u64>,
     last_success_ms: Option<u64>,
@@ -143,6 +144,7 @@ impl Schedule {
                         configured,
                         due: new_due,
                         completed: None,
+                        failed_poll: false,
                         jitter: 1.0,
                         last_attempt_ms: None,
                         last_success_ms: None,
@@ -229,6 +231,17 @@ impl Schedule {
         self.requeue(id);
     }
 
+    pub(super) fn round_trees(&self, id: &PeerId, now: Instant) -> Vec<ID> {
+        // Coalesce healthy siblings, but not a tree still waiting out the
+        // interval after its last refused or otherwise unsuccessful poll.
+        self.peers[id]
+            .pairs
+            .iter()
+            .filter(|(_, pair)| !pair.failed_poll || pair.due <= now)
+            .map(|(tree, _)| tree.clone())
+            .collect()
+    }
+
     /// A local policy read failed. Keep the schedule, but don't dial using
     /// potentially stale membership or opt-out state.
     pub(super) fn defer_refresh(&mut self, id: &PeerId, now: Instant) {
@@ -246,7 +259,10 @@ impl Schedule {
                 pair.last_attempt_ms = result.attempted_ms;
                 if let Some(success_ms) = result.success_ms {
                     pair.last_success_ms = Some(success_ms);
+                }
+                if result.poll_completed {
                     pair.completed = Some(completed);
+                    pair.failed_poll = result.success_ms.is_none();
                     pair.jitter = self.rng.gen_range(0.75..=1.25);
                     pair.due = completed + pair.delay();
                 }

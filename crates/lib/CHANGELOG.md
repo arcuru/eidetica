@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 - Scheduled automatic reconciliation per database instead of using the shortest interval for every peer. The default remains five minutes; the scheduler clamps configured intervals before applying jitter and backs off unreachable peers.
+- Waited until a database's next normal poll after a refusal, without delaying healthy databases on the same peer.
 - Excluded databases disabled by all local users from automatic reconciliation, even when another database wakes a shared peer.
 
 ## [0.2.0] - 2025-11-07

@@ -119,10 +119,16 @@ Peer authentication and a successful transfer never confer local trust.
 The engine keeps one monotonic due-time per registered peer/database pair and
 waits on the earliest eligible peer deadline. A round selects a route once,
 then attempts each eligible database shared with that peer using the existing
-v0 per-database request. Only successful database exchanges advance due-times.
+v0 per-database request. A success or database-specific error advances that
+pair to its normal interval, but only success updates the last-success time.
+A refused or failed tree cannot join another database's round before its next
+due-time. A transport failure leaves interrupted or unattempted pairs due and
+backs off the peer.
 Automatic rounds include only databases whose combined local settings enable
 sync. Opted-out databases neither schedule a round nor join another database's
 round. Eligibility is checked again at admission against current local state.
+Malformed settings are reported and exclude only their own database; a failed
+snapshot read retains the previous schedule and cannot authorize a dial.
 The registration matrix selects candidates; it does not confer authority.
 Live read checks still run when the peer serves each request.
 
@@ -313,9 +319,12 @@ pub struct IrohTransport {
 
 ### 7. Declarative Sync API
 
-**Decision:** Provide `register_sync_peer()` for declaring sync intent with `SyncHandle` for status tracking
+**Decision:** Provide `register_sync_peer()` for recording a route and database relationship, with `SyncHandle` for status tracking.
 
-Applications register sync relationships once; the background engine handles synchronization automatically. Status tracking via polling (async events planned for future).
+Route registration does not fetch data or declare account sync intent. For a
+database not yet present, pull it in the foreground, then track it with sync
+enabled to let the background engine reconcile it. See the
+[cold enrollment example](../user_guide/synchronization_guide.md#cold-enrollment).
 
 ### 8. Persistent State Management
 

@@ -59,70 +59,12 @@ println!("BackgroundSync configured with automatic operation timers");
 # }
 ```
 
-## Declarative Sync API (Recommended)
+## Peer Routes and Enrollment
 
-### Register Sync Peer
-
-Declare sync intent with automatic background synchronization:
-
-```rust
-# extern crate eidetica;
-# extern crate tokio;
-# use eidetica::sync::{SyncPeerInfo, Address};
-# use eidetica::auth::PublicKey;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
-#
-# #[tokio::main]
-# async fn main() -> eidetica::Result<()> {
-# let backend = Box::new(Sqlite::in_memory().await?);
-# let (instance, _) = Instance::connect_or_create_backend(
-#     backend,
-#     eidetica::NewAccount::passwordless("admin"),
-# ).await?;
-# instance.enable_sync().await?;
-# let admin = instance.login_account("admin", "").await?;
-# admin.admin().await?.create_account(eidetica::NewAccount::passwordless("alice")).await?;
-# let mut user = instance.login_account("alice", "").await?;
-# let default_key = user.get_default_key()?;
-# let db = user.create_database(Doc::new(), &default_key).await?;
-# let tree_id = db.root_id().clone();
-# let sync = instance.sync().expect("Sync enabled");
-# let peer_pubkey = PublicKey::random();
-// Register a peer for persistent sync
-let handle = sync.register_sync_peer(SyncPeerInfo {
-    peer_pubkey,
-    tree_id,
-    addresses: vec![Address {
-        transport_type: "http".to_string(),
-        address: "http://peer.example.com:8080".to_string(),
-    }],
-    auth: None,
-    display_name: Some("Peer Device".to_string()),
-}).await?;
-
-// Background sync engine now handles synchronization automatically
-# Ok(())
-# }
-```
-
-### Monitor Sync Status
-
-<!-- Code block ignored: Requires active sync operations -->
-
-```rust,ignore
-// Check current status
-let status = handle.status()?;
-println!("Has local data: {}", status.has_local_data);
-
-// Wait for initial bootstrap
-handle.wait_for_initial_sync().await?;
-
-// Add more address hints
-handle.add_address(Address {
-    transport_type: "iroh".to_string(),
-    address: "iroh://node_id".to_string(),
-})?;
-```
+`register_sync_peer()` records a peer route and database relationship. It does
+not fetch data or opt the database into background sync. For a new local copy,
+[register a route, pull in the foreground, then enable tracking](synchronization_guide.md#cold-enrollment).
+Use `handle.status().await?` to check whether data is present.
 
 ## Legacy Sync API
 

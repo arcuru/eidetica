@@ -603,8 +603,9 @@ impl Sync {
     /// 2. Registers the peer and performs immediate sync
     /// 3. Returns after sync completes
     ///
-    /// For new code, prefer using [`register_sync_peer()`](Self::register_sync_peer)
-    /// directly, which registers intent and lets background sync handle it.
+    /// To record an already known peer and route without pulling data, use
+    /// [`register_sync_peer()`](Self::register_sync_peer). Background sync
+    /// requires separately tracking the database with sync enabled.
     ///
     /// # Arguments
     /// * `address` - The transport address of the peer.

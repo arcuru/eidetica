@@ -207,6 +207,7 @@ struct TreeReport {
     tree: ID,
     attempted_ms: Option<u64>,
     success_ms: Option<u64>,
+    poll_completed: bool,
 }
 
 /// How many peers may be synced at once, and so how many outbound connections a
@@ -356,10 +357,10 @@ impl BackgroundSync {
                                 continue;
                             }
                         };
-                        let trees = periods.keys().cloned().collect();
                         let now = Instant::now();
                         schedule.update_peer(&peer, periods, now);
                         if schedule.due_peer(now) == Some(&peer) {
+                            let trees = schedule.round_trees(&peer, now);
                             schedule.start(&peer, now);
                             let ctx = self.round.clone();
                             let target = peer.clone();
@@ -962,6 +963,7 @@ impl RoundContext {
                 let attempted_ms = self.instance().ok().map(|i| i.clock().now_millis());
                 let result = self.sync_tree_with_peer(peer_id, &tree, &address).await;
                 operation.tree_result(&result);
+                let network_failure = result.as_ref().is_err_and(|error| error.is_network_error());
                 let success_ms = if result.is_ok() {
                     synced_any = true;
                     self.instance().ok().map(|i| i.clock().now_millis())
@@ -972,10 +974,11 @@ impl RoundContext {
                     tree: tree.clone(),
                     attempted_ms,
                     success_ms,
+                    poll_completed: !network_failure,
                 });
                 if let Err(error) = result {
                     tracing::error!("Failed to sync tree {tree} with peer {peer_id}: {error}");
-                    if error.is_network_error() {
+                    if network_failure {
                         // Do not pay another transport deadline for every tree.
                         report.network_failure = true;
                         debug!(peer = %peer_id, skipped = tree_count - index - 1,

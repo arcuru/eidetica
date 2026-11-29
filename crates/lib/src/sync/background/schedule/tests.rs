@@ -28,6 +28,7 @@ fn success(trees: &[&ID]) -> RoundReport {
                 tree: tree.clone(),
                 attempted_ms: Some(11),
                 success_ms: Some(12),
+                poll_completed: true,
             })
             .collect(),
         reached_peer: true,
@@ -274,22 +275,44 @@ fn independent_starts_spread_each_peer_once_within_startup_window() {
 fn partial_network_failure_does_not_advance_unfinished_pairs() {
     let now = Instant::now();
     let mut schedule = started(now);
-    let (p, good, missing) = (peer(), tree("completed"), tree("skipped"));
-    schedule.update_peer(&p, [(good.clone(), 5), (missing.clone(), 5)].into(), now);
+    let (p, good, interrupted, missing) = (
+        peer(),
+        tree("completed"),
+        tree("interrupted"),
+        tree("skipped"),
+    );
+    schedule.update_peer(
+        &p,
+        [
+            (good.clone(), 5),
+            (interrupted.clone(), 5),
+            (missing.clone(), 5),
+        ]
+        .into(),
+        now,
+    );
     schedule.start(&p, now);
     let mut report = success(&[&good]);
     report.network_failure = true;
+    report.trees.push(TreeReport {
+        tree: interrupted.clone(),
+        attempted_ms: Some(13),
+        success_ms: None,
+        poll_completed: false,
+    });
     schedule.finish(&p, now, report);
     let peer = &schedule.peers[&p];
     assert_eq!(peer.failures, 1);
     assert_eq!(peer.pairs[&missing].due, now);
     assert_eq!(peer.pairs[&missing].last_attempt_ms, None);
+    assert_eq!(peer.pairs[&interrupted].due, now);
+    assert_eq!(peer.pairs[&interrupted].last_attempt_ms, Some(13));
     assert!(peer.pairs[&good].due > now);
     assert_eq!(peer.pairs[&good].last_success_ms, Some(12));
 }
 
 #[test]
-fn local_only_and_individual_tree_failures_leave_due_work_pending() {
+fn local_refresh_failure_preserves_due_work_but_tree_refusal_advances_only_its_poll() {
     let now = Instant::now();
     let mut schedule = started(now);
     let (p, d) = (peer(), tree("not served"));
@@ -309,27 +332,30 @@ fn local_only_and_individual_tree_failures_leave_due_work_pending() {
                 tree: d.clone(),
                 attempted_ms: Some(30),
                 success_ms: None,
+                poll_completed: true,
             }],
             reached_peer: true,
             ..RoundReport::default()
         },
     );
-    assert_eq!(schedule.peers[&p].pairs[&d].due, now);
+    let due = schedule.peers[&p].pairs[&d].due;
+    assert!(
+        (Duration::from_millis(3750)..=Duration::from_millis(6250)).contains(&(due - completed))
+    );
+    assert_eq!(schedule.peers[&p].pairs[&d].last_attempt_ms, Some(30));
     assert_eq!(schedule.peers[&p].pairs[&d].last_success_ms, None);
     assert_eq!(schedule.peers[&p].failures, 0);
-    assert_eq!(
-        schedule.wake_at(completed, false),
-        Some(completed + SPACING)
-    );
+    assert_eq!(schedule.wake_at(completed, false), Some(due));
     // T14 scheduling edge: losing the only due candidate for a peer must
     // cancel that wake even when other registrations for the peer remain.
     let keep = tree("still shared");
     let retry = completed + SPACING;
     schedule.update_peer(&p, [(d.clone(), 5), (keep.clone(), 300)].into(), retry);
+    assert_eq!(schedule.round_trees(&p, retry), vec![keep.clone()]);
     schedule.start(&p, retry);
     schedule.finish(&p, retry, success(&[&keep]));
-    let retry = retry + SPACING;
-    assert_eq!(schedule.due_peer(retry), Some(&p));
-    schedule.update_peer(&p, [(keep, 300)].into(), retry);
-    assert!(schedule.due_peer(retry).is_none());
+    assert_eq!(schedule.due_peer(due), Some(&p));
+    assert!(schedule.round_trees(&p, due).contains(&d));
+    schedule.update_peer(&p, [(keep, 300)].into(), due);
+    assert!(schedule.due_peer(due).is_none());
 }

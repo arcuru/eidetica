@@ -8,7 +8,13 @@ use tracing::debug;
 
 use super::error::SyncError;
 use crate::{
-    Error, Result, Transaction, account::types::SyncSettings, crdt::doc::path, entry::ID,
+    Error, Result, Transaction,
+    account::types::SyncSettings,
+    crdt::{
+        Doc,
+        doc::{Value, path},
+    },
+    entry::ID,
     store::DocStore,
 };
 
@@ -22,6 +28,40 @@ pub(super) const USER_TRACKING_SUBTREE: &str = "user_tracking"; // Maps login_id
 /// operating on a Transaction to stage changes.
 pub(super) struct AccountSyncManager<'a> {
     txn: &'a Transaction,
+}
+
+pub(super) struct CombinedSettingsSnapshot(Doc);
+
+impl CombinedSettingsSnapshot {
+    pub(super) fn database_ids(&self) -> impl Iterator<Item = ID> + '_ {
+        self.0.keys().filter_map(|key| ID::parse(key).ok())
+    }
+
+    pub(super) fn get(&self, database_id: &ID) -> Result<Option<SyncSettings>> {
+        let Some(row) = self.0.get(path!(database_id.to_string())) else {
+            return Ok(None);
+        };
+        let Value::Doc(row) = row else {
+            return Err(SyncError::SerializationError(
+                "Expected a database settings record".into(),
+            )
+            .into());
+        };
+        match row.get("combined_settings") {
+            Some(Value::Text(json)) => decode_combined_settings(json).map(Some),
+            Some(_) => Err(SyncError::SerializationError(
+                "Expected combined settings JSON text".into(),
+            )
+            .into()),
+            None => Ok(None),
+        }
+    }
+}
+
+fn decode_combined_settings(json: &str) -> Result<SyncSettings> {
+    serde_json::from_str(json).map_err(|error| {
+        SyncError::SerializationError(format!("Failed to parse combined settings: {error}")).into()
+    })
 }
 
 impl<'a> AccountSyncManager<'a> {
@@ -394,15 +434,18 @@ impl<'a> AccountSyncManager<'a> {
 
         let settings_path = path!(&db_id_str, "combined_settings");
         match database_users.get_path_as::<String>(&settings_path).await {
-            Ok(settings_json) => {
-                let settings = serde_json::from_str(&settings_json).map_err(|e| {
-                    Error::Sync(Box::new(SyncError::SerializationError(format!(
-                        "Failed to parse combined settings: {e}"
-                    ))))
-                })?;
-                Ok(Some(settings))
-            }
+            Ok(settings_json) => decode_combined_settings(&settings_json).map(Some),
             Err(_) => Ok(None),
         }
+    }
+
+    /// Read the Store once; snapshot I/O and decoding individual rows have
+    /// independent failure modes so one malformed row needn't hide siblings.
+    pub(super) async fn combined_settings_snapshot(&self) -> Result<CombinedSettingsSnapshot> {
+        let store = self
+            .txn
+            .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
+            .await?;
+        Ok(CombinedSettingsSnapshot(store.get_all().await?))
     }
 }

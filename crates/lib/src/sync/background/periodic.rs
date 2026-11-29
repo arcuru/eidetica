@@ -12,14 +12,10 @@ use super::{
     schedule::{DEFAULT_INTERVAL, Periods, Schedule},
 };
 use crate::{
-    Result, Transaction,
-    account::SyncSettings,
-    crdt::{Doc, doc::path},
+    Result,
     entry::ID,
-    store::DocStore,
     sync::{
-        account_sync_manager::DATABASE_USERS_SUBTREE,
-        error::SyncError,
+        account_sync_manager::{AccountSyncManager, CombinedSettingsSnapshot},
         peer_manager::PeerManager,
         peer_types::{Address, PeerId, PeerStatus},
     },
@@ -45,12 +41,12 @@ impl RoundContext {
             .filter(|peer| peer.status == PeerStatus::Active)
             .map(|peer| peer.id)
             .collect();
-        let settings = settings_snapshot(&txn).await?;
+        let settings = AccountSyncManager::new(&txn)
+            .combined_settings_snapshot()
+            .await?;
         let mut snapshot: HashMap<_, Periods> = HashMap::new();
-        for key in settings.keys() {
-            if let Ok(tree) = ID::parse(key)
-                && let Some(interval) = configured_interval(&settings, &tree)?
-            {
+        for tree in settings.database_ids() {
+            if let Some(interval) = configured_interval(&settings, &tree) {
                 for peer in peers.get_tree_peers(&tree).await? {
                     if active.contains(&peer) {
                         snapshot
@@ -77,10 +73,12 @@ impl RoundContext {
         else {
             return Ok((Vec::new(), Periods::new()));
         };
-        let settings = settings_snapshot(&txn).await?;
+        let settings = AccountSyncManager::new(&txn)
+            .combined_settings_snapshot()
+            .await?;
         let mut periods = Periods::new();
         for tree in peers.get_peer_trees(peer.public_key()).await? {
-            if let Some(interval) = configured_interval(&settings, &tree)? {
+            if let Some(interval) = configured_interval(&settings, &tree) {
                 periods.insert(tree, interval);
             }
         }
@@ -88,25 +86,13 @@ impl RoundContext {
     }
 }
 
-async fn settings_snapshot(txn: &Transaction) -> Result<Doc> {
-    // Read the Store once, preserving all read errors. Only an actual missing
-    // combined row means no settings; an error must not clear the schedule.
-    txn.get_store::<DocStore>(DATABASE_USERS_SUBTREE)
-        .await?
-        .get_all()
-        .await
-}
-
-fn configured_interval(settings: &Doc, tree: &ID) -> Result<Option<u64>> {
-    let Some(value) = settings.get(path!(tree.to_string(), "combined_settings")) else {
-        return Ok(None);
-    };
-    let settings: SyncSettings =
-        serde_json::from_str(&String::try_from(value)?).map_err(|error| {
-            SyncError::SerializationError(format!("Failed to parse combined settings: {error}"))
-        })?;
-    if !settings.sync_enabled {
-        return Ok(None);
+fn configured_interval(settings: &CombinedSettingsSnapshot, tree: &ID) -> Option<u64> {
+    match settings.get(tree) {
+        Ok(Some(row)) if row.sync_enabled => Some(row.interval_seconds.unwrap_or(DEFAULT_INTERVAL)),
+        Ok(_) => None,
+        Err(error) => {
+            warn!(%tree, %error, "Ignoring malformed combined sync settings");
+            None
+        }
     }
-    Ok(Some(settings.interval_seconds.unwrap_or(DEFAULT_INTERVAL)))
 }

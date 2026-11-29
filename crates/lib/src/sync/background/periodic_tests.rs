@@ -10,6 +10,7 @@ use crate::{
     crdt::Doc,
     store::DocStore,
     sync::{Sync, transports::http::HttpTransport},
+    testing::{SimLoopback, SimNetwork, TestTransport},
 };
 
 struct LocalPeer {
@@ -111,10 +112,7 @@ impl LocalPeer {
 
 #[tokio::test(start_paused = true)]
 async fn automatic_rounds_use_current_scope_without_waking_unrelated_peers() -> Result<()> {
-    use crate::{
-        sync::operation_tests::{Trace, operation_id},
-        testing::{SimLoopback, SimNetwork, TestTransport},
-    };
+    use crate::sync::operation_tests::{Trace, operation_id};
 
     let trace = Trace::default();
     let _capture = trace.capture();
@@ -250,6 +248,205 @@ async fn automatic_rounds_use_current_scope_without_waking_unrelated_peers() -> 
         0,
         "the disabled database cannot drive the peer's cadence"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_refusal_waits_for_normal_deadline_without_holding_up_sibling() -> Result<()> {
+    use crate::sync::operation_tests::Trace;
+
+    let trace = Trace::default();
+    let _capture = trace.capture();
+    let transport = SimLoopback::new(SimNetwork::new());
+    let source = LocalPeer::new().await?;
+    let recipient = LocalPeer::new().await?;
+    let healthy = source.shared_tree().await?;
+    let mut owner = source.instance.login_account("owner", "").await?;
+    let denied = owner
+        .create_database(Doc::new(), &owner.get_default_key()?)
+        .await?;
+    source
+        .set_local_settings(denied.root_id(), &SyncSettings::enabled())
+        .await?;
+    let peer = source.instance.id();
+    recipient
+        .follow_at(
+            &peer,
+            transport.serve(&source.sync).await?,
+            &[&healthy, &denied],
+        )
+        .await?;
+    for (db, seconds) in [(&healthy, 5), (&denied, 40)] {
+        recipient
+            .set_local_settings(
+                db.root_id(),
+                &SyncSettings::enabled().with_interval(seconds),
+            )
+            .await?;
+    }
+    transport.serve(&recipient.sync).await?;
+    recipient.sync.stop_server().await?;
+
+    // The first round uses a randomized startup deadline. Find completion to
+    // within one virtual second, rather than assuming a particular jitter.
+    let starts = |events: &str| events.matches("Starting peer synchronization").count();
+    for _ in 0..61 {
+        if trace.output().contains("Completed peer synchronization") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let first = trace.output();
+    assert_eq!(starts(&first), 1);
+    assert_eq!(pull_count(&first, &denied), 1);
+    assert!(first.contains(&format!("Failed to sync tree {}", denied.root_id())));
+    assert!(!recipient.instance.has_entry(denied.root_id()).await);
+    assert!(recipient.instance.has_entry(healthy.root_id()).await);
+
+    trace.clear();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        starts(&trace.output()),
+        0,
+        "refusal must not trigger a retry dial"
+    );
+
+    let change = write(&healthy, "still syncing").await?;
+    assert!(!recipient.instance.has_entry(&change).await);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let intervening = trace.output();
+    assert!(starts(&intervening) >= 3);
+    assert_eq!(pull_count(&intervening, &healthy), starts(&intervening));
+    assert!(recipient.instance.has_entry(&change).await);
+    assert_eq!(pull_count(&intervening, &denied), 0, "no early ride-along");
+
+    // The normal 40s interval with jitter is 30–50s from completion.
+    trace.clear();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(pull_count(&trace.output(), &denied), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_settings_at_startup_exclude_only_the_bad_tree() -> Result<()> {
+    use crate::sync::{account_sync_manager::DATABASE_USERS_SUBTREE, operation_tests::Trace};
+
+    let trace = Trace::default();
+    let _capture = trace.capture();
+    let transport = SimLoopback::new(SimNetwork::new());
+    let source = LocalPeer::new().await?;
+    let recipient = LocalPeer::new().await?;
+    let healthy = source.shared_tree().await?;
+    let malformed = source.shared_tree().await?;
+    let peer = source.instance.id();
+    recipient
+        .follow_at(
+            &peer,
+            transport.serve(&source.sync).await?,
+            &[&healthy, &malformed],
+        )
+        .await?;
+    recipient
+        .set_local_settings(healthy.root_id(), &SyncSettings::enabled().with_interval(5))
+        .await?;
+    let txn = recipient
+        .engine
+        .round
+        .get_sync_tree()
+        .await?
+        .new_transaction()
+        .await?;
+    txn.get_store::<DocStore>(DATABASE_USERS_SUBTREE)
+        .await?
+        .set_path(
+            crate::crdt::doc::path!(malformed.root_id().to_string(), "combined_settings"),
+            "{not json",
+        )
+        .await?;
+    txn.commit().await?;
+
+    // Both rows exist before starting the recipient's engine. They also share
+    // a peer, so revalidating live settings must still let the good tree poll.
+    trace.clear();
+    transport.serve(&recipient.sync).await?;
+    assert!(
+        trace.output().lines().any(|line| line
+            .contains("Ignoring malformed combined sync settings")
+            && line.contains(&malformed.root_id().to_string())),
+        "the initial snapshot must report the bad row"
+    );
+    recipient.sync.stop_server().await?;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let events = trace.output();
+    assert!(recipient.instance.has_entry(healthy.root_id()).await);
+    assert!(
+        pull_count(&events, &healthy) >= 2,
+        "healthy tree must keep polling"
+    );
+    assert!(!recipient.instance.has_entry(malformed.root_id()).await);
+    assert_eq!(pull_count(&events, &malformed), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_enrollment_pulls_before_enabling_tracking() -> Result<()> {
+    use crate::sync::{SyncPeerInfo, operation_tests::Trace};
+
+    let trace = Trace::default();
+    let _capture = trace.capture();
+    let transport = SimLoopback::new(SimNetwork::new());
+    let source = LocalPeer::new().await?;
+    let public_db = source.shared_tree().await?;
+    let address = transport.serve(&source.sync).await?;
+    let (recipient, mut account) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("reader"),
+    )
+    .await?;
+    recipient.enable_sync().await?;
+    let sync = recipient.sync().unwrap();
+    transport.serve(&sync).await?;
+    sync.stop_server().await?;
+    let tree_id = public_db.root_id().clone();
+    let peer_pubkey = source.instance.id();
+
+    let handle = sync
+        .register_sync_peer(SyncPeerInfo {
+            peer_pubkey,
+            tree_id,
+            addresses: vec![address],
+            auth: None,
+            display_name: None,
+        })
+        .await?;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(!handle.status().await?.has_local_data);
+    assert_eq!(
+        pull_count(&trace.output(), &public_db),
+        0,
+        "registration is not enrollment"
+    );
+
+    sync.sync_tree_with_peer(handle.peer_pubkey(), handle.tree_id())
+        .await?;
+    assert!(
+        handle.status().await?.has_local_data,
+        "the foreground pull bootstrapped the tree"
+    );
+    account
+        .track_database(
+            handle.tree_id().clone(),
+            &account.get_default_key()?,
+            SyncSettings::enabled().with_interval(5),
+        )
+        .await?;
+
+    trace.clear();
+    let entry = write(&public_db, "pulled after enrollment").await?;
+    assert!(!recipient.has_entry(&entry).await);
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(recipient.has_entry(&entry).await);
+    assert!(pull_count(&trace.output(), &public_db) > 0);
     Ok(())
 }
 
