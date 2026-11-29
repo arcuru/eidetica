@@ -132,6 +132,11 @@ pub(crate) const COMMON_STYLES: &str = r#"
 
 /// Render the login page
 pub fn login_page(error: Option<&str>) -> String {
+    login_form(error, None)
+}
+
+pub fn login_form(error: Option<&str>, token: Option<&str>) -> String {
+    let token = form_token(token);
     let error_html = error.map_or(String::new(), |e| {
         format!(r#"<div class="error">{}</div>"#, html_escape(e))
     });
@@ -149,7 +154,7 @@ pub fn login_page(error: Option<&str>) -> String {
         <h1>Eidetica Sync Server</h1>
         <h2>Login</h2>
         {error_html}
-        <form method="POST" action="/login">
+        <form method="POST" action="/login">{token}
             <div class="form-group">
                 <label for="username">Username:</label>
                 <input type="text" id="username" name="username" required autofocus>
@@ -212,6 +217,21 @@ pub fn dashboard_page(
     databases: Vec<DatabaseInfo>,
     list_error: Option<&str>,
 ) -> String {
+    dashboard_view(user, databases, list_error, None)
+}
+
+pub fn dashboard_view(
+    user: &AccountSession,
+    databases: Vec<DatabaseInfo>,
+    list_error: Option<&str>,
+    generation: Option<&str>,
+) -> String {
+    let token = form_token(generation);
+    let count_heading = if generation.is_some() {
+        "Verified tips"
+    } else {
+        "Entries"
+    };
     let keys_html = match (user.list_keys(), user.get_default_key()) {
         (Ok(keys), Ok(default_key)) => {
             let rows: String = keys
@@ -296,7 +316,7 @@ pub fn dashboard_page(
             <tr>
                 <th>Database ID</th>
                 <th>Name</th>
-                <th>Entries</th>
+                <th>{count_heading}</th>
                 <th>Your Sync Preference</th>
                 <th>Actions</th>
             </tr>
@@ -321,7 +341,7 @@ pub fn dashboard_page(
 <body>
     <div class="container">
         <h1>Eidetica Dashboard
-            <form method="POST" action="/logout" style="display: inline;">
+            <form method="POST" action="/logout" style="display: inline;">{token}
                 <button type="submit" class="logout-btn">Logout</button>
             </form>
         </h1>
@@ -361,7 +381,7 @@ pub fn dashboard_page(
         {}
 
         <h2>Request Database Access</h2>
-        <form method="POST" action="/dashboard/track">
+        <form method="POST" action="/dashboard/track">{token}
             <div class="form-group">
                 <label for="ticket">Database Ticket URL:</label>
                 <input type="text" id="ticket" name="ticket"
@@ -398,6 +418,19 @@ pub fn dashboard_page(
 
 /// Render only the requests the handler has authorized this session to inspect.
 pub fn access_requests_page(requests: &[(String, BootstrapRequest)]) -> String {
+    access_requests_view(requests, None)
+}
+
+pub fn access_requests_view(
+    requests: &[(String, BootstrapRequest)],
+    generation: Option<&str>,
+) -> String {
+    let token = form_token(generation);
+    let approve = if generation.is_some() {
+        "Grant requested access and approve"
+    } else {
+        "Approve exact request"
+    };
     let mut rows = String::new();
     for (id, request) in requests {
         rows.push_str(&format!(
@@ -412,10 +445,10 @@ pub fn access_requests_page(requests: &[(String, BootstrapRequest)]) -> String {
                     <dt>Lifecycle state</dt><dd>Pending approval</dd>
                     <dt>Submitted</dt><dd>{timestamp}</dd>
                 </dl>
-                <form method="POST" action="/dashboard/requests/decide">
+                <form method="POST" action="/dashboard/requests/decide">{token}
                     <input type="hidden" name="database_id" value="{database}">
                     <input type="hidden" name="request_id" value="{id}">
-                    <button type="submit" name="decision" value="approve">Approve exact request</button>
+                    <button type="submit" name="decision" value="approve">{approve}</button>
                     <button type="submit" name="decision" value="reject">Reject request</button>
                 </form>
             </section>"#,
@@ -447,9 +480,19 @@ pub fn access_requests_page(requests: &[(String, BootstrapRequest)]) -> String {
 
 /// Lifecycle outcomes are rendered directly, not passed in an editable query string.
 pub fn access_result_page(title: &str, message: &str, retry: Option<(&str, &str)>) -> String {
+    access_result_view(title, message, retry, None)
+}
+
+pub fn access_result_view(
+    title: &str,
+    message: &str,
+    retry: Option<(&str, &str)>,
+    token: Option<&str>,
+) -> String {
+    let token = form_token(token);
     let retry = retry.map_or_else(String::new, |(ticket, permission)| {
         format!(
-            r#"<form method="POST" action="/dashboard/track">
+            r#"<form method="POST" action="/dashboard/track">{token}
             <input type="hidden" name="ticket" value="{}">
             <input type="hidden" name="permission" value="{}">
             <button type="submit">Retry request</button>
@@ -479,10 +522,27 @@ pub fn database_detail_page(
     db_info: DatabaseInfo,
     entries: Result<Vec<String>, String>,
 ) -> String {
+    database_detail_view(db_info, entries, None)
+}
+
+pub fn database_detail_view(
+    db_info: DatabaseInfo,
+    entries: Result<Vec<String>, String>,
+    token: Option<&str>,
+) -> String {
+    let count_heading = if token.is_some() {
+        "Verified tips on this daemon"
+    } else {
+        "Entry Count"
+    };
+    let (entries_heading, empty, noun) = if token.is_some() {
+        ("Verified frontier", "No verified tips available.", "tips")
+    } else {
+        ("Entries", "No entries in this database yet.", "entries")
+    };
     let entries_html = match entries {
         Ok(entries) if entries.is_empty() => {
-            r#"<p style="color: #666; font-style: italic;">No entries in this database yet.</p>"#
-                .to_string()
+            format!(r#"<p style="color: #666; font-style: italic;">{empty}</p>"#)
         }
         Ok(entries) => {
             let entry_rows: String = entries
@@ -496,10 +556,19 @@ pub fn database_detail_page(
                 })
                 .collect();
 
-            let more_msg = if entries.len() > 100 {
+            let total = if token.is_some() {
+                db_info
+                    .entry_count
+                    .as_ref()
+                    .copied()
+                    .unwrap_or(entries.len())
+            } else {
+                entries.len()
+            };
+            let more_msg = if total > 100 {
                 format!(
-                    "<p style=\"color: #666;\">Showing first 100 of {} entries</p>",
-                    entries.len()
+                    "<p style=\"color: #666;\">Showing first 100 of {} {noun}</p>",
+                    total
                 )
             } else {
                 String::new()
@@ -515,7 +584,7 @@ pub fn database_detail_page(
         }
         Err(e) => {
             format!(
-                r#"<div class="error">Failed to read entries: {}</div>
+                r#"<div class="error">Failed to read {noun}: {}</div>
         <p style="color: #666; font-style: italic;">This is a read failure, not an empty database.</p>"#,
                 html_escape(&e)
             )
@@ -556,7 +625,7 @@ pub fn database_detail_page(
             <span class="value code">{}</span>
         </div>
         <div class="info-row">
-            <span class="label">Entry Count:</span>
+            <span class="label">{count_heading}:</span>
             <span class="value">{}</span>
         </div>
         <div class="info-row">
@@ -574,7 +643,7 @@ pub fn database_detail_page(
 
         {}
 
-        <h2>Entries</h2>
+        <h2>{entries_heading}</h2>
         {}
     </div>
 </body>
@@ -585,19 +654,20 @@ pub fn database_detail_page(
         db_info.entry_count_cell(),
         sync_status,
         html_escape(&db_info.key_id),
-        sync_preferences_form(&db_info),
+        sync_preferences_form(&db_info, token),
         entries_html
     )
 }
 
-fn sync_preferences_form(db: &DatabaseInfo) -> String {
+fn sync_preferences_form(db: &DatabaseInfo, token: Option<&str>) -> String {
+    let token = form_token(token);
     let settings = &db.sync_settings;
     let selected = |value| if value { " selected" } else { "" };
     format!(
         r#"<h2>Your Sync Preferences</h2>
         <p>These preferences apply only to your account. Another account may still
         request sync. Disabling does not cancel in-flight network work or revoke access.</p>
-        <form method="POST" action="/dashboard/database/sync">
+        <form method="POST" action="/dashboard/database/sync">{token}
             <input type="hidden" name="id" value="{}">
             <div class="form-group">
                 <label for="enabled">Sync enabled:</label>
@@ -666,6 +736,24 @@ pub struct DatabaseInfo {
     pub key_id: String,
 }
 
+pub async fn database_name(database: &Database) -> Result<String, String> {
+    match database.get_name().await {
+        Ok(name) => Ok(name),
+        Err(e)
+            if matches!(
+                &e,
+                Error::Store(error) if matches!(
+                    error.as_ref(),
+                    StoreError::KeyNotFound { key, store } if key == "name" && store == "_settings"
+                )
+            ) =>
+        {
+            Ok(String::new())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 impl DatabaseInfo {
     /// Create DatabaseInfo from a tracked database and an open attempt.
     ///
@@ -674,21 +762,7 @@ impl DatabaseInfo {
     pub async fn from_tracked(tracked: &TrackedDatabase, db: Result<&Database, &str>) -> Self {
         let (name, entry_count) = match db {
             Ok(d) => {
-                let name = match d.get_name().await {
-                    Ok(name) => Ok(name),
-                    Err(e)
-                        if matches!(
-                            &e,
-                            Error::Store(error) if matches!(
-                                error.as_ref(),
-                                StoreError::KeyNotFound { key, store } if key == "name" && store == "_settings"
-                            )
-                        ) =>
-                    {
-                        Ok(String::new())
-                    }
-                    Err(e) => Err(e.to_string()),
-                };
+                let name = database_name(d).await;
                 let entry_count = d
                     .get_all_entries()
                     .await
@@ -724,6 +798,51 @@ impl DatabaseInfo {
             Err(e) => format!(r#"unknown ({})"#, html_escape(e)),
         }
     }
+}
+
+pub fn stats_page(session_count: usize) -> axum::response::Html<String> {
+    let mut html = String::from(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Eidetica Server Statistics</title>
+    <style>
+        body { font-family: monospace; max-width: 800px; margin: 40px auto; padding: 0 20px; }
+        h1 { border-bottom: 2px solid #333; padding-bottom: 10px; }
+        h2 { margin-top: 30px; border-bottom: 1px solid #666; padding-bottom: 5px; }
+        .stat { margin: 10px 0; }
+        .label { font-weight: bold; display: inline-block; width: 200px; }
+        .value { color: #0066cc; }
+        table { border-collapse: collapse; width: 100%; margin: 15px 0; }
+        th, td { text-align: left; padding: 8px; border-bottom: 1px solid #ddd; }
+        th { background-color: #f0f0f0; }
+    </style>
+</head>
+<body>
+    <h1>Eidetica Server Statistics</h1>
+"#,
+    );
+
+    html.push_str("<h2>Instance Overview</h2>\n");
+
+    html.push_str(&format!(
+        r#"<div class="stat"><span class="label">Active Sessions:</span> <span class="value">{session_count}</span></div>"#
+    ));
+
+    html.push_str("<p><em>Database details available on authenticated dashboard.</em></p>\n");
+
+    html.push_str("</body>\n</html>");
+    axum::response::Html(html)
+}
+
+fn form_token(token: Option<&str>) -> String {
+    token.map_or_else(String::new, |token| {
+        format!(
+            r#"<input type="hidden" name="generation" value="{}">"#,
+            html_escape(token)
+        )
+    })
 }
 
 /// Escape HTML special characters

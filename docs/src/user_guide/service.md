@@ -58,7 +58,44 @@ Do not run direct commands against a live service's owned files; use socket clie
 
 The daemon prints its socket path on startup and runs until interrupted (SIGINT/SIGTERM).
 
-### Optional web dashboard
+### Standalone web dashboard
+
+Run `eidetica-dashboard` as a client of a regular headless daemon. Start the
+daemon as usual, without `--dashboard`, and pass its printed socket path to
+the GUI:
+
+```bash
+eidetica-dashboard --socket "$XDG_RUNTIME_DIR/eidetica/service.sock"
+# Or from a Nix flake checkout:
+nix run .#eidetica-dashboard -- --socket "$XDG_RUNTIME_DIR/eidetica/service.sock"
+```
+
+Use the actual absolute socket path if the daemon uses a custom socket or a
+different default. The Nix package includes both binaries. The GUI uses the
+normal trusted Unix service connection; point it only at a daemon and socket
+directory you trust. It neither opens the database files nor starts a sync
+listener. You can stop or restart it without stopping the daemon.
+
+Open `http://127.0.0.1:5942` in a browser. The standalone GUI only binds to
+loopback (`--host` and `--port` select the local address); it is not intended
+for remote publication or a reverse proxy. Use passwords for accounts on a
+host shared with other users. Each browser login holds its own unlocked
+keys and daemon connection in the GUI process. The daemon sees proofs and
+signed operations, not the browser password or unlocked keys. A disabled
+local login cannot sign in. Sessions are capped at 32, including sign-ins in
+progress, and expire after 15 minutes of inactivity. Logout, expiry and
+disconnect end that browser session. Sign in again after a restart; if a
+write was interrupted, inspect its outcome before retrying.
+
+The standalone database detail shows the daemon's **verified tips**, not a
+count or list of all stored Entries. **Access requests** lists pending
+requests on your Account, tracked databases and active Identities where you
+hold a direct Admin key. Approving a new key writes the requested grant and
+then records the decision; those are separate writes. It does not replace an
+existing grant. If the decision is unconfirmed, check both the target's Auth
+and the queue before trying again.
+
+### Combined web dashboard
 
 `eidetica daemon --dashboard` also hosts the existing login/dashboard, health,
 and stats pages. It listens on exactly the address set by `--dashboard-host`
@@ -143,7 +180,7 @@ Tracked-database list failures are reported separately from an empty list.
 A database that cannot be opened remains visible as an unavailable row.
 Failed name or Entry reads show an error rather than an empty name or zero count.
 The detail page shows locally stored state, not runtime sync health.
-It still loads the full Entry list before displaying the first 100 IDs.
+In combined mode, it loads the full Entry list before displaying the first 100 IDs.
 
 Self-service registration is disabled.
 The login and registration pages explain that the operator creates the initial
