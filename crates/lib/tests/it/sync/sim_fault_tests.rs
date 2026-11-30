@@ -42,6 +42,7 @@ use std::sync::Arc;
 use eidetica::{
     Cluster, Database,
     entry::ID,
+    store::DocStore,
     testing::{SimLoopback, SimNetwork},
 };
 
@@ -54,6 +55,69 @@ use super::helpers::{Prng, cluster_get, cluster_put, cluster_shared_database};
 async fn full_mesh_auto(net: &mut Cluster, room: &ID) {
     net.auto_sync_all(room).await.unwrap();
     net.flush_all().await.unwrap();
+}
+
+/// A newer value must not hide a lost commit when queued writes are retried.
+#[tokio::test]
+async fn test_retry_heal_preserves_overwritten_history() {
+    let fabric = SimNetwork::new();
+    let mut net = Cluster::builder()
+        .peers(3)
+        .transport(Arc::new(SimLoopback::new(fabric.clone())))
+        .build()
+        .await
+        .unwrap();
+    let (room, dbs) = cluster_shared_database(&mut net, "overwrite")
+        .await
+        .unwrap();
+    full_mesh_auto(&mut net, &room).await;
+
+    for peer in [1, 2] {
+        fabric.partition(net.peer(0).address(), net.peer(peer).address());
+    }
+    let write = async |value: &str| {
+        let tx = dbs[0].new_transaction().await.unwrap();
+        tx.get_store::<DocStore>("data")
+            .await
+            .unwrap()
+            .set_string("x", value)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap()
+    };
+    let committed = [write("old").await, write("new").await];
+    assert_ne!(committed[0], committed[1]);
+
+    // A failed send across the cut is expected; check what reached each receiver.
+    let _ = net.flush(0).await;
+    for peer in [1, 2] {
+        let observed = net.entry_ids(peer, &room).await.unwrap();
+        for id in &committed {
+            assert!(
+                !observed.contains(id),
+                "peer {peer} received {id} while peer 0 was isolated"
+            );
+        }
+    }
+
+    fabric.heal_all();
+    net.flush_all().await.unwrap();
+
+    for (peer, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            net.snapshot(peer, &room).await.unwrap().tips(),
+            std::slice::from_ref(&committed[1]),
+            "peer {peer} has unexpected tips after heal"
+        );
+        assert_eq!(
+            cluster_get(db, "x").await.unwrap(),
+            "new",
+            "peer {peer} has the wrong value after heal"
+        );
+    }
+    net.assert_all_present(&[0, 1, 2], &room, &committed)
+        .await
+        .unwrap();
 }
 
 /// Symmetric link-state matrix over `n` peers, all links initially up. Tracks
