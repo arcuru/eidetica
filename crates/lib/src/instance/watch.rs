@@ -15,7 +15,7 @@ pub(super) struct PerDbCallbackEntry {
     pub(super) id: CallbackId,
     pub(super) database: Database,
     state: Mutex<Mailbox>,
-    task: AbortHandle,
+    task: Option<AbortHandle>,
 }
 
 struct Mailbox {
@@ -24,29 +24,81 @@ struct Mailbox {
     latest: watch::Sender<Snapshot>,
 }
 
+/// The consuming half of the core mailbox: one non-replaceable initial cut
+/// followed by a single latest-wins slot. A streaming adapter does not need a
+/// callback task or a second notification queue.
+pub(crate) struct SnapshotReceiver {
+    first: Option<oneshot::Receiver<Snapshot>>,
+    updates: watch::Receiver<Snapshot>,
+}
+
+impl SnapshotReceiver {
+    pub(crate) async fn next(&mut self) -> Option<Snapshot> {
+        if let Some(first) = &mut self.first {
+            let result = first.await.ok();
+            self.first = None;
+            return result;
+        }
+        self.updates.changed().await.ok()?;
+        Some(self.updates.borrow_and_update().clone())
+    }
+}
+
+impl Mailbox {
+    fn channel() -> (Self, SnapshotReceiver) {
+        let (initial, first) = oneshot::channel();
+        let (latest, updates) = watch::channel(Snapshot::EMPTY);
+        (
+            Self {
+                last: None,
+                initial: Some(initial),
+                latest,
+            },
+            SnapshotReceiver {
+                first: Some(first),
+                updates,
+            },
+        )
+    }
+}
+
 impl PerDbCallbackEntry {
     pub(super) fn new(
         id: CallbackId,
         database: Database,
         callback: AsyncWriteCallbackFn,
     ) -> Arc<Self> {
-        let (initial, first) = oneshot::channel();
-        let (latest, updates) = watch::channel(Snapshot::EMPTY);
-        let task = tokio::spawn(run(database.clone(), callback, first, updates)).abort_handle();
+        let (state, snapshots) = Mailbox::channel();
+        let task = tokio::spawn(run(database.clone(), callback, snapshots)).abort_handle();
         Arc::new(Self {
             id,
             database,
-            state: Mutex::new(Mailbox {
-                last: None,
-                initial: Some(initial),
-                latest,
-            }),
-            task,
+            state: Mutex::new(state),
+            task: Some(task),
         })
     }
 
+    #[cfg(all(unix, feature = "service"))]
+    pub(super) fn for_stream(
+        id: CallbackId,
+        database: Database,
+        initial: Snapshot,
+    ) -> (Arc<Self>, SnapshotReceiver) {
+        let (state, receiver) = Mailbox::channel();
+        let entry = Arc::new(Self {
+            id,
+            database,
+            state: Mutex::new(state),
+            task: None,
+        });
+        entry.offer(initial);
+        (entry, receiver)
+    }
+
     pub(super) fn cancel(&self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 
     /// Called in tree order (or wire order for a remote registration).
@@ -72,19 +124,11 @@ impl Drop for PerDbCallbackEntry {
     }
 }
 
-async fn run(
-    database: Database,
-    callback: AsyncWriteCallbackFn,
-    initial: oneshot::Receiver<Snapshot>,
-    mut updates: watch::Receiver<Snapshot>,
-) {
-    let Ok(mut snapshot) = initial.await else {
-        return;
-    };
+async fn run(database: Database, callback: AsyncWriteCallbackFn, mut snapshots: SnapshotReceiver) {
     // JoinSet both contains user panics and aborts an in-flight closure if
     // cancellation drops this worker. No callback tasks outlive registration.
     let mut calls = JoinSet::new();
-    loop {
+    while let Some(snapshot) = snapshots.next().await {
         let Ok(instance) = database.instance() else {
             return;
         };
@@ -102,10 +146,6 @@ async fn run(
                 tracing::error!(tree_id = %database.root_id(), ?result, "Snapshot callback failed")
             }
         }
-        if updates.changed().await.is_err() {
-            return;
-        }
-        snapshot = updates.borrow_and_update().clone();
     }
 }
 

@@ -21,6 +21,14 @@ pub(super) const OBJECT_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const HISTORY_BYTES: usize = 128 * 1024 * 1024;
 pub(super) const HISTORY_ENTRIES: usize = 4096;
 pub(super) const ACTIVE_READS: usize = 4;
+pub(super) const ACTIVE_WATCHES: usize = 4;
+
+pub(super) fn watch_scope(scope: ReadScope) -> WatchScope {
+    match scope {
+        ReadScope::Verified => WatchScope::Verified,
+        ReadScope::AllowUnverified => WatchScope::AllowUnverified,
+    }
+}
 
 pub(super) fn id(s: &str) -> Result<ID, ReadError> {
     let id = ID::parse(s).map_err(|_| ReadError::InvalidData("invalid CID"))?;
@@ -89,6 +97,7 @@ pub(super) enum Operation {
     Capture,
     State { at: Cut, store: String },
     History { at: Cut },
+    Watch(ReadScope),
 }
 
 impl Plan {
@@ -147,6 +156,13 @@ impl Plan {
             Some(query::Operation::History(h)) => Operation::History {
                 at: cut(h.at.as_ref())?,
             },
+            Some(query::Operation::Watch(w)) => {
+                Operation::Watch(match WatchScope::try_from(w.scope) {
+                    Ok(WatchScope::Verified) => ReadScope::Verified,
+                    Ok(WatchScope::AllowUnverified) => ReadScope::AllowUnverified,
+                    _ => return Err(ReadError::Unsupported),
+                })
+            }
             None => return Err(ReadError::Unsupported),
         };
         Ok(Self {
@@ -163,7 +179,11 @@ impl Plan {
             dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
             dst.extend_from_slice(data);
         }
-        let mut dst = b"eidetica.service.v1/Reads/Read\0".to_vec();
+        let mut dst = if matches!(self.operation, Operation::Watch(_)) {
+            b"eidetica.service.v1/Reads/WatchSnapshot\0".to_vec()
+        } else {
+            b"eidetica.service.v1/Reads/Read\0".to_vec()
+        };
         dst.extend_from_slice(&REVISION.to_be_bytes());
         field(&mut dst, &challenge.producer);
         field(&mut dst, &challenge.nonce);
@@ -201,6 +221,11 @@ impl Plan {
                 dst.push(3);
                 Some(at)
             }
+            Operation::Watch(scope) => {
+                dst.push(4);
+                dst.push(watch_scope(*scope) as u8);
+                None
+            }
         };
         if let Some(at) = at {
             dst.extend_from_slice(&(at.len() as u32).to_be_bytes());
@@ -217,7 +242,7 @@ impl Plan {
 
     pub fn wire_context(&self, producer: [u8; 16], captured: &Cut) -> Context {
         let (at, format, store, projection) = match &self.operation {
-            Operation::Capture => (captured, Format::Snapshot, "", ""),
+            Operation::Capture | Operation::Watch(_) => (captured, Format::Snapshot, "", ""),
             Operation::State { at, store } => {
                 (at, Format::Doc, store.as_str(), ComputedDoc::PROJECTION)
             }
@@ -230,6 +255,11 @@ impl Plan {
             format: format.into(),
             store: store.to_owned(),
             projection: projection.to_owned(),
+            watch_scope: match self.operation {
+                Operation::Watch(scope) => watch_scope(scope),
+                _ => WatchScope::Unspecified,
+            }
+            .into(),
         }
     }
 }

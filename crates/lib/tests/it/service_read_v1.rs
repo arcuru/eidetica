@@ -2,6 +2,7 @@
 
 use std::{
     os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -10,17 +11,23 @@ use std::{
 };
 
 use eidetica::{
-    Database, DatabaseKey, ID, Instance, NewAccount, Snapshot,
+    Database, DatabaseKey, ID, Instance, NewAccount, Snapshot, WriteSource,
     auth::{AuthKey, Permission, PrivateKey},
+    backend::VerificationStatus,
     crdt::Doc,
     service::{
         ServiceServer,
-        read_v1::{ReadClient, ReadError, ReadServer},
+        read_v1::{ReadClient, ReadError, ReadServer, StateStream},
     },
     state::{ReadScope, StateOperation, StateReader},
     store::DocStore,
 };
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::{oneshot, watch},
+    task::JoinHandle,
+    time::timeout,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -48,6 +55,315 @@ fn run(
 ) {
     let (stop, rx) = watch::channel(());
     (stop, tokio::spawn(server.run(rx)))
+}
+
+#[tokio::test]
+async fn test_v1_watch_current_read_selected_view_and_checkpoint() -> TestResult {
+    let dir = socket_dir()?;
+    let path = dir.path().join("watch.sock");
+    let (instance, owner) = instance().await?;
+    let source = crate::helpers::test_local_instance().await;
+    let origin = Database::create(&source, owner.clone(), Doc::new()).await?;
+    let root = origin.root_id();
+    let reader = DatabaseKey::new(PrivateKey::generate());
+    let key = reader.public_key();
+    let grant = origin.new_transaction().await?;
+    grant
+        .get_settings()?
+        .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+        .await?;
+    let grant = grant.commit().await?;
+    let added = crate::helpers::commit_data_value(&origin, "held for promotion").await;
+    for id in [root, &grant] {
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Verified,
+                source.backend().get(id).await?,
+                WriteSource::Remote,
+            )
+            .await?;
+    }
+    let db = Database::open(&instance, root)
+        .await?
+        .with_key(owner.clone());
+    let other = Database::create(&instance, owner, Doc::new()).await?;
+    let (stop, server) = run(ReadServer::bind(instance.clone(), &path).await?);
+    let client = ReadClient::connect(&path).await?;
+    let initial = client.capture(&reader, root).await?;
+    let checkpoint = initial.at.snapshot();
+    let mut verified = client
+        .watch_snapshot(&reader, root, ReadScope::Verified)
+        .await?;
+    assert_eq!(verified.initial(), &initial);
+    assert!(matches!(
+        client
+            .watch_snapshot(&reader, other.root_id(), ReadScope::Verified)
+            .await,
+        Err(ReadError::Denied)
+    ));
+
+    let mut diagnostic = client
+        .watch_snapshot(&reader, root, ReadScope::AllowUnverified)
+        .await?;
+    assert_eq!(diagnostic.initial().at.snapshot(), checkpoint);
+    assert_eq!(diagnostic.initial().at.scope(), ReadScope::AllowUnverified);
+    assert_eq!(instance.write_callback_count(root), 2);
+
+    // Real signed history enters the raw frontier, but cannot reach the
+    // Verified subscriber before promotion. The caller owns the bracket.
+    instance
+        .put_entry(
+            root,
+            VerificationStatus::Unverified,
+            source.backend().get(&added).await?,
+            WriteSource::Remote,
+        )
+        .await?;
+    let selected = timeout(Duration::from_secs(5), diagnostic.next_snapshot()).await??;
+    assert_eq!(selected.at.scope(), ReadScope::AllowUnverified);
+    assert_eq!(selected.at.snapshot(), &Snapshot::from([added.clone()]));
+    assert_eq!(selected.database(), root);
+    assert_eq!(selected.producer, initial.producer);
+    assert!(
+        timeout(Duration::from_millis(100), verified.next_snapshot())
+            .await
+            .is_err()
+    );
+    assert_eq!(db.verify().await?.verified, 1);
+    let latest = timeout(Duration::from_secs(5), verified.next_snapshot()).await??;
+    assert_eq!(
+        db.ids_added(checkpoint, latest.at.snapshot()).await?,
+        vec![added]
+    );
+    assert_eq!(latest, client.capture(&reader, root).await?);
+    assert!(
+        timeout(Duration::from_millis(100), diagnostic.next_snapshot())
+            .await
+            .is_err()
+    );
+    assert_eq!(verified.initial().at.snapshot(), checkpoint);
+
+    let (registered, id) = tokio::join!(
+        client.watch_snapshot(&reader, root, ReadScope::Verified),
+        crate::helpers::commit_data_value(&db, "racing registration"),
+    );
+    let mut raced = registered?;
+    let after = Snapshot::from([id]);
+    if raced.initial() == &latest {
+        assert_eq!(
+            timeout(Duration::from_secs(5), raced.next_snapshot())
+                .await??
+                .at
+                .snapshot(),
+            &after
+        );
+    } else {
+        assert_eq!(raced.initial().at.snapshot(), &after);
+    }
+
+    drop((diagnostic, verified, raced, client, stop));
+    timeout(Duration::from_secs(5), server).await???;
+    assert_eq!(instance.write_callback_count(root), 0);
+    Ok(())
+}
+
+// A one-accept proxy makes a new transport an impossible explanation for
+// same-channel progress. Blackholing stops forwarding without closing either
+// socket (unlike killing the server or returning an artificial gRPC status).
+async fn single_connection_proxy(
+    listener: UnixListener,
+    destination: &Path,
+    pause: oneshot::Receiver<oneshot::Sender<()>>,
+) -> std::io::Result<()> {
+    let (mut downstream, _) = listener.accept().await?;
+    drop(listener);
+    let mut upstream = UnixStream::connect(destination).await?;
+    tokio::select! {
+        result = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => { result?; }
+        Ok(ack) = pause => {
+            let _ = ack.send(());
+            std::future::pending::<()>().await;
+        }
+    }
+    drop((downstream, upstream));
+    Ok(())
+}
+
+struct WatchTransport {
+    instance: Instance,
+    db: Database,
+    owner: DatabaseKey,
+    client: ReadClient,
+    read: StateStream,
+    blackhole: oneshot::Sender<oneshot::Sender<()>>,
+    endpoint: PathBuf,
+}
+
+async fn exercise_watch_transport(
+    check: impl AsyncFnOnce(WatchTransport) -> TestResult,
+) -> TestResult {
+    let dir = socket_dir()?;
+    let path = dir.path().join("watch.sock");
+    let socket = dir.path().join("proxy.sock");
+    let (instance, owner) = instance().await?;
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("data")
+            .await?
+            .set("key", "x".repeat(1024 * 1024))
+            .await
+    })
+    .await?;
+    let (stop, server) = run(ReadServer::bind(instance.clone(), &path).await?);
+    let listener = UnixListener::bind(&socket)?;
+    let (blackhole, pause) = oneshot::channel();
+    let destination = path.clone();
+    let proxy =
+        tokio::spawn(async move { single_connection_proxy(listener, &destination, pause).await });
+    let client = ReadClient::connect(&socket).await?;
+    let initial = client.capture(&owner, db.root_id()).await?;
+    let read = client
+        .read_state(&owner, db.root_id(), initial.at.snapshot(), "data")
+        .await?;
+    // A real Start proves admission. Do not drain the read: its body is
+    // larger than the stream window, so it cannot finish on the server yet.
+    check(WatchTransport {
+        instance,
+        db,
+        owner,
+        client,
+        read,
+        blackhole,
+        endpoint: path,
+    })
+    .await?;
+    proxy.abort();
+    match proxy.await {
+        Ok(result) => result?,
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => return Err(error.into()),
+    }
+    drop(stop);
+    timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_v1_drop_watch_releases_slot_without_interrupting_slow_read() -> TestResult {
+    exercise_watch_transport(
+        async |WatchTransport {
+                   instance,
+                   db,
+                   owner,
+                   client,
+                   read,
+                   ..
+               }| {
+            let root = db.root_id();
+            let mut watches = Vec::new();
+            for _ in 0..4 {
+                watches.push(
+                    timeout(
+                        Duration::from_secs(5),
+                        client.watch_snapshot(&owner, root, ReadScope::Verified),
+                    )
+                    .await??,
+                );
+            }
+            assert_eq!(instance.write_callback_count(root), 4);
+            assert!(matches!(
+                timeout(
+                    Duration::from_secs(5),
+                    client.watch_snapshot(&owner, root, ReadScope::Verified)
+                )
+                .await?,
+                Err(ReadError::Limit)
+            ));
+            drop(watches.pop());
+            timeout(Duration::from_secs(5), async {
+                while instance.write_callback_count(root) != 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            let at = timeout(Duration::from_secs(5), client.capture(&owner, root)).await??;
+            assert_eq!(&at, watches[0].initial());
+            let replacement = timeout(
+                Duration::from_secs(5),
+                client.watch_snapshot(&owner, root, ReadScope::Verified),
+            )
+            .await??;
+            assert_eq!(replacement.initial(), &at);
+            let next =
+                crate::helpers::commit_data_value(&db, "while the read is still pinned").await;
+            assert_eq!(
+                timeout(Duration::from_secs(5), watches[0].next_snapshot())
+                    .await??
+                    .at
+                    .snapshot(),
+                &Snapshot::from([next])
+            );
+            let result = timeout(Duration::from_secs(5), read.collect_complete()).await??;
+            assert_eq!(result.context.source, at);
+            assert_eq!(
+                result.value.get("key").unwrap().as_text().unwrap().len(),
+                1024 * 1024
+            );
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_v1_silent_connection_fails_watch_and_incomplete_read() -> TestResult {
+    exercise_watch_transport(
+        async |WatchTransport {
+                   db,
+                   owner,
+                   client,
+                   read,
+                   blackhole,
+                   endpoint,
+                   ..
+               }| {
+            let mut stream = client
+                .watch_snapshot(&owner, db.root_id(), ReadScope::Verified)
+                .await?;
+            // The connection and watch are live, but proof of liveness does not
+            // require an application event on a quiet database.
+            assert!(
+                timeout(Duration::from_millis(150), stream.next_snapshot())
+                    .await
+                    .is_err()
+            );
+            let (ack, paused) = oneshot::channel();
+            blackhole.send(ack).unwrap();
+            timeout(Duration::from_secs(5), paused).await??;
+            let missing =
+                crate::helpers::commit_data_value(&db, "committed during transport loss").await;
+            let (update, state) = timeout(Duration::from_secs(25), async {
+                tokio::join!(stream.next_snapshot(), read.collect_complete())
+            })
+            .await
+            .expect("a live-but-silent connection outlasted the HTTP/2 keepalive budget");
+            assert!(matches!(update, Err(ReadError::Incomplete)));
+            assert!(matches!(state, Err(ReadError::Incomplete)));
+            let checkpoint = stream.initial().at.snapshot();
+            let fresh = ReadClient::connect(endpoint).await?;
+            let restarted = fresh
+                .watch_snapshot(&owner, db.root_id(), ReadScope::Verified)
+                .await?;
+            assert_eq!(
+                db.ids_added(checkpoint, restarted.initial().at.snapshot())
+                    .await?,
+                vec![missing]
+            );
+            Ok(())
+        },
+    )
+    .await
 }
 
 #[tokio::test]
@@ -140,6 +456,12 @@ async fn test_v1_state_pins_context_and_isolates_signers_and_native_logins() -> 
         client.capture(&member, root).await,
         Err(ReadError::Denied)
     ));
+    assert!(matches!(
+        client
+            .watch_snapshot(&member, root, ReadScope::Verified)
+            .await,
+        Err(ReadError::Denied)
+    ));
     let history = client
         .history(&member, root, before.at.snapshot())
         .await?
@@ -188,6 +510,12 @@ async fn test_v1_state_pins_context_and_isolates_signers_and_native_logins() -> 
     assert!(matches!(
         client
             .history(&native_admin, &users, users_cut.snapshot())
+            .await,
+        Err(ReadError::Denied)
+    ));
+    assert!(matches!(
+        client
+            .watch_snapshot(&native_admin, &users, ReadScope::Verified)
             .await,
         Err(ReadError::Denied)
     ));

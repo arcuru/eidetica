@@ -94,6 +94,26 @@ fn test_v1_proof_matches_independent_vector_and_binds_context() {
         Plan::parse(unsupported),
         Err(ReadError::Unsupported)
     ));
+
+    let watch = |scope: WatchScope| {
+        let mut query = state_query();
+        query.operation = Some(query::Operation::Watch(Watch {
+            scope: scope.into(),
+        }));
+        Plan::parse(query).unwrap().transcript(&challenge())
+    };
+    let signer = fixture_context().0;
+    let verified = watch(WatchScope::Verified);
+    let proof = signer.signing_key().sign(&verified);
+    signer.public_key().verify(&verified, &proof).unwrap();
+    assert!(
+        signer
+            .public_key()
+            .verify(&watch(WatchScope::AllowUnverified), &proof)
+            .is_err()
+    );
+    let read = Plan::parse(state_query()).unwrap().transcript(&challenge());
+    assert!(signer.public_key().verify(&read, &proof).is_err());
 }
 
 #[derive(Clone, Copy)]
@@ -106,11 +126,14 @@ enum Script {
     IntactCar,
     OmittedRoot,
     OversizedSection,
+    WatchContextChanged,
+    WatchEof,
 }
 
 #[tonic::async_trait]
 impl reads_server::Reads for Script {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
+    type WatchSnapshotStream = Self::ReadStream;
 
     async fn get_capabilities(
         &self,
@@ -123,7 +146,15 @@ impl reads_server::Reads for Script {
             object_bytes: OBJECT_BYTES as u32,
             history_entries: HISTORY_ENTRIES as u32,
             history_bytes: HISTORY_BYTES as u64,
+            snapshot_watches: matches!(self, Self::WatchContextChanged | Self::WatchEof),
         }))
+    }
+
+    async fn watch_snapshot(
+        &self,
+        request: Request<Streaming<ReadInput>>,
+    ) -> Result<Response<Self::WatchSnapshotStream>, Status> {
+        self.read(request).await
     }
 
     async fn read(
@@ -156,7 +187,7 @@ impl reads_server::Reads for Script {
             if matches!(script, Script::StatusBeforeStart) {
                 Err(Status::permission_denied("test status without terminal"))?;
             }
-            let context = plan.wire_context(PRODUCER, &Snapshot::EMPTY);
+            let context = plan.wire_context(PRODUCER, &fixture_context().2);
             yield frame(Frame::Start(context.clone()));
             match script {
                 Script::MissingTerminal | Script::LostTrailers | Script::StatusAfterData => {
@@ -186,6 +217,13 @@ impl reads_server::Reads for Script {
                     }
                 }
                 Script::EarlyLimit | Script::StatusBeforeStart => unreachable!(),
+                Script::WatchContextChanged => {
+                    let mut changed = context;
+                    changed.database = TIP.to_string();
+                    yield frame(Frame::Update(changed));
+                    return;
+                }
+                Script::WatchEof => return,
             }
             yield frame(Frame::End(End { outcome: Outcome::Complete.into(), context: Some(context) }));
             if matches!(script, Script::LostTrailers) {
@@ -225,6 +263,40 @@ fn fixture_context() -> (DatabaseKey, ID, Snapshot) {
         ID::parse(DB).unwrap(),
         Snapshot::from([ID::parse(TIP).unwrap()]),
     )
+}
+
+#[tokio::test]
+async fn test_v1_sdk_watch_requires_stable_source_and_never_succeeds_at_eof() {
+    use crate::state::ReadScope;
+
+    for script in [
+        Script::WatchContextChanged,
+        Script::WatchEof,
+        Script::EarlyLimit,
+    ] {
+        exercise(script, async |client| {
+            let (key, db, at) = fixture_context();
+            let opened = client.watch_snapshot(&key, &db, ReadScope::Verified).await;
+            if matches!(script, Script::EarlyLimit) {
+                assert!(matches!(opened, Err(ReadError::Unsupported)));
+                return;
+            }
+            let mut stream = opened.unwrap();
+            assert_eq!(stream.initial().at.snapshot(), &at);
+            let update = timeout(Duration::from_secs(5), stream.next_snapshot())
+                .await
+                .unwrap();
+            if matches!(script, Script::WatchContextChanged) {
+                assert!(matches!(
+                    update,
+                    Err(ReadError::InvalidData("watch context changed"))
+                ));
+            } else {
+                assert!(matches!(update, Err(ReadError::Incomplete)));
+            }
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

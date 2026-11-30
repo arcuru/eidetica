@@ -70,6 +70,8 @@ pub(crate) struct CallbackId(pub(crate) u64);
 
 mod watch;
 use watch::PerDbCallbackEntry;
+#[cfg(all(unix, feature = "service"))]
+use watch::SnapshotReceiver;
 type PerDbCallbackVec = Vec<Arc<PerDbCallbackEntry>>;
 
 // Internal write hooks are not application watches. Sync owns its checkpoints
@@ -1455,16 +1457,35 @@ impl Instance {
         let id = CallbackId(self.inner.next_callback_id.fetch_add(1, Ordering::Relaxed));
         let cb: AsyncWriteCallbackFn =
             Arc::new(move |snapshot, database| Box::pin(callback(snapshot, database)));
-        let tree = database.root_id().clone();
         let entry = PerDbCallbackEntry::new(id, database, cb);
+        self.install_watch(entry);
+        id
+    }
+
+    /// Register an authorized local stream under the tree lock, using its
+    /// already selected initial cut. The caller owns the unregister guard.
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) fn register_snapshot_watch(
+        &self,
+        database: Database,
+        initial: Snapshot,
+    ) -> (WriteCallback, SnapshotReceiver) {
+        let id = CallbackId(self.inner.next_callback_id.fetch_add(1, Ordering::Relaxed));
+        let guard =
+            WriteCallback::new_per_database(self.downgrade(), database.root_id().clone(), id);
+        let (entry, receiver) = PerDbCallbackEntry::for_stream(id, database, initial);
+        self.install_watch(entry);
+        (guard, receiver)
+    }
+
+    fn install_watch(&self, entry: Arc<PerDbCallbackEntry>) {
         self.inner
             .write_callbacks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .entry(tree)
+            .entry(entry.database.root_id().clone())
             .or_default()
             .push(entry);
-        id
     }
 
     /// Purpose-built internal hook for sync; never an application event payload.

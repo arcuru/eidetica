@@ -15,7 +15,7 @@ use crate::{
     Entry, ID, Snapshot,
     crdt::{Codec, Doc},
     database::DatabaseKey,
-    state::ComputedDoc,
+    state::{ComputedDoc, ReadContext, ReadScope},
 };
 
 use super::{
@@ -27,15 +27,18 @@ use super::{
 };
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(35);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_WINDOW: u32 = 2 * wire::CHUNK_BYTES as u32;
 
-/// Client of a read-only v1 Unix endpoint. No login, credential bundle or
+/// Client of a read/watch v1 Unix endpoint. No login, credential bundle or
 /// signer is stored in the connection. Each RPC proves its supplied key.
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<Channel>,
     producer: [u8; 16],
     limits: Limits,
+    snapshot_watches: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -56,10 +59,17 @@ impl ReadClient {
             .ok_or(ReadError::InvalidData("non-UTF-8 socket path"))?;
         let endpoint = Endpoint::from_shared(format!("unix:{path}"))?
             .connect_timeout(Duration::from_secs(3))
+            // A quiet database needn't send events. Detect an unresponsive
+            // socket via HTTP/2 PING, not a deadline on the next Snapshot.
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
             .initial_stream_window_size(Some(STREAM_WINDOW))
             // Leave room for control and early terminal frames even if
-            // every admitted bulk stream fills its own receive window.
-            .initial_connection_window_size(Some((wire::ACTIVE_READS as u32 + 1) * STREAM_WINDOW));
+            // every admitted read and watch fills its own receive window.
+            .initial_connection_window_size(Some(
+                ((wire::ACTIVE_READS + wire::ACTIVE_WATCHES + 1) as u32) * STREAM_WINDOW,
+            ));
         let channel = endpoint.connect().await?;
         let mut rpc = ReadsClient::new(channel)
             .max_decoding_message_size(wire::MESSAGE_BYTES)
@@ -79,6 +89,7 @@ impl ReadClient {
             object_bytes,
             history_entries,
             history_bytes,
+            snapshot_watches,
         } = capabilities;
         if revision != wire::REVISION {
             return Err(ReadError::Unsupported);
@@ -99,6 +110,7 @@ impl ReadClient {
             rpc,
             producer,
             limits,
+            snapshot_watches,
         })
     }
 
@@ -184,12 +196,58 @@ impl ReadClient {
         })
     }
 
+    /// Authorize current Read and watch this database's selected frontier.
+    /// The returned stream includes its initial boundary. It may coalesce
+    /// updates, does not retry, and is cancelled by dropping the stream.
+    pub async fn watch_snapshot(
+        &self,
+        key: &DatabaseKey,
+        database: &ID,
+        scope: ReadScope,
+    ) -> Result<WatchStream, ReadError> {
+        if !self.snapshot_watches {
+            return Err(ReadError::Unsupported);
+        }
+        let (body, start, _) = self
+            .start(
+                key,
+                database,
+                wire::query::Operation::Watch(wire::Watch {
+                    scope: wire::watch_scope(scope).into(),
+                }),
+            )
+            .await?;
+        let initial = source(&start, scope)?;
+        Ok(WatchStream {
+            body: Some(body),
+            start,
+            initial,
+            end: None,
+        })
+    }
+
     async fn open(
         &self,
         key: &DatabaseKey,
         database: &ID,
         operation: wire::query::Operation,
     ) -> Result<Flow, ReadError> {
+        let (body, start, deadline) = self.start(key, database, operation).await?;
+        Ok(Flow {
+            body: Some(body),
+            start,
+            deadline,
+            max_chunk: self.limits.chunk,
+            delivered: false,
+        })
+    }
+
+    async fn start(
+        &self,
+        key: &DatabaseKey,
+        database: &ID,
+        operation: wire::query::Operation,
+    ) -> Result<(Streaming<ReadFrame>, Context, Instant), ReadError> {
         let public = key.public_key();
         let query = wire::Query {
             revision: wire::REVISION,
@@ -208,12 +266,19 @@ impl ReadClient {
         .map_err(|_| ReadError::Incomplete)?;
         let mut rpc = self.rpc.clone();
         let mut request = tonic::Request::new(ReceiverStream::new(recv));
-        request.set_timeout(CALL_TIMEOUT);
-        let mut body = timeout_at(deadline, rpc.read(request))
-            .await
-            .map_err(|_| ReadError::Incomplete)?
-            .map_err(|_| ReadError::Incomplete)?
-            .into_inner();
+        let watch = matches!(plan.operation, wire::Operation::Watch(_));
+        let mut body = timeout_at(deadline, async {
+            if watch {
+                rpc.watch_snapshot(request).await
+            } else {
+                request.set_timeout(CALL_TIMEOUT);
+                rpc.read(request).await
+            }
+        })
+        .await
+        .map_err(|_| ReadError::Incomplete)?
+        .map_err(|_| ReadError::Incomplete)?
+        .into_inner();
         let challenge = match receive(&mut body, deadline).await? {
             Some(read_frame::Frame::Challenge(challenge)) => challenge,
             Some(read_frame::Frame::End(end)) => {
@@ -250,13 +315,7 @@ impl ReadClient {
         if start != plan.wire_context(self.producer, &at) {
             return Err(ReadError::InvalidData("result does not match request"));
         }
-        Ok(Flow {
-            body: Some(body),
-            start,
-            deadline,
-            max_chunk: self.limits.chunk,
-            delivered: false,
-        })
+        Ok((body, start, deadline))
     }
 }
 
@@ -270,9 +329,16 @@ async fn receive(
     body: &mut Streaming<ReadFrame>,
     deadline: Instant,
 ) -> Result<Option<read_frame::Frame>, ReadError> {
-    timeout_at(deadline, body.message())
+    timeout_at(deadline, receive_frame(body))
         .await
         .map_err(|_| ReadError::Incomplete)?
+}
+
+async fn receive_frame(
+    body: &mut Streaming<ReadFrame>,
+) -> Result<Option<read_frame::Frame>, ReadError> {
+    body.message()
+        .await
         .map_err(|_| ReadError::Incomplete)?
         .map(|m| m.frame.ok_or(ReadError::InvalidData("unknown frame")))
         .transpose()
@@ -308,6 +374,69 @@ async fn early_end(body: &mut Streaming<ReadFrame>, deadline: Instant, end: End)
         .unwrap_or_else(|| failure(end))
 }
 
+fn source(context: &Context, scope: ReadScope) -> Result<Source, ReadError> {
+    Ok(Source {
+        producer: array(context.producer.clone())?,
+        at: ReadContext::at(
+            wire::id(&context.database)?,
+            wire::cut(context.at.as_ref())?,
+            scope,
+        ),
+    })
+}
+
+/// A live Snapshot subscription, not a replay cursor. Keep the application
+/// checkpoint separately and advance it only after processing succeeds.
+/// Dropping this call does not retire or unsubscribe via the shared channel.
+pub struct WatchStream {
+    body: Option<Streaming<ReadFrame>>,
+    start: Context,
+    initial: Source,
+    end: Option<(Instant, End)>,
+}
+
+impl WatchStream {
+    pub fn initial(&self) -> &Source {
+        &self.initial
+    }
+
+    /// Await the next selected boundary. A quiet watch can wait indefinitely
+    /// on a responsive connection. Loss is `Incomplete`, never clean EOF.
+    /// After an error, reconnect/resubscribe explicitly and reconcile from
+    /// the caller's processed checkpoint, not the last delivered event.
+    pub async fn next_snapshot(&mut self) -> Result<Source, ReadError> {
+        let result = self.next_update().await;
+        if result.is_err() {
+            self.body = None;
+        }
+        result
+    }
+
+    async fn next_update(&mut self) -> Result<Source, ReadError> {
+        let body = self.body.as_mut().ok_or(ReadError::Incomplete)?;
+        if self.end.is_none() {
+            match receive_frame(body).await? {
+                Some(read_frame::Frame::Update(mut update)) => {
+                    let at = std::mem::replace(&mut update.at, self.start.at.clone());
+                    if update != self.start {
+                        return Err(ReadError::InvalidData("watch context changed"));
+                    }
+                    update.at = at;
+                    return source(&update, self.initial.at.scope());
+                }
+                Some(read_frame::Frame::End(end)) => {
+                    self.end = Some((Instant::now() + CALL_TIMEOUT, end));
+                }
+                None => return Err(ReadError::Incomplete),
+                _ => return Err(ReadError::InvalidData("unexpected watch frame")),
+            }
+        }
+        let (deadline, end) = self.end.as_ref().expect("End just received or retained");
+        clean_end(body, *deadline).await?;
+        Err(failure(end.clone()))
+    }
+}
+
 struct Flow {
     body: Option<Streaming<ReadFrame>>,
     start: Context,
@@ -318,14 +447,7 @@ struct Flow {
 
 impl Flow {
     fn source(&self) -> Result<Source, ReadError> {
-        Ok(Source {
-            producer: array(self.start.producer.clone())?,
-            at: crate::state::ReadContext::at(
-                wire::id(&self.start.database)?,
-                wire::cut(self.start.at.as_ref())?,
-                crate::state::ReadScope::Verified,
-            ),
-        })
+        source(&self.start, ReadScope::Verified)
     }
 
     async fn next(&mut self) -> Result<Option<Bytes>, ReadError> {
