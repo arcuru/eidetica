@@ -183,6 +183,10 @@ pub(crate) struct InstanceInternal {
     /// Serialize tree mutation, selected-frontier publication and registration.
     /// No guard is held while invoking or awaiting application callbacks.
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
+    // A password-gated listener cannot coexist with legacy credential release
+    // on the same local Instance, even for embedded service builders.
+    #[cfg(all(unix, feature = "service"))]
+    credential_listeners: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -347,6 +351,11 @@ pub struct WeakInstance {
 }
 
 impl Instance {
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) fn credential_listeners(&self) -> Arc<tokio::sync::RwLock<()>> {
+        self.inner.credential_listeners.clone()
+    }
+
     /// Open a connection to an eidetica instance described by a connection URL.
     ///
     /// Strict load: returns [`InstanceError::NotInitialized`] when the URL
@@ -735,6 +744,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            credential_listeners: Arc::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -929,6 +939,8 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            #[cfg(all(unix, feature = "service"))]
+            credential_listeners: Arc::default(),
         });
         Ok(Self { inner })
     }
@@ -983,6 +995,8 @@ impl Instance {
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
+                #[cfg(all(unix, feature = "service"))]
+                credential_listeners: Arc::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1014,6 +1028,8 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            #[cfg(all(unix, feature = "service"))]
+            credential_listeners: Arc::default(),
         });
 
         let instance = Self { inner };

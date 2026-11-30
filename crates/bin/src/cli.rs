@@ -168,9 +168,18 @@ pub struct DaemonArgs {
     #[arg(short, long, env = "EIDETICA_SOCKET", global = true)]
     pub socket: Option<PathBuf>,
 
-    /// Optional read-only v1 gRPC endpoint on a distinct Unix socket.
+    /// Optional v1 gRPC endpoint on a distinct Unix socket (reads only by default).
     #[arg(long)]
     pub read_v1_socket: Option<PathBuf>,
+
+    /// Enable local password-gated credentials on the v1 socket. Disables
+    /// legacy credential RPCs and cannot be combined with the dashboard.
+    #[arg(long, requires = "read_v1_socket", conflicts_with = "dashboard")]
+    pub read_v1_password_gated_credentials: bool,
+
+    /// Enable instance administration and access-request decisions on v1.
+    #[arg(long, requires = "read_v1_socket")]
+    pub read_v1_local_admin: bool,
 
     #[command(flatten)]
     pub backend_config: BackendConfig,

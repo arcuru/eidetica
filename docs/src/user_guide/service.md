@@ -57,6 +57,8 @@ and [Docker](docker.md) for directory layout, separate mounts and offline cleanu
 Do not run direct commands against a live service's owned files; use socket clients.
 
 The daemon prints its socket path on startup and runs until interrupted (SIGINT/SIGTERM).
+The separate `--read-v1-socket` listener is opt-in and serves reads by default.
+See [local service v1 commands](../internal/service_local_v1.md) for the optional admin and password-gated credentials switches; the latter disables credential commands on the legacy socket and cannot be used with `--dashboard`.
 
 ### Optional web dashboard
 

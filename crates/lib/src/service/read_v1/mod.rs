@@ -1,16 +1,19 @@
-//! Opt-in read-only service v1 over a Unix domain socket.
+//! Opt-in service v1 over a Unix domain socket.
 //!
-//! This adapter does not replace `Instance::connect` or expose login, writes,
-//! watches or peer operations. Every read proves a caller-held signer. Results
+//! This adapter does not replace `Instance::connect` or expose writes, watches
+//! or peer operations. Optional local commands are separate from reads, which
+//! always prove a caller-held signer. Read results
 //! identify the serving incarnation within the locally trusted socket, not an
 //! independently authenticated remote or an independently verified replica.
 
 mod car;
 mod client;
+mod local;
 mod server;
 mod wire;
 
 pub use client::{HistoryStream, ReadClient, StateStream};
+pub use local::{LocalCapabilities, LocalClient, LocalLogin};
 pub use server::ReadServer;
 
 use crate::{ID, state::ReadContext};

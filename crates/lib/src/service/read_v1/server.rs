@@ -18,17 +18,23 @@ use crate::{
     },
 };
 
-use super::{ReadError, car, wire::*};
+use super::{
+    LocalCapabilities, ReadError, car,
+    local::LocalService,
+    wire::{self, *},
+};
 
 const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const STATE_ENTRIES: usize = 2048;
 
-/// Owner of a distinct, read-only Unix socket. Uses the same path, locking and
+/// Owner of a distinct v1 Unix socket. Uses the same path, locking and
 /// permission rules as the existing local service; does not open another backend.
 pub struct ReadServer {
     socket: BoundSocket,
     service: ReadService,
+    local: LocalCapabilities,
+    credential_guard: Option<Arc<tokio::sync::OwnedRwLockWriteGuard<()>>>,
 }
 
 impl ReadServer {
@@ -42,6 +48,8 @@ impl ReadServer {
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
             },
+            local: LocalCapabilities::default(),
+            credential_guard: None,
         })
     }
 
@@ -50,6 +58,25 @@ impl ReadServer {
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
         self.service.admission = Some(admission);
         self
+    }
+
+    /// Enable optional installation-local commands. Password-gated release
+    /// excludes legacy credential listeners on this Instance. An application
+    /// hosting these commands must not also serve credentials through a web
+    /// dashboard or another independently opened Instance of the same data.
+    pub fn with_local_capabilities(
+        mut self,
+        capabilities: LocalCapabilities,
+    ) -> crate::Result<Self> {
+        if !capabilities.password_gated_credentials {
+            self.credential_guard = None;
+        } else if self.credential_guard.is_none() {
+            self.credential_guard = Some(Arc::new(self.service.instance.credential_listeners().try_write_owned().map_err(|_| {
+                io::Error::other("password-gated v1 credentials conflict with an active credential listener")
+            })?));
+        }
+        self.local = capabilities;
+        Ok(self)
     }
 
     /// Serve until the shutdown watch changes or is dropped.
@@ -62,12 +89,23 @@ impl ReadServer {
                 yield self.socket.listener.accept().await.map(|(socket, _)| socket);
             }
         };
+        let local = LocalService::new(
+            self.service.instance.clone(),
+            self.service.producer,
+            self.local,
+            self.credential_guard,
+        );
         Server::builder()
             .max_concurrent_streams(16)
             .max_connection_age(Duration::from_secs(300))
             .max_connection_age_grace(PROOF_TIMEOUT)
             .add_service(
                 reads_server::ReadsServer::new(self.service)
+                    .max_decoding_message_size(MESSAGE_BYTES)
+                    .max_encoding_message_size(MESSAGE_BYTES),
+            )
+            .add_service(
+                local_server::LocalServer::new(local)
                     .max_decoding_message_size(MESSAGE_BYTES)
                     .max_encoding_message_size(MESSAGE_BYTES),
             )
@@ -94,8 +132,8 @@ impl reads_server::Reads for ReadService {
     async fn get_capabilities(
         &self,
         _: Request<CapabilityRequest>,
-    ) -> Result<Response<Capabilities>, Status> {
-        Ok(Response::new(Capabilities {
+    ) -> Result<Response<wire::Capabilities>, Status> {
+        Ok(Response::new(wire::Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
             chunk_bytes: CHUNK_BYTES as u32,
