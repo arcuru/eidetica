@@ -358,10 +358,7 @@ impl BackgroundSync {
                             }
                         };
                         let now = Instant::now();
-                        schedule.update_peer(&peer, periods, now);
-                        if schedule.due_peer(now) == Some(&peer) {
-                            let trees = schedule.round_trees(&peer, now);
-                            schedule.start(&peer, now);
+                        if let Some(trees) = schedule.admit(&peer, periods, now) {
                             let ctx = self.round.clone();
                             let target = peer.clone();
                             let task = rounds.spawn(async move {

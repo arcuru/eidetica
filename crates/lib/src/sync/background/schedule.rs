@@ -223,7 +223,17 @@ impl Schedule {
             .map(|(_, peer)| peer)
     }
 
-    pub(super) fn start(&mut self, id: &PeerId, now: Instant) {
+    pub(super) fn admit(&mut self, id: &PeerId, periods: Periods, now: Instant) -> Option<Vec<ID>> {
+        self.update_peer(id, periods, now);
+        if self.due_peer(now) != Some(id) {
+            return None;
+        }
+        let trees = self.round_trees(id, now);
+        self.start(id, now);
+        Some(trees)
+    }
+
+    fn start(&mut self, id: &PeerId, now: Instant) {
         debug_assert_eq!(self.due_peer(now), Some(id));
         self.credit = (self.credit + now.duration_since(self.accounted_at)).min(BURST) - TOKEN;
         self.accounted_at = now;
@@ -231,7 +241,7 @@ impl Schedule {
         self.requeue(id);
     }
 
-    pub(super) fn round_trees(&self, id: &PeerId, now: Instant) -> Vec<ID> {
+    fn round_trees(&self, id: &PeerId, now: Instant) -> Vec<ID> {
         // Coalesce healthy siblings, but not a tree still waiting out the
         // interval after its last refused or otherwise unsuccessful poll.
         self.peers[id]

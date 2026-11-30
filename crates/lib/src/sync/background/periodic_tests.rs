@@ -251,14 +251,31 @@ async fn automatic_rounds_use_current_scope_without_waking_unrelated_peers() -> 
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+async fn poll_at(
+    engine: &RoundContext,
+    schedule: &mut Schedule,
+    peer: &PeerId,
+    now: Instant,
+) -> Result<()> {
+    let (addresses, periods) = engine.periodic_plan(peer).await?;
+    if let Some(trees) = schedule.admit(peer, periods, now) {
+        let mut report = RoundReport::default();
+        engine
+            .reconcile(peer, Some((addresses, trees)), &mut report)
+            .await?;
+        assert!(!report.network_failure, "the fixture must reach the peer");
+        schedule.finish(peer, now, report);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn automatic_refusal_waits_for_normal_deadline_without_holding_up_sibling() -> Result<()> {
     use crate::sync::operation_tests::Trace;
 
     let trace = Trace::default();
     let _capture = trace.capture();
-    let transport = SimLoopback::new(SimNetwork::new());
-    let source = LocalPeer::new().await?;
+    let mut source = LocalPeer::new().await?;
     let recipient = LocalPeer::new().await?;
     let healthy = source.shared_tree().await?;
     let mut owner = source.instance.login_account("owner", "").await?;
@@ -268,14 +285,9 @@ async fn automatic_refusal_waits_for_normal_deadline_without_holding_up_sibling(
     source
         .set_local_settings(denied.root_id(), &SyncSettings::enabled())
         .await?;
-    let peer = source.instance.id();
-    recipient
-        .follow_at(
-            &peer,
-            transport.serve(&source.sync).await?,
-            &[&healthy, &denied],
-        )
-        .await?;
+    source.engine.start_server(None).await?;
+    let peer = PeerId::from(source.instance.id());
+    recipient.follow(&source, &[&healthy, &denied]).await?;
     for (db, seconds) in [(&healthy, 5), (&denied, 40)] {
         recipient
             .set_local_settings(
@@ -284,18 +296,15 @@ async fn automatic_refusal_waits_for_normal_deadline_without_holding_up_sibling(
             )
             .await?;
     }
-    transport.serve(&recipient.sync).await?;
-    recipient.sync.stop_server().await?;
-
-    // The first round uses a randomized startup deadline. Find completion to
-    // within one virtual second, rather than assuming a particular jitter.
+    // Drive the real admission and exchange at exact scheduler instants so
+    // executor load cannot move the observation across a round boundary.
     let starts = |events: &str| events.matches("Starting peer synchronization").count();
-    for _ in 0..61 {
-        if trace.output().contains("Completed peer synchronization") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    let engine = &recipient.engine.round;
+    let now = Instant::now();
+    let mut schedule = Schedule::new(now, StdRng::seed_from_u64(42));
+    engine.refresh_schedule(&mut schedule).await;
+    let start = schedule.wake_at(now, false).unwrap();
+    poll_at(engine, &mut schedule, &peer, start).await?;
     let first = trace.output();
     assert_eq!(starts(&first), 1);
     assert_eq!(pull_count(&first, &denied), 1);
@@ -304,7 +313,7 @@ async fn automatic_refusal_waits_for_normal_deadline_without_holding_up_sibling(
     assert!(recipient.instance.has_entry(healthy.root_id()).await);
 
     trace.clear();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    poll_at(engine, &mut schedule, &peer, start + Duration::from_secs(1)).await?;
     assert_eq!(
         starts(&trace.output()),
         0,
@@ -313,19 +322,32 @@ async fn automatic_refusal_waits_for_normal_deadline_without_holding_up_sibling(
 
     let change = write(&healthy, "still syncing").await?;
     assert!(!recipient.instance.has_entry(&change).await);
-    tokio::time::sleep(Duration::from_secs(20)).await;
-    let intervening = trace.output();
-    // A round can start just before the observation ends but send its
-    // request afterward. Count the healthy requests actually observed.
-    assert!(pull_count(&intervening, &healthy) >= 3);
-    assert!(recipient.instance.has_entry(&change).await);
-    assert_eq!(pull_count(&intervening, &denied), 0, "no early ride-along");
-
-    // The normal 40s interval with jitter is 30–50s from completion.
-    trace.clear();
-    tokio::time::sleep(Duration::from_secs(31)).await;
-    assert_eq!(pull_count(&trace.output(), &denied), 1);
-    Ok(())
+    let mut healthy_polls = 0;
+    let mut now = start;
+    while let Some(due) = schedule
+        .wake_at(now, false)
+        .filter(|due| *due <= start + Duration::from_secs(50))
+    {
+        assert!(due > now, "each completed poll must advance the schedule");
+        trace.clear();
+        poll_at(engine, &mut schedule, &peer, due).await?;
+        let events = trace.output();
+        assert_eq!(starts(&events), 1);
+        if pull_count(&events, &denied) != 0 {
+            // The normal 40s interval with jitter is 30–50s from completion.
+            assert!(
+                due >= start + Duration::from_secs(30),
+                "no early ride-along"
+            );
+            assert!(healthy_polls >= 4);
+            assert!(recipient.instance.has_entry(&change).await);
+            return source.engine.stop_server(None).await;
+        }
+        assert_eq!(pull_count(&events, &healthy), 1);
+        healthy_polls += 1;
+        now = due;
+    }
+    panic!("refused database did not become eligible at its normal deadline");
 }
 
 #[tokio::test(start_paused = true)]
