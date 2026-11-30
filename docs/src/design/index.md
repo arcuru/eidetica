@@ -36,6 +36,7 @@ Each design document typically includes:
 
 ### Proposed
 
+- [A Frozen Origin for a Named Store](store_inheritance.md) - Application overlays and the verification requirements for native inheritance
 - [Accounts](accounts.md) - Multi-user system with password-based authentication, user isolation, and per-user key management
 - [Key Management](key_management.md) - Technical details for key encryption, storage, and discovery in the Account system
 - [Error Handling](error_handling.md) - Modular error architecture for improved debugging and user experience
