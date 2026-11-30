@@ -1,7 +1,7 @@
 syntax = "proto3";
 package eidetica.service.v1;
 
-// Local UDS read adapter. No credential release or server-side signing.
+// Local UDS read/watch adapter. No credential release or server-side signing.
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
@@ -9,6 +9,10 @@ service Reads {
   // A typed failure can End the stream without Start or after provisional Data.
   // A gRPC error status alone is not a typed read outcome.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
+  // Client: Watch query, then the RPC-local proof, then half-close.
+  // Server: Challenge, Start (initial Snapshot), then latest-wins Updates.
+  // This call never ends with COMPLETE. Drop/reset cancels just this watch.
+  rpc WatchSnapshot(stream ReadInput) returns (stream ReadFrame);
 }
 
 message CapabilityRequest {}
@@ -19,6 +23,7 @@ message Capabilities {
   uint32 object_bytes = 4;
   uint32 history_entries = 5;
   uint64 history_bytes = 6; // Max sum of CAR section bodies.
+  bool snapshot_watches = 7;
 }
 
 message ReadInput {
@@ -32,6 +37,12 @@ message ReadInput {
 // Snapshot is a root cut; tip sets normalize to sorted (CID tuple) unique IDs.
 message Snapshot { repeated string tips = 1; }
 message Capture {}
+enum WatchScope {
+  WATCH_SCOPE_UNSPECIFIED = 0;
+  VERIFIED = 1;
+  ALLOW_UNVERIFIED = 2;
+}
+message Watch { WatchScope scope = 1; }
 // State and History require Read at the current Verified frontier or at `at`.
 message State {
   Snapshot at = 1;
@@ -52,6 +63,7 @@ message Query {
     Capture capture = 6;
     State state = 7;
     History history = 8;
+    Watch watch = 9;
   }
 }
 
@@ -78,6 +90,7 @@ message Context {
   Format format = 4;
   string store = 5;      // Only for DOC.
   string projection = 6; // Only for DOC, daemon-built (not client-verified).
+  WatchScope watch_scope = 7; // Only on WatchSnapshot.
 }
 enum Format {
   FORMAT_UNSPECIFIED = 0;
@@ -91,6 +104,7 @@ message ReadFrame {
     Context start = 2;
     bytes data = 3; // Provisional Doc bytes or a segment of CARv1, unaligned.
     End end = 4;
+    Context update = 5; // Only on WatchSnapshot, after Start.
   }
 }
 message End {
