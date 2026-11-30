@@ -123,6 +123,7 @@ impl reads_server::Reads for Script {
             object_bytes: OBJECT_BYTES as u32,
             history_entries: HISTORY_ENTRIES as u32,
             history_bytes: HISTORY_BYTES as u64,
+            submit_entry_bytes: 0,
         }))
     }
 
@@ -271,6 +272,13 @@ async fn test_v1_sdk_half_closes_after_early_terminal() {
         let (key, db, _) = fixture_context();
         let result = timeout(Duration::from_secs(3), client.capture(&key, &db)).await;
         assert!(matches!(result, Ok(Err(ReadError::Limit))), "{result:?}");
+        let entry = crate::Entry::root_builder().build().unwrap();
+        assert!(matches!(
+            client
+                .submit_signed_entry(key.signing_key(), &db, &entry)
+                .await,
+            Err(super::CommitError::Unsupported)
+        ));
     })
     .await;
 }

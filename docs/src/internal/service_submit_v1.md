@@ -1,0 +1,26 @@
+# Signed submission on service v1
+
+`eidetica.service.v1.Writes/Submit` streams one already signed Entry over the same opt-in Unix socket as [v1 reads](service_read_v1.md). `ReadClient::submit_signed_entry` takes a caller-held transport key, the intended database ID and the signed Entry. `Transaction::prepare_entry` builds and signs from an existing transaction's fixed parents and staged changes without persisting it. The SDK does not rebase, re-sign or fall back to a legacy write. `Instance::connect` and ordinary `Transaction::commit` are unchanged.
+
+The caller proves possession of the transport key, not permission to write the database. A valid Entry can be transported by another signer, but the daemon uses the Entry's own signature and the database's existing verification rules. The native `_users` database is not supported on this endpoint. There is no login or credential exchange, server signing, decryption, or peer operation.
+
+## Request
+
+1. Check `GetCapabilities` for revision 1 and `submit_entry_bytes`; zero (including an absent field) means submission is unavailable. Use the smaller of the local limits and the advertised `chunk_bytes` and `submit_entry_bytes`.
+2. Send a `SubmitHeader` with the revision, canonical database and Entry CID strings, canonical Entry byte length, and `ed25519:` transport public key as in the read protocol. Leave `require` empty; this revision supports no required extensions. The body is exactly one signed Entry in its existing DAG-CBOR encoding, not CAR and not a Protobuf Entry.
+3. Unless the daemon terminates early, receive one `Challenge`. Validate its 16-byte producer against the capability reply and its 32-byte nonce. Sign the following bytes, using `u32` (big-endian) and `field(x)` (a `u32` byte length followed by `x`):
+   - Literal `eidetica.service.v1/Writes/Submit` followed by one NUL byte, then `u32(revision)`, `u32(entry_bytes)`.
+   - `field(producer)`, `field(nonce)`, `field(database)`, `field(entry)`, `field(public_key)`. Strings are UTF-8.
+4. Send the raw 64-byte proof, then nonempty chunks, then `Finish` and a clean half-close. The challenge is specific to this RPC. The server requires explicit `Finish` and end-of-input, exact length, matching CID, canonical signed Entry encoding and database membership before attempting any write.
+
+## Outcomes
+
+Only a `VERIFIED` terminal with the expected producer, database and Entry CID followed by clean gRPC `OK` trailers acknowledges a commit. The daemon stores the complete candidate as `Unverified`, runs its existing admission pass, then checks the status of that exact Entry. An unrelated Verified Entry is not a success.
+
+A typed refusal, unsupported revision, denial, invalid upload or limit ends the call before admission. `NOT_VERIFIED` means the exact Entry did not reach Verified at the check, and may still be stored. Loss, timeout, invalid response or missing trailers once the SDK has released the proof can mean the daemon already committed; the SDK reports `CommitError::Uncertain` with the Entry ID. Dropping the call during admission gives the caller no verdict either. Resolve the exact ID's admission in the intended database before retrying. A complete authorized History read can confirm that an Entry occurs under a Verified cut; raw byte presence is not confirmation. None of these outcomes triggers automatic replay.
+
+## Bounds
+
+The message cap is 128 KiB; each data fragment is at most 64 KiB. A single Entry can span many messages, up to the 32 MiB submission limit; an Entry above the limit is rejected, not split into new Entries. Submit many individually eligible Entries using separate calls; there is no batch-sized aggregate upload or partial-batch commitment.
+
+The listener has four concurrent submission slots separate from the read producers. The daemon can refuse before taking any Entry bytes when slots are occupied. It validates the advertised length and proof before reserving the request-local staging buffer. The SDK encodes and streams one caller-owned Entry at a time. The daemon bounds waits for proof, upload and admission. Truncation and cancellation before admission release staging without applying the Entry. Once admission begins it retains its slot and can finish despite a disconnected caller. Timeout or backend failure does not undo changes already made. These are limits on upload staging and the RPC, not a memory bound on backend verification, which may inspect previously stored history.

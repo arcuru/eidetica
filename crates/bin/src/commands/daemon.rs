@@ -108,7 +108,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Eidetica daemon listening on {}", socket_path.display());
     if let Some(path) = &args.read_v1_socket {
-        println!("Read v1 listening on {}", path.display());
+        println!("Service v1 listening on {}", path.display());
     }
     println!(
         "  Backend: {}",

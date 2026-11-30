@@ -11,6 +11,14 @@ service Reads {
   rpc Read(stream ReadInput) returns (stream ReadFrame);
 }
 
+// Shares the local UDS with Reads. Admission uses the signed Entry, not the
+// transporter's identity. No credential release or server-side Entry signing.
+service Writes {
+  // Client: header, proof of the RPC-local Challenge, Entry chunks, Finish,
+  // then clean half-close. Server: Challenge (unless rejected early), then End.
+  rpc Submit(stream SubmitInput) returns (stream SubmitFrame);
+}
+
 message CapabilityRequest {}
 message Capabilities {
   uint32 revision = 1;
@@ -19,6 +27,50 @@ message Capabilities {
   uint32 object_bytes = 4;
   uint32 history_entries = 5;
   uint64 history_bytes = 6; // Max sum of CAR section bodies.
+  uint32 submit_entry_bytes = 7; // Zero means signed submission is unavailable.
+}
+
+message SubmitInput {
+  oneof frame {
+    SubmitHeader header = 1;
+    bytes signature = 2; // Raw Ed25519 signature of the submission transcript.
+    bytes data = 3; // A nonempty fragment of one canonical signed Entry block.
+    SubmitFinish finish = 4; // Distinguishes intentional submission from abandoned input.
+  }
+}
+message SubmitFinish {}
+message SubmitHeader {
+  uint32 revision = 1;
+  string database = 2;
+  string entry = 3;
+  uint32 entry_bytes = 4;
+  string public_key = 5; // The transporter's key, not necessarily the Entry's signer.
+  repeated string require = 6; // Baseline supports no required extensions.
+}
+message SubmitFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    SubmitEnd end = 2;
+  }
+}
+message SubmitEnd {
+  SubmitOutcome outcome = 1;
+  SubmitReceipt receipt = 2; // Present only for VERIFIED.
+}
+message SubmitReceipt {
+  bytes producer = 1;
+  string database = 2;
+  string entry = 3;
+}
+enum SubmitOutcome {
+  SUBMIT_OUTCOME_UNSPECIFIED = 0;
+  VERIFIED = 1;
+  SUBMIT_REFUSED = 2;
+  SUBMIT_UNSUPPORTED = 3;
+  SUBMIT_DENIED = 4;
+  INVALID_ENTRY = 5;
+  SUBMIT_LIMIT = 6;
+  NOT_VERIFIED = 7; // Admission ran; the exact Entry was not Verified at the check.
 }
 
 message ReadInput {

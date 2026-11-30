@@ -1,0 +1,356 @@
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use futures_util::StreamExt;
+use tokio::{
+    io::copy_bidirectional,
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, oneshot},
+};
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
+use tonic::transport::{Endpoint, Server};
+
+use crate::{
+    Database, DatabaseKey, NewAccount,
+    backend::{VerificationStatus, database::InMemory},
+    crdt::Doc,
+    service::read_v1::ReadClient,
+    store::DocStore,
+};
+
+use super::{writes_server::Writes, *};
+
+const PRODUCER: [u8; 16] = [7; 16];
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+type Rpc = writes_client::WritesClient<Channel>;
+
+async fn fixture() -> (Instance, Database, PrivateKey, Entry) {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("test-admin"),
+    )
+    .await
+    .unwrap();
+    let key = PrivateKey::generate();
+    let db = Database::create(&instance, DatabaseKey::new(key.clone()), Doc::new())
+        .await
+        .unwrap();
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("notes")
+        .await
+        .unwrap()
+        .set("key", "value")
+        .await
+        .unwrap();
+    let entry = tx.prepare_entry().await.unwrap();
+    (instance, db, key, entry)
+}
+
+struct Capability;
+
+#[tonic::async_trait]
+impl reads_server::Reads for Capability {
+    type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
+
+    async fn get_capabilities(
+        &self,
+        _: Request<CapabilityRequest>,
+    ) -> Result<Response<Capabilities>, Status> {
+        Ok(Response::new(Capabilities {
+            revision: REVISION,
+            producer: PRODUCER.to_vec(),
+            chunk_bytes: CHUNK_BYTES as u32,
+            object_bytes: OBJECT_BYTES as u32,
+            history_entries: HISTORY_ENTRIES as u32,
+            history_bytes: HISTORY_BYTES as u64,
+            submit_entry_bytes: OBJECT_BYTES as u32,
+        }))
+    }
+
+    async fn read(
+        &self,
+        _: Request<Streaming<ReadInput>>,
+    ) -> Result<Response<Self::ReadStream>, Status> {
+        Err(Status::unimplemented(
+            "test fixture only serves capabilities and writes",
+        ))
+    }
+}
+
+struct Fault {
+    service: SubmitService,
+    attempts: Arc<AtomicUsize>,
+}
+
+#[tonic::async_trait]
+impl Writes for Fault {
+    type SubmitStream = Frames;
+
+    async fn submit(
+        &self,
+        req: Request<Streaming<SubmitInput>>,
+    ) -> Result<Response<Frames>, Status> {
+        self.attempts.fetch_add(1, Relaxed);
+        let mut body = self.service.submit(req).await?.into_inner();
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            while let Some(frame) = body.next().await {
+                let frame = frame?;
+                let verified = matches!(&frame.frame, Some(Output::End(end)) if end.outcome == i32::from(SubmitOutcome::Verified));
+                yield frame;
+                if verified {
+                    // Commit and its matching receipt are real, but the RPC
+                    // loses its success status before reaching the SDK.
+                    tokio::task::yield_now().await;
+                    Err(Status::unavailable("test: verified reply lost its OK trailers"))?;
+                }
+            }
+        })))
+    }
+}
+
+#[tokio::test]
+async fn test_v1_submit_lost_ack_is_uncertain_and_not_replayed() {
+    let (instance, db, key, entry) = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("submit.sock");
+    let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(reads_server::ReadsServer::new(Capability))
+            .add_service(writes_server::WritesServer::new(Fault {
+                service: SubmitService::new(instance.clone(), PRODUCER),
+                attempts: attempts.clone(),
+            }))
+            .serve_with_incoming_shutdown(listener, async {
+                let _ = shutdown.await;
+            }),
+    );
+    let client = ReadClient::connect(&socket).await.unwrap();
+    let id = entry.id();
+    assert!(
+        matches!(client.submit_signed_entry(&key, db.root_id(), &entry).await,
+        Err(CommitError::Uncertain { entry }) if entry == id)
+    );
+    assert_eq!(attempts.load(Relaxed), 1);
+    assert_eq!(
+        instance
+            .require_local_engine()
+            .unwrap()
+            .get_verification_status(&id)
+            .await
+            .unwrap(),
+        VerificationStatus::Verified
+    );
+    assert_eq!(db.get_entry(&id).await.unwrap(), entry);
+    drop(client);
+    drop(stop);
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+}
+
+fn header(db: &Database, key: &PrivateKey, entry: &Entry, bytes: &[u8]) -> SubmitHeader {
+    SubmitHeader {
+        revision: REVISION,
+        database: db.root_id().to_string(),
+        entry: entry.id().to_string(),
+        entry_bytes: bytes.len() as u32,
+        public_key: key.public_key().to_prefixed_string(),
+        require: Vec::new(),
+    }
+}
+
+async fn push(send: &mpsc::Sender<SubmitInput>, frame: Input) {
+    send.send(SubmitInput { frame: Some(frame) }).await.unwrap();
+}
+
+async fn start(
+    rpc: &mut Rpc,
+    header: SubmitHeader,
+) -> (mpsc::Sender<SubmitInput>, Streaming<SubmitFrame>) {
+    let (send, recv) = mpsc::channel(1);
+    push(&send, Input::Header(header)).await;
+    let body = rpc
+        .submit(ReceiverStream::new(recv))
+        .await
+        .unwrap()
+        .into_inner();
+    (send, body)
+}
+
+async fn challenge(body: &mut Streaming<SubmitFrame>) -> Challenge {
+    let Some(Output::Challenge(value)) = body.message().await.unwrap().unwrap().frame else {
+        panic!("expected a submission challenge");
+    };
+    value
+}
+
+async fn expect_rejected(mut body: Streaming<SubmitFrame>, expected: SubmitOutcome) {
+    assert_eq!(body.message().await.unwrap(), Some(rejected(expected)));
+    assert_eq!(body.message().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn test_v1_submit_bounds_input_refuses_saturation_and_releases_cancelled_staging() {
+    timeout(Duration::from_secs(15), async {
+        let (instance, db, key, entry) = fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("submit.sock");
+        let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+        let service = SubmitService::new(instance, PRODUCER);
+        let permits = service.active.clone();
+        let (stop, shutdown) = oneshot::channel::<()>();
+        let task = tokio::spawn(
+            Server::builder()
+                .add_service(reads_server::ReadsServer::new(Capability))
+                .add_service(service.rpc())
+                .serve_with_incoming_shutdown(listener, async {
+                    let _ = shutdown.await;
+                }),
+        );
+        // Closing this relay severs the real UDS transport while both gRPC
+        // halves remain open. Dropping just tonic's response body does not.
+        let relay_path = dir.path().join("relay.sock");
+        let relay_listener = UnixListener::bind(&relay_path).unwrap();
+        let upstream = socket.clone();
+        let relay = tokio::spawn(async move {
+            let (mut client, _) = relay_listener.accept().await.unwrap();
+            let mut server = UnixStream::connect(upstream).await.unwrap();
+            copy_bidirectional(&mut client, &mut server).await.unwrap();
+        });
+        let channel = Endpoint::from_shared(format!("unix:{}", relay_path.display()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut rpc = Rpc::new(channel.clone());
+        let mut control = reads_client::ReadsClient::new(channel);
+        let client = ReadClient::connect(&socket).await.unwrap();
+        let bytes = entry.canonical_bytes().unwrap();
+        let query = header(&db, &key, &entry, &bytes);
+        let id = entry.id();
+        let before = db.snapshot().await.unwrap();
+
+        for (bad, expected) in [
+            (
+                SubmitHeader {
+                    revision: REVISION + 1,
+                    ..query.clone()
+                },
+                SubmitOutcome::SubmitUnsupported,
+            ),
+            (
+                SubmitHeader {
+                    require: vec!["unsupported".into()],
+                    ..query.clone()
+                },
+                SubmitOutcome::SubmitUnsupported,
+            ),
+            (
+                SubmitHeader {
+                    entry_bytes: OBJECT_BYTES as u32 + 1,
+                    ..query.clone()
+                },
+                SubmitOutcome::SubmitLimit,
+            ),
+        ] {
+            let (_send, body) = start(&mut rpc, bad).await;
+            expect_rejected(body, expected).await;
+        }
+
+        let mut previous = None;
+        for (data, expected) in [
+            (bytes[..1].to_vec(), SubmitOutcome::InvalidEntry),
+            (vec![0; bytes.len()], SubmitOutcome::InvalidEntry),
+            (vec![0; bytes.len() + 1], SubmitOutcome::SubmitLimit),
+            (vec![0; CHUNK_BYTES + 1], SubmitOutcome::SubmitLimit),
+            (bytes.clone(), SubmitOutcome::SubmitDenied),
+        ] {
+            let (send, mut body) = start(&mut rpc, query.clone()).await;
+            let nonce = challenge(&mut body).await;
+            let sig = key.sign(&transcript(&query, &nonce));
+            if expected == SubmitOutcome::SubmitDenied {
+                push(&send, Input::Signature(previous.unwrap())).await;
+            } else {
+                push(&send, Input::Signature(sig.clone())).await;
+                push(&send, Input::Data(data.into())).await;
+                if expected == SubmitOutcome::InvalidEntry {
+                    push(&send, Input::Finish(SubmitFinish {})).await;
+                }
+            }
+            drop(send);
+            expect_rejected(body, expected).await;
+            previous = Some(sig);
+        }
+
+        let foreign = SubmitHeader {
+            database: ID::from_dagcbor_bytes(b"other database").to_string(),
+            ..query.clone()
+        };
+        let (send, mut body) = start(&mut rpc, foreign.clone()).await;
+        let nonce = challenge(&mut body).await;
+        push(
+            &send,
+            Input::Signature(key.sign(&transcript(&foreign, &nonce))),
+        )
+        .await;
+        push(&send, Input::Data(Bytes::copy_from_slice(&bytes))).await;
+        push(&send, Input::Finish(SubmitFinish {})).await;
+        drop(send);
+        expect_rejected(body, SubmitOutcome::InvalidEntry).await;
+
+        let mut stalled = Vec::new();
+        for slot in 0..ACTIVE_SUBMITS {
+            let (send, mut body) = start(&mut rpc, query.clone()).await;
+            let nonce = challenge(&mut body).await;
+            push(
+                &send,
+                Input::Signature(key.sign(&transcript(&query, &nonce))),
+            )
+            .await;
+            // Even a complete body cannot be admitted without the half-close.
+            let fragment = if slot == 0 {
+                bytes.as_slice()
+            } else {
+                &bytes[..1]
+            };
+            push(&send, Input::Data(Bytes::copy_from_slice(fragment))).await;
+            stalled.push((send, body));
+        }
+        assert_eq!(
+            timeout(TEST_TIMEOUT, control.get_capabilities(CapabilityRequest {}))
+                .await
+                .unwrap()
+                .unwrap()
+                .into_inner()
+                .revision,
+            REVISION
+        );
+        assert!(matches!(
+            client.submit_signed_entry(&key, db.root_id(), &entry).await,
+            Err(CommitError::Refused)
+        ));
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        let all = timeout(TEST_TIMEOUT, permits.acquire_many(ACTIVE_SUBMITS as u32))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stalled);
+        drop(all);
+        assert_eq!(db.snapshot().await.unwrap(), before);
+        assert!(db.get_entry(&id).await.unwrap_err().is_not_found());
+        assert_eq!(
+            client
+                .submit_signed_entry(&key, db.root_id(), &entry)
+                .await
+                .unwrap(),
+            id
+        );
+        drop((client, rpc, control));
+        drop(stop);
+        timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
