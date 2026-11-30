@@ -18,13 +18,13 @@ use crate::{
     },
 };
 
-use super::{ReadError, car, wire::*};
+use super::{ReadError, car, submit, wire::*};
 
 const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const STATE_ENTRIES: usize = 2048;
 
-/// Owner of a distinct, read-only Unix socket. Uses the same path, locking and
+/// Owner of a distinct v1 Unix socket. Uses the same path, locking and
 /// permission rules as the existing local service; does not open another backend.
 pub struct ReadServer {
     socket: BoundSocket,
@@ -57,6 +57,8 @@ impl ReadServer {
         self,
         mut shutdown: watch::Receiver<()>,
     ) -> Result<(), tonic::transport::Error> {
+        let writes =
+            submit::SubmitService::new(self.service.instance.clone(), self.service.producer);
         let incoming = async_stream::stream! {
             loop {
                 yield self.socket.listener.accept().await.map(|(socket, _)| socket);
@@ -71,6 +73,7 @@ impl ReadServer {
                     .max_decoding_message_size(MESSAGE_BYTES)
                     .max_encoding_message_size(MESSAGE_BYTES),
             )
+            .add_service(writes.rpc())
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown.changed().await;
             })
@@ -102,6 +105,7 @@ impl reads_server::Reads for ReadService {
             object_bytes: OBJECT_BYTES as u32,
             history_entries: HISTORY_ENTRIES as u32,
             history_bytes: HISTORY_BYTES as u64,
+            submit_entry_bytes: OBJECT_BYTES as u32,
         }))
     }
 

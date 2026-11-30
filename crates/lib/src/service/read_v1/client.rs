@@ -13,27 +13,29 @@ use tonic::{
 
 use crate::{
     Entry, ID, Snapshot,
+    auth::PrivateKey,
     crdt::{Codec, Doc},
     database::DatabaseKey,
     state::ComputedDoc,
 };
 
 use super::{
-    Delivered, Projection, ReadError, Source, car,
+    CommitError, Delivered, Projection, ReadError, Source, car, submit,
     wire::{
         self, Capabilities, Challenge, Context, End, Outcome, Plan, ReadFrame, ReadInput,
-        read_frame, read_input, reads_client::ReadsClient,
+        read_frame, read_input, reads_client::ReadsClient, writes_client::WritesClient,
     },
 };
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = 2 * wire::CHUNK_BYTES as u32;
 
-/// Client of a read-only v1 Unix endpoint. No login, credential bundle or
-/// signer is stored in the connection. Each RPC proves its supplied key.
+/// Client of the opt-in v1 Unix endpoint. No login, credential bundle or
+/// signer is stored in the connection. Each operation proves its supplied key.
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<Channel>,
+    writes: WritesClient<Channel>,
     producer: [u8; 16],
     limits: Limits,
 }
@@ -44,6 +46,7 @@ struct Limits {
     object: usize,
     entries: usize,
     history: usize,
+    submit_entry: usize,
 }
 
 impl ReadClient {
@@ -61,6 +64,9 @@ impl ReadClient {
             // every admitted bulk stream fills its own receive window.
             .initial_connection_window_size(Some((wire::ACTIVE_READS as u32 + 1) * STREAM_WINDOW));
         let channel = endpoint.connect().await?;
+        let writes = WritesClient::new(channel.clone())
+            .max_decoding_message_size(wire::MESSAGE_BYTES)
+            .max_encoding_message_size(wire::MESSAGE_BYTES);
         let mut rpc = ReadsClient::new(channel)
             .max_decoding_message_size(wire::MESSAGE_BYTES)
             .max_encoding_message_size(wire::MESSAGE_BYTES);
@@ -79,6 +85,7 @@ impl ReadClient {
             object_bytes,
             history_entries,
             history_bytes,
+            submit_entry_bytes,
         } = capabilities;
         if revision != wire::REVISION {
             return Err(ReadError::Unsupported);
@@ -91,15 +98,43 @@ impl ReadClient {
             history: usize::try_from(history_bytes)
                 .unwrap_or(usize::MAX)
                 .min(wire::HISTORY_BYTES),
+            submit_entry: (submit_entry_bytes as usize).min(wire::OBJECT_BYTES),
         };
         if [limits.chunk, limits.object, limits.entries, limits.history].contains(&0) {
             return Err(ReadError::InvalidData("invalid capability limits"));
         }
         Ok(Self {
             rpc,
+            writes,
             producer,
             limits,
         })
+    }
+
+    /// Submit one locally signed Entry to the intended database. Success is
+    /// the exact Entry's ID, acknowledged as Verified by this daemon, with
+    /// clean gRPC completion. The transport key need not be the Entry signer;
+    /// the Entry's signature and database Auth decide admission.
+    ///
+    /// There is no automatic retry. On an uncertain outcome (or cancellation
+    /// after upload may have completed), resolve the exact Entry's admission
+    /// in the intended database before deciding whether to submit again.
+    pub async fn submit_signed_entry(
+        &self,
+        transport_key: &PrivateKey,
+        database: &ID,
+        entry: &Entry,
+    ) -> Result<ID, CommitError> {
+        submit::send(
+            self.writes.clone(),
+            self.producer,
+            self.limits.chunk,
+            self.limits.submit_entry,
+            transport_key,
+            database,
+            entry,
+        )
+        .await
     }
 
     /// Acquire one Verified database-root cut. Current Read is required.

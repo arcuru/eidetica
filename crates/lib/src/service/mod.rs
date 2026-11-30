@@ -87,6 +87,35 @@ pub use server::ServiceServer;
 
 use std::path::PathBuf;
 
+use crate::{Database, Entry, ID, Instance, backend::VerificationStatus, instance::WriteSource};
+
+/// Shared by the service transports. The daemon owns both the initial status
+/// and the verification pass. Stored input is not a successful commit.
+async fn admit_signed_entry(
+    instance: &Instance,
+    database: &ID,
+    entry: Entry,
+) -> crate::Result<bool> {
+    let id = entry.id();
+    instance
+        .put_entry(
+            database,
+            VerificationStatus::Unverified,
+            entry,
+            WriteSource::Local,
+        )
+        .await?;
+    Database::open(instance, database)
+        .await?
+        .verify_with_source(WriteSource::Local)
+        .await?;
+    Ok(instance
+        .require_local_engine()?
+        .get_verification_status(&id)
+        .await?
+        == VerificationStatus::Verified)
+}
+
 /// Default socket path for the Eidetica service.
 ///
 /// Resolution order:

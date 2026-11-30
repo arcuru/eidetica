@@ -23,11 +23,11 @@ use crate::auth::types::{Permission, SigKey};
 use crate::auth::validation::permissions::resolve_identity_permission;
 use crate::backend::{
     BackendError, CacheScope, StagingToken, StoreStateLifecycle, StoreStateRequest,
-    VerificationStatus, private_cache::SIGNER_SCOPE_PREFIX,
+    private_cache::SIGNER_SCOPE_PREFIX,
 };
 use crate::database::Database;
 use crate::entry::ID;
-use crate::instance::{WriteCallback, WriteSource};
+use crate::instance::WriteCallback;
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
     AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MergeState, Notification,
@@ -1431,34 +1431,7 @@ async fn dispatch_database_op(
         }
 
         DatabaseOp::SubmitSignedEntry { entry } => {
-            let entry_id = entry.id();
-            // The client signed this entry; the server does NOT trust its
-            // claimed validity. Store it `Unverified`, then run our OWN
-            // verification pass against the entry's pinned settings. A
-            // poisoned entry never reaches `Verified` and is excluded from
-            // every default read by the frontier cut — D1 is closed by
-            // construction here, not by gate-hardening a raw `Put`.
-            //
-            // Opt-in watches can observe ingestion; default watches observe
-            // only promotion. Failure can move the non-Failed frontier back.
-            instance
-                .put_entry(
-                    &root_id,
-                    VerificationStatus::Unverified,
-                    *entry,
-                    WriteSource::Local,
-                )
-                .await?;
-            Database::open(instance, &root_id)
-                .await?
-                .verify_with_source(WriteSource::Local)
-                .await?;
-            if instance
-                .require_local_engine()?
-                .get_verification_status(&entry_id)
-                .await?
-                != VerificationStatus::Verified
-            {
+            if !super::admit_signed_entry(instance, &root_id, *entry).await? {
                 return Err(crate::transaction::TransactionError::EntryValidationFailed.into());
             }
             Ok(ServiceResponse::Ok)

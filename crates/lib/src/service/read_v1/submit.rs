@@ -1,0 +1,396 @@
+//! One signed Entry per RPC. Only clean, complete input crosses into admission.
+
+use std::{pin::Pin, sync::Arc, time::Duration};
+
+use futures_util::Stream;
+use prost::bytes::Bytes;
+use tokio::{
+    sync::{Semaphore, mpsc},
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming, transport::Channel};
+
+use crate::{
+    Entry, ID, Instance,
+    auth::{PrivateKey, PublicKey, generate_challenge},
+    service::admit_signed_entry,
+};
+
+use super::wire::{self, *};
+use submit_frame::Frame as Output;
+use submit_input::Frame as Input;
+
+const ACTIVE_SUBMITS: usize = 4;
+const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+const CALL_TIMEOUT: Duration = Duration::from_secs(65);
+
+type Frames = Pin<Box<dyn Stream<Item = Result<SubmitFrame, Status>> + Send>>;
+
+/// Signed submission failures. Only a matching Verified receipt followed by
+/// clean transport completion acknowledges a commit.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CommitError {
+    #[error("signed submission is not supported by this service revision")]
+    Unsupported,
+    #[error("daemon refused signed submission before admission")]
+    Refused,
+    #[error("signed submission is not allowed or sender proof failed")]
+    Denied,
+    #[error("invalid signed Entry, database, or upload framing")]
+    InvalidEntry,
+    #[error("signed submission size limit exceeded")]
+    Limit,
+    #[error("signed submission was interrupted before upload")]
+    Incomplete,
+    #[error(
+        "submitted Entry {entry} was not Verified at the admission check; it may have been stored"
+    )]
+    NotVerified { entry: ID },
+    #[error("admission of submitted Entry {entry} is uncertain; resolve it before retrying")]
+    Uncertain { entry: ID },
+}
+
+pub(super) struct SubmitService {
+    instance: Instance,
+    producer: [u8; 16],
+    active: Arc<Semaphore>,
+}
+
+impl SubmitService {
+    pub(super) fn new(instance: Instance, producer: [u8; 16]) -> Self {
+        Self {
+            instance,
+            producer,
+            active: Arc::new(Semaphore::new(ACTIVE_SUBMITS)),
+        }
+    }
+
+    pub(super) fn rpc(self) -> writes_server::WritesServer<Self> {
+        writes_server::WritesServer::new(self)
+            .max_decoding_message_size(MESSAGE_BYTES)
+            .max_encoding_message_size(MESSAGE_BYTES)
+    }
+}
+
+#[tonic::async_trait]
+impl writes_server::Writes for SubmitService {
+    type SubmitStream = Frames;
+
+    async fn submit(
+        &self,
+        request: Request<Streaming<SubmitInput>>,
+    ) -> Result<Response<Frames>, Status> {
+        let permit = self.active.clone().try_acquire_owned();
+        let instance = self.instance.clone();
+        let producer = self.producer;
+        let mut input = request.into_inner();
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            let Ok(permit) = permit else {
+                yield rejected(SubmitOutcome::SubmitRefused);
+                return;
+            };
+            let proof_deadline = Instant::now() + PROOF_TIMEOUT;
+            let Some(Input::Header(header)) = next_input(&mut input, proof_deadline).await? else {
+                yield rejected(SubmitOutcome::InvalidEntry);
+                return;
+            };
+            let (database, id, key) = match parse(&header) {
+                Ok(parsed) => parsed,
+                Err(outcome) => { yield rejected(outcome); return; }
+            };
+            let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
+            yield frame(Output::Challenge(challenge.clone()));
+            let proof = next_input(&mut input, proof_deadline).await?;
+            if !matches!(proof, Some(Input::Signature(sig)) if key.verify(&transcript(&header, &challenge), &sig).is_ok())
+                || &database == instance.users_db_id()
+            {
+                yield rejected(SubmitOutcome::SubmitDenied);
+                return;
+            }
+            let entry = match receive_entry(&mut input, header.entry_bytes as usize, &database, &id).await? {
+                Ok(entry) => entry,
+                Err(outcome) => { yield rejected(outcome); return; }
+            };
+            drop(input);
+
+            // Before this point a reset drops staging. Once the complete
+            // upload is admitted, a reset must not skip verification or write
+            // hooks. The task retains the slot, even if nobody awaits its reply.
+            let verified = tokio::spawn(async move {
+                let _permit = permit;
+                timeout(ADMISSION_TIMEOUT, admit_signed_entry(&instance, &database, entry)).await
+            })
+                .await
+                .map_err(|_| Status::internal("Entry admission task failed"))?
+                .map_err(|_| Status::deadline_exceeded("Entry admission timed out"))?
+                .map_err(|err| {
+                    tracing::debug!(error = %err.module(), "v1 Entry admission failed");
+                    Status::internal("Entry admission did not complete")
+                })?;
+            if verified {
+                yield frame(Output::End(SubmitEnd {
+                    outcome: SubmitOutcome::Verified.into(),
+                    receipt: Some(receipt(producer, header)),
+                }));
+            } else {
+                yield rejected(SubmitOutcome::NotVerified);
+            }
+        })))
+    }
+}
+
+fn parse(header: &SubmitHeader) -> Result<(ID, ID, PublicKey), SubmitOutcome> {
+    if header.revision != REVISION || !header.require.is_empty() {
+        return Err(SubmitOutcome::SubmitUnsupported);
+    }
+    match header.entry_bytes as usize {
+        0 => return Err(SubmitOutcome::InvalidEntry),
+        n if n > OBJECT_BYTES => return Err(SubmitOutcome::SubmitLimit),
+        _ => {}
+    }
+    let database = wire::id(&header.database).map_err(|_| SubmitOutcome::InvalidEntry)?;
+    let id = wire::id(&header.entry).map_err(|_| SubmitOutcome::InvalidEntry)?;
+    let key = PublicKey::from_prefixed_string(&header.public_key)
+        .map_err(|_| SubmitOutcome::SubmitDenied)?;
+    if key.to_prefixed_string() != header.public_key {
+        return Err(SubmitOutcome::SubmitDenied);
+    }
+    Ok((database, id, key))
+}
+
+fn transcript(header: &SubmitHeader, challenge: &Challenge) -> Vec<u8> {
+    let mut bytes = b"eidetica.service.v1/Writes/Submit\0".to_vec();
+    bytes.extend_from_slice(&header.revision.to_be_bytes());
+    bytes.extend_from_slice(&header.entry_bytes.to_be_bytes());
+    for field in [
+        challenge.producer.as_slice(),
+        challenge.nonce.as_slice(),
+        header.database.as_bytes(),
+        header.entry.as_bytes(),
+        header.public_key.as_bytes(),
+    ] {
+        bytes.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(field);
+    }
+    bytes
+}
+
+async fn next_input(
+    input: &mut Streaming<SubmitInput>,
+    deadline: Instant,
+) -> Result<Option<Input>, Status> {
+    timeout_at(deadline, input.message())
+        .await
+        .map_err(|_| Status::deadline_exceeded("signed upload timed out"))??
+        .map(|m| {
+            m.frame
+                .ok_or_else(|| Status::invalid_argument("unknown submit frame"))
+        })
+        .transpose()
+}
+
+async fn receive_entry(
+    input: &mut Streaming<SubmitInput>,
+    length: usize,
+    database: &ID,
+    id: &ID,
+) -> Result<Result<Entry, SubmitOutcome>, Status> {
+    let deadline = Instant::now() + UPLOAD_TIMEOUT;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(length).is_err() {
+        return Ok(Err(SubmitOutcome::SubmitLimit));
+    }
+    loop {
+        let chunk = match next_input(input, deadline).await? {
+            Some(Input::Data(chunk)) => chunk,
+            Some(Input::Finish(_)) => break,
+            _ => return Ok(Err(SubmitOutcome::InvalidEntry)),
+        };
+        if chunk.len() > CHUNK_BYTES || chunk.len() > length - bytes.len() {
+            return Ok(Err(SubmitOutcome::SubmitLimit));
+        }
+        if chunk.is_empty() {
+            return Ok(Err(SubmitOutcome::InvalidEntry));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != length
+        || next_input(input, deadline).await?.is_some()
+        || &ID::from_dagcbor_bytes(&bytes) != id
+    {
+        return Ok(Err(SubmitOutcome::InvalidEntry));
+    }
+    let decoded = serde_ipld_dagcbor::from_slice::<Entry>(&bytes);
+    drop(bytes);
+    let Ok(entry) = decoded else {
+        return Ok(Err(SubmitOutcome::InvalidEntry));
+    };
+    if entry.validate().is_err()
+        || entry.auth().signature.is_none()
+        || entry.id_ref() != id
+        || entry.root().as_ref().unwrap_or(id) != database
+    {
+        return Ok(Err(SubmitOutcome::InvalidEntry));
+    }
+    Ok(Ok(entry))
+}
+
+fn frame(frame: Output) -> SubmitFrame {
+    SubmitFrame { frame: Some(frame) }
+}
+
+fn rejected(outcome: SubmitOutcome) -> SubmitFrame {
+    frame(Output::End(SubmitEnd {
+        outcome: outcome.into(),
+        receipt: None,
+    }))
+}
+
+fn receipt(producer: [u8; 16], header: SubmitHeader) -> SubmitReceipt {
+    SubmitReceipt {
+        producer: producer.to_vec(),
+        database: header.database,
+        entry: header.entry,
+    }
+}
+
+pub(super) async fn send(
+    mut rpc: writes_client::WritesClient<Channel>,
+    producer: [u8; 16],
+    chunk: usize,
+    max: usize,
+    key: &PrivateKey,
+    database: &ID,
+    entry: &Entry,
+) -> Result<ID, CommitError> {
+    if max == 0 {
+        return Err(CommitError::Unsupported);
+    }
+    let bytes = entry
+        .canonical_bytes()
+        .map_err(|_| CommitError::InvalidEntry)?;
+    if bytes.len() > max {
+        return Err(CommitError::Limit);
+    }
+    let id = ID::from_dagcbor_bytes(&bytes);
+    if entry.auth().signature.is_none() || entry.root().as_ref().unwrap_or(&id) != database {
+        return Err(CommitError::InvalidEntry);
+    }
+    let header = SubmitHeader {
+        revision: REVISION,
+        database: database.to_string(),
+        entry: id.to_string(),
+        entry_bytes: bytes.len() as u32,
+        public_key: key.public_key().to_prefixed_string(),
+        require: Vec::new(),
+    };
+    let (send, recv) = mpsc::channel(1);
+    send.try_send(input(Input::Header(header.clone())))
+        .map_err(|_| CommitError::Incomplete)?;
+    let mut request = Request::new(ReceiverStream::new(recv));
+    request.set_timeout(CALL_TIMEOUT);
+    let deadline = Instant::now() + CALL_TIMEOUT;
+    let mut body = timeout_at(deadline, rpc.submit(request))
+        .await
+        .map_err(|_| CommitError::Incomplete)?
+        .map_err(|_| CommitError::Incomplete)?
+        .into_inner();
+    let uncertain = || CommitError::Uncertain { entry: id.clone() };
+    let (end, proof_released) = match receive(&mut body, deadline)
+        .await
+        .map_err(|_| CommitError::Incomplete)?
+    {
+        Some(Output::Challenge(challenge))
+            if challenge.producer.as_slice() == producer && challenge.nonce.len() == 32 =>
+        {
+            let proof = key.sign(&transcript(&header, &challenge));
+            // The SDK future owns upload production, not the HTTP/2 driver.
+            // Dropping it closes input without emitting any unsent Finish.
+            let reply = tokio::select! {
+                reply = receive(&mut body, deadline) => reply,
+                () = upload(send, proof, bytes, chunk) => receive(&mut body, deadline).await,
+            };
+            match reply {
+                Ok(Some(Output::End(end))) => (end, true),
+                _ => return Err(uncertain()),
+            }
+        }
+        Some(Output::End(end)) => {
+            // End the request even when the peer refuses before the proof.
+            drop(send);
+            (end, false)
+        }
+        _ => return Err(CommitError::Incomplete),
+    };
+    let incomplete = || {
+        if proof_released {
+            uncertain()
+        } else {
+            CommitError::Incomplete
+        }
+    };
+    // A terminal followed by reset or extra frames is not an acknowledgment.
+    if !matches!(receive(&mut body, deadline).await, Ok(None)) {
+        return Err(incomplete());
+    }
+    if let Some(ack) = end.receipt {
+        if proof_released
+            && end.outcome == i32::from(SubmitOutcome::Verified)
+            && ack == receipt(producer, header)
+        {
+            return Ok(id);
+        }
+        return Err(incomplete());
+    }
+    Err(match SubmitOutcome::try_from(end.outcome) {
+        Ok(SubmitOutcome::SubmitUnsupported) if !proof_released => CommitError::Unsupported,
+        Ok(SubmitOutcome::SubmitRefused) if !proof_released => CommitError::Refused,
+        Ok(SubmitOutcome::SubmitDenied) => CommitError::Denied,
+        Ok(SubmitOutcome::InvalidEntry) => CommitError::InvalidEntry,
+        Ok(SubmitOutcome::SubmitLimit) => CommitError::Limit,
+        Ok(SubmitOutcome::NotVerified) if proof_released => CommitError::NotVerified { entry: id },
+        _ => incomplete(),
+    })
+}
+
+fn input(frame: Input) -> SubmitInput {
+    SubmitInput { frame: Some(frame) }
+}
+
+async fn upload(send: mpsc::Sender<SubmitInput>, proof: Vec<u8>, bytes: Vec<u8>, chunk: usize) {
+    if send.send(input(Input::Signature(proof))).await.is_err() {
+        return;
+    }
+    for piece in bytes.chunks(chunk) {
+        // An in-flight chunk must not retain the whole encoding.
+        if send
+            .send(input(Input::Data(Bytes::copy_from_slice(piece))))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    let _ = send.send(input(Input::Finish(SubmitFinish {}))).await;
+}
+
+async fn receive(
+    body: &mut Streaming<SubmitFrame>,
+    deadline: Instant,
+) -> Result<Option<Output>, Status> {
+    timeout_at(deadline, body.message())
+        .await
+        .map_err(|_| Status::deadline_exceeded("signed submission timed out"))??
+        .map(|m| {
+            m.frame
+                .ok_or_else(|| Status::invalid_argument("unknown submit reply frame"))
+        })
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests;
