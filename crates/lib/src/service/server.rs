@@ -315,6 +315,13 @@ impl ServiceServer {
     /// # Arguments
     /// * `shutdown` - A watch receiver; the server stops when the sender is dropped.
     pub async fn run(self, mut shutdown: watch::Receiver<()>) -> crate::Result<()> {
+        let credentials = if self.capabilities.credentials {
+            Some(Arc::new(self.instance.credential_listeners().try_read_owned().map_err(|_| {
+                std::io::Error::other("legacy credential release conflicts with password-gated v1 credentials")
+            })?))
+        } else {
+            None
+        };
         tracing::info!("Service server listening on {}", self.socket.path.display());
 
         // Diagnostic per-connection counter — purely for logging. No
@@ -339,8 +346,10 @@ impl ServiceServer {
                             let staging_idle_ttl = self.staging_idle_ttl;
                             let published_view_idle_ttl = self.published_view_idle_ttl;
                             let capabilities = self.capabilities.clone();
+                            let credentials = credentials.clone();
                             let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                             handlers.spawn(async move {
+                                let _credentials = credentials;
                                 if let Err(e) = handle_connection(stream, instance, conn_id, staging_idle_ttl, published_view_idle_ttl, capabilities).await {
                                     tracing::debug!(conn_id, "Connection handler error: {e}");
                                 }
@@ -810,16 +819,39 @@ async fn dispatch(
     }
 }
 
-async fn gate_local_login_admin(instance: &Instance, state: &ConnectionState) -> crate::Result<()> {
+fn login_admin_key(state: &ConnectionState) -> crate::Result<&PublicKey> {
     let pubkey = match state {
         ConnectionState::Authenticated { login_pubkey, .. } => login_pubkey,
         _ => return Err(crate::account::AccountError::InsufficientPermissions.into()),
     };
+    Ok(pubkey)
+}
+
+pub(super) async fn gate_local_login_admin(
+    instance: &Instance,
+    pubkey: &PublicKey,
+) -> crate::Result<()> {
     gate_tree_permission(
         instance,
         pubkey,
         &SigKey::from_pubkey(pubkey),
         instance.users_db_id(),
+        Permission::Admin(0),
+        true,
+    )
+    .await
+}
+
+pub(super) async fn gate_instance_admin(
+    instance: &Instance,
+    pubkey: &PublicKey,
+    identity: &SigKey,
+) -> crate::Result<()> {
+    gate_tree_permission(
+        instance,
+        pubkey,
+        identity,
+        instance.databases_db_id(),
         Permission::Admin(0),
         true,
     )
@@ -835,6 +867,22 @@ fn require_local_login(state: &ConnectionState, requested: &str) -> crate::Resul
         }
         _ => Err(crate::account::AccountError::InsufficientPermissions.into()),
     }
+}
+
+pub(super) async fn exchange_login_state(
+    instance: &Instance,
+    username: &str,
+    login_id: &str,
+    expected: Option<&[u8]>,
+    value: &[u8],
+) -> crate::Result<bool> {
+    let exchanged =
+        crate::account::local_state::exchange_raw(instance, login_id, expected, value).await?;
+    if exchanged && instance.sync().is_some() {
+        let (_, info) = lookup_account_record(&instance.users_db().await?, username).await?;
+        crate::account::local_state::refresh_sync(instance, login_id, &info.account_id).await?;
+    }
+    Ok(exchanged)
 }
 
 /// Inner dispatch that returns Result for ergonomic error handling.
@@ -933,7 +981,7 @@ async fn dispatch_inner(
             login_id,
             account_info,
         } => {
-            gate_local_login_admin(instance, state).await?;
+            gate_local_login_admin(instance, login_admin_key(state)?).await?;
             if login_id.is_empty() || login_id.starts_with(SIGNER_SCOPE_PREFIX) {
                 return Err(crate::account::AccountError::InvalidLocalState.into());
             }
@@ -941,7 +989,7 @@ async fn dispatch_inner(
             Ok(ServiceResponse::Ok)
         }
         ServiceRequest::ListLocalAccounts => {
-            gate_local_login_admin(instance, state).await?;
+            gate_local_login_admin(instance, login_admin_key(state)?).await?;
             Ok(ServiceResponse::LocalAccounts(
                 crate::account::local_logins::list(&instance.users_db().await?).await?,
             ))
@@ -958,23 +1006,13 @@ async fn dispatch_inner(
             value,
         } => {
             require_local_login(state, &login_id)?;
-            let exchanged = crate::account::local_state::exchange_raw(
-                instance,
-                &login_id,
-                expected.as_deref(),
-                &value,
-            )
-            .await?;
-            if exchanged && instance.sync().is_some() {
-                let username = match state {
-                    ConnectionState::Authenticated { username, .. } => username.clone(),
-                    _ => unreachable!(),
-                };
-                let (_, info) =
-                    lookup_account_record(&instance.users_db().await?, &username).await?;
-                crate::account::local_state::refresh_sync(instance, &login_id, &info.account_id)
+            let username = match state {
+                ConnectionState::Authenticated { username, .. } => username,
+                _ => unreachable!(),
+            };
+            let exchanged =
+                exchange_login_state(instance, username, &login_id, expected.as_deref(), &value)
                     .await?;
-            }
             Ok(ServiceResponse::LocalAccountStateExchanged(exchanged))
         }
 
@@ -1069,15 +1107,7 @@ async fn dispatch_inner(
             // without needing an active Read grant. Private cache staging and
             // indexed Store reads require Read, not create-flow passthrough.
             if is_set_metadata {
-                gate_tree_permission(
-                    instance,
-                    &acting_pubkey,
-                    &identity,
-                    instance.databases_db_id(),
-                    Permission::Admin(0),
-                    true,
-                )
-                .await?;
+                gate_instance_admin(instance, &acting_pubkey, &identity).await?;
             } else if !is_submit
                 && !is_computed_state
                 && !matches!(op, DatabaseOp::UnsubscribeWrites { .. })

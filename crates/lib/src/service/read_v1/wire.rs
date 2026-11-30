@@ -78,6 +78,47 @@ pub(super) fn identity(value: &SigKey, pubkey: &PublicKey) -> Result<SignerIdent
     })
 }
 
+pub(super) fn public_key(value: &str) -> Result<PublicKey, ReadError> {
+    let key = PublicKey::from_prefixed_string(value).map_err(|_| ReadError::Denied)?;
+    if key.to_prefixed_string() != value {
+        return Err(ReadError::Denied);
+    }
+    Ok(key)
+}
+
+pub(super) fn parse_identity(
+    identity: SignerIdentity,
+    key: &PublicKey,
+) -> Result<SigKey, ReadError> {
+    if identity.delegation.len() > MAX_DELEGATION_STEPS {
+        return Err(ReadError::Limit);
+    }
+    use signer_identity::Hint;
+    let hint = match identity.hint {
+        Some(Hint::Key(k)) if k == key.to_prefixed_string() => KeyHint::from_pubkey(key),
+        Some(Hint::Name(name)) if !name.is_empty() && name.len() <= 256 && name != "*" => {
+            KeyHint::from_name(name)
+        }
+        Some(Hint::Global(true)) if identity.delegation.is_empty() => KeyHint::global(key),
+        _ => return Err(ReadError::Denied),
+    };
+    let path = identity
+        .delegation
+        .iter()
+        .map(|tree| {
+            Ok(DelegationStep {
+                tree: id(tree)?,
+                tips: Vec::new(),
+            })
+        })
+        .collect::<Result<Vec<_>, ReadError>>()?;
+    Ok(if path.is_empty() {
+        SigKey::Direct { hint }
+    } else {
+        SigKey::Delegation { path, hint }
+    })
+}
+
 pub(super) struct Plan {
     pub database: ID,
     pub key: PublicKey,
@@ -97,39 +138,8 @@ impl Plan {
             return Err(ReadError::Unsupported);
         }
         let database = id(&request.database)?;
-        let key =
-            PublicKey::from_prefixed_string(&request.public_key).map_err(|_| ReadError::Denied)?;
-        if key.to_prefixed_string() != request.public_key {
-            return Err(ReadError::Denied);
-        }
-        let identity = request.identity.ok_or(ReadError::Denied)?;
-        if identity.delegation.len() > MAX_DELEGATION_STEPS {
-            return Err(ReadError::Limit);
-        }
-        use signer_identity::Hint;
-        let hint = match identity.hint {
-            Some(Hint::Key(k)) if k == request.public_key => KeyHint::from_pubkey(&key),
-            Some(Hint::Name(name)) if !name.is_empty() && name.len() <= 256 && name != "*" => {
-                KeyHint::from_name(name)
-            }
-            Some(Hint::Global(true)) if identity.delegation.is_empty() => KeyHint::global(&key),
-            _ => return Err(ReadError::Denied),
-        };
-        let path = identity
-            .delegation
-            .iter()
-            .map(|tree| {
-                Ok(DelegationStep {
-                    tree: id(tree)?,
-                    tips: Vec::new(),
-                })
-            })
-            .collect::<Result<Vec<_>, ReadError>>()?;
-        let identity = if path.is_empty() {
-            SigKey::Direct { hint }
-        } else {
-            SigKey::Delegation { path, hint }
-        };
+        let key = public_key(&request.public_key)?;
+        let identity = parse_identity(request.identity.ok_or(ReadError::Denied)?, &key)?;
         let operation = match request.operation {
             Some(query::Operation::Capture(_)) => Operation::Capture,
             Some(query::Operation::State(state)) => {

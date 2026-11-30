@@ -9,6 +9,8 @@
 //!   already-initialised backend. Fails with a pointer to `daemon init` if
 //!   the backend is empty.
 
+use std::path::Path;
+
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -17,7 +19,7 @@ use eidetica::NewAccount;
 use eidetica::instance::InstanceError;
 use eidetica::service::ServiceServer;
 use eidetica::service::default_socket_path;
-use eidetica::service::read_v1::ReadServer;
+use eidetica::service::read_v1::{LocalCapabilities, ReadServer};
 use eidetica::sync::DatabaseTicket;
 use eidetica::sync::transports::iroh::IrohTransport;
 
@@ -30,6 +32,18 @@ use crate::cli::{BackendConfig, DaemonArgs, DaemonInitArgs};
 /// initialised yet (i.e. `Instance::open_backend` returns
 /// [`InstanceError::NotInitialized`]).
 pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let local = LocalCapabilities {
+        administration: args.read_v1_local_admin,
+        password_gated_credentials: args.read_v1_password_gated_credentials,
+    };
+    if args.read_v1_socket.is_none() && local != LocalCapabilities::default() {
+        return Err("v1 local commands require --read-v1-socket".into());
+    }
+    if local.password_gated_credentials && args.dashboard {
+        return Err(
+            "password-gated v1 credentials cannot be served alongside the dashboard".into(),
+        );
+    }
     init_tracing();
 
     // Create backend
@@ -59,11 +73,13 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // Determine socket path
     let socket_path = args.socket.clone().unwrap_or_else(default_socket_path);
-    let server = ServiceServer::bind(instance.clone(), &socket_path).await?;
-    let read_server = match &args.read_v1_socket {
-        Some(path) => Some(ReadServer::bind(instance.clone(), path).await?),
-        None => None,
-    };
+    let (server, read_server) = bind_services(
+        &instance,
+        &socket_path,
+        args.read_v1_socket.as_deref(),
+        local,
+    )
+    .await?;
 
     // Reserve the address before announcing readiness; no second backend is opened.
     // A bind failure drops the socket owner.
@@ -298,6 +314,29 @@ pub async fn run_init(
     Ok(())
 }
 
+async fn bind_services(
+    instance: &Instance,
+    legacy_socket: &Path,
+    v1_socket: Option<&Path>,
+    local: LocalCapabilities,
+) -> eidetica::Result<(ServiceServer, Option<ReadServer>)> {
+    let server = ServiceServer::bind(instance.clone(), legacy_socket).await?;
+    let server = if local.password_gated_credentials {
+        server.without_credentials()
+    } else {
+        server
+    };
+    let v1 = match v1_socket {
+        Some(path) => Some(
+            ReadServer::bind(instance.clone(), path)
+                .await?
+                .with_local_capabilities(local)?,
+        ),
+        None => None,
+    };
+    Ok((server, v1))
+}
+
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -320,6 +359,8 @@ mod tests {
             sync_tickets: Vec::new(),
             socket: Some(socket.to_path_buf()),
             read_v1_socket: None,
+            read_v1_password_gated_credentials: false,
+            read_v1_local_admin: false,
             dashboard: false,
             dashboard_host: "127.0.0.1".into(),
             dashboard_port: 5942,
@@ -334,6 +375,59 @@ mod tests {
                 cache_namespaces: 1024,
             },
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_v1_gate_closes_legacy_credentials() {
+        use eidetica::service::read_v1::LocalClient;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.sock");
+        let v1 = dir.path().join("v1.sock");
+        let mut args = daemon_args(dir.path(), &path);
+        args.read_v1_socket = Some(v1.clone());
+        args.read_v1_password_gated_credentials = true;
+        args.dashboard = true;
+        assert!(
+            run(&args)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("dashboard")
+        );
+
+        let backend = create_backend(&args.backend_config).await.unwrap();
+        let (instance, _) = Instance::create_backend(backend, NewAccount::passwordless("fixture"))
+            .await
+            .unwrap();
+        let (legacy, v1_server) = bind_services(
+            &instance,
+            &path,
+            Some(&v1),
+            LocalCapabilities {
+                password_gated_credentials: true,
+                administration: false,
+            },
+        )
+        .await
+        .unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(());
+        let legacy_task = tokio::spawn(legacy.run(shutdown));
+        let v1_task = tokio::spawn(v1_server.unwrap().run(stop.subscribe()));
+        let legacy = Instance::connect(format!("unix://{}", path.display()))
+            .await
+            .unwrap();
+        assert!(legacy.login_account("fixture", "").await.is_err());
+        let client = LocalClient::connect(v1).await.unwrap();
+        assert!(client.capabilities().password_gated_credentials);
+        assert!(client.login("fixture", "").await.is_ok());
+        drop((client, legacy, stop));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            legacy_task.await.unwrap().unwrap();
+            v1_task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

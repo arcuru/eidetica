@@ -1,0 +1,112 @@
+syntax = "proto3";
+package eidetica.service.v1;
+import "read_v1.proto";
+
+// Optional local commands on the v1 Unix socket. No peer or TCP binding.
+service Local {
+  rpc GetLocalCapabilities(LocalCapabilityRequest) returns (LocalCapabilities);
+  rpc Execute(stream LocalInput) returns (stream LocalOutput);
+}
+
+message LocalCapabilityRequest {}
+message LocalCapabilities {
+  uint32 revision = 1;
+  bytes producer = 2;
+  bool password_gated_credentials = 3;
+  bool administration = 4;
+}
+
+message LocalInput {
+  oneof frame {
+    bytes command = 1; // Exact LocalCommand bytes, hashed byte-for-byte in the proof.
+    LocalProof proof = 2;
+    LoginPassword login_password = 3; // OpenLogin only, after Challenge.
+  }
+}
+message LocalProof {
+  bytes signature = 1;
+  // ReadLoginState and ExchangeLoginState only, present even if empty.
+  optional bytes password = 2;
+}
+message LoginPassword { bytes value = 1; } // UTF-8, including the empty string.
+message LocalCommand {
+  uint32 revision = 1;
+  bytes producer = 2;
+  string public_key = 3; // Empty for OpenLogin and GetMetadata only.
+  oneof operation {
+    OpenLogin open_login = 4;
+    LoginSelector read_login_state = 5;
+    ExchangeLoginState exchange_login_state = 6;
+    RegisterLogin register_login = 7;
+    ListLogins list_logins = 8;
+    GetMetadata get_metadata = 9;
+    LocalMetadata set_metadata = 10;
+    ListAccessRequests list_access_requests = 11;
+    FinishAccessRequest finish_access_request = 12;
+  }
+}
+message OpenLogin { string username = 1; }
+message LoginSelector {
+  string username = 1;
+  string login_id = 2;
+}
+message ExchangeLoginState {
+  LoginSelector login = 1;
+  optional bytes expected = 2;
+  bytes value = 3;
+}
+message RegisterLogin { bytes account_info = 1; }
+message ListLogins {}
+message GetMetadata {}
+message LocalMetadata {
+  string public_key = 1;
+  string users_db = 2;
+  string databases_db = 3;
+  optional string sync_db = 4;
+}
+message LocalTarget {
+  string database = 1;
+  // Same identity hints as Read. Delegation uses live committed pointers.
+  SignerIdentity identity = 2;
+}
+message ListAccessRequests { LocalTarget target = 1; }
+message FinishAccessRequest {
+  LocalTarget target = 1;
+  string request_id = 2;
+  enum Decision {
+    DECISION_UNSPECIFIED = 0;
+    APPROVE = 1;
+    REJECT = 2;
+  }
+  Decision decision = 3;
+}
+
+message LocalOutput {
+  oneof frame {
+    Challenge challenge = 1;
+    LocalResult result = 2;
+    LoginAnchor login = 3; // OpenLogin only, after password verification.
+  }
+}
+message LoginAnchor {
+  string login_id = 1;
+  bytes account_info = 2;
+}
+message LocalResult {
+  oneof value {
+    LocalDone done = 1; // Also terminates either listing, including empty.
+    LoginState login_state = 2;
+    bool exchanged = 3;
+    string registered_login_id = 4;
+    string login_name = 5; // Zero or more, then Done and OK trailers.
+    MetadataResult metadata = 6;
+    PendingAccessRequest access_request = 7; // Zero or more, then Done and OK trailers.
+  }
+}
+message LocalDone {}
+message LoginState { optional bytes record = 1; }
+message MetadataResult { LocalMetadata metadata = 1; }
+message PendingAccessRequest {
+  string request_id = 1;
+  bytes request = 2;
+}
