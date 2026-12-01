@@ -12,8 +12,8 @@ A second installation must obtain independently authorized keys; syncing Account
 App credentials must be scoped separately from the owner's personal credentials.
 The library does not infer key custody from an Identity reference.
 
-All convenience logins and explicit caller-held credentials use one `CredentialBundle` format.
-It authenticates the Account locator and the complete explicit key list together under AES-GCM.
+Persisted convenience logins and caller-sealed bundles share the `CredentialBundle` format. A caller can also open a session directly with an `AccountSigner`, without a bundle, salt or wrapping key.
+The bundle authenticates the Account locator and the complete explicit key list together under AES-GCM.
 `AccountCredentials` holds the login key ID and the initial bundle; the native account-state record holds the current complete bundle and separate non-key-bearing metadata.
 Additional-key updates merge into that observed bundle atomically with their metadata.
 One password unlocks all of its keys; no per-key encryption format is used.
@@ -47,8 +47,7 @@ Direct-key access needs no Identity database.
 Delegation uses an explicit SigKey path and verified proof history, with no silent direct-key fallback.
 Selecting another handle leaves existing handles unchanged.
 Service clients prove possession before the daemon accepts an acting key; they still sign Entries on the client.
-The socket remains filesystem-trusted, not a hostile-client sandbox.
-The optional dashboard retains its documented daemon-process signing exception.
+The socket remains filesystem-trusted: the login challenge carries the initial encrypted credential before proof, whereas current native state requires the exact authenticated login. The optional dashboard retains its [daemon-process signing exception](../internal/service.md#security-model).
 
 ## Updates, lifetime and loss
 
@@ -72,4 +71,4 @@ Loss of every usable key or unlock credential can make an Account inaccessible.
 Bundle regressions check tampering, formats, wrong passwords, locator substitution, scoped key lists and retained signers.
 Local-state regressions inspect fresh Account/system histories, preserve concurrent choices and lost-ack outcomes, and test ordinary logout/returning login.
 Distinct-key fixtures use the same Account on two installations, with different activation choices and actual embedded/socket signatures.
-They preload public history and independently authorized registrations; they do not claim the separate enrollment workflow is shipped.
+The local-state fixtures preload public history and independently authorized logins. The [linked-account fixtures](https://github.com/arcuru/eidetica/blob/main/crates/lib/tests/it/account/linked_accounts_tests.rs) separately exercise the foreground ticket, grant and local-login flow without pre-registering the joining key.

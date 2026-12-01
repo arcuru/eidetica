@@ -11,11 +11,11 @@ use crate::crdt::{CRDTError, Doc, doc::Value};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Permission {
     /// Full administrative access including settings and key management
-    /// Priority may be used for conflict resolution, lower number = higher priority
-    /// Admin keys always have priority over Write keys
+    /// Lower numbers are stronger within Admin. Admin is stronger than Write.
+    /// Grant edits compare effective authority; priority is not a merge rule.
     Admin(u32),
     /// Read and write access to data (excludes settings modifications)
-    /// Priority may be used for conflict resolution, lower number = higher priority
+    /// Lower numbers are stronger within Write. Write cannot edit grants.
     Write(u32),
     /// Read-only access to data
     Read,
@@ -89,8 +89,8 @@ impl Permission {
 pub enum KeyStatus {
     /// Key is active and can create new entries
     Active,
-    /// Key is revoked - cannot create new entries, but historical entries are preserved
-    /// Content of revoked entries is preserved during merges, but cannot be parents of new entries
+    /// This grant no longer authorizes entries that observe the revocation.
+    /// Historical entries are preserved; other grants and the global floor still apply.
     Revoked,
 }
 

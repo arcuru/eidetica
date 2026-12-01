@@ -1227,22 +1227,23 @@ impl Instance {
 
     /// Login an account with its password string.
     ///
-    /// Returns an AccountSession object that provides access to user operations.
-    /// Provide the password string, including empty for passwordless accounts.
-    /// Unlocking uses the same encrypted bundle format for every password.
+    /// Opens this installation's registered [`AccountSession`] and unlocks its
+    /// local keys. The login name is not the Account root ID. Provide the password
+    /// string, including empty for passwordless accounts. On the Unix service,
+    /// the daemon sends the initial encrypted record before proof of possession;
+    /// unlock and signing happen in the client. Use only a trusted local socket.
+    /// To open without a registered login, see [`AccountSession::from_signer`].
     ///
     /// # Arguments
-    /// * `user_id` - AccountSession identifier (username)
+    /// * `user_id` - Instance-local login name (username)
     /// * `password` - Password string; use an empty string for passwordless users.
     ///
     /// # Returns
     /// A Result containing the AccountSession
     pub async fn login_account(&self, user_id: &str, password: &str) -> Result<AccountSession> {
-        // On a remote instance, the `TrustedLogin*` handshake authenticates the
-        // socket connection AND ships back the user's full `AccountInfo` plus the
-        // decrypted root signing key. Build the `AccountSession` session from those —
-        // the per-tree gate means a freshly-logged-in user with no permissions
-        // on `_users` couldn't re-read it over the wire anyway, so we don't try.
+        // trusted_login retrieves the wrapped login record and unlocks it in
+        // the client. Build the session from that result and exact-login-scoped
+        // native state; neither the daemon nor the socket carries plaintext keys.
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.remote_connection() {
             let (login_id, account_info, signing_key) =

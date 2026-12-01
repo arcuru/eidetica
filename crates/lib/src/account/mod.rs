@@ -3,14 +3,18 @@
 //! Provides AccountSession access with per-account key storage, database tracking,
 //! and sync preferences.
 //!
-//! An [`Account`] is the private root database of a person, group or app, reached
+//! An [`Account`] is the root database of a person, group or app, reached
 //! through [`AccountSession::account`]. Its root ID is distinct from the
 //! instance-local login UUID. Applications store and open direct database
 //! references through the session ([`AccountSession::set_reference`],
-//! [`AccountSession::open_reference`]); there is no mandatory catalog.
+//! [`AccountSession::open_reference`]); references confer no authority.
+//! An [`Identity`] declares keys in a separate database. Reading public Identity
+//! history does not grant membership, and a direct key needs no Identity.
 //!
 //! Credentials, key mappings and activation preferences are installation-local;
-//! Account Entries carry references and public Auth. Enrollment remains separate.
+//! Account Entries carry references and public Auth. To reuse an Account on another
+//! installation, authorize its own key on the same root, not by copying credentials.
+//! See the [linked Account guide](https://docs.eidetica.dev/user_guide/linked_accounts.html).
 //!
 //! # Architecture
 //!
@@ -18,16 +22,19 @@
 //! - **[`AccountSession`]**: Handles contextual operations (database access, key management) via sessions
 //!
 //! Native local records hold authenticated [`CredentialBundle`] credentials and
-//! per-installation tracking. They are not Entries or inputs to Account sync.
+//! per-login tracking. They are not Entries or inputs to Account sync.
+//! [`AccountSession::from_signer`] opens a session with an already bound
+//! [`AccountSigner`] instead; neither a wrapped bundle nor a registered login is required.
 //! The Account's private database stores application references and public Auth;
 //! the existing device-Read grant is retained without redesigning device authority.
 //!
 //! # Key Management
 //!
-//! Keys are Ed25519 keypairs. The root key is encrypted at rest using the account's password
+//! Keys are Ed25519 keypairs. Login bundles are encrypted at rest using the login's password
 //! (Argon2id key derivation + AES-256-GCM). Decryption failure IS password verification —
-//! no separate password hash is stored. Each key can authenticate with multiple databases
-//! via SigKey mappings, which are auto-discovered when tracking a database.
+//! no separate password hash is stored. An empty password gives a bundle holder no
+//! meaningful confidentiality. Tracking can discover a SigKey mapping for a key; the
+//! mapping is a hint, not a grant. Each database verifies its own Auth and proof history.
 //!
 //! # Sync Settings
 //!

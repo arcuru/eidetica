@@ -9,7 +9,7 @@ Its scope comes from database Auth, not a bundle label.
 ## Available interfaces
 
 `CredentialBundle` encrypts exactly the supplied locator and keys with one password.
-`AccountSigner` binds a locator, an actual signing key and an explicit Auth identity immutably.
+`AccountSigner` binds a locator, an actual signing key and its Auth identity (direct key or an explicit delegation path). Selecting a different path makes a new handle.
 These interfaces work without registering a daemon login; they do not discover, enroll or import keys from Account references.
 For a normal daemon login with a separate app key, see [Linked Accounts and app login](linked_accounts.md).
 Use the [explicit-authority creation API](authentication_guide.md#creating-with-explicit-authority) to initialize a database with direct or delegated Auth and a selected `DatabaseKey` signer, without an implicit creator grant.
@@ -23,7 +23,7 @@ Existing Account histories are not made secret-free by removing current fields; 
 All convenience logins use the same authenticated `CredentialBundle` format as explicit caller-held credentials.
 `AccountSession::from_credentials` consumes an unlocked bundle and an explicit Account key selection; `from_signer` accepts one `AccountSigner`, including an explicit delegated identity.
 Neither constructor needs a registered daemon login.
-There is no pluggable client-owned credential-store backend, device-enrollment workflow or recovery/export feature in this API.
+Applications can hold their own keys or save sealed bundles, but there is no pluggable credential-store backend or built-in recovery/export service. Use the separate [ticket walkthrough](linked_accounts.md#reuse-the-root-on-another-installation) to authorize a new installation's key.
 
 ## Convenience login, logout and returning login
 
@@ -172,6 +172,6 @@ A new selection does not reauthenticate or silently rebind existing connections.
 No GUI split or untrusted-app sandbox is provided.
 
 The existing socket is for filesystem-trusted local callers, not hostile clients.
-Such callers can still request existing encrypted login records; processes sharing backend-file access are not isolated from each other.
+The hosted-login challenge discloses the initial encrypted login record before proof of possession; the updated complete bundle is scoped to the authenticated login. See the [service security model](../internal/service.md#security-model) before granting an app socket access.
 The optional dashboard retains its existing daemon-process signing sessions during this transition.
-See [local storage and session ownership](../internal/account_credentials.md) and [the service threat model](../internal/service.md#security-model).
+See [local storage and session ownership](../internal/account_credentials.md).

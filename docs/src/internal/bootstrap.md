@@ -1,33 +1,29 @@
 # Bootstrap
 
 Access requests, approval and verified ticket transfer for keys joining existing databases.
-Bootstrap access does not enroll a device or grant it separate replication authority.
+The [manual Account walkthrough](../user_guide/linked_accounts.md#reuse-the-root-on-another-installation) uses bootstrap to authorize the new installation's Account key. This does not authorize the daemon's device key to replicate private data.
 
 ## Architecture
 
-Bootstrap requests are stored in the sync database (`_sync`), not target databases. A request is auto-approved when the requesting key already holds sufficient authority on the target database; otherwise it enters the manual approval workflow.
+The sharing peer stores named requests and decisions in its `_sync` database. The signed grant lives in the target's Auth, not in `_sync`. If the requester already has sufficient authority, no new grant is needed. A recorded rejection still applies to that exact request.
 
 ## Request Flow
 
-```mermaid
-sequenceDiagram
-    participant Client
-    participant Handler
-    participant Database
-
-    Client->>Handler: Bootstrap Request (key, permission, proof)
-    Handler->>Handler: Verify proof matches claimed key
-    Handler->>Handler: Resolve existing authority (direct / global '*' / delegated)
-
-    alt Existing authority sufficient
-        Handler-->>Client: BootstrapResponse (approved)
-    else Need Manual Approval
-        Handler->>Handler: Store request
-        Handler-->>Client: BootstrapPending (request_id)
-        Note over Client: Admin reviews
-        Handler->>Database: Add key on approval
-    end
+```text
+Requester                Sharing peer                    Direct Admin
+   |-- signed request ------->|                                 |
+   |                          | check proof, sharing, Auth      |
+   |<-- Pending (request_id) -| if grant needed                  |
+   |                          |<-- list request for this root --|
+   |                          |<-- signed Auth change ----------| approve
+   |                          |<-- complete request ------------| after grant
+   |                          |    (or record rejection instead of a grant)
+   |-- explicit retry ------->|                                 |
+   |<-- outcome and, if authorized, supplied history             |
+   | verify history and requested permission locally            |
 ```
+
+In the connected flow, the caller signs the request or Auth change and its daemon forwards or verifies it. The request-decision RPCs never sign a grant on behalf of a socket client. See [the Account walkthrough](../user_guide/linked_accounts.md#2-request-and-approve-account-access) for the caller-facing steps.
 
 ## Existing-Authority Auto-Approval
 
@@ -49,7 +45,7 @@ Permission hierarchy uses **lower numbers = higher priority**:
 
 Discovery searches only the databases the target database delegates to **directly**. A key whose authority arrives through a chain — the target delegates to A, A delegates to B, and the key is held in B — is not found, and the request falls through to manual approval.
 
-This is a limitation of _discovery_, not of delegation itself. Entry validation resolves delegation paths of arbitrary length, because a signer names its own path in the signature and the resolver merely walks it, clamping permission bounds at each step. Bootstrap has no such path: the client presents a bare public key, so the server has to search for one, and the search is currently a single level.
+This is a limitation of _discovery_, not of delegation itself. Entry validation handles explicit paths within the [causal delegation and size limits](../design/authentication.md#implementation-status-snapshot-pinning-and-causal-floors). It verifies each named snapshot and applies permission bounds at each step. Ordinary bootstrap has no explicit path: the client presents its public key, so the server searches one level for sufficient authority.
 
 Lifting the limit means either making discovery recursive or letting the client supply its delegation path in the request as a search hint. The latter is cheaper, and safe for the same reason the named path is safe during validation — every step is checked against the server's own settings and tips, so a hint can only fail to resolve, never grant.
 

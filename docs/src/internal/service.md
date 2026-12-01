@@ -13,7 +13,7 @@ graph LR
     I --> B[Backend: SQLite/InMemory]
 ```
 
-The server wraps a full `Instance` (not just a backend) so it can handle both storage operations and write notifications. A client calls `Instance::connect("unix://...")`, which establishes a `RemoteConnection`, wraps it as a `RemoteBackend`, fetches `InstanceMetadata` over the wire, and constructs an Instance with **no local secrets** (`secrets: None`) — signing keys are derived client-side after login, never held by the constructed Instance until a user logs in.
+The server wraps a full `Instance` (not just a backend) so it can handle storage, sync and write notifications. `Instance::connect("unix://...")` wraps a `RemoteConnection` as a `RemoteBackend` and reads public `InstanceMetadata`. The remote Instance has no local **device** secret (`secrets: None`). After login the client's `AccountSession`, not the remote Instance, owns the unlocked Account keys.
 
 ### Module Structure
 
@@ -156,17 +156,16 @@ persisted state rather than assume cancellation undid it.
 
 ## Security Model
 
-Client-side signing over the Unix service socket. All socket logins store and serve authenticated encrypted bundles, including empty-password logins, without sending passwords or decrypted signing keys to the daemon. Empty-string wrapping provides no meaningful confidentiality against a bundle holder, including the daemon: client-side unlock is a process boundary, not secrecy for a known password. When the optional dashboard is enabled, web logins decrypt signing keys in the daemon process for their in-memory sessions; the socket protocol remains client-side signing.
+The Unix service socket is for filesystem-trusted local clients. A scoped app login limits what its key can do under database Auth; it does not isolate the app from other users' encrypted login records or protect users sharing the backend files.
 
-- **AccountSession keys stay client-side**: `TrustedLoginAccount` returns the user's full record (`account_info`, including the encrypted `AccountCredentials`) in the same round-trip as the challenge. The client derives the wrapping key locally (Argon2id over the password), unlocks the authenticated Account locator/key bundle, signs the challenge, and reads only that login's current encrypted bundle and metadata from native local state to build its `AccountSession` — no credential read of `_users`. The signing key never crosses the socket.
-- **Authentication via challenge-response**: the daemon issues fresh random challenge bytes per login attempt. Successful decryption of the user's signing key on the client _is_ password verification; the daemon verifies the returned signature against the user's stored public key. No password is sent over the wire.
-- **`TrustedLogin` naming is load-bearing**: the flow assumes the caller is already trusted by the socket's filesystem permissions. Over a network transport this would need a PAKE instead — the name flags that gap deliberately.
-- **Encrypted stores remain opaque to the daemon**: per-database encrypted CRDTs merge as `Vec<EncryptedBlob>`; the daemon participates in storage and sync without ever holding a content encryption key.
+- **Before proof**: the hosted login challenge includes the active login's UUID and full `AccountInfo` for the supplied login name, including its Account locator and initial encrypted `AccountCredentials`. This supports client-side unlock, but also means socket access is enough to receive that encrypted record. Treat the bundle as sensitive: password guesses are checkable offline and an empty password offers no meaningful confidentiality.
+- **After proof**: the server verifies the fresh challenge signature against the record's public key. Only that authenticated login can use the native-state RPCs for its updated complete bundle and metadata. Admin-only listing returns names, not bundles. Neither the plaintext key nor the password is sent over this socket. Possession is separate from per-tree Auth and proof-history verification.
+- **Encrypted stores**: the backend can merge encrypted Store payloads as `Vec<EncryptedBlob>` without decrypting them. This storage property is not a guarantee about memory in a process also running a web session.
 - **Filesystem permissions**: missing directories in the socket path are created with mode `0700`, including under a permissive process umask. The socket is mode `0660`.
 
 Caller-owned signers can use [`AccountSigner`](account_credentials.md#service-execution) without a daemon-held login bundle.
 A proof-only connection carries a generated cache scope, not a registered local-login identity.
-The optional dashboard remains an explicit daemon-side signing exception.
+The optional [web dashboard](../user_guide/service.md#optional-web-dashboard) is an explicit exception to client-side custody. Browser login submits the password to the web handler, which unlocks the login on the local Instance and retains the `AccountSession` in daemon memory. The ordinary pages do not display private credentials, and browsing a linked Account uses the selected Identity rather than loading the app's login. Do not run the dashboard if the daemon must not hold unlocked keys. It still runs in the daemon, not as a separate socket client.
 
 The socket directory is the local trust boundary.
 An existing parent must be owned by the daemon user, not writable by group or others, and reached without symlinked path components.
@@ -174,7 +173,7 @@ Its group, setgid bit, and traversal permissions can intentionally grant another
 Unsafe shared-writable and symlinked layouts are rejected rather than supported.
 An adjacent advisory lock coordinates cooperating daemon owners, stale sockets are recovered, and graceful or dropped servers remove only the socket identity they bound.
 
-See the `crate::service` module rustdoc for the full design rationale, including why daemon-side signing (the earlier draft) was rejected.
+See [local credentials and signer ownership](account_credentials.md) for the two bundle records, proof-only sessions and key lifetimes.
 
 ## Request / Response Types
 
@@ -184,7 +183,7 @@ The top-level request enum is intentionally flat, keeping the pre-auth surface v
 
 | Variant                                                   | When                                                                                                        |
 | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `TrustedLoginAccount { username }`                        | Pre-auth step 1 — request a login challenge                                                                 |
+| `TrustedLoginAccount { username }`                        | Pre-auth step 1 — request a login challenge with the initial wrapped credential and login metadata          |
 | `TrustedLoginProve { signature }`                         | Pre-auth step 2 — return the signed login challenge                                                         |
 | `SignerChallenge { pubkey }`                              | Pre-auth — prove a caller-held signer without fetching login credentials; complete with `TrustedLoginProve` |
 | `GetInstanceMetadata`                                     | Pre-auth — fetch server identity (used by `Instance::connect`)                                              |
@@ -282,7 +281,7 @@ A bootstrap request proof (`SyncRequestAuth`) is bound to the answering peer and
    It re-handshakes the route before recording it, so the address must answer as `peer`; and if the daemon already holds the database, the proof's key must already be able to read it there, because the peer store is shared by every user of the daemon.
 
 Pending and rejected results travel as `TicketBootstrapOutcome` data rather than as `ServiceError`s, so the client rebuilds `SyncError::BootstrapPending` and `SyncError::BootstrapRejected` exactly.
-Neither outcome creates Account state or a new serving relationship; existing legacy Account rows are preserved.
+Neither outcome publishes a new serving relationship. Ordinary `join` on a Pending or Rejected result does not update Account mappings or preferences. `register_identity` additionally manages its own [reference and enrollment state](../design/accounts.md#identity-references-and-activation).
 Only after a successful exchange does the client discover the valid SigKey and record mapping and preferences atomically in its native local record, publishing cache from acknowledged or read-back persisted state.
 An identical retry does not append equivalent configuration history, and preferences changed during the network wait are not overwritten.
 Success returns an opened `Database` only after those client-side writes finish.

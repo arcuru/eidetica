@@ -3,18 +3,30 @@
 Login records, private keys, signer mappings, access timestamps and activation preferences use native installation-local records.
 Fresh Account histories contain portable references and public Auth, not key or unlock records.
 Existing histories are not rewritten or scrubbed.
-All convenience and caller-held credentials use the same authenticated `CredentialBundle` format.
-Full AccountSession values can also be constructed from caller-unlocked credentials or an explicit signer/Account locator without daemon login storage.
+Persisted convenience logins and caller-sealed bundles use the same authenticated `CredentialBundle` format. A caller-held signer needs neither a bundle nor a daemon login.
+For setup, see [Linked Accounts and app login](../user_guide/linked_accounts.md); for authority and design tradeoffs, see [Accounts and Account Sessions](../design/accounts.md).
 
 ## Storage boundaries
 
 | Data                                                        | Location and behavior                                                                                                                                                                    |
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Portable application references                             | Ordinary Account `refs:<namespace>` stores; references grant no authority and trigger no activation                                                                                      |
+| Portable authority                                          | `_settings.auth` on each Account, Identity, and application database independently. Delegations live here, not in reference stores.                                                      |
 | Explicit encrypted bundle                                   | `CredentialBundle` bytes; authenticated Account locator and supplied keys; no Entry or CRDT semantics                                                                                    |
 | Native local account record                                 | InMemory `local_accounts` map or SQL `local_accounts(name, data)`; mutable observed-value compare/exchange; not in any Entry DAG, tree enumeration, Store-state namespace or sync stream |
 | Convenience-login credentials, key mappings and preferences | Native `login:<name>` and `account-state:<login UUID>` records; no replicated credential/preference tables                                                                               |
 | Acting authority                                            | An immutable `AccountSigner` containing an Account ID and existing `DatabaseKey`; normal database Auth determines permission                                                             |
+
+```text
+A: local login + state (key A) -- bundle locator --+
+                                                  +--> shared Account root
+B: local login + state (key B) -- bundle locator --+      | Auth: separate grants for A and B
+                                                         | refs:identities / team
+                                                         v
+                                                       Identity root (its own Auth)
+```
+
+Both logins name the same root in their bundles. Their UUIDs, key sets and tracking state remain local. In the portable DAG, the app Account's Auth grants each key separately. If an Account delegates to an owner Identity, that is a separate `_settings.auth.delegations` edge with a snapshot pointer and permission bounds. The Identity has its own Auth and can be public without giving either key membership. There is no reverse edge from the Identity to the Account unless the application explicitly publishes one.
 
 `BackendImpl::local_account_record` returns the exact stored bytes.
 `compare_exchange_local_account_record(name, expected, replacement)` inserts only when absent (`expected = None`) or replaces only the exact previously observed bytes.
@@ -74,11 +86,12 @@ an initialized trial; use a fresh disposable pair to return to legacy mode.
 
 ## Convenience-login records
 
-`login:<name>` contains the installation login UUID and `AccountInfo`: local label, Account ID, root credential, creation time and status.
+`login:<name>` contains a JSON `LoginRecord` with `login_id` (a UUID string) and `info` (`AccountInfo`). `AccountInfo` contains `username`, `account_id` (serialized as `user_database_id`), `credentials`, `created_at` and `status`. The credential contains `root_key_id` and its initial `KeyStorage::Encrypted` bundle.
 Names are inserted atomically when absent; a duplicate registration is refused.
-`account-state:<UUID>` contains `credentials` (the complete current bundle), `keys` (public-key-indexed metadata), `databases` (ID-indexed `TrackedDatabase` values), `identities` (name-indexed `TrackedIdentity` values), and `last_login`.
+`account-state:<UUID>` contains `credentials` (the optional complete current bundle), `keys` (public-key-indexed metadata), `databases` (ID-indexed `TrackedDatabase` values), `identities` (name-indexed `TrackedIdentity` values), and `last_login`.
 A key metadata record includes its public ID, display label and per-database SigKey hints, never a private key or per-key ciphertext.
-The directory's initial bundle supplies the login root proof; after authentication, the scoped local-state read supplies the current complete bundle.
+A `TrackedDatabase` holds `database_id`, `key_id` and `sync_settings`. A `TrackedIdentity` holds `root_id`, `status`, selected `key_id`, original `requested_key_id`, `requested_permission` and the enrollment `sync_settings`. Active sync preferences are read from the database tracking row, not the Identity's enrollment settings.
+The directory's initial bundle supplies the login root proof; after authentication, the scoped local-state read supplies the current complete bundle when present.
 Its authenticated Account locator must match the directory hint, and the login key must be present.
 Both bundles use the same wrapping key/salt and one password; they are not two different wrapping schemes.
 References remain ordinary Account Entries, never inputs to key import or activation.
@@ -130,7 +143,7 @@ private signer -> signed Entry --------> normal per-tree/proof verification
 `LocalAccountState` and `ExchangeLocalAccountState` require the authenticated login UUID to match exactly.
 Proof-only signer connections have no login-record scope.
 `RegisterLocalAccount` and `ListLocalAccounts` require instance-admin on the daemon's `_users` Auth.
-No operation exposes arbitrary native record names or general backend secrets.
+The challenge exposes the initial wrapped credential and local login metadata before authentication, not the exact-login-scoped state. This is a filesystem-trusted interface, not protection of hosted login records from other socket callers. The [service security model](service.md#security-model) describes the boundary.
 The unchanged frame-size limit bounds each request/response; oversize state is refused rather than split into partially applied writes.
 Updated clients require matching support for these operations; older peers may return Unsupported, with no replicated-store fallback.
 
@@ -138,7 +151,7 @@ Updated clients require matching support for these operations; older peers may r
 
 An Account holds a descriptive `name` and ordinary Auth in `_settings`. Named references use the existing `refs:<namespace>` stores; each alias maps to a serialized root ID. `refs:accounts` is the convention for other Accounts, `refs:identities` holds Identity references, and applications choose their own namespaces for data. Unlink writes a tombstone in the same store. There is no link graph to traverse on login, no back pointer, and no activation or Auth state in these stores.
 
-Provisioning reads the selected Identity member and proof tips at the same snapshot. The selected private key and explicit `SigKey::Delegation` sign the app genesis; its initial Auth gives the Identity stronger administration and the fresh app key lower direct administration. The embedded backend or service verifies the signed Entry using the same explicit-genesis path as other databases. Local registration then wraps only the app Account ID and its fresh key, using the existing `RegisterLocalAccount` path. The parent reference is the final ordinary Account transaction. A later error is not rollback: a created root, login, or both can remain. No RPC, Entry encoding or native local record format changes.
+Provisioning reads the selected Identity member and proof tips at the same snapshot. The selected private key and explicit `SigKey::Delegation` sign the app genesis; its initial Auth gives the Identity stronger administration and the fresh app key lower direct administration. The embedded backend or service verifies the signed Entry using the same explicit-genesis path as other databases. Local registration then wraps only the app Account ID and its fresh key, using the native directory directly or `RegisterLocalAccount` on a service connection. The parent reference is the final ordinary Account transaction. A later error is not rollback: a created root, login, or both can remain.
 
 On another installation, [join the existing Account root](../user_guide/linked_accounts.md#reuse-the-root-on-another-installation) with a new local key. The sharing peer's sync store tracks the request and decision, while the signed Auth grant lives in the Account DAG. A successful ticket transfer verifies that Auth and records routing and tracking for the requesting session. `InstanceAdmin::register_account_login` then checks an active direct grant and wraps the root and the same key in a **new local login record**. Tracking under the requesting login is not copied into the new login. Connected clients use daemon networking for the transfer but keep wrapping, unlock and signing client-side. Identity registration under the new login independently verifies explicit membership and records the selected key and sync preferences locally.
 
@@ -192,7 +205,7 @@ A direct-key handle needs no Identity.
 A delegated handle carries the exact supplied path, not a reference-derived guess or an automatic direct-key fallback.
 A newly selected handle is a new value; old handles are never rebound.
 A missing public-key hint is bound to the actual signer so name-based service reads cannot fall back to the connection login key; a mismatched supplied public-key hint fails open-time validation.
-An Identity handle uses this seam to bind one actual signer and open through the exact Identity root. Local selection and activation are not part of portable metadata.
+An Identity handle uses this seam to bind one actual signer, then builds a path through its own root from a verified snapshot when opening a delegated target. An explicit `AccountSigner` holds the supplied path; neither handle automatically switches key or root. Local selection and activation are not part of portable metadata.
 See [Identity membership](bootstrap.md#identity-membership) for peer approval and [Accounts design](../design/accounts.md#identity-references-and-activation) for tracking.
 
 ## Service execution
@@ -222,12 +235,9 @@ Reauthentication replaces the client's proof cache to match the daemon's reset k
 Connected delegated transactions sign on the client, then rely on the daemon's local proof resolver.
 Submit stores untrusted input for verification, but a successful commit acknowledgment requires that exact Entry to become Verified.
 An incomplete proof or rejection is an error, not rollback: stored unverified content can remain for later verification.
-This reuses the retained Identity validation seam rather than adding an Identity-specific authorization protocol.
+The resolver checks the proof against target Auth, including the declared snapshot and inherited causal floors; possession proof alone cannot establish that path. It uses locally verified histories on the verifier, not snapshots supplied without their history. For the owned-app walkthrough, explicitly fetch the public owner Identity on the receiving sync host before verifying the Account's delegated genesis. `join` does not chase missing proof trees or recover a held database the joining key cannot read. See [transfer acceptance](bootstrap.md#transfer-acceptance) and [causal snapshot validation](../design/authentication.md#causal-snapshot-validation).
 
-The socket remains a filesystem-trusted local API.
-This does not protect login records from hostile socket callers or shared-file processes.
-The optional dashboard still unlocks signing keys in daemon memory for its existing web sessions; extracting it into a socket client is not part of this implementation.
-No stronger live revocation, private-key recovery or isolation guarantee follows from this split.
+The socket remains a filesystem-trusted local API. The optional dashboard unlocks signing keys in daemon memory for its web sessions. Extracting it into a socket client, hostile-client isolation, background-device enrollment and private-key recovery are not supplied by this flow. See the [service security model](service.md#security-model).
 
 ## Regression map
 
@@ -238,10 +248,11 @@ No stronger live revocation, private-key recovery or isolation guarantee follows
 - Service signer proof and signed-submit tests: wrong proof, consumed challenges, valid fresh proof and propagation of actual verification refusal.
 
 - `local_state_tests`: ordinary protected login/key addition/logout/re-login, fresh Account and system histories without key/unlock tables, and portable reference writes as a positive control.
-- `local_state::tests`: distinct independently authorized keys on one shared Account, different installation activation choices, actual signatures and returning login, embedded and through two real service sockets. The fixture preloads verified public data and registration; it does not claim a shipped device-enrollment flow.
+- `local_state::tests`: distinct independently authorized keys on one shared Account, different activation choices and returning login; these fixtures preload proof and registration.
+- [`linked_accounts_tests`](https://github.com/arcuru/eidetica/blob/main/crates/lib/tests/it/account/linked_accounts_tests.rs): real ticket and separate Identity approval, different keys on one Account, fresh login and returning signatures, in embedded and two-socket fixtures. Includes a denied direct-key-only data target and a write through existing delegation after public Read acquisition.
 - Service native-state test: pre-auth/foreign-login reads and writes denied, non-admin registration/listing denied, own-state reads and compare/exchange conflicts exercised.
 
-`AccountSession::from_credentials` consumes an unlocked bundle; `from_signer` accepts one actual signer with explicit Account locator and Auth identity.
+`AccountSession::from_credentials` consumes an unlocked bundle and a selected key ID; `AccountSession::from_signer(&instance, signer)` accepts an already bound `AccountSigner`.
 Caller-held bookkeeping contains public metadata only; actual keys stay in the in-memory key manager, not a plaintext storage variant.
 Both validate Account access, retain independent immutable acting handles and use a session-owned local-state map rather than native daemon records.
 Their local-login getters are empty and `account_info()` is `None`.

@@ -22,19 +22,20 @@
 //! `TrustedLoginProve`, without reading or registering a daemon login record.
 //! This proves possession, not Account authority; ordinary per-tree Auth applies.
 //!
-//! - **AccountSession keys stay client-side**: clients fetch encrypted `AccountCredentials` from
-//!   the daemon, derive the wrapping key locally (Argon2id), unlock the authenticated
-//!   Account locator/key bundle, and sign entries before sending them to the daemon for
-//!   storage. The signing key never crosses the socket.
+//! - **Hosted keys unlock client-side**: the initial login challenge includes the
+//!   encrypted `AccountCredentials` and associated login metadata before proof of
+//!   possession. Only the exact authenticated login can read its updated bundle
+//!   and tracking state. The client derives the wrapping key, unlocks and signs
+//!   locally; its private keys and passwords do not cross the Unix socket.
 //! - **Authentication via challenge-response**: when the daemon needs to prove a
 //!   connecting client controls a user account, the daemon issues a fresh random
 //!   challenge per session and the client signs it with the user's root key. The
-//!   daemon verifies against the user's public key from its auth tables. No password
+//!   daemon verifies against the login record's public key. No password
 //!   is sent over the wire; successful decryption of the user's signing key on the
 //!   client *is* password verification.
-//! - **Encrypted stores remain opaque to the daemon**: per-database encrypted CRDTs
+//! - **Encrypted stores**: per-database encrypted CRDTs
 //!   (e.g. `PasswordStore`) merge as `Vec<EncryptedBlob>` — the daemon participates
-//!   in storage and sync without ever holding a content encryption key. Clients
+//!   in storage and sync without needing a content encryption key. Clients
 //!   decrypt and merge in-process and may write the result back as an encrypted
 //!   cache entry.
 //! - **Filesystem permissions**: missing socket directories are created with
@@ -43,10 +44,10 @@
 //!   The socket is mode 0660; the parent's group and traversal bits may grant
 //!   trusted group members the full service API.
 //!
-//! See the brain note "Service Architecture" § Security Model for the design rationale,
-//! including why daemon-side signing (the earlier draft) was rejected and the
-//! deferred work that grew out of that decision (hardware-backed `PrivateKey::Remote`,
-//! async `sign()`, OS-keyring caching of derived encryption keys).
+//! This is not hostile-client isolation. Empty-password wrapping gives a bundle
+//! holder no meaningful confidentiality. The optional web dashboard handles login
+//! passwords and holds unlocked Account sessions in the daemon process. See the
+//! [service security model](https://docs.eidetica.dev/internal/service.html#security-model).
 //!
 //! ## Write Coordination
 //!
