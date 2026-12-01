@@ -24,7 +24,7 @@ jobs:
         uses: $/.github/actions/setup-nix
 
       - name: Install Bencher CLI
-        uses: bencherdev/bencher@7de3c69a85380826613050826b4bce062be2f07d # v0.6.16
+        uses: bencherdev/bencher@c1af422ce465c0caec8070ec00e1966ba24c0ef1 # v0.6.19
 
       - name: Run Benchmarks
         if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
