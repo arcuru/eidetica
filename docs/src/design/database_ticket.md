@@ -164,7 +164,9 @@ separate failure boundaries. Success returns an opened database after verified
 transfer, Account bookkeeping and a final requested-permission check. Pending requires
 an explicit retry and writes no Account state; an error does not imply rollback.
 
-This is not device enrollment or a durable completion job. Later daemon sync uses
-its device key and needs separate authority or a global grant. The existing
+This is not a durable completion job or authorization of a daemon device key.
+The [foreground Account walkthrough](../user_guide/linked_accounts.md#reuse-the-root-on-another-installation)
+uses this transfer and then registers a local login. Later daemon sync uses
+its own device key and needs separate authority or a global grant. The existing
 held-tree Read gate and native authority semantics remain unchanged; see the
 [recovery limits](../user_guide/bootstrap.md#current-recovery-limits).

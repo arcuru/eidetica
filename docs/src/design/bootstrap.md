@@ -8,7 +8,7 @@ This design document describes the bootstrap mechanism for requesting access to 
 
 ## Overview
 
-Bootstrap provides a "knocking" mechanism for clients to request access to databases they don't have permissions for. Global permissions provide an alternative for databases that want to allow open access without requiring bootstrap requests.
+Bootstrap lets clients request access to a database. An existing grant, including a suitable global permission, can satisfy ordinary access without a new grant or manual approval. Named requests still prove possession, and the peer still checks sharing and serving policy.
 
 ## Problem Statement
 
@@ -19,7 +19,7 @@ When a client wants to sync a database they don't have access to:
 3. **Coordination Challenge**: Client and admin need a way to coordinate the access grant
 4. **Public Databases**: Some databases should be openly accessible without coordination
 
-## Proposed Solution
+## Access mechanisms
 
 Two complementary mechanisms:
 
@@ -43,15 +43,11 @@ A database can grant universal permissions by setting a global permission in its
 
 ### How It Works
 
-When a client attempts to sync a database:
-
-1. **Check for global permission**: If a global permission exists in `_settings.auth`, grant the specified permission to any client
-2. **No key required**: Client doesn't need their key in the database's auth settings
-3. **Immediate access**: No bootstrap request or approval needed
+The global grant is a floor, not a direct key entry. If it covers ordinary access, the peer need not wait for an admin to add the requesting key. The transfer still uses the sync protocol and must verify locally. A named bootstrap request still needs the requester's signature. An Identity membership request requires an explicit active key grant even when the global permission would cover the requested access.
 
 ### Use Cases
 
-**Public Read Access**: Set global permission to Read to allow anyone to read the database. Clients can sync immediately without bootstrap.
+**Public Read Access**: A public Read grant allows anyone to read history they can obtain. A client can fetch from a willing, reachable peer without a manual key grant.
 
 **Open Collaboration**: Set global permission to Write to allow anyone to write (use carefully).
 
@@ -67,36 +63,7 @@ When a client attempts to sync a database:
 
 ### Overview
 
-Bootstrap provides a request/approval workflow for controlled access grants:
-
-```text
-Client                    Server                     Account (with Admin key)
-  |                         |                             |
-  |-- Sync Request -------→ |                             |
-  |                         |-- Check Auth Settings       |
-  |                         |   (no matching key)         |
-  |                         |                             |
-  |←- Auth Required --------| (if no global permissions)  |
-  |                         |                             |
-  |-- Bootstrap Request --→ |                             |
-  |   (with key & perms)    |                             |
-  |                         |-- Store in _sync DB -------→|
-  |                         |                             |
-  |←- Request Pending ------| (Bootstrap ID returned)     |
-  |                         |                             |
-  |   [Wait for approval]   |                             |
-  |                         |                             |
-  |                         |           ←-- List Pending -|
-  |                         |           --- Pending [] -->|
-  |                         |                             |
-  |                         |           ←-- Approve ------|
-  |                         |←- Add Key to DB Auth -------|
-  |                         |   (using user's Admin key)  |
-  |                         |                             |
-  |-- Retry Bootstrap ---→ |                             |
-  |                         |-- Check Auth (now has key)  |
-  |←- Sync Success ---------| (access granted)            |
-```
+The [request flow](../internal/bootstrap.md#request-flow) separates the requester's proof, the Admin's signed Auth update, the sharing peer's decision record, and the requester's verified transfer.
 
 ### Client Bootstrap Request
 
@@ -109,7 +76,7 @@ When a client needs access to a database:
 
 ### Bootstrap Request Storage
 
-Bootstrap requests are stored in the `_sync` database:
+Bootstrap requests are stored in the approving peer's `_sync` database. The record below omits Rust imports:
 
 <!-- Code block ignored: Missing Serialize/Deserialize imports from serde -->
 
@@ -120,13 +87,17 @@ pub struct BootstrapRequest {
     pub tree_id: ID,
 
     /// Client's public key (for verification)
-    pub requesting_pubkey: String,
+    pub requesting_pubkey: PublicKey,
 
     /// Client's key name (to add to auth settings)
     pub requesting_key_name: String,
 
     /// Permission level requested
     pub requested_permission: Permission,
+
+    /// Require an explicit active key grant (Identity membership)
+    #[serde(default)]
+    pub require_direct_key: bool,
 
     /// When request was made
     pub timestamp: String,
@@ -136,6 +107,10 @@ pub struct BootstrapRequest {
 
     /// Client's network address
     pub peer_address: Address,
+
+    /// Optional context supplied by the requester
+    #[serde(default)]
+    pub metadata: Option<Doc>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,10 +129,12 @@ pub enum RequestStatus {
 
 ### Approval by an Account with Admin Permission
 
-Any logged-in user who has a key with Admin permission for the database can approve the request:
+For the Account/Identity walkthrough, use a direct Admin of the target. List requests with `session.pending_access_requests(root, key_id).await?`, sign the appropriate target Auth update, then record the decision with `complete_access_request`. `reject_access_request` records a rejection without signing a grant. These session methods support both embedded and connected clients.
+
+The older embedded helpers operate on an explicit `Sync` handle:
 
 1. The account logs in with `instance.login_account()`
-2. Lists pending requests with `user.pending_bootstrap_requests(&sync)`
+2. Awaits `user.pending_bootstrap_requests(&sync)`
 3. The session selects a key the account holds that has Admin permission on the target database
 4. Awaits `user.approve_bootstrap_request(&sync, request_id, &approving_key_id)`
 5. System validates the user owns the specified key
@@ -309,7 +286,7 @@ impl Sync {
 
 impl AccountSession {
     /// Get all pending bootstrap requests from the sync system
-    pub fn pending_bootstrap_requests(
+    pub async fn pending_bootstrap_requests(
         &self,
         sync: &Sync,
     ) -> Result<Vec<(String, BootstrapRequest)>>;
