@@ -3,7 +3,7 @@
 use crate::{
     Database, ID, Instance, Result,
     auth::{SigKey, crypto::PublicKey},
-    database::DatabaseKey,
+    database::{DatabaseKey, VerifiedStoreTip, store_tips::StoreTipObservation},
 };
 
 /// An Account locator paired with one actual signer and explicit Auth identity.
@@ -83,12 +83,7 @@ impl AccountSigner {
     /// Open exactly this target with this actual signer/identity. A locator or
     /// reference is not a grant; target Auth and proof validation are unchanged.
     pub async fn open_database(&self, instance: &Instance, root_id: &ID) -> Result<Database> {
-        if self.key.identity().hint().pubkey.as_ref() != Some(&self.key.public_key()) {
-            return Err(crate::auth::AuthError::InvalidAuthConfiguration {
-                reason: "Signer does not match the Auth identity public-key hint".to_owned(),
-            }
-            .into());
-        }
+        self.check_identity()?;
         #[cfg(all(unix, feature = "service"))]
         if let Some(connection) = instance.remote_connection() {
             connection
@@ -110,5 +105,55 @@ impl AccountSigner {
         // path as the remote open gate does; do not return a fallback identity.
         database.current_permission().await?;
         Ok(database)
+    }
+
+    /// Observe the current verified tips of one named Store with this identity.
+    /// Pass an embedded instance or an authenticated service connection.
+    /// Unlike [`Self::open_database`], this does not open a general read handle,
+    /// read application history, or run opportunistic verification. The engine
+    /// checks current Read (including live delegation) on every call.
+    ///
+    /// `None` means no complete observation: for example a missing Store,
+    /// unsettled verification, a concurrent change, or a work limit. It is
+    /// neither an empty Store nor permission to fall back to raw history.
+    /// At most 64 tips are returned; only the ID, advisory time and delta
+    /// presence cross the service. The engine still loads whole Entries for
+    /// the selected tips and for a bounded read of authority evidence.
+    pub async fn try_verified_store_tips(
+        &self,
+        instance: &Instance,
+        root_id: &ID,
+        store: &str,
+    ) -> Result<Option<Vec<VerifiedStoreTip>>> {
+        self.check_identity()?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(connection) = instance.remote_connection() {
+            return connection
+                .with_signer(self.key.signing_key().clone())
+                .try_verified_store_tips(
+                    root_id.clone(),
+                    self.key.identity().clone(),
+                    store.to_owned(),
+                )
+                .await;
+        }
+        StoreTipObservation::read(
+            instance,
+            &self.key.public_key(),
+            self.key.identity(),
+            root_id,
+            store,
+        )
+        .await
+    }
+
+    fn check_identity(&self) -> Result<()> {
+        if self.key.identity().hint().pubkey.as_ref() != Some(&self.key.public_key()) {
+            return Err(crate::auth::AuthError::InvalidAuthConfiguration {
+                reason: "Signer does not match the Auth identity public-key hint".to_owned(),
+            }
+            .into());
+        }
+        Ok(())
     }
 }

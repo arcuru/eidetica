@@ -13,6 +13,7 @@ use crate::{
         types::{DelegationStep, KeyHint, PermissionBounds, ResolvedAuth},
     },
     backend::{BackendError, BackendImpl, Reachability},
+    database::store_tips::StoreTipObservation,
 };
 
 /// Maximum number of steps in a single delegation path.
@@ -56,10 +57,11 @@ async fn missing_delegation_entries(
     Ok(missing)
 }
 
-enum AuthorityState<'a> {
+enum AuthorityState<'a, 'b> {
     ClaimedSnapshot(Option<&'a mut DerivedFloors>),
     CommittedPointers,
     CurrentAccepted,
+    CurrentIndexed(&'a mut StoreTipObservation<'b>),
 }
 
 /// Delegation resolver for handling complex delegation paths
@@ -133,6 +135,24 @@ impl DelegationResolver {
         .await
     }
 
+    /// Resolve live delegation using only bounded indexed evidence.
+    pub(crate) async fn resolve_indexed_delegation_path(
+        &mut self,
+        steps: &[DelegationStep],
+        final_hint: &KeyHint,
+        auth_settings: &AuthSettings,
+        observation: &mut StoreTipObservation<'_>,
+    ) -> Result<Vec<ResolvedAuth>> {
+        self.resolve_delegation_path_inner(
+            steps,
+            final_hint,
+            auth_settings,
+            observation.instance(),
+            AuthorityState::CurrentIndexed(observation),
+        )
+        .await
+    }
+
     /// Follow each delegation at the pointer recorded by the parent cut.
     /// Caller tips are not authority for an explicit State read.
     pub(crate) async fn resolve_committed_delegation_path(
@@ -180,7 +200,7 @@ impl DelegationResolver {
         final_hint: &KeyHint,
         auth_settings: &AuthSettings,
         instance: &Instance,
-        mut authority: AuthorityState<'_>,
+        mut authority: AuthorityState<'_, '_>,
     ) -> Result<Vec<ResolvedAuth>> {
         if steps.is_empty() {
             return Err(AuthError::EmptyDelegationPath.into());
@@ -234,6 +254,21 @@ impl DelegationResolver {
                 .into());
             }
             let floor = Snapshot::from(delegated_tree_ref.tree.tips.to_vec());
+            // Compose the same bounds in every resolution mode; they grant
+            // nothing until all hops have been validated.
+            let bounds = delegated_tree_ref.permission_bounds;
+            cumulative_bounds = Some(match cumulative_bounds {
+                Some(previous) => PermissionBounds {
+                    max: previous.max.min(bounds.max),
+                    min: previous.min.max(bounds.min),
+                },
+                None => bounds,
+            });
+            if let AuthorityState::CurrentIndexed(observation) = &mut authority {
+                current_auth_settings = observation.current_auth(&root_id, Some(&floor)).await?;
+                continue;
+            }
+
             // For live access, read the retained frontier directly so we never
             // start cross-tree verification or expose raw tips.
             let snapshot = match &authority {
@@ -242,6 +277,7 @@ impl DelegationResolver {
                 AuthorityState::CurrentAccepted => {
                     current_backend.verified_snapshot(&root_id).await?
                 }
+                AuthorityState::CurrentIndexed(_) => unreachable!(),
             };
             if snapshot.len() > MAX_DELEGATION_TIPS {
                 return Err(AuthError::DelegationTipsTooMany {
@@ -415,33 +451,6 @@ impl DelegationResolver {
                 }
                 Err(e) => return Err(e),
             };
-
-            // Accumulate permission bounds
-            cumulative_bounds = Some(match cumulative_bounds {
-                Some(existing_bounds) => {
-                    // Combine bounds by taking the minimum of max permissions
-                    let new_max = std::cmp::min(
-                        existing_bounds.max,
-                        delegated_tree_ref.permission_bounds.max,
-                    );
-                    let new_min = match (
-                        existing_bounds.min,
-                        delegated_tree_ref.permission_bounds.min,
-                    ) {
-                        (Some(existing_min), Some(new_min)) => {
-                            Some(std::cmp::max(existing_min, new_min))
-                        }
-                        (Some(existing_min), None) => Some(existing_min),
-                        (None, Some(new_min)) => Some(new_min),
-                        (None, None) => None,
-                    };
-                    PermissionBounds {
-                        max: new_max,
-                        min: new_min,
-                    }
-                }
-                None => delegated_tree_ref.permission_bounds.clone(),
-            });
         }
 
         // After traversing all steps, resolve the final hint in the last tree's auth settings
