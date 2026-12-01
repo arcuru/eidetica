@@ -1,6 +1,6 @@
 # Accounts and Account Sessions
 
-An **Account** is a private root database for a person, group, or application.
+An **Account** is a root database for a person, group, or application, usually private. Whether a peer can read it is a property of its Auth and what is shared, not of the `Account` type.
 Its stable identity is its database root ID, not its display name or an instance's login record UUID.
 `AccountSession::account()` returns the typed `Account`, and `Account::id()` returns that root ID.
 The backing database is encapsulated: `Account` does not re-export the `Database` API, and applications do not read or write its stores directly.
@@ -14,7 +14,9 @@ A person, group, or app can have an Account; it is not necessarily one account p
 
 **Identity** retains its separate meaning: a database declaring keys and delegation identity, potentially readable by other parties under its Auth policy.
 An Account and an Identity need not have a one-to-one relationship.
-Neither an organizational link nor Account membership adds a new Role or grants access to another database.
+Neither an organizational link nor Account membership grants access to another database by itself. The target must explicitly authorize the key or delegate authority.
+
+The model separates four relationships: a login unlocks local credentials; a reference locates a root; a grant authorizes a key on one database; and a delegation lets another database's members act within explicit bounds. Treating all four as one relationship would force every Account to have one Identity, make discovery double as authorization, or require replicating private keys. The separation keeps a scoped app and a personal Account independent and lets a person keep public personas separate. The cost is explicit key selection, proof acquisition and membership requests.
 
 The [explicit credential and signer API](../user_guide/account_credentials.md) supports caller-held keys and proof-only service connections without daemon login storage.
 Its [native local-record substrate](../internal/account_credentials.md) is separate from the Entry DAG.
@@ -25,7 +27,7 @@ The ordinary login/key/preference writers also use native local records; Account
 The native foundation is `Database::create` / `create_with_init` with explicit `_settings.auth` and a `PrivateKey` or `DatabaseKey` signer.
 It supports direct-only, delegation-only and mixed Auth without inserting an independent creator grant.
 An app with effective `Admin(20)` can initialize a root that preserves stronger owner authority, including a pre-existing Identity delegation bounded by `Admin(0)`.
-Genesis validates its actual signer against the initial Auth and complete locally Verified proof; subsequent entries use causal pre-write Auth and enforce priority protection of the owner.
+Genesis validates its actual signer against the initial Auth and complete locally Verified proof, including configured delegation pointers. Later writes use the causal pre-write Auth. The validator requires an Admin editing Auth to be at least as strong as both the old and new authority of each changed grant, including a removed grant or a changed delegation bound. Within Admin or Write, a lower number is stronger; a delegated signer is compared at its effective, clamped permission. `Admin(20)` cannot modify `Admin(0)` or narrow that owner delegation. Priority does not decide which concurrent settings change wins the CRDT merge.
 There is no automatic personal parent, new app principal or distinct ownership ACL.
 Identity creation remains separate and optional, and an organizational reference grants no authority.
 
@@ -34,7 +36,7 @@ The separate `NewAccount` convenience flow still creates its ordinary default ro
 Applications using explicit authority must supply every target's intended Auth rather than assume a reference conveys the owner's grants.
 Credential bundles and immutable acting handles remain separate from replicated authority.
 No live data, existing Auth, old history or local verification labels are migrated or deleted.
-See the [tested direct/delegation/mixed examples](../user_guide/authentication_guide.md#creating-with-explicit-authority) and [genesis invariants](authentication.md#explicit-genesis-authority).
+See the [tested direct/delegation/mixed examples](../user_guide/authentication_guide.md#creating-with-explicit-authority), [genesis invariants](authentication.md#explicit-genesis-authority), and [`priority_enforcement.rs`](https://github.com/arcuru/eidetica/blob/main/crates/lib/tests/it/auth/priority_enforcement.rs) for local and remote rejection coverage.
 
 ## Owned apps and other linked Accounts
 
@@ -48,6 +50,12 @@ Each downstream database has its own Auth. Direct grants target a key; another i
 
 Another installation uses its own key, an approved grant on the **same** app Account and local registration of that existing root. The registration API consumes an already authorized direct key; it does not create a new root, obtain approval, request Identity membership or configure background authority. The [second-installation walkthrough](../user_guide/linked_accounts.md#reuse-the-root-on-another-installation) composes ordinary ticket bootstrap with that registration and separately enrolls only the Identity it needs.
 
+### Delegation and revocation limits
+
+A delegation in Auth names an authority root, committed snapshot and permission bounds. At signing time the Entry names the actual path and the claimed snapshots. They must cover the committed pointers and inherited observations in the target Entry's ancestry. Verification follows the exact path and clamps the key's authority at each hop. It does not ask every peer for the newest head. Nested explicit proofs and automatic discovery are different: the ordinary bootstrap discovery path only looks one hop deep.
+
+Revoking a key on the Account or Identity changes authority on branches that observe the change. It does not invalidate old Entries or all siblings whose causal history never saw that reduction. Revoking one grant does not cancel a separate direct or delegated grant or the database's global permission. In particular, a revoked Identity member can still read its public history. See [causal snapshot validation](authentication.md#causal-snapshot-validation) and the [authority-reduction gap](verification.md#authority-reduction-revocation--the-known-gap).
+
 ### Independent personas
 
 An ordinary owned app deliberately exposes the owner Identity path to anyone with its Auth history. For a public persona that should not reveal the private organizer, create its own key and authority chain instead. Do not reuse organizer keys, delegate from a private parent, or put private root IDs in outward metadata. The organizing Account can link to the persona in one direction. Its controller can discover or unlink that reference, but cannot use it to sign as the persona or recover its keys.
@@ -58,18 +66,19 @@ This is separation of histories and proof dependencies, not anonymity. Readers o
 
 Fresh Account histories contain public Auth and portable application references, not private-key/unlock records or installation activation preferences.
 Native `login:<name>` and `account-state:<UUID>` records hold convenience credentials and local bookkeeping; `_users` retains instance-admin Auth only.
-All convenience logins use the authenticated `CredentialBundle` format: the Account locator and explicit keys are one payload under the established Account Argon2id/AES-GCM primitives.
+Persisted convenience logins and caller-sealed bundles use `CredentialBundle`: the Account locator and explicit keys are one authenticated payload under the Account Argon2id/AES-GCM primitives.
 Passwords are required string values; every string, including empty, uses the same encrypted format.
 Empty-string wrapping provides no meaningful confidentiality against a bundle holder.
-`AccountSession::from_credentials` consumes caller-unlocked credentials and an explicit Account key; `from_signer` accepts a signer plus Account locator and optional explicit Identity context.
-Both check Account Auth without a daemon login lookup and keep their own tracking/key hints in session memory.
-They do not enable daemon background synchronization or install a credential-store backend.
+`AccountSession::from_credentials` consumes caller-unlocked credentials and a selected Account key ID. For unwrapped keys, build `AccountSigner::new(account_id, key)`, optionally choose a path with `with_identity`, and pass the bound signer to `AccountSession::from_signer(&instance, signer)`.
+Both check Account Auth without a daemon login lookup and keep their tracking/key hints in session memory. An existing acting handle is not rebound by another selection. The [key management design](key_management.md) separates key lifetime, rewrap and revocation.
 
 No historical key deletion, compatibility import, live migration or deployment occurs here.
 Old histories can still contain credentials and must not be advertised as scrubbed.
-Trusted Unix-socket clients still unlock and sign in-process; the optional dashboard is the documented daemon-process exception.
+Trusted Unix-socket clients unlock and sign in-process, but the initial wrapped credential is available before proof of possession. The optional dashboard submits passwords to the daemon and keeps unlocked web sessions in that process. Encryption at rest does not make either interface a hostile-client sandbox. See the [service threat model](../internal/service.md#security-model).
 See [local record formats and lifetimes](../internal/account_credentials.md).
-The linked-account tests join one Account by ticket from two isolated instances with distinct local keys, then reopen the joined root through ordinary login. They explicitly fetch public Identity history and test that it grants neither membership nor automatic activation.
+The [`linked_accounts_tests`](https://github.com/arcuru/eidetica/blob/main/crates/lib/tests/it/account/linked_accounts_tests.rs) join one Account by ticket from two isolated instances with distinct local keys, then reopen the joined root through ordinary login. They explicitly fetch public Identity history and test that it grants neither membership nor automatic activation.
+
+Not supplied here: a pluggable client-owned store, dashboard extraction, unattended key enrollment/background authority, or recovery/export. Applications can already hold their own keys and sealed bundles. Identity-first cold acquisition and durable delegated login to a private Account are not substitutes for the documented direct-key ticket flow. There is no recovery of an independent persona just because the organizer still has its reference.
 
 ## Application-owned root references
 

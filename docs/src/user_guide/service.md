@@ -94,6 +94,11 @@ the daemon's web session memory; do not enable the dashboard if the daemon
 must never hold plaintext keys. Every web form POST requires an `Origin` that
 matches the request's `Host`; requests without one are rejected.
 
+Socket clients unlock locally instead. The daemon returns the named login's
+initial encrypted credential before checking the client's proof of possession.
+Only grant socket and backend access to trusted processes, even when each app
+has its own login. See the [service security model](../internal/service.md#security-model).
+
 A passwordless account uses the ordinary encrypted bundle with an empty-string password; this provides no meaningful confidentiality against a bundle holder. It can be logged into by **anyone who can reach the
 dashboard**: other local users, other hosts if the bind allows it, and web
 pages open in a local browser through DNS rebinding. Use passwords for any
@@ -348,7 +353,7 @@ instead of unwrapping.
 
 ## Limitations
 
-- **Sync management is server-side.** The daemon always loads persisted sync state, starts its Iroh listener, and keeps syncing without connected service clients. Use `--sync-ticket <TICKET>` for owner-side bootstrap and peer setup; the resulting relationships persist across restart. A connected client can't drive that lifecycle over the wire; `enable_sync()` on a remote Instance remains a no-op. To join a database from a ticket, a connected client calls `AccountSession::join`: the daemon performs the network exchange, while the client holds its private key and signs the access request. Success returns an opened database after recording the account's key mapping and sync preferences; pending approval requires an explicit retry. Pending and rejection create no new Account state. Failed or interrupted calls can leave committed effects; retry explicitly rather than assuming rollback. There is no automatic restart-safe completion, cancellation API, or device enrollment. Held/unreadable acquisition, automatic delegated-history acquisition and stronger authority recovery remain unsupported; see [current recovery limits](bootstrap.md#current-recovery-limits). Ongoing daemon replication needs device-key authorization or a global grant; account-key access alone does not supply private background authority. Account tracking changes made through the socket are reconciled by the daemon's Instance callbacks.
+- **Sync management is server-side.** The daemon always loads persisted sync state, starts its Iroh listener, and keeps syncing without connected service clients. Use `--sync-ticket <TICKET>` for owner-side bootstrap and peer setup; the resulting relationships persist across restart. A connected client can't drive that lifecycle over the wire; `enable_sync()` on a remote Instance remains a no-op. To join a database from a ticket, a connected client calls `AccountSession::join`: the daemon runs the exchange while the client holds its key and signs. See [ticket bootstrap and retry limits](bootstrap.md#current-recovery-limits) and the [manual second-installation walkthrough](linked_accounts.md#reuse-the-root-on-another-installation). Neither enrolls the daemon's device key. Ongoing replication needs device-key authorization or a global grant. Account tracking changes made through the socket are reconciled by the daemon's Instance callbacks.
 - **Unix-only.** The service module requires Unix domain sockets and is not available on Windows.
 - **Feature flag required.** The `service` feature must be enabled (included in the default `full` feature set).
 

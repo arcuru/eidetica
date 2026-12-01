@@ -1,11 +1,18 @@
 # Linked Accounts and app login
 
-An Account is an ordinary database for a person, group, or app. Use its root ID to identify it; its display name and the daemon's local login name can differ.
+An **Account** is a database for a person, group, or app. Identify it by its root ID, not by its display name or local login name. An **Instance** owns a local backend and, when enabled, its own sync engine. An embedded application opens the backend itself; a connected application uses `Instance::connect` to talk to the local daemon that owns it.
+
+An **AccountSession** is the unlocked handle you use on that installation. `session.account().id()` tells you which Account it opens. Signing uses keys held by the session or supplied by your application. An **Identity** is a different database that declares member keys; you can act through one when a target delegates to it, or use a direct key without any Identity. An Account can name many Identities or none.
+
+Use the same app Account root on every installation. Each installation generates its own keys and obtains its own grants. Its local login bundle contains the Account root ID and just the private keys configured for that login; syncing the Account does not sync the bundle. An encrypted daemon-held bundle is a convenience, not a requirement for [opening an Account with your own signer](account_credentials.md).
+
 Organize related Accounts with `set_reference("accounts", alias, root_id)` and find them with `reference("accounts", alias)`. The convention works at any depth, with no automatic traversal. The `identities` namespace names Identity roots; applications can use other namespaces for their data roots. An alias is nonempty and has no dots.
 
 Anyone who can read an Account can see its references. A reference does not grant access to its target, copy keys, or start synchronization. The target's Auth is what matters.
 
 ## Provision an owned app and log in
+
+On a new embedded backend, `Instance::create_backend` takes the first administrator's `NewAccount` and returns its unlocked session. Use `login_account` on subsequent opens. For a daemon, [initialize it and start it](service.md) first, then connect to its Unix socket and log in as that installation's administrator. `Instance::connect` does not create a new Account or log in by itself.
 
 Run setup once per app Account, as an Instance administrator with write access to the organizing Account. Pick an active administrator of the owner Identity with stronger priority than `Admin(20)` (a smaller number). Use `create_identity` if you need a new Identity, or pass an existing [`Identity`](identity_guide.md) handle. Choosing an existing Identity does not create another one or change its membership.
 
@@ -38,9 +45,9 @@ assert!(acting.open_database(&instance, person.account().id()).await.is_err());
 # }
 ```
 
-For a daemon, connect with `Instance::connect("unix:///path/to/eidetica.sock")` and use these same provisioning and login APIs. Give the app a **separate connection** and only its local login name and password. Do not log the app in over the person's connection: one connection has one current login. The app uses ordinary `login_account`; it does not need to save a bundle itself or hold a personal key. The daemon stores the encrypted login bundle, while unlock and signing happen in the client. Use distinct nonempty passwords; the local socket and backend files still require [trusted access](../internal/service.md#security-model).
+For a daemon, give the app a **separate connection** and only its local login name and password. Do not log the app in over the person's connection: one connection has one current login. The daemon stores the encrypted login bundle, while unlock and signing happen in the client. Use distinct nonempty passwords. Separate credentials limit what each key can do; still restrict access to the socket and backend files to trusted processes. See the [service security model](../internal/service.md#security-model).
 
-The app can administer its own Account subject to the existing priority rules. The stronger owner delegation protects owner administration, and the app key is not a member of the owner's Identity. The app Account does not point back to the personal Account. Ordinary login retains the existing best-effort daemon-device Read grant on the Account when permitted; it does not authorize background access to other databases.
+The app can administer its own Account subject to the [priority rules](../design/accounts.md#explicit-genesis-authority). The app key is not a member of the owner's Identity. The app Account does not point back to the personal Account. When permitted, ordinary login can add the existing best-effort Read grant for the installation's device key on this Account. It does not authorize background access to other roots.
 
 ## Create a group Account or use just a key
 
@@ -100,7 +107,7 @@ Reopen the **same Account root** on the new installation. Do not run `provision_
 
 ### 1. Share the existing root
 
-Enable sync on both installations and accept connections on the sharing peer, using a reachable [transport](synchronization_guide.md). An app can offer two share actions. Show the selected root alongside its display name so the sharer can confirm which database the recipient will request:
+Enable sync on both installations and accept connections on the sharing peer, using a reachable [transport](synchronization_guide.md). For connected clients, configure sync and the transport on the daemon, not on the client. An app can offer two share actions. Show the selected root alongside its display name so the sharer can confirm which database the recipient will request:
 
 | Action           | Rust call                                                                          | Scope of the request                                                                                                                                                                           |
 | ---------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -109,7 +116,7 @@ Enable sync on both installations and accept connections on the sharing peer, us
 
 Both return the same kind of database ticket. Send it and confirm the expected root over your onboarding channel. Sharing turns on the local sharing preference for that root, not every referenced root. A ticket locates a database and peer; it does not approve a key. If ticket creation fails after sharing was enabled, retry `ticket()` or explicitly stop sharing.
 
-If the Account history uses delegation (including genesis of an owned app Account), the joining installation needs the verified proof history, too. Provide those histories separately before retrying the Account transfer. In the example tests, the sharing installation gets a ticket for its public owner Identity with `identity.database().share_ticket()`. The receiving installation's sync host fetches it with `Sync::sync_with_ticket`. This obtains public proof data without installing a member key. A connected client does not have its own `Sync`; for this public prefetch, use the owning sync host. Do not import a private organizer's chain to stand in for an independent persona's proof.
+If the Account history uses delegation (including genesis of an owned app Account), the joining installation also needs the proof trees to verify that history. Acquire them separately, before joining. In the example tests, the sharing installation gets a ticket for its public owner Identity with `identity.database().share_ticket()`. The receiving installation's sync host fetches it with `Sync::sync_with_ticket`. This obtains public proof data without installing a member key. A connected client has no `Sync` of its own; the supported acquisition in this example runs on the sync host. Do not assume that an Account ticket or a connected `join` fetches these dependencies for you.
 
 ### 2. Request and approve Account access
 
@@ -161,7 +168,7 @@ Use `identity_id(name)` to read an Account reference and compare it with the Ide
 
 Fetch each application database explicitly. A target with only a direct grant for the first installation's key requires its own grant for the new key. A target that already delegates suitable permissions to this Account can accept the new member with verified Account proof, without editing the target's Auth. The tests fetch a target with public Read, then open it with the [explicit delegation](#data-roots-need-their-own-auth) to sign a write. Public Read is only the acquisition route; it does not confer Write. For private targets, arrange authorized acquisition and proof separately. This flow does not discover delegated access automatically on connected clients.
 
-The embedded and Unix-connected versions of this flow both run in [`linked_accounts_tests.rs`](https://github.com/arcuru/eidetica/blob/main/crates/lib/tests/it/account/linked_accounts_tests.rs). To run them against two temporary installations from the repository:
+The embedded and Unix-connected versions of this flow both run in [`linked_accounts_tests.rs`](https://github.com/arcuru/eidetica/blob/main/crates/lib/tests/it/account/linked_accounts_tests.rs). On Unix, run them from the repository; they create two temporary installations and use a loopback peer transport:
 
 ```bash
 nix develop -c nix run .#test-inmemory -- -E 'test(test_owned_app_embedded) | test(test_owned_app_service)'
@@ -171,6 +178,15 @@ nix develop -c nix run .#test-inmemory -- -E 'test(test_owned_app_embedded) | te
 
 Run first-time setup through one designated writer. An existing alias or login name is an error, not permission to replace it. After genesis, provisioning registers the local login and then writes the Account reference. These are separate writes, not one transaction. `Error::created_database_id()` reports a known committed root on later failure. When linking fails after registration, keep that root and login; after checking the alias, repair it with `set_reference`. For other errors or a lost connection, read back the login and link before retrying. If the generated app key is unavailable and no login was registered, an authorized owner can grant a fresh key on the **existing root**, then register it. Do not create a replacement simply because a lookup failed.
 
-Unlink with `remove_reference` to remove a name from the current Account view. Local forget (`untrack_database` or `forget_identity`) changes installation bookkeeping; the exact behavior depends on the operation. Neither removes the target or revokes keys. Revoke in the relevant database's Auth with a sufficiently strong key. This changes what later causally dependent writes can do; it does not erase old entries, override a public access floor, or instantly change every peer's view.
+## Unlink, forget, or revoke
+
+| What you want to change            | Operation                                                                                                                                                    | What stays in place                                                                            |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| A portable name                    | `remove_reference(namespace, name)`                                                                                                                          | Target database, its Auth and local tracking                                                   |
+| This login's tracked database list | `untrack_database(root)`                                                                                                                                     | Data and key mappings; other logins can still track the database                               |
+| This login's Identity selection    | `forget_identity(name)`                                                                                                                                      | Portable link, membership, database preferences and existing handles                           |
+| A key's grant                      | `revoke_auth_key` in a settings transaction on the target, or [`Identity::revoke_key`](identity_guide.md#change-or-revoke-membership) for an Identity member | Other direct or delegated grants, global access, already shared history and private-key copies |
+
+Use a sufficiently strong Admin key to revoke. Revoke the grants on the relevant roots; there is no single operation that removes a device everywhere. Revocation affects causally later authority checks, not old history or every peer instantaneously. Logging out is not revocation.
 
 For an independent public persona, use a separate Account, keys and proof chain rather than an owner delegation from your private Account. A private Account may reference that persona without changing its proofs or acquiring authority to sign for it. Public-only readers need not learn the private link, but readers of the organizing Account and an operator who sees both trees can correlate them. See the [privacy limits](../design/accounts.md#independent-personas) and [storage layout](../internal/account_credentials.md#linked-account-provisioning).
