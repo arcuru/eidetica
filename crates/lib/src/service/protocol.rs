@@ -39,6 +39,7 @@ use crate::account::AccountInfo;
 use crate::auth::crypto::PublicKey;
 use crate::auth::types::{Permission, SigKey};
 use crate::backend::{InstanceMetadata, RecordPage, RecordRange, StoreStateRequest};
+use crate::database::VerifiedStoreTip;
 use crate::entry::{Entry, ID};
 use crate::service::error::ServiceError;
 use crate::snapshot::Snapshot;
@@ -197,6 +198,8 @@ pub enum DatabaseOp {
     /// Indexed, fully verified Store tips. Returns `Ok` with no data if unavailable.
     /// Gate Read; never falls back to history to compute the Store tips.
     TryVerifiedStoreSnapshot { store: String },
+    /// Current-Read-gated observation with no historical fallback or Entry bodies.
+    TryVerifiedStoreTips { store: String },
 
     /// Lowest common ancestor + path to tip entries in a store DAG.
     /// Fused to one RPC so base and path resolve against a single server
@@ -256,6 +259,7 @@ impl DatabaseOp {
             | DatabaseOp::GetStoreEntries { .. }
             | DatabaseOp::GetStoreTipsUpToEntries { .. }
             | DatabaseOp::TryVerifiedStoreSnapshot { .. }
+            | DatabaseOp::TryVerifiedStoreTips { .. }
             | DatabaseOp::ComputeMergeState { .. }
             | DatabaseOp::GetEntry { .. }
             | DatabaseOp::VerifyEntrySignature { .. }
@@ -485,6 +489,8 @@ pub enum ServiceResponse {
     Entries(Vec<Entry>),
     /// Multiple IDs
     Ids(Snapshot),
+    /// Complete (bounded) metadata from one current verified Store frontier, if available.
+    VerifiedStoreTips(Option<Vec<VerifiedStoreTip>>),
     /// Success with no data
     Ok,
     /// The requested operation is not supported; no operation was performed.
@@ -598,6 +604,7 @@ const DATABASE_OP_VARIANTS: &[&str] = &[
     "GetStoreEntries",
     "GetStoreTipsUpToEntries",
     "TryVerifiedStoreSnapshot",
+    "TryVerifiedStoreTips",
     "ComputeMergeState",
     "GetEntry",
     "VerifyEntrySignature",
@@ -614,6 +621,7 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "Entry",
     "Entries",
     "Ids",
+    "VerifiedStoreTips",
     "Ok",
     "Unsupported",
     "EntrySignatureValid",

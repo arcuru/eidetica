@@ -33,10 +33,14 @@ use crate::{
     sync::DatabaseTicket,
 };
 
+pub(crate) mod store_tips;
+#[cfg(test)]
+mod store_tips_tests;
 #[cfg(test)]
 mod tests;
 mod validation;
 
+pub use store_tips::VerifiedStoreTip;
 use validation::ParentSettings;
 
 tokio::task_local! {

@@ -25,7 +25,7 @@ use crate::backend::{
     BackendError, CacheScope, StagingToken, StoreStateLifecycle, StoreStateRequest,
     VerificationStatus, private_cache::SIGNER_SCOPE_PREFIX,
 };
-use crate::database::Database;
+use crate::database::{Database, store_tips::StoreTipObservation};
 use crate::entry::ID;
 use crate::instance::{WriteCallback, WriteSource};
 use crate::service::error::ServiceError;
@@ -973,7 +973,10 @@ async fn dispatch_inner(
         // Require possession proof, then apply the operation's authorization.
         // Native login commands above are separate from both checks.
         ServiceRequest::AuthenticatedDb(inner) => {
-            let is_computed_state = matches!(inner.op, DatabaseOp::GetStoreState { .. });
+            let has_own_read_gate = matches!(
+                inner.op,
+                DatabaseOp::GetStoreState { .. } | DatabaseOp::TryVerifiedStoreTips { .. }
+            );
             let (login_pubkey, keyset_snapshot, session_user_uuid) = match state {
                 ConnectionState::Authenticated {
                     login_pubkey,
@@ -985,7 +988,7 @@ async fn dispatch_inner(
                     session_keyset.clone(),
                     login_id.clone(),
                 ),
-                _ if is_computed_state => return Err(StateError::Denied.into()),
+                _ if has_own_read_gate => return Err(StateError::Denied.into()),
                 _ => {
                     return Err(crate::Error::Auth(Box::new(
                         AuthError::InvalidAuthConfiguration {
@@ -1049,12 +1052,12 @@ async fn dispatch_inner(
                     .unwrap_or_else(|| login_pubkey.clone())
             } else {
                 match resolve_acting_pubkey(&identity, &login_pubkey, &keyset_snapshot) {
-                    Err(_) if is_computed_state => return Err(StateError::Denied.into()),
+                    Err(_) if has_own_read_gate => return Err(StateError::Denied.into()),
                     result => result?,
                 }
             };
 
-            // Signed submits and computed State apply their own gates. Watch
+            // Signed submits, computed State and tip observation have their own gates. Watch
             // cancellation drops a connection-, root- and identity-bound handle
             // without needing an active Read grant. Private cache staging and
             // indexed Store reads require Read, not create-flow passthrough.
@@ -1069,7 +1072,7 @@ async fn dispatch_inner(
                 )
                 .await?;
             } else if !is_submit
-                && !is_computed_state
+                && !has_own_read_gate
                 && !matches!(op, DatabaseOp::UnsubscribeWrites { .. })
             {
                 let require_existing = matches!(
@@ -1498,6 +1501,13 @@ async fn dispatch_database_op(
             let db = Database::open(instance, &root_id).await?;
             let tips = db.try_verified_store_snapshot(&store).await?;
             Ok(tips.map_or(ServiceResponse::Ok, ServiceResponse::Ids))
+        }
+
+        DatabaseOp::TryVerifiedStoreTips { store } => {
+            let tips =
+                StoreTipObservation::read(instance, acting_pubkey, identity, &root_id, &store)
+                    .await?;
+            Ok(ServiceResponse::VerifiedStoreTips(tips))
         }
 
         DatabaseOp::ComputeMergeState { store, entry_ids } => {
