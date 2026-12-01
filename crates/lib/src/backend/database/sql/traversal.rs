@@ -72,11 +72,11 @@ pub async fn store_snapshot(backend: &SqlxBackend, tree: &ID, store: &str) -> Re
     rows.into_iter().map(|(id,)| ID::parse(&id)).collect()
 }
 
-pub async fn try_verified_store_snapshot(
+pub async fn try_verified_store_boundary(
     backend: &SqlxBackend,
     tree: &ID,
     store: &str,
-) -> Result<Option<Snapshot>> {
+) -> Result<Option<(Snapshot, Snapshot)>> {
     // One statement snapshot covers both main frontiers and the named Store.
     // Separate reads could accept tips added while verification is behind.
     let rows: Vec<(i32, String)> = sqlx::query_as(
@@ -106,11 +106,10 @@ pub async fn try_verified_store_snapshot(
     if raw.is_empty() || raw != verified || store_tips.is_empty() {
         return Ok(None);
     }
-    Ok(Some(Snapshot::new(
-        store_tips
-            .into_iter()
-            .map(|id| ID::parse(&id))
-            .collect::<Result<_>>()?,
+    let parse = |id: String| ID::parse(&id);
+    Ok(Some((
+        Snapshot::new(verified.into_iter().map(parse).collect::<Result<_>>()?),
+        Snapshot::new(store_tips.into_iter().map(parse).collect::<Result<_>>()?),
     )))
 }
 

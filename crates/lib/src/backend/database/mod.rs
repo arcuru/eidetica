@@ -4,12 +4,14 @@
 
 mod in_memory;
 pub(crate) mod recency;
-mod sorting;
+pub(crate) mod sorting;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub mod sql;
 mod verification;
 
 pub use in_memory::InMemory;
+#[cfg(test)]
+pub(crate) use in_memory::ReadEvent;
 #[cfg(feature = "postgres")]
 pub use sql::Postgres;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]

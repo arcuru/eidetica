@@ -15,6 +15,7 @@ use crate::{
         validation::delegation::DelegationResolver,
     },
     crdt::{CRDT, Codec, Doc, doc::Value},
+    database::store_tips::StoreTipObservation,
 };
 
 /// Resolve live access for a pubkey + identity against current accepted auth settings.
@@ -40,7 +41,13 @@ pub async fn resolve_identity_permission(
     auth_settings: &AuthSettings,
     instance: Option<&crate::Instance>,
 ) -> Result<Permission> {
-    resolve_permission(pubkey, identity, auth_settings, instance, false).await
+    resolve_permission(
+        pubkey,
+        identity,
+        auth_settings,
+        Authority::Current(instance),
+    )
+    .await
 }
 
 /// Resolve Read authority as recorded at a validated database cut. Delegated
@@ -51,15 +58,41 @@ pub(crate) async fn resolve_snapshot_identity_permission(
     auth_settings: &AuthSettings,
     instance: &crate::Instance,
 ) -> Result<Permission> {
-    resolve_permission(pubkey, identity, auth_settings, Some(instance), true).await
+    resolve_permission(
+        pubkey,
+        identity,
+        auth_settings,
+        Authority::Committed(instance),
+    )
+    .await
+}
+
+pub(crate) async fn resolve_indexed_identity_permission(
+    pubkey: &PublicKey,
+    identity: &SigKey,
+    auth_settings: &AuthSettings,
+    observation: &mut StoreTipObservation<'_>,
+) -> Result<Permission> {
+    resolve_permission(
+        pubkey,
+        identity,
+        auth_settings,
+        Authority::Indexed(observation),
+    )
+    .await
+}
+
+enum Authority<'a, 'b> {
+    Current(Option<&'a crate::Instance>),
+    Committed(&'a crate::Instance),
+    Indexed(&'a mut StoreTipObservation<'b>),
 }
 
 async fn resolve_permission(
     pubkey: &PublicKey,
     identity: &SigKey,
     auth_settings: &AuthSettings,
-    instance: Option<&crate::Instance>,
-    use_committed_pointers: bool,
+    authority: Authority<'_, '_>,
 ) -> Result<Permission> {
     match identity {
         SigKey::Direct { hint } if hint.is_global() => {
@@ -120,24 +153,32 @@ async fn resolve_permission(
             })))
         }
         SigKey::Delegation { path, hint } => {
-            let instance = instance.ok_or_else(|| AuthError::DatabaseRequired {
-                operation: "live delegated access".to_string(),
-            })?;
             let mut resolver = DelegationResolver::new();
-            let resolution = if use_committed_pointers {
-                resolver
+            let legacy_error = |e| AuthError::InvalidAuthConfiguration {
+                reason: format!("Delegation resolution failed: {e}"),
+            };
+            let resolved_auths = match authority {
+                Authority::Committed(instance) => resolver
                     .resolve_committed_delegation_path(path, hint, auth_settings, instance)
                     .await
-            } else {
-                resolver
-                    .resolve_live_delegation_path(path, hint, auth_settings, instance)
+                    .map_err(legacy_error)?,
+                Authority::Current(instance) => resolver
+                    .resolve_live_delegation_path(
+                        path,
+                        hint,
+                        auth_settings,
+                        instance.ok_or_else(|| AuthError::DatabaseRequired {
+                            operation: "live delegated access".to_string(),
+                        })?,
+                    )
                     .await
+                    .map_err(legacy_error)?,
+                Authority::Indexed(observation) => {
+                    resolver
+                        .resolve_indexed_delegation_path(path, hint, auth_settings, observation)
+                        .await?
+                }
             };
-            let resolved_auths = resolution.map_err(|e| {
-                Error::Auth(Box::new(AuthError::InvalidAuthConfiguration {
-                    reason: format!("Delegation resolution failed: {e}"),
-                }))
-            })?;
 
             select_effective_permission(&resolved_auths, pubkey).ok_or_else(|| {
                 Error::Auth(Box::new(AuthError::SigningKeyMismatch {
