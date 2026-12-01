@@ -285,8 +285,12 @@
             # Rust formatting
             rustfmt.enable = true;
 
-            # Shell script formatting
-            shfmt.enable = true;
+            # Keep shell formatting consistent with the existing two-space style.
+            shfmt = {
+              enable = true;
+              indent_size = 2;
+              simplify = true;
+            };
 
             # Spell checking
             typos = {
