@@ -109,7 +109,7 @@ Identical completed Account settings and established routing are not written aga
 Newer preferences observed after the network wait are preserved, and legacy provisional mappings are not deleted on Pending or rejection.
 An error, dropped future or disconnected caller can leave a peer request, replicated entries, routing or a persisted local account record without its acknowledgement.
 Reconnect and retry explicitly; a failed call does not imply rollback.
-There is no cancellation API, automatic restart-safe completion, or device enrollment.
+There is no cancellation API or automatic restart-safe completion. For [manual enrollment of a new installation's Account key](linked_accounts.md#reuse-the-root-on-another-installation), compose this join with local login registration and request any needed Identity memberships separately.
 The client holds and signs with the user's private keys; the daemon owns networking, without a second client sync engine.
 Later daemon replication uses its device key, which needs its own authorization or a global grant.
 User-key access alone does not promise ongoing private background replication.
@@ -118,8 +118,8 @@ User-key access alone does not promise ongoing private background replication.
 
 Acquisition of an already-held database that the requesting key cannot read, including an orphan replica, remains refused.
 Join advertises empty tips and never sends local entries back, but this does not resolve native competing grant/revocation semantics.
-Missing delegated signing history leaves the affected entries Unverified and the transfer incomplete, not successful or terminally Failed.
-Native verification supports supplying and verifying the missing history before manually retrying on the same replica; `join` does not acquire that history automatically or bypass the held-tree Read gate.
+Ticket bootstrap attempts to fetch and verify the required [bounded delegated history](../internal/sync.md#delegated-database-dependencies) from the same peer. Embedded joins can use the requesting key for these pulls. For connected joins, the daemon uses its device key for the follow-up pulls, not the private key held by the socket client.
+If valid proof remains unavailable, affected entries stay Unverified and the transfer is incomplete. Acquire and verify the missing proof before retrying; this does not bypass the held-tree Read gate.
 Complete held/unreadable, orphan and second-user recovery remains unsupported.
 The basic API uses existing native authority semantics; it does not fix competing grant/revocation resolution or guarantee that stale grants cannot restore access after ingestion.
 See the [verification model](../design/verification.md) for those native limitations.

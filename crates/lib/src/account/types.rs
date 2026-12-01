@@ -35,7 +35,7 @@ impl AccountCredentials {
 
 /// Instance-local login registration stored outside all Entry DAGs.
 ///
-/// The Table UUID and `username` identify a login on this instance, not the
+/// The login UUID and `username` identify a login on this instance, not the
 /// Account itself. `account_id` identifies the ordinary private root database.
 /// Every login uses the authenticated CredentialBundle format, including empty passwords.
 /// This is not a portable export or recovery backup.
@@ -138,7 +138,7 @@ pub struct AccountKey {
     /// Last time this key was used (Unix timestamp)
     pub last_used: Option<i64>,
 
-    /// Whether this is the account's default key, which has admin access on the account's DB
+    /// Whether this is the login's default key. Its permission on the Account depends on Auth.
     /// Only one key should be marked as default at a time
     pub is_default: bool,
 

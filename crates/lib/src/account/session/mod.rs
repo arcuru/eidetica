@@ -1263,8 +1263,8 @@ impl AccountSession {
 
     /// Join a database from a ticket and open it.
     ///
-    /// Works the same on an embedded and a connected instance. An embedded
-    /// instance bootstraps through its own [`Sync`], which must be enabled.
+    /// An embedded instance bootstraps through its own [`Sync`], which must
+    /// be enabled.
     /// A connected instance asks the daemon to do it: the daemon chooses the
     /// route and owns the network exchange, while `key_id`'s private key
     /// stays in this process and signs only the peer-bound request proof. The
@@ -1290,10 +1290,12 @@ impl AccountSession {
     /// Dropping the future, disconnecting, or an error may leave peer requests,
     /// replicated entries, routing or a persisted local account record without its ack.
     /// Retry explicitly; nothing automatically resumes a join after restart.
-    /// Held/unreadable acquisition remains refused. Missing delegated history
-    /// stays Unverified until supplied and verified separately; this call does
-    /// not acquire it automatically. Native conflicting authority is unchanged,
-    /// so recovery from every interrupted transfer is not guaranteed.
+    /// Acquisition of a held database that the requesting key cannot read
+    /// remains refused. Bootstrap attempts to fetch and verify bounded
+    /// delegated history from the same peer, using the requesting key when
+    /// embedded and the daemon's device key when connected. If required proof
+    /// remains unavailable, the transfer is incomplete. This does not resolve
+    /// conflicting authority or guarantee recovery after interruption.
     /// Joining grants user-key access, not device enrollment. Later daemon
     /// replication uses its device key and needs separate authorization (or a
     /// global grant); this call does not promise ongoing private replication.
