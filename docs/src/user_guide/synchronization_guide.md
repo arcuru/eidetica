@@ -199,49 +199,39 @@ for (transport_name, addr) in addresses {
 
 Requests are automatically routed to the appropriate transport based on address type.
 
-## Declarative Sync API
+## Cold enrollment
 
-For persistent sync relationships:
+Registering a peer records a route and database relationship. It does not
+fetch the database or enable background sync. For a public-read database you
+have not pulled before, use a reachable peer, its device public key, and an
+address on an already configured transport:
 
 ```rust
-# extern crate eidetica;
-# extern crate tokio;
-# use eidetica::sync::{SyncPeerInfo, Address};
-# use eidetica::auth::PublicKey;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
-#
-# #[tokio::main]
-# async fn main() -> eidetica::Result<()> {
-# let backend = Box::new(Sqlite::in_memory().await?);
-# let (instance, _) = Instance::connect_or_create_backend(
-#     backend,
-#     eidetica::NewAccount::passwordless("admin"),
-# ).await?;
-# instance.enable_sync().await?;
-# let admin = instance.login_account("admin", "").await?;
-# admin.admin().await?.create_account(eidetica::NewAccount::passwordless("alice")).await?;
-# let mut user = instance.login_account("alice", "").await?;
-# let default_key = user.get_default_key()?;
-# let db = user.create_database(Doc::new(), &default_key).await?;
-# let tree_id = db.root_id().clone();
-# let sync = instance.sync().expect("Sync enabled");
-# let peer_pubkey = PublicKey::random();
-// Register a peer for automatic background sync
+# use eidetica::{AccountSession, Result, account::SyncSettings, auth::PublicKey, entry::ID};
+# use eidetica::sync::{Address, Sync, SyncPeerInfo};
+# async fn example(sync: &Sync, account: &mut AccountSession, peer_pubkey: PublicKey,
+#     tree_id: ID, address: Address) -> Result<()> {
 let handle = sync.register_sync_peer(SyncPeerInfo {
     peer_pubkey,
     tree_id,
-    addresses: vec![Address {
-        transport_type: "http".to_string(),
-        address: "http://peer.example.com:8080".to_string(),
-    }],
+    addresses: vec![address],
     auth: None,
-    display_name: Some("Peer Device".to_string()),
+    display_name: None,
 }).await?;
+
+// Fetch and verify the database before tracking it.
+sync.sync_tree_with_peer(handle.peer_pubkey(), handle.tree_id()).await?;
+let key = account.get_default_key()?;
+account.track_database(handle.tree_id().clone(), &key, SyncSettings::enabled()).await?;
 # Ok(())
 # }
 ```
 
-Background sync happens automatically. Check status with `handle.status()?`.
+Now the background engine can pull later changes. Check status with
+`handle.status().await?`; waiting for initial sync does not start a pull.
+For a private database, follow [the authenticated bootstrap flow](bootstrap.md).
+A foreground pull using an account key does not grant the device key access
+for background reconciliation.
 
 ## Sync Settings
 
@@ -267,7 +257,7 @@ Configure per-database sync behavior:
 # let key = user.get_default_key()?;
 # let db = user.create_database(Doc::new(), &key).await?;
 # let db_id = db.root_id().clone();
-// Track this database with sync on every commit + periodic sync every 60s
+// Track this database with sync on commit and a 60s reconciliation target
 user.track_database(
     db_id,
     &user.get_default_key()?,
@@ -301,10 +291,14 @@ See [Bootstrap Guide](bootstrap.md) for approval workflows.
 
 Once configured, the sync system handles:
 
-- **Immediate sync** on commit (if `sync_on_commit: true`)
-- **Periodic sync** at configured intervals
-- **Retry** with exponential backoff for failed sends
-- **Bidirectional transfer** in each sync operation
+- **Sync on commit** queues updates when `sync_on_commit` is enabled, with retries for failed sends.
+- **Automatic reconciliation** compares tips and pulls missing history from registered peers, even without new writes or reconnects. The receiver's pull repairs a missed final broadcast; the sender does not replay individual sends.
+
+The reconciliation interval applies to a database and each active peer it shares, not to every peer on the instance.
+The target defaults to 300 seconds and is clamped to 5–3,600 seconds before applying ±25% jitter.
+When one database wakes a peer, the round also covers that peer's other eligible databases.
+A database with no tracking settings, or with sync disabled by every local user, is excluded even when it shares that peer.
+Backoff and shared capacity can delay a round; the interval is not a delivery deadline.
 
 ## Troubleshooting
 

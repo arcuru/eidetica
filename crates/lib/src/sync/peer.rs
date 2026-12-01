@@ -96,42 +96,34 @@ impl Sync {
 
     // === Declarative Sync API ===
 
-    /// Register a peer for syncing (declarative API).
+    /// Register a route and database relationship for a peer.
     ///
-    /// This is the recommended way to set up syncing. It immediately registers
-    /// the peer and tree/peer relationship, then the background sync engine
-    /// handles the actual data synchronization.
-    ///
-    /// # Arguments
-    /// * `info` - Information about the peer and sync configuration
+    /// This does not fetch data, grant access, or opt a database into automatic
+    /// reconciliation. For a database not yet present locally, first pull it
+    /// explicitly, then track it in an account with sync enabled. The device's
+    /// key must be allowed to read the database for background pulls to work.
     ///
     /// # Returns
     /// A handle for tracking sync status and adding more address hints.
     ///
     /// # Example
     /// ```no_run
-    /// # use eidetica::*;
-    /// # use eidetica::sync::{SyncPeerInfo, Address, AuthParams};
-    /// # use eidetica::auth::PublicKey;
-    /// # async fn example(sync: sync::Sync, peer_pubkey: PublicKey, tree_id: entry::ID) -> Result<()> {
-    /// // Register peer for syncing
+    /// # use eidetica::{AccountSession, Result, account::SyncSettings, auth::PublicKey, entry::ID};
+    /// # use eidetica::sync::{Address, Sync, SyncPeerInfo};
+    /// # async fn example(sync: &Sync, account: &mut AccountSession, peer_pubkey: PublicKey,
+    /// #     tree_id: ID, address: Address) -> Result<()> {
+    /// // For a public-read database and a reachable peer on a configured transport:
     /// let handle = sync.register_sync_peer(SyncPeerInfo {
     ///     peer_pubkey,
     ///     tree_id,
-    ///     addresses: vec![Address {
-    ///         transport_type: "http".to_string(),
-    ///         address: "http://localhost:8080".to_string(),
-    ///     }],
+    ///     addresses: vec![address],
     ///     auth: None,
-    ///     display_name: Some("My Peer".to_string()),
+    ///     display_name: None,
     /// }).await?;
     ///
-    /// // Optionally wait for initial sync
-    /// handle.wait_for_initial_sync().await?;
-    ///
-    /// // Check status anytime
-    /// let status = handle.status().await?;
-    /// println!("Has local data: {}", status.has_local_data);
+    /// sync.sync_tree_with_peer(handle.peer_pubkey(), handle.tree_id()).await?;
+    /// let key = account.get_default_key()?;
+    /// account.track_database(handle.tree_id().clone(), &key, SyncSettings::enabled()).await?;
     /// # Ok(())
     /// # }
     /// ```

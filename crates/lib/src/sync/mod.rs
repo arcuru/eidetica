@@ -169,7 +169,8 @@ pub struct AuthParams {
 
 /// Information needed to register a peer for syncing.
 ///
-/// This is used with [`Sync::register_sync_peer()`] to declare sync intent.
+/// This is used with [`Sync::register_sync_peer()`] to record a route and
+/// database relationship, independently of the account's sync settings.
 #[derive(Debug, Clone)]
 pub struct SyncPeerInfo {
     /// The peer's public key
@@ -178,7 +179,7 @@ pub struct SyncPeerInfo {
     pub tree_id: ID,
     /// Initial address hints where the peer might be found
     pub addresses: Vec<Address>,
-    /// Optional authentication parameters for bootstrap
+    /// Optional bootstrap parameters; not applied by route registration.
     pub auth: Option<AuthParams>,
     /// Optional display name for the peer
     pub display_name: Option<String>,
@@ -209,8 +210,9 @@ impl SyncHandle {
 
     /// Block until initial sync completes (has local data).
     ///
-    /// This is a convenience method for backwards compatibility.
-    /// The sync happens in the background, this just polls until data arrives.
+    /// This only observes local data; it does not start a pull or enroll the
+    /// database in background sync. For a cold database see
+    /// [`Sync::register_sync_peer`] for the foreground pull and tracking sequence.
     pub async fn wait_for_initial_sync(&self) -> Result<()> {
         loop {
             let status = self.status().await?;
