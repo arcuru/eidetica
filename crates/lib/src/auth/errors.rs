@@ -40,6 +40,17 @@ pub enum AuthError {
         reason: String,
     },
 
+    /// The operating system could not supply signing-key randomness.
+    #[error("Failed to generate signing key: {reason}")]
+    KeyGenerationFailed {
+        /// The randomness provider's error.
+        reason: String,
+    },
+
+    /// Could not produce a signature with the selected key.
+    #[error("Signing failed")]
+    SigningFailed,
+
     /// No authentication configuration was found.
     #[error("No auth configuration found")]
     NoAuthConfiguration,

@@ -96,6 +96,35 @@ Call `seal()` and explicitly persist the result to save that addition; a failure
 It is **not key rotation or revocation**: old copies remain decryptable with their old password, and retained handles can still sign.
 Losing every usable key/bundle/password has no automatic recovery guarantee.
 
+### Choose a signing algorithm
+
+Ed25519 remains the default for new accounts, `add_private_key`, and `PrivateKey::generate`.
+To opt in to ML-DSA-44, generate a key explicitly and import it into the local encrypted bundle:
+
+```rust
+# use eidetica::{Instance, NewAccount, backend::database::InMemory};
+use eidetica::auth::crypto::{PrivateKey, SigningAlgorithm};
+# #[tokio::main]
+# async fn main() -> eidetica::Result<()> {
+# let (_instance, mut session) = Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("example")).await?;
+let key = PrivateKey::generate_with_algorithm(SigningAlgorithm::MlDsa44)?;
+let key_id = session.import_private_key(key, Some("ML-DSA writer")).await?;
+let signer = session.acting_as(&key_id, None)?;
+# assert_eq!(signer.key_id(), key_id);
+# Ok(())
+# }
+```
+
+Grant the new public key the needed permission in the database's Auth before opening an existing database with `signer.open_database`.
+Ed25519 and ML-DSA-44 keys can write to the same history; each Entry still has one signature.
+This choice does not change transport encryption or protect a database against forgery of its still-authorized Ed25519 keys.
+
+Upgrade every reader that needs the affected credentials or history before importing the key or publishing its grant, including service clients, servers and sync peers.
+Older readers can still handle existing Ed25519-only history, but cannot verify Entries that use ML-DSA-44 or unlock bundles containing the new key type.
+An older reader may still see an earlier prefix; that is not verification of the mixed history.
+Once used, switching back to an older binary does not make the mixed data readable there.
+Re-signing an Entry would change its ID and break descendant links.
+
 ## Full sessions without daemon login storage
 
 Use a caller-unlocked bundle when the application, rather than the daemon login directory, owns credential storage.

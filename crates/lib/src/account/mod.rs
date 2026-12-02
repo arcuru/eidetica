@@ -30,7 +30,7 @@
 //!
 //! # Key Management
 //!
-//! Keys are Ed25519 keypairs. Login bundles are encrypted at rest using the login's password
+//! Keys default to Ed25519. Login bundles are encrypted at rest using the login's password
 //! (Argon2id key derivation + AES-256-GCM). Decryption failure IS password verification —
 //! no separate password hash is stored. An empty password gives a bundle holder no
 //! meaningful confidentiality. Tracking can discover a SigKey mapping for a key; the

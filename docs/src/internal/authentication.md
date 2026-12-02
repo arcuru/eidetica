@@ -1,11 +1,23 @@
 # Authentication
 
-Ed25519 signatures and causal settings determine whether an entry is authorized.
+Entry signatures and causal settings determine whether an entry is authorized.
 The [authentication design](../design/authentication.md#delegated-database-references)
 is the canonical explanation of delegated floors, trust boundaries and examples.
 The [verification model](../design/verification.md) owns status and visibility;
 the [CLI guide](../user_guide/cli.md#db-reset-local-verification-offline-trust-reset)
 owns the offline reset and dependency-first recovery procedure.
+
+## Signing algorithms
+
+Ed25519 is the default. Applications can [opt in to ML-DSA-44](../user_guide/account_credentials.md#choose-a-signing-algorithm).
+The resolved, historically authorized public key selects the verifier. A malformed key, unsupported tag or invalid signature is not retried with another algorithm.
+Both algorithms sign the same canonical DAG-CBOR preimage: the Entry with only its signature removed, including the original signer hint.
+The v0 field layout is unchanged. `sig.sig` holds standard padded base64 of the raw signature.
+
+ML-DSA-44 uses pure FIPS 204 with an empty context and fresh OS randomness for signing.
+Its concrete public key is `ml-dsa-44:` followed by standard padded base64 of the 1312-byte FIPS public key.
+The tagged private encoding contains seed-only PKCS#8 DER, not a bare seed or an expanded private key.
+The raw signature is 2420 bytes. In a 602-byte Ed25519-signed example, switching the concrete signer to ML-DSA-44 added 1711 bytes to the hint and 3141 bytes to the encoded signature.
 
 ## Authentication States
 

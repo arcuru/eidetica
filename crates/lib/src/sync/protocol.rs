@@ -9,10 +9,7 @@ use super::peer_types::Address;
 use crate::{
     auth::{
         AuthError, Permission,
-        crypto::{
-            PrivateKey, PublicKey, create_challenge_response, generate_challenge,
-            verify_challenge_response,
-        },
+        crypto::{CHALLENGE_SIZE, PrivateKey, PublicKey, verify_challenge_response},
     },
     crdt::Doc,
     entry::{Entry, ID},
@@ -157,6 +154,9 @@ fn is_false(value: &bool) -> bool {
 
 impl SyncRequestAuth {
     /// Sign a request to `server_pubkey` for `tree_id` at `tips`.
+    ///
+    /// # Panics
+    /// Panics on signing failure. Use [`Self::try_sign`] to handle errors.
     pub fn sign(
         signing_key: &PrivateKey,
         server_pubkey: &PublicKey,
@@ -165,7 +165,27 @@ impl SyncRequestAuth {
         dependency_path: &[ID],
         timestamp_ms: u64,
     ) -> Self {
-        Self::sign_bounded(
+        Self::try_sign(
+            signing_key,
+            server_pubkey,
+            tree_id,
+            tips,
+            dependency_path,
+            timestamp_ms,
+        )
+        .expect("sync request signing failed")
+    }
+
+    /// Sign a request, returning an error if signing or nonce generation fails.
+    pub fn try_sign(
+        signing_key: &PrivateKey,
+        server_pubkey: &PublicKey,
+        tree_id: &ID,
+        tips: &Snapshot,
+        dependency_path: &[ID],
+        timestamp_ms: u64,
+    ) -> Result<Self, AuthError> {
+        Self::try_sign_bounded(
             signing_key,
             server_pubkey,
             tree_id,
@@ -177,6 +197,9 @@ impl SyncRequestAuth {
     }
 
     /// Sign a request including its immutable history bounds.
+    ///
+    /// # Panics
+    /// Panics on signing failure. Use [`Self::try_sign_bounded`] to handle errors.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_bounded(
         signing_key: &PrivateKey,
@@ -187,7 +210,30 @@ impl SyncRequestAuth {
         bounds: Option<&SyncBounds>,
         timestamp_ms: u64,
     ) -> Self {
-        Self::sign_request(
+        Self::try_sign_bounded(
+            signing_key,
+            server_pubkey,
+            tree_id,
+            tips,
+            dependency_path,
+            bounds,
+            timestamp_ms,
+        )
+        .expect("sync request signing failed")
+    }
+
+    /// Sign a bounded request, returning an error if signing or nonce generation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_sign_bounded(
+        signing_key: &PrivateKey,
+        server_pubkey: &PublicKey,
+        tree_id: &ID,
+        tips: &Snapshot,
+        dependency_path: &[ID],
+        bounds: Option<&SyncBounds>,
+        timestamp_ms: u64,
+    ) -> Result<Self, AuthError> {
+        Self::try_sign_request(
             signing_key,
             server_pubkey,
             tree_id,
@@ -201,15 +247,15 @@ impl SyncRequestAuth {
 
     /// `membership` binds explicit membership and its requested permission.
     /// Bootstrap membership has no dependency path or snapshot bounds.
-    pub(crate) fn sign_access(
+    pub(crate) fn try_sign_access(
         signing_key: &PrivateKey,
         server_pubkey: &PublicKey,
         tree_id: &ID,
         tips: &Snapshot,
         timestamp_ms: u64,
         membership: Option<Permission>,
-    ) -> Self {
-        Self::sign_request(
+    ) -> Result<Self, AuthError> {
+        Self::try_sign_request(
             signing_key,
             server_pubkey,
             tree_id,
@@ -222,7 +268,7 @@ impl SyncRequestAuth {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sign_request(
+    fn try_sign_request(
         signing_key: &PrivateKey,
         server_pubkey: &PublicKey,
         tree_id: &ID,
@@ -231,28 +277,26 @@ impl SyncRequestAuth {
         bounds: Option<&SyncBounds>,
         timestamp_ms: u64,
         membership: Option<Permission>,
-    ) -> Self {
-        let nonce = generate_challenge();
-        let signature = create_challenge_response(
-            Self::signing_bytes(
-                server_pubkey,
-                tree_id,
-                tips,
-                dependency_path,
-                bounds,
-                timestamp_ms,
-                &nonce,
-                membership,
-            ),
-            signing_key,
-        );
-        Self {
+    ) -> Result<Self, AuthError> {
+        let mut nonce = vec![0; CHALLENGE_SIZE];
+        getrandom::fill(&mut nonce).map_err(|_| AuthError::SigningFailed)?;
+        let signature = signing_key.try_sign(&Self::signing_bytes(
+            server_pubkey,
+            tree_id,
+            tips,
+            dependency_path,
+            bounds,
+            timestamp_ms,
+            &nonce,
+            membership,
+        ))?;
+        Ok(Self {
             key: signing_key.public_key(),
             timestamp_ms,
             nonce,
             signature,
             membership: membership.is_some(),
-        }
+        })
     }
 
     /// Verify the signature against the request it claims to cover.
@@ -398,7 +442,9 @@ mod request_auth_tests {
         let root = ID::from_bytes("identity");
         let tips = Snapshot::EMPTY;
         let permission = Permission::Write(5);
-        let proof = SyncRequestAuth::sign_access(&key, &peer, &root, &tips, 100, Some(permission));
+        let proof =
+            SyncRequestAuth::try_sign_access(&key, &peer, &root, &tips, 100, Some(permission))
+                .unwrap();
         let wire = serde_json::to_value(&proof).unwrap();
         let decoded: SyncRequestAuth = serde_json::from_value(wire).unwrap();
         assert!(decoded.requires_direct_key());

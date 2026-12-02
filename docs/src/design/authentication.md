@@ -135,7 +135,7 @@ This is future work, not a way to create unsigned databases through the current 
 
 1. **Causal Authorization**: Validate signed writes using the authorization available at the Entry's causal boundary
 2. **Distributed Consistency**: Authentication rules must merge deterministically across network partitions
-3. **Cryptographic Security**: All authentication based on Ed25519 public/private key cryptography
+3. **Cryptographic Security**: Signatures are verified using the algorithm of the resolved public key
 4. **Hierarchical Access Control**: Support admin, read/write, and read-only permission levels
 5. **Delegation**: Support snapshot-pinned delegation to other databases without granting admin privileges; sync acquires and locally verifies required dependencies
 6. **Auditability**: All authentication changes are tracked in the immutable DAG history
@@ -188,6 +188,7 @@ For a concrete settings Doc projection, see [Adding Users](../user_guide/authent
 An Entry stores its `AuthInfo` under `sig` in the serialized form. Its signature is the nested `sig` string, and `key` is a `SigKey`.
 `SigKey` uses Serde's external tags: `Direct` contains `hint`; `Delegation` contains `path` and `hint`.
 The signing identity selects a grant and a concrete verifying key, not the private key itself.
+The base64-encoded signature covers the canonical Entry with only the signature removed. See [signing algorithms](../internal/authentication.md#signing-algorithms) for encodings and verifier selection.
 See the [key lookup rules](#key-naming-and-aliasing) and the [serialized delegation example](../user_guide/authentication_guide.md#multi-level-delegation).
 
 ## Key Management
