@@ -598,7 +598,11 @@ async fn managed_parent_child_and_sibling_accounts_are_isolated() {
         .provision_owned_app("notes", &owner, NewAccount::passwordless("notes-local"))
         .await
         .unwrap();
-    crate::helpers::create_account(&instance, "sibling", "")
+    parent
+        .admin()
+        .await
+        .unwrap()
+        .provision_owned_app("sibling", &owner, NewAccount::passwordless("sibling"))
         .await
         .unwrap();
 
