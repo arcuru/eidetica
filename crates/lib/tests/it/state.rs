@@ -287,32 +287,76 @@ async fn snapshot_first_delegated_read_uses_the_committed_pointer() -> eidetica:
         })
         .await?;
     let granted_tips = delegated.snapshot().await?;
-    point_at(granted_tips.clone()).await?;
-    let granted = admin.capture(db.root_id(), ReadScope::Verified).await?;
     let identity = SigKey::Delegation {
         path: vec![DelegationStep {
             tree: delegated_root.clone(),
-            tips: granted_tips.into_tips(),
+            tips: granted_tips.clone().into_tips(),
         }],
         hint: KeyHint::from_pubkey(&pubkey),
     };
-    let key = DatabaseKey::with_identity(member, identity);
+    let key = DatabaseKey::with_identity(member, identity.clone());
     let reader = StateReader::new(&instance, &key);
-    // The live delegated frontier grants Read, despite no grant in the old pin.
-    assert!(
-        reader
-            .read_doc(&ungranted, "_index")
-            .await?
-            .value
-            .is_empty()
-    );
-    delegated
-        .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&pubkey).await })
-        .await?;
+    // Neither the live grant nor the caller's tip hint can stand in for adoption.
     assert!(matches!(
         reader.capture(db.root_id(), ReadScope::Verified).await,
         Err(Error::State(StateError::Denied))
     ));
+    assert!(matches!(
+        reader.read_doc(&ungranted, "_settings").await,
+        Err(Error::State(StateError::Denied))
+    ));
+
+    point_at(granted_tips.clone()).await?;
+    let granted = admin.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_eq!(
+        reader.capture(db.root_id(), ReadScope::Verified).await?,
+        granted
+    );
+    // The adopted current grant also permits a cut that predates the grant.
+    assert_eq!(
+        reader.read_doc(&ungranted, "_settings").await?.context,
+        ungranted
+    );
+
+    // Withhold verification evidence without removing the signed Settings bytes
+    // or the target's pointer. Previously authorized results must not be reused.
+    let backend = instance.backend().local_engine().unwrap();
+    let [grant_tip] = granted_tips.tips() else {
+        panic!("expected the single granting entry");
+    };
+    backend
+        .update_verification_status(grant_tip, VerificationStatus::Unverified)
+        .await?;
+    assert_eq!(
+        admin.capture(db.root_id(), ReadScope::Verified).await?,
+        granted
+    );
+    assert!(matches!(
+        reader.capture(db.root_id(), ReadScope::Verified).await,
+        Err(Error::State(StateError::Denied))
+    ));
+    assert!(matches!(
+        reader.read_doc(&granted, "_settings").await,
+        Err(Error::State(StateError::Denied))
+    ));
+    delegated.verify().await?;
+    assert_eq!(
+        reader.capture(db.root_id(), ReadScope::Verified).await?,
+        granted
+    );
+
+    delegated
+        .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&pubkey).await })
+        .await?;
+    // The target still adopts the granting Identity frontier, not the revoke.
+    assert_eq!(
+        reader.capture(db.root_id(), ReadScope::Verified).await?,
+        granted
+    );
+    assert_eq!(
+        reader.read_doc(&ungranted, "_settings").await?.context,
+        ungranted
+    );
 
     // A data commit does not advance the parent's identity pin.
     db.with_transaction(|tx| async move {
@@ -323,6 +367,10 @@ async fn snapshot_first_delegated_read_uses_the_committed_pointer() -> eidetica:
     })
     .await?;
     let before_advance = admin.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_eq!(
+        reader.capture(db.root_id(), ReadScope::Verified).await?,
+        before_advance
+    );
     assert_eq!(
         reader
             .read_doc(&before_advance, "data")
@@ -335,6 +383,10 @@ async fn snapshot_first_delegated_read_uses_the_committed_pointer() -> eidetica:
 
     point_at(delegated.snapshot().await?).await?;
     let advanced = admin.capture(db.root_id(), ReadScope::Verified).await?;
+    assert!(matches!(
+        reader.capture(db.root_id(), ReadScope::Verified).await,
+        Err(Error::State(StateError::Denied))
+    ));
     assert!(matches!(
         reader.read_doc(&advanced, "data").await,
         Err(Error::State(StateError::Denied))
@@ -350,6 +402,22 @@ async fn snapshot_first_delegated_read_uses_the_committed_pointer() -> eidetica:
         Err(Error::State(StateError::Denied))
     ));
     assert_eq!(reader.read_doc(&granted, "_index").await?.context, granted);
+
+    let impostor = DatabaseKey::with_identity(generate_keypair().0, identity);
+    assert!(matches!(
+        StateReader::new(&instance, &impostor)
+            .read_doc(&before_advance, "data")
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
+    let foreign = Database::create(&instance, admin_key.signing_key().clone(), Doc::new()).await?;
+    let foreign_cut = admin
+        .capture(foreign.root_id(), ReadScope::Verified)
+        .await?;
+    assert!(matches!(
+        reader.read_doc(&foreign_cut, "_settings").await,
+        Err(Error::State(StateError::Denied))
+    ));
     Ok(())
 }
 
