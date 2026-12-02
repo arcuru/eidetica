@@ -15,9 +15,11 @@ testing = []
 chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true }
 eidetica = { path = "../../crates/lib", features = ["service"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 eidetica = { path = "../../crates/lib", features = ["service", "sqlite", "testing"] }

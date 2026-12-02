@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    io::{self, Write},
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::Path,
 };
 
 use chrono::{DateTime, Utc};
@@ -13,8 +16,13 @@ use eidetica::{
     store::{Store, StoreError, Table},
     sync::DatabaseTicket,
 };
+use rustix::{
+    fs::{Mode, OFlags, open},
+    process::geteuid,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const DATABASE_NAME: &str = "shistory";
 /// Account reference namespace and name remembering the selected history root.
@@ -62,15 +70,25 @@ pub struct HistorySummary {
     pub machine_counts: Vec<(Uuid, String, usize)>,
 }
 
-pub async fn connect(username: &str) -> Result<(Instance, AccountSession)> {
-    connect_to(default_socket_url(), username).await
+pub async fn connect(
+    username: &str,
+    password_file: Option<&Path>,
+) -> Result<(Instance, AccountSession)> {
+    connect_and_login(&default_socket_url(), username, password_file).await
 }
 
 pub async fn connect_to(
     socket_url: impl AsRef<str>,
     username: &str,
 ) -> Result<(Instance, AccountSession)> {
-    let socket_url = socket_url.as_ref();
+    connect_and_login(socket_url.as_ref(), username, None).await
+}
+
+async fn connect_and_login(
+    socket_url: &str,
+    username: &str,
+    password_file: Option<&Path>,
+) -> Result<(Instance, AccountSession)> {
     let instance =
         Instance::connect(socket_url)
             .await
@@ -79,8 +97,82 @@ pub async fn connect_to(
                 operation: "connect".to_owned(),
                 reason: format!("Eidetica daemon at {socket_url} is unavailable: {error}"),
             })?;
-    let session = instance.login_account(username, "").await?;
+    let session = login_account(&instance, username, password_file).await?;
     Ok((instance, session))
+}
+
+/// Log in as the requested user. Only an unconfigured password file permits
+/// the legacy empty password.
+pub async fn login_account(
+    instance: &Instance,
+    username: &str,
+    password_file: Option<&Path>,
+) -> Result<AccountSession> {
+    let Some(path) = password_file else {
+        return instance.login_account(username, "").await;
+    };
+
+    // File I/O can stall even on a regular file. Don't block a Tokio worker or
+    // use its blocking pool, which the CLI runtime would join on timeout/exit.
+    let path = path.to_owned();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = send.send(read_password_file(&path));
+        })
+        .map_err(|_| configuration_error("cannot start password file reader".to_owned()))?;
+    let bytes = receive
+        .await
+        .map_err(|_| configuration_error("password file reader did not finish".to_owned()))??;
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let password = std::str::from_utf8(line)
+        .ok()
+        .filter(|line| !line.is_empty() && !line.contains(['\n', '\r', '\0']))
+        .ok_or_else(|| {
+            configuration_error("password file must contain one non-empty UTF-8 line".to_owned())
+        })?;
+
+    // Never render an underlying credential or daemon error in configured mode.
+    instance
+        .login_account(username, password)
+        .await
+        .map_err(|_| {
+            configuration_error("unable to log in with the configured password file".to_owned())
+        })
+}
+
+fn read_password_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    const MAX_SIZE: u64 = 4096;
+    let file = File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| configuration_error(format!("cannot open password file: {error}")))?,
+    );
+    // Check the opened descriptor before reading rather than trusting a stat of the path.
+    let metadata = file
+        .metadata()
+        .map_err(|error| configuration_error(format!("cannot inspect password file: {error}")))?;
+    if !metadata.is_file()
+        || metadata.uid() != geteuid().as_raw()
+        || !matches!(metadata.mode() & 0o7777, 0o400 | 0o600)
+    {
+        return Err(configuration_error(
+            "password file must be an owned regular file with mode 0400 or 0600".to_owned(),
+        ));
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_SIZE as usize + 1));
+    file.take(MAX_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| configuration_error(format!("cannot read password file: {error}")))?;
+    if bytes.len() as u64 > MAX_SIZE {
+        return Err(configuration_error(
+            "password file exceeds 4096 bytes".to_owned(),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Create the first history database, or join one from a ticket, then add a host.
