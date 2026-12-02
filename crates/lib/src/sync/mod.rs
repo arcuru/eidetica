@@ -352,13 +352,19 @@ impl Sync {
     /// # Returns
     /// A Sync instance loaded from the existing tree.
     pub async fn load(instance: Instance, sync_tree_root_id: &ID) -> Result<Self> {
+        let sync = Self::open(&instance, sync_tree_root_id).await?;
+        sync.initialize_account_settings().await?;
+        Ok(sync)
+    }
+
+    async fn open(instance: &Instance, sync_tree_root_id: &ID) -> Result<Self> {
         let device_key = instance.signing_key()?.clone();
 
-        let sync_tree = Database::open(&instance, sync_tree_root_id)
+        let sync_tree = Database::open(instance, sync_tree_root_id)
             .await?
             .with_key(device_key);
 
-        let sync = Self {
+        Ok(Self {
             background_tx: OnceLock::new(),
             instance: instance.downgrade(),
             sync_tree,
@@ -366,12 +372,7 @@ impl Sync {
             reconciliation: Arc::new(tokio::sync::Mutex::new(())),
             peer_state: Arc::new(PeerStates::default()),
             write_cursors: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        };
-
-        // Initialize combined settings for all tracked users
-        sync.initialize_account_settings().await?;
-
-        Ok(sync)
+        })
     }
 
     /// Get the root ID of the sync settings tree.

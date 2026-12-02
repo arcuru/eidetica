@@ -136,6 +136,8 @@ impl Sync {
     /// # }
     /// ```
     pub async fn register_sync_peer(&self, info: SyncPeerInfo) -> Result<SyncHandle> {
+        let engine = self.instance()?.require_local_engine()?;
+        super::utils::require_network_root(engine.as_ref(), &info.tree_id).await?;
         let txn = self.sync_tree.new_transaction().await?;
         let peer_mgr = PeerManager::new(&txn);
 

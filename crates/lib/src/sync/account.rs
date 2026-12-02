@@ -44,6 +44,24 @@ fn source_id(managed: bool, login: &str, account: &ID) -> String {
 }
 
 impl Sync {
+    /// Rebuild only derived Account activation in the private restore image.
+    /// No background engine or transport is started, and a failed rebuild
+    /// prevents the caller from returning any image.
+    pub(crate) async fn reconcile_account_restore(
+        instance: &crate::Instance,
+        sync_root: &ID,
+    ) -> Result<()> {
+        let sync = Self::open(instance, sync_root).await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        if AccountSyncManager::new(&tx)
+            .clear_derived_activation()
+            .await?
+        {
+            tx.commit().await?;
+        }
+        sync.reconcile_account_settings().await
+    }
+
     // === AccountSession Synchronization Methods ===
 
     /// Synchronize a user's preferences with the sync system.
@@ -355,6 +373,134 @@ mod tests {
                 .get_combined_settings(&target_id)
                 .await?
                 .is_some_and(|settings| settings.sync_enabled)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_restore_rebuilds_activation_without_starting_sync() -> Result<()> {
+        use crate::{Database, auth::crypto::PrivateKey, sync::SyncPeerInfo};
+        use zeroize::Zeroizing;
+
+        let (source, mut first) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("first"))
+                .await?;
+        first
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("second"))
+            .await?;
+        let mut second = source.login_account("second", "").await?;
+        let first_key = first.get_default_key()?;
+        let second_key = second.get_default_key()?;
+        let denied = first.create_database(Doc::new(), &first_key).await?;
+        let allowed = second.create_database(Doc::new(), &second_key).await?;
+        first
+            .track_database(denied.root_id(), &first_key, SyncSettings::enabled())
+            .await?;
+        second
+            .track_database(allowed.root_id(), &second_key, SyncSettings::enabled())
+            .await?;
+        source.enable_sync().await?;
+        let sync = source.sync().unwrap();
+        let sync_root = sync.sync_tree_root_id().clone();
+        let peer = PrivateKey::generate().public_key();
+        sync.register_sync_peer(SyncPeerInfo {
+            peer_pubkey: peer.clone(),
+            tree_id: allowed.root_id().clone(),
+            addresses: vec![],
+            auth: None,
+            display_name: Some("restore fixture".into()),
+        })
+        .await?;
+        sync.set_setting("fixture", "preserved").await?;
+
+        let tx = first.account().database().new_transaction().await?;
+        tx.get_settings()?.revoke_auth_key(&source.id()).await?;
+        tx.commit().await?;
+        // Both effective settings were really enabled in native storage,
+        // even though the device can no longer read the first Account.
+        let tx = sync.sync_tree().new_transaction().await?;
+        let manager = AccountSyncManager::new(&tx);
+        for (db, owner) in [(&denied, &first), (&allowed, &second)] {
+            assert_eq!(
+                manager.get_linked_accounts(db.root_id()).await?,
+                [owner.login_id()]
+            );
+            assert!(
+                manager
+                    .get_combined_settings(db.root_id())
+                    .await?
+                    .unwrap()
+                    .sync_enabled
+            );
+        }
+
+        let engine = source.require_local_engine()?;
+        let backend = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        let input = Zeroizing::new(serde_json::to_vec(backend)?);
+        let prepared = InMemory::prepare_managed_account_restore(&input, |_| {
+            Ok(Zeroizing::new(String::new()))
+        })
+        .await?;
+        assert!(*input == serde_json::to_vec(backend)?);
+        let restored =
+            Instance::open_backend(Box::new(serde_json::from_slice::<InMemory>(&prepared)?))
+                .await?;
+        assert!(restored.sync().is_none());
+        assert!(
+            local_state::read_managed_tracking(&restored, "", first.account().id())
+                .await
+                .is_err()
+        );
+
+        // Inspect the detached result without loading or starting Sync. A
+        // later startup must not be what cleans up the legacy activation.
+        let db = Database::open(&restored, &sync_root).await?;
+        let tx = db.new_transaction().await?;
+        let manager = AccountSyncManager::new(&tx);
+        assert!(
+            manager
+                .get_linked_accounts(denied.root_id())
+                .await?
+                .is_empty()
+        );
+        assert!(
+            !manager
+                .get_combined_settings(denied.root_id())
+                .await?
+                .is_some_and(|settings| settings.sync_enabled)
+        );
+        assert_eq!(
+            manager.get_linked_accounts(allowed.root_id()).await?,
+            [source_id(true, "", second.account().id())]
+        );
+        assert!(
+            manager
+                .get_combined_settings(allowed.root_id())
+                .await?
+                .unwrap()
+                .sync_enabled
+        );
+        for owner in [&first, &second] {
+            assert!(
+                manager
+                    .get_tracked_account_state(owner.login_id())
+                    .await?
+                    .is_none()
+            );
+        }
+        let peers = super::super::peer_manager::PeerManager::new(&tx);
+        assert_eq!(
+            peers.get_tree_peers(allowed.root_id()).await?,
+            [crate::sync::PeerId::from(peer)]
+        );
+        assert_eq!(
+            tx.get_store::<crate::store::DocStore>(super::super::SETTINGS_SUBTREE)
+                .await?
+                .get_string("fixture")
+                .await?,
+            "preserved"
         );
         Ok(())
     }

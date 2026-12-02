@@ -405,6 +405,14 @@ async fn retained_unix(managed: bool) {
     let target =
         retained_session_opens_later_reference(&mut creator, &observer, &extra, false).await;
     if managed {
+        // Exercise a separate write after the immediate-open and inventory
+        // barriers. Nothing on the observer socket can actively refresh this
+        // mapping: the existing DB watch is the only source of progress.
+        let passive = creator.create_database(Doc::new(), &extra).await.unwrap();
+        wait_for_passive_view(|| {
+            observer.find_key(passive.root_id()).ok().flatten().as_ref() == Some(&extra)
+        })
+        .await;
         let replacement = observer_client
             .login_account("mapping-owner", "")
             .await
@@ -415,6 +423,132 @@ async fn retained_unix(managed: bool) {
         );
         assert_eq!(replacement.find_key(&target).unwrap(), Some(extra));
     }
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[cfg(all(unix, feature = "service"))]
+async fn wait_for_passive_view(mut ready: impl FnMut() -> bool) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while !ready() {
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("the retained Unix session did not observe the write");
+}
+
+async fn managed_permission_fixture() -> (eidetica::Instance, eidetica::AccountSession) {
+    use eidetica::{
+        Instance, NewAccount,
+        auth::{AuthKey, Permission, crypto::PrivateKey},
+        backend::{BackendImpl, database::InMemory},
+    };
+
+    let backend = InMemory::new();
+    backend
+        .activate_managed_local_account_state()
+        .await
+        .unwrap();
+    let (instance, owner) =
+        Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner"))
+            .await
+            .unwrap();
+    let observer_key = PrivateKey::generate();
+    let tx = owner.account().database().new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_auth_key(
+            &observer_key.public_key(),
+            AuthKey::active(None, Permission::Admin(5)),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    owner
+        .admin()
+        .await
+        .unwrap()
+        .register_account_login(
+            owner.account().id(),
+            observer_key,
+            NewAccount::passwordless("observer"),
+        )
+        .await
+        .unwrap();
+    (instance, owner)
+}
+
+async fn revoke_mapping_authority(
+    owner: &eidetica::AccountSession,
+    observer: &mut eidetica::AccountSession,
+) -> (eidetica::Database, eidetica::auth::crypto::PublicKey) {
+    use eidetica::auth::SigKey;
+
+    let key = observer.get_default_key().unwrap();
+    let target = observer.create_database(Doc::new(), &key).await.unwrap();
+    assert_eq!(
+        observer.key_mapping(&key, target.root_id()).unwrap(),
+        Some(SigKey::from_pubkey(&key))
+    );
+    // Only the Account's authorization changes, not its working state or the
+    // app database's Auth. The author of the revoke retains its authority.
+    let tx = owner.account().database().new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .revoke_auth_key(&key)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (target, key)
+}
+
+async fn assert_mapping_authority_retired(
+    observer: &eidetica::AccountSession,
+    target: &eidetica::Database,
+    key: &eidetica::auth::crypto::PublicKey,
+) {
+    assert!(observer.open_database(target.root_id()).await.is_err());
+    assert!(observer.databases().await.is_err());
+    assert!(observer.find_key(target.root_id()).is_err());
+    assert!(observer.key_mapping(key, target.root_id()).is_err());
+    assert!(target.current_permission().await.unwrap().can_write());
+}
+
+#[tokio::test]
+async fn managed_embedded_mapping_view_retires_on_account_permission_change() {
+    let (instance, owner) = managed_permission_fixture().await;
+    let mut observer = instance.login_account("observer", "").await.unwrap();
+    let (target, key) = revoke_mapping_authority(&owner, &mut observer).await;
+    assert!(
+        observer.find_key(target.root_id()).is_err(),
+        "Account-only commit must retire the embedded view on return"
+    );
+    assert_mapping_authority_retired(&observer, &target, &key).await;
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn managed_unix_mapping_view_retires_on_account_permission_change() {
+    use eidetica::{Instance, service::ServiceServer};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (instance, owner) = managed_permission_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("permissions.sock");
+    let server = ServiceServer::bind(instance, &socket).await.unwrap();
+    let (shutdown, receiver) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(server.run(receiver));
+    let client = Instance::connect(format!("unix://{}", socket.display()))
+        .await
+        .unwrap();
+    let mut observer = client.login_account("observer", "").await.unwrap();
+    let (target, key) = revoke_mapping_authority(&owner, &mut observer).await;
+    wait_for_passive_view(|| observer.find_key(target.root_id()).is_err()).await;
+    assert_mapping_authority_retired(&observer, &target, &key).await;
     shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

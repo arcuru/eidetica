@@ -30,6 +30,33 @@ impl<'a> AccountSyncManager<'a> {
         Self { txn }
     }
 
+    /// Clear the derived activation before rebuilding it in a detached restore
+    /// image. Preserve the same signed tree, including peer/configuration stores
+    /// and history. A native image may contain links for former login UUIDs
+    /// that are no longer in the login directory.
+    pub(super) async fn clear_derived_activation(&self) -> Result<bool> {
+        use crate::crdt::{Codec, Doc};
+
+        let mut changed = false;
+        for name in [USER_TRACKING_SUBTREE, DATABASE_USERS_SUBTREE] {
+            let current = self
+                .txn
+                .get_store::<DocStore>(name)
+                .await?
+                .get_all()
+                .await?;
+            if current.keys().next().is_some() {
+                let mut delta = Doc::new();
+                for key in current.keys() {
+                    delta.remove_literal(key.clone());
+                }
+                self.txn.update_subtree(name, delta.encode()?).await?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Exact Account IDs for previously reconciled managed preference owners.
     pub(super) async fn managed_accounts(&self) -> Result<Vec<ID>> {
         let sources = self

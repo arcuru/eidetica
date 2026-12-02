@@ -56,9 +56,11 @@ Managed edits refuse nonempty extension `properties` rather than copying opaque 
 New target opens probe only the login's held keys at a newly captured verified cut; a stored direct mapping is different from an absent mapping.
 Target Auth still decides access, and an existing keyed handle is not rebound by a remap.
 A managed target handle retains its own signer, not a second login key; its separate sharing capability ends when the originating login goes away.
-Synchronous lookups use the session's public compatibility view; existing database watches refresh it, and `AccountSession::databases()` reads tracking and installs mappings from the same verified cut before returning.
+Synchronous lookups use the session's public compatibility view.
+Existing database watches refresh it when the working state or its Account authority changes; an observed read denial retires it.
+`AccountSession::databases()` reads tracking and installs mappings from the same verified cut before returning.
 On Unix, passive delivery may lag a writer's reply; direct opens do not wait for callbacks.
-Embedded managed writes refresh the affected internal views after releasing the tree lock; arbitrary application callbacks are not awaited.
+Embedded writes to either observed tree refresh the affected internal views after releasing the tree lock; arbitrary application callbacks are not awaited.
 
 An edit signs the verified parents at which its condition was evaluated.
 The owning engine compares those parents to the current verified and non-failed cuts and verifies the signed edit before inserting it.
@@ -82,7 +84,10 @@ A failed or interrupted preparation leaves the original backup authoritative.
 The result is a private installation backup containing the device secret and login envelopes, **not** a nonsecret Entry export.
 Keep the old backup; verify and select the complete replacement offline, with the original writer and peer sync stopped.
 Do not overwrite an active store or start two copies of one device identity.
-Reconcile derived activation from verified working state before enabling sync; after later writes, rollback requires a matched backup and an explicit decision about those writes.
+Preparation replaces derived login-UUID activation with verified Account-scoped settings without starting sync.
+If the device cannot read an Account's imported preferences, they do not activate sync.
+Peer configuration and the existing sync history stay intact.
+After later writes, rollback requires a matched backup and an explicit decision about those writes.
 There is no SQL dump converter, live promotion or automatic installation of a prepared image.
 
 ## Device signing key trial
@@ -137,8 +142,8 @@ Both bundles use the same wrapping key/salt and one password; they are not two d
 References remain ordinary Account Entries, never inputs to key import or activation.
 A fresh installation does not learn another installation's keys or activation choices by replicating AccountDB.
 
-All local edits reread and compare/exchange the observed native bytes.
-Mapping and preference edits are one atomic replacement, so concurrent sessions retain unrelated changes.
+On native (unmanaged) storage, local edits reread and compare/exchange the observed bytes.
+Mapping and preference edits there are one atomic replacement, so concurrent sessions retain unrelated changes.
 After a lost acknowledgement, mapping caches are refreshed from persisted local state before the original error is reported.
 
 Sessions sharing a login see each other's mappings without logging in again.

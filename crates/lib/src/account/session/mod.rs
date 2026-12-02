@@ -108,7 +108,7 @@ pub struct AccountSession {
     /// Public signer mappings as of the latest completed local-state read,
     /// serving the synchronous lookups. Async opens read current state first.
     mapping_view: std::sync::Arc<MappingView>,
-    mapping_watch: Option<crate::instance::WriteCallback>,
+    mapping_watches: Option<[crate::instance::WriteCallback; 2]>,
 }
 
 impl std::fmt::Debug for AccountSession {
@@ -161,7 +161,7 @@ impl AccountSession {
             caller_state: None,
             scope: Some(scope),
             mapping_view: MappingView::new(keys),
-            mapping_watch: None,
+            mapping_watches: None,
         }
     }
 
@@ -237,7 +237,7 @@ impl AccountSession {
             caller_state: Some(tokio::sync::Mutex::new(state)),
             scope: None,
             mapping_view: MappingView::new(keys),
-            mapping_watch: None,
+            mapping_watches: None,
         })
     }
 
@@ -251,7 +251,11 @@ impl AccountSession {
     pub(crate) async fn observe_local_state(&mut self) -> Result<()> {
         let scope = self.scope.as_ref().ok_or(AccountError::InvalidLocalState)?;
         if let Some(database) = scope.managed_database(&self.instance).await? {
-            self.mapping_watch = Some(self.mapping_view.observe(database, scope).await?);
+            self.mapping_watches = Some(
+                self.mapping_view
+                    .observe(database, self.account.database(), scope)
+                    .await?,
+            );
             // Register first, then baseline from the authorized handle. A
             // write in the startup gap cannot leave a quiet view stale.
             self.read_local_state().await?;
@@ -706,12 +710,27 @@ impl AccountSession {
         if let Some(scope) = &self.scope
             && let Some(database) = scope.managed_database(&self.instance).await?
         {
-            let mapping = Box::pin(super::local_db::WorkingSet::resolve_mapping(
-                &database, root, held,
-            ))
-            .await?;
-            scope.require_live(&self.instance)?;
-            return Ok(mapping);
+            for _ in 0..MAPPING_VIEW_ATTEMPTS {
+                let revision = self.mapping_view.revision();
+                let mapping = Box::pin(super::local_db::WorkingSet::resolve_mapping(
+                    &database,
+                    root,
+                    held.iter().cloned(),
+                ))
+                .await;
+                scope.require_live(&self.instance)?;
+                match mapping {
+                    Ok(mapping) => return Ok(mapping),
+                    // An async open can see a denial before the corresponding
+                    // watch frame arrives. Fence older fills and retire the
+                    // compatibility view, but never overwrite a newer sample.
+                    Err(error) if self.mapping_view.publish(revision, None) => {
+                        return Err(error);
+                    }
+                    Err(_) => continue,
+                }
+            }
+            return Err(AccountError::LocalStateContended.into());
         }
         let local = self.read_local_state().await?;
         Ok(held.into_iter().find_map(|key| {
@@ -827,9 +846,9 @@ impl AccountSession {
     /// Searches this account's keys to find one that can access the specified database.
     /// Considers the SigKey mappings from this session's latest completed
     /// local-state read. Async reads such as [`Self::databases`] and this
-    /// session's own edits refresh it; another session's later edit is not
-    /// visible here until such a read. [`Self::open_database`] reads current
-    /// state itself.
+    /// session's own edits refresh it. Managed storage also observes changes
+    /// to the working state and its Account authority; Unix delivery can lag.
+    /// [`Self::open_database`] reads current state without waiting for a watch.
     ///
     /// Returns the key_id of a suitable key, preferring keys with mappings for this database.
     ///

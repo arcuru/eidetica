@@ -170,6 +170,14 @@ impl InMemory {
                 return Err(held(&id, "signed working-state readback differs"));
             }
         }
+        if let Some(sync_root) = instance
+            .backend()
+            .get_instance_metadata()
+            .await?
+            .and_then(|metadata| metadata.sync_db)
+        {
+            crate::sync::Sync::reconcile_account_restore(&instance, &sync_root).await?;
+        }
         let engine = instance.require_local_engine()?;
         let backend = engine
             .as_any()

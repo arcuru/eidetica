@@ -45,13 +45,27 @@ impl MappingView {
     pub(super) async fn observe(
         self: &Arc<Self>,
         database: Database,
+        account: &Database,
         scope: &Arc<LocalScope>,
-    ) -> Result<WriteCallback> {
+    ) -> Result<[WriteCallback; 2]> {
         self.source
             .set((database.clone(), Arc::downgrade(scope)))
             .map_err(|_| invalid_state())?;
+        // A registered login uses a direct Account key. Its working rows and
+        // the current authority to read them can change on different trees.
+        let working = self.watch(&database).await?;
+        let authority = self.watch(account).await?;
+        let instance = database.instance()?;
+        if instance.backend().local_engine().is_some() {
+            instance.register_managed_account_view(database.root_id(), self);
+            instance.register_managed_account_view(account.root_id(), self);
+        }
+        Ok([working, authority])
+    }
+
+    async fn watch(self: &Arc<Self>, database: &Database) -> Result<WriteCallback> {
         let view = Arc::downgrade(self);
-        let callback = database
+        database
             .on_write(move |_, _| {
                 let view = view.clone();
                 async move {
@@ -61,12 +75,7 @@ impl MappingView {
                     Ok(())
                 }
             })
-            .await?;
-        let instance = database.instance()?;
-        if instance.backend().local_engine().is_some() {
-            instance.register_managed_account_view(database.root_id(), self);
-        }
-        Ok(callback)
+            .await
     }
 
     pub(super) fn with_keys<T>(

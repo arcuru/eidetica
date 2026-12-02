@@ -94,6 +94,19 @@ async fn local_account_genesis_excludes_the_tree_even_with_sharing_enabled() -> 
             sync.add_tree_sync(&recipient, db.root_id()).await.is_ok(),
             served
         );
+        assert_eq!(
+            sync.register_sync_peer(SyncPeerInfo {
+                peer_pubkey: recipient.clone(),
+                tree_id: db.root_id().clone(),
+                addresses: vec![],
+                auth: None,
+                display_name: None,
+            })
+            .await
+            .is_ok(),
+            served,
+            "declarative peer registration must enforce the same locality rule"
+        );
     }
 
     let tx = local.new_transaction().await?;
