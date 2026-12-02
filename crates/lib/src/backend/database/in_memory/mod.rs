@@ -86,7 +86,7 @@ pub(crate) struct InMemoryInner {
     /// Retained verified frontier per tree, maintained under this same lock.
     pub(crate) verified: HashMap<ID, VerifiedState>,
     pub(crate) non_failed: HashMap<ID, NonFailedState>,
-    /// Managed local Account state format, selected only while empty and
+    /// Managed local Account state format, never enabled in a populated live store,
     /// persisted as its own snapshot revision.
     pub(crate) managed_account_state: bool,
 }

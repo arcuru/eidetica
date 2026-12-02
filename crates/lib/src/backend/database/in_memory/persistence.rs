@@ -30,7 +30,7 @@ use crate::{
 const PERSISTENCE_VERSION: u8 = 4;
 
 /// Same layout as v4, but the snapshot holds managed local Account state.
-/// Only a store selected as managed while empty is ever written as v5; native
+/// Managed stores and separately prepared managed restore images write v5; native
 /// files are never promoted. Binaries limited to v4 refuse to load it.
 const MANAGED_PERSISTENCE_VERSION: u8 = 5;
 

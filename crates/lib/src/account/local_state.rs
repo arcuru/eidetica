@@ -5,6 +5,8 @@
 //! set lives in the Instance-local Account state database shared by every
 //! login of the exact Account on this Instance (see [`super::local_db`]).
 
+mod restore;
+
 use super::{AccountKey, AccountSigner, TrackedDatabase, local_db};
 use crate::{Database, ID, Instance, Result, backend::LocalAccountStateFormat};
 use serde::{Deserialize, Serialize};
@@ -445,7 +447,20 @@ fn compose(private: PrivateState, public: local_db::WorkingSet) -> LocalAccountS
     }
 }
 
-fn split(state: &LocalAccountState) -> (PrivateState, local_db::WorkingSet) {
+fn split(state: &LocalAccountState) -> Result<(PrivateState, local_db::WorkingSet)> {
+    // Extensible native properties have no shared-data classification.
+    // Refuse rather than copy opaque values into immutable history.
+    if state
+        .databases
+        .values()
+        .any(|row| !row.sync_settings.properties.is_empty())
+        || state
+            .identities
+            .values()
+            .any(|row| !row.sync_settings.properties.is_empty())
+    {
+        return Err(super::AccountError::UnclassifiedLocalProperties.into());
+    }
     let mut public = local_db::WorkingSet {
         databases: state.databases.clone(),
         identities: state.identities.clone(),
@@ -478,7 +493,7 @@ fn split(state: &LocalAccountState) -> (PrivateState, local_db::WorkingSet) {
         credentials: state.credentials.clone(),
         last_login: state.last_login,
     };
-    (private, public)
+    Ok((private, public))
 }
 
 pub(crate) async fn read(instance: &Instance, scope: &LocalScope) -> Result<LocalAccountState> {
@@ -546,7 +561,7 @@ pub(crate) async fn update(
         let public = local_db::WorkingSet::read_at(&database, &snapshot).await?;
         let mut state = compose(private.clone(), public.clone());
         edit(&mut state)?;
-        let (next_private, next_public) = split(&state);
+        let (next_private, next_public) = split(&state)?;
         let public_changed = next_public != public;
         // Commit private custody first. Never replay the edit closure after
         // that write succeeded: it can describe a non-repeatable key import.

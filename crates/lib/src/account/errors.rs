@@ -8,6 +8,15 @@ pub enum AccountError {
     #[error("Invalid installation-local account state")]
     InvalidLocalState,
 
+    #[error("Opaque sync properties cannot be stored in shared local Account state")]
+    UnclassifiedLocalProperties,
+
+    #[error("Offline restore held for Account {account_id}: {reason}")]
+    OfflineRestoreHeld {
+        account_id: ID,
+        reason: &'static str,
+    },
+
     #[error(
         "Native per-login Account state is unavailable on storage using managed local Account state"
     )]

@@ -52,6 +52,7 @@ The connected service exposes only the proved login's format and locator, or an 
 It does not send a mapping snapshot or subscription over a separate Account metadata protocol.
 
 The working set stores public key descriptions, `(target, key)` signer choices, tracked databases and Identity activation as typed rows.
+Managed edits refuse nonempty extension `properties` rather than copying opaque native values into immutable shared history.
 New target opens probe only the login's held keys at a newly captured verified cut; a stored direct mapping is different from an absent mapping.
 Target Auth still decides access, and an existing keyed handle is not rebound by a remap.
 A managed target handle retains its own signer, not a second login key; its separate sharing capability ends when the originating login goes away.
@@ -70,9 +71,19 @@ Opening an existing native primary retains its native version and per-login auth
 No live conversion or automatic downgrade is provided.
 A protected restoration of the same installation must keep the device identity, exact locators, verified state and proof dependencies, and each separate native login bundle together, offline and outside peer sync.
 Portable Account history alone neither reconstructs local preferences nor unlocks a login.
-An explicit nonsecret import from native storage belongs on a fresh offline destination: identical rows can be deduplicated and disjoint rows combined; any conflict holds the entire exact Account.
-Credentials must never merge or be copied through a Store.
-No native-to-managed import tool is included here.
+`InMemory::prepare_managed_account_restore` prepares a separate managed JSON image from a trusted, protected native JSON backup (revision 3 or 4).
+It takes immutable bytes, not an Instance, service URL, SQL pool or destination path.
+Each active alias unlocks its own frozen directory anchor and current bundle; the login UUID, directory bytes, encrypted envelope and timestamp stay private to that alias.
+The restore groups public rows by exact Account, deduplicates identical rows and retains disjoint rows, including mappings for different keys to one target.
+A disagreement on the same row, an unclassified property, a disabled or unavailable alias, an orphan native record or missing Account admin stops preparation.
+Nothing from a held Account is published: the format version covers the whole image, so no output is returned until all Accounts have verified their signed rows.
+A failed or interrupted preparation leaves the original backup authoritative.
+
+The result is a private installation backup containing the device secret and login envelopes, **not** a nonsecret Entry export.
+Keep the old backup; verify and select the complete replacement offline, with the original writer and peer sync stopped.
+Do not overwrite an active store or start two copies of one device identity.
+Reconcile derived activation from verified working state before enabling sync; after later writes, rollback requires a matched backup and an explicit decision about those writes.
+There is no SQL dump converter, live promotion or automatic installation of a prepared image.
 
 ## Device signing key trial
 

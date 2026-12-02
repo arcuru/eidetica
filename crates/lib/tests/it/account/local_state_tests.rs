@@ -272,11 +272,14 @@ async fn retained_session_opens_later_reference(
         "the ordinary catalog already sees the target"
     );
     // No refresh, callback drain, retry, or re-login before the open.
-    let opened = observer
-        .open_reference("app", "later")
-        .await
-        .expect("a retained session must open a newly mapped target")
-        .unwrap();
+    let opened = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        observer.open_reference("app", "later"),
+    )
+    .await
+    .expect("retained open stalled")
+    .expect("a retained session must open a newly mapped target")
+    .unwrap();
     let tx = opened.new_transaction().await.unwrap();
     tx.get_store::<DocStore>("data")
         .await
@@ -379,47 +382,41 @@ async fn managed_retained_unix_session_opens_later_reference() {
 #[cfg(all(unix, feature = "service"))]
 async fn retained_unix(managed: bool) {
     use eidetica::{Instance, service::ServiceServer};
-    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use std::os::unix::fs::PermissionsExt;
 
-    // Fixture creation exercises the selected SQL primary and can outlast
-    // the wire deadline under matrix load. Bound the Unix operations themselves.
     let (owner, _, extra) = user_with_key(managed, "mapping-owner").await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let socket = directory.path().join("state.sock");
-        let server = ServiceServer::bind(owner, &socket).await.unwrap();
-        let (shutdown, receiver) = tokio::sync::watch::channel(());
-        let task = tokio::spawn(server.run(receiver));
-        let url = format!("unix://{}", socket.display());
-        let creator_client = Instance::connect(&url).await.unwrap();
-        let observer_client = Instance::connect(&url).await.unwrap();
-        let mut creator = creator_client
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = directory.path().join("state.sock");
+    let server = ServiceServer::bind(owner, &socket).await.unwrap();
+    let (shutdown, receiver) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(server.run(receiver));
+    let url = format!("unix://{}", socket.display());
+    let creator_client = Instance::connect(&url).await.unwrap();
+    let observer_client = Instance::connect(&url).await.unwrap();
+    let mut creator = creator_client
+        .login_account("mapping-owner", "")
+        .await
+        .unwrap();
+    let observer = observer_client
+        .login_account("mapping-owner", "")
+        .await
+        .unwrap();
+    let target =
+        retained_session_opens_later_reference(&mut creator, &observer, &extra, false).await;
+    if managed {
+        let replacement = observer_client
             .login_account("mapping-owner", "")
             .await
             .unwrap();
-        let observer = observer_client
-            .login_account("mapping-owner", "")
-            .await
-            .unwrap();
-        let target =
-            retained_session_opens_later_reference(&mut creator, &observer, &extra, false).await;
-        if managed {
-            let replacement = observer_client
-                .login_account("mapping-owner", "")
-                .await
-                .unwrap();
-            assert!(
-                observer.find_key(&target).is_err(),
-                "a prior proof's view must be retired"
-            );
-            assert_eq!(replacement.find_key(&target).unwrap(), Some(extra));
-        }
-        shutdown.send(()).unwrap();
-        task.await.unwrap().unwrap();
-    })
-    .await
-    .expect("Unix stale-open regression stalled");
+        assert!(
+            observer.find_key(&target).is_err(),
+            "a prior proof's view must be retired"
+        );
+        assert_eq!(replacement.find_key(&target).unwrap(), Some(extra));
+    }
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 /// Every Entry of every root on `instance`, as raw subtree and metadata bytes.
@@ -639,4 +636,169 @@ async fn managed_parent_child_and_sibling_accounts_are_isolated() {
     ] {
         assert_eq!(session.find_key(foreign).unwrap(), None);
     }
+}
+
+#[tokio::test]
+async fn offline_restore_combines_only_compatible_rows_and_preserves_alias_custody() {
+    use eidetica::{
+        FixedClock, Instance, NewAccount,
+        account::{AccountError, SyncSettings},
+        backend::database::InMemory,
+    };
+    use zeroize::Zeroizing;
+
+    let clock = std::sync::Arc::new(FixedClock::default());
+    let _hold = clock.hold(); // Identical descriptions of the common key in both native rows.
+    let (source, mut first) = Instance::create_backend_with_clock(
+        Box::new(InMemory::new()),
+        clock.clone(),
+        NewAccount::with_password("first", "first-fixture"),
+    )
+    .await
+    .unwrap();
+    let common = first.get_default_key().unwrap();
+    first
+        .admin()
+        .await
+        .unwrap()
+        .register_account_login(
+            first.account().id(),
+            first.get_signing_key(&common).unwrap(),
+            NewAccount::with_password("second", "second-fixture"),
+        )
+        .await
+        .unwrap();
+    let mut second = source
+        .login_account("second", "second-fixture")
+        .await
+        .unwrap();
+    let extra = first.add_private_key(Some("first only")).await.unwrap();
+    let private_target = first.create_database(Doc::new(), &extra).await.unwrap();
+    let shared = second.create_database(Doc::new(), &common).await.unwrap();
+    let settings = second
+        .tracked_database(shared.root_id())
+        .await
+        .unwrap()
+        .unwrap()
+        .sync_settings;
+    first
+        .track_database(shared.root_id(), &common, settings.clone())
+        .await
+        .unwrap();
+    let engine = source.backend().local_engine().unwrap();
+    let image = || serde_json::to_vec(engine.as_any().downcast_ref::<InMemory>().unwrap()).unwrap();
+    let native = image();
+    let passwords = |name: &str| Ok(Zeroizing::new(format!("{name}-fixture")));
+    assert!(
+        InMemory::prepare_managed_account_restore(&native, |_| Ok(Zeroizing::new(
+            "wrong".to_string()
+        )))
+        .await
+        .is_err()
+    );
+    let prepared = InMemory::prepare_managed_account_restore(&native, passwords)
+        .await
+        .unwrap();
+    let restored = Instance::open_backend(Box::new(
+        serde_json::from_slice::<InMemory>(&prepared).unwrap(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(restored.id(), source.id());
+    let imported = restored.backend().local_engine().unwrap();
+    let history = all_entry_bytes(&restored).await;
+    assert!(contains(&history, &private_target.root_id().to_string()));
+    for login in [&first, &second] {
+        let directory = format!("login:{}", login.username());
+        assert!(
+            engine.local_account_record(&directory).await.unwrap()
+                == imported.local_account_record(&directory).await.unwrap()
+        );
+        let old = format!("account-state:{}", login.login_id());
+        let new = format!("account-credentials:{}", login.login_id());
+        assert!(imported.local_account_record(&old).await.unwrap().is_none());
+        let original: serde_json::Value =
+            serde_json::from_slice(&engine.local_account_record(&old).await.unwrap().unwrap())
+                .unwrap();
+        let private: serde_json::Value =
+            serde_json::from_slice(&imported.local_account_record(&new).await.unwrap().unwrap())
+                .unwrap();
+        assert!(
+            original["credentials"] == private["credentials"]
+                && original["last_login"] == private["last_login"]
+        );
+        let bundle = &private["credentials"]["bundle"];
+        assert!(!contains(&history, bundle["salt"].as_str().unwrap()));
+        for field in ["ciphertext", "nonce"] {
+            let bytes: Vec<u8> = serde_json::from_value(bundle[field].clone()).unwrap();
+            assert!(!contains_bytes(&history, &bytes));
+            assert!(!contains(&history, &bundle[field].to_string()));
+        }
+    }
+    let restored_first = restored
+        .login_account("first", "first-fixture")
+        .await
+        .unwrap();
+    let restored_second = restored
+        .login_account("second", "second-fixture")
+        .await
+        .unwrap();
+    assert_eq!(
+        restored_first.list_keys().unwrap(),
+        first.list_keys().unwrap()
+    );
+    assert_eq!(restored_second.list_keys().unwrap(), vec![common.clone()]);
+    assert_eq!(
+        restored_first
+            .open_database(private_target.root_id())
+            .await
+            .unwrap()
+            .root_id(),
+        private_target.root_id()
+    );
+    assert!(
+        restored_second
+            .tracked_database(private_target.root_id())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        restored_second
+            .open_database(private_target.root_id())
+            .await
+            .is_err()
+    );
+    assert!(
+        restored_second
+            .open_database(shared.root_id())
+            .await
+            .is_ok()
+    );
+
+    // Source remains native. Change exactly one preference on one alias.
+    // Do not pick a winner, union flags, or return a partly converted image.
+    first
+        .track_database(
+            shared.root_id(),
+            &common,
+            SyncSettings {
+                sync_enabled: !settings.sync_enabled,
+                ..settings
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(InMemory::prepare_managed_account_restore(&image(), passwords).await,
+        Err(eidetica::Error::Account(error)) if matches!(*error, AccountError::OfflineRestoreHeld { ref account_id, reason: "conflicting working-state rows" } if account_id == first.account().id()))
+    );
+    assert!(
+        source
+            .login_account("second", "second-fixture")
+            .await
+            .unwrap()
+            .get_signing_key(&extra)
+            .is_err()
+    );
 }

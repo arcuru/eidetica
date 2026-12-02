@@ -423,6 +423,7 @@ Managed local Account state is selected with
 storage: no Entries, Instance metadata or secrets, or local account records.
 Any populated store is refused and keeps its native format; no migration or
 save promotes a native store, and a managed store never saves as native.
+Preparing a [separate managed JSON restore image](../internal/account_credentials.md#native-compatibility-and-offline-boundary) does not change the source image.
 Binaries that support only SQL `5`/InMemory `4` refuse managed stores at open.
 On managed storage, native per-login `account-state:` records are neither read
 nor written, embedded or through the service, so a missing record is never
