@@ -30,6 +30,21 @@ impl<'a> AccountSyncManager<'a> {
         Self { txn }
     }
 
+    /// Exact Account IDs for previously reconciled managed preference owners.
+    pub(super) async fn managed_accounts(&self) -> Result<Vec<ID>> {
+        let sources = self
+            .txn
+            .get_store::<DocStore>(USER_TRACKING_SUBTREE)
+            .await?
+            .get_all()
+            .await?;
+        sources
+            .keys()
+            .filter_map(|key| key.strip_prefix("account:"))
+            .map(ID::parse)
+            .collect()
+    }
+
     /// Track a user's preferences database for sync monitoring.
     ///
     /// This establishes the connection between the user and their preferences database

@@ -19,6 +19,28 @@ pub enum AccountError {
     #[error("Local Account state kept changing during a read; retry")]
     LocalStateContended,
 
+    #[error("Local Account state is unavailable: {reason}")]
+    LocalStateUnavailable { reason: String },
+
+    #[error(
+        "Private Account state persisted, but the working-state update did not complete: {source}"
+    )]
+    LocalStatePartiallyUpdated { source: Box<crate::Error> },
+
+    #[error("Key {key_id} is held, but its working-state update did not complete: {source}")]
+    KeyMetadataIncomplete {
+        key_id: String,
+        source: Box<crate::Error>,
+    },
+
+    #[error(
+        "Local Account state Entry {entry_id} committed, but sync reconciliation failed: {source}"
+    )]
+    LocalStateSyncPending {
+        entry_id: ID,
+        source: Box<crate::Error>,
+    },
+
     #[error("Account not found: {username}")]
     AccountNotFound { username: String },
 

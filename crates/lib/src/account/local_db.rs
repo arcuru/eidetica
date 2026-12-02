@@ -5,13 +5,6 @@
 //! keyed by the authenticated Account ID, never through a row in the database it
 //! locates, and never by display name or login. The genesis carries the reserved
 //! marker that excludes the tree from network sync from its first Entry.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "registered sessions adopt the local Account state database in a following change"
-    )
-)]
 
 use std::collections::BTreeMap;
 
@@ -19,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AccountError, AccountSigner};
 use crate::{
-    Database, ID, Instance, Result,
+    Database, Entry, ID, Instance, Result, Snapshot,
     auth::{
         AuthSettings,
         types::{
@@ -27,7 +20,7 @@ use crate::{
         },
     },
     backend::LocalAccountStateFormat,
-    constants::{LOCAL_ACCOUNT_STATE, SETTINGS},
+    constants::{INDEX, LOCAL_ACCOUNT_STATE, ROOT, SETTINGS},
     crdt::Doc,
     database::DatabaseKey,
     store::Table,
@@ -93,16 +86,25 @@ pub(crate) async fn open_or_provision(
     instance: &Instance,
     signer: &AccountSigner,
 ) -> Result<Database> {
-    let engine = instance.require_local_engine()?;
-    if engine.local_account_state_format().await? != LocalAccountStateFormat::Managed {
-        return Err(invalid("storage does not use managed local Account state"));
-    }
-    let name = format!("{LOCATOR_PREFIX}{}", signer.account_id());
-    if let Some(bytes) = engine.local_account_record(&name).await? {
-        return open_bound(instance, signer, &bytes).await;
+    if let Some(root) = bound_root(instance, signer.account_id()).await? {
+        return open_bound(instance, signer, &root).await;
     }
     let candidate = provision_candidate(instance, signer).await?;
-    publish(instance, signer, candidate.root_id()).await
+    let root = publish(instance, signer.account_id(), candidate.root_id()).await?;
+    open_bound(instance, signer, &root).await
+}
+
+/// Open the bound database without provisioning. `None` means no binding.
+/// A reader (such as the Instance's device key under its Account grant)
+/// uses its own actual permissions.
+pub(crate) async fn open_existing(
+    instance: &Instance,
+    signer: &AccountSigner,
+) -> Result<Option<Database>> {
+    match bound_root(instance, signer.account_id()).await? {
+        Some(root) => Ok(Some(open_bound(instance, signer, &root).await?)),
+        None => Ok(None),
+    }
 }
 
 /// Author an empty, marked genesis owned by the signer's Account. It is
@@ -143,47 +145,125 @@ async fn provision_candidate(instance: &Instance, signer: &AccountSigner) -> Res
     .await
 }
 
-/// Publish a candidate only if no binding exists; a loser opens the winner
-/// and never overwrites it.
-async fn publish(instance: &Instance, signer: &AccountSigner, root_id: &ID) -> Result<Database> {
+fn locator_name(account_id: &ID) -> String {
+    format!("{LOCATOR_PREFIX}{account_id}")
+}
+
+fn parse_locator(bytes: &[u8], account_id: &ID) -> Result<ID> {
+    let locator: Locator =
+        serde_json::from_slice(bytes).map_err(|_| invalid("malformed locator"))?;
+    if locator.version != LOCATOR_VERSION {
+        return Err(invalid("unsupported locator version"));
+    }
+    if &locator.account_id != account_id {
+        return Err(invalid("locator is bound to another Account"));
+    }
+    Ok(locator.root_id)
+}
+
+/// The bound root for an Account, read from this Instance's directory. A
+/// connected client asks the daemon, which answers only for its proved login.
+async fn bound_root(instance: &Instance, account_id: &ID) -> Result<Option<ID>> {
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(connection) = instance.remote_connection() {
+        return connection.local_account_database(None).await;
+    }
+    local_bound_root(instance, account_id).await
+}
+
+/// Publish a candidate only if no binding exists; a loser gets the winner.
+async fn publish(instance: &Instance, account_id: &ID, candidate: &ID) -> Result<ID> {
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(connection) = instance.remote_connection() {
+        return connection
+            .local_account_database(Some(candidate.clone()))
+            .await?
+            .ok_or_else(|| invalid("the daemon published no binding"));
+    }
+    local_publish(instance, account_id, candidate).await
+}
+
+/// Embedded/daemon-side read of the directory slot for `account_id`.
+pub(crate) async fn local_bound_root(instance: &Instance, account_id: &ID) -> Result<Option<ID>> {
     let engine = instance.require_local_engine()?;
-    let name = format!("{LOCATOR_PREFIX}{}", signer.account_id());
+    if engine.local_account_state_format().await? != LocalAccountStateFormat::Managed {
+        return Err(invalid("storage does not use managed local Account state"));
+    }
+    match engine
+        .local_account_record(&locator_name(account_id))
+        .await?
+    {
+        Some(bytes) => parse_locator(&bytes, account_id).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Embedded/daemon-side absent->ready publication. The candidate must be a
+/// stored, marked genesis for exactly this Account and Instance, owned by the
+/// Account alone; anything else is refused before the slot is touched.
+pub(crate) async fn local_publish(
+    instance: &Instance,
+    account_id: &ID,
+    candidate: &ID,
+) -> Result<ID> {
+    if let Some(root) = local_bound_root(instance, account_id).await? {
+        return Ok(root);
+    }
+    let engine = instance.require_local_engine()?;
+    let _guard = instance.tree_lock(candidate).lock_owned().await;
+    let genesis = engine
+        .get(candidate)
+        .await
+        .map_err(|_| invalid("candidate root is unavailable"))?;
+    validate_genesis(&genesis, account_id, &instance.id())?;
+    let genesis_cut = Snapshot::from(vec![candidate.clone()]);
+    if engine.verified_snapshot(candidate).await? != genesis_cut
+        || engine.snapshot(candidate).await? != genesis_cut
+    {
+        return Err(invalid("candidate is not an empty verified genesis"));
+    }
+    let name = locator_name(account_id);
     let locator = serde_json::to_vec(&Locator {
         version: LOCATOR_VERSION,
-        account_id: signer.account_id().clone(),
-        root_id: root_id.clone(),
+        account_id: account_id.clone(),
+        root_id: candidate.clone(),
     })
     .map_err(|_| invalid("locator encoding"))?;
     if engine
         .compare_exchange_local_account_record(&name, None, &locator)
         .await?
     {
-        return open_bound(instance, signer, &locator).await;
+        return Ok(candidate.clone());
     }
     let winner = engine
         .local_account_record(&name)
         .await?
         .ok_or_else(|| invalid("locator vanished after a lost publication"))?;
-    open_bound(instance, signer, &winner).await
+    parse_locator(&winner, account_id)
 }
 
-/// Validate a published binding and open it with the signer's actual path.
-async fn open_bound(instance: &Instance, signer: &AccountSigner, bytes: &[u8]) -> Result<Database> {
-    let locator: Locator =
-        serde_json::from_slice(bytes).map_err(|_| invalid("malformed locator"))?;
-    if locator.version != LOCATOR_VERSION {
-        return Err(invalid("unsupported locator version"));
-    }
-    if &locator.account_id != signer.account_id() {
-        return Err(invalid("locator is bound to another Account"));
-    }
-    let engine = instance.require_local_engine()?;
-    let genesis = engine
-        .get(&locator.root_id)
-        .await
-        .map_err(|_| invalid("bound root is unavailable"))?;
-    if !genesis.is_instance_local_root() {
+/// A local Account state genesis for exactly `(instance_id, account_id)`,
+/// whose Auth is a single delegation to that Account and nothing else.
+pub(crate) fn marker_account(genesis: &Entry) -> Result<ID> {
+    let marker: Marker = serde_json::from_slice(genesis.data(LOCAL_ACCOUNT_STATE)?)
+        .map_err(|_| invalid("unsupported marker"))?;
+    Ok(marker.account_id)
+}
+
+pub(crate) fn validate_genesis(
+    genesis: &Entry,
+    account_id: &ID,
+    instance_id: &crate::auth::crypto::PublicKey,
+) -> Result<AuthSettings> {
+    if !genesis.is_root() || !genesis.is_instance_local_root() {
         return Err(invalid("bound root is not a local Account state genesis"));
+    }
+    if genesis
+        .subtrees()
+        .iter()
+        .any(|name| !matches!(name.as_str(), ROOT | SETTINGS | LOCAL_ACCOUNT_STATE))
+    {
+        return Err(invalid("local Account state genesis is not empty"));
     }
     let marker: Marker = serde_json::from_slice(
         genesis
@@ -193,13 +273,12 @@ async fn open_bound(instance: &Instance, signer: &AccountSigner, bytes: &[u8]) -
     .map_err(|_| invalid("unsupported marker"))?;
     let expected = Marker {
         version: MARKER_VERSION,
-        account_id: signer.account_id().clone(),
-        instance_id: instance.id(),
+        account_id: account_id.clone(),
+        instance_id: instance_id.clone(),
     };
     if marker != expected {
         return Err(invalid("marker is bound to another scope"));
     }
-    // Owner: exactly one delegation, to this Account, and no direct grants.
     let settings: Doc = genesis
         .data(SETTINGS)
         .ok()
@@ -211,13 +290,70 @@ async fn open_bound(instance: &Instance, signer: &AccountSigner, bytes: &[u8]) -
     };
     let delegated = auth.get_all_delegated_trees()?;
     if delegated.len() != 1
-        || !delegated.contains_key(signer.account_id())
+        || !delegated.get(account_id).is_some_and(|owner| {
+            owner.permission_bounds.max == Permission::Admin(0)
+                && owner.permission_bounds.min.is_none()
+        })
         || !auth.get_all_keys()?.is_empty()
         || auth.has_global_permission()
     {
         return Err(invalid("genesis Auth is not owned by the Account alone"));
     }
+    Ok(auth)
+}
 
+/// The bootstrap and write boundaries share the same root lock. An unbound
+/// candidate can never acquire children; an edit must consume the current
+/// verified frontier, not a causal sibling based on an obsolete preference.
+pub(crate) async fn admit_append(
+    instance: &Instance,
+    genesis: &Entry,
+    entry: &Entry,
+) -> Result<()> {
+    let root = genesis.id();
+    let account = marker_account(genesis)?;
+    if local_bound_root(instance, &account).await?.as_ref() != Some(&root) {
+        return Err(invalid("local Account state database is not bound"));
+    }
+    if entry.subtrees().iter().any(|name| {
+        !matches!(
+            name.as_str(),
+            INDEX | KEYS | MAPPINGS | TRACKED | IDENTITIES
+        )
+    }) {
+        return Err(invalid("unsupported local Account state subtree"));
+    }
+    let engine = instance.require_local_engine()?;
+    let expected = Snapshot::from(entry.parents()?);
+    if expected.is_empty()
+        || expected != engine.verified_snapshot(&root).await?
+        || expected != engine.non_failed_snapshot(&root).await?
+    {
+        return Err(crate::transaction::TransactionError::LocalAccountStateConflict.into());
+    }
+    Ok(())
+}
+
+/// Validate a published binding's genesis and open it with the signer's
+/// actual delegated path, requiring verified state. Embedded opens validate
+/// the stored genesis first; a connected client can fetch it only once open.
+pub(super) async fn open_bound(
+    instance: &Instance,
+    signer: &AccountSigner,
+    root: &ID,
+) -> Result<Database> {
+    #[cfg(all(unix, feature = "service"))]
+    let embedded = instance.remote_connection().is_none();
+    #[cfg(not(all(unix, feature = "service")))]
+    let embedded = true;
+    if embedded {
+        let genesis = instance
+            .require_local_engine()?
+            .get(root)
+            .await
+            .map_err(|_| invalid("bound root is unavailable"))?;
+        validate_genesis(&genesis, signer.account_id(), &instance.id())?;
+    }
     let account_tips = signer
         .open_account(instance)
         .await?
@@ -226,7 +362,14 @@ async fn open_bound(instance: &Instance, signer: &AccountSigner, bytes: &[u8]) -
         .await?
         .into_tips();
     let local = signer.with_identity(local_identity(signer, account_tips));
-    let database = local.open_database(instance, &locator.root_id).await?;
+    let database = local.open_database(instance, root).await?;
+    if !embedded {
+        let genesis = database
+            .get_entry(root.clone())
+            .await
+            .map_err(|_| invalid("bound root is unavailable"))?;
+        validate_genesis(&genesis, signer.account_id(), &instance.id())?;
+    }
     if database.snapshot().await?.is_empty() {
         return Err(invalid("bound root has no verified state"));
     }
@@ -286,6 +429,18 @@ where
         .collect())
 }
 
+pub(crate) async fn read_tracking(
+    database: &Database,
+) -> Result<BTreeMap<String, super::TrackedDatabase>> {
+    let cut = database.local_account_snapshot().await?;
+    if cut.is_empty() {
+        return Err(invalid(
+            "local Account state database has no verified state",
+        ));
+    }
+    rows(&database.new_transaction_at(&cut).await?, TRACKED).await
+}
+
 async fn apply<T>(
     tx: &crate::Transaction,
     store: &str,
@@ -313,13 +468,55 @@ where
 impl WorkingSet {
     /// Read every row at one verified cut of the local database.
     pub(crate) async fn read(database: &Database) -> Result<Self> {
-        let snapshot = database.snapshot().await?;
+        Self::read_at(database, &database.local_account_snapshot().await?).await
+    }
+
+    /// Resolve a new handle's identity from just the held keys and requested
+    /// target, at one verified cut. An unheld or undescribed key is inert.
+    pub(crate) async fn resolve_mapping(
+        database: &Database,
+        target: &ID,
+        held: impl IntoIterator<Item = crate::auth::crypto::PublicKey>,
+    ) -> Result<Option<(crate::auth::crypto::PublicKey, SigKey)>> {
+        let snapshot = database.local_account_snapshot().await?;
         if snapshot.is_empty() {
             return Err(invalid(
                 "local Account state database has no verified state",
             ));
         }
         let tx = database.new_transaction_at(&snapshot).await?;
+        let keys = tx.get_store::<Table<KeyRow>>(KEYS).await?;
+        let mappings = tx.get_store::<Table<MappingRow>>(MAPPINGS).await?;
+        for key in held {
+            let row = match mappings.get(mapping_row_key(target, &key)).await {
+                Ok(row) => row,
+                Err(crate::Error::Store(error)) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            if &row.database_id != target || row.key_id != key {
+                return Err(invalid("signer mapping is bound to a different pair"));
+            }
+            let description = match keys.get(key.to_string()).await {
+                Ok(description) => description,
+                Err(crate::Error::Store(error)) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            if description.key_id != key {
+                return Err(invalid("key row is bound to a different key"));
+            }
+            let identity = row.sigkey.unwrap_or_else(|| SigKey::from_pubkey(&key));
+            return Ok(Some((key, identity)));
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn read_at(database: &Database, snapshot: &Snapshot) -> Result<Self> {
+        if snapshot.is_empty() {
+            return Err(invalid(
+                "local Account state database has no verified state",
+            ));
+        }
+        let tx = database.new_transaction_at(snapshot).await?;
         Ok(Self {
             keys: rows(&tx, KEYS).await?,
             mappings: rows(&tx, MAPPINGS).await?,
@@ -329,10 +526,15 @@ impl WorkingSet {
     }
 
     /// Write only the rows that differ from `before` in one signed commit.
-    /// Rows for different pairs, targets or names merge independently; this
-    /// is not a compare-and-set of the whole set.
-    pub(crate) async fn write_changes(&self, database: &Database, before: &Self) -> Result<()> {
-        let tx = database.new_transaction().await?;
+    /// The signed parents carry the exact observation against which the edit
+    /// ran to the writer, which refuses stale submissions before storage.
+    pub(crate) async fn write_changes(
+        &self,
+        database: &Database,
+        snapshot: &Snapshot,
+        before: &Self,
+    ) -> Result<()> {
+        let tx = database.new_transaction_at(snapshot).await?;
         let mut changed = apply(&tx, KEYS, &before.keys, &self.keys).await?;
         changed |= apply(&tx, MAPPINGS, &before.mappings, &self.mappings).await?;
         changed |= apply(&tx, TRACKED, &before.databases, &self.databases).await?;
@@ -353,19 +555,23 @@ mod tests {
         backend::database::InMemory,
     };
 
-    /// Native fixture flagged managed after creation. Real activation needs
-    /// fresh storage, and managed Instance bootstrap belongs to a later step.
-    async fn managed_instance(user: &str) -> (Instance, AccountSigner, Database) {
-        let (instance, session) =
-            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless(user))
-                .await
-                .unwrap();
-        let key = session
-            .get_signing_key(&session.get_default_key().unwrap())
+    /// A fresh managed Instance and an Account without a local locator yet.
+    async fn managed_instance() -> (Instance, AccountSigner, Database) {
+        use crate::backend::BackendImpl;
+
+        let engine = InMemory::new();
+        engine.activate_managed_local_account_state().await.unwrap();
+        let (instance, _) = Instance::create_backend(
+            Box::new(engine),
+            NewAccount::passwordless("bootstrap-admin"),
+        )
+        .await
+        .unwrap();
+        let key = PrivateKey::generate();
+        let account = Database::create(&instance, key.clone(), Doc::new())
+            .await
             .unwrap();
-        let account = session.account().database().clone();
         let signer = AccountSigner::new(account.root_id().clone(), key);
-        flag_managed(&instance);
         (instance, signer, account)
     }
 
@@ -397,13 +603,9 @@ mod tests {
             .unwrap();
     }
 
-    fn locator_name(account: &ID) -> String {
-        format!("{LOCATOR_PREFIX}{account}")
-    }
-
     #[tokio::test]
     async fn logins_sharing_an_account_resolve_one_root_and_it_never_syncs() {
-        let (instance, first, account) = managed_instance("owner").await;
+        let (instance, first, account) = managed_instance().await;
         let other_key = PrivateKey::generate();
         grant(&account, &other_key, Permission::Admin(5)).await;
         let second = AccountSigner::new(account.root_id().clone(), other_key);
@@ -422,8 +624,10 @@ mod tests {
         // winner published opens the winner, and the binding is unchanged.
         let late = provision_candidate(&instance, &second).await.unwrap();
         assert_ne!(late.root_id(), a.root_id());
-        let opened = publish(&instance, &second, late.root_id()).await.unwrap();
-        assert_eq!(opened.root_id(), a.root_id());
+        let opened = publish(&instance, second.account_id(), late.root_id())
+            .await
+            .unwrap();
+        assert_eq!(&opened, a.root_id());
         let engine = instance.require_local_engine().unwrap();
         let bound: Locator = serde_json::from_slice(
             &engine
@@ -442,12 +646,13 @@ mod tests {
         );
 
         // Each signer writes through its own delegated path.
-        for database in [&a, &again] {
+        for (database, signer) in [(&a, &first), (&again, &second)] {
             let tx = database.new_transaction().await.unwrap();
-            tx.get_store::<crate::store::DocStore>("rows")
+            let row = key_row(signer.signing_key(), "login key");
+            tx.get_store::<Table<KeyRow>>(KEYS)
                 .await
                 .unwrap()
-                .set("probe", "ok")
+                .set(row.key_id.to_string(), row)
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
@@ -464,8 +669,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_provision_reopens_without_adopting_the_unbound_genesis() {
+        let (instance, signer, _) = managed_instance().await;
+        let candidate = provision_candidate(&instance, &signer).await.unwrap();
+        let root = candidate.root_id().clone();
+        let empty = candidate.snapshot().await.unwrap();
+        let mut edit = WorkingSet::default();
+        let descriptor = key_row(signer.signing_key(), "unpublished");
+        edit.keys.insert(descriptor.key_id.to_string(), descriptor);
+        assert!(
+            edit.write_changes(&candidate, &empty, &WorkingSet::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(candidate.snapshot().await.unwrap(), empty);
+        assert!(
+            local_bound_root(&instance, signer.account_id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Checkpoint an interruption after genesis, before locator CAS.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.json");
+        instance.snapshot_to_path(&path).unwrap();
+        drop(instance);
+        let reopened =
+            Instance::open_backend(Box::new(InMemory::load_from_file(&path).await.unwrap()))
+                .await
+                .unwrap();
+        let engine = reopened.require_local_engine().unwrap();
+        assert!(engine.get(&root).await.unwrap().is_instance_local_root());
+        assert!(
+            local_bound_root(&reopened, signer.account_id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let winner = open_or_provision(&reopened, &signer).await.unwrap();
+        assert_ne!(&root, winner.root_id());
+        assert_eq!(
+            publish(&reopened, signer.account_id(), &root)
+                .await
+                .unwrap(),
+            *winner.root_id()
+        );
+        assert_eq!(engine.snapshot(&root).await.unwrap(), empty);
+    }
+
+    #[tokio::test]
     async fn distinct_accounts_and_instances_get_distinct_roots() {
-        let (instance, owner, account) = managed_instance("owner").await;
+        let (instance, owner, account) = managed_instance().await;
         let local = open_or_provision(&instance, &owner).await.unwrap();
 
         // A sibling Account held by the same key gets its own root, and the
@@ -541,7 +796,7 @@ mod tests {
         );
 
         // A writer cannot author the owner genesis or publish a binding.
-        let (instance, owner, account) = managed_instance("owner").await;
+        let (instance, owner, account) = managed_instance().await;
         let writer_key = PrivateKey::generate();
         grant(&account, &writer_key, Permission::Write(10)).await;
         let writer = AccountSigner::new(account.root_id().clone(), writer_key);
@@ -590,12 +845,13 @@ mod tests {
 
     #[tokio::test]
     async fn working_set_rows_round_trip_and_independent_edits_merge() {
-        let (instance, owner, account) = managed_instance("owner").await;
+        let (instance, owner, account) = managed_instance().await;
         let other_key = PrivateKey::generate();
         grant(&account, &other_key, Permission::Admin(5)).await;
         let other = AccountSigner::new(account.root_id().clone(), other_key.clone());
         let first = open_or_provision(&instance, &owner).await.unwrap();
         let second = open_or_provision(&instance, &other).await.unwrap();
+        let initial_cut = first.snapshot().await.unwrap();
         let empty = WorkingSet::read(&first).await.unwrap();
         assert_eq!(empty, WorkingSet::default());
 
@@ -625,8 +881,24 @@ mod tests {
                 sigkey: Some(SigKey::from_pubkey(&other_key.public_key())),
             },
         );
-        left.write_changes(&first, &empty).await.unwrap();
-        right.write_changes(&second, &empty).await.unwrap();
+        left.write_changes(&first, &initial_cut, &empty)
+            .await
+            .unwrap();
+        let current_cut = second.snapshot().await.unwrap();
+        let engine = instance.require_local_engine().unwrap();
+        assert!(matches!(
+            right.write_changes(&second, &initial_cut, &empty).await,
+            Err(crate::Error::Transaction(error))
+                if matches!(*error, crate::transaction::TransactionError::LocalAccountStateConflict)
+        ));
+        assert_eq!(engine.snapshot(first.root_id()).await.unwrap(), current_cut);
+        // The caller can re-read and apply the independent edit to the winner.
+        let before = WorkingSet::read_at(&second, &current_cut).await.unwrap();
+        let mut next = before.clone();
+        next.mappings.extend(right.mappings);
+        next.write_changes(&second, &current_cut, &before)
+            .await
+            .unwrap();
 
         let merged = WorkingSet::read(&second).await.unwrap();
         assert_eq!(merged.keys, left.keys);
@@ -638,11 +910,14 @@ mod tests {
         removed
             .mappings
             .remove(&mapping_row_key(&target_a, &owner_key.public_key()));
-        removed.write_changes(&first, &merged).await.unwrap();
+        removed
+            .write_changes(&first, &first.snapshot().await.unwrap(), &merged)
+            .await
+            .unwrap();
         let after = WorkingSet::read(&second).await.unwrap();
         assert_eq!(after, removed);
         let tips = first.snapshot().await.unwrap();
-        after.write_changes(&first, &after).await.unwrap();
+        after.write_changes(&first, &tips, &after).await.unwrap();
         assert_eq!(
             first.snapshot().await.unwrap(),
             tips,

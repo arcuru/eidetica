@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use tokio::net::{
@@ -171,6 +171,7 @@ struct RemoteConnectionInner {
     /// the caller already treats as "unauthenticated" (`session_identity`
     /// returns `None` and the per-tree gate rejects the op).
     session: RwLock<Option<SessionState>>,
+    proof_epoch: AtomicU64,
     /// Pubkeys this client has already proven possession of on this
     /// connection (via `SessionKeyChallenge`/`SessionKeyRegister`), plus the
     /// login pubkey added in `trusted_login`. Lets `register_session_key`
@@ -389,6 +390,7 @@ impl RemoteConnection {
             pending: std::sync::Mutex::new(VecDeque::new()),
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
+            proof_epoch: AtomicU64::new(0),
             registered_keys: Mutex::new(HashSet::new()),
             authentication: Mutex::new(()),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
@@ -555,6 +557,7 @@ impl RemoteConnection {
     /// Prove a caller-owned signer, with no daemon credential-store dependency.
     pub(crate) async fn authenticate_signer(&self, signer: &PrivateKey) -> crate::Result<()> {
         let _guard = self.inner.authentication.lock().await;
+        self.invalidate_proof();
         self.inner.registered_keys.lock().await.clear();
         let response = self
             .request_ok(ServiceRequest::SignerChallenge {
@@ -587,6 +590,17 @@ impl RemoteConnection {
         let mut keys = self.inner.registered_keys.lock().await;
         keys.clear();
         keys.insert(pubkey);
+    }
+
+    fn invalidate_proof(&self) {
+        *self.inner.session_write() = None;
+        self.inner.proof_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn proof_epoch(&self) -> Option<u64> {
+        let session = self.inner.session_read();
+        (session.is_some() && !self.inner.closed.load(Ordering::Acquire))
+            .then(|| self.inner.proof_epoch.load(Ordering::Acquire))
     }
 
     pub(crate) async fn register_local_account(
@@ -646,6 +660,42 @@ impl RemoteConnection {
         }
     }
 
+    /// The daemon's local Account state storage for the proved login.
+    pub(crate) async fn local_account_storage(
+        &self,
+    ) -> crate::Result<super::protocol::LocalAccountStateStorage> {
+        match self
+            .request_ok(ServiceRequest::LocalAccountDatabase { candidate: None })
+            .await?
+        {
+            ServiceResponse::LocalAccountDatabase(storage) => Ok(storage),
+            other => Err(unexpected_response("LocalAccountDatabase", &other)),
+        }
+    }
+
+    /// The proved login's bound local Account state database, publishing
+    /// `candidate` first if no binding exists. Requires managed storage.
+    pub(crate) async fn local_account_database(
+        &self,
+        candidate: Option<ID>,
+    ) -> crate::Result<Option<ID>> {
+        match self
+            .request_ok(ServiceRequest::LocalAccountDatabase { candidate })
+            .await?
+        {
+            ServiceResponse::LocalAccountDatabase(
+                super::protocol::LocalAccountStateStorage::Managed { root },
+            ) => Ok(root),
+            ServiceResponse::LocalAccountDatabase(_) => {
+                Err(crate::account::AccountError::LocalStateUnavailable {
+                    reason: "the daemon does not use managed local Account state".to_owned(),
+                }
+                .into())
+            }
+            other => Err(unexpected_response("LocalAccountDatabase", &other)),
+        }
+    }
+
     /// Authenticate this connection as `username` by completing the
     /// `TrustedLogin*` handshake against the daemon.
     ///
@@ -671,6 +721,7 @@ impl RemoteConnection {
         password: &str,
     ) -> crate::Result<(String, AccountInfo, crate::account::UnlockedCredentials)> {
         let _guard = self.inner.authentication.lock().await;
+        self.invalidate_proof();
         // A failed/abandoned attempt also invalidates the server keyset.
         self.inner.registered_keys.lock().await.clear();
         // Step 1: name the user, receive challenge + user record.
@@ -1625,6 +1676,7 @@ mod tests {
             pending: std::sync::Mutex::new(VecDeque::new()),
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
+            proof_epoch: AtomicU64::new(0),
             registered_keys: Mutex::new(HashSet::new()),
             authentication: Mutex::new(()),
             subscriptions: std::sync::Mutex::new(HashMap::new()),

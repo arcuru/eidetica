@@ -36,6 +36,41 @@ impl AccountKeyManager {
         self.credentials.get_signer(key_id)
     }
 
+    /// Build from a working set that may also describe other logins' keys:
+    /// rows for keys this bundle does not hold are inert, never selectable.
+    pub(crate) fn from_state(
+        credentials: UnlockedCredentials,
+        state: &super::local_state::LocalAccountState,
+        login_key: &PublicKey,
+    ) -> Result<Self> {
+        if state.shared_keys {
+            let metadata =
+                credentials
+                    .key_ids()
+                    .into_iter()
+                    .map(|id| {
+                        // Custody survives an interrupted public description write.
+                        // Without a description the key has no automatic mapping.
+                        let mut key =
+                            state.keys.get(&id.to_string()).cloned().unwrap_or_else(|| {
+                                AccountKey {
+                                    key_id: id.clone(),
+                                    display_name: None,
+                                    created_at: i64::MAX,
+                                    last_used: None,
+                                    is_default: false,
+                                    database_sigkeys: Default::default(),
+                                }
+                            });
+                        key.is_default = &id == login_key;
+                        key
+                    })
+                    .collect();
+            return Self::new(credentials, metadata);
+        }
+        Self::new(credentials, state.keys.values().cloned().collect())
+    }
+
     /// Update public metadata only for an actual held signer.
     pub fn add_key(&mut self, metadata: AccountKey) -> Result<()> {
         if self.get_signing_key(&metadata.key_id).is_none() {

@@ -1,9 +1,47 @@
 //! AccountSession synchronization methods for the sync system.
 
+use std::collections::{BTreeMap, HashMap};
 use tracing::{debug, info};
 
 use super::{Sync, SyncError, account_sync_manager::AccountSyncManager};
-use crate::{Result, Snapshot, entry::ID, instance::settings_merge::merge_sync_settings};
+use crate::{
+    Result, Snapshot,
+    account::{AccountStatus, SyncSettings, TrackedDatabase, local_state},
+    backend::LocalAccountStateFormat,
+    entry::ID,
+    instance::settings_merge::merge_sync_settings,
+};
+
+/// Tracked databases for one login, read without any unlocked key. Managed
+/// working state is read through the Instance's device grant; when that read
+/// is unavailable, reconciliation shares nothing for this login rather than
+/// acting on unconfirmed preferences, and retries on the next reconciliation.
+async fn read_tracked(
+    instance: &crate::Instance,
+    login_id: &str,
+    account_id: &ID,
+    managed: bool,
+) -> Result<BTreeMap<String, TrackedDatabase>> {
+    if !managed {
+        let scope = local_state::LocalScope::background(login_id, account_id);
+        return Ok(local_state::read(instance, &scope).await?.databases);
+    }
+    match local_state::read_managed_tracking(instance, login_id, account_id).await {
+        Ok(tracked) => Ok(tracked),
+        Err(error) => {
+            tracing::warn!(%login_id, %error, "local Account state reconciliation unavailable");
+            Ok(Default::default())
+        }
+    }
+}
+
+fn source_id(managed: bool, login: &str, account: &ID) -> String {
+    if managed {
+        format!("account:{account}")
+    } else {
+        login.to_owned()
+    }
+}
 
 impl Sync {
     // === AccountSession Synchronization Methods ===
@@ -41,10 +79,40 @@ impl Sync {
         login_id: impl AsRef<str>,
         preferences_db_id: &ID,
     ) -> Result<()> {
+        self.sync_preferences(login_id.as_ref(), preferences_db_id)
+            .await
+    }
+
+    /// Reconcile a committed managed working set. The Account is taken from
+    /// the validated local database binding, not from a client parameter.
+    pub(crate) async fn sync_managed_account(&self, account_id: &ID) -> Result<()> {
+        self.sync_preferences("", account_id).await
+    }
+
+    async fn sync_preferences(&self, login_id: &str, preferences_db_id: &ID) -> Result<()> {
         // Native CAS protects each login's inputs, not the shared scalar
         // linked-account lists derived from them. Serialize every entry point.
         let _guard = self.reconciliation.lock().await;
-        let user_uuid_str = login_id.as_ref();
+        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
+        let managed = instance
+            .require_local_engine()?
+            .local_account_state_format()
+            .await?
+            == LocalAccountStateFormat::Managed;
+        let source = source_id(managed, login_id, preferences_db_id);
+        let user_uuid_str = source.as_str();
+        let login_accounts: HashMap<String, (String, ID)> =
+            crate::account::local_logins::records(&instance)
+                .await?
+                .into_iter()
+                .filter(|(_, info)| info.status == AccountStatus::Active)
+                .map(|(login, info)| {
+                    (
+                        source_id(managed, &login, &info.account_id),
+                        (login, info.account_id),
+                    )
+                })
+                .collect();
 
         // CRITICAL: Single transaction for all sync tree updates
         let tx = self.sync_tree.new_transaction().await?;
@@ -62,9 +130,11 @@ impl Sync {
             }
         };
 
-        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-        let local = crate::account::local_state::read(&instance, user_uuid_str).await?;
-        let mut all_tracked: Vec<_> = local.databases.into_values().collect();
+        let local = match login_accounts.get(user_uuid_str) {
+            Some((login, account)) => read_tracked(&instance, login, account, managed).await?,
+            None => BTreeMap::new(),
+        };
+        let mut all_tracked: Vec<_> = local.into_values().collect();
         all_tracked.sort_by_key(|tracked| tracked.database_id.to_string());
         let value = serde_json::to_value(&all_tracked)
             .map_err(|_| crate::account::AccountError::InvalidLocalState)?;
@@ -123,8 +193,11 @@ impl Sync {
 
             let mut settings_list = Vec::new();
             for uuid in &users {
-                let state = crate::account::local_state::read(&instance, uuid).await?;
-                if let Some(tracked) = state.databases.get(&db_id.to_string())
+                let Some((login_id, account_id)) = login_accounts.get(uuid) else {
+                    continue;
+                };
+                let tracked = read_tracked(&instance, login_id, account_id, managed).await?;
+                if let Some(tracked) = tracked.get(&db_id.to_string())
                     && tracked.sync_settings.sync_enabled
                 {
                     settings_list.push(tracked.sync_settings.clone());
@@ -132,8 +205,12 @@ impl Sync {
             }
 
             // Merge settings using most aggressive strategy
-            if !settings_list.is_empty() {
-                let combined = merge_sync_settings(settings_list);
+            if managed || !settings_list.is_empty() {
+                let combined = if settings_list.is_empty() {
+                    SyncSettings::disabled()
+                } else {
+                    merge_sync_settings(settings_list)
+                };
                 user_mgr.set_combined_settings(&db_id, &combined).await?;
                 debug!(database_id = %db_id, "Updated combined settings for database");
             }
@@ -162,6 +239,17 @@ impl Sync {
     /// # Returns
     /// A Result indicating success or an error.
     pub async fn remove_account(&self, login_id: impl AsRef<str>) -> Result<()> {
+        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
+        if instance
+            .require_local_engine()?
+            .local_account_state_format()
+            .await?
+            == LocalAccountStateFormat::Managed
+        {
+            // The current login directory, not a single alias teardown,
+            // determines whether this source still has an active binding.
+            return self.reconcile_account_settings().await;
+        }
         let _guard = self.reconciliation.lock().await;
         let user_uuid_str = login_id.as_ref();
         let tx = self.sync_tree.new_transaction().await?;
@@ -202,6 +290,68 @@ mod tests {
     use crate::{
         Instance, NewAccount, account::SyncSettings, backend::database::InMemory, crdt::Doc,
     };
+
+    #[tokio::test]
+    async fn managed_activation_counts_an_account_once_and_requires_device_read() -> Result<()> {
+        use crate::backend::BackendImpl;
+
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let key = owner.get_default_key()?;
+        owner
+            .admin()
+            .await?
+            .register_account_login(
+                owner.account().id(),
+                owner.get_signing_key(&key)?,
+                NewAccount::passwordless("alias"),
+            )
+            .await?;
+        let target = owner.create_database(Doc::new(), &key).await?;
+        let target_id = target.root_id().clone();
+        let account = owner.account().database().clone();
+        owner
+            .track_database(&target_id, &key, SyncSettings::enabled())
+            .await?;
+        owner.logout()?;
+        drop(target);
+
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        sync.reconcile_account_settings().await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        let manager = AccountSyncManager::new(&tx);
+        assert_eq!(
+            manager.get_linked_accounts(&target_id).await?,
+            vec![source_id(true, "", account.root_id())]
+        );
+        assert!(
+            manager
+                .get_combined_settings(&target_id)
+                .await?
+                .unwrap()
+                .sync_enabled
+        );
+
+        // The device grant, not either login's unlocked bundle, allowed the
+        // read above. Reconcile after an actual loss of that authority.
+        let tx = account.new_transaction().await?;
+        tx.get_settings()?.revoke_auth_key(&instance.id()).await?;
+        tx.commit().await?;
+        sync.reconcile_account_settings().await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        let manager = AccountSyncManager::new(&tx);
+        assert!(manager.get_linked_accounts(&target_id).await?.is_empty());
+        assert!(
+            !manager
+                .get_combined_settings(&target_id)
+                .await?
+                .is_some_and(|settings| settings.sync_enabled)
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn direct_preference_refresh_serializes_shared_account_links() -> Result<()> {

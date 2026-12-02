@@ -55,11 +55,12 @@ and inbound and outbound transfers, including when other Entries in the
 database are Verified and sharing preferences would otherwise allow transfer.
 An unknown marker payload is still excluded.
 
-This reader support does not create or publish an Instance-local Account
-state database. Current login records, credential custody, and the existing
-activation data are unchanged. Direct host backup/restore is a separate
-operation, not a peer-sync exception. Do not author marked roots on a backend
-that an older reader without this gate can reopen.
+On a fresh managed primary, the verified local working set is one source of
+derived activation per exact Account on this Instance, not one source per login
+alias. The device uses only its existing Account Read authority, not unlocked
+credentials; an unavailable read cannot contribute an enabled preference.
+Direct host backup/restore is a separate operation, not a peer-sync exception.
+See [local Account state and the format boundary](account_credentials.md#instance-local-account-state-database).
 
 ## Bootstrap vs Incremental
 

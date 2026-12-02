@@ -93,6 +93,9 @@ pub fn service_error_to_eidetica_error(err: ServiceError) -> crate::Error {
         ("transaction", "EntryValidationFailed") => {
             crate::transaction::TransactionError::EntryValidationFailed.into()
         }
+        ("transaction", "LocalAccountStateConflict") => {
+            crate::transaction::TransactionError::LocalAccountStateConflict.into()
+        }
         ("state", "Refused") => StateError::Refused.into(),
         ("state", "Denied") => StateError::Denied.into(),
         ("state", "InvalidBoundary") => StateError::InvalidBoundary.into(),

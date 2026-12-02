@@ -17,7 +17,7 @@ use std::{
 
 use crate::{
     Clock, Database, Entry, Result, SystemClock,
-    account::AccountSession,
+    account::{AccountSession, local_state::MappingView},
     auth::crypto::{PrivateKey, PublicKey},
     backend::{BackendError, BackendImpl, InstanceMetadata, InstanceSecrets, VerificationStatus},
     entry::ID,
@@ -175,6 +175,7 @@ pub(crate) struct InstanceInternal {
     snapshot_path: Mutex<Option<PathBuf>>,
     /// Handle-scoped mailboxes, grouped by tree for selected-frontier fan-out.
     write_callbacks: Mutex<HashMap<ID, PerDbCallbackVec>>,
+    managed_account_views: Mutex<HashMap<ID, Vec<Weak<MappingView>>>>,
     /// Global callbacks fired for every write across every database.
     /// Tree-agnostic — no per-callback cursor.
     global_write_callbacks: Mutex<GlobalCallbackVec>,
@@ -732,6 +733,7 @@ impl Instance {
             secrets: None,
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
+            managed_account_views: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
@@ -926,6 +928,7 @@ impl Instance {
             secrets: Some(secrets),
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
+            managed_account_views: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
@@ -980,6 +983,7 @@ impl Instance {
                 secrets: Some(secrets.clone()),
                 snapshot_path: Mutex::new(None),
                 write_callbacks: Mutex::new(HashMap::new()),
+                managed_account_views: Mutex::new(HashMap::new()),
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
@@ -1011,6 +1015,7 @@ impl Instance {
             secrets: Some(secrets),
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
+            managed_account_views: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
@@ -1441,6 +1446,13 @@ impl Instance {
     // All entry writes go through Instance::put_entry() which handles backend storage
     // and callback dispatch. This centralizes write coordination and ensures hooks fire.
 
+    pub(crate) fn register_managed_account_view(&self, root: &ID, view: &Arc<MappingView>) {
+        let mut by_root = self.inner.managed_account_views.lock().unwrap();
+        let views = by_root.entry(root.clone()).or_default();
+        views.retain(|view| view.strong_count() != 0);
+        views.push(Arc::downgrade(view));
+    }
+
     /// Install a handle-scoped mailbox. Caller supplies the initial Snapshot
     /// under the tree lock locally; a remote registration gets it over the wire.
     pub(crate) fn register_write_callback<F, Fut>(
@@ -1569,6 +1581,15 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
+        // Genesis was authored against a temporary bootstrap handle; take
+        // the same real root lock that locator publication will acquire.
+        let managed_root;
+        let tree_id = if entry.is_instance_local_root() {
+            managed_root = entry.id();
+            &managed_root
+        } else {
+            tree_id
+        };
         let lock = self.tree_lock(tree_id);
         let guard = lock.lock_owned().await;
         self.put_entry_under_tree_lock(guard, tree_id, verification, entry, source)
@@ -1584,6 +1605,53 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
+        let mut verification = verification;
+        let mut managed_edit = None;
+        if let Some(engine) = self.backend().local_engine()
+            && engine.local_account_state_format().await?
+                == crate::backend::LocalAccountStateFormat::Managed
+        {
+            use crate::{account::local_db, transaction::TransactionError};
+            if entry.is_instance_local_root() {
+                let account = local_db::marker_account(&entry)?;
+                let auth = local_db::validate_genesis(&entry, &account, &self.id())?;
+                entry.validate()?;
+                if !crate::auth::AuthValidator::new()
+                    .validate_entry(&entry, &auth, Some(self))
+                    .await?
+                {
+                    return Err(TransactionError::EntryValidationFailed.into());
+                }
+                verification = VerificationStatus::Verified;
+            } else if let Some(root) = entry.root() {
+                // The lock identity must come from the signed history, never
+                // an unrelated request envelope.
+                if &root != tree_id {
+                    return Err(BackendError::EntryNotInTree {
+                        entry_id: entry.id(),
+                        tree_id: tree_id.clone(),
+                    }
+                    .into());
+                }
+                match engine.get(&root).await {
+                    Ok(genesis) if genesis.is_instance_local_root() => {
+                        local_db::admit_append(self, &genesis, &entry).await?;
+                        if !Database::open(self, &root)
+                            .await?
+                            .validate_managed_append(&entry)
+                            .await?
+                        {
+                            return Err(TransactionError::EntryValidationFailed.into());
+                        }
+                        verification = VerificationStatus::Verified;
+                        managed_edit = Some((local_db::marker_account(&genesis)?, entry.id()));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.is_not_found() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         self.backend()
             .write_entry(verification, entry, source)
             .await?;
@@ -1597,6 +1665,18 @@ impl Instance {
                 verification == VerificationStatus::Verified,
             )
             .await?;
+        }
+        if let Some((account, entry_id)) = managed_edit
+            && let Some(sync) = self.sync()
+        {
+            Box::pin(sync.sync_managed_account(&account))
+                .await
+                .map_err(
+                    |error| crate::account::AccountError::LocalStateSyncPending {
+                        entry_id,
+                        source: Box::new(error),
+                    },
+                )?;
         }
         Ok(())
     }
@@ -1741,6 +1821,23 @@ impl Instance {
         source: WriteSource,
         run_hooks: bool,
     ) -> Result<()> {
+        let account_views = {
+            let mut by_root = self.inner.managed_account_views.lock().unwrap();
+            if let Some(registered) = by_root.get_mut(tree_id) {
+                registered.retain(|view| view.strong_count() != 0);
+                registered
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
+        // Fence in-flight samples before dropping the writer lock. Only
+        // internal Account views participate, never arbitrary callbacks.
+        for view in &account_views {
+            view.invalidate();
+        }
         let entries = self
             .inner
             .write_callbacks
@@ -1771,6 +1868,11 @@ impl Instance {
         }
         .await;
         drop(guard);
+        for view in account_views {
+            if let Err(error) = Box::pin(view.refresh()).await {
+                tracing::warn!(%error, "local Account mapping view unavailable");
+            }
+        }
         // Watch reads can fail after the write commits. Still notify sync of eligible writes.
         if run_hooks {
             let mut joins = tokio::task::JoinSet::new();

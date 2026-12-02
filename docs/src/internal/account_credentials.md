@@ -1,6 +1,7 @@
 # Local credential and signer ownership
 
-Login records, private keys, signer mappings, access timestamps and activation preferences use native installation-local records.
+Login records, unlocked-key custody and login timestamps use native installation-local records.
+Working state uses the selected native or managed format described below.
 Fresh Account histories contain portable references and public Auth, not key or unlock records.
 Existing histories are not rewritten or scrubbed.
 All convenience and caller-held credentials use the same authenticated `CredentialBundle` format.
@@ -32,20 +33,46 @@ Older binaries refuse the new format counters instead of silently dropping crede
 These are tested synthetic storage transitions, not permission to open/migrate live installations.
 A binary rollback does not roll back data; see the [format matrix](../design/verification.md#persistence-restart-and-forward-migration).
 
-## Instance-local Account state database (in progress)
+## Instance-local Account state database
 
-Managed storage (SQL `6`, InMemory `5`) is selected only on fresh storage and will hold per-login working state in an Instance-local Account state database instead of `account-state:<UUID>`.
-On managed storage the native `account-state:` records are refused for reads and writes, embedded and through the service; login and credential records are unchanged.
-Session writers have not yet moved, so registered logins are not available on managed storage today.
+Applications can call `BackendImpl::activate_managed_local_account_state` before initializing a fresh primary.
+Managed storage (SQL `6`, InMemory `5`) then uses a signed Instance-local Account state database for each exact Account and a versioned native `account-credentials:<UUID>` record for each login.
+The login directory, encrypted bundle, wrapping data and login timestamp remain outside all Entries.
+Managed clients do not interpret `account-state:<UUID>` as a second authority; the daemon rejects the native state shape on managed storage.
+The exact service revision must match before any login (v0.2 for this format).
 
 Each exact (Instance, Account) pair gets one signed database.
 Its genesis Auth is a single delegation to the Account (permission ceiling `Admin(0)`, no floor), with no direct key or global grant, and its genesis carries the `_local_account_state` marker binding the Account and Instance IDs; that marker excludes the tree from network sync from its first Entry.
 Only an Account admin can author the genesis.
 The install-private native record `account-db:<Account ID>` binds the Account to that root, published once with an absent → present compare/exchange.
 Every login for the Account resolves the same root; another Account or Instance gets a different one, and an Account's delegation path cannot open a sibling's root.
-A losing concurrent provision opens the winner and leaves its empty, unpublished candidate; it never overwrites the binding.
+A losing concurrent provision opens the winner and leaves its empty, unpublished candidate; it never overwrites the binding or appends working rows to the orphan.
 A present binding naming a missing, foreign or unmarked database is an error, never treated as first use.
-Resolution is embedded only for now; the service has no locator operation yet.
+The connected service exposes only the proved login's format and locator, or an absent-to-ready publication of its validated candidate.
+It does not send a mapping snapshot or subscription over a separate Account metadata protocol.
+
+The working set stores public key descriptions, `(target, key)` signer choices, tracked databases and Identity activation as typed rows.
+New target opens probe only the login's held keys at a newly captured verified cut; a stored direct mapping is different from an absent mapping.
+Target Auth still decides access, and an existing keyed handle is not rebound by a remap.
+A managed target handle retains its own signer, not a second login key; its separate sharing capability ends when the originating login goes away.
+Synchronous lookups use the session's public compatibility view; existing database watches refresh it, and `AccountSession::databases()` reads tracking and installs mappings from the same verified cut before returning.
+On Unix, passive delivery may lag a writer's reply; direct opens do not wait for callbacks.
+Embedded managed writes refresh the affected internal views after releasing the tree lock; arbitrary application callbacks are not awaited.
+
+An edit signs the verified parents at which its condition was evaluated.
+The owning engine compares those parents to the current verified and non-failed cuts and verifies the signed edit before inserting it.
+Conflict rejects the submission without allocating a stale branch; ordinary application databases retain their normal CRDT behavior.
+If private custody persisted but a later description write failed, the key remains in its original login's bundle; a missing description does not select the key for a target.
+
+### Native compatibility and offline boundary
+
+Opening an existing native primary retains its native version and per-login authority; first login is not a conversion trigger.
+No live conversion or automatic downgrade is provided.
+A protected restoration of the same installation must keep the device identity, exact locators, verified state and proof dependencies, and each separate native login bundle together, offline and outside peer sync.
+Portable Account history alone neither reconstructs local preferences nor unlocks a login.
+An explicit nonsecret import from native storage belongs on a fresh offline destination: identical rows can be deduplicated and disjoint rows combined; any conflict holds the entire exact Account.
+Credentials must never merge or be copied through a Store.
+No native-to-managed import tool is included here.
 
 ## Device signing key trial
 
