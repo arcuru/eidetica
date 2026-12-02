@@ -45,6 +45,22 @@ remains an exact causal authority frontier; omitted ordinary tips do not relax
 its signed pin checks. Transfers contain whole Entries, and missing evidence
 stays pending: there is no sparse verification or contribution-local status.
 
+### Instance-local Account state
+
+The canonical genesis Entry can mark a root as ineligible for ordinary peer
+sync with the reserved `_local_account_state` subtree. The marker takes effect
+with the first Entry and does not depend on mutable settings or a login
+locator. Sync excludes the marked root from discovery, tickets, peer links,
+and inbound and outbound transfers, including when other Entries in the
+database are Verified and sharing preferences would otherwise allow transfer.
+An unknown marker payload is still excluded.
+
+This reader support does not create or publish an Instance-local Account
+state database. Current login records, credential custody, and the existing
+activation data are unchanged. Direct host backup/restore is a separate
+operation, not a peer-sync exception. Do not author marked roots on a backend
+that an older reader without this gate can reopen.
+
 ## Bootstrap vs Incremental
 
 The same protocol handles both cases:

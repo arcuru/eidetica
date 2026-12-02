@@ -1636,6 +1636,7 @@ impl Instance {
                 }
                 .into());
             }
+            crate::sync::utils::require_network_genesis(entry)?;
         }
         if entries.is_empty() {
             return Ok(0);
@@ -1645,6 +1646,11 @@ impl Instance {
         // `verify`, which acquires its own lock for verification and publication.
         let stored_count = {
             let guard = self.tree_lock(tree_id).lock_owned().await;
+            crate::sync::utils::require_network_root(
+                self.require_local_engine()?.as_ref(),
+                tree_id,
+            )
+            .await?;
             let mut count = 0;
             let mut ingestion = Ok(());
             for entry in entries {

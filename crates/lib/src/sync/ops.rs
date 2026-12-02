@@ -463,6 +463,15 @@ impl Sync {
             return Ok(());
         }
 
+        let engine = self.instance()?.require_local_engine()?;
+        if engine
+            .get(database.root_id())
+            .await?
+            .is_instance_local_root()
+        {
+            return Ok(());
+        }
+
         // Look up combined settings for this database
         let tx = self.sync_tree.new_transaction().await?;
         let user_mgr = AccountSyncManager::new(&tx);

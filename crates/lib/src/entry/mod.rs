@@ -347,6 +347,10 @@ impl Entry {
             && self.tree.root.is_none()
     }
 
+    pub(crate) fn is_instance_local_root(&self) -> bool {
+        self.is_root() && self.in_subtree(crate::constants::LOCAL_ACCOUNT_STATE)
+    }
+
     /// Check if this entry contains data for a specific named subtree.
     pub fn in_subtree(&self, subtree_name: impl AsRef<str>) -> bool {
         self.subtrees

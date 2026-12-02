@@ -8,6 +8,142 @@ use crate::{
 };
 
 #[tokio::test]
+async fn local_account_genesis_excludes_the_tree_even_with_sharing_enabled() -> Result<()> {
+    use crate::account::SyncSettings;
+    use crate::constants::LOCAL_ACCOUNT_STATE;
+    use crate::sync::{
+        account_sync_manager::AccountSyncManager,
+        handler::{SyncHandler, SyncHandlerImpl},
+        protocol::{RequestContext, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
+    };
+
+    let (instance, owner) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await?;
+    let signer = owner.get_signing_key(&owner.get_default_key()?)?;
+    let control = Database::create(&instance, signer.clone(), Doc::new()).await?;
+    // Reserved genesis subtree, with a deliberately unfamiliar payload. A
+    // reader must not replicate it merely because it cannot interpret it.
+    let local = Database::create_with_init(&instance, signer.clone(), Doc::new(), async |tx| {
+        tx.update_subtree(LOCAL_ACCOUNT_STATE, b"fixture:future-format".to_vec())
+            .await
+    })
+    .await?;
+    let sync = Sync::new(instance.clone()).await?;
+    sync.start_background_sync()?;
+    let tx = sync.sync_tree().new_transaction().await?;
+    let settings = AccountSyncManager::new(&tx);
+    for db in [&control, &local] {
+        settings
+            .set_combined_settings(db.root_id(), &SyncSettings::on_commit())
+            .await?;
+    }
+    tx.commit().await?;
+
+    let handler = SyncHandlerImpl::new(instance.clone(), sync.sync_tree_root_id().clone());
+    let available = handler.get_available_trees().await;
+    assert!(
+        available
+            .iter()
+            .any(|info| &info.tree_id == control.root_id())
+    );
+    assert!(
+        !available
+            .iter()
+            .any(|info| &info.tree_id == local.root_id())
+    );
+    let recipient = PublicKey::random();
+    sync.register_peer(&recipient, None).await?;
+    for (db, served) in [(&control, true), (&local, false)] {
+        let request = SyncRequest::SyncTree(SyncTreeRequest {
+            tree_id: db.root_id().clone(),
+            our_tips: Snapshot::EMPTY,
+            peer_pubkey: None,
+            requesting_key: Some(signer.public_key()),
+            requesting_key_name: Some("owner".into()),
+            requested_permission: None,
+            metadata: None,
+            auth: Some(SyncRequestAuth::sign(
+                &signer,
+                &instance.id(),
+                db.root_id(),
+                &Snapshot::EMPTY,
+                instance.clock().now_millis(),
+            )),
+        });
+        let response = handler
+            .handle_request(&request, &RequestContext::default())
+            .await;
+        if served {
+            assert!(
+                matches!(response, SyncResponse::Bootstrap(_)),
+                "{response:?}"
+            );
+            sync.create_ticket(db.root_id()).await?;
+        } else {
+            assert!(
+                matches!(response, SyncResponse::Error(ref text) if text.starts_with("Tree not found: ")),
+                "{response:?}"
+            );
+            let error = sync.create_ticket(db.root_id()).await.unwrap_err();
+            assert!(
+                matches!(error, crate::Error::Sync(error) if matches!(&*error, SyncError::InstanceLocalDatabase(root) if root == db.root_id()))
+            );
+        }
+        assert_eq!(
+            sync.add_tree_sync(&recipient, db.root_id()).await.is_ok(),
+            served
+        );
+    }
+
+    let tx = local.new_transaction().await?;
+    tx.get_store::<DocStore>("rows")
+        .await?
+        .set("label", "public fixture")
+        .await?;
+    let child = tx.commit().await?;
+    let engine = instance.require_local_engine()?;
+    let entry = engine.get(&child).await?;
+    assert_eq!(
+        engine.get_verification_status(&child).await?,
+        VerificationStatus::Verified
+    );
+    assert!(
+        utils::require_verified_entries(engine.as_ref(), &[entry])
+            .await
+            .is_err()
+    );
+    let (recipient, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("recipient"),
+    )
+    .await?;
+    let local_genesis = engine.get(local.root_id()).await?;
+    assert!(
+        recipient
+            .put_remote_entries(local.root_id(), vec![local_genesis])
+            .await
+            .is_err()
+    );
+    assert!(
+        recipient
+            .require_local_engine()?
+            .get(local.root_id())
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    let control_genesis = engine.get(control.root_id()).await?;
+    assert_eq!(
+        recipient
+            .put_remote_entries(control.root_id(), vec![control_genesis])
+            .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn verified_sync_owns_per_peer_checkpoints_independently_of_application_view() -> Result<()> {
     let (instance, mut owner) =
         Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))

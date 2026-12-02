@@ -968,6 +968,11 @@ impl Database {
         self.authorize_sharing().await?;
         let (login_id, account_id) = self.account()?;
         let instance = self.instance()?;
+        if shared {
+            crate::sync::utils::require_network_genesis(
+                &self.get_entry(self.root_id().clone()).await?,
+            )?;
+        }
         crate::account::local_state::update(&instance, login_id, |state| {
             let tracked = state
                 .databases
