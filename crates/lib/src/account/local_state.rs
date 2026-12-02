@@ -279,37 +279,39 @@ impl LocalScope {
     /// The working-set database: opened (and on first use provisioned) with
     /// the login signer, or read-only through the device grant.
     async fn working_database(&self, instance: &Instance, write: bool) -> Result<Database> {
-        self.local_db
-            .get_or_try_init(|| async {
-                match &self.signer {
-                    Some(signer) => local_db::open_or_provision(instance, signer).await,
-                    None if write => Err(super::AccountError::LocalStateUnavailable {
-                        reason: "writing needs the login's signer".to_owned(),
-                    }
-                    .into()),
-                    None => {
-                        let unavailable = |reason: String| -> crate::Error {
-                            super::AccountError::LocalStateUnavailable { reason }.into()
-                        };
-                        let device = AccountSigner::new(
-                            self.account_id.clone(),
-                            instance.signing_key()?.clone(),
-                        );
-                        // A missing device grant or binding is an unavailable read,
-                        // never empty state.
-                        local_db::open_existing(instance, &device)
-                            .await
-                            .map_err(|error| unavailable(error.to_string()))?
-                            .ok_or_else(|| {
-                                unavailable(
-                                    "no local Account state database is bound yet".to_owned(),
-                                )
-                            })
-                    }
+        // A cold initializer can prepare and sign a genesis. Keep that
+        // transaction frame out of native readers and cached-scope callers.
+        if let Some(database) = self.local_db.get() {
+            return Ok(database.clone());
+        }
+        Box::pin(self.local_db.get_or_try_init(|| async {
+            match &self.signer {
+                Some(signer) => local_db::open_or_provision(instance, signer).await,
+                None if write => Err(super::AccountError::LocalStateUnavailable {
+                    reason: "writing needs the login's signer".to_owned(),
                 }
-            })
-            .await
-            .cloned()
+                .into()),
+                None => {
+                    let unavailable = |reason: String| -> crate::Error {
+                        super::AccountError::LocalStateUnavailable { reason }.into()
+                    };
+                    let device = AccountSigner::new(
+                        self.account_id.clone(),
+                        instance.signing_key()?.clone(),
+                    );
+                    // A missing device grant or binding is an unavailable read,
+                    // never empty state.
+                    local_db::open_existing(instance, &device)
+                        .await
+                        .map_err(|error| unavailable(error.to_string()))?
+                        .ok_or_else(|| {
+                            unavailable("no local Account state database is bound yet".to_owned())
+                        })
+                }
+            }
+        }))
+        .await
+        .cloned()
     }
 
     pub(super) async fn managed_database(&self, instance: &Instance) -> Result<Option<Database>> {
@@ -489,7 +491,7 @@ pub(crate) async fn read(instance: &Instance, scope: &LocalScope) -> Result<Loca
             let database = scope.working_database(instance, false).await?;
             Ok(compose(
                 private,
-                local_db::WorkingSet::read(&database).await?,
+                Box::pin(local_db::WorkingSet::read(&database)).await?,
             ))
         }
     }?;

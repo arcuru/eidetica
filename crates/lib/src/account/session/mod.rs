@@ -706,8 +706,10 @@ impl AccountSession {
         if let Some(scope) = &self.scope
             && let Some(database) = scope.managed_database(&self.instance).await?
         {
-            let mapping =
-                super::local_db::WorkingSet::resolve_mapping(&database, root, held).await?;
+            let mapping = Box::pin(super::local_db::WorkingSet::resolve_mapping(
+                &database, root, held,
+            ))
+            .await?;
             scope.require_live(&self.instance)?;
             return Ok(mapping);
         }
