@@ -828,6 +828,56 @@ mod tests {
         two_installations(true, true).await
     }
 
+    #[tokio::test]
+    async fn managed_scope_uses_the_proof_that_established_it() -> Result<()> {
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+                .await?;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join("proof.sock");
+        let service = ServiceServer::bind(instance, &path).await?;
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(service.run(rx));
+        let client = Instance::connect(format!("unix://{}", path.display())).await?;
+        let connection = client.remote_connection().unwrap();
+
+        let (login_id, info, unlocked) = connection.trusted_login("owner", "").await?;
+        let signer = AccountSigner::new(
+            info.account_id,
+            unlocked.signer(&info.credentials.root_key_id)?,
+        );
+        // Establish another proof for the same account and key before the first
+        // login constructs its scope. No timing or database operation is needed.
+        connection.trusted_login("owner", "").await?;
+        let current = LocalScope::session(&client, &login_id, signer.clone());
+        let stale = LocalScope::session(&client, &login_id, signer.clone());
+        let native = LocalScope::session(&client, &login_id, signer);
+        current
+            .format
+            .set(LocalAccountStateFormat::Managed)
+            .unwrap();
+        stale.format.set(LocalAccountStateFormat::Managed).unwrap();
+        native.format.set(LocalAccountStateFormat::Native).unwrap();
+
+        current.require_live(&client)?;
+        native.require_live(&client)?;
+        let result = stale.require_live(&client);
+        drop(client);
+        drop(shutdown);
+        task.await.unwrap()?;
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::Error::Account(error))
+                    if matches!(*error, super::super::AccountError::LocalStateUnavailable { .. })
+            ),
+            "a managed scope constructed late must not inherit the replacement proof"
+        );
+        Ok(())
+    }
+
     /// Managed storage neither reads nor writes native per-login state, for
     /// embedded and connected clients alike. A store holding a legacy record
     /// still logs in through the private record and the local database, and
