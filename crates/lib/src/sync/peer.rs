@@ -98,9 +98,10 @@ impl Sync {
 
     /// Register a peer for syncing (declarative API).
     ///
-    /// This is the recommended way to set up syncing. It immediately registers
-    /// the peer and tree/peer relationship, then the background sync engine
-    /// handles the actual data synchronization.
+    /// Records the peer, its address hints and the tree/peer relationship in
+    /// one local write, without a network exchange. The background engine
+    /// transfers data on its next periodic round, signing with this instance's
+    /// device key, so the peer must authorize that key for the tree.
     ///
     /// # Arguments
     /// * `info` - Information about the peer and sync configuration

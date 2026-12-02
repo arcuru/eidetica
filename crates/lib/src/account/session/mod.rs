@@ -1205,7 +1205,7 @@ impl AccountSession {
     /// ```rust,ignore
     /// // Request write access to a shared database
     /// let user_key_id = account.get_default_key()?;
-    /// let ticket: DatabaseTicket = "eidetica:?db=sha256:abc...&pr=http:192.168.1.1:8080".parse()?;
+    /// let ticket: DatabaseTicket = "eidetica:?db=bafyr4i...&pr=http:192.168.1.1:8080".parse()?;
     /// account.request_database_access(
     ///     &sync,
     ///     &ticket,
@@ -1215,8 +1215,8 @@ impl AccountSession {
     ///     None,
     /// ).await?;
     ///
-    /// // After approval, the database can be opened
-    /// let database = account.open_database(ticket.database_id())?;
+    /// // On success (not BootstrapPending), the database can be opened
+    /// let database = account.open_database(ticket.database_id()).await?;
     /// ```
     pub async fn request_database_access(
         &mut self,
