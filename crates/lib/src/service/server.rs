@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -647,7 +647,7 @@ impl Drop for ServiceServer {
 /// Handshake I/O runs inline before either loop starts, including when the
 /// peer's version does not match.
 async fn handle_connection(
-    stream: tokio::net::UnixStream,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     instance: Instance,
     conn_id: ConnectionId,
     staging_idle_ttl: Duration,
@@ -713,6 +713,7 @@ async fn handle_connection(
                 let frame = ctx
                     .with_staging_expiry(async {
                         tokio::select! {
+                            biased;
                             _ = response_tx.closed() => Ok(None),
                             frame = read_frame(&mut reader) => frame,
                         }
@@ -775,7 +776,12 @@ async fn write_connection(
             }
         };
         last_was_response = matches!(frame, ServerFrame::Response(_));
-        write_frame(writer, &frame).await?;
+        if let Err(error) = write_frame(writer, &frame).await {
+            responses.close();
+            // Dispatch can keep the read half alive. Signal EOF to the SDK now.
+            let _ = writer.shutdown().await;
+            return Err(error);
+        }
     }
 }
 
@@ -2075,8 +2081,146 @@ async fn gate_entry_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+    use tokio::net::UnixStream;
+    use tokio::sync::oneshot;
+
     use crate::backend::database::InMemory;
+    use crate::service::client::RemoteConnection;
     use crate::service::protocol::{Handshake, write_frame};
+
+    // Fail the first ordinary reply write, without closing the underlying socket.
+    struct ReplyIo {
+        stream: UnixStream,
+        handshake_flushed: bool,
+        shutdown_after_fault: Option<oneshot::Sender<()>>,
+        failed_reply: bool,
+    }
+
+    impl AsyncRead for ReplyIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for ReplyIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.handshake_flushed && self.shutdown_after_fault.is_some() && !self.failed_reply {
+                self.failed_reply = true;
+                return Poll::Ready(Err(io::Error::other("mock reply write failure")));
+            }
+            Pin::new(&mut self.stream).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let result = Pin::new(&mut self.stream).poll_flush(cx);
+            if matches!(result, Poll::Ready(Ok(()))) {
+                self.handshake_flushed = true;
+            }
+            result
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+            if matches!(result, Poll::Ready(Ok(())))
+                && let Some(shutdown) = self.shutdown_after_fault.take()
+            {
+                assert!(self.failed_reply);
+                shutdown.send(()).unwrap();
+            }
+            result
+        }
+    }
+
+    async fn sdk_reply_connection(
+        shutdown_after_fault: Option<oneshot::Sender<()>>,
+    ) -> (RemoteConnection, tokio::task::JoinHandle<crate::Result<()>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reply.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (instance, _admin) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            crate::NewAccount::passwordless("admin"),
+        )
+        .await
+        .unwrap();
+        let handler = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(
+                ReplyIo {
+                    stream,
+                    handshake_flushed: false,
+                    shutdown_after_fault,
+                    failed_reply: false,
+                },
+                instance,
+                1,
+                TOKEN_IDLE_TTL,
+                TOKEN_IDLE_TTL,
+                Capabilities {
+                    credentials: false,
+                    state_admission: None,
+                },
+            )
+            .await
+        });
+        let client = RemoteConnection::connect(path).await.unwrap();
+        (client, handler)
+    }
+
+    #[tokio::test]
+    async fn test_sdk_reply_write_failure_retires_connection() {
+        let (shutdown, observed_shutdown) = oneshot::channel();
+        let watchdog = Duration::from_secs(5);
+        let (client, handler) =
+            tokio::time::timeout(watchdog, sdk_reply_connection(Some(shutdown)))
+                .await
+                .expect("SDK handshake did not complete");
+
+        // The SDK queues its response waiter before sending this single request.
+        // Keep the client alive and issue no other request or shutdown.
+        let result = tokio::time::timeout(watchdog, client.get_instance_metadata())
+            .await
+            .expect("SDK caller still pending after the reply write failed");
+        assert!(
+            matches!(result, Err(crate::Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionAborted)
+        );
+        assert!(client.is_closed());
+        let handler_result = tokio::time::timeout(watchdog, handler)
+            .await
+            .expect("failed server connection handler did not exit")
+            .unwrap();
+        assert!(
+            matches!(handler_result, Err(crate::Error::Io(e)) if e.to_string() == "mock reply write failure")
+        );
+        observed_shutdown
+            .await
+            .expect("writer did not explicitly shut down after the injected reply error");
+    }
+
+    #[tokio::test]
+    async fn test_sdk_reply_write_keeps_connection_usable() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, handler) = sdk_reply_connection(None).await;
+            assert!(client.get_instance_metadata().await.unwrap().is_some());
+            assert!(client.get_instance_metadata().await.unwrap().is_some());
+            drop(client);
+            handler.await.unwrap().unwrap();
+        })
+        .await
+        .expect("SDK control did not finish normally");
+    }
 
     fn private_tempdir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
