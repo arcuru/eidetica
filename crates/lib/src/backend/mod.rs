@@ -513,6 +513,16 @@ pub trait BackendImpl: Send + Sync + Any {
     /// Returns an owned copy to support concurrent access with internal synchronization.
     async fn get(&self, id: &ID) -> Result<Entry>;
 
+    /// Read one Entry and its canonical DAG-CBOR length, up to and including `max_bytes`.
+    ///
+    /// A missing ID returns [`BackendError::EntryNotFound`]; an oversized Entry returns
+    /// [`BackendError::EntryTooLarge`] before cloning the Entry or returning its payload
+    /// through the storage driver. Backends without a bounded implementation return
+    /// [`BackendError::BoundedEntryReadUnsupported`] rather than falling back to `get`.
+    async fn get_bounded(&self, _id: &ID, _max_bytes: usize) -> Result<(Entry, usize)> {
+        Err(BackendError::BoundedEntryReadUnsupported.into())
+    }
+
     /// Gets the verification status of an entry.
     ///
     /// # Arguments

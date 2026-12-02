@@ -651,17 +651,83 @@ pub async fn get(backend: &SqlxBackend, id: &ID) -> Result<Entry> {
         .await
         .sql_context("Failed to get entry")?;
 
-    match row {
-        Some((bytes,)) => {
-            let entry: Entry =
-                serde_ipld_dagcbor::from_slice(&bytes).map_err(|e| BackendError::SqlxError {
-                    reason: format!("CBOR deserialization failed: {e}"),
-                    source: None,
-                })?;
-            Ok(entry)
+    let (bytes,) = row.ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
+    decode_entry(&bytes)
+}
+
+pub(super) async fn get_bounded(
+    backend: &SqlxBackend,
+    id: &ID,
+    max_bytes: usize,
+) -> Result<(Entry, usize)> {
+    let row = fetch_bounded_entry_bytes(backend, id, max_bytes).await?;
+    let (bytes,) = row.ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
+    let bytes = bytes.ok_or(BackendError::EntryTooLarge { max_bytes })?;
+    Ok((decode_entry(&bytes)?, bytes.len()))
+}
+
+async fn fetch_bounded_entry_bytes(
+    backend: &SqlxBackend,
+    id: &ID,
+    max_bytes: usize,
+) -> Result<Option<(Option<Vec<u8>>,)>> {
+    // A missing row is distinct from a present row whose BLOB is too large. Return
+    // NULL for the latter so the driver never receives that BLOB.
+    sqlx::query_as(
+        "SELECT CASE WHEN length(entry_cbor) <= CAST($2 AS BIGINT) THEN entry_cbor END
+         FROM entries WHERE id = $1",
+    )
+    .bind(id.to_string())
+    .bind(i64::try_from(max_bytes).unwrap_or(i64::MAX))
+    .fetch_optional(backend.pool())
+    .await
+    .sql_context("Failed to get bounded entry")
+}
+
+fn decode_entry(bytes: &[u8]) -> Result<Entry> {
+    serde_ipld_dagcbor::from_slice(bytes).map_err(|e| {
+        BackendError::SqlxError {
+            reason: format!("CBOR deserialization failed: {e}"),
+            source: None,
         }
-        None => Err(BackendError::EntryNotFound { id: id.clone() }.into()),
-    }
+        .into()
+    })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn test_bounded_entry_query_returns_null_instead_of_oversized_blob() {
+    let backend = match std::env::var("TEST_BACKEND").as_deref() {
+        #[cfg(feature = "postgres")]
+        Ok("postgres") => {
+            let url = std::env::var("TEST_POSTGRES_URL")
+                .unwrap_or_else(|_| "postgres://localhost/eidetica_test".to_string());
+            SqlxBackend::connect_postgres_isolated(&url).await.unwrap()
+        }
+        #[cfg(feature = "sqlite")]
+        _ => super::Sqlite::in_memory().await.unwrap(),
+        #[cfg(not(feature = "sqlite"))]
+        _ => return,
+    };
+    let entry = Entry::root_builder()
+        .set_subtree_data("payload", vec![42; 8192])
+        .build()
+        .unwrap();
+    let id = entry.id();
+    let bytes = entry.canonical_bytes().unwrap();
+    put(&backend, entry).await.unwrap();
+    assert_eq!(
+        fetch_bounded_entry_bytes(&backend, &id, bytes.len() - 1)
+            .await
+            .unwrap(),
+        Some((None,))
+    );
+    assert_eq!(
+        fetch_bounded_entry_bytes(&backend, &id, bytes.len())
+            .await
+            .unwrap(),
+        Some((Some(bytes),))
+    );
 }
 
 /// Get the verification status of an entry.

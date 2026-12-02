@@ -814,6 +814,18 @@ impl BackendImpl for InMemory {
         storage::get(&inner, id)
     }
 
+    async fn get_bounded(&self, id: &ID, max_bytes: usize) -> Result<(Entry, usize)> {
+        let inner = self.inner.read().unwrap();
+        let entry = inner
+            .entries
+            .get(id)
+            .ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
+        let size = entry
+            .bounded_canonical_len(max_bytes)
+            .ok_or(BackendError::EntryTooLarge { max_bytes })?;
+        Ok((entry.clone(), size))
+    }
+
     /// Gets the verification status of an entry.
     ///
     /// # Arguments

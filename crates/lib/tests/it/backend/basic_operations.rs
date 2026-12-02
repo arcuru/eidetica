@@ -1,4 +1,8 @@
-use eidetica::entry::{Entry, ID};
+use eidetica::{
+    Error,
+    backend::{BackendError, BackendImpl, SplitBackend, database::InMemory},
+    entry::{Entry, ID},
+};
 
 use super::helpers::{create_test_backend_with_root, test_backend};
 
@@ -18,6 +22,41 @@ async fn test_backend_basic_operations() {
         roots.contains(&root_id),
         "all_roots should contain the root we added"
     );
+}
+
+#[tokio::test]
+async fn test_backend_bounded_entry_read() {
+    let primary = test_backend().await;
+    let entry = Entry::root_builder()
+        .set_subtree_data("payload", vec![42; 8192])
+        .build()
+        .unwrap();
+    let id = entry.id();
+    let bytes = entry.canonical_bytes().unwrap();
+    let len = bytes.len();
+    primary.put(entry).await.unwrap();
+    let split = SplitBackend::new(primary, Box::new(InMemory::new()));
+    let missing = ID::from_bytes("missing entry");
+    for backend in [split.primary(), &split as &dyn BackendImpl] {
+        for cap in [len, len + 1, usize::MAX] {
+            let (read, measured) = backend.get_bounded(&id, cap).await.unwrap();
+            assert_eq!(measured, len);
+            assert_eq!(read.id(), id);
+            assert_eq!(read.canonical_bytes().unwrap(), bytes);
+        }
+        for cap in [0, len - 1] {
+            assert!(matches!(
+                backend.get_bounded(&id, cap).await,
+                Err(Error::Backend(err))
+                    if matches!(*err, BackendError::EntryTooLarge { max_bytes } if max_bytes == cap)
+            ));
+        }
+        assert!(matches!(
+            backend.get_bounded(&missing, 0).await,
+            Err(Error::Backend(err))
+                if matches!(err.as_ref(), BackendError::EntryNotFound { id } if id == &missing)
+        ));
+    }
 }
 
 #[tokio::test]

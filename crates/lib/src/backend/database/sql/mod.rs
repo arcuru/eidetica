@@ -1327,6 +1327,10 @@ impl BackendImpl for SqlxBackend {
         storage::get(self, id).await
     }
 
+    async fn get_bounded(&self, id: &ID, max_bytes: usize) -> Result<(Entry, usize)> {
+        storage::get_bounded(self, id, max_bytes).await
+    }
+
     async fn get_verification_status(&self, id: &ID) -> Result<VerificationStatus> {
         storage::get_verification_status(self, id).await
     }
