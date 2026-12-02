@@ -463,6 +463,10 @@ pub(crate) fn get_tree_from_tips(
     if tips.is_empty() {
         return Ok(vec![]);
     }
+    #[cfg(feature = "testing")]
+    inner
+        .main_ancestry_walks
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     // Use breadth-first search to collect all entries reachable from tips
     let mut result = Vec::new();

@@ -12,7 +12,7 @@ use eidetica::{
     backend::{VerificationStatus, database::InMemory},
     crdt::Doc,
     state::{ReadContext, ReadScope, StateError, StateOperation, StateReader},
-    store::DocStore,
+    store::{DocStore, PasswordStore, Table},
 };
 
 #[tokio::test]
@@ -394,5 +394,163 @@ async fn snapshot_first_capture_never_promotes_raw_history() -> eidetica::Result
         reader.read_doc(&mislabeled, "_index").await,
         Err(Error::State(StateError::InvalidBoundary))
     ));
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Turn {
+    seq: u64,
+    text: String,
+}
+
+/// Rows of a Table's Doc projection, in primary-key order.
+fn table_rows(doc: &Doc) -> Vec<(String, Turn)> {
+    let mut rows: Vec<_> = doc
+        .iter()
+        .map(|(key, value)| {
+            let row = serde_json::from_str(value.as_text().expect("Table row text"))
+                .expect("Table row JSON");
+            (key.clone(), row)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+/// The cold native oracle: a fresh transaction at the cut, without derived state.
+async fn native_rows(
+    db: &Database,
+    engine: &dyn eidetica::backend::BackendImpl,
+    cut: &ReadContext,
+) -> eidetica::Result<Vec<(String, Turn)>> {
+    engine.clear_derived_store_state().await?;
+    let tx = db.new_transaction_at(cut.snapshot()).await?;
+    tx.get_store::<Table<Turn>>("transcript")
+        .await?
+        .search(|_| true)
+        .await
+}
+
+async fn write_noise(db: &Database, n: usize) -> eidetica::Result<()> {
+    for i in 0..n {
+        db.with_transaction(|tx| async move {
+            tx.get_store::<DocStore>("noise")
+                .await?
+                .set("counter", i.to_string())
+                .await
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn write_turn(tx: &eidetica::Transaction, seq: u64) -> eidetica::Result<()> {
+    tx.get_store::<Table<Turn>>("transcript")
+        .await?
+        .insert(Turn {
+            seq,
+            text: format!("turn {seq}"),
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_read_at_an_old_cut_skips_unrelated_history() -> eidetica::Result<()> {
+    const NOISE: usize = 40;
+    let (instance, _) = Instance::create_backend(
+        crate::helpers::test_backend().await,
+        NewAccount::passwordless("admin"),
+    )
+    .await?;
+    let (owner, _) = generate_keypair();
+    let key = DatabaseKey::new(owner.clone());
+    let db = Database::create(&instance, owner, Doc::new()).await?;
+    let reader = StateReader::new(&instance, &key);
+    let before_registration = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<PasswordStore<DocStore>>("private").await?;
+        tx.get_store::<Table<Turn>>("empty").await?;
+        Ok(())
+    })
+    .await?;
+    for seq in 0..3 {
+        write_noise(&db, NOISE / 4).await?;
+        let tx = db.new_transaction().await?;
+        write_turn(&tx, seq).await?;
+        tx.commit().await?;
+    }
+    write_noise(&db, NOISE / 4).await?;
+    let engine = instance.backend().local_engine().unwrap();
+    let memory = engine.as_any().downcast_ref::<InMemory>();
+
+    let a = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let at_a = reader.read_doc(&a, "transcript").await?.value;
+    let rows = table_rows(&at_a);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows, native_rows(&db, &*engine, &a).await?);
+    assert!(matches!(
+        reader.read_doc(&before_registration, "transcript").await,
+        Err(Error::State(StateError::StoreNotFound))
+    ));
+    assert!(matches!(
+        reader.read_doc(&a, "private").await,
+        Err(Error::State(StateError::UnsupportedProjection))
+    ));
+    assert!(reader.read_doc(&a, "empty").await?.value.is_empty());
+
+    // Advance only an unrelated Store; the transcript frontier is unchanged.
+    write_noise(&db, 1).await?;
+    let b = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_ne!(a, b);
+    let at_b = reader.read_doc(&b, "transcript").await?;
+    assert_eq!(at_b.context, b);
+    assert_eq!(at_b.value, at_a);
+    assert_eq!(rows, native_rows(&db, &*engine, &b).await?);
+
+    let before = memory.map(InMemory::main_history_read_counts);
+    let again = reader.read_doc(&a, "transcript").await?;
+    if let (Some(memory), Some((loads, walks))) = (memory, before) {
+        let (after_loads, after_walks) = memory.main_history_read_counts();
+        eprintln!(
+            "old-cut reread: {} entry loads, {} historical traversals",
+            after_loads - loads,
+            after_walks - walks
+        );
+        // The old cut is one entry behind: neither the cut's ancestry nor the
+        // unrelated history under it is traversed. Settings authorization and
+        // the reachability check of the cut itself stay small.
+        assert_eq!(after_walks - walks, 0, "historical main traversal");
+        assert!(
+            after_loads - loads < NOISE / 2,
+            "loaded {} main entries",
+            after_loads - loads
+        );
+    }
+    assert_eq!(again.context, a);
+    assert_eq!(again.value, at_a);
+    assert_eq!(
+        table_rows(&again.value),
+        native_rows(&db, &*engine, &a).await?
+    );
+
+    // Fork the transcript after B and advance past it: old cuts keep their
+    // rows, and the forked cut includes both branches once.
+    let left = db.new_transaction_at(b.snapshot()).await?;
+    let right = db.new_transaction_at(b.snapshot()).await?;
+    write_turn(&left, 10).await?;
+    write_turn(&right, 11).await?;
+    left.commit().await?;
+    right.commit().await?;
+    let c = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_eq!(c.snapshot().len(), 2);
+    write_noise(&db, 1).await?;
+    let at_c = table_rows(&reader.read_doc(&c, "transcript").await?.value);
+    assert_eq!(at_c.len(), 5);
+    assert_eq!(at_c, native_rows(&db, &*engine, &c).await?);
+    // A current Store frontier with newer rows cannot stand in for A or B.
+    for old in [&a, &b] {
+        assert_eq!(reader.read_doc(old, "transcript").await?.value, at_a);
+    }
     Ok(())
 }

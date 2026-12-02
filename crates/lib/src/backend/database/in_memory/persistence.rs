@@ -133,6 +133,8 @@ impl<'de> Deserialize<'de> for InMemory {
             ));
         }
         let mut inner = InMemoryInner {
+            #[cfg(feature = "testing")]
+            main_ancestry_walks: Default::default(),
             entries: serializable.entries,
             // Derived and staging Store-state records are disposable.
             store_state_namespaces: HashMap::new(),
@@ -172,6 +174,8 @@ impl<'de> Deserialize<'de> for InMemory {
             store_state_scan_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "testing")]
             store_history_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "testing")]
+            entry_loads: Default::default(),
             // Derived Store-state namespaces are disposable performance
             // state and are never persisted; the policy resets to defaults
             // and recency restarts empty on load.
