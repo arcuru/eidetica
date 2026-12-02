@@ -1,7 +1,10 @@
 #![cfg(unix)]
 
 use std::{
-    path::PathBuf,
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -11,7 +14,7 @@ use eidetica::{
     AccountSession, Database, Error, ID, Instance, NewAccount, Result,
     account::SyncSettings,
     auth::{AuthKey, Permission},
-    backend::database::InMemory,
+    backend::database::{InMemory, Sqlite},
     crdt::Doc,
     service::ServiceServer,
     store::Table,
@@ -50,10 +53,14 @@ impl Daemon {
         backend: Box<dyn eidetica::backend::BackendImpl>,
         dir: TempDir,
     ) -> Self {
-        let socket = dir.path().join("service.sock");
         let (instance, _) = Instance::create_backend(backend, NewAccount::passwordless(user))
             .await
             .unwrap();
+        Self::serve(instance, dir).await
+    }
+
+    async fn serve(instance: Instance, dir: TempDir) -> Self {
+        let socket = dir.path().join("service.sock");
         instance.enable_sync().await.unwrap();
         let sync = instance.sync().unwrap();
         sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
@@ -88,6 +95,15 @@ async fn run_cli(daemon: &Daemon, args: &[&str]) -> std::process::Output {
 }
 
 async fn run_cli_with_stdin(daemon: &Daemon, args: &[&str], stdin: &[u8]) -> std::process::Output {
+    run_cli_with_password_file(daemon, args, stdin, None).await
+}
+
+async fn run_cli_with_password_file(
+    daemon: &Daemon,
+    args: &[&str],
+    stdin: &[u8],
+    password_file: Option<&Path>,
+) -> std::process::Output {
     // Correctness tests must not enforce capture or diagnostic latency budgets.
     #[cfg(feature = "testing")]
     let args = [
@@ -100,25 +116,29 @@ async fn run_cli_with_stdin(daemon: &Daemon, args: &[&str], stdin: &[u8]) -> std
         args.to_vec(),
     ]
     .concat();
-    run_cli_at_socket(&daemon.socket, &args, stdin).await
+    let mut command = shistory_command(&shistory_bin(), &daemon.socket);
+    if let Some(path) = password_file {
+        command.env("SHISTORY_PASSWORD_FILE", path);
+    }
+    run_cli_command(command, &args, stdin).await
 }
 
 #[cfg(feature = "testing")]
 const TEST_DEADLINE_MS: &str = "30000";
 
-async fn run_cli_at_socket(
-    socket: &std::path::Path,
+async fn run_cli_at_socket(socket: &Path, args: &[&str], stdin: &[u8]) -> std::process::Output {
+    run_cli_command(shistory_command(&shistory_bin(), socket), args, stdin).await
+}
+
+async fn run_cli_command(
+    mut command: Command,
     args: &[&str],
     stdin: &[u8],
 ) -> std::process::Output {
-    use std::io::Write;
-
-    let socket = socket.to_owned();
     let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
     let stdin = stdin.to_vec();
     tokio::task::spawn_blocking(move || {
-        let mut child = Command::new(shistory_bin())
-            .env("EIDETICA_SOCKET", socket)
+        let mut child = command
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -130,6 +150,14 @@ async fn run_cli_at_socket(
     })
     .await
     .unwrap()
+}
+
+fn shistory_command(bin: &str, socket: &Path) -> Command {
+    let mut command = Command::new(bin);
+    command
+        .env("EIDETICA_SOCKET", socket)
+        .env_remove("SHISTORY_PASSWORD_FILE");
+    command
 }
 
 fn shistory_bin() -> String {
@@ -775,6 +803,230 @@ async fn cli_status_reports_unavailable_and_unresponsive_daemons_within_deadline
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_private_password_file_preserves_history_across_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sqlite = dir.path().join("history.sqlite");
+    let daemon = Daemon::start_backend(
+        "legacy",
+        Box::new(Sqlite::open(&sqlite).await?),
+        tempfile::tempdir()?,
+    )
+    .await;
+    let (client, mut legacy) = connect_to(&daemon.socket_url, "legacy").await?;
+    let legacy_host = setup(&mut legacy, None, "legacy-host").await?;
+    let legacy_host_id = legacy_host.id.to_string();
+    let legacy_db = open_database(&legacy).await?;
+    let status_args = capture_args("legacy", &legacy_host_id, &["status"]);
+    assert!(run_cli(&daemon, &status_args).await.status.success());
+    let missing = dir.path().join("missing");
+    let before = legacy_db.snapshot().await?;
+    // Baseline ignores the configured path and records this under the working legacy login.
+    let args = capture_args("legacy", &legacy_host_id, START);
+    let denied =
+        run_cli_with_password_file(&daemon, &args, b"must not record", Some(&missing)).await;
+    assert!(
+        !denied.status.success(),
+        "configured missing file fell back to passwordless capture"
+    );
+    assert_write_refused(denied, "cannot open password file");
+    let denied = run_cli_with_password_file(&daemon, &status_args, b"", Some(&missing)).await;
+    assert_status_refused(denied, "cannot open password file");
+    assert_eq!(legacy_db.snapshot().await?, before);
+
+    // Generate credentials at test time and initialize history through the SDK before
+    // running any protected Shistory process. The later clients must reuse it as-is.
+    let password = format!(" {} ", Uuid::new_v4());
+    legacy
+        .admin()
+        .await?
+        .create_account(NewAccount::with_password("protected", &password))
+        .await?;
+    drop((legacy_db, legacy, client));
+    let client = Instance::connect(&daemon.socket_url).await?;
+    let mut protected = client.login_account("protected", &password).await?;
+    let configured = setup(&mut protected, None, "original-host").await?;
+    let database = open_database(&protected).await?;
+    let seed = start(
+        &database,
+        configured.id,
+        "seed",
+        "/",
+        "echo existing",
+        time(0),
+    )
+    .await?
+    .unwrap();
+    finish(&database, configured.id, &seed, 1, 0).await?;
+    let root = database.root_id().to_string();
+    let host_id = configured.id.to_string();
+    drop((database, protected, client));
+
+    let file = dir.path().join("password");
+    write_password_file(&file, format!("{password}\n").as_bytes(), 0o600)?;
+    check_protected_cli(&daemon, &file, &root, &host_id, "echo before restart").await;
+    daemon.stop().await;
+
+    let daemon = Daemon::serve(
+        Instance::open_backend(Box::new(Sqlite::open(&sqlite).await?)).await?,
+        tempfile::tempdir()?,
+    )
+    .await;
+    check_protected_cli(&daemon, &file, &root, &host_id, "echo after restart").await;
+
+    let client = Instance::connect(&daemon.socket_url).await?;
+    let protected = client.login_account("protected", &password).await?;
+    let database = open_database(&protected).await?;
+    let account = protected.account().database();
+    let account_before = account.snapshot().await?;
+    let history_before = database.snapshot().await?;
+
+    let wrong = Uuid::new_v4().to_string();
+    let wrong_file = dir.path().join("wrong");
+    write_password_file(&wrong_file, wrong.as_bytes(), 0o400)?;
+    let public = dir.path().join("public");
+    write_password_file(&public, password.as_bytes(), 0o600)?;
+    fs::set_permissions(&public, fs::Permissions::from_mode(0o644))?;
+    let empty = dir.path().join("empty");
+    write_password_file(&empty, b"\n", 0o600)?;
+    let invalid = dir.path().join("invalid");
+    write_password_file(&invalid, &[0xff], 0o600)?;
+    let symlink = dir.path().join("symlink");
+    std::os::unix::fs::symlink(&file, &symlink)?;
+    let login_refused = "unable to log in with the configured password file";
+    let status_args = capture_args("protected", &host_id, &["status"]);
+    for (path, diagnostic) in [
+        (&missing, "cannot open password file"),
+        (&wrong_file, login_refused),
+        (
+            &public,
+            "must be an owned regular file with mode 0400 or 0600",
+        ),
+        (&empty, "must contain one non-empty UTF-8 line"),
+        (&invalid, "must contain one non-empty UTF-8 line"),
+        (&symlink, "cannot open password file"),
+    ] {
+        let denied = run_cli_with_password_file(&daemon, &status_args, b"", Some(path)).await;
+        for stream in [&denied.stdout, &denied.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(
+                !text.contains(&wrong) && !text.contains(&password),
+                "credential echoed"
+            );
+        }
+        assert_status_refused(denied, diagnostic);
+    }
+
+    // Valid credentials reach setup's existing-target guard. Wrong credentials
+    // must stop before the explicit setup path that could add another host.
+    let setup = run_cli_with_password_file(
+        &daemon,
+        &["--user", "protected", "setup", "--name", "replacement"],
+        b"",
+        Some(&file),
+    )
+    .await;
+    assert!(!setup.status.success());
+    assert!(
+        String::from_utf8_lossy(&setup.stderr)
+            .contains(&format!("history database {root} is already selected"))
+    );
+    let args = [
+        "--user",
+        "protected",
+        "setup",
+        "--database",
+        &root,
+        "--name",
+        "extra",
+    ];
+    let denied = run_cli_with_password_file(&daemon, &args, b"", Some(&wrong_file)).await;
+    assert_write_refused(denied, login_refused);
+    let args = capture_args("protected", &host_id, START);
+    let denied =
+        run_cli_with_password_file(&daemon, &args, b"must not record", Some(&wrong_file)).await;
+    assert_write_refused(denied, login_refused);
+    assert_eq!(account.snapshot().await?, account_before);
+    assert_eq!(database.snapshot().await?, history_before);
+    let entries = query(&database, Some(configured.id), None, 10, true).await?;
+    assert_eq!(entries.len(), 3);
+    for command in ["echo existing", "echo before restart", "echo after restart"] {
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.command == command && entry.exit_status == Some(0))
+        );
+    }
+    println!(
+        "protected status and capture before/after SQLite daemon restart on history root {root}, host {host_id}; existing record preserved; bad files and wrong login made no writes; configured missing file refused a working legacy login"
+    );
+    daemon.stop().await;
+    Ok(())
+}
+
+fn write_password_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)?
+        .write_all(data)
+}
+
+fn assert_status_refused(output: std::process::Output, diagnostic: &str) {
+    assert!(!output.status.success());
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert!(out.contains("account login: failed"));
+    assert!(
+        out.contains(diagnostic),
+        "expected credential diagnostic: {diagnostic}"
+    );
+    assert!(out.contains("history database: skipped"));
+    assert!(out.contains("configured host: skipped"));
+}
+
+fn assert_write_refused(output: std::process::Output, diagnostic: &str) {
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+}
+
+async fn check_protected_cli(
+    daemon: &Daemon,
+    file: &Path,
+    root: &str,
+    host_id: &str,
+    marker: &str,
+) {
+    let read_or_finish = async |op: &[&str]| {
+        let args = capture_args("protected", host_id, op);
+        run_cli_with_password_file(daemon, &args, b"", Some(file)).await
+    };
+    let status = read_or_finish(&["status"]).await;
+    assert!(status.status.success(), "protected status failed");
+    let out = String::from_utf8(status.stdout).unwrap();
+    assert!(out.contains("account login: ok"));
+    assert!(out.contains(&format!("history database: ok ({root})")));
+    assert!(out.contains(&format!("configured host: ok ({host_id}, original-host)")));
+
+    // Explicit CLI path overrides the environment path; neither contains a password.
+    let mut args = vec!["--password-file", file.to_str().unwrap()];
+    args.extend(capture_args("protected", host_id, START));
+    let missing = file.with_extension("missing");
+    let started =
+        run_cli_with_password_file(daemon, &args, marker.as_bytes(), Some(&missing)).await;
+    assert!(started.status.success(), "protected capture start failed");
+    let id = String::from_utf8(started.stdout).unwrap();
+    assert!(!id.trim().is_empty());
+    let finished = read_or_finish(&finish_args(id.trim())).await;
+    assert!(finished.status.success(), "protected capture finish failed");
+    let readback = read_or_finish(&["list", "--duplicates"]).await;
+    assert!(readback.status.success(), "protected readback failed");
+    let rows = String::from_utf8(readback.stdout).unwrap();
+    assert!(rows.contains("\toriginal-host\t0\t1\t/\techo existing\n"));
+    assert!(rows.contains(&format!("\toriginal-host\t0\t2\t/\t{marker}\n")));
+}
+
 #[tokio::test]
 async fn query_deduplicates_full_commands_after_filtering_and_before_limiting() -> Result<()> {
     let daemon = Daemon::start("alice").await;
@@ -1266,8 +1518,7 @@ fn cli_command_text_is_not_exposed_in_argv() {
     });
 
     let secret = "echo synthetic-secret-argv";
-    let mut child = Command::new(shistory_bin())
-        .env("EIDETICA_SOCKET", &socket)
+    let mut child = shistory_command(&shistory_bin(), &socket)
         .args([
             "--user",
             "alice",
@@ -1286,7 +1537,6 @@ fn cli_command_text_is_not_exposed_in_argv() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    use std::io::Write;
     child
         .stdin
         .take()
@@ -1871,26 +2121,8 @@ async fn traced_cli(
         tokio::select! { () = requests => {}, _ = responses => {} }
         (roots, history_snapshots, pre_submit)
     });
-    let bin = bin.to_owned();
-    let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
-    let stdin = stdin.to_vec();
-    let socket = path.clone();
     let began = Instant::now();
-    let output = tokio::task::spawn_blocking(move || {
-        use std::io::Write;
-        let mut child = Command::new(bin)
-            .env("EIDETICA_SOCKET", socket)
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(&stdin).unwrap();
-        child.wait_with_output().unwrap()
-    })
-    .await
-    .unwrap();
+    let output = run_cli_command(shistory_command(bin, &path), args, stdin).await;
     let total = began.elapsed();
     let (roots, history_snapshots, pre_submit) = proxy.await.unwrap();
     std::fs::remove_file(path).unwrap();
