@@ -32,6 +32,21 @@ Older binaries refuse the new format counters instead of silently dropping crede
 These are tested synthetic storage transitions, not permission to open/migrate live installations.
 A binary rollback does not roll back data; see the [format matrix](../design/verification.md#persistence-restart-and-forward-migration).
 
+## Instance-local Account state database (in progress)
+
+Managed storage (SQL `6`, InMemory `5`) is selected only on fresh storage and will hold per-login working state in an Instance-local Account state database instead of `account-state:<UUID>`.
+On managed storage the native `account-state:` records are refused for reads and writes, embedded and through the service; login and credential records are unchanged.
+Session writers have not yet moved, so registered logins are not available on managed storage today.
+
+Each exact (Instance, Account) pair gets one signed database.
+Its genesis Auth is a single delegation to the Account (permission ceiling `Admin(0)`, no floor), with no direct key or global grant, and its genesis carries the `_local_account_state` marker binding the Account and Instance IDs; that marker excludes the tree from network sync from its first Entry.
+Only an Account admin can author the genesis.
+The install-private native record `account-db:<Account ID>` binds the Account to that root, published once with an absent → present compare/exchange.
+Every login for the Account resolves the same root; another Account or Instance gets a different one, and an Account's delegation path cannot open a sibling's root.
+A losing concurrent provision opens the winner and leaves its empty, unpublished candidate; it never overwrites the binding.
+A present binding naming a missing, foreign or unmarked database is an error, never treated as first use.
+Resolution is embedded only for now; the service has no locator operation yet.
+
 ## Device signing key trial
 
 The separate credential store is an opt-in Unix trial for fresh, disposable

@@ -13,6 +13,9 @@ pub enum AccountError {
     )]
     NativeLocalStateOnManagedStorage,
 
+    #[error("Invalid local Account state database: {reason}")]
+    InvalidLocalAccountDatabase { reason: String },
+
     #[error("Account not found: {username}")]
     AccountNotFound { username: String },
 

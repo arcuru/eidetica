@@ -48,6 +48,7 @@ pub use identity::{Identity, IdentityRegistration};
 pub use signer::AccountSigner;
 pub mod errors;
 pub mod key_manager;
+pub(crate) mod local_db;
 pub(crate) mod local_logins;
 pub(crate) mod local_state;
 mod root;
