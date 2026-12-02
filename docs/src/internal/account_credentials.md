@@ -29,7 +29,7 @@ InMemory JSON revision `3` persists the map; it reads supported older revisions 
 SQL revision `4` adds an empty native table when opening supported earlier formats, retaining existing Entries, metadata/secrets, verification and Store-state data.
 The JSON `3` → `4` and SQL `4` → `5` upgrades preserve existing local-account records without verification repair or cache backfill.
 Missing credential storage under a v4 marker is corruption and refuses open rather than silently recreating an empty directory.
-Older binaries refuse the new format counters instead of silently dropping credentials.
+Older SQL constructors and InMemory decoders reject unsupported format counters; this is not a rollback guarantee for the CLI.
 These are tested synthetic storage transitions, not permission to open/migrate live installations.
 A binary rollback does not roll back data; see the [format matrix](../design/verification.md#persistence-restart-and-forward-migration).
 
@@ -151,12 +151,14 @@ Sessions sharing a login see each other's mappings without logging in again.
 `open_database`, `open_database_with_key` and `open_reference` read current local state before selecting a signer.
 The synchronous `find_key` and `key_mapping` answer from the session's latest completed read: any async local-state read, such as `databases()` or `tracked_database()`, and the session's own edits install a fresh view before returning.
 A read publishes only if no other publication happened since it began, so an older read never replaces a newer view; under sustained contention a barrier fails with a retryable error rather than returning stale mappings.
-Another session's edit reaches the synchronous lookups at the next such read, not by notification.
+On native storage the next such read picks up another session's edit; managed sessions also refresh through database watches.
 Mappings select only keys this session holds and never change an existing handle.
 This is not a transaction with peer approval, database creation or login registration; those earlier effects can survive later bookkeeping failure.
 
 For all convenience logins, `KeyStorage::Encrypted` contains a `CredentialBundle` as described below.
-Adding a key unlocks the observed complete bundle with the session wrapping key, explicitly adds the generated key and reseals with a fresh nonce in the same native compare/exchange as the metadata update.
+Adding a key unlocks the observed complete bundle with the session wrapping key and reseals it with a fresh nonce.
+On native storage one compare/exchange saves the bundle and key metadata together.
+On managed storage it saves only private custody; an existing shared key description and its mappings are left intact, and a missing description is written separately.
 A stale session therefore preserves independent key additions rather than writing its old list over them.
 A changed salt/password, tampered ciphertext or foreign Account locator fails closed.
 There is no separate password hash.

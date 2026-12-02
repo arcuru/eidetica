@@ -424,7 +424,9 @@ storage: no Entries, Instance metadata or secrets, or local account records.
 Any populated store is refused and keeps its native format; no migration or
 save promotes a native store, and a managed store never saves as native.
 Preparing a [separate managed JSON restore image](../internal/account_credentials.md#native-compatibility-and-offline-boundary) does not change the source image.
-Binaries that support only SQL `5`/InMemory `4` refuse managed stores at open.
+The SQL `5` constructor and InMemory `4` decoder reject managed stores.
+Some older CLIs treat an InMemory load error as an empty database; do not use them to open or test a managed image.
+Roll back only with a compatible backup restored to a separate location.
 On managed storage, native per-login `account-state:` records are neither read
 nor written, embedded or through the service, so a missing record is never
 treated as empty state. Custom backends report native and cannot be activated.
