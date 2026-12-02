@@ -121,7 +121,10 @@ sequenceDiagram
 
    Raw clients that pipeline requests on the legacy socket must drain replies while writing, rather than sending an unbounded batch before reading. The daemon's reply queue and socket buffers are bounded; once they fill, the daemon can stop reading requests while blocked writing replies, leaving both peers waiting to write. A serial request/reply client needs no background reader.
 
-5. **Termination**: client closes its write half (EOF); the server detects EOF and cleans up.
+5. **Termination**: when the client closes its write half, the server detects EOF and cleans up.
+   If the server cannot write a frame, it shuts down its write half so pending callers receive a connection error.
+   The server stops reading requests on that connection without cancelling work already in dispatch.
+   A lost reply does not imply rollback, and the SDK does not retry the request.
 
 ### Explicit connection retirement
 
