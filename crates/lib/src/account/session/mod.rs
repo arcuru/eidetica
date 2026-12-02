@@ -1078,9 +1078,9 @@ impl AccountSession {
     /// Add a new private key to this account's keyring.
     ///
     /// Generates a new Ed25519 keypair. Registered sessions encrypt it in the
-    /// native complete bundle and atomically update its metadata, including for
-    /// empty-password accounts. Caller-held
-    /// sessions update only their in-memory bundle; persistence is explicit.
+    /// native complete bundle, including for empty-password accounts. On
+    /// managed storage the public description is written after private custody.
+    /// Caller-held sessions update only their in-memory bundle.
     ///
     /// # Arguments
     /// * `display_name` - Optional display name for the key
@@ -1129,7 +1129,12 @@ impl AccountSession {
                 let mut credentials = self.key_manager.unlock_storage(storage)?;
                 credentials.add_key(private_key.clone())?;
                 state.credentials = Some(credentials.storage()?);
-                state.keys.insert(public_key.to_string(), metadata.clone());
+                // Another login may already use this key. Importing custody
+                // must not replace its description or remove its mappings.
+                state
+                    .keys
+                    .entry(public_key.to_string())
+                    .or_insert_with(|| metadata.clone());
                 Ok(())
             })
             .await

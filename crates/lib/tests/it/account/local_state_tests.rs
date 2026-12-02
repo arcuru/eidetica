@@ -481,6 +481,30 @@ async fn managed_permission_fixture() -> (eidetica::Instance, eidetica::AccountS
     (instance, owner)
 }
 
+#[tokio::test]
+async fn managed_key_import_preserves_existing_account_mapping() {
+    use eidetica::auth::crypto::PrivateKey;
+
+    let (instance, mut owner) = managed_permission_fixture().await;
+    let mut alias = instance.login_account("observer", "").await.unwrap();
+    let app_key = PrivateKey::generate();
+    let key = owner
+        .import_private_key(app_key.clone(), Some("app"))
+        .await
+        .unwrap();
+    let target = owner.create_database(Doc::new(), &key).await.unwrap();
+    assert_eq!(owner.find_key(target.root_id()).unwrap(), Some(key.clone()));
+    assert_eq!(alias.find_key(target.root_id()).unwrap(), None);
+
+    // The caller supplies the same app key to a second bundle. Custody
+    // changes for this login, but no Account-wide mapping should change.
+    alias.import_private_key(app_key, None).await.unwrap();
+    for login in [&owner, &alias] {
+        assert_eq!(login.find_key(target.root_id()).unwrap(), Some(key.clone()));
+        login.open_database(target.root_id()).await.unwrap();
+    }
+}
+
 async fn revoke_mapping_authority(
     owner: &eidetica::AccountSession,
     observer: &mut eidetica::AccountSession,
