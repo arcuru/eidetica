@@ -117,7 +117,10 @@ sequenceDiagram
    Both authentication paths enter the same public-key session state; neither bypasses per-tree Auth.
 3. **Optional session-key registration**: once authenticated, the client may prove possession of additional pubkeys via `SessionKeyChallenge`/`SessionKeyRegister`. Each successfully proven pubkey joins the connection's `session_keyset` and can then act as the identity on subsequent ops. See [Session Keyset](#session-keyset) below.
 4. **Authenticated request loop**: every storage operation travels inside `ServiceRequest::AuthenticatedDb`. The server handles requests in connection order. `RemoteConnection` serializes frame writes, not response waits; its background reader associates responses with pending callers in FIFO order and dispatches notifications separately.
-5. **Termination**: client closes its write half (EOF); the server detects EOF and cleans up.
+5. **Termination**: when the client closes its write half, the server detects EOF and cleans up.
+   If the server cannot write a frame, it shuts down its write half so pending callers receive a connection error.
+   The server stops reading requests on that connection without cancelling work already in dispatch.
+   A lost reply does not imply rollback, and the SDK does not retry the request.
 
 ### Explicit connection retirement
 
