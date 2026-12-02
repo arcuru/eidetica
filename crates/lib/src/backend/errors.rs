@@ -74,6 +74,14 @@ pub enum BackendError {
         id: ID,
     },
 
+    /// The Entry's canonical encoding exceeds the caller's byte cap.
+    #[error("Entry exceeds the {max_bytes}-byte read limit")]
+    EntryTooLarge { max_bytes: usize },
+
+    /// The backend cannot enforce an Entry read cap before materializing the result.
+    #[error("Bounded Entry reads are not supported by this backend")]
+    BoundedEntryReadUnsupported,
+
     /// Entry failed structural validation.
     #[error("Entry {entry_id} failed validation: {reason}")]
     EntryValidationFailed {

@@ -378,6 +378,10 @@ impl BackendImpl for SplitBackend {
         self.primary.get(id).await
     }
 
+    async fn get_bounded(&self, id: &ID, max_bytes: usize) -> Result<(Entry, usize)> {
+        self.primary.get_bounded(id, max_bytes).await
+    }
+
     async fn get_verification_status(&self, id: &ID) -> Result<VerificationStatus> {
         self.primary.get_verification_status(id).await
     }

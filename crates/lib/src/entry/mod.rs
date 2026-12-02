@@ -24,7 +24,7 @@ use crate::{
     Result,
     auth::{
         crypto::{PrivateKey, sign_entry},
-        types::AuthInfo,
+        types::{AuthInfo, SigKey},
     },
     constants::ROOT,
     store::StoreError,
@@ -172,10 +172,10 @@ where
     Ok(version)
 }
 
-/// Lazily-computed cache of an `Entry`'s content-addressable ID.
+/// Lazily-computed cache of an `Entry`'s ID and canonical byte length.
 ///
-/// The ID is a pure function of the entry's DAG-CBOR encoding, so it can be computed
-/// once and reused. The cache is derived state and deliberately invisible to everything
+/// Both are derived from the entry's DAG-CBOR encoding, so they can be computed once
+/// and reused. The cache is derived state and deliberately invisible to everything
 /// that observes an entry's content: it is skipped by serde (so it never reaches the wire
 /// format or the hash input), ignored by equality, and hidden from `Debug`.
 ///
@@ -183,11 +183,11 @@ where
 /// mutation: content changes go through [`Entry::with_auth`], which consumes the entry and
 /// returns a new one with a fresh cache.
 #[derive(Clone, Default)]
-struct IdCache(OnceLock<ID>);
+struct IdCache(OnceLock<(ID, usize)>);
 
 impl IdCache {
-    /// Return the cached ID, computing and storing it on first use.
-    fn get_or_init(&self, compute: impl FnOnce() -> ID) -> &ID {
+    /// Return the cached ID and encoded length, computing both on first use.
+    fn get_or_init(&self, compute: impl FnOnce() -> (ID, usize)) -> &(ID, usize) {
         self.0.get_or_init(compute)
     }
 }
@@ -235,7 +235,7 @@ pub struct Entry {
     /// and therefore every existing entry ID — unchanged.
     #[serde(rename = "sig")]
     auth: AuthInfo,
-    /// Memoized content-addressable ID. Derived state; see [`IdCache`].
+    /// Memoized content-addressable ID and encoded length. Derived state; see [`IdCache`].
     #[serde(skip)]
     id_cache: IdCache,
 }
@@ -276,11 +276,79 @@ impl Entry {
     /// carries a fixed-size digest buffer, so comparison-heavy callers — sorting a slice of
     /// entries, scanning one for a match — avoid a copy per access by borrowing instead.
     pub fn id_ref(&self) -> &ID {
+        &self.identity_and_size().0
+    }
+
+    /// Return the canonical length if this Entry fits the request. After a
+    /// JSON restart the memo may be cold. Bound the size of the encoder's
+    /// temporary map buffers before invoking it, not just its output writer.
+    pub(crate) fn bounded_canonical_len(&self, max_bytes: usize) -> Option<usize> {
+        if self.id_cache.0.get().is_none() {
+            self.check_encoding_input(max_bytes)?;
+        }
+        let size = self.identity_and_size().1;
+        (size <= max_bytes).then_some(size)
+    }
+
+    fn check_encoding_input(&self, mut remaining: usize) -> Option<()> {
+        // Charge the variable-sized fields without scanning or copying their
+        // contents. Keep this list in sync with the encoded fields so the
+        // exact near-limit encode can allocate only O(max_bytes).
+        fn charge_bytes(remaining: &mut usize, size: usize) -> Option<()> {
+            *remaining = remaining.checked_sub(size)?;
+            Some(())
+        }
+        fn charge_links(remaining: &mut usize, ids: &[ID]) -> Option<()> {
+            if ids.len() > *remaining {
+                return None;
+            }
+            for id in ids {
+                // A DAG-CBOR CID also has a tag, byte-string header and
+                // identity byte. The empty ID is encoded as null instead.
+                charge_bytes(
+                    remaining,
+                    id.as_cid().map_or(1, |cid| cid.encoded_len() + 4),
+                )?;
+            }
+            Some(())
+        }
+        charge_links(&mut remaining, &self.tree.parents)?;
+        charge_bytes(
+            &mut remaining,
+            self.tree.metadata.as_ref().map_or(0, Vec::len),
+        )?;
+        // Each node includes at least the map, name and parents headers and
+        // field names. A coarse lower bound avoids mirroring the codec.
+        charge_bytes(&mut remaining, self.subtrees.len().saturating_mul(8))?;
+        for subtree in &self.subtrees {
+            charge_bytes(&mut remaining, subtree.name.len())?;
+            charge_links(&mut remaining, &subtree.parents)?;
+            charge_bytes(&mut remaining, subtree.data.as_ref().map_or(0, Vec::len))?;
+        }
+        charge_bytes(
+            &mut remaining,
+            self.auth.signature.as_ref().map_or(0, String::len),
+        )?;
+        charge_bytes(
+            &mut remaining,
+            self.auth.hint().name.as_ref().map_or(0, String::len),
+        )?;
+        if let SigKey::Delegation { path, .. } = &self.auth.key {
+            charge_bytes(&mut remaining, path.len().saturating_mul(8))?;
+            for step in path {
+                charge_links(&mut remaining, std::slice::from_ref(&step.tree))?;
+                charge_links(&mut remaining, &step.tips)?;
+            }
+        }
+        Some(())
+    }
+
+    fn identity_and_size(&self) -> &(ID, usize) {
         self.id_cache.get_or_init(|| {
             let bytes = self
                 .to_dagcbor()
                 .expect("Failed to serialize entry to DAG-CBOR for ID");
-            ID::from_dagcbor_bytes(bytes)
+            (ID::from_dagcbor_bytes(&bytes), bytes.len())
         })
     }
 
