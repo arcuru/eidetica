@@ -102,6 +102,13 @@ A fresh installation does not learn another installation's keys or activation ch
 All local edits reread and compare/exchange the observed native bytes.
 Mapping and preference edits are one atomic replacement, so concurrent sessions retain unrelated changes.
 After a lost acknowledgement, mapping caches are refreshed from persisted local state before the original error is reported.
+
+Sessions sharing a login see each other's mappings without logging in again.
+`open_database`, `open_database_with_key` and `open_reference` read current local state before selecting a signer.
+The synchronous `find_key` and `key_mapping` answer from the session's latest completed read: any async local-state read, such as `databases()` or `tracked_database()`, and the session's own edits install a fresh view before returning.
+A read publishes only if no other publication happened since it began, so an older read never replaces a newer view; under sustained contention a barrier fails with a retryable error rather than returning stale mappings.
+Another session's edit reaches the synchronous lookups at the next such read, not by notification.
+Mappings select only keys this session holds and never change an existing handle.
 This is not a transaction with peer approval, database creation or login registration; those earlier effects can survive later bookkeeping failure.
 
 For all convenience logins, `KeyStorage::Encrypted` contains a `CredentialBundle` as described below.

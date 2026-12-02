@@ -95,7 +95,28 @@ pub struct AccountSession {
     /// Caller-held sessions have no daemon registration; their bookkeeping is
     /// session-local and never sent to the service credential store.
     caller_state: Option<tokio::sync::Mutex<super::local_state::LocalAccountState>>,
+
+    /// Public signer mappings as of the latest completed local-state read,
+    /// serving the synchronous lookups. Async opens read current state first.
+    mapping_view: std::sync::RwLock<MappingView>,
 }
+
+/// A published mapping observation. `revision` orders publications: a read
+/// may publish only if no other publication happened since it started, so a
+/// slower, older read never replaces a newer view.
+struct MappingView {
+    revision: u64,
+    keys: std::collections::BTreeMap<String, super::AccountKey>,
+}
+
+impl MappingView {
+    fn new(keys: std::collections::BTreeMap<String, super::AccountKey>) -> std::sync::RwLock<Self> {
+        std::sync::RwLock::new(Self { revision: 0, keys })
+    }
+}
+
+/// Bound on reread attempts when concurrent reads keep publishing first.
+const MAPPING_VIEW_ATTEMPTS: usize = 8;
 
 impl std::fmt::Debug for AccountSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -130,6 +151,12 @@ impl AccountSession {
         instance: Instance,
         key_manager: AccountKeyManager,
     ) -> Self {
+        let keys = key_manager
+            .list_key_ids()
+            .into_iter()
+            .filter_map(|id| key_manager.get_key_metadata(&id).cloned())
+            .map(|metadata| (metadata.key_id.to_string(), metadata))
+            .collect();
         Self {
             login_id,
             username: account_info.username.clone(),
@@ -138,6 +165,7 @@ impl AccountSession {
             key_manager,
             account_info: Some(account_info),
             caller_state: None,
+            mapping_view: MappingView::new(keys),
         }
     }
 
@@ -201,7 +229,8 @@ impl AccountSession {
             keys: keys.clone(),
             ..Default::default()
         };
-        let key_manager = AccountKeyManager::new(credentials, keys.into_values().collect())?;
+        let key_manager =
+            AccountKeyManager::new(credentials, keys.clone().into_values().collect())?;
         Ok(Self {
             login_id: String::new(),
             username: String::new(),
@@ -210,30 +239,71 @@ impl AccountSession {
             key_manager,
             account_info: None,
             caller_state: Some(tokio::sync::Mutex::new(state)),
+            mapping_view: MappingView::new(keys),
         })
     }
 
-    async fn read_local_state(&self) -> Result<super::local_state::LocalAccountState> {
+    async fn read_state_unpublished(&self) -> Result<super::local_state::LocalAccountState> {
         match &self.caller_state {
             Some(state) => Ok(state.lock().await.clone()),
             None => super::local_state::read(&self.instance, &self.login_id).await,
         }
     }
 
+    fn mapping_revision(&self) -> u64 {
+        self.mapping_view.read().unwrap().revision
+    }
+
+    /// Install `state` only if nothing was published since `revision` was
+    /// captured, before the read or write that produced `state` began.
+    fn publish_mappings(
+        &self,
+        revision: u64,
+        state: &super::local_state::LocalAccountState,
+    ) -> bool {
+        let mut view = self.mapping_view.write().unwrap();
+        if view.revision != revision {
+            return false;
+        }
+        view.keys = state.keys.clone();
+        view.revision += 1;
+        true
+    }
+
+    /// Read current local state and install its mappings: a barrier for the
+    /// synchronous lookups. Each attempt starts a new read after this call, so
+    /// a read that began earlier can never satisfy it.
+    async fn read_local_state(&self) -> Result<super::local_state::LocalAccountState> {
+        for _ in 0..MAPPING_VIEW_ATTEMPTS {
+            let revision = self.mapping_revision();
+            let state = self.read_state_unpublished().await?;
+            if self.publish_mappings(revision, &state) {
+                return Ok(state);
+            }
+        }
+        Err(AccountError::LocalStateContended.into())
+    }
+
     async fn update_local_state(
         &self,
         edit: impl FnMut(&mut super::local_state::LocalAccountState) -> Result<()>,
     ) -> Result<super::local_state::LocalAccountState> {
-        if let Some(state) = &self.caller_state {
+        let revision = self.mapping_revision();
+        let next = if let Some(state) = &self.caller_state {
             let mut state = state.lock().await;
             let mut next = state.clone();
             let mut edit = edit;
             edit(&mut next)?;
             *state = next.clone();
-            Ok(next)
+            next
         } else {
-            super::local_state::update(&self.instance, &self.login_id, edit).await
+            super::local_state::update(&self.instance, &self.login_id, edit).await?
+        };
+        // A completed edit is visible to this session's lookups on return.
+        if !self.publish_mappings(revision, &next) {
+            self.read_local_state().await?;
         }
+        Ok(next)
     }
 
     async fn refresh_local_sync(&self) -> Result<()> {
@@ -561,14 +631,16 @@ impl AccountSession {
     /// - Returns an error if no SigKey mapping exists
     /// - Returns an error if the key is not in the AccountKeyManager
     pub async fn open_database(&self, root_id: &ID) -> Result<Database> {
-        // Find an appropriate key for this database
+        // Select from current local state, not only this session's last view:
+        // another session may have mapped the target since this one began.
+        self.read_local_state().await?;
         let key_id = self.find_key(root_id)?.ok_or_else(|| {
             super::errors::AccountError::NoKeyForDatabase {
                 database_id: root_id.clone(),
             }
         })?;
 
-        self.open_database_with_key(root_id, &key_id).await
+        self.open_with_published_mapping(root_id, &key_id).await
     }
 
     /// Open an existing database with an explicitly chosen key.
@@ -594,6 +666,15 @@ impl AccountSession {
     /// - Returns an error if the account does not hold a key with that pubkey
     /// - Returns an error if the key has no SigKey mapping for this database
     pub async fn open_database_with_key(
+        &self,
+        root_id: &ID,
+        key_id: &PublicKey,
+    ) -> Result<Database> {
+        self.read_local_state().await?;
+        self.open_with_published_mapping(root_id, key_id).await
+    }
+
+    async fn open_with_published_mapping(
         &self,
         root_id: &ID,
         key_id: &PublicKey,
@@ -698,7 +779,11 @@ impl AccountSession {
     /// Find which key can access a database.
     ///
     /// Searches this account's keys to find one that can access the specified database.
-    /// Considers the SigKey mappings stored in account key metadata.
+    /// Considers the SigKey mappings from this session's latest completed
+    /// local-state read. Async reads such as [`Self::databases`] and this
+    /// session's own edits refresh it; another session's later edit is not
+    /// visible here until such a read. [`Self::open_database`] reads current
+    /// state itself.
     ///
     /// Returns the key_id of a suitable key, preferring keys with mappings for this database.
     ///
@@ -708,10 +793,13 @@ impl AccountSession {
     /// # Returns
     /// Some(key_id) if a suitable key is found, None if no keys can access this database
     pub fn find_key(&self, database_id: &ID) -> Result<Option<PublicKey>> {
-        // Iterate through all keys and find ones with SigKey mappings for this database
+        // Probe held keys in creation order against one published view.
+        let view = self.mapping_view.read().unwrap();
         for key_id in self.key_manager.list_key_ids() {
-            if let Some(metadata) = self.key_manager.get_key_metadata(&key_id)
-                && metadata.database_sigkeys.contains_key(database_id)
+            if view
+                .keys
+                .get(&key_id.to_string())
+                .is_some_and(|metadata| metadata.database_sigkeys.contains_key(database_id))
             {
                 return Ok(Some(key_id));
             }
@@ -741,13 +829,19 @@ impl AccountSession {
     /// # Errors
     /// Returns an error if the key_id doesn't exist in the AccountKeyManager
     pub fn key_mapping(&self, key_id: &PublicKey, database_id: &ID) -> Result<Option<SigKey>> {
-        let metadata = self.key_manager.get_key_metadata(key_id).ok_or_else(|| {
-            super::errors::AccountError::KeyNotFound {
+        // Public mappings can select only a signer this session actually holds.
+        if self.key_manager.get_signing_key(key_id).is_none() {
+            return Err(super::errors::AccountError::KeyNotFound {
                 key_id: key_id.to_string(),
             }
-        })?;
-
-        match metadata.database_sigkeys.get(database_id) {
+            .into());
+        }
+        let view = self.mapping_view.read().unwrap();
+        match view
+            .keys
+            .get(&key_id.to_string())
+            .and_then(|metadata| metadata.database_sigkeys.get(database_id))
+        {
             None => Ok(None), // no mapping exists
             Some(None) => {
                 // Default: pubkey identity derived directly from key_id

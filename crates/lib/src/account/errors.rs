@@ -16,6 +16,9 @@ pub enum AccountError {
     #[error("Invalid local Account state database: {reason}")]
     InvalidLocalAccountDatabase { reason: String },
 
+    #[error("Local Account state kept changing during a read; retry")]
+    LocalStateContended,
+
     #[error("Account not found: {username}")]
     AccountNotFound { username: String },
 

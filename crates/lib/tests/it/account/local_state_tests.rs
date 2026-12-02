@@ -243,3 +243,95 @@ async fn service_creation_failure_retains_committed_root() {
     shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+async fn retained_session_opens_later_reference(
+    creator: &mut eidetica::AccountSession,
+    observer: &eidetica::AccountSession,
+    extra: &eidetica::auth::crypto::PublicKey,
+) {
+    use eidetica::{auth::crypto::verify_entry_signature, store::DocStore};
+
+    assert_eq!(creator.account().id(), observer.account().id());
+    assert!(observer.get_signing_key(extra).is_ok());
+    let target = creator.create_database(Doc::new(), extra).await.unwrap();
+    creator
+        .set_reference("app", "later", target.root_id())
+        .await
+        .unwrap();
+    assert_eq!(
+        observer.reference("app", "later").await.unwrap().as_ref(),
+        Some(target.root_id()),
+        "the ordinary catalog already sees the target"
+    );
+    // No refresh, callback drain, retry, or re-login before the open.
+    let opened = observer
+        .open_reference("app", "later")
+        .await
+        .expect("a retained session must open a newly mapped target")
+        .unwrap();
+    let tx = opened.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("data")
+        .await
+        .unwrap()
+        .set("message", "retained session")
+        .await
+        .unwrap();
+    let entry = tx.commit().await.unwrap();
+    verify_entry_signature(&opened.get_entry(entry).await.unwrap(), extra).unwrap();
+
+    // Explicit read-and-install barrier for synchronous lookup compatibility.
+    assert!(
+        observer
+            .databases()
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.database_id == *target.root_id())
+    );
+    assert_eq!(
+        observer.find_key(target.root_id()).unwrap().as_ref(),
+        Some(extra)
+    );
+}
+
+#[tokio::test]
+async fn retained_embedded_session_opens_later_reference() {
+    let (instance, mut creator, extra) =
+        crate::helpers::test_local_instance_with_user_and_key("mapping-owner", None).await;
+    let observer = instance.login_account("mapping-owner", "").await.unwrap();
+    retained_session_opens_later_reference(&mut creator, &observer, &extra).await;
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn retained_unix_session_opens_later_reference() {
+    use eidetica::{Instance, service::ServiceServer};
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (owner, _, extra) =
+            crate::helpers::test_local_instance_with_user_and_key("mapping-owner", None).await;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = directory.path().join("state.sock");
+        let server = ServiceServer::bind(owner, &socket).await.unwrap();
+        let (shutdown, receiver) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(server.run(receiver));
+        let url = format!("unix://{}", socket.display());
+        let creator_client = Instance::connect(&url).await.unwrap();
+        let observer_client = Instance::connect(&url).await.unwrap();
+        let mut creator = creator_client
+            .login_account("mapping-owner", "")
+            .await
+            .unwrap();
+        let observer = observer_client
+            .login_account("mapping-owner", "")
+            .await
+            .unwrap();
+        retained_session_opens_later_reference(&mut creator, &observer, &extra).await;
+        shutdown.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .expect("Unix stale-open regression stalled");
+}
