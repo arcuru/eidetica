@@ -302,7 +302,7 @@ pub(crate) async fn build_account_session(
         None => true,
     };
     let mut key_manager = None;
-    super::local_state::update(instance, &scope, |state| {
+    Box::pin(super::local_state::update(instance, &scope, |state| {
         if state.credentials.is_none() {
             state.credentials = Some(account_info.credentials.bundle.clone());
         }
@@ -333,7 +333,7 @@ pub(crate) async fn build_account_session(
         )?);
         state.last_login = Some(instance.clock().now_secs());
         Ok(())
-    })
+    }))
     .await?;
     let key_manager = key_manager.ok_or(AccountError::InvalidLocalState)?;
 

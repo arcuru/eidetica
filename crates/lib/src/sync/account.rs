@@ -340,6 +340,12 @@ mod tests {
         let tx = account.new_transaction().await?;
         tx.get_settings()?.revoke_auth_key(&instance.id()).await?;
         tx.commit().await?;
+        assert!(
+            local_state::read_managed_tracking(&instance, "", account.root_id())
+                .await
+                .is_err(),
+            "the revoked device must not be able to read managed preferences"
+        );
         sync.reconcile_account_settings().await?;
         let tx = sync.sync_tree.new_transaction().await?;
         let manager = AccountSyncManager::new(&tx);

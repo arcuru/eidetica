@@ -230,13 +230,7 @@ impl LocalScope {
         if self.local_db.get().is_some() {
             LocalShareScope::Managed(Arc::downgrade(self))
         } else {
-            let native = Self::background(&self.login_id, &self.account_id);
-            #[cfg(all(unix, feature = "service"))]
-            let native = Self {
-                proof_epoch: self.proof_epoch,
-                ..native
-            };
-            LocalShareScope::Native(Arc::new(native))
+            LocalShareScope::Native(Arc::new(Self::background(&self.login_id, &self.account_id)))
         }
     }
 
@@ -270,7 +264,8 @@ impl LocalScope {
 
     pub(super) fn require_live(&self, _instance: &Instance) -> Result<()> {
         #[cfg(all(unix, feature = "service"))]
-        if let Some(connection) = _instance.remote_connection()
+        if self.format.get() == Some(&LocalAccountStateFormat::Managed)
+            && let Some(connection) = _instance.remote_connection()
             && (self.proof_epoch.is_none() || connection.proof_epoch() != self.proof_epoch)
         {
             return Err(super::AccountError::LocalStateUnavailable {
@@ -350,11 +345,11 @@ async fn format(instance: &Instance) -> Result<LocalAccountStateFormat> {
 
 impl LocalScope {
     async fn format(&self, instance: &Instance) -> Result<LocalAccountStateFormat> {
+        let format = *self.format.get_or_try_init(|| format(instance)).await?;
+        // Native reads keep the existing per-login checks and wire errors.
+        // Only managed views need to retire on replacement of this proof.
         self.require_live(instance)?;
-        self.format
-            .get_or_try_init(|| format(instance))
-            .await
-            .copied()
+        Ok(format)
     }
 }
 

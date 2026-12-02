@@ -297,7 +297,14 @@ impl AccountSession {
             *state = next.clone();
             next
         } else {
-            super::local_state::update(&self.instance, self.scope()?, edit).await?
+            // The managed edit nests signed transaction preparation in the
+            // registered-session future. Keep that frame off the caller's stack.
+            Box::pin(super::local_state::update(
+                &self.instance,
+                self.scope()?,
+                edit,
+            ))
+            .await?
         };
         // A completed edit is visible to this session's lookups on return.
         if !self.mapping_view.publish(revision, Some(next.keys.clone())) {

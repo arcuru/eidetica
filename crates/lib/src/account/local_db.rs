@@ -19,7 +19,7 @@ use crate::{
             DelegatedTreeRef, DelegationStep, Permission, PermissionBounds, SigKey, TreeReference,
         },
     },
-    backend::LocalAccountStateFormat,
+    backend::{BackendError, BackendImpl, LocalAccountStateFormat},
     constants::{INDEX, LOCAL_ACCOUNT_STATE, ROOT, SETTINGS},
     crdt::Doc,
     database::DatabaseKey,
@@ -244,13 +244,13 @@ pub(crate) async fn local_publish(
 
 /// A local Account state genesis for exactly `(instance_id, account_id)`,
 /// whose Auth is a single delegation to that Account and nothing else.
-pub(crate) fn marker_account(genesis: &Entry) -> Result<ID> {
+fn marker_account(genesis: &Entry) -> Result<ID> {
     let marker: Marker = serde_json::from_slice(genesis.data(LOCAL_ACCOUNT_STATE)?)
         .map_err(|_| invalid("unsupported marker"))?;
     Ok(marker.account_id)
 }
 
-pub(crate) fn validate_genesis(
+fn validate_genesis(
     genesis: &Entry,
     account_id: &ID,
     instance_id: &crate::auth::crypto::PublicKey,
@@ -305,11 +305,7 @@ pub(crate) fn validate_genesis(
 /// The bootstrap and write boundaries share the same root lock. An unbound
 /// candidate can never acquire children; an edit must consume the current
 /// verified frontier, not a causal sibling based on an obsolete preference.
-pub(crate) async fn admit_append(
-    instance: &Instance,
-    genesis: &Entry,
-    entry: &Entry,
-) -> Result<()> {
+async fn admit_append(instance: &Instance, genesis: &Entry, entry: &Entry) -> Result<()> {
     let root = genesis.id();
     let account = marker_account(genesis)?;
     if local_bound_root(instance, &account).await?.as_ref() != Some(&root) {
@@ -332,6 +328,61 @@ pub(crate) async fn admit_append(
         return Err(crate::transaction::TransactionError::LocalAccountStateConflict.into());
     }
     Ok(())
+}
+
+pub(crate) enum ManagedWrite {
+    Genesis,
+    Append(ID),
+}
+
+/// Verify a managed write at the owner while the caller holds its root lock.
+/// Ordinary entries keep the generic commit and verification paths.
+pub(crate) async fn validate_managed_write(
+    instance: &Instance,
+    engine: &dyn BackendImpl,
+    tree_id: &ID,
+    entry: &Entry,
+) -> Result<Option<ManagedWrite>> {
+    use crate::transaction::TransactionError;
+
+    if entry.is_instance_local_root() {
+        let account = marker_account(entry)?;
+        let auth = validate_genesis(entry, &account, &instance.id())?;
+        entry.validate()?;
+        if !crate::auth::AuthValidator::new()
+            .validate_entry(entry, &auth, Some(instance))
+            .await?
+        {
+            return Err(TransactionError::EntryValidationFailed.into());
+        }
+        return Ok(Some(ManagedWrite::Genesis));
+    }
+    let Some(root) = entry.root() else {
+        return Ok(None);
+    };
+    // The write lock must belong to the signed tree, not another envelope.
+    if &root != tree_id {
+        return Err(BackendError::EntryNotInTree {
+            entry_id: entry.id(),
+            tree_id: tree_id.clone(),
+        }
+        .into());
+    }
+    let genesis = match engine.get(&root).await {
+        Ok(genesis) if genesis.is_instance_local_root() => genesis,
+        Ok(_) => return Ok(None),
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    admit_append(instance, &genesis, entry).await?;
+    if !Database::open(instance, &root)
+        .await?
+        .validate_managed_append(entry)
+        .await?
+    {
+        return Err(TransactionError::EntryValidationFailed.into());
+    }
+    Ok(Some(ManagedWrite::Append(marker_account(&genesis)?)))
 }
 
 /// Validate a published binding's genesis and open it with the signer's

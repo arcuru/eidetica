@@ -1605,53 +1605,33 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
-        let mut verification = verification;
-        let mut managed_edit = None;
-        if let Some(engine) = self.backend().local_engine()
+        let managed = if let Some(engine) = self.backend().local_engine()
             && engine.local_account_state_format().await?
                 == crate::backend::LocalAccountStateFormat::Managed
         {
-            use crate::{account::local_db, transaction::TransactionError};
-            if entry.is_instance_local_root() {
-                let account = local_db::marker_account(&entry)?;
-                let auth = local_db::validate_genesis(&entry, &account, &self.id())?;
-                entry.validate()?;
-                if !crate::auth::AuthValidator::new()
-                    .validate_entry(&entry, &auth, Some(self))
-                    .await?
-                {
-                    return Err(TransactionError::EntryValidationFailed.into());
-                }
-                verification = VerificationStatus::Verified;
-            } else if let Some(root) = entry.root() {
-                // The lock identity must come from the signed history, never
-                // an unrelated request envelope.
-                if &root != tree_id {
-                    return Err(BackendError::EntryNotInTree {
-                        entry_id: entry.id(),
-                        tree_id: tree_id.clone(),
-                    }
-                    .into());
-                }
-                match engine.get(&root).await {
-                    Ok(genesis) if genesis.is_instance_local_root() => {
-                        local_db::admit_append(self, &genesis, &entry).await?;
-                        if !Database::open(self, &root)
-                            .await?
-                            .validate_managed_append(&entry)
-                            .await?
-                        {
-                            return Err(TransactionError::EntryValidationFailed.into());
-                        }
-                        verification = VerificationStatus::Verified;
-                        managed_edit = Some((local_db::marker_account(&genesis)?, entry.id()));
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.is_not_found() => {}
-                    Err(error) => return Err(error),
-                }
+            // Proof resolution is a large future; keep it out of the generic
+            // transaction frame used by every ordinary database operation.
+            Box::pin(crate::account::local_db::validate_managed_write(
+                self,
+                engine.as_ref(),
+                tree_id,
+                &entry,
+            ))
+            .await?
+        } else {
+            None
+        };
+        let verification = if managed.is_some() {
+            VerificationStatus::Verified
+        } else {
+            verification
+        };
+        let managed_edit = match managed {
+            Some(crate::account::local_db::ManagedWrite::Append(account)) => {
+                Some((account, entry.id()))
             }
-        }
+            _ => None,
+        };
         self.backend()
             .write_entry(verification, entry, source)
             .await?;

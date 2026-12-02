@@ -300,11 +300,15 @@ impl<'a> AccountSyncManager<'a> {
         let db_id_str = database_id.to_string();
 
         let users_path = path!(&db_id_str, "users");
-        let users_result = database_users.get_path_as::<String>(&users_path).await;
-        let users: Vec<serde_json::Value> = users_result
-            .ok()
+        // Reconciliation reads after unlink has staged a tombstone for
+        // the whole database row. A historical path fallback at `users`
+        // would see the removed link and resurrect it under a new setting.
+        let users: Vec<serde_json::Value> = database_users
+            .try_get_path(&users_path)
+            .await?
+            .and_then(|value| String::try_from(&value).ok())
             .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_else(Vec::new);
+            .unwrap_or_default();
 
         let mut result = Vec::new();
         for user in users {
