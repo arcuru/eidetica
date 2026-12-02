@@ -381,8 +381,10 @@ async fn retained_unix(managed: bool) {
     use eidetica::{Instance, service::ServiceServer};
     use std::{os::unix::fs::PermissionsExt, time::Duration};
 
+    // Fixture creation exercises the selected SQL primary and can outlast
+    // the wire deadline under matrix load. Bound the Unix operations themselves.
+    let (owner, _, extra) = user_with_key(managed, "mapping-owner").await;
     tokio::time::timeout(Duration::from_secs(30), async {
-        let (owner, _, extra) = user_with_key(managed, "mapping-owner").await;
         let directory = tempfile::tempdir().unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = directory.path().join("state.sock");
