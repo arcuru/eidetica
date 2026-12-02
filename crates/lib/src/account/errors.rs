@@ -36,6 +36,13 @@ pub enum AccountError {
     )]
     LocalStatePartiallyUpdated { source: Box<crate::Error> },
 
+    /// The signed working-set Entry may already be stored. Check its CID before retrying.
+    #[error("Local Account state Entry {entry_id} was not acknowledged: {source}")]
+    LocalStateCommitUnacknowledged {
+        entry_id: ID,
+        source: Box<crate::Error>,
+    },
+
     #[error("Key {key_id} is held, but its working-state update did not complete: {source}")]
     KeyMetadataIncomplete {
         key_id: String,

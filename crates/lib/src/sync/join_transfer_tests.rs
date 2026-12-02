@@ -47,6 +47,9 @@ struct FaultBackend {
 
 #[async_trait]
 impl BackendImpl for FaultBackend {
+    async fn local_account_state_format(&self) -> Result<crate::backend::LocalAccountStateFormat> {
+        self.inner.local_account_state_format().await
+    }
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.inner.local_account_record(name).await
     }
@@ -797,6 +800,56 @@ async fn wildcard_database(instance: &Instance) -> Result<Database> {
     })
     .await?;
     Ok(db)
+}
+
+#[tokio::test]
+async fn managed_working_set_reports_unacknowledged_cid() -> Result<()> {
+    use crate::account::{AccountError, SyncSettings, TrackedDatabase, local_db};
+
+    let backend = Arc::new(InMemory::new());
+    backend.activate_managed_local_account_state().await?;
+    let (instance, _sync, fault) = destination(backend.clone()).await?;
+    let mut user = instance.login_account("client", "").await?;
+    let key = user.get_default_key()?;
+    let target = wildcard_database(&instance).await?;
+    let root = local_db::local_bound_root(&instance, user.account().id())
+        .await?
+        .expect("managed login provisions its working set");
+    let previous = backend.verified_snapshot(&root).await?;
+    *fault.lock().unwrap() = Some((Fault::AckTree, root.clone()));
+    let settings = SyncSettings::disabled().with_interval(43);
+    let error = user
+        .track_database(target.root_id(), &key, settings.clone())
+        .await
+        .unwrap_err();
+    *fault.lock().unwrap() = None;
+
+    let cut = backend.verified_snapshot(&root).await?;
+    let [entry_id] = cut.tips() else {
+        panic!("expected one verified working-set tip, got {cut:?}");
+    };
+    assert!(
+        matches!(error, Error::Account(ref error)
+            if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { entry_id: reported, .. }
+                if reported == entry_id)),
+        "{error}"
+    );
+    assert_eq!(
+        backend.get_verification_status(entry_id).await?,
+        VerificationStatus::Verified
+    );
+    assert_eq!(backend.get(entry_id).await?.parents()?, previous.tips());
+    let working = Database::open(&instance, &root).await?;
+    let rows = local_db::WorkingSet::read_at(&working, &cut).await?;
+    assert_eq!(
+        rows.databases.get(&target.root_id().to_string()),
+        Some(&TrackedDatabase {
+            database_id: target.root_id().clone(),
+            key_id: key,
+            sync_settings: settings,
+        })
+    );
+    Ok(())
 }
 
 #[tokio::test]

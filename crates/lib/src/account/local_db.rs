@@ -715,7 +715,7 @@ impl WorkingSet {
         changed |= apply(&tx, TRACKED, &before.databases, &self.databases).await?;
         changed |= apply(&tx, IDENTITIES, &before.identities, &self.identities).await?;
         if changed {
-            tx.commit().await?;
+            tx.commit_working_set().await?;
         }
         Ok(())
     }

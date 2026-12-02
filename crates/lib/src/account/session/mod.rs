@@ -955,9 +955,8 @@ impl AccountSession {
                 Self::map_key_in_state(state, key_id, database_id, sigkey.clone())
             })
             .await;
-        self.refresh_key_metadata(key_id).await?;
-        result?;
-        Ok(())
+        let refreshed = self.refresh_key_metadata(key_id).await;
+        result.and(refreshed)
     }
 
     fn map_key_in_state(
@@ -1795,8 +1794,8 @@ impl AccountSession {
             .await;
         // A lost acknowledgement is not rollback: reconcile from persisted
         // local bytes before reporting the original persistence outcome.
-        self.refresh_key_metadata(key_id).await?;
-        result?;
+        let refreshed = self.refresh_key_metadata(key_id).await;
+        result.and(refreshed)?;
         self.refresh_local_sync().await?;
         Ok(())
     }
