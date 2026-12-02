@@ -65,6 +65,8 @@ pub(crate) struct NonFailedState {
 /// outer `InMemory` struct protects all fields atomically.
 #[derive(Debug)]
 pub(crate) struct InMemoryInner {
+    #[cfg(feature = "testing")]
+    main_ancestry_walks: AtomicUsize,
     pub(crate) entries: HashMap<ID, Entry>,
     pub(crate) store_state_namespaces: HashMap<String, RecordNamespace>,
     pub(crate) verification_status: HashMap<ID, VerificationStatus>,
@@ -128,6 +130,8 @@ pub struct InMemory {
     store_state_scan_reads: AtomicUsize,
     #[cfg(feature = "testing")]
     store_history_reads: AtomicUsize,
+    #[cfg(feature = "testing")]
+    entry_loads: AtomicUsize,
     /// Bounds for the derived Store-state materialization cache (one policy
     /// surface; see [`DerivedCachePolicy`]).
     derived_cache_policy: RwLock<DerivedCachePolicy>,
@@ -190,6 +194,19 @@ impl InMemory {
     pub fn store_history_read_count(&self) -> usize {
         self.store_history_reads.load(Ordering::Relaxed)
     }
+
+    /// Counts of point Entry loads and full main-ancestry walks since creation.
+    #[cfg(feature = "testing")]
+    pub fn main_history_read_counts(&self) -> (usize, usize) {
+        (
+            self.entry_loads.load(Ordering::Relaxed),
+            self.inner
+                .read()
+                .unwrap()
+                .main_ancestry_walks
+                .load(Ordering::Relaxed),
+        )
+    }
 }
 
 impl InMemory {
@@ -202,6 +219,8 @@ impl InMemory {
     pub fn new_with_cache_policy(policy: DerivedCachePolicy) -> Self {
         Self {
             inner: RwLock::new(InMemoryInner {
+                #[cfg(feature = "testing")]
+                main_ancestry_walks: Default::default(),
                 entries: HashMap::new(),
                 store_state_namespaces: HashMap::new(),
                 verification_status: HashMap::new(),
@@ -216,6 +235,8 @@ impl InMemory {
             store_state_scan_reads: AtomicUsize::new(0),
             #[cfg(feature = "testing")]
             store_history_reads: AtomicUsize::new(0),
+            #[cfg(feature = "testing")]
+            entry_loads: Default::default(),
             derived_cache_policy: RwLock::new(policy),
             cache_recency: Mutex::new(RecencyState::default()),
         }
@@ -810,6 +831,8 @@ impl BackendImpl for InMemory {
     /// A `Result` containing the `Entry` if found, or a `DatabaseError::EntryNotFound` otherwise.
     /// Returns an owned copy to support concurrent access with internal synchronization.
     async fn get(&self, id: &ID) -> Result<Entry> {
+        #[cfg(feature = "testing")]
+        self.entry_loads.fetch_add(1, Ordering::Relaxed);
         let inner = self.inner.read().unwrap();
         storage::get(&inner, id)
     }
