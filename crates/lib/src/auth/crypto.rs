@@ -4,8 +4,19 @@
 //! entries in the database. The `PublicKey` and `PrivateKey` enums enable
 //! crypto-agility by dispatching to algorithm-specific implementations.
 
+use std::sync::Arc;
+
 use base64ct::{Base64, Encoding};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ml_dsa::pkcs8::{
+    DecodePrivateKey, PrivateKeyInfoRef,
+    der::{
+        Encode, TagMode, TagNumber,
+        asn1::{ContextSpecific, OctetStringRef},
+    },
+    spki::AssociatedAlgorithmIdentifier,
+};
+use ml_dsa::{Keypair, MlDsa44, signature::RandomizedSigner};
 use rand::Rng;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -26,18 +37,67 @@ pub const ED25519_SIGNATURE_SIZE: usize = 64;
 /// Size of authentication challenges in bytes
 pub const CHALLENGE_SIZE: usize = 32;
 
+const ML_DSA_44_PUBLIC_KEY_SIZE: usize = 1312;
+const ML_DSA_44_PRIVATE_KEY_SIZE: usize = 54;
+
 // ==================== Algorithm-Agnostic Key Types ====================
+
+/// Algorithm to use when explicitly generating a signing key.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SigningAlgorithm {
+    /// The default Eidetica signing algorithm.
+    #[default]
+    Ed25519,
+    /// Pure FIPS 204 ML-DSA-44, with an empty context.
+    MlDsa44,
+}
+
+impl SigningAlgorithm {
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::MlDsa44 => "ml-dsa-44",
+        }
+    }
+
+    fn from_tag(tag: &str) -> Result<Self, AuthError> {
+        match tag {
+            "ed25519" => Ok(Self::Ed25519),
+            "ml-dsa-44" => Ok(Self::MlDsa44),
+            _ => Err(AuthError::InvalidKeyFormat {
+                reason: format!("Unknown key algorithm prefix: '{tag}'"),
+            }),
+        }
+    }
+}
+
+fn split_key(s: &str) -> Result<(SigningAlgorithm, &str), AuthError> {
+    let (tag, data) = s
+        .split_once(':')
+        .ok_or_else(|| AuthError::InvalidKeyFormat {
+            reason: "Expected 'algorithm:key' format".to_string(),
+        })?;
+    Ok((SigningAlgorithm::from_tag(tag)?, data))
+}
+
+fn invalid_base64(error: base64ct::Error) -> AuthError {
+    AuthError::InvalidKeyFormat {
+        reason: format!("Invalid base64 for key: {error}"),
+    }
+}
 
 /// Algorithm-agnostic public key for signature verification.
 ///
-/// Wraps algorithm-specific verifying key types in a single enum,
-/// enabling crypto-agility while maintaining zero-cost dispatch for
-/// the common Ed25519 case.
+/// The Ed25519 key stays inline. ML-DSA-44 stores its canonical bytes behind
+/// an indirection and expands them only for verification.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PublicKey {
     /// Ed25519 public key (32 bytes)
     Ed25519(VerifyingKey),
+    /// Canonical raw FIPS 204 public key (1312 bytes).
+    MlDsa44(Arc<[u8; ML_DSA_44_PUBLIC_KEY_SIZE]>),
 }
 
 impl PublicKey {
@@ -55,50 +115,59 @@ impl PublicKey {
                 key.verify(data, &sig)
                     .map_err(|_| AuthError::InvalidSignature)
             }
+            PublicKey::MlDsa44(bytes) => {
+                let signature = ml_dsa::Signature::<MlDsa44>::try_from(signature)
+                    .map_err(|_| AuthError::InvalidSignature)?;
+                let key = ml_dsa::VerifyingKey::<MlDsa44>::decode(bytes.as_ref().into());
+                ml_dsa::Verifier::verify(&key, data, &signature)
+                    .map_err(|_| AuthError::InvalidSignature)
+            }
         }
     }
 
     /// Format the public key as a prefixed string (e.g. `"ed25519:base64..."`).
     pub fn to_prefixed_string(&self) -> String {
-        match self {
-            PublicKey::Ed25519(key) => {
-                let encoded = Base64::encode_string(&key.to_bytes());
-                format!("ed25519:{encoded}")
-            }
-        }
+        let encoded = match self {
+            PublicKey::Ed25519(key) => Base64::encode_string(key.as_bytes()),
+            PublicKey::MlDsa44(key) => Base64::encode_string(key.as_ref()),
+        };
+        format!("{}:{encoded}", self.algorithm())
     }
 
     /// Parse a public key from a prefixed string (e.g. `"ed25519:base64..."`).
     pub fn from_prefixed_string(s: &str) -> Result<Self, AuthError> {
-        let (prefix, key_data) = s
-            .split_once(':')
-            .ok_or_else(|| AuthError::InvalidKeyFormat {
-                reason: "Expected 'algorithm:key' format".to_string(),
-            })?;
-        match prefix {
-            "ed25519" => {
-                let key_bytes =
-                    Base64::decode_vec(key_data).map_err(|e| AuthError::InvalidKeyFormat {
-                        reason: format!("Invalid base64 for key: {e}"),
-                    })?;
-                let key_array: [u8; ED25519_PUBLIC_KEY_SIZE] = key_bytes.try_into().map_err(
-                    |v: Vec<u8>| AuthError::InvalidKeyFormat {
-                        reason: format!(
-                            "Ed25519 public key must be {ED25519_PUBLIC_KEY_SIZE} bytes, got {}",
-                            v.len()
-                        ),
-                    },
-                )?;
-                let verifying_key = VerifyingKey::from_bytes(&key_array).map_err(|e| {
+        let (algorithm, key_data) = split_key(s)?;
+        match algorithm {
+            SigningAlgorithm::Ed25519 => {
+                let mut bytes = [0; ED25519_PUBLIC_KEY_SIZE];
+                let key_array: &[u8; ED25519_PUBLIC_KEY_SIZE] =
+                    Base64::decode(key_data, &mut bytes)
+                        .map_err(invalid_base64)?
+                        .try_into()
+                        .map_err(|_| AuthError::InvalidKeyFormat {
+                            reason: format!(
+                                "Ed25519 public key must be {ED25519_PUBLIC_KEY_SIZE} bytes"
+                            ),
+                        })?;
+                let verifying_key = VerifyingKey::from_bytes(key_array).map_err(|e| {
                     AuthError::KeyParsingFailed {
                         reason: e.to_string(),
                     }
                 })?;
                 Ok(PublicKey::Ed25519(verifying_key))
             }
-            _ => Err(AuthError::InvalidKeyFormat {
-                reason: format!("Unknown key algorithm prefix: '{prefix}'"),
-            }),
+            SigningAlgorithm::MlDsa44 => {
+                let mut bytes = [0; ML_DSA_44_PUBLIC_KEY_SIZE];
+                let key: [u8; ML_DSA_44_PUBLIC_KEY_SIZE] = Base64::decode(key_data, &mut bytes)
+                    .map_err(invalid_base64)?
+                    .try_into()
+                    .map_err(|_| AuthError::InvalidKeyFormat {
+                        reason: format!(
+                            "ML-DSA-44 public key must be {ML_DSA_44_PUBLIC_KEY_SIZE} bytes"
+                        ),
+                    })?;
+                Ok(PublicKey::MlDsa44(Arc::new(key)))
+            }
         }
     }
 
@@ -113,8 +182,10 @@ impl PublicKey {
     /// Get the algorithm name for this key.
     pub fn algorithm(&self) -> &'static str {
         match self {
-            PublicKey::Ed25519(_) => "ed25519",
+            PublicKey::Ed25519(_) => SigningAlgorithm::Ed25519,
+            PublicKey::MlDsa44(_) => SigningAlgorithm::MlDsa44,
         }
+        .tag()
     }
 }
 
@@ -146,27 +217,48 @@ impl<'de> Deserialize<'de> for PublicKey {
 /// [`ZeroizeOnDrop`] implementations.
 #[non_exhaustive]
 #[derive(Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "preserve the public inline Ed25519 variant"
+)]
 pub enum PrivateKey {
     /// Ed25519 signing key (32 bytes)
     Ed25519(SigningKey),
+    /// ML-DSA-44 signing key, shared by cloned signer handles.
+    MlDsa44(Arc<ml_dsa::SigningKey<MlDsa44>>),
 }
 
 impl std::fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PrivateKey::Ed25519(_) => f.write_str("PrivateKey::Ed25519([REDACTED])"),
+            PrivateKey::MlDsa44(_) => f.write_str("PrivateKey::MlDsa44([REDACTED])"),
         }
     }
 }
 
 impl PrivateKey {
     /// Sign the given data and return the raw signature bytes.
+    ///
+    /// # Panics
+    /// Panics if signing fails. Use [`Self::try_sign`] to handle failures, such
+    /// as unavailable OS randomness for ML-DSA-44.
     pub fn sign(&self, data: &[u8]) -> Vec<u8> {
+        self.try_sign(data).expect("signing failed")
+    }
+
+    /// Sign the given data, returning an error if signing fails.
+    pub fn try_sign(&self, data: &[u8]) -> Result<Vec<u8>, AuthError> {
         match self {
             PrivateKey::Ed25519(key) => {
                 let signature: Signature = key.sign(data);
-                signature.to_bytes().to_vec()
+                Ok(signature.to_bytes().to_vec())
             }
+            PrivateKey::MlDsa44(key) => key
+                .expanded_key()
+                .try_sign_with_rng(&mut getrandom::SysRng, data)
+                .map(|signature| signature.encode().to_vec())
+                .map_err(|_| AuthError::SigningFailed),
         }
     }
 
@@ -174,6 +266,9 @@ impl PrivateKey {
     pub fn public_key(&self) -> PublicKey {
         match self {
             PrivateKey::Ed25519(key) => PublicKey::Ed25519(key.verifying_key()),
+            PrivateKey::MlDsa44(key) => {
+                PublicKey::MlDsa44(Arc::new(key.verifying_key().encode().into()))
+            }
         }
     }
 
@@ -182,32 +277,64 @@ impl PrivateKey {
         PrivateKey::Ed25519(SigningKey::generate(&mut OsRng))
     }
 
-    /// Export the raw key bytes (for encryption/storage).
+    /// Generate a key for the selected algorithm using the OS random source.
+    pub fn generate_with_algorithm(algorithm: SigningAlgorithm) -> Result<Self, AuthError> {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut seed[..]).map_err(|error| AuthError::KeyGenerationFailed {
+            reason: error.to_string(),
+        })?;
+        Ok(match algorithm {
+            SigningAlgorithm::Ed25519 => Self::Ed25519(SigningKey::from_bytes(&seed)),
+            SigningAlgorithm::MlDsa44 => {
+                Self::MlDsa44(Arc::new(ml_dsa::SigningKey::from_seed((&*seed).into())))
+            }
+        })
+    }
+
+    /// Export the algorithm's private key encoding (for encryption/storage).
+    ///
+    /// Ed25519 uses a raw 32-byte seed; ML-DSA-44 uses seed-only PKCS#8 DER.
     ///
     /// The returned buffer is wrapped in [`Zeroizing`] so the key material
     /// is automatically cleared from memory when dropped.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         match self {
             PrivateKey::Ed25519(key) => Zeroizing::new(key.to_bytes().to_vec()),
+            PrivateKey::MlDsa44(key) => encode_ml_dsa_private_key(key),
         }
     }
 
-    /// Reconstruct a private key from raw bytes and an algorithm identifier.
+    /// Reconstruct a private key from its encoded bytes and an algorithm identifier.
     pub fn from_bytes(algorithm: &str, bytes: &[u8]) -> Result<Self, AuthError> {
+        Self::decode(SigningAlgorithm::from_tag(algorithm)?, bytes)
+    }
+
+    fn decode(algorithm: SigningAlgorithm, bytes: &[u8]) -> Result<Self, AuthError> {
         match algorithm {
-            "ed25519" => {
-                let key_array: [u8; ED25519_PRIVATE_KEY_SIZE] =
+            SigningAlgorithm::Ed25519 => {
+                let key_array: &[u8; ED25519_PRIVATE_KEY_SIZE] =
                     bytes.try_into().map_err(|_| AuthError::InvalidKeyFormat {
                         reason: format!(
                             "Ed25519 private key must be {ED25519_PRIVATE_KEY_SIZE} bytes, got {}",
                             bytes.len()
                         ),
                     })?;
-                Ok(PrivateKey::Ed25519(SigningKey::from_bytes(&key_array)))
+                Ok(PrivateKey::Ed25519(SigningKey::from_bytes(key_array)))
             }
-            _ => Err(AuthError::InvalidKeyFormat {
-                reason: format!("Unknown key algorithm: {algorithm}"),
-            }),
+            SigningAlgorithm::MlDsa44 => {
+                let invalid_der = || AuthError::InvalidKeyFormat {
+                    reason: "Expected canonical ML-DSA-44 seed-only PKCS#8 DER".to_string(),
+                };
+                if bytes.len() != ML_DSA_44_PRIVATE_KEY_SIZE {
+                    return Err(invalid_der());
+                }
+                let key = ml_dsa::SigningKey::<MlDsa44>::from_pkcs8_der(bytes)
+                    .map_err(|_| invalid_der())?;
+                if *encode_ml_dsa_private_key(&key) != bytes {
+                    return Err(invalid_der());
+                }
+                Ok(PrivateKey::MlDsa44(Arc::new(key)))
+            }
         }
     }
 
@@ -217,37 +344,47 @@ impl PrivateKey {
     /// is automatically cleared from memory when dropped.
     pub fn to_prefixed_string(&self) -> Zeroizing<String> {
         let bytes = self.to_bytes();
-        let encoded = Base64::encode_string(&bytes);
-        Zeroizing::new(format!("{}:{encoded}", self.algorithm()))
+        let encoded = Zeroizing::new(Base64::encode_string(&bytes));
+        Zeroizing::new(format!("{}:{}", self.algorithm(), *encoded))
     }
 
     /// Parse a private key from a prefixed string (e.g. `"ed25519:base64..."`).
     pub fn from_prefixed_string(s: &str) -> Result<Self, AuthError> {
-        let (prefix, key_data) = s
-            .split_once(':')
-            .ok_or_else(|| AuthError::InvalidKeyFormat {
-                reason: "Expected 'algorithm:key' format".to_string(),
-            })?;
-        match prefix {
-            "ed25519" => {
-                let key_bytes =
-                    Base64::decode_vec(key_data).map_err(|e| AuthError::InvalidKeyFormat {
-                        reason: format!("Invalid base64 for key: {e}"),
-                    })?;
-                Self::from_bytes("ed25519", &key_bytes)
-            }
-            _ => Err(AuthError::InvalidKeyFormat {
-                reason: format!("Unknown key algorithm prefix: '{prefix}'"),
-            }),
-        }
+        let (algorithm, key_data) = split_key(s)?;
+        let mut bytes = Zeroizing::new([0; ML_DSA_44_PRIVATE_KEY_SIZE]);
+        let bytes = Base64::decode(key_data, &mut bytes[..]).map_err(invalid_base64)?;
+        Self::decode(algorithm, bytes)
     }
 
     /// Get the algorithm name for this key.
     pub fn algorithm(&self) -> &'static str {
         match self {
-            PrivateKey::Ed25519(_) => "ed25519",
+            PrivateKey::Ed25519(_) => SigningAlgorithm::Ed25519,
+            PrivateKey::MlDsa44(_) => SigningAlgorithm::MlDsa44,
         }
+        .tag()
     }
+}
+
+// RFC 9881 seed-only choice. Use the DER codec with zeroizing destination
+// buffers, including for the intermediate context-specific seed field.
+fn encode_ml_dsa_private_key(key: &ml_dsa::SigningKey<MlDsa44>) -> Zeroizing<Vec<u8>> {
+    let mut seed_der = Zeroizing::new([0u8; 34]);
+    let seed = ContextSpecific {
+        tag_mode: TagMode::Implicit,
+        tag_number: TagNumber(0),
+        value: OctetStringRef::new(key.as_seed()).expect("32-byte seed"),
+    }
+    .encode_to_slice(&mut seed_der[..])
+    .expect("34-byte DER seed");
+    let info = PrivateKeyInfoRef::new(
+        MlDsa44::ALGORITHM_IDENTIFIER,
+        OctetStringRef::new(seed).expect("DER seed size"),
+    );
+    let mut der = Zeroizing::new(vec![0u8; ML_DSA_44_PRIVATE_KEY_SIZE]);
+    info.encode_to_slice(&mut der)
+        .expect("54-byte seed-only PKCS#8");
+    der
 }
 
 /// Zeroization is handled by the inner key types' `Drop` impls.
@@ -267,7 +404,7 @@ impl Serialize for PrivateKey {
 /// Deserializes from the prefixed string format (e.g. `"ed25519:base64..."`).
 impl<'de> Deserialize<'de> for PrivateKey {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
+        let s = Zeroizing::new(String::deserialize(deserializer)?);
         PrivateKey::from_prefixed_string(&s).map_err(serde::de::Error::custom)
     }
 }
@@ -288,7 +425,9 @@ pub fn generate_keypair() -> (PrivateKey, PublicKey) {
 ///
 /// Accepts the algorithm-agnostic `PrivateKey` enum.
 pub fn sign_entry(entry: &Entry, signing_key: &PrivateKey) -> Result<String, Error> {
-    Ok(sign_data(entry.signing_bytes()?, signing_key))
+    Ok(Base64::encode_string(
+        &signing_key.try_sign(&entry.signing_bytes()?)?,
+    ))
 }
 
 /// Verify an entry's signature using an algorithm-agnostic `PublicKey`.
@@ -315,6 +454,9 @@ pub fn verify_entry_signature(entry: &Entry, public_key: &PublicKey) -> Result<(
 }
 
 /// Sign data and return a base64-encoded signature.
+///
+/// # Panics
+/// Panics on signing failure. Use [`PrivateKey::try_sign`] to handle errors.
 pub fn sign_data(data: impl AsRef<[u8]>, signing_key: &PrivateKey) -> String {
     let sig_bytes = signing_key.sign(data.as_ref());
     Base64::encode_string(&sig_bytes)
@@ -356,6 +498,9 @@ pub fn generate_challenge() -> Vec<u8> {
 ///
 /// # Returns
 /// Raw signature bytes (not base64 encoded)
+///
+/// # Panics
+/// Panics on signing failure. Use [`PrivateKey::try_sign`] to handle errors.
 pub fn create_challenge_response(challenge: impl AsRef<[u8]>, signing_key: &PrivateKey) -> Vec<u8> {
     signing_key.sign(challenge.as_ref())
 }

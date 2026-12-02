@@ -139,6 +139,47 @@ async fn setup_db(
 }
 
 #[tokio::test]
+async fn test_ml_dsa_44_service_writer() -> eidetica::Result<()> {
+    use eidetica::auth::{AuthKey, crypto::SigningAlgorithm};
+
+    let (socket, _shutdown, _server, _dir) = start_test_server().await;
+    let url = format!("unix://{}", socket.display());
+    let client = Instance::connect(&url).await?;
+    let mut owner = client.login_account("admin", "").await?;
+    let ml = owner
+        .import_private_key(
+            PrivateKey::generate_with_algorithm(SigningAlgorithm::MlDsa44)?,
+            None,
+        )
+        .await?;
+    let db = owner
+        .create_database(Doc::new(), &owner.get_default_key()?)
+        .await?;
+    let tx = db.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&ml, AuthKey::active(None, Permission::Write(1)))
+        .await?;
+    tx.commit().await?;
+
+    let signer = client
+        .login_account("admin", "")
+        .await?
+        .acting_as(&ml, None)?;
+    let connected = signer.connect(&url).await?;
+    let writer = signer.open_database(&connected, db.root_id()).await?;
+    let tx = writer.new_transaction().await?;
+    tx.get_store::<DocStore>("data")
+        .await?
+        .set("message", "from remote signer")
+        .await?;
+    let id = tx.commit().await?;
+    let entry = writer.get_entry(&id).await?;
+    assert_eq!(entry.auth().key, SigKey::from_pubkey(&ml));
+    assert!(writer.verify_entry_signature(&id).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_connect_and_create_instance() {
     let (socket_path, _tx, server, _dir) = start_test_server().await;
     let _instance = Instance::connect(format!("unix://{}", socket_path.display()))
