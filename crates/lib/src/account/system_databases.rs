@@ -257,7 +257,7 @@ pub async fn login_account(
         .credentials
         .unlock(&account_info.account_id, password)?;
 
-    let user = build_account_session(instance, &login_id, &account_info, unlocked).await?;
+    let user = build_account_session(instance, &login_id, &account_info, unlocked, None).await?;
 
     Ok(user)
 }
@@ -274,6 +274,7 @@ pub(crate) async fn build_account_session(
     login_id: &str,
     account_info: &AccountInfo,
     unlocked: super::UnlockedCredentials,
+    proof_epoch: Option<u64>,
 ) -> Result<super::AccountSession> {
     // Match the authenticated payload to the directory locator before using it.
     if unlocked.account_id() != &account_info.account_id {
@@ -287,9 +288,9 @@ pub(crate) async fn build_account_session(
         .database()
         .clone();
     let scope = std::sync::Arc::new(super::local_state::LocalScope::session(
-        instance,
         login_id,
         login_signer,
+        proof_epoch,
     ));
 
     // Login does not import historical rows. Managed readers can use an

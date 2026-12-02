@@ -246,7 +246,11 @@ impl LocalScope {
     }
 
     /// A registered session's scope, holding its proved login signer.
-    pub(crate) fn session(_instance: &Instance, login_id: &str, signer: AccountSigner) -> Self {
+    pub(crate) fn session(
+        login_id: &str,
+        signer: AccountSigner,
+        _proof_epoch: Option<u64>,
+    ) -> Self {
         Self {
             login_id: login_id.to_owned(),
             account_id: signer.account_id().clone(),
@@ -254,9 +258,7 @@ impl LocalScope {
             format: tokio::sync::OnceCell::new(),
             local_db: tokio::sync::OnceCell::new(),
             #[cfg(all(unix, feature = "service"))]
-            proof_epoch: _instance
-                .remote_connection()
-                .and_then(|conn| conn.proof_epoch()),
+            proof_epoch: _proof_epoch,
         }
     }
 
@@ -842,17 +844,17 @@ mod tests {
         let client = Instance::connect(format!("unix://{}", path.display())).await?;
         let connection = client.remote_connection().unwrap();
 
-        let (login_id, info, unlocked) = connection.trusted_login("owner", "").await?;
+        let (login_id, info, unlocked, first_proof) = connection.trusted_login("owner", "").await?;
         let signer = AccountSigner::new(
             info.account_id,
             unlocked.signer(&info.credentials.root_key_id)?,
         );
         // Establish another proof for the same account and key before the first
         // login constructs its scope. No timing or database operation is needed.
-        connection.trusted_login("owner", "").await?;
-        let current = LocalScope::session(&client, &login_id, signer.clone());
-        let stale = LocalScope::session(&client, &login_id, signer.clone());
-        let native = LocalScope::session(&client, &login_id, signer);
+        let (_, _, _, replacement_proof) = connection.trusted_login("owner", "").await?;
+        let current = LocalScope::session(&login_id, signer.clone(), Some(replacement_proof));
+        let stale = LocalScope::session(&login_id, signer.clone(), Some(first_proof));
+        let native = LocalScope::session(&login_id, signer, Some(first_proof));
         current
             .format
             .set(LocalAccountStateFormat::Managed)

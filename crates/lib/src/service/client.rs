@@ -592,9 +592,12 @@ impl RemoteConnection {
         keys.insert(pubkey);
     }
 
-    fn invalidate_proof(&self) {
+    fn invalidate_proof(&self) -> u64 {
         *self.inner.session_write() = None;
-        self.inner.proof_epoch.fetch_add(1, Ordering::AcqRel);
+        self.inner
+            .proof_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
     }
 
     pub(crate) fn proof_epoch(&self) -> Option<u64> {
@@ -710,8 +713,10 @@ impl RemoteConnection {
     /// in the Service Architecture doc § Trusted login threat model.
     ///
     /// On success the connection's server-side state is `Authenticated`. The
-    /// caller receives the record and its unlocked credential owner so it can
-    /// build the `AccountSession` without a second login-directory lookup —
+    /// caller receives the record, its unlocked credentials and the epoch of
+    /// this proof. The epoch binds the managed Account scope even if another
+    /// login starts before session construction finishes. The supplied record
+    /// lets the caller build the `AccountSession` without a second lookup —
     /// reads through the wire always travel as the authenticated user, which
     /// with the per-tree gate means a fresh user without permissions on
     /// `_users` would not be able to re-fetch it.
@@ -719,9 +724,14 @@ impl RemoteConnection {
         &self,
         username: &str,
         password: &str,
-    ) -> crate::Result<(String, AccountInfo, crate::account::UnlockedCredentials)> {
+    ) -> crate::Result<(
+        String,
+        AccountInfo,
+        crate::account::UnlockedCredentials,
+        u64,
+    )> {
         let _guard = self.inner.authentication.lock().await;
-        self.invalidate_proof();
+        let proof_epoch = self.invalidate_proof();
         // A failed/abandoned attempt also invalidates the server keyset.
         self.inner.registered_keys.lock().await.clear();
         // Step 1: name the user, receive challenge + user record.
@@ -753,7 +763,7 @@ impl RemoteConnection {
             ServiceResponse::TrustedLoginOk => {
                 self.record_authenticated_key(credentials.root_key_id.clone())
                     .await;
-                Ok((login_id, account_info, unlocked))
+                Ok((login_id, account_info, unlocked, proof_epoch))
             }
             other => Err(unexpected_response("TrustedLoginOk", &other)),
         }

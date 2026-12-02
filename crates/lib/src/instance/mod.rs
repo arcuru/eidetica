@@ -1045,6 +1045,7 @@ impl Instance {
             account_info
                 .credentials
                 .unlock(&account_info.account_id, &initial.password)?,
+            None,
         )
         .await?;
 
@@ -1250,13 +1251,14 @@ impl Instance {
         // on `_users` couldn't re-read it over the wire anyway, so we don't try.
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.remote_connection() {
-            let (login_id, account_info, signing_key) =
+            let (login_id, account_info, unlocked, proof_epoch) =
                 conn.trusted_login(user_id, password).await?;
             return crate::account::system_databases::build_account_session(
                 self,
                 &login_id,
                 &account_info,
-                signing_key,
+                unlocked,
+                Some(proof_epoch),
             )
             .await;
         }
