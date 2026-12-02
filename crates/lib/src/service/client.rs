@@ -27,8 +27,7 @@ use tokio::sync::mpsc;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::account::types::AccountInfo;
-use crate::auth::crypto::PrivateKey;
-use crate::auth::crypto::{PublicKey, create_challenge_response};
+use crate::auth::crypto::{PrivateKey, PublicKey};
 use crate::auth::types::SigKey;
 use crate::backend::{
     InstanceMetadata, RecordMutations, RecordPage, RecordRange, StoreStateRequest,
@@ -571,7 +570,7 @@ impl RemoteConnection {
             ServiceResponse::SignerChallenge { challenge } => challenge,
             other => return Err(unexpected_response("SignerChallenge", &other)),
         };
-        let signature = create_challenge_response(&challenge, signer);
+        let signature = signer.try_sign(&challenge)?;
         match self
             .request_ok(ServiceRequest::TrustedLoginProve { signature })
             .await?
@@ -700,7 +699,7 @@ impl RemoteConnection {
         let signing_key = unlocked.signer(&credentials.root_key_id)?;
 
         // Step 3: sign the challenge and send the proof.
-        let signature = create_challenge_response(&challenge, &signing_key);
+        let signature = signing_key.try_sign(&challenge)?;
         let resp = self
             .request_ok(ServiceRequest::TrustedLoginProve { signature })
             .await?;
@@ -760,7 +759,7 @@ impl RemoteConnection {
         };
         // Step 2: sign and submit. The daemon verifies and joins the pubkey
         // into the connection's keyset on Ok.
-        let signature = create_challenge_response(&challenge, signing_key);
+        let signature = signing_key.try_sign(&challenge)?;
         let resp = self
             .request_ok(ServiceRequest::SessionKeyRegister {
                 pubkey: pubkey.clone(),
@@ -824,14 +823,14 @@ impl RemoteConnection {
             } => (address, peer, tips),
             other => return Err(unexpected_response("TicketBootstrapRoute", &other)),
         };
-        let auth = SyncRequestAuth::sign_access(
+        let auth = SyncRequestAuth::try_sign_access(
             signing_key,
             &peer,
             ticket.database_id(),
             &tips,
             now_millis,
             require_direct_key.then_some(requested_permission),
-        );
+        )?;
         let request = Box::new(TicketBootstrapRequest {
             database_id: ticket.database_id().clone(),
             address,

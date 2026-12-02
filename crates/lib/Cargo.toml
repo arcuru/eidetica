@@ -31,6 +31,8 @@ testing = []
 chrono = { workspace = true }
 base64ct = { workspace = true }
 ed25519-dalek = { workspace = true }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "pkcs8", "rand_core", "zeroize"] }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }

@@ -1107,7 +1107,7 @@ impl BackgroundSync {
             debug!(peer = %peer_id, tree = %tree_id, our_tips = our_tips.len(), "Sending sync tree request");
 
             // Send unified sync request, signed so the peer can authorize the pull
-            let auth = SyncRequestAuth::sign_bounded(
+            let auth = SyncRequestAuth::try_sign_bounded(
                 instance.signing_key()?,
                 peer_id.public_key(),
                 tree_id,
@@ -1115,7 +1115,7 @@ impl BackgroundSync {
                 dependency_path,
                 bounds,
                 instance.clock().now_millis(),
-            );
+            )?;
             let request = SyncRequest::SyncTree(SyncTreeRequest {
                 tree_id: tree_id.clone(),
                 our_tips,
