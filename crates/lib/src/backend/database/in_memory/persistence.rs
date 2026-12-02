@@ -25,7 +25,14 @@ use crate::{
 /// the SQL schema counter. v0 reconstructs verification on load; v2 persists
 /// Verified tips; v3 adds local account records; v4 retains the non-Failed
 /// frontier and child counts. Unreleased v1 prefix files are refused.
+///
+/// This is the newest *native* revision: saving a native store writes it.
 const PERSISTENCE_VERSION: u8 = 4;
+
+/// Same layout as v4, but the snapshot holds managed local Account state.
+/// Only a store selected as managed while empty is ever written as v5; native
+/// files are never promoted. Binaries limited to v4 refuse to load it.
+const MANAGED_PERSISTENCE_VERSION: u8 = 5;
 
 /// Helper to check if version is default (0) for serde skip_serializing_if
 fn is_v0(v: &u8) -> bool {
@@ -39,10 +46,13 @@ where
 {
     use serde::Deserialize;
     let version = u8::deserialize(deserializer)?;
-    if !matches!(version, 0 | 2 | 3 | PERSISTENCE_VERSION) {
+    if !matches!(
+        version,
+        0 | 2 | 3 | PERSISTENCE_VERSION | MANAGED_PERSISTENCE_VERSION
+    ) {
         return Err(serde::de::Error::custom(format!(
             "unsupported persistence version {version}; newest supported version \
-             is {PERSISTENCE_VERSION} (v0 files rebuild retained state on load)"
+             is {MANAGED_PERSISTENCE_VERSION} (v0 files rebuild retained state on load)"
         )));
     }
     Ok(version)
@@ -102,7 +112,11 @@ impl Serialize for InMemory {
         let serializable = {
             let inner = self.inner.read().unwrap();
             SerializableDatabase {
-                version: PERSISTENCE_VERSION,
+                version: if inner.managed_account_state {
+                    MANAGED_PERSISTENCE_VERSION
+                } else {
+                    PERSISTENCE_VERSION
+                },
                 entries: inner.entries.clone(),
                 verification_status: inner.verification_status.clone(),
                 instance_metadata: inner.instance_metadata.clone(),
@@ -143,6 +157,7 @@ impl<'de> Deserialize<'de> for InMemory {
             tips: serializable.tips,
             verified: serializable.verified,
             non_failed: serializable.non_failed.unwrap_or_default(),
+            managed_account_state: serializable.version == MANAGED_PERSISTENCE_VERSION,
         };
         // v0 files predate the retained verified state: rebuild every
         // touched tree from entries and statuses so the hot path never
@@ -574,5 +589,128 @@ mod non_failed_tests {
             loaded.non_failed_snapshot(&tree).await.unwrap(),
             Snapshot::from([tree])
         );
+    }
+}
+
+#[cfg(test)]
+mod managed_format_tests {
+    use super::*;
+    use crate::backend::{BackendImpl, LocalAccountStateFormat};
+
+    fn is_fresh_storage_refusal(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Backend(e)
+                if matches!(**e, BackendError::ManagedLocalAccountStateRequiresFreshStorage)
+        )
+    }
+
+    #[tokio::test]
+    async fn managed_format_starts_fresh_and_survives_reopen() {
+        let backend = InMemory::new();
+        assert_eq!(
+            backend.local_account_state_format().await.unwrap(),
+            LocalAccountStateFormat::Native
+        );
+        backend
+            .activate_managed_local_account_state()
+            .await
+            .unwrap();
+        backend
+            .activate_managed_local_account_state()
+            .await
+            .unwrap();
+        let root = Entry::root_builder().build().unwrap();
+        let tree = root.id();
+        backend.put(root).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed.json");
+        save_to_file(&backend, &path).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["_v"], MANAGED_PERSISTENCE_VERSION);
+
+        let reopened = load_from_file(&path).unwrap();
+        assert_eq!(
+            reopened.local_account_state_format().await.unwrap(),
+            LocalAccountStateFormat::Managed
+        );
+        assert!(reopened.get(&tree).await.is_ok());
+        save_to_file(&reopened, &path).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            value["_v"], MANAGED_PERSISTENCE_VERSION,
+            "no demotion on save"
+        );
+    }
+
+    /// Existing stores never convert: every supported native revision loads as
+    /// native, refuses activation, and saves at the newest native revision.
+    #[tokio::test]
+    async fn native_stores_refuse_activation_and_are_never_promoted() {
+        let backend = InMemory::new();
+        backend
+            .put(Entry::root_builder().build().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .compare_exchange_local_account_record("account-state:u", None, b"native")
+                .await
+                .unwrap()
+        );
+        let error = backend
+            .activate_managed_local_account_state()
+            .await
+            .unwrap_err();
+        assert!(is_fresh_storage_refusal(&error), "{error:?}");
+
+        let original = serde_json::to_value(&backend).unwrap();
+        for version in [0, 2, PERSISTENCE_VERSION] {
+            let mut value = original.clone();
+            if version == 0 {
+                value.as_object_mut().unwrap().remove("_v");
+            } else {
+                value["_v"] = version.into();
+            }
+            if version < PERSISTENCE_VERSION {
+                value.as_object_mut().unwrap().remove("non_failed");
+            }
+            let loaded: InMemory = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                loaded.local_account_state_format().await.unwrap(),
+                LocalAccountStateFormat::Native
+            );
+            let error = loaded
+                .activate_managed_local_account_state()
+                .await
+                .unwrap_err();
+            assert!(is_fresh_storage_refusal(&error), "{error:?}");
+            assert_eq!(
+                serde_json::to_value(&loaded).unwrap()["_v"],
+                PERSISTENCE_VERSION
+            );
+        }
+
+        // Instance identity alone makes storage non-fresh.
+        let identity_only = InMemory::new();
+        identity_only.inner.write().unwrap().instance_secrets = Some(InstanceSecrets {
+            signing_key: crate::auth::crypto::generate_keypair().0,
+        });
+        assert!(is_fresh_storage_refusal(
+            &identity_only
+                .activate_managed_local_account_state()
+                .await
+                .unwrap_err()
+        ));
+    }
+
+    #[test]
+    fn unknown_future_revision_is_refused() {
+        let mut value = serde_json::to_value(InMemory::new()).unwrap();
+        value["_v"] = (MANAGED_PERSISTENCE_VERSION + 1).into();
+        assert!(serde_json::from_value::<InMemory>(value).is_err());
     }
 }

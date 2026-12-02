@@ -1479,6 +1479,14 @@ impl BackendImpl for SqlxBackend {
         Ok(rows.into_iter().map(|(name,)| name).collect())
     }
 
+    async fn local_account_state_format(&self) -> Result<crate::backend::LocalAccountStateFormat> {
+        schema::local_account_state_format(self).await
+    }
+
+    async fn activate_managed_local_account_state(&self) -> Result<()> {
+        schema::activate_managed_local_account_state(self).await
+    }
+
     async fn get_instance_metadata(&self) -> Result<Option<InstanceMetadata>> {
         storage::get_instance_metadata(self).await
     }

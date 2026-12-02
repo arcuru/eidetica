@@ -8,6 +8,11 @@ pub enum AccountError {
     #[error("Invalid installation-local account state")]
     InvalidLocalState,
 
+    #[error(
+        "Native per-login Account state is unavailable on storage using managed local Account state"
+    )]
+    NativeLocalStateOnManagedStorage,
+
     #[error("Account not found: {username}")]
     AccountNotFound { username: String },
 

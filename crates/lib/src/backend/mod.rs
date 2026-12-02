@@ -253,6 +253,21 @@ pub struct InstanceSecrets {
     pub(crate) signing_key: PrivateKey,
 }
 
+/// Storage format of installation-local Account state on a primary backend.
+///
+/// `Native` stores per-login state records and is the only format existing
+/// stores ever have. `Managed` is chosen once, on fresh storage, and is
+/// persisted as a distinct primary format revision so binaries that do not
+/// understand it refuse the store instead of writing native state into it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalAccountStateFormat {
+    /// Per-login records (InMemory `_v` 0–4, SQL schema 0–5).
+    Native,
+    /// Instance-local Account state databases (InMemory `_v` 5, SQL schema 6).
+    Managed,
+}
+
 // Category modules
 pub mod database;
 pub mod errors;
@@ -425,6 +440,20 @@ pub trait BackendImpl: Send + Sync + Any {
     /// List local login names, without returning credential contents.
     async fn local_account_names(&self) -> Result<Vec<String>> {
         Err(BackendError::LocalAccountStorageUnsupported.into())
+    }
+
+    /// The persisted local Account state format of this primary. Backends
+    /// that do not implement the managed format report `Native`.
+    async fn local_account_state_format(&self) -> Result<LocalAccountStateFormat> {
+        Ok(LocalAccountStateFormat::Native)
+    }
+
+    /// Select the managed local Account state format for positively fresh
+    /// storage and persist it before any data exists. Idempotent once managed.
+    /// Storage holding entries, Instance state or local account records is
+    /// refused: this never converts or reinterprets an existing store.
+    async fn activate_managed_local_account_state(&self) -> Result<()> {
+        Err(BackendError::ManagedLocalAccountStateUnsupported.into())
     }
 
     /// Look up the published cached state for an exact request. Private

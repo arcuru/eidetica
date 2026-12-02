@@ -24,13 +24,28 @@ fn invalid_state() -> crate::Error {
     super::AccountError::InvalidLocalState.into()
 }
 
+/// Native per-login records exist only on native storage. On managed storage
+/// they are neither read (a missing record would look like empty state) nor
+/// written, so one authoritative format serves each store. The service runs
+/// these same functions server-side, so old clients are fenced there too.
+async fn native_engine(
+    instance: &Instance,
+) -> Result<std::sync::Arc<dyn crate::backend::BackendImpl>> {
+    let engine = instance.require_local_engine()?;
+    if engine.local_account_state_format().await? != crate::backend::LocalAccountStateFormat::Native
+    {
+        return Err(super::AccountError::NativeLocalStateOnManagedStorage.into());
+    }
+    Ok(engine)
+}
+
 pub(crate) async fn read_raw(instance: &Instance, login_id: &str) -> Result<Option<Vec<u8>>> {
     #[cfg(all(unix, feature = "service"))]
     if let Some(connection) = instance.remote_connection() {
         return connection.local_account_state(login_id).await;
     }
-    instance
-        .require_local_engine()?
+    native_engine(instance)
+        .await?
         .local_account_record(&record_name(login_id))
         .await
 }
@@ -50,8 +65,8 @@ pub(crate) async fn exchange_raw(
             .exchange_local_account_state(login_id, expected, value)
             .await;
     }
-    instance
-        .require_local_engine()?
+    native_engine(instance)
+        .await?
         .compare_exchange_local_account_record(&record_name(login_id), expected, value)
         .await
 }
@@ -277,5 +292,73 @@ mod tests {
     async fn two_installations_keep_distinct_signers_and_local_activation_connected() -> Result<()>
     {
         two_installations(true).await
+    }
+
+    /// Native per-login state is fenced on managed storage for embedded and
+    /// connected clients alike: no read reports empty state and no write lands.
+    #[tokio::test]
+    async fn managed_storage_fences_native_account_state() -> Result<()> {
+        let (instance, session) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("native-owner"),
+        )
+        .await?;
+        let login_id = session.login_id().to_owned();
+        drop(session);
+        let engine = instance.require_local_engine()?;
+        let before = engine.local_account_record(&record_name(&login_id)).await?;
+        assert!(before.is_some(), "positive control: native state exists");
+        // Disposable fixture: flag a populated store to model managed storage
+        // holding a legacy record. Real activation refuses non-fresh storage.
+        engine
+            .as_any()
+            .downcast_ref::<InMemory>()
+            .unwrap()
+            .inner
+            .write()
+            .unwrap()
+            .managed_account_state = true;
+        let fenced =
+            |error: &crate::Error| error.to_string().contains("managed local Account state");
+
+        let error = instance
+            .login_account("native-owner", "")
+            .await
+            .expect_err("embedded login must not use native state on managed storage");
+        assert!(fenced(&error), "{error}");
+        assert!(fenced(&read(&instance, &login_id).await.err().unwrap()));
+        assert!(fenced(
+            &exchange_raw(
+                &instance,
+                &login_id,
+                before.as_deref(),
+                before.as_ref().unwrap()
+            )
+            .await
+            .unwrap_err()
+        ));
+
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join("managed.sock");
+        let service = ServiceServer::bind(instance.clone(), &path).await?;
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(service.run(rx));
+        let client = Instance::connect(format!("unix://{}", path.display())).await?;
+        let error = client
+            .login_account("native-owner", "")
+            .await
+            .expect_err("connected login must not use native state on managed storage");
+        assert!(fenced(&error), "{error}");
+        drop(client);
+        drop(shutdown);
+        task.await.unwrap()?;
+
+        assert_eq!(
+            engine.local_account_record(&record_name(&login_id)).await?,
+            before,
+            "native record unchanged"
+        );
+        Ok(())
     }
 }

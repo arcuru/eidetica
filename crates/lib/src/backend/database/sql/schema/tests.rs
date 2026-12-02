@@ -315,8 +315,8 @@ async fn assert_future_refused(db: &TestDatabase, result: Result<SqlxBackend>) {
             );
             assert!(
                 error.to_string().contains(&format!(
-                    "Unsupported SQL schema version {}; supported version is {SCHEMA_VERSION}",
-                    SCHEMA_VERSION + 1
+                    "Unsupported SQL schema version {}; supported version is {MANAGED_SCHEMA_VERSION}",
+                    MANAGED_SCHEMA_VERSION + 1
                 )),
                 "unexpected error: {error}"
             );
@@ -329,7 +329,7 @@ async fn future_schema_refused_before_initialization_ddl() {
     let Some(db) = TestDatabase::new().await else {
         return;
     };
-    db.marker(Some(SCHEMA_VERSION + 1)).await;
+    db.marker(Some(MANAGED_SCHEMA_VERSION + 1)).await;
     db.pool
         .execute("CREATE TABLE sentinel (value TEXT PRIMARY KEY)")
         .await
@@ -350,7 +350,7 @@ async fn future_schema_refused_before_initialization_ddl() {
         "refusal must not add or change tables, columns, constraints or indexes"
     );
     assert_eq!(sentinel, vec![("untouched".to_string(),)]);
-    assert_eq!(db.versions().await, vec![(SCHEMA_VERSION + 1,)]);
+    assert_eq!(db.versions().await, vec![(MANAGED_SCHEMA_VERSION + 1,)]);
     assert_future_refused(&db, result).await;
     db.cleanup().await;
 }
@@ -364,7 +364,7 @@ async fn future_schema_preserves_populated_authoritative_data() {
     db.populate(&backend).await;
     db.close_backend(backend).await;
     sqlx::query("UPDATE schema_version SET version = $1")
-        .bind(SCHEMA_VERSION + 1)
+        .bind(MANAGED_SCHEMA_VERSION + 1)
         .execute(&db.pool)
         .await
         .unwrap();
@@ -377,7 +377,7 @@ async fn future_schema_preserves_populated_authoritative_data() {
     let result = db.open().await;
     assert_eq!(catalog, db.catalog().await);
     assert_eq!(content, db.content().await);
-    assert_eq!(db.versions().await, vec![(SCHEMA_VERSION + 1,)]);
+    assert_eq!(db.versions().await, vec![(MANAGED_SCHEMA_VERSION + 1,)]);
     assert_future_refused(&db, result).await;
     db.cleanup().await;
 }
@@ -1636,5 +1636,81 @@ async fn non_failed_hot_path_uses_retained_and_direct_edge_indexes() {
     );
     eprintln!("non-Failed mutation query plan:\n{plan}");
     db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+fn is_fresh_storage_refusal(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Backend(inner)
+            if matches!(**inner, BackendError::ManagedLocalAccountStateRequiresFreshStorage)
+    )
+}
+
+#[tokio::test]
+async fn managed_format_starts_fresh_and_survives_reopen() {
+    use crate::backend::LocalAccountStateFormat;
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    assert_eq!(
+        backend.local_account_state_format().await.unwrap(),
+        LocalAccountStateFormat::Native
+    );
+    backend
+        .activate_managed_local_account_state()
+        .await
+        .unwrap();
+    backend
+        .activate_managed_local_account_state()
+        .await
+        .unwrap();
+    assert_eq!(db.versions().await, vec![(MANAGED_SCHEMA_VERSION,)]);
+    db.populate(&backend).await;
+    db.close_backend(backend).await;
+    let catalog = db.catalog().await;
+    let content = db.content().await;
+
+    let reopened = db.open().await.unwrap();
+    assert_eq!(
+        reopened.local_account_state_format().await.unwrap(),
+        LocalAccountStateFormat::Managed
+    );
+    assert_eq!(catalog, db.catalog().await, "no migration DDL on reopen");
+    assert_eq!(content, db.content().await);
+    assert_eq!(db.versions().await, vec![(MANAGED_SCHEMA_VERSION,)]);
+    db.close_backend(reopened).await;
+    db.cleanup().await;
+}
+
+/// Existing native data is never converted: activation is refused and the
+/// stored marker, catalog and authoritative contents are unchanged.
+#[tokio::test]
+async fn native_schema_refuses_activation_without_conversion() {
+    use crate::backend::LocalAccountStateFormat;
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    let catalog = db.catalog().await;
+    let content = db.content().await;
+    let error = backend
+        .activate_managed_local_account_state()
+        .await
+        .unwrap_err();
+    assert!(is_fresh_storage_refusal(&error), "{error:?}");
+    assert_eq!(db.versions().await, vec![(SCHEMA_VERSION,)]);
+    assert_eq!(catalog, db.catalog().await);
+    assert_eq!(content, db.content().await);
+    db.close_backend(backend).await;
+
+    let reopened = db.open().await.unwrap();
+    assert_eq!(
+        reopened.local_account_state_format().await.unwrap(),
+        LocalAccountStateFormat::Native
+    );
+    db.close_backend(reopened).await;
     db.cleanup().await;
 }
