@@ -6,7 +6,7 @@ use tracing::{debug, info};
 use super::{Sync, SyncError, account_sync_manager::AccountSyncManager};
 use crate::{
     Result, Snapshot,
-    account::{AccountStatus, SyncSettings, TrackedDatabase, local_state},
+    account::{AccountStatus, SyncSettings, TrackedDatabase, local_db, local_state},
     backend::LocalAccountStateFormat,
     entry::ID,
     instance::settings_merge::merge_sync_settings,
@@ -26,7 +26,7 @@ async fn read_tracked(
         let scope = local_state::LocalScope::background(login_id, account_id);
         return Ok(local_state::read(instance, &scope).await?.databases);
     }
-    match local_state::read_managed_tracking(instance, login_id, account_id).await {
+    match local_db::read_tracking(instance, account_id).await {
         Ok(tracked) => Ok(tracked),
         Err(error) => {
             tracing::warn!(%login_id, %error, "local Account state reconciliation unavailable");
@@ -40,6 +40,39 @@ fn source_id(managed: bool, login: &str, account: &ID) -> String {
         format!("account:{account}")
     } else {
         login.to_owned()
+    }
+}
+
+impl AccountSyncManager<'_> {
+    /// On managed storage links only identify candidate contributors. Recheck
+    /// each linked Account's preference with current device Read; never let a
+    /// denied contribution survive through a different Account's valid link.
+    pub(super) async fn effective_settings(
+        &self,
+        instance: &crate::Instance,
+        target: &ID,
+    ) -> Result<Option<SyncSettings>> {
+        let stored = self.get_combined_settings(target).await?;
+        if !stored.as_ref().is_some_and(|s| s.sync_enabled)
+            || instance
+                .require_local_engine()?
+                .local_account_state_format()
+                .await?
+                == LocalAccountStateFormat::Native
+        {
+            return Ok(stored);
+        }
+        let mut settings = Vec::new();
+        for source in self.get_linked_accounts(target).await? {
+            if let Some(account) = source.strip_prefix("account:")
+                && let Ok(preference) =
+                    local_db::device_preference(instance, &ID::parse(account)?, target).await
+                && preference.sync_enabled
+            {
+                settings.push(preference);
+            }
+        }
+        Ok(Some(merge_sync_settings(settings)))
     }
 }
 
@@ -353,16 +386,30 @@ mod tests {
                 .sync_enabled
         );
 
-        // The device grant, not either login's unlocked bundle, allowed the
-        // read above. Reconcile after an actual loss of that authority.
+        assert!(
+            manager
+                .effective_settings(&instance, &target_id)
+                .await?
+                .unwrap()
+                .sync_enabled
+        );
+        // Keep the same derived snapshot across the authority change. A
+        // preference read for a new decision must not wait for reconciliation.
         let tx = account.new_transaction().await?;
         tx.get_settings()?.revoke_auth_key(&instance.id()).await?;
         tx.commit().await?;
         assert!(
-            local_state::read_managed_tracking(&instance, "", account.root_id())
+            local_db::read_tracking(&instance, account.root_id())
                 .await
                 .is_err(),
             "the revoked device must not be able to read managed preferences"
+        );
+        assert!(
+            !manager
+                .effective_settings(&instance, &target_id)
+                .await?
+                .unwrap()
+                .sync_enabled
         );
         sync.reconcile_account_settings().await?;
         let tx = sync.sync_tree.new_transaction().await?;
@@ -449,7 +496,7 @@ mod tests {
                 .await?;
         assert!(restored.sync().is_none());
         assert!(
-            local_state::read_managed_tracking(&restored, "", first.account().id())
+            local_db::read_tracking(&restored, first.account().id())
                 .await
                 .is_err()
         );

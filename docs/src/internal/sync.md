@@ -58,7 +58,11 @@ An unknown marker payload is still excluded.
 On a fresh managed primary, the verified local working set is one source of
 derived activation per exact Account on this Instance, not one source per login
 alias. The device uses only its existing Account Read authority, not unlocked
-credentials; an unavailable read cannot contribute an enabled preference.
+credentials. Derived links are a candidate index: when serving a tree, scheduling
+an on-commit send or selecting a sync interval, only linked Accounts whose
+verified preference the device can still read contribute. A device grant can
+end before the next reconciliation updates the stored combined settings.
+This does not cancel a transfer already admitted or remove an explicit peer link.
 Direct host backup/restore is a separate operation, not a peer-sync exception.
 See [local Account state and the format boundary](account_credentials.md#instance-local-account-state-database).
 

@@ -546,7 +546,7 @@ impl SyncHandlerImpl {
 
         // Use AccountSyncManager to get combined settings
         let user_mgr = AccountSyncManager::new(&transaction);
-        match user_mgr.get_combined_settings(tree_id).await {
+        match user_mgr.effective_settings(&instance, tree_id).await {
             Ok(Some(settings)) => settings.sync_enabled,
             _ => false, // Fail closed: no settings or error
         }

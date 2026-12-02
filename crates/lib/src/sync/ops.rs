@@ -477,7 +477,10 @@ impl Sync {
         let user_mgr = AccountSyncManager::new(&tx);
         let peer_mgr = PeerManager::new(&tx);
 
-        let combined_settings = match user_mgr.get_combined_settings(database.root_id()).await? {
+        let combined_settings = match user_mgr
+            .effective_settings(&self.instance()?, database.root_id())
+            .await?
+        {
             Some(settings) => settings,
             None => {
                 // No settings configured for this database - no sync needed

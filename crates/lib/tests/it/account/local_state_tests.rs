@@ -670,6 +670,35 @@ async fn managed_logins_sharing_an_account_share_working_state_not_keys() {
         .track_database(target.root_id(), &second_public, SyncSettings::disabled())
         .await
         .unwrap_err(); // second_key has no Auth on the target
+    // A read-only login can retain custody even when it cannot publish the
+    // new key's description. Recover the same key on relogin, not a new one.
+    let tx = owner.account().database().new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_auth_key(&second_public, AuthKey::active(None, Permission::Read))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let held = PrivateKey::generate();
+    let held_id = held.public_key();
+    let error = second
+        .import_private_key(held.clone(), Some("pending description"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, eidetica::Error::Account(ref err) if matches!(err.as_ref(), eidetica::account::AccountError::KeyMetadataIncomplete { key_id, .. } if key_id == &held_id.to_string()))
+    );
+    second.logout().unwrap();
+    let second = instance.login_account("owner-laptop", "").await.unwrap();
+    assert_eq!(
+        second.get_signing_key(&held_id).unwrap().public_key(),
+        held_id
+    );
+    assert_eq!(
+        second.key_mapping(&held_id, target.root_id()).unwrap(),
+        None
+    );
+    assert!(owner.get_signing_key(&held_id).is_err());
     owner.logout().unwrap();
     let owner = instance.login_account("owner", PASSWORD).await.unwrap();
     assert_eq!(owner.list_keys().unwrap(), vec![owner_key.clone()]);
@@ -706,7 +735,7 @@ async fn managed_logins_sharing_an_account_share_working_state_not_keys() {
             "serialized credential field in an Entry: {field}"
         );
     }
-    for key in [owner.get_signing_key(&owner_key).unwrap(), second_key] {
+    for key in [owner.get_signing_key(&owner_key).unwrap(), second_key, held] {
         assert!(
             !contains(&history, &key.to_prefixed_string()),
             "private key bytes in an Entry"

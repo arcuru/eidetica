@@ -302,10 +302,11 @@ impl BackgroundSync {
         };
 
         // Find the minimum interval across all databases
+        let instance = self.instance().ok()?;
         let mut min_interval: Option<u64> = None;
         for db_id_str in all_dbs.keys() {
             if let Ok(db_id) = ID::parse(db_id_str)
-                && let Ok(Some(settings)) = user_mgr.get_combined_settings(&db_id).await
+                && let Ok(Some(settings)) = user_mgr.effective_settings(&instance, &db_id).await
                 && let Some(interval) = settings.interval_seconds
             {
                 min_interval = Some(match min_interval {

@@ -43,7 +43,7 @@ The exact service revision must match before any login (v0.2 for this format).
 
 Each exact (Instance, Account) pair gets one signed database.
 Its genesis Auth is a single delegation to the Account (permission ceiling `Admin(0)`, no floor), with no direct key or global grant, and its genesis carries the `_local_account_state` marker binding the Account and Instance IDs; that marker excludes the tree from network sync from its first Entry.
-Only an Account admin can author the genesis.
+Only an Account admin can author the genesis; publishing its locator also checks the genesis signature against current Account Admin authority.
 The install-private native record `account-db:<Account ID>` binds the Account to that root, published once with an absent → present compare/exchange.
 Every login for the Account resolves the same root; another Account or Instance gets a different one, and an Account's delegation path cannot open a sibling's root.
 A losing concurrent provision opens the winner and leaves its empty, unpublished candidate; it never overwrites the binding or appends working rows to the orphan.
@@ -64,6 +64,7 @@ Embedded writes to either observed tree refresh the affected internal views afte
 
 An edit signs the verified parents at which its condition was evaluated.
 The owning engine compares those parents to the current verified and non-failed cuts and verifies the signed edit before inserting it.
+Admission also resolves the signing path against current Account authority under the proof trees' write locks. Historical verification still uses the original signed pins: a later revocation refuses new edits but does not invalidate earlier ones.
 Conflict rejects the submission without allocating a stale branch; ordinary application databases retain their normal CRDT behavior.
 If private custody persisted but a later description write failed, the key remains in its original login's bundle; a missing description does not select the key for a target.
 

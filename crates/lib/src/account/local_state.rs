@@ -525,18 +525,6 @@ pub(crate) async fn read(instance: &Instance, scope: &LocalScope) -> Result<Loca
     Ok(state)
 }
 
-/// Background sync reads only verified managed tracking. Never load a
-/// login's wrapped bundle to derive preferences.
-pub(crate) async fn read_managed_tracking(
-    instance: &Instance,
-    login_id: &str,
-    account_id: &ID,
-) -> Result<BTreeMap<String, TrackedDatabase>> {
-    let scope = LocalScope::background(login_id, account_id);
-    let database = scope.working_database(instance, false).await?;
-    local_db::read_tracking(&database).await
-}
-
 /// Retry against the observed bytes, so independent sessions do not lose each
 /// other's keys, mappings or preferences. The closure only edits local data and
 /// may run more than once; network operations and key generation stay outside.

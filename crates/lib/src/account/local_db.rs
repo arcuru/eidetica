@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedMutexGuard;
 
 use super::{AccountError, AccountSigner};
 use crate::{
@@ -210,12 +211,16 @@ pub(crate) async fn local_publish(
         return Ok(root);
     }
     let engine = instance.require_local_engine()?;
-    let _guard = instance.tree_lock(candidate).lock_owned().await;
+    let guard = instance.tree_lock(candidate).lock_owned().await;
     let genesis = engine
         .get(candidate)
         .await
         .map_err(|_| invalid("candidate root is unavailable"))?;
-    validate_genesis(&genesis, account_id, &instance.id())?;
+    let auth = validate_genesis(&genesis, account_id, &instance.id())?;
+    let _guards = current_authority(instance, candidate, guard, true, &genesis, &auth).await?;
+    if let Some(winner) = local_bound_root(instance, account_id).await? {
+        return Ok(winner);
+    }
     let genesis_cut = Snapshot::from(vec![candidate.clone()]);
     if engine.verified_snapshot(candidate).await? != genesis_cut
         || engine.snapshot(candidate).await? != genesis_cut
@@ -330,6 +335,76 @@ async fn admit_append(instance: &Instance, genesis: &Entry, entry: &Entry) -> Re
     Ok(())
 }
 
+/// Hold the accepted proof trees through the Entry write (or locator CAS).
+/// Never wait for a second mutex while holding the first: unrelated operations
+/// can already own locks in another order. After yielding the root, the caller
+/// must compare its frontier again before writing. A caller-supplied lock is
+/// never yielded; that conditional operation returns a retryable conflict.
+async fn current_authority(
+    instance: &Instance,
+    root: &ID,
+    mut guard: OwnedMutexGuard<()>,
+    may_yield: bool,
+    entry: &Entry,
+    auth: &AuthSettings,
+) -> Result<(OwnedMutexGuard<()>, Vec<OwnedMutexGuard<()>>)> {
+    use crate::{
+        auth::{
+            crypto::verify_entry_signature,
+            validation::delegation::{DelegationResolver, MAX_DELEGATION_STEPS},
+        },
+        transaction::TransactionError,
+    };
+    let SigKey::Delegation { path, hint } = &entry.auth().key else {
+        return Err(TransactionError::EntryValidationFailed.into());
+    };
+    if path.is_empty() || path.len() > MAX_DELEGATION_STEPS {
+        return Err(TransactionError::EntryValidationFailed.into());
+    }
+    // Only historically verified signatures reach this point. Deduplicate
+    // path roots; the caller already owns the local root.
+    let trees: std::collections::BTreeSet<_> = path
+        .iter()
+        .map(|step| &step.tree)
+        .filter(|tree| *tree != root)
+        .collect();
+    let mut held = Vec::with_capacity(trees.len());
+    'acquire: loop {
+        for tree in &trees {
+            let lock = instance.tree_lock(tree);
+            if let Ok(proof) = lock.clone().try_lock_owned() {
+                held.push(proof);
+            } else {
+                if !may_yield {
+                    return Err(TransactionError::LocalAccountStateConflict.into());
+                }
+                held.clear();
+                drop(guard);
+                drop(lock.lock().await);
+                guard = instance.tree_lock(root).lock_owned().await;
+                continue 'acquire;
+            }
+        }
+        break;
+    }
+    let candidates = DelegationResolver::new()
+        .resolve_live_delegation_path(path, hint, auth, instance)
+        .await?;
+    let permitted = candidates.iter().any(|key| {
+        key.grants_access()
+            && (if entry.is_root() {
+                key.effective_permission.can_admin()
+            } else {
+                key.effective_permission.can_write()
+            })
+            && verify_entry_signature(entry, &key.public_key).is_ok()
+    });
+    if !permitted {
+        return Err(TransactionError::EntryValidationFailed.into());
+    }
+    Ok((guard, held))
+}
+
 pub(crate) enum ManagedWrite {
     Genesis,
     Append(ID),
@@ -342,7 +417,13 @@ pub(crate) async fn validate_managed_write(
     engine: &dyn BackendImpl,
     tree_id: &ID,
     entry: &Entry,
-) -> Result<Option<ManagedWrite>> {
+    guard: OwnedMutexGuard<()>,
+    may_yield: bool,
+) -> Result<(
+    OwnedMutexGuard<()>,
+    Vec<OwnedMutexGuard<()>>,
+    Option<ManagedWrite>,
+)> {
     use crate::transaction::TransactionError;
 
     if entry.is_instance_local_root() {
@@ -355,10 +436,12 @@ pub(crate) async fn validate_managed_write(
         {
             return Err(TransactionError::EntryValidationFailed.into());
         }
-        return Ok(Some(ManagedWrite::Genesis));
+        let (guard, proof) =
+            current_authority(instance, tree_id, guard, may_yield, entry, &auth).await?;
+        return Ok((guard, proof, Some(ManagedWrite::Genesis)));
     }
     let Some(root) = entry.root() else {
-        return Ok(None);
+        return Ok((guard, Vec::new(), None));
     };
     // The write lock must belong to the signed tree, not another envelope.
     if &root != tree_id {
@@ -370,11 +453,10 @@ pub(crate) async fn validate_managed_write(
     }
     let genesis = match engine.get(&root).await {
         Ok(genesis) if genesis.is_instance_local_root() => genesis,
-        Ok(_) => return Ok(None),
-        Err(error) if error.is_not_found() => return Ok(None),
+        Ok(_) => return Ok((guard, Vec::new(), None)),
+        Err(error) if error.is_not_found() => return Ok((guard, Vec::new(), None)),
         Err(error) => return Err(error),
     };
-    admit_append(instance, &genesis, entry).await?;
     if !Database::open(instance, &root)
         .await?
         .validate_managed_append(entry)
@@ -382,7 +464,13 @@ pub(crate) async fn validate_managed_write(
     {
         return Err(TransactionError::EntryValidationFailed.into());
     }
-    Ok(Some(ManagedWrite::Append(marker_account(&genesis)?)))
+    let account = marker_account(&genesis)?;
+    let auth = validate_genesis(&genesis, &account, &instance.id())?;
+    let (guard, proof) =
+        current_authority(instance, tree_id, guard, may_yield, entry, &auth).await?;
+    // Contention on a proof tree may have required yielding the local lock.
+    admit_append(instance, &genesis, entry).await?;
+    Ok((guard, proof, Some(ManagedWrite::Append(account))))
 }
 
 /// Validate a published binding's genesis and open it with the signer's
@@ -480,16 +568,52 @@ where
         .collect())
 }
 
-pub(crate) async fn read_tracking(
-    database: &Database,
-) -> Result<BTreeMap<String, super::TrackedDatabase>> {
+/// A background read never provisions a root, opens a login bundle or drives
+/// verification from inside a sync hook. Capture current device Read on the
+/// locator's validated root before consulting any preference row.
+async fn device_tracking_tx(instance: &Instance, account: &ID) -> Result<crate::Transaction> {
+    let engine = instance.require_local_engine()?;
+    let root = local_bound_root(instance, account)
+        .await?
+        .ok_or_else(|| invalid("missing binding"))?;
+    validate_genesis(&engine.get(&root).await?, account, &instance.id())?;
+    let device = AccountSigner::new(account.clone(), instance.signing_key()?.clone());
+    let key = DatabaseKey::with_identity(
+        device.signing_key().clone(),
+        local_identity(
+            &device,
+            engine.verified_snapshot(account).await?.into_tips(),
+        ),
+    );
+    let database = Database::open(instance, &root).await?.with_key(key);
     let cut = database.local_account_snapshot().await?;
-    if cut.is_empty() {
-        return Err(invalid(
-            "local Account state database has no verified state",
-        ));
+    database.new_transaction_at(&cut).await
+}
+
+pub(crate) async fn read_tracking(
+    instance: &Instance,
+    account: &ID,
+) -> Result<BTreeMap<String, super::TrackedDatabase>> {
+    rows(&device_tracking_tx(instance, account).await?, TRACKED).await
+}
+
+/// Read one linked target at use time: the durable combined settings were
+/// computed at reconciliation, not at the current Account authority frontier.
+pub(crate) async fn device_preference(
+    instance: &Instance,
+    account: &ID,
+    target: &ID,
+) -> Result<super::SyncSettings> {
+    let tx = device_tracking_tx(instance, account).await?;
+    let row = tx
+        .get_store::<Table<super::TrackedDatabase>>(TRACKED)
+        .await?
+        .get(target.to_string())
+        .await?;
+    if row.database_id != *target {
+        return Err(invalid("tracking row is bound to another target"));
     }
-    rows(&database.new_transaction_at(&cut).await?, TRACKED).await
+    Ok(row.sync_settings)
 }
 
 async fn apply<T>(
@@ -716,6 +840,40 @@ mod tests {
             crate::sync::utils::require_network_root(engine.as_ref(), a.root_id())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn locator_publication_checks_current_admin_without_invalidating_history() {
+        let (instance, _, account) = managed_instance().await;
+        let key = PrivateKey::generate();
+        grant(&account, &key, Permission::Admin(5)).await;
+        let signer = AccountSigner::new(account.root_id().clone(), key.clone());
+        let candidate = provision_candidate(&instance, &signer).await.unwrap();
+        grant(&account, &key, Permission::Read).await;
+        assert!(
+            candidate
+                .verify_entry_signature(candidate.root_id().clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            publish(&instance, account.root_id(), candidate.root_id())
+                .await
+                .is_err()
+        );
+        assert!(
+            local_bound_root(&instance, account.root_id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        grant(&account, &key, Permission::Admin(5)).await;
+        assert_eq!(
+            publish(&instance, account.root_id(), candidate.root_id())
+                .await
+                .unwrap(),
+            *candidate.root_id()
         );
     }
 

@@ -1594,7 +1594,7 @@ impl Instance {
         };
         let lock = self.tree_lock(tree_id);
         let guard = lock.lock_owned().await;
-        self.put_entry_under_tree_lock(guard, tree_id, verification, entry, source)
+        self.store_locked_entry(guard, true, tree_id, verification, entry, source)
             .await
     }
 
@@ -1607,7 +1607,20 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
-        let managed = if let Some(engine) = self.backend().local_engine()
+        self.store_locked_entry(guard, false, tree_id, verification, entry, source)
+            .await
+    }
+
+    async fn store_locked_entry(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        may_yield: bool,
+        tree_id: &ID,
+        verification: VerificationStatus,
+        entry: Entry,
+        source: WriteSource,
+    ) -> Result<()> {
+        let (guard, authority, managed) = if let Some(engine) = self.backend().local_engine()
             && engine.local_account_state_format().await?
                 == crate::backend::LocalAccountStateFormat::Managed
         {
@@ -1618,10 +1631,12 @@ impl Instance {
                 engine.as_ref(),
                 tree_id,
                 &entry,
+                guard,
+                may_yield,
             ))
             .await?
         } else {
-            None
+            (guard, Vec::new(), None)
         };
         let verification = if managed.is_some() {
             VerificationStatus::Verified
@@ -1637,6 +1652,7 @@ impl Instance {
         self.backend()
             .write_entry(verification, entry, source)
             .await?;
+        drop(authority);
         // Connected writes are published only by the daemon. Locally even
         // Unverified/Failed insertion can change an opt-in selected frontier.
         if self.backend().local_engine().is_some() {
