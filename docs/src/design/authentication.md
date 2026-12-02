@@ -167,7 +167,7 @@ The idea is that an "overlay" adds information to a database, backups for exampl
 
 1. **Flexible Authentication**: Support both unsigned mode for local-only work and signed mode for distributed collaboration
 2. **Distributed Consistency**: Authentication rules must merge deterministically across network partitions
-3. **Cryptographic Security**: All authentication based on Ed25519 public/private key cryptography
+3. **Cryptographic Security**: Signatures are verified using the algorithm of the resolved public key
 4. **Hierarchical Access Control**: Support admin, read/write, and read-only permission levels
 5. **Delegation**: Support snapshot-pinned delegation to other databases without granting admin privileges; automatic dependency tracking remains future work
 6. **Auditability**: All authentication changes are tracked in the immutable DAG history
@@ -270,7 +270,7 @@ Keys are stored by their public key string under the `keys` sub-object. Names ar
 - Are commonly used for world-readable databases (with "read" permissions) but can grant broader access
 - Can be revoked like any other key
 - Can be included in delegated databases (if you delegate to a database with a wildcard, that's valid)
-- **Cannot be used in delegation paths** - intermediate steps reference tree IDs (content hashes), and the final step must resolve to a named key with an actual Ed25519 public key
+- **Cannot be used in delegation paths** - intermediate steps reference tree IDs (content hashes), and the final step must resolve to a concrete public key
 - **Apply via fallback**: permission resolution looks up the acting pubkey directly first; only on a miss does it fall through to the wildcard slot. So a named member of the tree always gets their explicit grant, even if it's narrower than the wildcard's; the wildcard fires only for callers who aren't otherwise listed
 
 ### Entry Signing Format
@@ -329,7 +329,7 @@ For delegation paths, the key includes a `path` array of delegation steps:
 }
 ```
 
-The `auth.signature` field contains the base64-encoded Ed25519 signature of the entry's content hash. It serializes as `sig` inside the entry's `sig` map, which is the on-disk name.
+The `auth.signature` field contains the base64-encoded signature over the canonical Entry with only the signature removed. It serializes as `sig` inside the Entry's `sig` map. See [signing algorithms](../internal/authentication.md#signing-algorithms) for verifier selection and encodings.
 
 ## Key Management
 
@@ -554,7 +554,7 @@ The serialized authentication fragment has an ordered path and a final hint:
 **Path Traversal**:
 
 - Steps with `tips` → lookup **delegation by root tree ID** in current DB → find DelegatedTreeRef → jump to referenced database
-- Final hint → lookup **signing key** by pubkey or name in final DB → find AuthKey → get Ed25519 public key for signature verification
+- Final hint → look up the signing key by pubkey or name in the final DB → verify with the resolved public key
 - **Delegation steps** reference trees by their root entry ID; the **final hint** references a key in the last database's auth settings
 
 **Permission and Validation**:
@@ -830,7 +830,7 @@ The current validation process:
 1. **Extract Authentication Info**: Parse the `auth` field from the entry
 2. **Resolve Key Name**: Lookup the direct key in `_settings.auth`
 3. **Check Key Status**: Verify the key is Active (not Revoked)
-4. **Validate Signature**: Verify the Ed25519 signature against the entry content hash
+4. **Validate Signature**: Verify the signature over the canonical signing bytes using the resolved public key
 5. **Check Permissions**: Ensure the key has sufficient permissions for the operation
 
 **Current features include**: Direct key validation, delegated database resolution, snapshot-pinned tip validation (tree-membership checks plus committed and causal inherited floors described in §Implementation Status), and permission clamping.

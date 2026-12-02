@@ -666,7 +666,7 @@ let delegation_path = SigKey::Delegation {
 
 1. Start in **project database** auth settings
 2. Look up root ID in path → finds DelegatedTreeRef (stored by that root ID) → jumps to **Alice's database**
-3. Use `hint` to find the signer: look up `"alice_laptop"` (by name) → finds AuthKey → gets **Ed25519 public key**
+3. Use `hint` to find the signer: look up `"alice_laptop"` (by name) → finds AuthKey → gets the concrete public key
 4. Use that public key to verify the entry signature
 
 ### Permission Clamping
@@ -719,7 +719,7 @@ Delegated databases can themselves delegate to other databases, creating chains:
 
 1. Look up `"team@example.com"` in **Main DB** → finds DelegatedTreeRef → jump to **Team DB**
 2. Look up `"alice@example.com"` in **Team DB** → finds DelegatedTreeRef → jump to **Alice's DB**
-3. Look up `"alice_laptop"` in **Alice's DB** → finds AuthKey → get **Ed25519 public key**
+3. Look up `"alice_laptop"` in **Alice's DB** → finds AuthKey → get the concrete public key
 4. Use that public key to verify the signature
 
 Each level applies its own permission clamping, with the final effective permission being the **minimum** across all levels.
