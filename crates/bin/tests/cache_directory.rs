@@ -138,6 +138,7 @@ fn separately_selected_cache_engines_and_refused_pairings() {
         &["info"][..],
         &["db", "list"],
         &["db", "reset-local-verification", "--confirm"],
+        &["maintain"],
     ] {
         let mut cmd = command(&home, &data);
         memory_cache(&mut cmd);
@@ -163,4 +164,54 @@ fn separately_selected_cache_engines_and_refused_pairings() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!cache.exists() || cache_files(&cache).is_empty());
+}
+
+#[tokio::test]
+async fn maintain_refuses_live_owner_and_reports_after_release() {
+    use eidetica::backend::{DerivedCachePolicy, database::SqlxBackend};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let maintain = || {
+        command(tmp.path(), &data)
+            .args([
+                "maintain",
+                "--backend",
+                "sqlite",
+                "--cache-backend",
+                "inmemory",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let missing = maintain();
+    assert!(!missing.status.success());
+    assert!(
+        !data.exists(),
+        "maintenance must not create a missing database"
+    );
+
+    fs::create_dir(&data).unwrap();
+    let owner = SqlxBackend::open_sqlite_with_memory_cache(
+        &data.join("eidetica.db"),
+        DerivedCachePolicy::default(),
+    )
+    .await
+    .unwrap();
+    let busy = maintain();
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("StorageAlreadyOwned"));
+
+    drop(owner);
+    let done = maintain();
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(report["checkpoint"]["busy"], false);
+    assert_eq!(report["checkpoint"]["truncated"], true);
+    assert_eq!(report["vacuumed"], false);
 }

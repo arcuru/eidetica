@@ -4,7 +4,7 @@
 mod account_tests;
 pub(crate) mod accounts;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Form, Router,
@@ -145,11 +145,13 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| PathBuf::from("."));
 
     // Start server with graceful shutdown
-    axum::serve(
+    let serving_instance = instance.clone();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
+        let instance = serving_instance;
         let mut sigterm =
             signal(SignalKind::terminate()).expect("failed to set up SIGTERM handler");
         let mut sigint =
@@ -183,8 +185,11 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-    })
-    .await?;
+    });
+    tokio::select! {
+        result = server.into_future() => result?,
+        never = crate::backend::sqlite_maintenance(&instance) => match never {},
+    }
 
     println!("Server shut down");
     Ok(())

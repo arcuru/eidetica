@@ -22,6 +22,8 @@
 //! See [`schema`] module documentation for details on adding migrations.
 
 mod cache;
+#[cfg(feature = "sqlite")]
+mod maintenance;
 mod non_failed;
 #[cfg(feature = "sqlite")]
 mod sqlite_cache;
@@ -31,6 +33,9 @@ mod verified;
 
 /// Schema definition and migration system.
 pub mod schema;
+
+#[cfg(feature = "sqlite")]
+pub use maintenance::SqliteCheckpoint;
 
 use std::any::Any;
 #[cfg(feature = "sqlite")]
@@ -157,7 +162,7 @@ impl Drop for SqlxBackend {
 
 enum StorageOwner {
     #[cfg(feature = "sqlite")]
-    Sqlite { _lock: File },
+    Sqlite { _lock: File, path: PathBuf },
     #[cfg(feature = "postgres")]
     Postgres {
         _connection: tokio::sync::Mutex<AnyConnection>,
@@ -202,7 +207,10 @@ fn prepare_sqlite(url: &str) -> Result<Option<StorageOwner>> {
             source: None,
         })?;
     match lock.try_lock() {
-        Ok(()) => Ok(Some(StorageOwner::Sqlite { _lock: lock })),
+        Ok(()) => Ok(Some(StorageOwner::Sqlite {
+            _lock: lock,
+            path: database_path,
+        })),
         Err(TryLockError::WouldBlock) => Err(BackendError::StorageAlreadyOwned {
             namespace: database_path.display().to_string(),
         }

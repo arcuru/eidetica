@@ -142,6 +142,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         result = &mut web_server => Some(("dashboard", result.map_err(|e| e.to_string()))),
         _ = sigterm.recv() => None,
         _ = sigint.recv() => None,
+        never = crate::backend::sqlite_maintenance(&instance) => match never {},
     };
     drop(shutdown_tx);
     // Bound both graceful drains. A cancelled server drops its listener; the
