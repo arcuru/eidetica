@@ -15,4 +15,4 @@ pub use sql::Postgres;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub use sql::{DbKind, SqlxBackend};
 #[cfg(feature = "sqlite")]
-pub use sql::{Sqlite, SqliteCache};
+pub use sql::{Sqlite, SqliteCache, SqliteCheckpoint};

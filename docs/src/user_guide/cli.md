@@ -130,8 +130,8 @@ directory rather than a SQLite filename. The default is the native platform
 cache location, with an `eidetica` subdirectory. Each initialized instance uses
 its existing device public key as a filesystem-safe filename. Initialization uses
 memory until complete metadata exists; the next open creates its disk cache.
-Use the same override for `daemon init`, `daemon`, `serve`, `info`, `db list`,
-reset and repair. It applies to a SQLite primary's own cache and to
+Use the same override for `daemon init`, `daemon`, `serve`, `info`, `maintain`,
+`db list`, reset and repair. It applies to a SQLite primary's own cache and to
 `--cache-backend sqlite`; other configurations do not use it.
 See [SQLite cache storage](concepts/backends.md#disposable-sqlite-cache) for exact
 platform defaults, permissions, sensitive contents and offline cleanup.
@@ -148,6 +148,30 @@ See [cache retention](../internal/cache.md#retention-and-verification-boundaries
 for reader-generation costs and legacy-client limits.
 
 The daemon runs until interrupted with SIGINT or SIGTERM. Clients connect using `Instance::connect("unix://...")`. See [Service (Daemon) Mode](service.md) for full documentation.
+
+### `maintain`
+
+Checkpoint the WAL of a stopped SQLite instance's `eidetica.db`. Stop the
+daemon or server and other database users first. The command takes the same
+exclusive storage claim as the daemon; it does not send a service request.
+
+```bash
+eidetica maintain --data-dir /var/lib/eidetica
+eidetica maintain --data-dir /var/lib/eidetica --vacuum
+```
+
+Use the instance's usual cache configuration. Use `--vacuum` only to reclaim
+space after a large deletion: SQLite rewrites the file and needs extra free
+disk space. The command checkpoints after the rewrite. `--json` reports the
+WAL page count and backfilled page count at the passive sample, along with
+whether the truncating checkpoint succeeded. These are not counts of pages
+newly written by this command.
+
+While running, `daemon` and `serve` check the SQLite history WAL in the
+background, first one minute after startup and then hourly. They try to
+truncate a WAL of at least 4 MiB without waiting for a reader or writer to
+release its lock. If the backend is busy, they try again at the next pass.
+They do not run full `VACUUM` or maintain the separate Derived cache file.
 
 ### `db list`
 

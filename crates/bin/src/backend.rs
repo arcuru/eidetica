@@ -1,16 +1,84 @@
 //! Backend creation and utility functions.
 
-use std::path::PathBuf;
+use std::{convert::Infallible, path::PathBuf, time::Duration};
 
 use eidetica::{
     Instance,
     backend::{
         BackendImpl, DerivedCachePolicy, DerivedCacheStorage, SplitBackend,
-        database::{InMemory, Postgres, SqliteCache, SqlxBackend},
+        database::{DbKind, InMemory, Postgres, SqliteCache, SqlxBackend},
     },
 };
 
 use crate::cli::{Backend, BackendConfig, CacheBackend};
+
+fn sqlite_history(engine: &dyn BackendImpl) -> Option<&SqlxBackend> {
+    let primary = engine
+        .as_any()
+        .downcast_ref::<SplitBackend>()
+        .map_or(engine, SplitBackend::primary);
+    primary
+        .as_any()
+        .downcast_ref::<SqlxBackend>()
+        .filter(|backend| backend.kind() == DbKind::Sqlite)
+}
+
+/// Poll only while serving, not while opening the backend or binding listeners.
+/// Dropping this future cancels the schedule on every owner exit.
+pub async fn sqlite_maintenance(instance: &Instance) -> Infallible {
+    let engine = instance
+        .backend()
+        .local_engine()
+        .filter(|engine| sqlite_history(engine.as_ref()).is_some());
+    match engine {
+        None => std::future::pending().await,
+        Some(engine) => {
+            maintenance_loop(
+                Duration::from_secs(60),
+                Duration::from_secs(3600),
+                async || {
+                    let engine = engine.clone();
+                    // If shutdown drops the schedule mid-checkpoint, let just this pass
+                    // finish with the storage claim held. SQLx's worker may already be in
+                    // SQLite; dropping the query future cannot cancel its disk I/O.
+                    let result = tokio::spawn(async move {
+                        sqlite_history(engine.as_ref())
+                            .expect("same local SQLite engine")
+                            .checkpoint_large_sqlite_wal()
+                            .await
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(Some(report))) => {
+                            tracing::debug!(?report, "SQLite history WAL maintenance");
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "SQLite history WAL maintenance failed");
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "SQLite history WAL maintenance task failed");
+                        }
+                    }
+                },
+            )
+            .await
+        }
+    }
+}
+
+async fn maintenance_loop(
+    delay: Duration,
+    interval: Duration,
+    mut pass: impl AsyncFnMut(),
+) -> Infallible {
+    tokio::time::sleep(delay).await;
+    loop {
+        pass().await;
+        // Sleep after each pass rather than catching up after a long pause.
+        tokio::time::sleep(interval).await;
+    }
+}
 
 /// Redact credentials from a PostgreSQL connection URL for safe logging
 pub fn redact_postgres_url(url: &str) -> String {
@@ -410,5 +478,35 @@ mod cache_policy_tests {
             primary_policy(&config).unwrap(),
             DerivedCachePolicy::persistent()
         );
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use tokio::time::sleep;
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_waits_repeats_and_stops_with_owner() {
+        let passes = Cell::new(0);
+        let mut schedule = Box::pin(maintenance_loop(
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+            async || passes.set(passes.get() + 1),
+        ));
+        for (elapsed, expected) in [(59, 0), (1, 1), (3600, 2)] {
+            tokio::select! {
+                biased;
+                never = &mut schedule => match never {},
+                () = sleep(Duration::from_secs(elapsed)) => {},
+            }
+            assert_eq!(passes.get(), expected);
+        }
+        // The serving selects own this future, not a detached periodic task.
+        drop(schedule);
+        sleep(Duration::from_secs(3600)).await;
+        assert_eq!(passes.get(), 2);
     }
 }

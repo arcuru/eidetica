@@ -48,6 +48,8 @@ pub enum Commands {
     Health(HealthArgs),
     /// Show instance information (device ID, user count, database count)
     Info(InfoArgs),
+    /// Checkpoint a stopped SQLite instance's history WAL, optionally compacting the file
+    Maintain(MaintainArgs),
     /// Database management commands
     Db {
         #[command(subcommand)]
@@ -127,6 +129,17 @@ pub struct HealthArgs {
 /// Arguments for the info command
 #[derive(clap::Args, Debug)]
 pub struct InfoArgs {
+    #[command(flatten)]
+    pub backend_config: BackendConfig,
+}
+
+/// Arguments for offline SQLite maintenance.
+#[derive(clap::Args, Debug)]
+pub struct MaintainArgs {
+    /// Rewrite the history file to reclaim unused space after a large deletion
+    #[arg(long)]
+    pub vacuum: bool,
+
     #[command(flatten)]
     pub backend_config: BackendConfig,
 }
