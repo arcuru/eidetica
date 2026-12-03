@@ -555,8 +555,7 @@ impl Database {
     pub(crate) async fn commit_scoped_entry(&self, view: &ScopedView, entry: Entry) -> Result<ID> {
         let instance = self.instance()?;
         let engine = instance.require_local_engine()?;
-        let lock = instance.tree_lock(self.root_id());
-        let guard = lock.lock().await;
+        let guard = instance.tree_lock(self.root_id()).lock_owned().await;
         view.check(self).await?;
         let parents = entry.parents()?;
         if Snapshot::from(&parents) != view.report.original || entry.is_root() {
@@ -618,9 +617,8 @@ impl Database {
             .put_scoped(view.report.generation, entry, facts)
             .await?;
         instance
-            .publish_write(self.root_id(), super::WriteSource::Local, false)
+            .publish_write(guard, self.root_id(), super::WriteSource::Local, false)
             .await?;
-        drop(guard);
         Ok(id)
     }
 
