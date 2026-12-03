@@ -13,7 +13,8 @@ jobs:
     name: Coverage
     runs-on: ubicloud-standard-8
     timeout-minutes: 90
-    if: github.repository_owner == 'arcuru'
+    # The upload-only Codecov token is repo-scoped; don't use it on topic refs.
+    if: github.repository_owner == 'arcuru' && github.ref == 'refs/heads/main'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,6 +42,7 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           flags: sqlite
           files: coverage/sqlite/lcov.info
+          disable_search: true
           fail_ci_if_error: false
 
       - name: Upload coverage (inmemory)
@@ -49,6 +51,7 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           flags: inmemory
           files: coverage/inmemory/lcov.info
+          disable_search: true
           fail_ci_if_error: false
 
       - name: Upload coverage (postgres)
@@ -57,4 +60,5 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           flags: postgres
           files: coverage/postgres/lcov.info
+          disable_search: true
           fail_ci_if_error: false
