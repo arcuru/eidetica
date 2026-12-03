@@ -1,5 +1,6 @@
 pub mod crypto;
 pub mod delegated_trees;
+mod entry_signatures;
 pub mod error_handling_tests;
 pub mod genesis;
 pub mod helpers;

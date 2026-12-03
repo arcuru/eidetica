@@ -246,14 +246,14 @@ impl Sync {
                 .select_address(ticket.addresses(), None, &mut operation)
                 .await?;
             let tips = Snapshot::EMPTY;
-            let auth = SyncRequestAuth::sign_access(
+            let auth = SyncRequestAuth::try_sign_access(
                 requesting_key,
                 &peer_pubkey,
                 &database_id,
                 &tips,
                 instance.clock().now_millis(),
                 require_direct_key.then_some(requested_permission),
-            );
+            )?;
             self.add_peer_address(&peer_pubkey, address.clone()).await?;
             let result = self
                 .exchange_tree_request_at(

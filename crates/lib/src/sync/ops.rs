@@ -104,13 +104,13 @@ impl Sync {
 
         // Send unified sync request, signed so the peer can authorize the pull
         let instance = self.instance()?;
-        let auth = SyncRequestAuth::sign(
+        let auth = SyncRequestAuth::try_sign(
             signing_key.unwrap_or(instance.signing_key()?),
             peer_pubkey,
             tree_id,
             &our_tips,
             instance.clock().now_millis(),
-        );
+        )?;
         let request = SyncRequest::SyncTree(SyncTreeRequest {
             tree_id: tree_id.clone(),
             our_tips,
@@ -808,13 +808,13 @@ impl Sync {
         // authenticated data access where required.
         let instance = self.instance()?;
         let signing_key = requesting_key.unwrap_or(instance.signing_key()?);
-        let auth = SyncRequestAuth::sign(
+        let auth = SyncRequestAuth::try_sign(
             signing_key,
             peer_pubkey,
             tree_id,
             &our_tips,
             instance.clock().now_millis(),
-        );
+        )?;
         let request = SyncTreeRequest {
             tree_id: tree_id.clone(),
             our_tips,
