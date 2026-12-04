@@ -1481,6 +1481,17 @@ async fn sql_v5_rebuilds_raw_tips_without_changing_trust_or_content() {
             .await
             .unwrap();
     }
+    let other = Entry::root_builder()
+        .set_subtree_data("data", b"independent tree")
+        .build()
+        .unwrap();
+    let pending = Entry::builder(other.id())
+        .add_parent(tip.clone())
+        .add_subtree_parent("data", tip.clone())
+        .build()
+        .unwrap();
+    backend.put(other).await.unwrap();
+    backend.put(pending).await.unwrap();
     let before = db.content().await;
     let frontier = Snapshot::from([tip]);
     assert_eq!(backend.verified_snapshot(&tree).await.unwrap(), frontier);
@@ -1491,8 +1502,9 @@ async fn sql_v5_rebuilds_raw_tips_without_changing_trust_or_content() {
         .execute("UPDATE schema_version SET version = 5")
         .await
         .unwrap();
-    db.pool
-        .execute("DELETE FROM tips WHERE store_name IN ('', 'data')")
+    sqlx::query("DELETE FROM tips WHERE tree_id = $1 AND store_name IN ('', 'data')")
+        .bind(tree.to_string())
+        .execute(&db.pool)
         .await
         .unwrap();
     for _ in 0..2 {
@@ -1567,7 +1579,7 @@ async fn non_failed_v4_migration_and_current_reopen_preserve_accounts_and_trust(
             .await
             .unwrap();
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(5,)]);
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
     assert_eq!(
         backend.local_account_record("app").await.unwrap().unwrap(),
         b"encrypted"
