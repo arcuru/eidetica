@@ -385,7 +385,7 @@ replace Doc's deterministic conflict resolution.
 ## Persistence, restart and forward migration
 
 SQL `schema_version` and InMemory JSON `_v` are **independent internal integer
-format revision counters**. SQL uses `5` and InMemory uses `4`; they are not release
+format revision counters**. SQL uses `6` and InMemory uses `4`; they are not release
 versions, SemVer or a stability scale. A format change requiring migration
 advances the relevant counter and supplies an explicit supported forward path.
 Do not renumber existing data or infer a migration merely from integer ordering.
@@ -393,26 +393,27 @@ The current supported matrix is:
 
 | Stored format                                             | Open/load behavior                                                                                                        |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Fresh SQL database (no version row)                       | Initialize schema `5`. This does not repair populated unversioned databases.                                              |
-| Mainline SQL `0`                                          | Migrate directly to `5`, conservatively repairing Verified state and building the non-Failed frontier.                    |
-| SQL `2`                                                   | Add/backfill cache accounting, add empty native account storage, and build the non-Failed frontier.                       |
-| SQL `3`                                                   | Add empty native account storage and build the non-Failed frontier without cache backfill.                                |
-| Mainline SQL `4`                                          | Build only the non-Failed frontier; preserve local accounts, cache accounting and trust state.                            |
-| SQL `5`                                                   | Use both persisted frontiers with no history repair or backfill.                                                          |
+| Fresh SQL database (no version row)                       | Initialize schema `6`. This does not repair populated unversioned databases.                                              |
+| Mainline SQL `0`                                          | Conservatively repair Verified state and build the non-Failed frontier; rebuild raw tips.                                 |
+| SQL `2`                                                   | Backfill cache accounting, add empty native account storage, build the non-Failed frontier and rebuild raw tips.          |
+| SQL `3`                                                   | Add empty native account storage, build the non-Failed frontier and rebuild raw tips without cache backfill.              |
+| Mainline SQL `4`                                          | Build the non-Failed frontier and rebuild raw tips; preserve local accounts, cache accounting and trust state.            |
+| SQL `5`                                                   | Rebuild only the raw main and Store tips.                                                                                 |
+| SQL `6`                                                   | Use persisted frontiers with no history repair or backfill.                                                               |
 | SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
-| SQL above `5`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
+| SQL above `6`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
 | InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `4`.                  |
 | InMemory `_v: 2`                                          | Reconstruct only the non-Failed frontier and child counts; next save writes `4` with empty local-account storage.         |
 | Mainline InMemory `_v: 3`                                 | Reconstruct only the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `4`. |
 | InMemory `_v: 4`                                          | Use persisted labels, frontiers, child counts and local accounts without history repair.                                  |
 | InMemory other `_v`                                       | Refuse; includes experimental `1` and future versions. Invalid encodings also fail deserialization.                       |
 
-SQL migration preserves immutable Entry bytes, parent/subtree records, raw tips,
-instance metadata/secrets and existing Store-state namespaces/records. It changes
-only inconsistent Verified labels and the retained Verified frontier on the v0
-transition. SQL upgrades from `2`, `3`, and `4` advance to `5` without changing
-trust decisions or Verified tips. These upgrades neither copy nor delete existing
-keys. Native local-account records survive cache clearing and trust reset.
+SQL migration preserves immutable Entry bytes, parent/subtree records and instance
+metadata/secrets. The v6 upgrade rebuilds raw tips from the existing relationships,
+counting only children in the owning tree. This runs once at backend open, in the
+schema transaction, not on the observation path. It adds no tables or indexes and
+does not change trust decisions or Verified tips; only the v0 upgrade repairs those.
+Native local-account records survive upgrades, cache clearing and trust reset.
 The divergent experimental SQL `4` and JSON `3` non-Failed formats are not
 supported mainline upgrade sources.
 Exclusive startup may reclaim disposable retired/abandoned cache rows. Failed decisions remain Failed. Failure rolls back
@@ -435,7 +436,7 @@ Keep an offline backup and follow the
 rather than editing markers or dropping tables to bypass refusal. Downgrading a
 binary does not undo persisted migrations; restore a compatible backup instead.
 
-SQLite's history file uses schema v5 with native local accounts and the retained
+SQLite's history file uses schema v6 with native local accounts and the retained
 non-Failed frontier. Separating Derived storage does not require an additional
 history schema revision. Old in-history Derived rows may be reclaimed; all
 Authoritative records and local credentials stay durable. The

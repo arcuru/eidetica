@@ -32,14 +32,12 @@ Peers can see the timestamp even when Store data is encrypted.
 
 ### Observe one Store's current verified tips
 
-If you only need tip metadata, use `AccountSigner::try_verified_store_tips`.
-Bind an existing key with `AccountSession::acting_as`, including its `SigKey` for delegated access.
-Use the same call with an embedded instance or an authenticated [service connection](service.md).
-There is no need to open the target database first.
+For a tracked database, `AccountSession::try_verified_store_tips` uses the same key and identity mapping as `open_database` without opening the target.
+It works with an embedded or [service](service.md) session.
 
 ```rust
-# async fn observe(signer: &eidetica::account::AccountSigner, instance: &eidetica::Instance, root: &eidetica::ID) -> eidetica::Result<()> {
-if let Some(tips) = signer.try_verified_store_tips(instance, root, "content").await? {
+# async fn observe(account: &eidetica::AccountSession, root: &eidetica::ID) -> eidetica::Result<()> {
+if let Some(tips) = account.try_verified_store_tips(root, "content").await? {
     for tip in tips {
         if tip.has_delta {
             // The time can still be unknown. Never substitute the current time.
@@ -50,6 +48,9 @@ if let Some(tips) = signer.try_verified_store_tips(instance, root, "content").aw
 # Ok(())
 # }
 ```
+
+To select the signer and identity explicitly, use `AccountSigner::try_verified_store_tips` with an embedded instance or an authenticated service connection.
+Neither tracking nor binding a signer grants access on its own.
 
 The engine checks current Read, including current delegated grants, and uses its indexed verified frontier.
 It does not scan application Store history or run opportunistic verification.

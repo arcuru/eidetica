@@ -11,6 +11,7 @@
 //! - **`create_database()`** - Create a new database
 //! - **`open_database()`** - Open an existing database
 //! - **`open_database_with_key()`** - Open with an explicitly chosen account key
+//! - **`try_verified_store_tips()`** - Observe one tracked database's Store without opening it
 //! - **`join()`** - Join a database from a ticket and open it
 //! - **`find_database()`** - Search for databases by name
 //!
@@ -53,7 +54,7 @@ use crate::{
     account::{AccountError, SyncSettings, TrackedDatabase},
     auth::{Permission, SigKey, crypto::PublicKey},
     crdt::Doc,
-    database::DatabaseKey,
+    database::{DatabaseKey, VerifiedStoreTip},
     entry::ID,
     instance::{InstanceError, backend::Backend},
     store::{DocStore, Table},
@@ -561,14 +562,33 @@ impl AccountSession {
     /// - Returns an error if no SigKey mapping exists
     /// - Returns an error if the key is not in the AccountKeyManager
     pub async fn open_database(&self, root_id: &ID) -> Result<Database> {
-        // Find an appropriate key for this database
-        let key_id = self.find_key(root_id)?.ok_or_else(|| {
-            super::errors::AccountError::NoKeyForDatabase {
+        let key_id = self.select_database_key(root_id)?;
+        self.open_database_with_key(root_id, &key_id).await
+    }
+
+    /// Observe one named Store's current verified tips in a tracked database.
+    /// Uses the same account-held key and identity mapping as [`Self::open_database`],
+    /// without opening the target or running verification. Tracking is not a Read grant.
+    ///
+    /// Returns [`AccountError::DatabaseNotTracked`] for an untracked database.
+    /// See [`super::AccountSigner::try_verified_store_tips`] for the observation
+    /// limits and the meaning of `None`.
+    pub async fn try_verified_store_tips(
+        &self,
+        root_id: &ID,
+        store: &str,
+    ) -> Result<Option<Vec<VerifiedStoreTip>>> {
+        if self.tracked_database(root_id).await?.is_none() {
+            return Err(AccountError::DatabaseNotTracked {
                 database_id: root_id.clone(),
             }
-        })?;
-
-        self.open_database_with_key(root_id, &key_id).await
+            .into());
+        }
+        let key_id = self.select_database_key(root_id)?;
+        let key = self.resolve_database_key(root_id, &key_id)?;
+        super::AccountSigner::new(self.account.id().clone(), key)
+            .try_verified_store_tips(&self.instance, root_id, store)
+            .await
     }
 
     /// Open an existing database with an explicitly chosen key.
@@ -598,21 +618,7 @@ impl AccountSession {
         root_id: &ID,
         key_id: &PublicKey,
     ) -> Result<Database> {
-        // Get the SigningKey from AccountKeyManager
-        let signing_key = self.key_manager.get_signing_key(key_id).ok_or_else(|| {
-            super::errors::AccountError::KeyNotFound {
-                key_id: key_id.to_string(),
-            }
-        })?;
-
-        // Get the SigKey mapping for this database
-        let sigkey = self.key_mapping(key_id, root_id)?.ok_or_else(|| {
-            super::errors::AccountError::NoSigKeyMapping {
-                key_id: key_id.to_string(),
-                database_id: root_id.clone(),
-            }
-        })?;
-
+        let key = self.resolve_database_key(root_id, key_id)?;
         // Create Database with account-provided key using resolved SigKey identity.
         //
         // On a connected (remote) instance, the read path must travel as the
@@ -625,7 +631,6 @@ impl AccountSession {
         // identity instead, after proving possession of the per-DB key to
         // the daemon so the identity sits in the connection's session
         // keyset.
-        let key = DatabaseKey::with_identity(signing_key.clone(), sigkey.clone());
         // A SigKey mapping exists (resolved above), so the database is one this
         // account has requested access to. If its root entry isn't present, the
         // access is still pending — the bootstrap request hasn't been approved or
@@ -633,12 +638,12 @@ impl AccountSession {
         // bare backend "not found", on both the remote and local open paths.
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.instance.remote_connection() {
-            conn.register_session_key(signing_key).await?;
+            conn.register_session_key(key.signing_key()).await?;
             return match Database::open_remote(
                 &self.instance,
-                conn.with_signer(signing_key.clone()),
+                conn.with_signer(key.signing_key().clone()),
                 root_id,
-                sigkey,
+                key.identity().clone(),
             )
             .await
             {
@@ -660,6 +665,26 @@ impl AccountSession {
             .into()),
             Err(e) => Err(e),
         }
+    }
+
+    fn select_database_key(&self, root_id: &ID) -> Result<PublicKey> {
+        self.find_key(root_id)?.ok_or_else(|| {
+            AccountError::NoKeyForDatabase {
+                database_id: root_id.clone(),
+            }
+            .into()
+        })
+    }
+
+    fn resolve_database_key(&self, root_id: &ID, key_id: &PublicKey) -> Result<DatabaseKey> {
+        let signing_key = self.get_signing_key(key_id)?;
+        let identity =
+            self.key_mapping(key_id, root_id)?
+                .ok_or_else(|| AccountError::NoSigKeyMapping {
+                    key_id: key_id.to_string(),
+                    database_id: root_id.clone(),
+                })?;
+        Ok(DatabaseKey::with_identity(signing_key, identity))
     }
 
     /// Find databases by name among the account's tracked databases.
