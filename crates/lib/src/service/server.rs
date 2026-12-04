@@ -899,6 +899,21 @@ async fn dispatch_inner(
         ServiceRequest::TicketBootstrap(request) => {
             handle_ticket_bootstrap(instance, state, *request).await
         }
+        ServiceRequest::DelegatedPullPrepareV1 { ticket } => {
+            require_authenticated(state, "DelegatedPullPrepareV1")?;
+            let sync = instance.sync().ok_or(SyncError::SyncNotEnabled)?;
+            let (address, peer) = sync.prepare_delegated_pull(&ticket).await?;
+            Ok(ServiceResponse::DelegatedPullRouteV1 { address, peer })
+        }
+        ServiceRequest::DelegatedPullV1(request) => {
+            // Check only possession here, not Auth on a direct path. The
+            // signed delegated path is verified below, with no login fallback.
+            proven_acting_key(state, &SigKey::from_pubkey(&request.pull.auth.key))?;
+            let sync = instance.sync().ok_or(SyncError::SyncNotEnabled)?;
+            sync.pull_delegated_at(&request.address, &request.peer, request.pull)
+                .await?;
+            Ok(ServiceResponse::Ok)
+        }
         ServiceRequest::AccessRequests { root_id, identity } => {
             let key = proven_acting_key(state, &identity)?;
             let sync = instance.sync().ok_or(SyncError::SyncNotEnabled)?;

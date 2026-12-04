@@ -119,6 +119,7 @@ mod account;
 mod account_sync_manager;
 mod bootstrap;
 mod bootstrap_request_manager;
+mod delegated_pull;
 #[cfg(any(test, feature = "testing"))]
 mod dial_testing;
 #[cfg(test)]

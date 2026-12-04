@@ -167,6 +167,63 @@ The embedded and Unix-connected versions of this flow both run in [`linked_accou
 nix develop -c nix run .#test-inmemory -- -E 'test(test_owned_app_embedded) | test(test_owned_app_service)'
 ```
 
+## Join through one Identity approval, then reopen
+
+Use this route instead of requesting direct Account access if the private Account already delegates to the selected Identity. The sharer sends two ordinary tickets: one for that Identity and one for the Account. Confirm both root IDs. The Account ticket is a locator, not a second approval request.
+
+On the recipient, unlock an existing protected local login and generate a key with `add_private_key`. Call [`register_identity`](identity_guide.md#join-an-existing-identity-from-another-installation) with the Identity ticket and that key. An existing Identity Admin verifies the request, adds the key with an approved permission, and completes the request. Retry registration with the same key, root and requested permission until it returns `IdentityRegistration::Active(member)`. Fetching the Identity's public proof alone is not membership.
+
+With that active member handle, fetch the **separate** Account ticket. This works embedded or over a connected Unix service; the application keeps the private key. Use an authenticated encrypted peer transport such as Iroh over untrusted networks. The signed pull does not provide transport encryption.
+
+```rust,no_run
+use eidetica::{Account, AccountSession, Result, account::Identity, sync::DatabaseTicket};
+
+async fn fetch_group(
+    local: &mut AccountSession, member: &Identity, account_ticket: &DatabaseTicket,
+) -> Result<Account> {
+    let account = member.fetch_account(account_ticket).await?;
+    let path = account.database().auth_identity().expect("explicit Identity path").clone();
+    local.map_key(member.key_id(), account.id(), path).await?;
+    Ok(account)
+}
+```
+
+The peer must support delegated pull v1 and must be sharing the target. It serves a single complete accepted cut that fits one response (up to 1 MiB on the wire and 4,096 entries). If the target, Identity or serving-policy cut moves before disclosure, the peer refuses that attempt; try a fresh pull if access still applies. Missing proof and oversized history also fail: this call does not fetch other proof histories, switch to ordinary join, ask for Account approval, or turn on background replication. A locally verified replica may instead be opened with `member.open_account(&target_id)` using the same selected path.
+
+The login's encrypted bundle already holds the key. The mapping stores the exact path in trusted installation-local metadata, not in the encrypted bundle or the replicated Account. Saving it does not change Auth or enable daemon sync for the target.
+
+After an embedded or daemon restart, unlock the same local login. Reuse the saved mapping only if it matches the target, key and Identity you selected. If the mapping is missing or different, stop rather than using a reference or a direct key.
+
+```rust,no_run
+use eidetica::{ID, Instance, Result, AccountSession, account::AccountSigner,
+    auth::{SigKey, crypto::PublicKey}, database::DatabaseKey};
+
+async fn reopen_group(
+    login: &AccountSession, instance: &Instance, service_url: Option<&str>,
+    target: &ID, identity: &ID, key: &PublicKey,
+) -> Result<Option<AccountSession>> {
+    let Some(path) = login.key_mapping(key, target)? else {
+        return Ok(None); // This key has no saved selection for this target.
+    };
+    if !matches!(&path, SigKey::Delegation { path: steps, hint }
+        if steps.len() == 1 && &steps[0].tree == identity && hint.pubkey.as_ref() == Some(key))
+    {
+        return Ok(None); // Not the expected Identity and key; don't try another path.
+    }
+    let signer = AccountSigner::new(target.clone(),
+        DatabaseKey::with_identity(login.get_signing_key(key)?, path));
+    let access = match service_url {
+        Some(url) => signer.connect(url).await?, // Same daemon, separate proof-only connection.
+        None => instance.clone(),
+    };
+    Ok(Some(AccountSession::from_signer(&access, signer).await?))
+}
+```
+
+The returned session opens exactly the target Account. Write access comes from effective Identity membership after the Account's bounds: a Write member can write data but cannot change Account Auth. No grant is added to the Account, and the daemon is not authorized to pull in the background. The embedded and connected cold-transfer/restart tests live in [`delegated_restart.rs`](https://github.com/arcuru/eidetica/blob/main/crates/lib/tests/it/account/linked_accounts_tests/delegated_restart.rs).
+
+Current accepted Auth still controls access: a saved path is not an entitlement and cannot restore revoked membership. A write also needs applicable permission and proof for its own history; if a saved path no longer supplies the proof the verifier needs, explicitly reselect and verify it rather than falling back to another signer.
+
 ## Handle partial setup without creating duplicates
 
 Run first-time setup through one designated writer. An existing alias or login name is an error, not permission to replace it. After genesis, provisioning registers the local login and then writes the Account reference. These are separate writes, not one transaction. `Error::created_database_id()` reports a known committed root on later failure. When linking fails after registration, keep that root and login; after checking the alias, repair it with `set_reference`. For other errors or a lost connection, read back the login and link before retrying. If the generated app key is unavailable and no login was registered, an authorized owner can grant a fresh key on the **existing root**, then register it. Do not create a replacement simply because a lookup failed.
