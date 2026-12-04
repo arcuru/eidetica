@@ -883,7 +883,7 @@ async fn v4_credentials_and_authority_survive_split_but_unreleased_layouts_refus
     let backend = files.open().await;
     assert_eq!(
         count(backend.pool(), "SELECT version FROM schema_version").await,
-        5
+        super::super::schema::SCHEMA_VERSION
     );
     assert_eq!(
         backend

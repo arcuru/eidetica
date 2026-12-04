@@ -389,14 +389,22 @@ async fn observe_branches_and_revoke(
         }])
     );
 
-    // The content tip and its past grant are unchanged. A new Settings-only
-    // commit must still remove this reader's current access.
-    let revoke = db.new_transaction().await?;
+    // Both Settings branches must contribute to live authorization. The
+    // content tip and its past grant are unchanged by either branch.
+    let cut = db.snapshot().await?;
+    let revoke = db.new_transaction_at(&cut).await?;
+    let rename = db.new_transaction_at(&cut).await?;
     revoke
         .get_settings()?
         .revoke_auth_key(&member.key_id())
         .await?;
-    revoke.commit().await?;
+    rename.get_settings()?.set_name("renamed").await?;
+    let revoked = revoke.commit().await?;
+    let renamed = rename.commit().await?;
+    assert_eq!(
+        db.try_verified_store_snapshot(SETTINGS).await?,
+        Some(Snapshot::from([revoked, renamed])),
+    );
     assert!(
         member
             .try_verified_store_tips(observer, db.root_id(), "content")
@@ -491,13 +499,14 @@ async fn verified_store_tips_ignore_incomplete_or_mismatched_index_evidence() ->
 #[tokio::test]
 #[cfg_attr(miri, ignore)] // Unix sockets
 async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Result<()> {
+    use crate::account::{AccountError, SyncSettings};
     use crate::auth::types::{
         AuthKey, DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey,
         TreeReference,
     };
-    let (instance, db, owner) = fixture(Box::new(InMemory::new())).await?;
-    let member_key = PrivateKey::generate();
-    let member = member_key.public_key();
+    let (instance, db, _) = fixture(Box::new(InMemory::new())).await?;
+    let mut session = instance.login_account("admin", "").await?;
+    let member = session.add_private_key(Some("delegated reader")).await?;
     let authority = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
     let grant = authority.new_transaction().await?;
     grant
@@ -533,15 +542,50 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
         }],
         hint: KeyHint::from_pubkey(&member),
     };
-    let signer = AccountSigner::new(owner.account_id().clone(), member_key).with_identity(sigkey);
+    let signer = session.acting_as(&member, Some(sigkey.clone()))?;
+    session
+        .map_key(&member, db.root_id(), sigkey.clone())
+        .await?;
+    assert!(matches!(
+        session.try_verified_store_tips(db.root_id(), "content").await,
+        Err(crate::Error::Account(error))
+            if matches!(*error, AccountError::DatabaseNotTracked { .. })
+    ));
+    session
+        .track_database(db.root_id(), &member, SyncSettings::disabled())
+        .await?;
+    // Keep the original committed floor, not the more recent discovery hint.
+    session.map_key(&member, db.root_id(), sigkey).await?;
     let engine = instance.require_local_engine()?;
     let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
     let (_dir, url, shutdown, task) = serve(&instance).await?;
-    let remote = owner.connect(&url).await?;
-    for (label, observer) in [
-        ("embedded live delegation", &instance),
-        ("service live delegation", &remote),
+    let remote = Instance::connect(&url).await?;
+    let remote_session = remote.login_account("admin", "").await?;
+    let selected = [
+        db.root_id(),
+        &delegate,
+        &tip,
+        authority.root_id(),
+        &grant,
+        &floor,
+    ];
+    for (label, observer, bound) in [
+        ("embedded live delegation", &instance, &session),
+        ("service live delegation", &remote, &remote_session),
     ] {
+        for phase in ["first", "repeat"] {
+            memory.start_read_trace();
+            let tips = bound
+                .try_verified_store_tips(db.root_id(), "content")
+                .await?;
+            assert_eq!(tips.unwrap()[0].id, tip);
+            assert_observation_reads(
+                memory,
+                &format!("{label} AccountSession {phase}"),
+                &selected,
+                6,
+            );
+        }
         memory.start_read_trace();
         assert_eq!(
             signer
@@ -551,19 +595,7 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
                 .id,
             tip
         );
-        assert_observation_reads(
-            memory,
-            label,
-            &[
-                db.root_id(),
-                &delegate,
-                &tip,
-                authority.root_id(),
-                &grant,
-                &floor,
-            ],
-            6,
-        );
+        assert_observation_reads(memory, label, &selected, 6);
     }
 
     // While the delegated tree has an unsettled update, stale authority is
@@ -574,11 +606,18 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
     instance
         .demote_to_unverified(authority.root_id(), &history[0])
         .await?;
+    memory.start_read_trace();
     assert_eq!(
-        signer
-            .try_verified_store_tips(&remote, db.root_id(), "content")
+        remote_session
+            .try_verified_store_tips(db.root_id(), "content")
             .await?,
         None
+    );
+    assert_observation_reads(
+        memory,
+        "service AccountSession unsettled delegated authority",
+        &[db.root_id(), &delegate],
+        2,
     );
     assert_eq!(
         engine.get_verification_status(&revoke).await?,
@@ -594,6 +633,16 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
                 .is_permission_denied()
         );
     }
+    for bound in [&session, &remote_session] {
+        assert!(
+            bound
+                .try_verified_store_tips(db.root_id(), "content")
+                .await
+                .unwrap_err()
+                .is_permission_denied()
+        );
+    }
+    drop(remote_session);
     drop(remote);
     shutdown.send(()).unwrap();
     task.await.unwrap()?;

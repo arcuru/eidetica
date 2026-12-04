@@ -980,13 +980,17 @@ async fn update_tips_for_entry(
 ) -> Result<()> {
     let entry_id = entry.id_ref();
 
-    // Check if this entry already has children in the tree (out-of-order arrival)
-    let has_tree_children: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM tree_parents WHERE parent_id = $1 LIMIT 1")
-            .bind(entry_id.to_string())
-            .fetch_optional(&mut **tx)
-            .await
-            .sql_context("Failed to check for tree children")?;
+    // Raw storage can hold out-of-order or unresolved edges. Only a child
+    // owned by this tree can consume this tree's tip.
+    let has_tree_children: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM tree_parents p JOIN entries child ON child.id = p.child_id
+         WHERE p.parent_id = $1 AND child.tree_id = $2 LIMIT 1",
+    )
+    .bind(entry_id.to_string())
+    .bind(tree_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+    .sql_context("Failed to check for tree children")?;
 
     // Only add as tree-level tip if no children exist
     // Note: empty string '' used for tree-level (PostgreSQL doesn't allow NULL in PK)
@@ -1020,10 +1024,12 @@ async fn update_tips_for_entry(
     for store_name in entry.subtrees() {
         // Check if this entry already has children in this store (out-of-order arrival)
         let has_store_children: Option<(i32,)> = sqlx::query_as(
-            "SELECT 1 FROM store_parents WHERE parent_id = $1 AND store_name = $2 LIMIT 1",
+            "SELECT 1 FROM store_parents p JOIN entries child ON child.id = p.child_id
+             WHERE p.parent_id = $1 AND p.store_name = $2 AND child.tree_id = $3 LIMIT 1",
         )
         .bind(entry_id.to_string())
         .bind(&store_name)
+        .bind(tree_id.to_string())
         .fetch_optional(&mut **tx)
         .await
         .sql_context("Failed to check for store children")?;

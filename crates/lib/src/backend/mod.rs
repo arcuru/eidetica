@@ -755,8 +755,9 @@ pub trait BackendImpl: Send + Sync + Any {
 
     /// Like [`Self::try_verified_store_snapshot`], but retain the paired main
     /// frontier so a caller can bind multiple Store reads to the same cut.
-    /// Implement only with retained, ancestor-closed verification evidence and
-    /// a single view of all indices. No historical fallback.
+    /// Requires complete tree-scoped raw main and Store tips, ancestor-closed
+    /// verification evidence, and a single view of those indices. If the
+    /// backend cannot establish completeness, return `None`. No history fallback.
     async fn try_verified_store_boundary(
         &self,
         _tree: &ID,
