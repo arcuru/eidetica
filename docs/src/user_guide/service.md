@@ -90,10 +90,12 @@ write was interrupted, inspect its outcome before retrying.
 The standalone database detail shows the daemon's **verified tips**, not a
 count or list of all stored Entries. **Access requests** lists pending
 requests on your Account, tracked databases and active Identities where you
-hold a direct Admin key. Approving a new key writes the requested grant and
-then records the decision; those are separate writes. It does not replace an
-existing grant. If the decision is unconfirmed, check both the target's Auth
-and the queue before trying again.
+hold a direct Admin key. Approval records the decision without changing Auth
+when existing access already satisfies the request. Delegated access counts
+for ordinary requests, but direct membership requires an active direct key.
+If a new grant is needed, writing it and recording the decision are separate
+steps. Approval does not replace an existing grant. If the decision is
+unconfirmed, check both the target's Auth and the queue before trying again.
 
 ### Combined web dashboard
 

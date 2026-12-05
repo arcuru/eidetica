@@ -25,12 +25,14 @@ impl AccountSession {
             .await
     }
 
-    /// Record approval after an explicit ordinary target Auth grant.
+    /// Record approval as a current target Admin without changing target Auth.
     ///
-    /// Inspect the pending request, use a bound Database/Identity handle to grant
-    /// the exact approved permission, then call this. It refuses missing authority
-    /// rather than replaying an old grant. A grant and decision are separate
-    /// commits: on partial failure inspect/retry, never copy a device's private key.
+    /// A pending ordinary request can be satisfied by existing access, including
+    /// delegation. A direct membership request needs an active direct key.
+    /// [`SyncError::AccessGrantRequired`] means the pending request is not yet
+    /// satisfied. If appropriate, grant the exact approved permission using a
+    /// bound Database/Identity handle, then retry. A grant and a decision are
+    /// separate commits: on partial failure inspect both before retrying.
     /// Repeating a completed decision acknowledges history, not live membership.
     pub async fn complete_access_request(
         &self,

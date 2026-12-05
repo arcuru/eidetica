@@ -791,9 +791,16 @@ async fn decide(
         }
         .into())
     } else {
-        match grant(&db, request).await {
-            Ok(()) => user.complete_access_request(&root, id, &key).await,
-            Err(error) => Err(error),
+        match user.complete_access_request(&root, id, &key).await {
+            // Only a still-pending request with insufficient authority needs
+            // a separate signed Auth write. Never grant on a generic failure.
+            Err(Error::Sync(error)) if matches!(*error, SyncError::AccessGrantRequired) => {
+                match grant(&db, request).await {
+                    Ok(()) => user.complete_access_request(&root, id, &key).await,
+                    Err(error) => Err(error),
+                }
+            }
+            result => result,
         }
     };
     match result {

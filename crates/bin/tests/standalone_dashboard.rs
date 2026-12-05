@@ -674,8 +674,14 @@ async fn standalone_logout_does_not_wait_for_its_in_flight_ticket() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standalone_ticket_and_target_decisions_use_ordinary_service() {
     use eidetica::{
-        auth::crypto::verify_entry_signature, backend::database::InMemory, service::ServiceServer,
-        sync::transports::http::HttpTransport,
+        account::{IdentityRegistration, SyncSettings},
+        auth::{
+            crypto::{PrivateKey, verify_entry_signature},
+            types::{DelegatedTreeRef, TreeReference},
+        },
+        backend::database::InMemory,
+        service::ServiceServer,
+        sync::{RequestStatus, transports::http::HttpTransport},
     };
 
     async fn endpoint(
@@ -723,7 +729,7 @@ async fn standalone_ticket_and_target_decisions_use_ordinary_service() {
         .unwrap();
     let owner_key = owner.get_default_key().unwrap();
     let member_client = connected(&member_socket).await.unwrap();
-    let member = member_client.login_account("bob", BOB).await.unwrap();
+    let mut member = member_client.login_account("bob", BOB).await.unwrap();
     let member_key = member.get_default_key().unwrap();
     let (mut owner_gui, owner_web) = start_gui(&owner_socket).await;
     let (mut member_gui, member_web) = start_gui(&member_socket).await;
@@ -736,26 +742,65 @@ async fn standalone_ticket_and_target_decisions_use_ordinary_service() {
     let member_page = member_web.page("/dashboard", &member_cookie).await;
     let visitor_page = owner_web.page("/dashboard", &visitor).await;
 
-    for decision in ["approve", "reject"] {
+    // The daemon can resolve this private delegation even though the target
+    // admin's connected session has no independent access to its source tree.
+    let delegated_db = Database::create(&sharer, PrivateKey::generate(), Doc::new())
+        .await
+        .unwrap();
+    let tx = delegated_db.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_auth_key(&member_key, AuthKey::active(None, Permission::Read))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let delegation = DelegatedTreeRef {
+        tree: TreeReference {
+            root: delegated_db.root_id().clone(),
+            tips: delegated_db.snapshot().await.unwrap().into_tips(),
+        },
+        permission_bounds: PermissionBounds::default(),
+    };
+    for (decision, delegate, require_direct_key) in [
+        ("approve", false, false),
+        ("reject", false, false),
+        ("approve", true, false),
+        ("approve", true, true),
+    ] {
         let mut settings = Doc::new();
         settings.set("name", format!("Request to {decision}"));
         let db = owner.create_database(settings, &owner_key).await.unwrap();
         let root = db.root_id();
-        let ticket = db.share_ticket().await.unwrap().to_string();
+        let ticket = db.share_ticket().await.unwrap();
+        let ticket_text = ticket.to_string();
         let join = [
             ("generation", generation(&member_page)),
-            ("ticket", &ticket),
+            ("ticket", &ticket_text),
             ("permission", "read"),
         ];
-        let response = member_web
-            .post("/dashboard/track", &member_cookie, &join)
-            .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::ACCEPTED,
-            "{}",
-            response.text().await.unwrap()
-        );
+        if require_direct_key {
+            let enrollment = member
+                .register_identity(
+                    "Membership",
+                    &ticket,
+                    &member_key,
+                    Permission::Read,
+                    SyncSettings::disabled(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(enrollment, IdentityRegistration::Pending));
+        } else {
+            let response = member_web
+                .post("/dashboard/track", &member_cookie, &join)
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::ACCEPTED,
+                "{}",
+                response.text().await.unwrap()
+            );
+        }
         assert!(member.tracked_database(root).await.unwrap().is_none());
         let queue = owner
             .pending_access_requests(root, &owner_key)
@@ -765,6 +810,33 @@ async fn standalone_ticket_and_target_decisions_use_ordinary_service() {
             panic!("expected an exact request")
         };
         assert_eq!(request.requesting_pubkey, member_key);
+        assert_eq!(request.require_direct_key, require_direct_key);
+        let before = if delegate {
+            // Satisfy ordinary Read only after the request is pending.
+            let tx = db.new_transaction().await.unwrap();
+            let settings = tx.get_settings().unwrap();
+            assert!(
+                settings
+                    .auth_snapshot()
+                    .await
+                    .unwrap()
+                    .get_key_by_pubkey(&member_key)
+                    .is_err()
+            );
+            settings
+                .add_delegated_tree(delegation.clone())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert!(
+                Database::can_access(&sharer, root, &member_key, &Permission::Read)
+                    .await
+                    .unwrap()
+            );
+            Some(db.snapshot().await.unwrap())
+        } else {
+            None
+        };
         let page = owner_web.page("/dashboard/requests", &owner_cookie).await;
         assert!(page.contains(id));
         let page = owner_web.page("/dashboard/requests", &visitor).await;
@@ -807,6 +879,35 @@ async fn standalone_ticket_and_target_decisions_use_ordinary_service() {
                 .unwrap()
                 .is_empty()
         );
+        if let Some(before) = before {
+            let (_, decided) = sharer
+                .sync()
+                .unwrap()
+                .get_bootstrap_request(id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(decided.status, RequestStatus::Approved { .. }));
+            let settings = db
+                .get_settings()
+                .await
+                .unwrap()
+                .auth_snapshot()
+                .await
+                .unwrap();
+            let direct_grant = settings.get_key_by_pubkey(&member_key);
+            let after = db.snapshot().await.unwrap();
+            if require_direct_key {
+                let key = direct_grant.unwrap();
+                assert!(key.is_active());
+                assert_eq!(*key.permissions(), Permission::Read);
+                assert_ne!(after, before);
+            } else {
+                assert!(direct_grant.is_err());
+                assert_eq!(after, before);
+            }
+            continue;
+        }
         let response = member_web
             .post("/dashboard/track", &member_cookie, &join)
             .await;

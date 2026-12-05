@@ -799,11 +799,7 @@ impl Sync {
                 )
                 .await?
                 {
-                    return Err(SyncError::PermissionDenied(
-                        "explicitly grant the requested authority before finalizing approval"
-                            .to_owned(),
-                    )
-                    .into());
+                    return Err(SyncError::AccessGrantRequired.into());
                 }
                 RequestStatus::Approved {
                     approved_by: identity.display_id(),

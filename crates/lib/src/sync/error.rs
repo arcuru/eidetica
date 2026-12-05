@@ -168,6 +168,10 @@ pub enum SyncError {
         expected_status: String,
     },
 
+    /// Approval is pending and the requester does not yet have sufficient authority.
+    #[error("Explicitly grant the requested authority before finalizing approval")]
+    AccessGrantRequired,
+
     /// Invalid data format in stored bootstrap request.
     #[error("Invalid data: {0}")]
     InvalidData(String),

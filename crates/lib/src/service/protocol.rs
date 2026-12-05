@@ -415,7 +415,7 @@ pub enum ServiceRequest {
     TicketBootstrap(Box<TicketBootstrapRequest>),
     /// Pending shared access requests, visible only to a current target Admin.
     AccessRequests { root_id: ID, identity: SigKey },
-    /// Finalize approval only after a sufficient target grant exists, or reject.
+    /// Finalize approval when existing target authority satisfies the request, or reject.
     /// The daemon records the decision, never receives the Admin private key.
     FinishAccessRequest {
         root_id: ID,
