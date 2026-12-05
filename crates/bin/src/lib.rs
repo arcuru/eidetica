@@ -5,5 +5,4 @@ pub mod commands;
 pub mod dashboard;
 mod forms;
 pub mod output;
-mod session;
 mod templates;
