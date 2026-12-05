@@ -9,7 +9,6 @@ graph LR
     C1[Client Process 1] -->|Unix Socket| S[Service Server]
     C2[Client Process 2] -->|Unix Socket| S
     G[Standalone web dashboard] -->|Unix Socket per login| S
-    D[Combined web dashboard] -->|in-process calls| I[Instance]
     S --> I[Instance]
     I --> B[Backend: SQLite/InMemory]
 ```
@@ -160,7 +159,7 @@ persisted state rather than assume cancellation undid it.
 
 ## Security Model
 
-Client-side signing over the Unix service socket. All socket logins store and serve authenticated encrypted bundles, including empty-password logins, without sending passwords or decrypted signing keys to the daemon. Empty-string wrapping provides no meaningful confidentiality against a bundle holder, including the daemon: client-side unlock is a process boundary, not secrecy for a known password. When the optional dashboard is enabled, web logins decrypt signing keys in the daemon process for their in-memory sessions; the socket protocol remains client-side signing.
+Client-side signing over the Unix service socket. All socket logins store and serve authenticated encrypted bundles, including empty-password logins, without sending passwords or decrypted signing keys to the daemon. Empty-string wrapping provides no meaningful confidentiality against a bundle holder, including the daemon: client-side unlock is a process boundary, not secrecy for a known password. The dashboard is a socket client and unlocks signing keys in its own process.
 
 - **AccountSession keys stay client-side**: `TrustedLoginAccount` returns the user's full record (`account_info`, including the encrypted `AccountCredentials`) in the same round-trip as the challenge. The client derives the wrapping key locally (Argon2id over the password), unlocks the authenticated Account locator/key bundle, signs the challenge, and reads only that login's current encrypted bundle and metadata from native local state to build its `AccountSession` — no credential read of `_users`. The signing key never crosses the socket.
 - **Authentication via challenge-response**: the daemon issues fresh random challenge bytes per login attempt. Successful decryption of the user's signing key on the client _is_ password verification; the daemon verifies the returned signature against the user's stored public key. No password is sent over the wire.
@@ -170,9 +169,7 @@ Client-side signing over the Unix service socket. All socket logins store and se
 
 Caller-owned signers can use [`AccountSigner`](account_credentials.md#service-execution) without a daemon-held login bundle.
 A proof-only connection carries a generated cache scope, not a registered local-login identity.
-The combined dashboard (`eidetica daemon --dashboard`) remains an explicit
-daemon-side signing exception. `eidetica-dashboard` is instead a separate
-Service client. It renders pages from the same Account, Identity, Database,
+`eidetica-dashboard` is a separate Service client. It renders pages from the same Account, Identity, Database,
 and Store operations as other applications; there are no dashboard-specific
 wire requests. It retires a login's connection on logout or idle expiry,
 without assuming that already dispatched operations rolled back.

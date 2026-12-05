@@ -1,0 +1,26 @@
+lib: cfg: let
+  # Accept only numeric loopback addresses, as eidetica-dashboard does.
+  octet = "(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])";
+  matches = pattern: value: builtins.match pattern value != null;
+  ipv6 = lib.splitString "::" cfg.host;
+  left = builtins.head ipv6;
+  right = lib.last ipv6;
+in {
+  loopbackAssertion = {
+    assertion =
+      !cfg.dashboard
+      || (
+        matches "127(\\.${octet}){3}" cfg.host
+        || matches "(0{1,4}:){7}0{0,3}1" cfg.host
+        || (builtins.length ipv6
+          == 2
+          && matches "((0{1,4}:)*0{1,4})?" left
+          && matches "(0{1,4}:)*0{0,3}1" right
+          && builtins.length (lib.splitString ":" (lib.optionalString (left != "") "${left}:" + right)) <= 7)
+      );
+    message = "services.eidetica.dashboard requires a numeric loopback services.eidetica.host (e.g. 127.0.0.1 or ::1). Public and wildcard binds are no longer supported for the dashboard.";
+  };
+
+  # systemd expands the shared socket variable as exactly one argument.
+  command = "${cfg.package}/bin/eidetica-dashboard --host ${cfg.host} --port ${toString cfg.port} --socket \${EIDETICA_SOCKET}";
+}
