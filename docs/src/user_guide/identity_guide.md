@@ -41,6 +41,22 @@ The target's [delegation bounds](authentication_guide.md) still apply. A referen
 
 `forget_identity(name)` removes only local tracking and selection. It neither revokes a key nor deletes the Identity, drops its Account reference, disables database sharing, or rebinds existing handles.
 
+## When delegated Read changes
+
+For `StateReader::capture` of a Verified Snapshot, the target database's current Verified Snapshot determines which version of the Identity to check. The target adopts that version by committing a delegation pointer in its settings. Syncing newer Identity entries or committing ordinary Store data does not update the pointer.
+
+Suppose your key can read a target only through its delegation to a team Identity:
+
+1. The Identity grants your key Read. Capture is still denied: the target points to the Identity before the grant.
+2. The target updates its delegation pointer to include the grant. Capture now succeeds if the engine has locally Verified history for that pointer.
+3. The Identity revokes your key. Capture still succeeds because the target still points to the grant.
+4. Someone commits ordinary data to the target. Capture can return the new target Snapshot; its delegation pointer still selects the grant.
+5. The target updates its pointer to include the revocation. Capture is now denied.
+
+Reading a specific historical Snapshot with `StateReader::read_doc` follows a different rule. The requested Snapshot must be reachable in the target's Verified history, and your key must have Read at either the current target Snapshot or the requested one. Once the target adopts the grant, the current grant lets you read a Snapshot from before step 2. After step 5 you can still read a Snapshot from steps 2–4 whose pointer includes the grant, but not one from before step 2. A grant at an intervening Snapshot does not count. Holding a Snapshot from an earlier Capture does not itself grant Read.
+
+The legacy JSON `GetStoreState` operation checks live delegated Read at the serving engine's latest Verified Identity frontier. Once that engine verifies step 3, the legacy check can deny access even though Capture still succeeds. See [Snapshot-bound State](../internal/service.md#snapshot-bound-state) for the internal authorization rules.
+
 ## Join an existing Identity from another installation
 
 If you are setting up a second installation of the same Account, [join that Account and register its local login](linked_accounts.md#reuse-the-root-on-another-installation) first. Then request only the memberships you need from that login.
