@@ -20,6 +20,7 @@ use crate::{
     store::{DocStore, Table},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Verification view of a database-root boundary, separate from the tip-set value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -92,6 +93,9 @@ pub enum StateError {
     InvalidBoundary,
     #[error("State history unavailable at the requested boundary")]
     UnavailableHistory,
+    /// The Store is not registered in the authorized snapshot.
+    #[error("Store is not registered at the requested boundary")]
+    StoreNotFound,
     #[error("State projection is not supported for this store or read scope")]
     UnsupportedProjection,
 }
@@ -175,6 +179,7 @@ impl<'a> StateReader<'a> {
 
     /// Materialize one supported plaintext Store at the explicit Verified cut.
     /// Require Read at that cut or the serving engine's latest Verified frontier.
+    /// A missing registration is [`StateError::StoreNotFound`], not an empty Doc.
     /// Diagnostic boundaries, encrypted Stores and custom projections are not
     /// supported; authorized raw history can be consumed separately.
     pub async fn read_doc(&self, context: &ReadContext, store: &str) -> Result<ComputedDoc> {
@@ -187,9 +192,14 @@ impl<'a> StateReader<'a> {
             return Err(StateError::UnsupportedProjection.into());
         }
 
+        // This is an optimization, not an alternative source of Read authority.
+        let indexed = IndexedCut::try_at(&*backend, context, &verified)
+            .await
+            .ok()
+            .flatten();
         let boundary = if context.snapshot().is_empty() {
             Err(StateError::InvalidBoundary.into())
-        } else if context.snapshot() != &verified {
+        } else if indexed.is_none() && context.snapshot() != &verified {
             require_reachable(
                 &*backend,
                 context.database(),
@@ -206,7 +216,7 @@ impl<'a> StateReader<'a> {
             // Without current Read, don't report boundary details until the
             // requested cut has itself been validated and authorized.
             boundary.map_err(|_| StateError::Denied)?;
-            let settings = fold_doc(&*backend, context, SETTINGS)
+            let settings = fold_doc(&*backend, context, SETTINGS, indexed.as_ref())
                 .await
                 .map_err(|_| StateError::Denied)?;
             let auth = settings
@@ -226,7 +236,7 @@ impl<'a> StateReader<'a> {
                 });
             }
         }
-        compute_doc(&*backend, context, store).await
+        compute_doc(&*backend, context, store, indexed.as_ref()).await
     }
 
     // Keep the legacy JSON adapter's implicit-latest shape out of new State
@@ -237,7 +247,12 @@ impl<'a> StateReader<'a> {
         let (_, verified) = self.authorize(database).await?;
         let context = ReadContext::at(database.clone(), verified, ReadScope::Verified);
         let backend = self.instance.require_local_engine()?;
-        compute_doc(&*backend, &context, store).await
+        match compute_doc(&*backend, &context, store, None).await {
+            Err(crate::Error::State(StateError::StoreNotFound)) => {
+                Err(StateError::UnsupportedProjection.into())
+            }
+            other => other,
+        }
     }
 
     fn admit(&self, database: &ID, op: StateOperation<'_>) -> Result<()> {
@@ -304,19 +319,95 @@ async fn require_reachable(
     }
 }
 
+/// A bounded proof that replacing the pinned current frontier with the requested
+/// cut removes only the visited suffix. Every path must stop at the cut, and
+/// every requested tip must be reached. Older or diverging cuts may miss.
+struct IndexedCut<'a> {
+    anchor: &'a Snapshot,
+    changed_stores: HashSet<String>,
+}
+
+impl<'a> IndexedCut<'a> {
+    async fn try_at(
+        backend: &dyn BackendImpl,
+        context: &ReadContext,
+        anchor: &'a Snapshot,
+    ) -> Result<Option<Self>> {
+        const MAX_EDGES: usize = 64;
+        let cut = context.snapshot();
+        let database = context.database();
+        if cut.is_empty()
+            || cut.len() > MAX_EDGES
+            || anchor.len() > MAX_EDGES
+            || backend.snapshot(database).await? != *anchor
+        {
+            return Ok(None);
+        }
+
+        let mut pending = anchor.tips().to_vec();
+        let mut remaining = MAX_EDGES - pending.len();
+        let mut visited = HashSet::new();
+        let mut reached = 0;
+        let mut changed_stores = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            if cut.tips().binary_search(&id).is_ok() {
+                reached += 1;
+                continue;
+            }
+            let entry = backend.get(&id).await?;
+            let parents = entry.parents()?;
+            if !entry.in_tree(database) || parents.is_empty() || parents.len() > remaining {
+                return Ok(None);
+            }
+            remaining -= parents.len();
+            pending.extend(parents);
+            changed_stores.extend(entry.subtrees());
+        }
+        Ok((reached == cut.len()).then_some(Self {
+            anchor,
+            changed_stores,
+        }))
+    }
+
+    async fn unchanged_store_history(
+        &self,
+        backend: &dyn BackendImpl,
+        database: &ID,
+        store: &str,
+    ) -> Result<Option<(Snapshot, Vec<crate::Entry>)>> {
+        if self.changed_stores.contains(store) {
+            return Ok(None);
+        }
+        let Some(tips) = backend.try_verified_store_snapshot(database, store).await? else {
+            return Ok(None);
+        };
+        let entries = backend.store_at(database, store, &tips).await?;
+        // The raw frontier is append-only history expressed as tips. Fencing
+        // the indexed read and Store walk to the same raw frontier prevents
+        // borrowing a later index or following a Store link to a new entry.
+        // Raw equals Verified here, so every same-database entry was in the
+        // anchor, and none outside the cut contributed to this Store.
+        Ok((backend.snapshot(database).await? == *self.anchor).then_some((tips, entries)))
+    }
+}
+
 async fn compute_doc(
     backend: &dyn BackendImpl,
     context: &ReadContext,
     store: &str,
+    indexed: Option<&IndexedCut<'_>>,
 ) -> Result<ComputedDoc> {
     if !matches!(store, INDEX | SETTINGS) {
         if store.is_empty() {
             return Err(StateError::UnsupportedProjection.into());
         }
-        let index = fold_doc(backend, context, INDEX).await?;
-        let declared_type = index
-            .get(store)
-            .and_then(Value::as_doc)
+        let index = fold_doc(backend, context, INDEX, indexed).await?;
+        let metadata = index.get(store).ok_or(StateError::StoreNotFound)?;
+        let declared_type = metadata
+            .as_doc()
             .and_then(|metadata| metadata.get("type"))
             .and_then(Value::as_text);
         if !matches!(declared_type, Some(t) if t == DocStore::type_id() || t == Table::<()>::type_id())
@@ -324,7 +415,7 @@ async fn compute_doc(
             return Err(StateError::UnsupportedProjection.into());
         }
     }
-    let value = fold_doc(backend, context, store).await?;
+    let value = fold_doc(backend, context, store, indexed).await?;
     Ok(ComputedDoc {
         context: context.clone(),
         store: store.to_owned(),
@@ -334,12 +425,31 @@ async fn compute_doc(
 
 /// Fold signed deltas from just this Store. Do not consult owner-scoped
 /// uploaded projections or decode ciphertext under a caller-provided codec.
-async fn fold_doc(backend: &dyn BackendImpl, context: &ReadContext, store: &str) -> Result<Doc> {
+async fn fold_doc(
+    backend: &dyn BackendImpl,
+    context: &ReadContext,
+    store: &str,
+    indexed: Option<&IndexedCut<'_>>,
+) -> Result<Doc> {
     let database = context.database();
-    let tips = backend
-        .store_snapshot_at(database, store, context.snapshot())
-        .await?;
-    let entries = backend.store_at(database, store, &tips).await?;
+    let indexed_history = match indexed {
+        Some(cut) => {
+            cut.unchanged_store_history(backend, database, store)
+                .await?
+        }
+        None => None,
+    };
+    let check_reachability = indexed_history.is_none();
+    let (tips, entries) = match indexed_history {
+        Some(history) => history,
+        None => {
+            let tips = backend
+                .store_snapshot_at(database, store, context.snapshot())
+                .await?;
+            let entries = backend.store_at(database, store, &tips).await?;
+            (tips, entries)
+        }
+    };
     let mut ids: Vec<_> = entries.iter().map(crate::Entry::id).collect();
     ids.sort_unstable();
     // Store links are not the main DAG: do not fold a missing link as empty or
@@ -347,7 +457,9 @@ async fn fold_doc(backend: &dyn BackendImpl, context: &ReadContext, store: &str)
     if !tips.tips().iter().all(|id| ids.binary_search(id).is_ok()) {
         return Err(StateError::UnavailableHistory.into());
     }
-    require_reachable(backend, database, context.snapshot(), &ids).await?;
+    if check_reachability {
+        require_reachable(backend, database, context.snapshot(), &ids).await?;
+    }
     let mut value = Doc::new();
     for entry in entries {
         if !entry.in_tree(database) || !entry.in_subtree(store) {
