@@ -264,6 +264,14 @@ pub use errors::BackendError;
 pub(crate) use split::derived_cache_storage_via;
 pub use split::{DerivedCacheStorage, SplitBackend};
 
+/// Bounded index coverage for a named Store at an exact Verified root cut.
+pub enum IndexedStore {
+    /// Complete Store frontier. Every Store ancestor belongs to the cut.
+    Tips(Snapshot),
+    /// Every Store contribution at the cut. Do not follow links outside this set.
+    Members(Vec<ID>),
+}
+
 /// Verdict of a bounded, tree-scoped reachability query
 /// ([`check_targets_reachable_from`](BackendImpl::check_targets_reachable_from)).
 ///
@@ -512,6 +520,32 @@ pub trait BackendImpl: Send + Sync + Any {
     /// A `Result` containing the `Entry` if found, or an `Error::NotFound` otherwise.
     /// Returns an owned copy to support concurrent access with internal synchronization.
     async fn get(&self, id: &ID) -> Result<Entry>;
+
+    /// Read one Entry and its encoded length, refusing before copying or
+    /// decoding a payload larger than `max_bytes`. There is no safe default
+    /// using `get`, which can allocate the entire Entry before returning.
+    async fn get_bounded(&self, _id: &ID, _max_bytes: usize) -> Result<(Entry, usize)> {
+        Err(crate::state::StateError::Refused.into())
+    }
+
+    /// Read the retained ancestor-closed frontier, refusing before returning
+    /// more than `max_tips`. Implementations must not reconstruct history.
+    async fn verified_snapshot_bounded(&self, _tree: &ID, _max_tips: usize) -> Result<Snapshot> {
+        Err(crate::state::StateError::Refused.into())
+    }
+
+    /// Optional bounded index coverage for a specific root cut. Verify that
+    /// the index covers exactly `at` in one backend view. `None` requests a
+    /// bounded main-ancestry walk.
+    async fn indexed_store_at(
+        &self,
+        _tree: &ID,
+        _store: &str,
+        _at: &Snapshot,
+        _max_entries: usize,
+    ) -> Result<Option<IndexedStore>> {
+        Ok(None)
+    }
 
     /// Gets the verification status of an entry.
     ///

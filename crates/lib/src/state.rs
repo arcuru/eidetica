@@ -4,14 +4,13 @@
 //! entering this module. Credentials, database Read, and admission to
 //! computation are independent. The returned boundary is not a lease or a grant.
 
+pub(crate) mod work;
+
 use crate::{
     Database, ID, Instance, Registered, Result, Snapshot,
     auth::{
-        SigKey,
-        crypto::PublicKey,
-        validation::permissions::{
-            resolve_identity_permission, resolve_snapshot_identity_permission,
-        },
+        AuthSettings, SigKey, crypto::PublicKey,
+        validation::permissions::resolve_state_identity_permission,
     },
     backend::{BackendImpl, Reachability},
     constants::{INDEX, SETTINGS},
@@ -20,6 +19,7 @@ use crate::{
     store::{DocStore, Table},
 };
 use serde::{Deserialize, Serialize};
+use work::ReadWork;
 
 /// Verification view of a database-root boundary, separate from the tip-set value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -94,6 +94,9 @@ pub enum StateError {
     UnavailableHistory,
     #[error("State projection is not supported for this store or read scope")]
     UnsupportedProjection,
+    /// The request exceeded an admission bound (work, bytes, time or fanout).
+    #[error("State resource limit exceeded")]
+    Limit,
 }
 
 impl From<StateError> for crate::Error {
@@ -122,6 +125,13 @@ pub struct StateReader<'a> {
     pubkey: PublicKey,
     identity: &'a SigKey,
     admission: Option<&'a StateAdmission>,
+    work: Option<&'a ReadWork>,
+}
+
+struct VerifiedDatabase {
+    at: Snapshot,
+    // The embedded/legacy adapter keeps its existing transaction auth path.
+    legacy: Option<Database>,
 }
 
 impl<'a> StateReader<'a> {
@@ -142,12 +152,19 @@ impl<'a> StateReader<'a> {
             pubkey,
             identity,
             admission: None,
+            work: None,
         }
     }
 
     /// Use the serving engine's independent State admission decision.
     pub fn with_admission(mut self, admission: Option<&'a StateAdmission>) -> Self {
         self.admission = admission;
+        self
+    }
+
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) fn with_work(mut self, work: &'a ReadWork) -> Self {
+        self.work = Some(work);
         self
     }
 
@@ -159,10 +176,11 @@ impl<'a> StateReader<'a> {
     /// pre-write authorization enforced when signing/committing.
     pub async fn capture(&self, database: &ID, scope: ReadScope) -> Result<ReadContext> {
         self.admit(database, StateOperation::Capture)?;
-        let (db, verified) = self.authorize(database).await?;
+        let verified = self.authorize(database).await?;
         let snapshot = match scope {
-            ReadScope::Verified => verified,
+            ReadScope::Verified => verified.at,
             ReadScope::AllowUnverified => {
+                let db = verified.legacy.ok_or(StateError::UnsupportedProjection)?;
                 let raw = db.ops().snapshot(database).await?;
                 db.drop_failed(raw.tips()).await?
             }
@@ -180,53 +198,68 @@ impl<'a> StateReader<'a> {
     pub async fn read_doc(&self, context: &ReadContext, store: &str) -> Result<ComputedDoc> {
         self.admit(context.database(), StateOperation::ReadDoc { store })?;
         let backend = self.instance.require_local_engine()?;
-        let (db, verified) = self.verified_database(context.database()).await?;
-        let current_read = self.authorize_current(&db, &verified).await;
+        if let Some(settings) = self.authorize_explicit_cut(context).await?
+            && store == SETTINGS
+        {
+            return Ok(ComputedDoc {
+                context: context.clone(),
+                store: store.to_owned(),
+                value: settings,
+            });
+        }
+        self.compute_doc(&*backend, context, store).await
+    }
+
+    /// Authorize an explicit Verified cut for either State or whole-Entry
+    /// History. Return the already folded Settings only on historical Read.
+    pub(crate) async fn authorize_explicit_cut(
+        &self,
+        context: &ReadContext,
+    ) -> Result<Option<Doc>> {
+        let backend = self.instance.require_local_engine()?;
+        let verified = self.verified_database(context.database()).await?;
+        let settings = self.current_settings(context.database(), &verified).await?;
+        let current_read = match self.authorize_settings(&settings, false).await {
+            Ok(()) => true,
+            Err(crate::Error::State(StateError::Denied)) => false,
+            Err(error) => return Err(error),
+        };
         if context.scope() != ReadScope::Verified {
-            current_read?;
-            return Err(StateError::UnsupportedProjection.into());
+            return Err(if current_read {
+                StateError::UnsupportedProjection
+            } else {
+                StateError::Denied
+            }
+            .into());
         }
 
         let boundary = if context.snapshot().is_empty() {
             Err(StateError::InvalidBoundary.into())
-        } else if context.snapshot() != &verified {
-            require_reachable(
+        } else if context.snapshot() != &verified.at {
+            self.require_reachable(
                 &*backend,
                 context.database(),
-                &verified,
+                &verified.at,
                 context.snapshot().tips(),
             )
             .await
         } else {
             Ok(())
         };
-        if current_read.is_ok() {
+        if current_read {
             boundary?;
-        } else {
-            // Without current Read, don't report boundary details until the
-            // requested cut has itself been validated and authorized.
-            boundary.map_err(|_| StateError::Denied)?;
-            let settings = fold_doc(&*backend, context, SETTINGS)
-                .await
-                .map_err(|_| StateError::Denied)?;
-            let auth = settings
-                .get("auth")
-                .and_then(Value::as_doc)
-                .cloned()
-                .unwrap_or_default()
-                .into();
-            resolve_snapshot_identity_permission(&self.pubkey, self.identity, &auth, self.instance)
-                .await
-                .map_err(|_| StateError::Denied)?;
-            if store == SETTINGS {
-                return Ok(ComputedDoc {
-                    context: context.clone(),
-                    store: store.to_owned(),
-                    value: settings,
-                });
-            }
+            return Ok(None);
         }
-        compute_doc(&*backend, context, store).await
+        // Without current Read, don't report boundary details until the
+        // requested cut has itself been validated and authorized.
+        boundary.map_err(deny_except_admission)?;
+        let settings = self
+            .fold(&*backend, context, SETTINGS)
+            .await
+            .map_err(deny_except_admission)?;
+        self.authorize_settings(&auth_from_doc(&settings), true)
+            .await?;
+        Ok(Some(settings))
     }
 
     // Keep the legacy JSON adapter's implicit-latest shape out of new State
@@ -234,48 +267,180 @@ impl<'a> StateReader<'a> {
     #[cfg(all(unix, feature = "service"))]
     pub(crate) async fn read_current_doc(&self, database: &ID, store: &str) -> Result<ComputedDoc> {
         self.admit(database, StateOperation::ReadDoc { store })?;
-        let (_, verified) = self.authorize(database).await?;
-        let context = ReadContext::at(database.clone(), verified, ReadScope::Verified);
+        let verified = self.authorize(database).await?;
+        let context = ReadContext::at(database.clone(), verified.at, ReadScope::Verified);
         let backend = self.instance.require_local_engine()?;
-        compute_doc(&*backend, &context, store).await
+        self.compute_doc(&*backend, &context, store).await
     }
 
-    fn admit(&self, database: &ID, op: StateOperation<'_>) -> Result<()> {
+    pub(crate) fn admit(&self, database: &ID, op: StateOperation<'_>) -> Result<()> {
         if self.admission.is_some_and(|admit| !admit(database, op)) {
             return Err(StateError::Refused.into());
         }
         Ok(())
     }
 
-    async fn authorize(&self, database: &ID) -> Result<(Database, Snapshot)> {
-        let (db, verified) = self.verified_database(database).await?;
-        self.authorize_current(&db, &verified).await?;
-        Ok((db, verified))
+    async fn authorize(&self, database: &ID) -> Result<VerifiedDatabase> {
+        let verified = self.verified_database(database).await?;
+        let settings = self.current_settings(database, &verified).await?;
+        self.authorize_settings(&settings, false).await?;
+        Ok(verified)
     }
 
-    async fn verified_database(&self, database: &ID) -> Result<(Database, Snapshot)> {
+    async fn verified_database(&self, database: &ID) -> Result<VerifiedDatabase> {
         let backend = self.instance.require_local_engine()?;
-        let verified = backend.verified_snapshot(database).await?;
-        if verified.is_empty() {
+        let at = if let Some(work) = self.work {
+            work.verified(&*backend, database).await?
+        } else {
+            backend.verified_snapshot(database).await?
+        };
+        if at.is_empty() {
             return Err(StateError::Denied.into());
         }
-        let db = Database::open(self.instance, database)
-            .await
-            .map_err(|_| StateError::Denied)?;
-        Ok((db, verified))
+        let legacy = if let Some(work) = self.work {
+            let root = work
+                .entry(&*backend, database)
+                .await
+                .map_err(deny_except_admission)?;
+            if root.id_ref() != database || !root.is_root() {
+                return Err(StateError::Denied.into());
+            }
+            None
+        } else {
+            Some(
+                Database::open(self.instance, database)
+                    .await
+                    .map_err(|_| StateError::Denied)?,
+            )
+        };
+        Ok(VerifiedDatabase { at, legacy })
     }
 
-    async fn authorize_current(&self, db: &Database, verified: &Snapshot) -> Result<()> {
-        let settings = db
-            .auth_settings_at(verified)
-            .await
-            .map_err(|_| StateError::Denied)?;
+    async fn current_settings(
+        &self,
+        database: &ID,
+        verified: &VerifiedDatabase,
+    ) -> Result<AuthSettings> {
+        if let Some(work) = self.work {
+            let backend = self.instance.require_local_engine()?;
+            Ok(auth_from_doc(
+                &work
+                    .fold(&*backend, database, &verified.at, SETTINGS, false)
+                    .await
+                    .map_err(deny_except_admission)?,
+            ))
+        } else {
+            verified
+                .legacy
+                .as_ref()
+                .ok_or(StateError::Denied)?
+                .auth_settings_at(&verified.at)
+                .await
+                .map_err(deny_except_admission)
+        }
+    }
+
+    async fn authorize_settings(&self, settings: &AuthSettings, at_cut: bool) -> Result<()> {
         // Every resolved Permission grants at least Read. The live arm uses
         // current accepted authority at every delegation hop.
-        resolve_identity_permission(&self.pubkey, self.identity, &settings, Some(self.instance))
-            .await
-            .map_err(|_| StateError::Denied)?;
+        resolve_state_identity_permission(
+            &self.pubkey,
+            self.identity,
+            settings,
+            self.instance,
+            at_cut,
+            self.work,
+        )
+        .await
+        .map_err(deny_except_admission)?;
         Ok(())
+    }
+
+    async fn require_reachable(
+        &self,
+        backend: &dyn BackendImpl,
+        database: &ID,
+        from: &Snapshot,
+        targets: &[ID],
+    ) -> Result<()> {
+        if let Some(work) = self.work {
+            work.require_reachable(backend, database, from, targets)
+                .await
+        } else {
+            require_reachable(backend, database, from, targets).await
+        }
+    }
+
+    async fn fold(
+        &self,
+        backend: &dyn BackendImpl,
+        context: &ReadContext,
+        store: &str,
+    ) -> Result<Doc> {
+        if let Some(work) = self.work {
+            work.fold(
+                backend,
+                context.database(),
+                context.snapshot(),
+                store,
+                false,
+            )
+            .await
+        } else {
+            fold_doc(backend, context, store).await
+        }
+    }
+
+    async fn compute_doc(
+        &self,
+        backend: &dyn BackendImpl,
+        context: &ReadContext,
+        store: &str,
+    ) -> Result<ComputedDoc> {
+        if !matches!(store, INDEX | SETTINGS) {
+            if store.is_empty() {
+                return Err(StateError::UnsupportedProjection.into());
+            }
+            let index = self.fold(backend, context, INDEX).await?;
+            let declared_type = index
+                .get(store)
+                .and_then(Value::as_doc)
+                .and_then(|metadata| metadata.get("type"))
+                .and_then(Value::as_text);
+            if !matches!(declared_type, Some(t) if t == DocStore::type_id() || t == Table::<()>::type_id())
+            {
+                return Err(StateError::UnsupportedProjection.into());
+            }
+        }
+        let value = self.fold(backend, context, store).await?;
+        Ok(ComputedDoc {
+            context: context.clone(),
+            store: store.to_owned(),
+            value,
+        })
+    }
+}
+
+pub(crate) fn auth_from_doc(doc: &Doc) -> AuthSettings {
+    doc.get("auth")
+        .and_then(Value::as_doc)
+        .cloned()
+        .unwrap_or_default()
+        .into()
+}
+
+fn is_admission_failure(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::State(StateError::Limit | StateError::Refused)
+    )
+}
+
+fn deny_except_admission(error: crate::Error) -> crate::Error {
+    if is_admission_failure(&error) {
+        error
+    } else {
+        StateError::Denied.into()
     }
 }
 
@@ -302,34 +467,6 @@ async fn require_reachable(
         }
         Err(err) => Err(err),
     }
-}
-
-async fn compute_doc(
-    backend: &dyn BackendImpl,
-    context: &ReadContext,
-    store: &str,
-) -> Result<ComputedDoc> {
-    if !matches!(store, INDEX | SETTINGS) {
-        if store.is_empty() {
-            return Err(StateError::UnsupportedProjection.into());
-        }
-        let index = fold_doc(backend, context, INDEX).await?;
-        let declared_type = index
-            .get(store)
-            .and_then(Value::as_doc)
-            .and_then(|metadata| metadata.get("type"))
-            .and_then(Value::as_text);
-        if !matches!(declared_type, Some(t) if t == DocStore::type_id() || t == Table::<()>::type_id())
-        {
-            return Err(StateError::UnsupportedProjection.into());
-        }
-    }
-    let value = fold_doc(backend, context, store).await?;
-    Ok(ComputedDoc {
-        context: context.clone(),
-        store: store.to_owned(),
-        value,
-    })
 }
 
 /// Fold signed deltas from just this Store. Do not consult owner-scoped
