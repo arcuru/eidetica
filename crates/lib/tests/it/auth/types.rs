@@ -52,34 +52,40 @@ fn test_permission_ordering_comprehensive() {
 #[test]
 fn test_permission_clamping_comprehensive() {
     // Test Admin clamping down to lower permissions
-    assert_eq!(Admin(5).clamp_to(&Write(10)), Write(10));
-    assert_eq!(Admin(5).clamp_to(&Read), Read);
+    assert_eq!(Permission::clamp_to(&Admin(5), &Write(10)), Write(10));
+    assert_eq!(Permission::clamp_to(&Admin(5), &Read), Read);
 
     // Test Write clamping down to Read
-    assert_eq!(Write(5).clamp_to(&Read), Read);
+    assert_eq!(Permission::clamp_to(&Write(5), &Read), Read);
 
     // Test same-level clamping respects priority (lower is better)
     assert_eq!(
-        Write(5).clamp_to(&Write(10)),
+        Permission::clamp_to(&Write(5), &Write(10)),
         Write(10) // Take the lower priority (higher number)
     );
     assert_eq!(
-        Admin(2).clamp_to(&Admin(1)),
+        Permission::clamp_to(&Admin(2), &Admin(1)),
         Admin(2) // Take the lower priority (higher number)
     );
 
     // Test no clamping when already lower permission
-    assert_eq!(Write(5).clamp_to(&Admin(10)), Write(5));
-    assert_eq!(Read.clamp_to(&Admin(10)), Read);
-    assert_eq!(Read.clamp_to(&Read), Read);
+    assert_eq!(Permission::clamp_to(&Write(5), &Admin(10)), Write(5));
+    assert_eq!(Permission::clamp_to(&Read, &Admin(10)), Read);
+    assert_eq!(Permission::clamp_to(&Read, &Read), Read);
 
     // Test same permission with same priority
-    assert_eq!(Write(5).clamp_to(&Write(5)), Write(5));
-    assert_eq!(Admin(10).clamp_to(&Admin(10)), Admin(10));
+    assert_eq!(Permission::clamp_to(&Write(5), &Write(5)), Write(5));
+    assert_eq!(Permission::clamp_to(&Admin(10), &Admin(10)), Admin(10));
 
     // Test extreme priority values
-    assert_eq!(Admin(0).clamp_to(&Write(u32::MAX)), Write(u32::MAX));
-    assert_eq!(Write(u32::MAX).clamp_to(&Admin(0)), Write(u32::MAX));
+    assert_eq!(
+        Permission::clamp_to(&Admin(0), &Write(u32::MAX)),
+        Write(u32::MAX)
+    );
+    assert_eq!(
+        Permission::clamp_to(&Write(u32::MAX), &Admin(0)),
+        Write(u32::MAX)
+    );
 }
 
 #[test]

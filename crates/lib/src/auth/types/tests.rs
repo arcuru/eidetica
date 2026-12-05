@@ -452,35 +452,35 @@ fn test_delegation_step_serialization() {
 #[test]
 fn test_permission_clamping() {
     assert_eq!(
-        Permission::Admin(5).clamp_to(&Permission::Write(10)),
+        Permission::clamp_to(&Permission::Admin(5), &Permission::Write(10)),
         Permission::Write(10)
     );
     assert_eq!(
-        Permission::Admin(5).clamp_to(&Permission::Read),
+        Permission::clamp_to(&Permission::Admin(5), &Permission::Read),
         Permission::Read
     );
     assert_eq!(
-        Permission::Write(5).clamp_to(&Permission::Read),
+        Permission::clamp_to(&Permission::Write(5), &Permission::Read),
         Permission::Read
     );
     assert_eq!(
-        Permission::Write(5).clamp_to(&Permission::Admin(10)),
+        Permission::clamp_to(&Permission::Write(5), &Permission::Admin(10)),
         Permission::Write(5)
     );
     assert_eq!(
-        Permission::Read.clamp_to(&Permission::Admin(10)),
+        Permission::clamp_to(&Permission::Read, &Permission::Admin(10)),
         Permission::Read
     );
     assert_eq!(
-        Permission::Read.clamp_to(&Permission::Read),
+        Permission::clamp_to(&Permission::Read, &Permission::Read),
         Permission::Read
     );
     assert_eq!(
-        Permission::Write(3).clamp_to(&Permission::Write(7)),
+        Permission::clamp_to(&Permission::Write(3), &Permission::Write(7)),
         Permission::Write(7)
     );
     assert_eq!(
-        Permission::Admin(2).clamp_to(&Permission::Admin(1)),
+        Permission::clamp_to(&Permission::Admin(2), &Permission::Admin(1)),
         Permission::Admin(2)
     );
 }
