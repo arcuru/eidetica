@@ -57,6 +57,7 @@
   - [Verification Model](design/verification.md)
   - [Settings Storage](design/settings_storage.md)
   - [Subtree Index](design/subtree_index.md)
+  - [A Frozen Origin for a Named Store](design/store_inheritance.md)
   - [Height Strategy](design/height_strategy.md)
   - [Database Ticket](design/database_ticket.md)
   - [Accounts](design/accounts.md)
