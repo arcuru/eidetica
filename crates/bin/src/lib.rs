@@ -1,8 +1,5 @@
-//! Shared command and dashboard implementation for the Eidetica executables.
+//! Command implementation for the Eidetica CLI.
 mod backend;
 pub mod cli;
 pub mod commands;
-pub mod dashboard;
-mod forms;
 pub mod output;
-mod templates;

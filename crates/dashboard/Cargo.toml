@@ -1,0 +1,27 @@
+[package]
+name = "eidetica-dashboard"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Eidetica web dashboard for the Unix Service daemon"
+publish = false
+
+[dependencies]
+eidetica = { path = "../lib" }
+axum = { workspace = true, features = ["form", "query"] }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tower-cookies = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["process"] }

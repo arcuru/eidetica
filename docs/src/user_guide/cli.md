@@ -26,6 +26,9 @@ eidetica serve [OPTIONS]
 
 Runs the loopback-only web dashboard as a client of a running `daemon`.
 It never opens the daemon's storage directly.
+The dashboard is included in the Nix package. When building from source, use
+`cargo build -p eidetica-dashboard`; `cargo build -p eidetica-bin` builds only
+`eidetica`.
 
 ```bash
 eidetica-dashboard --socket /path/to/service.sock [--host 127.0.0.1] [--port 5942]

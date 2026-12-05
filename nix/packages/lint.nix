@@ -238,11 +238,9 @@
         cargoDenyChecks = "bans licenses sources";
       });
 
-    # The released binary must never carry the library's test-only hooks.
-    # `testing` sits outside `default`/`full`, so it can only reach eidetica-bin
-    # through an --all-features invocation or a normal (non-dev) dependency on
-    # it. Either would ship clock injection and past-visibility accessors to
-    # users; this fails the build instead.
+    # Neither released binary may carry the library's test-only hooks.
+    # `testing` sits outside `default`/`full`; this catches accidental feature
+    # activation that would ship clock injection and past-visibility accessors.
     release-features = craneLib.mkCargoDerivation (baseArgs
       // {
         pname = "release-features";
@@ -250,7 +248,7 @@
         buildPhaseCargoCommand = ''
           cargo tree -e features ${releaseCargoExtraArgs} > feature-graph.txt
           if grep -F 'eidetica feature "testing"' feature-graph.txt; then
-            echo "error: eidetica-bin's release feature graph enables the library's test-only 'testing' feature" >&2
+            echo "error: the release feature graph enables the library's test-only 'testing' feature" >&2
             exit 1
           fi
         '';
@@ -258,7 +256,7 @@
         installPhase = ''
           runHook preInstall
           mkdir -p $out
-          echo "Release binary does not enable the testing feature" > $out/result
+          echo "Release binaries do not enable the testing feature" > $out/result
           runHook postInstall
         '';
       });

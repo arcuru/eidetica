@@ -25,10 +25,20 @@ use tokio::{
 const ALICE: &str = "alice disposable password";
 const BOB: &str = "bob disposable password";
 
-fn daemon_binary() -> OsString {
-    std::env::var_os("EIDETICA_TEST_DAEMON")
-        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_eidetica"))
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_eidetica").into())
+fn daemon_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("EIDETICA_TEST_DAEMON") {
+        return path.into();
+    }
+    // Cargo and nextest place workspace binaries in the same directory, also
+    // when nextest relocates them from an archive. Only this package's own
+    // binary path is exported to the test.
+    let daemon = Path::new(&dashboard_binary()).with_file_name("eidetica");
+    assert!(
+        daemon.is_file(),
+        "daemon binary missing at {}; run workspace tests or set EIDETICA_TEST_DAEMON",
+        daemon.display()
+    );
+    daemon
 }
 
 fn dashboard_binary() -> OsString {

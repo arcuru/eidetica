@@ -127,7 +127,7 @@
       baseArgs
       // {
         CARGO_PROFILE = "dev";
-        cargoExtraArgs = "-p eidetica-bin";
+        cargoExtraArgs = releaseCargoExtraArgs;
       };
   in
     args
@@ -204,10 +204,10 @@
       CARGO_BUILD_TARGET = "x86_64-unknown-linux-gnu";
     });
 
-  # The production binary's feature policy is shared by the release build,
-  # its dependency cache, and the release-features guard.
+  # Build both workspace packages into the existing Nix distribution.
+  # Keep the release build, dependency cache and feature guard in sync.
   releaseCargoExtraArgs = let
-    args = "-p eidetica-bin";
+    args = "-p eidetica-bin -p eidetica-dashboard";
   in
     assert !(lib.hasInfix "--all-features" args); args;
 
