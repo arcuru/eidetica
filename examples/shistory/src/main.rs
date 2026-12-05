@@ -1,4 +1,11 @@
-use std::{future::Future, io::Read, process::ExitCode, str::FromStr, time::Duration};
+use std::{
+    future::Future,
+    io::Read,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    str::FromStr,
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
@@ -9,7 +16,7 @@ use eidetica::{
     sync::{DatabaseTicket, SyncError},
 };
 use shistory::{
-    DEFAULT_LIMIT, HOST_DISPLAY_LIMIT, bounded_escaped, connect, finish, host,
+    DEFAULT_LIMIT, HOST_DISPLAY_LIMIT, bounded_escaped, connect, finish, host, login_account,
     open_capture_database, open_database, print_entries, print_summary, query, rename, setup,
     setup_existing, start, summarize, ticket,
 };
@@ -23,9 +30,13 @@ const STATUS_ERROR_LIMIT: usize = 240;
 #[derive(Parser)]
 #[command(about = "Record zsh history in an Eidetica daemon")]
 struct Cli {
-    /// Passwordless Eidetica user already present in the daemon.
+    /// Eidetica login already present in the daemon.
     #[arg(long, env = "SHISTORY_USER", default_value = "shistory")]
     user: String,
+
+    /// Path to a private password file for this login. Omit only for passwordless login.
+    #[arg(long, env = "SHISTORY_PASSWORD_FILE", hide_env_values = true)]
+    password_file: Option<PathBuf>,
 
     /// Stable UUID printed by setup for this local host record.
     #[arg(long, env = "SHISTORY_HOST_ID")]
@@ -159,6 +170,8 @@ async fn run(cli: Cli) -> Result<()> {
             default_capture_deadline
         }
     };
+    let password_file = cli.password_file.as_deref();
+    let login = || connect(&cli.user, password_file);
 
     match cli.command {
         Command::Setup {
@@ -166,7 +179,7 @@ async fn run(cli: Cli) -> Result<()> {
             database,
             name,
         } => {
-            let (_instance, mut user) = connect(&cli.user).await?;
+            let (_instance, mut user) = login().await?;
             let host = match database {
                 Some(id) => setup_existing(&user, &id, &name).await?,
                 None => setup(&mut user, ticket.as_ref(), &name).await?,
@@ -179,11 +192,11 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Rename { name } => {
             let host_id = required_host_id(cli.host_id)?;
-            let (_instance, user) = connect(&cli.user).await?;
+            let (_instance, user) = login().await?;
             rename(&open_database(&user).await?, host_id, &name).await?;
         }
         Command::Ticket => {
-            let (_instance, user) = connect(&cli.user).await?;
+            let (_instance, user) = login().await?;
             println!("{}", ticket(&user).await?);
         }
         Command::Start {
@@ -198,7 +211,7 @@ async fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let id = capture_with_deadline(capture_deadline(extended_capture_deadline), async {
-                let (_instance, user) = connect(&cli.user).await?;
+                let (_instance, user) = login().await?;
                 start(
                     &open_capture_database(&user, host_id).await?,
                     host_id,
@@ -222,7 +235,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let host_id = required_host_id(cli.host_id)?;
             capture_with_deadline(capture_deadline(extended_capture_deadline), async {
-                let (_instance, user) = connect(&cli.user).await?;
+                let (_instance, user) = login().await?;
                 finish(
                     &open_capture_database(&user, host_id).await?,
                     host_id,
@@ -240,7 +253,7 @@ async fn run(cli: Cli) -> Result<()> {
             limit,
             duplicates,
         } => {
-            let (_instance, user) = connect(&cli.user).await?;
+            let (_instance, user) = login().await?;
             let database = open_database(&user).await?;
             let host_id = selected_host(host_id.or(cli.host_id), all_hosts)?;
             print_entries(
@@ -255,7 +268,7 @@ async fn run(cli: Cli) -> Result<()> {
             limit,
             duplicates,
         } => {
-            let (_instance, user) = connect(&cli.user).await?;
+            let (_instance, user) = login().await?;
             let database = open_database(&user).await?;
             let host_id = selected_host(host_id.or(cli.host_id), all_hosts)?;
             print_entries(
@@ -264,11 +277,11 @@ async fn run(cli: Cli) -> Result<()> {
             )?;
         }
         Command::Summary { host_id } => {
-            let (_instance, user) = connect(&cli.user).await?;
+            let (_instance, user) = login().await?;
             let database = open_database(&user).await?;
             print_summary(std::io::stdout(), &summarize(&database, host_id).await?)?;
         }
-        Command::Status => status(&cli.user, cli.host_id, status_deadline).await?,
+        Command::Status => status(&cli.user, password_file, cli.host_id, status_deadline).await?,
     }
     Ok(())
 }
@@ -298,13 +311,31 @@ async fn capture_with_deadline<T>(
         })?
 }
 
-async fn status(username: &str, host_id: Option<Uuid>, deadline: Duration) -> Result<()> {
+async fn status(
+    username: &str,
+    password_file: Option<&Path>,
+    host_id: Option<Uuid>,
+    deadline: Duration,
+) -> Result<()> {
     let socket_path = default_socket_path();
     println!(
         "effective socket: {}",
         status_value(&socket_path.display().to_string())
     );
     println!("selected user: {}", status_value(username));
+    let (login_check, login_operation, login_hint) = if password_file.is_some() {
+        (
+            "account login",
+            "account login",
+            "check the private password file and the selected SHISTORY_USER",
+        )
+    } else {
+        (
+            "passwordless user",
+            "passwordless user login",
+            "create the configured passwordless daemon user or select it with SHISTORY_USER",
+        )
+    };
 
     let mut healthy = true;
     let host_id = match host_id {
@@ -337,7 +368,7 @@ async fn status(username: &str, host_id: Option<Uuid>, deadline: Duration) -> Re
                 "daemon connectivity: failed — {}; start the Eidetica daemon or set EIDETICA_SOCKET to its service socket",
                 status_error_value(&error)
             );
-            println!("passwordless user: skipped — daemon connection failed");
+            println!("{login_check}: skipped — daemon connection failed");
             println!("history database: skipped — daemon connection failed");
             println!("configured host: skipped — daemon connection failed");
             status_limitations();
@@ -347,22 +378,22 @@ async fn status(username: &str, host_id: Option<Uuid>, deadline: Duration) -> Re
 
     let user = match status_with_deadline(
         deadline,
-        "passwordless user login",
-        instance.login_account(username, ""),
+        login_operation,
+        login_account(&instance, username, password_file),
     )
     .await
     {
         Ok(user) => {
-            println!("passwordless user: ok");
+            println!("{login_check}: ok");
             user
         }
         Err(error) => {
             println!(
-                "passwordless user: failed — {}; create the configured passwordless daemon user or select it with SHISTORY_USER",
+                "{login_check}: failed — {}; {login_hint}",
                 status_error_value(&error)
             );
-            println!("history database: skipped — passwordless user login failed");
-            println!("configured host: skipped — passwordless user login failed");
+            println!("history database: skipped — {login_operation} failed");
+            println!("configured host: skipped — {login_operation} failed");
             status_limitations();
             return status_result(false);
         }

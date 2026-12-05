@@ -12,8 +12,24 @@ identity; the host's display name can change without moving its history.
 
 ## Before setup
 
-Every host needs a running Eidetica daemon and a passwordless daemon account.
-`--user`/`SHISTORY_USER` names that account's login.
+Every host needs a running Eidetica daemon and an existing Eidetica login.
+`--user`/`SHISTORY_USER` names the login. For a protected login, pass
+`--password-file /absolute/path` before the subcommand or set
+`SHISTORY_PASSWORD_FILE` to the path. The option overrides the environment.
+Use the same login and file for setup, status, and regular commands. Export the
+path (not the password) before loading the zsh hook so capture uses it too.
+
+The file must contain one non-empty UTF-8 password, optionally followed by one
+LF (`\n`). Spaces are significant; embedded LF, CR and NUL are not accepted.
+The file must be at most 4096 bytes including the optional LF. It must be a
+regular file owned by the effective user running `shistory`, with mode `0600`
+or `0400`; `shistory` does not follow a symlink at the final path component.
+Keep it in a trusted directory outside the Nix store. Never pass the password
+itself in an argument or environment variable or include it in a Nix build input.
+If the configured file cannot be used or the login fails, the command fails
+without trying an empty password or another login. Unset the option and the
+environment variable only for a passwordless login.
+
 By default, the daemon and `shistory` use
 `$XDG_RUNTIME_DIR/eidetica/service.sock`. If `XDG_RUNTIME_DIR` is absent, they
 fall back to `/tmp/eidetica-$USER/service.sock`. A systemd user service
@@ -27,9 +43,9 @@ export EIDETICA_SOCKET=/path/to/eidetica.sock
 ```
 
 This is enough on its own; `XDG_RUNTIME_DIR` does not also need to be exported.
-Use the same socket path for the daemon and its clients. A passwordless user's
-root key is unencrypted, so protect the daemon data directory and socket path;
-socket filesystem permissions are the local trust boundary.
+Use the same socket path for the daemon and its clients. Protect the daemon
+data directory and socket path. An empty password does not protect a
+passwordless login's key bundle from someone who can read it.
 
 `eidetica serve` is a separate HTTP server and dashboard mode, normally on port 5942 (`--port`/`EIDETICA_PORT`). It opens the backend directly, so do not run it against the same SQLite
 data directory while `eidetica daemon` owns that directory.
@@ -263,7 +279,8 @@ The `preexec` hook starts a record before a command runs. The following
 `precmd` hook fills in its duration and exit status. If either hook call cannot
 reach the daemon, it stays quiet, preserves the command's exit status, and never
 prints the command text. Each start or finish request has a one-second default
-deadline covering the socket connection, login, and database request.
+deadline covering the socket connection, password-file read when configured,
+login, and database request.
 For a deliberate non-interactive capture, pass `--extended-capture-deadline`
 after `start` or `finish` to allow 10 seconds for that request only. The shell
 hooks do not use this flag. Cancellation can race a daemon commit, so a timed-out
@@ -312,13 +329,15 @@ counts. It includes all hosts by default; `--host-id` selects the stable UUID
 for one machine. Display names are only labels, so two hosts with the same name
 remain separate summary rows.
 
-`status` checks the selected socket, daemon connection, passwordless user,
+`status` checks the selected socket, daemon connection, Account login,
 history database, and configured host UUID without writing history, running
 setup, or initiating sync. It exits nonzero when a local recording prerequisite
 is missing or a read cannot complete, and gives a recovery hint for each failed
 check. A socket path alone is not considered healthy: status completes a
-bounded service connection and lookups. It does not write a probe record or
-inspect the parent shell, so it cannot confirm that the zsh hooks are loaded,
+bounded service connection and lookups. It reports `account login` with a
+password file and keeps `passwordless user` for the unconfigured mode. An
+unsuccessful login skips the history and host lookups. Status does not write a
+probe record or inspect the parent shell, so it cannot confirm that the zsh hooks are loaded,
 that writes would succeed, or that remote hosts are synchronized. The existing
 service login API may idempotently bootstrap missing key or authorization
 metadata in a legacy or incompletely initialized user tree; status performs no

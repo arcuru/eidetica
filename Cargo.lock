@@ -4674,10 +4674,12 @@ dependencies = [
  "chrono",
  "clap",
  "eidetica",
+ "rustix",
  "serde",
  "tempfile",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
