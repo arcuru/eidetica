@@ -19,6 +19,8 @@ use eidetica::{
 use super::helpers;
 use crate::helpers::LocalBackendTestExt;
 
+use super::helpers::TransportFactory;
+
 const SECRET: &str = "TOP_SECRET_VALUE";
 
 /// Write a recognizable secret into the database so disclosure is detectable.
@@ -43,6 +45,8 @@ fn fabricated_tip_request(tree_id: &ID) -> SyncRequest {
         requested_permission: None,
         metadata: None,
         auth: None,
+        dependency_path: vec![],
+        bounds: None,
     })
 }
 
@@ -163,7 +167,7 @@ fn signed_request(
     timestamp_ms: u64,
 ) -> SyncRequest {
     let our_tips: eidetica::Snapshot = vec![ID::from_bytes("nonexistent_tip")].into();
-    let auth = SyncRequestAuth::sign(key, server_pubkey, tree_id, &our_tips, timestamp_ms);
+    let auth = SyncRequestAuth::sign(key, server_pubkey, tree_id, &our_tips, &[], timestamp_ms);
     SyncRequest::SyncTree(SyncTreeRequest {
         tree_id: tree_id.clone(),
         our_tips,
@@ -173,6 +177,37 @@ fn signed_request(
         requested_permission: None,
         metadata: None,
         auth: Some(auth),
+        dependency_path: vec![],
+        bounds: None,
+    })
+}
+
+fn signed_request_with_dependency_path(
+    key: &PrivateKey,
+    server_pubkey: &eidetica::auth::crypto::PublicKey,
+    tree_id: &ID,
+    dependency_path: Vec<ID>,
+) -> SyncRequest {
+    let our_tips: eidetica::Snapshot = vec![ID::from_bytes("nonexistent_tip")].into();
+    let auth = SyncRequestAuth::sign(
+        key,
+        server_pubkey,
+        tree_id,
+        &our_tips,
+        &dependency_path,
+        FixedClock::default().now_millis(),
+    );
+    SyncRequest::SyncTree(SyncTreeRequest {
+        tree_id: tree_id.clone(),
+        our_tips,
+        peer_pubkey: None,
+        requesting_key: None,
+        requesting_key_name: None,
+        requested_permission: None,
+        metadata: None,
+        auth: Some(auth),
+        dependency_path,
+        bounds: None,
     })
 }
 
@@ -232,6 +267,38 @@ async fn signed_pull_from_unauthorized_key_is_refused() {
     assert!(
         served_entries(&response).is_empty(),
         "a key with no grant was served: {response:?}"
+    );
+}
+
+/// The dependency path controls which parent's authority and delegation graph
+/// the server trusts. It therefore has to be covered by the request signature;
+/// otherwise a captured request can be rewritten into a dependency pull.
+#[tokio::test]
+async fn signed_dependency_path_cannot_be_rewritten() {
+    let (instance, _user, _key_id, database, sync, tree_id) =
+        helpers::setup_manual_approval_server().await;
+    let (client_key, client_pubkey) = generate_keypair();
+    grant_read(&database, &client_pubkey).await;
+
+    let handler = helpers::create_test_sync_handler(&sync);
+    let signed_path = vec![tree_id.clone()];
+    let mut request =
+        signed_request_with_dependency_path(&client_key, &instance.id(), &tree_id, signed_path);
+    let SyncRequest::SyncTree(tree_request) = &mut request else {
+        unreachable!();
+    };
+    tree_request.dependency_path.clear();
+
+    let response = handler
+        .handle_request(&request, &RequestContext::default())
+        .await;
+    assert!(
+        served_entries(&response).is_empty(),
+        "a request with a rewritten dependency path was served: {response:?}"
+    );
+    assert!(
+        matches!(response, SyncResponse::Error(ref error) if error.contains("invalid request signature")),
+        "rewriting the signed dependency path must fail authentication: {response:?}"
     );
 }
 
@@ -385,6 +452,17 @@ async fn live_delegation_sync_rechecks_member_and_target_grants() {
         .await
         .unwrap();
     txn.commit().await.unwrap();
+    let txn = target.new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .add_delegated_tree(
+            create_delegation_ref(&identity, Permission::Write(10), None)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
     let response = handler
         .handle_request(
             &signed_request(&key, &instance.id(), target.root_id(), now_ms()),
@@ -393,7 +471,7 @@ async fn live_delegation_sync_rechecks_member_and_target_grants() {
         .await;
     assert!(
         served_entries(&response).is_empty(),
-        "revoked member must not be served via public identity metadata"
+        "an adopted revocation must not be bypassed via public identity metadata"
     );
     let response = handler
         .handle_request(
@@ -474,7 +552,7 @@ async fn live_delegation_sync_rechecks_member_and_target_grants() {
 
 #[tokio::test]
 async fn live_delegation_sync_ignores_unaccepted_identity_tip() {
-    use crate::auth::live_authority::live_delegation_pair;
+    use crate::auth::{helpers::create_delegation_ref, live_authority::live_delegation_pair};
     use eidetica::auth::types::KeyStatus;
     use eidetica::backend::VerificationStatus;
 
@@ -545,6 +623,17 @@ async fn live_delegation_sync_ignores_unaccepted_identity_tip() {
                 .await
                 .unwrap();
             txn.commit().await.unwrap();
+            let txn = target.new_transaction().await.unwrap();
+            txn.get_settings()
+                .unwrap()
+                .add_delegated_tree(
+                    create_delegation_ref(&identity, Permission::Write(10), None)
+                        .await
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
         } else {
             instance
                 .backend()
@@ -565,4 +654,604 @@ async fn live_delegation_sync_ignores_unaccepted_identity_tip() {
             );
         }
     }
+}
+
+fn bounded_request(
+    key: &PrivateKey,
+    instance: &eidetica::Instance,
+    tree: &ID,
+    snapshot: eidetica::Snapshot,
+) -> SyncRequest {
+    let bounds = eidetica::sync::protocol::SyncBounds {
+        snapshot,
+        path_snapshots: vec![],
+    };
+    let tips = vec![ID::from_bytes("nonexistent historical peer tip")].into();
+    SyncRequest::SyncTree(SyncTreeRequest {
+        tree_id: tree.clone(),
+        auth: Some(SyncRequestAuth::sign_bounded(
+            key,
+            &instance.id(),
+            tree,
+            &tips,
+            &[],
+            Some(&bounds),
+            now_ms(),
+        )),
+        our_tips: tips,
+        peer_pubkey: None,
+        requesting_key: None,
+        requesting_key_name: None,
+        requested_permission: None,
+        metadata: None,
+        dependency_path: vec![],
+        bounds: Some(bounds),
+    })
+}
+
+fn all_served_ids(response: &SyncResponse) -> Vec<ID> {
+    match response {
+        SyncResponse::Bootstrap(b) => std::iter::once(b.root_entry.id())
+            .chain(b.all_entries.iter().map(Entry::id))
+            .collect(),
+        SyncResponse::Incremental(i) => i.missing_entries.iter().map(Entry::id).collect(),
+        _ => vec![],
+    }
+}
+
+#[tokio::test]
+async fn historical_reader_survives_revocation_without_newer_disclosure() {
+    let (instance, _user, _key_id, database, sync, tree_id) =
+        helpers::setup_manual_approval_server().await;
+    let key = PrivateKey::generate();
+    grant_read(&database, &key.public_key()).await;
+    write_secret(&database).await;
+    let before = database.snapshot().await.unwrap();
+    let txn = database.new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .revoke_auth_key(&key.public_key())
+        .await
+        .unwrap();
+    let removal = txn.commit().await.unwrap();
+    write_secret(&database).await;
+    let handler = helpers::create_test_sync_handler(&sync);
+    let response = handler
+        .handle_request(
+            &bounded_request(&key, &instance, &tree_id, before.clone()),
+            &Default::default(),
+        )
+        .await;
+    let ids = all_served_ids(&response);
+    assert!(
+        ids.contains(&before[0]),
+        "old entitlement must still serve its snapshot: {response:?}"
+    );
+    assert!(
+        !ids.contains(&removal),
+        "historical entitlement cannot cross revocation"
+    );
+    let refused = handler
+        .handle_request(
+            &bounded_request(
+                &key,
+                &instance,
+                &tree_id,
+                database.snapshot().await.unwrap(),
+            ),
+            &Default::default(),
+        )
+        .await;
+    assert!(
+        matches!(refused, SyncResponse::Error(_)),
+        "revoked key must not read current history"
+    );
+}
+
+/// Incremental, historical and recursive proof pulls all use the evaluating
+/// database's accepted cut, even when peers hold different Identity histories.
+#[tokio::test]
+async fn sync_uses_target_adopted_identity_frontier() -> eidetica::Result<()> {
+    use crate::auth::{helpers::create_delegation_ref, live_authority::live_delegation_pair};
+    use eidetica::{
+        Database, Snapshot,
+        auth::{DelegationStep, KeyHint, SigKey},
+        crdt::Doc,
+        database::DatabaseKey,
+        sync::protocol::SyncBounds,
+    };
+
+    let (instance, sync) = helpers::setup().await;
+    let old = PrivateKey::generate();
+    let new = PrivateKey::generate();
+    let (identity, target, _) = live_delegation_pair(&instance, &old.public_key()).await;
+    let proof = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+    let proof_cut = proof.snapshot().await?;
+    let txn = target.new_transaction().await?;
+    txn.get_settings()?
+        .add_delegated_tree(create_delegation_ref(&proof, Permission::Read, None).await?)
+        .await?;
+    txn.commit().await?;
+    write_secret(&target).await;
+    let before = target.snapshot().await?;
+    helpers::enable_sync_for_instance_database(&sync, target.root_id()).await?;
+
+    let (replica, replica_sync) = helpers::setup().await;
+    for db in [&identity, &proof, &target] {
+        for entry in db.get_all_entries().await? {
+            replica.backend().put(entry).await?;
+        }
+        let replica_db = Database::open(&replica, db.root_id()).await?;
+        assert_eq!(replica_db.verify().await?.still_unverified, 0);
+        assert_eq!(replica_db.snapshot().await?, db.snapshot().await?);
+    }
+    helpers::enable_sync_for_instance_database(&replica_sync, target.root_id()).await?;
+
+    let txn = identity.new_transaction().await?;
+    txn.get_settings()?
+        .revoke_auth_key(&old.public_key())
+        .await?;
+    txn.get_settings()?
+        .set_auth_key(&new.public_key(), AuthKey::active(None, Permission::Read))
+        .await?;
+    let identity_change = txn.commit().await?;
+    assert!(!replica.has_entry(&identity_change).await);
+    write_secret(&target).await;
+    let intervening = target.snapshot().await?;
+    replica
+        .backend()
+        .put(instance.backend().get(&intervening[0]).await?)
+        .await?;
+    let replica_target = Database::open(&replica, target.root_id()).await?;
+    assert_eq!(replica_target.verify().await?.verified, 1);
+    write_secret(&proof).await;
+    let unrelated_proof_head = proof.snapshot().await?;
+
+    let proof_request =
+        |key: &PrivateKey, peer: &eidetica::Instance, parent: Snapshot, child: Snapshot| {
+            let bounds = SyncBounds {
+                snapshot: child,
+                path_snapshots: vec![parent],
+            };
+            let path = vec![target.root_id().clone()];
+            SyncRequest::SyncTree(SyncTreeRequest {
+                tree_id: proof.root_id().clone(),
+                our_tips: Snapshot::EMPTY,
+                peer_pubkey: None,
+                requesting_key: None,
+                requesting_key_name: None,
+                requested_permission: None,
+                metadata: None,
+                auth: Some(SyncRequestAuth::sign_bounded(
+                    key,
+                    &peer.id(),
+                    proof.root_id(),
+                    &Snapshot::EMPTY,
+                    &path,
+                    Some(&bounds),
+                    now_ms(),
+                )),
+                dependency_path: path,
+                bounds: Some(bounds),
+            })
+        };
+    for (peer, sync) in [(&instance, &sync), (&replica, &replica_sync)] {
+        let handler = helpers::create_test_sync_handler(sync);
+        for (key, allowed) in [(&old, true), (&new, false)] {
+            for request in [
+                signed_request(key, &peer.id(), target.root_id(), now_ms()),
+                bounded_request(key, peer, target.root_id(), intervening.clone()),
+            ] {
+                let response = handler.handle_request(&request, &Default::default()).await;
+                assert_eq!(
+                    all_served_ids(&response).contains(&intervening[0]),
+                    allowed,
+                    "identity changes not adopted by the target: {response:?}"
+                );
+            }
+            let response = handler
+                .handle_request(
+                    &proof_request(key, peer, intervening.clone(), proof_cut.clone()),
+                    &Default::default(),
+                )
+                .await;
+            assert_eq!(
+                !all_served_ids(&response).is_empty(),
+                allowed,
+                "same cut authorizes exactly the required proof: {response:?}"
+            );
+        }
+    }
+
+    // Advance the effective frontier with a normal signed data entry. The
+    // configured delegation and its bounds do not change.
+    let identity_tips = identity.snapshot().await?.into_tips();
+    let settings_before = target.get_settings().await?.auth_snapshot().await?;
+    let signer = instance.signing_key()?.clone();
+    let writer = target.clone().with_key(DatabaseKey::with_identity(
+        signer.clone(),
+        SigKey::Delegation {
+            path: vec![DelegationStep {
+                tree: identity.root_id().clone(),
+                tips: identity_tips.clone(),
+            }],
+            hint: KeyHint::from_pubkey(&signer.public_key()),
+        },
+    ));
+    write_secret(&writer).await;
+    let after = target.snapshot().await?;
+    assert_ne!(after, intervening);
+    assert_eq!(
+        target.get_settings().await?.auth_snapshot().await?.as_doc(),
+        settings_before.as_doc()
+    );
+    assert!(
+        matches!(&instance.backend().get(&after[0]).await?.auth().key,
+        SigKey::Delegation { path, .. } if path[0].tips == identity_tips)
+    );
+
+    let handler = helpers::create_test_sync_handler(&sync);
+    let backend = instance.backend().local_engine().unwrap();
+    for cut in [&before, &intervening] {
+        let mut expected: Vec<_> = backend
+            .get_tree_from_tips(target.root_id(), cut.tips())
+            .await?
+            .iter()
+            .map(Entry::id)
+            .collect();
+        expected.sort();
+        let response = handler
+            .handle_request(
+                &bounded_request(&old, &instance, target.root_id(), cut.clone()),
+                &Default::default(),
+            )
+            .await;
+        let mut actual = all_served_ids(&response);
+        actual.sort();
+        assert_eq!(actual, expected, "only the selected old ancestry");
+        let response = handler
+            .handle_request(
+                &proof_request(&old, &instance, cut.clone(), proof_cut.clone()),
+                &Default::default(),
+            )
+            .await;
+        assert_eq!(all_served_ids(&response), proof_cut.tips());
+    }
+    for request in [
+        signed_request(&old, &instance.id(), target.root_id(), now_ms()),
+        bounded_request(&old, &instance, target.root_id(), after.clone()),
+        proof_request(&old, &instance, after.clone(), proof_cut.clone()),
+        proof_request(&old, &instance, intervening.clone(), unrelated_proof_head),
+    ] {
+        let response = handler.handle_request(&request, &Default::default()).await;
+        assert!(
+            matches!(response, SyncResponse::Error(_)),
+            "unauthorized history: {response:?}"
+        );
+    }
+    for request in [
+        signed_request(&new, &instance.id(), target.root_id(), now_ms()),
+        bounded_request(&new, &instance, target.root_id(), after.clone()),
+        proof_request(&new, &instance, after, proof_cut.clone()),
+    ] {
+        let response = handler.handle_request(&request, &Default::default()).await;
+        assert!(
+            !all_served_ids(&response).is_empty(),
+            "new grant now applies: {response:?}"
+        );
+    }
+
+    // Independent serving policy and local proof availability still gate an
+    // entitled request. The retained recursive retry test covers promotion
+    // when a previously unavailable child comes back.
+    let replica_handler = helpers::create_test_sync_handler(&replica_sync);
+    let replica_identity = Database::open(&replica, identity.root_id()).await?;
+    let pinned_identity_tip = replica_identity.snapshot().await?[0].clone();
+    replica
+        .demote_to_unverified(identity.root_id(), &pinned_identity_tip)
+        .await?;
+    for request in [
+        signed_request(&old, &replica.id(), target.root_id(), now_ms()),
+        bounded_request(&old, &replica, target.root_id(), intervening.clone()),
+        proof_request(&old, &replica, before.clone(), proof_cut.clone()),
+    ] {
+        let response = replica_handler
+            .handle_request(&request, &Default::default())
+            .await;
+        assert!(
+            matches!(response, SyncResponse::Error(_)),
+            "unverified Identity proof cannot authorize: {response:?}"
+        );
+    }
+    assert_eq!(replica_identity.verify().await?.verified, 1);
+    replica
+        .demote_to_unverified(proof.root_id(), &proof_cut[0])
+        .await?;
+    let missing = replica_handler
+        .handle_request(
+            &proof_request(&old, &replica, before, proof_cut),
+            &Default::default(),
+        )
+        .await;
+    assert!(
+        matches!(missing, SyncResponse::Error(_)),
+        "unverified proof cannot be served"
+    );
+    Ok(())
+}
+
+/// Advancing the pointer anchors the end of delegated access in the target, so
+/// older history stays readable while the new pointer refuses current data.
+#[tokio::test]
+async fn delegated_history_survives_a_target_pointer_advance() {
+    use crate::auth::{helpers::create_delegation_ref, live_authority::live_delegation_pair};
+
+    let (instance, sync) = helpers::setup().await;
+    let key = PrivateKey::generate();
+    let (identity, target, _) = live_delegation_pair(&instance, &key.public_key()).await;
+    helpers::enable_sync_for_instance_database(&sync, target.root_id())
+        .await
+        .unwrap();
+    let handler = helpers::create_test_sync_handler(&sync);
+    write_secret(&target).await;
+    let granted = target.snapshot().await.unwrap();
+    let txn = identity.new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .revoke_auth_key(&key.public_key())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let txn = target.new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .add_delegated_tree(
+            create_delegation_ref(&identity, Permission::Write(10), None)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    write_secret(&target).await;
+
+    let ask = |snapshot| bounded_request(&key, &instance, target.root_id(), snapshot);
+    let historical = handler
+        .handle_request(&ask(granted), &RequestContext::default())
+        .await;
+    assert!(
+        discloses_secret(&historical),
+        "older entitlement must survive: {historical:?}"
+    );
+    let current = handler
+        .handle_request(
+            &ask(target.snapshot().await.unwrap()),
+            &RequestContext::default(),
+        )
+        .await;
+    assert!(
+        matches!(current, SyncResponse::Error(_)),
+        "advanced pointer must refuse current data: {current:?}"
+    );
+}
+
+#[tokio::test]
+async fn current_reader_gets_only_selected_ancestry_not_descendants_or_siblings() {
+    let (instance, _user, _key_id, database, sync, tree_id) =
+        helpers::setup_manual_approval_server().await;
+    write_secret(&database).await;
+    let before = database.snapshot().await.unwrap();
+    let sibling_txn = database.new_transaction_at(&before).await.unwrap();
+    sibling_txn
+        .get_store::<DocStore>("data")
+        .await
+        .unwrap()
+        .set("sibling", "not selected")
+        .await
+        .unwrap();
+    let sibling = sibling_txn.commit().await.unwrap();
+    let txn = database.new_transaction_at(&before).await.unwrap();
+    txn.get_store::<DocStore>("data")
+        .await
+        .unwrap()
+        .set("selected", "yes")
+        .await
+        .unwrap();
+    let selected = txn.commit().await.unwrap();
+    let key = PrivateKey::generate();
+    grant_read(&database, &key.public_key()).await;
+    let latest = database.snapshot().await.unwrap();
+    let handler = helpers::create_test_sync_handler(&sync);
+    let response = handler
+        .handle_request(
+            &bounded_request(&key, &instance, &tree_id, vec![selected.clone()].into()),
+            &Default::default(),
+        )
+        .await;
+    let ids = all_served_ids(&response);
+    assert!(
+        ids.contains(&selected),
+        "current read grant includes its ancestry: {response:?}"
+    );
+    assert!(
+        !ids.contains(&sibling),
+        "a selected snapshot excludes its siblings"
+    );
+    assert!(
+        !ids.contains(&latest[0]),
+        "a selected snapshot excludes newer descendants"
+    );
+}
+
+fn resign_bounded(request: &mut SyncRequest, key: &PrivateKey, instance: &eidetica::Instance) {
+    let SyncRequest::SyncTree(r) = request else {
+        unreachable!()
+    };
+    r.auth = Some(SyncRequestAuth::sign_bounded(
+        key,
+        &instance.id(),
+        &r.tree_id,
+        &r.our_tips,
+        &r.dependency_path,
+        r.bounds.as_ref(),
+        now_ms(),
+    ));
+}
+
+#[tokio::test]
+async fn bounded_requests_reject_foreign_unverified_and_tampered_limits() {
+    use crate::helpers::LocalBackendTestExt;
+    let (instance, _user, _key_id, database, sync, tree_id) =
+        helpers::setup_manual_approval_server().await;
+    let key = PrivateKey::generate();
+    grant_read(&database, &key.public_key()).await;
+    let allowed = database.snapshot().await.unwrap();
+    let handler = helpers::create_test_sync_handler(&sync);
+    let valid = bounded_request(&key, &instance, &tree_id, allowed.clone());
+    let served = handler.handle_request(&valid, &Default::default()).await;
+    assert!(
+        all_served_ids(&served).contains(&allowed[0]),
+        "positive control must reach serving"
+    );
+    assert!(
+        matches!(
+            handler.handle_request(&valid, &Default::default()).await,
+            SyncResponse::Error(_)
+        ),
+        "nonce must be single-use"
+    );
+
+    let foreign = eidetica::Database::create(&instance, PrivateKey::generate(), Default::default())
+        .await
+        .unwrap();
+    let mut wrong_tree =
+        bounded_request(&key, &instance, &tree_id, foreign.snapshot().await.unwrap());
+    resign_bounded(&mut wrong_tree, &key, &instance);
+    let mut tampered = bounded_request(&key, &instance, &tree_id, allowed.clone());
+    if let SyncRequest::SyncTree(r) = &mut tampered {
+        r.bounds.as_mut().unwrap().snapshot = vec![tree_id.clone()].into();
+    }
+    let mut unbound = bounded_request(&key, &instance, &tree_id, allowed.clone());
+    if let SyncRequest::SyncTree(r) = &mut unbound {
+        r.auth = Some(SyncRequestAuth::sign(
+            &key,
+            &instance.id(),
+            &tree_id,
+            &r.our_tips,
+            &[],
+            now_ms(),
+        ));
+    }
+    let mut too_wide = bounded_request(
+        &key,
+        &instance,
+        &tree_id,
+        (0u8..65)
+            .map(|x| ID::from_bytes([x]))
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    resign_bounded(&mut too_wide, &key, &instance);
+    let mut stale = bounded_request(&key, &instance, &tree_id, allowed.clone());
+    if let SyncRequest::SyncTree(r) = &mut stale {
+        r.auth = Some(SyncRequestAuth::sign_bounded(
+            &key,
+            &instance.id(),
+            &tree_id,
+            &r.our_tips,
+            &[],
+            r.bounds.as_ref(),
+            now_ms() - 61_000,
+        ));
+    }
+    for request in [
+        wrong_tree,
+        tampered,
+        unbound,
+        too_wide,
+        stale,
+        bounded_request(&key, &instance, &tree_id, Default::default()),
+    ] {
+        let response = handler.handle_request(&request, &Default::default()).await;
+        assert!(
+            matches!(response, SyncResponse::Error(_)),
+            "invalid bound must fail without entries: {response:?}"
+        );
+    }
+    // Presence of a genuine signed grant is not local verification authority.
+    instance
+        .backend()
+        .update_verification_status(
+            &allowed[0],
+            eidetica::backend::VerificationStatus::Unverified,
+        )
+        .await
+        .unwrap();
+    let response = handler
+        .handle_request(
+            &bounded_request(&key, &instance, &tree_id, allowed),
+            &Default::default(),
+        )
+        .await;
+    assert!(
+        matches!(response, SyncResponse::Error(_)),
+        "Unverified history must not grant serving authority"
+    );
+}
+
+#[tokio::test]
+async fn ordinary_historical_pull_bootstraps_then_retries_without_expanding() {
+    let (instance, _user, _key_id, database, server_sync, tree_id) =
+        helpers::setup_manual_approval_server().await;
+    let key = PrivateKey::generate();
+    grant_read(&database, &key.public_key()).await;
+    write_secret(&database).await;
+    let selected = database.snapshot().await.unwrap();
+    let txn = database.new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .revoke_auth_key(&key.public_key())
+        .await
+        .unwrap();
+    let removal = txn.commit().await.unwrap();
+    server_sync
+        .register_transport(
+            "http",
+            eidetica::sync::transports::http::HttpTransport::builder().bind("127.0.0.1:0"),
+        )
+        .await
+        .unwrap();
+    server_sync.accept_connections().await.unwrap();
+    let address = eidetica::sync::Address::http(server_sync.get_server_address().await.unwrap());
+    let client = crate::helpers::test_local_instance().await;
+    let sync = super::helpers::HttpTransportFactory
+        .create_sync(client.clone())
+        .await
+        .unwrap();
+    sync.register_peer(&instance.id(), None).await.unwrap();
+    sync.add_peer_address(&instance.id(), address)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sync.sync_tree_snapshot_with_peer_as(&instance.id(), &tree_id, &selected, Some(&key))
+            .await
+            .unwrap();
+        assert!(
+            client.backend().get(&removal).await.is_err(),
+            "historical pulls must never expand across removal"
+        );
+        assert_eq!(
+            eidetica::Database::open(&client, &tree_id)
+                .await
+                .unwrap()
+                .get_store_viewer::<DocStore>("data")
+                .await
+                .unwrap()
+                .get_string("secret")
+                .await
+                .unwrap(),
+            SECRET
+        );
+    }
+    server_sync.stop_server().await.unwrap();
 }

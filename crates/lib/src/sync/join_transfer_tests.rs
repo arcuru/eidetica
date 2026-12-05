@@ -350,7 +350,10 @@ async fn exchange_with_access(
                 requested_permission: access.as_ref().map(|(_, permission)| *permission),
                 metadata: None,
                 auth: None,
+                dependency_path: vec![],
+                bounds: None,
             },
+            None,
         )
         .await;
     if result.is_err() {
@@ -1010,8 +1013,11 @@ async fn join_requester_retry_completes_after_split_approval_commit() -> Result<
                     &instance.id(),
                     &tree,
                     &Snapshot::EMPTY,
+                    &[],
                     instance.clock().now_millis(),
                 )),
+                dependency_path: vec![],
+                bounds: None,
             })
         };
         let context = RequestContext::default();

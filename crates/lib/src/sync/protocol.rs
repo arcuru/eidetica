@@ -101,13 +101,33 @@ pub struct SyncTreeRequest {
     /// public sync omits both fields.
     #[serde(default)]
     pub auth: Option<SyncRequestAuth>,
+    /// Delegation path from the originally authorized database to this one.
+    /// The server checks historical read authority on the first database and
+    /// every direct declaration/claimed step from locally Verified history.
+    /// Without explicit bounds, this selects server-side required history,
+    /// never the unrestricted current child replica.
+    #[serde(default)]
+    pub dependency_path: Vec<ID>,
+    /// Authenticated snapshot limits. Dependency paths carry one snapshot per parent.
+    #[serde(default)]
+    pub bounds: Option<SyncBounds>,
+}
+
+/// Immutable history selected by a sync caller, not permission to read current heads.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SyncBounds {
+    /// Maximum target history to disclose.
+    pub snapshot: Snapshot,
+    /// Historical snapshots of the databases in `dependency_path`, in path order.
+    pub path_snapshots: Vec<Snapshot>,
 }
 
 /// A caller's proof of key possession for one sync request.
 ///
-/// The signature covers the responding server, the tree, the claimed tips, and
-/// a timestamp/nonce pair, so a captured request cannot be replayed to the same
-/// server, redirected to a different one, or reused for a different tree.
+/// The signature covers the responding server, the tree, the claimed tips, the
+/// delegated dependency path, selected snapshot bounds, and a timestamp/nonce pair, so a captured request
+/// cannot be replayed to the same server, redirected to a different one, or
+/// rewritten to claim another tree or trust path.
 ///
 /// # What this does not defend against
 ///
@@ -142,25 +162,73 @@ impl SyncRequestAuth {
         server_pubkey: &PublicKey,
         tree_id: &ID,
         tips: &Snapshot,
+        dependency_path: &[ID],
         timestamp_ms: u64,
     ) -> Self {
-        Self::sign_access(
+        Self::sign_bounded(
             signing_key,
             server_pubkey,
             tree_id,
             tips,
+            dependency_path,
+            None,
+            timestamp_ms,
+        )
+    }
+
+    /// Sign a request including its immutable history bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_bounded(
+        signing_key: &PrivateKey,
+        server_pubkey: &PublicKey,
+        tree_id: &ID,
+        tips: &Snapshot,
+        dependency_path: &[ID],
+        bounds: Option<&SyncBounds>,
+        timestamp_ms: u64,
+    ) -> Self {
+        Self::sign_request(
+            signing_key,
+            server_pubkey,
+            tree_id,
+            tips,
+            dependency_path,
+            bounds,
             timestamp_ms,
             None,
         )
     }
 
     /// `membership` binds explicit membership and its requested permission.
-    /// `None` preserves the existing ordinary sync proof format.
+    /// Bootstrap membership has no dependency path or snapshot bounds.
     pub(crate) fn sign_access(
         signing_key: &PrivateKey,
         server_pubkey: &PublicKey,
         tree_id: &ID,
         tips: &Snapshot,
+        timestamp_ms: u64,
+        membership: Option<Permission>,
+    ) -> Self {
+        Self::sign_request(
+            signing_key,
+            server_pubkey,
+            tree_id,
+            tips,
+            &[],
+            None,
+            timestamp_ms,
+            membership,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_request(
+        signing_key: &PrivateKey,
+        server_pubkey: &PublicKey,
+        tree_id: &ID,
+        tips: &Snapshot,
+        dependency_path: &[ID],
+        bounds: Option<&SyncBounds>,
         timestamp_ms: u64,
         membership: Option<Permission>,
     ) -> Self {
@@ -170,6 +238,8 @@ impl SyncRequestAuth {
                 server_pubkey,
                 tree_id,
                 tips,
+                dependency_path,
+                bounds,
                 timestamp_ms,
                 &nonce,
                 membership,
@@ -194,15 +264,30 @@ impl SyncRequestAuth {
         server_pubkey: &PublicKey,
         tree_id: &ID,
         tips: &Snapshot,
+        dependency_path: &[ID],
     ) -> Result<(), AuthError> {
-        self.verify_access(server_pubkey, tree_id, tips, None)
+        self.verify_bounded(server_pubkey, tree_id, tips, dependency_path, None)
     }
 
-    pub(crate) fn verify_access(
+    /// Verify all requested snapshot and path limits, without unsigned fallbacks.
+    pub fn verify_bounded(
         &self,
         server_pubkey: &PublicKey,
         tree_id: &ID,
         tips: &Snapshot,
+        dependency_path: &[ID],
+        bounds: Option<&SyncBounds>,
+    ) -> Result<(), AuthError> {
+        self.verify_request(server_pubkey, tree_id, tips, dependency_path, bounds, None)
+    }
+
+    pub(crate) fn verify_request(
+        &self,
+        server_pubkey: &PublicKey,
+        tree_id: &ID,
+        tips: &Snapshot,
+        dependency_path: &[ID],
+        bounds: Option<&SyncBounds>,
         requested_permission: Option<Permission>,
     ) -> Result<(), AuthError> {
         let membership = if self.membership {
@@ -219,6 +304,8 @@ impl SyncRequestAuth {
                 server_pubkey,
                 tree_id,
                 tips,
+                dependency_path,
+                bounds,
                 self.timestamp_ms,
                 &self.nonce,
                 membership,
@@ -236,10 +323,13 @@ impl SyncRequestAuth {
     ///
     /// Every field is length-prefixed so that no two distinct requests can
     /// produce the same byte string.
+    #[allow(clippy::too_many_arguments)]
     fn signing_bytes(
         server_pubkey: &PublicKey,
         tree_id: &ID,
         tips: &Snapshot,
+        dependency_path: &[ID],
+        bounds: Option<&SyncBounds>,
         timestamp_ms: u64,
         nonce: &[u8],
         membership: Option<Permission>,
@@ -273,6 +363,20 @@ impl SyncRequestAuth {
         for tip in tips.tips() {
             push(tip.to_string().as_bytes());
         }
+        push(&(dependency_path.len() as u64).to_be_bytes());
+        for dependency in dependency_path {
+            push(dependency.to_string().as_bytes());
+        }
+        push(&[u8::from(bounds.is_some())]);
+        if let Some(bounds) = bounds {
+            for snapshot in std::iter::once(&bounds.snapshot).chain(&bounds.path_snapshots) {
+                push(&(snapshot.len() as u64).to_be_bytes());
+                for tip in snapshot {
+                    push(tip.to_string().as_bytes());
+                }
+            }
+            push(&(bounds.path_snapshots.len() as u64).to_be_bytes());
+        }
         push(&timestamp_ms.to_be_bytes());
         push(nonce);
         bytes
@@ -281,7 +385,7 @@ impl SyncRequestAuth {
 
 /// Domain separator, so a sync signature can never be mistaken for a signature
 /// over an entry or a handshake challenge.
-const SYNC_REQUEST_DOMAIN: &[u8] = b"eidetica/sync/tree-request/v1";
+const SYNC_REQUEST_DOMAIN: &[u8] = b"eidetica/sync/tree-request/v2";
 
 #[cfg(test)]
 mod request_auth_tests {
@@ -300,29 +404,33 @@ mod request_auth_tests {
         assert!(decoded.requires_direct_key());
         assert!(
             decoded
-                .verify_access(&peer, &root, &tips, Some(permission))
+                .verify_request(&peer, &root, &tips, &[], None, Some(permission))
                 .is_ok()
         );
         assert!(
             decoded
-                .verify_access(&peer, &root, &tips, Some(Permission::Write(6)))
+                .verify_request(&peer, &root, &tips, &[], None, Some(Permission::Write(6)))
                 .is_err()
         );
-        assert!(decoded.verify(&peer, &root, &tips).is_err());
+        assert!(decoded.verify(&peer, &root, &tips, &[]).is_err());
 
         // Legacy readers see the ordinary proof fields only. A membership
         // proof must not pass ordinary verification on that projection.
         let mut ordinary_projection = decoded;
         ordinary_projection.membership = false;
-        assert!(ordinary_projection.verify(&peer, &root, &tips).is_err());
-        let ordinary = SyncRequestAuth::sign(&key, &peer, &root, &tips, 100);
+        assert!(
+            ordinary_projection
+                .verify(&peer, &root, &tips, &[])
+                .is_err()
+        );
+        let ordinary = SyncRequestAuth::sign(&key, &peer, &root, &tips, &[], 100);
         assert!(
             serde_json::to_value(&ordinary)
                 .unwrap()
                 .get("membership")
                 .is_none()
         );
-        assert!(ordinary.verify(&peer, &root, &tips).is_ok());
+        assert!(ordinary.verify(&peer, &root, &tips, &[]).is_ok());
     }
 }
 
@@ -403,7 +511,7 @@ pub enum SyncResponse {
 /// serialized type in this protocol (handshake, sync requests/responses) is a
 /// version bump, not a backward-compatible addition. See
 /// [`crate::instance::WriteSource`] for the same rule on the service wire.
-pub const PROTOCOL_VERSION: u32 = 0;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Context information about the incoming request.
 ///

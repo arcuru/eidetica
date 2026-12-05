@@ -26,9 +26,10 @@ use super::{
 use crate::{
     Database, Entry, Error, Instance, Result, Snapshot, WeakInstance,
     auth::{
-        Permission,
+        AuthSettings, Permission,
         crypto::{PublicKey, create_challenge_response, generate_challenge},
     },
+    database::fold_settings_entries,
     entry::ID,
     store::SettingsStore,
     sync::error::SyncError,
@@ -94,7 +95,7 @@ impl SyncHandlerImpl {
     /// the signature covers *this* request to *us*, the request is fresh, and
     /// its nonce has not been spent.
     ///
-    /// This does not decide authorization — see [`Database::can_access`].
+    /// This proves key possession, not authorization at a database cut.
     fn authenticate_request(&self, request: &SyncTreeRequest) -> Result<PublicKey> {
         let key = self.verify_request_signature(request)?;
         let auth = request.auth.as_ref().expect("signature was verified");
@@ -131,10 +132,12 @@ impl SyncHandlerImpl {
             .as_ref()
             .ok_or_else(|| SyncError::AuthenticationRequired(request.tree_id.to_string()))?;
         let instance = self.instance()?;
-        auth.verify_access(
+        auth.verify_request(
             &instance.id(),
             &request.tree_id,
             &request.our_tips,
+            &request.dependency_path,
+            request.bounds.as_ref(),
             request.requested_permission,
         )
         .map_err(|_| SyncError::AuthenticationFailed("invalid request signature".to_string()))?;
@@ -148,29 +151,219 @@ impl SyncHandlerImpl {
         Ok(auth.key.clone())
     }
 
-    /// Whether this request may be served entries from `tree_id`.
-    ///
-    /// A database with no auth configured, or with a global `*` grant, is
-    /// world-readable by design and needs no credentials. Otherwise the caller
-    /// must prove it holds a key that [`Database::can_access`] accepts —
-    /// directly, through the global grant, or through a delegated tree.
-    async fn authorize_read(&self, request: &SyncTreeRequest) -> Result<()> {
-        if !self.check_if_database_has_auth(&request.tree_id).await? {
+    /// Public history needs no credentials; private history requires a key
+    /// authorized at the exact Verified cut being served.
+    async fn authorize_read(
+        &self,
+        request: &SyncTreeRequest,
+        snapshot: &Snapshot,
+        auth: &AuthSettings,
+    ) -> Result<()> {
+        if super::history::public_read(auth) {
             return Ok(());
         }
-
         let key = self.authenticate_request(request)?;
-        if !Database::can_access(&self.instance()?, &request.tree_id, &key, &Permission::Read)
-            .await?
+        if !super::history::grants_at(
+            &self.instance()?,
+            &request.tree_id,
+            snapshot,
+            auth,
+            &key,
+            Permission::Read,
+        )
+        .await?
         {
-            return Err(SyncError::PermissionDenied(format!(
-                "key {key} is not authorized to read {}",
-                request.tree_id
-            ))
+            return Err(
+                SyncError::PermissionDenied("not authorized to read this database".into()).into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Historical access is entitlement to this snapshot, not current data.
+    /// A current reader can also select any ancestry of its current snapshot.
+    async fn authorize_snapshot(
+        &self,
+        tree: &ID,
+        snapshot: &crate::Snapshot,
+        key: &PublicKey,
+    ) -> Result<()> {
+        let instance = self.instance()?;
+        if super::history::can_read_at(&instance, tree, snapshot, key).await? {
+            return Ok(());
+        }
+        let backend = instance.require_local_engine()?;
+        let current = backend.verified_snapshot(tree).await?;
+        if !current.is_empty()
+            && current != *snapshot
+            && backend
+                .check_targets_reachable_from(tree, &current, snapshot)
+                .await?
+                == crate::backend::Reachability::Reachable
+            && super::history::can_read_at(&instance, tree, &current, key).await?
+        {
+            return Ok(());
+        }
+        Err(SyncError::PermissionDenied("not authorized for the selected history".into()).into())
+    }
+
+    async fn handle_bounded_sync(&self, request: &SyncTreeRequest) -> Result<SyncResponse> {
+        use crate::{Snapshot, backend::Reachability};
+        let path = &request.dependency_path;
+        // Reject wire fan-out and malformed paths before backend traversal.
+        if path.len() > super::MAX_DEPENDENCY_DEPTH {
+            return Err(
+                SyncError::PermissionDenied("dependency path exceeds depth bound".into()).into(),
+            );
+        }
+        if let Some(bounds) = &request.bounds
+            && (bounds.path_snapshots.len() != path.len()
+                || std::iter::once(&bounds.snapshot)
+                    .chain(&bounds.path_snapshots)
+                    .any(|s| s.is_empty() || s.len() > 64))
+        {
+            return Err(SyncError::PermissionDenied("invalid snapshot bounds".into()).into());
+        }
+        let root = path.first().unwrap_or(&request.tree_id);
+        if !self.is_database_sync_enabled(root).await {
+            return Err(SyncError::PermissionDenied(format!("Tree not found: {root}")).into());
+        }
+        let key = self.authenticate_request(request)?;
+        if request
+            .requesting_key
+            .as_ref()
+            .is_some_and(|claimed| *claimed != key)
+        {
+            return Err(
+                SyncError::AuthenticationFailed("claimed key differs from signer".into()).into(),
+            );
+        }
+        let instance = self.instance()?;
+        let backend = instance.require_local_engine()?;
+        let mut snapshot = match &request.bounds {
+            Some(bounds) if path.is_empty() => bounds.snapshot.clone(),
+            Some(bounds) => bounds.path_snapshots[0].clone(),
+            None => backend.verified_snapshot(root).await?,
+        };
+        if request.bounds.is_some() {
+            self.authorize_snapshot(root, &snapshot, &key).await?;
+        } else if !super::history::can_read_at(&instance, root, &snapshot, &key).await? {
+            return Err(SyncError::PermissionDenied(
+                "not authorized for the selected history".into(),
+            )
             .into());
         }
-
-        Ok(())
+        let root_claims = if path.is_empty() {
+            Vec::new()
+        } else {
+            super::history::required_snapshots(&instance, root, &snapshot)
+                .await?
+                .paths
+        };
+        let mut selected_path = vec![snapshot.clone()];
+        let mut parent = root;
+        for (index, child) in path
+            .iter()
+            .skip(1)
+            .chain(std::iter::once(&request.tree_id))
+            .enumerate()
+        {
+            if path.is_empty() {
+                break;
+            }
+            // Explicit local serving choices win, including policy read errors.
+            let sync_tree = self.get_sync_tree().await?;
+            let txn = sync_tree.new_transaction().await?;
+            if AccountSyncManager::new(&txn)
+                .get_combined_settings(child)
+                .await?
+                .is_some_and(|settings| !settings.sync_enabled)
+            {
+                return Err(SyncError::PermissionDenied(format!("Tree not found: {child}")).into());
+            }
+            super::history::verified_entries(&instance, parent, &snapshot).await?;
+            let required = super::history::required_snapshots(&instance, parent, &snapshot).await?;
+            let mut allowed: Vec<_> = required
+                .required
+                .get(child)
+                .into_iter()
+                .flatten()
+                .map(|(snapshot, _)| snapshot.clone())
+                .collect();
+            // A Verified root entry can require a newer nested proof than the
+            // middle database's configured pointer. Match its exact signed
+            // prefix, not arbitrary client-provided child bounds.
+            for (_, claim) in &root_claims {
+                if claim.get(index).is_some_and(|step| step.tree == *child)
+                    && claim[..index]
+                        .iter()
+                        .zip(path.iter().skip(1).zip(selected_path.iter().skip(1)))
+                        .all(|(step, (tree, snapshot))| {
+                            step.tree == *tree
+                                && crate::Snapshot::from(step.tips.clone()) == *snapshot
+                        })
+                {
+                    allowed.push(claim[index].tips.clone().into());
+                }
+            }
+            if allowed.is_empty() {
+                return Err(SyncError::PermissionDenied(
+                    "child is not required by the selected history".into(),
+                )
+                .into());
+            }
+            let allowed = Snapshot::from(
+                allowed
+                    .iter()
+                    .flat_map(|s| s.iter().cloned())
+                    .collect::<Vec<_>>(),
+            );
+            let selected = match &request.bounds {
+                Some(bounds) if index + 1 == path.len() => bounds.snapshot.clone(),
+                Some(bounds) => bounds.path_snapshots[index + 1].clone(),
+                None => allowed.clone(),
+            };
+            if backend
+                .check_targets_reachable_from(child, &allowed, &selected)
+                .await?
+                != Reachability::Reachable
+            {
+                return Err(SyncError::PermissionDenied(
+                    "snapshot exceeds required dependency history".into(),
+                )
+                .into());
+            }
+            selected_path.push(selected.clone());
+            snapshot = selected;
+            parent = child;
+        }
+        let entries =
+            super::history::verified_entries(&instance, &request.tree_id, &snapshot).await?;
+        if request.our_tips.is_empty() {
+            let root_entry = entries
+                .iter()
+                .find(|e| e.id() == request.tree_id)
+                .expect("complete verified history includes its root")
+                .clone();
+            Ok(SyncResponse::Bootstrap(BootstrapResponse {
+                tree_id: request.tree_id.clone(),
+                root_entry,
+                all_entries: entries
+                    .into_iter()
+                    .filter(|e| e.id() != request.tree_id)
+                    .collect(),
+                key_approved: false,
+                granted_permission: None,
+            }))
+        } else {
+            Ok(SyncResponse::Incremental(IncrementalResponse {
+                tree_id: request.tree_id.clone(),
+                their_tips: snapshot.tips().to_vec(),
+                missing_entries: self
+                    .find_missing_entries_for_peer(&snapshot, &request.our_tips)
+                    .await?,
+            }))
+        }
     }
 
     /// Upgrade the weak instance reference to a strong reference.
@@ -362,9 +555,9 @@ impl SyncHandler for SyncHandlerImpl {
                     // Unverified so a future re-verification pass can promote
                     // them.
                     match instance.put_remote_entries(&tree_id, tree_entries).await {
-                        Ok(n) => {
-                            stored_count += n;
-                            debug!(tree_id = %tree_id, requested = batch_size, stored = n, "Stored entries");
+                        Ok(_) => {
+                            stored_count += batch_size;
+                            debug!(tree_id = %tree_id, requested = batch_size, stored = batch_size, "Stored entries");
                         }
                         Err(e) => {
                             error!(tree_id = %tree_id, error = %e, "Failed to store entries batch");
@@ -406,19 +599,18 @@ impl SyncHandlerImpl {
         tree_id: &ID,
         requesting_pubkey: &PublicKey,
     ) -> Result<Option<Permission>> {
-        let database = Database::open(&self.instance()?, tree_id).await?;
-        let transaction = database.new_transaction().await?;
-        let settings_store = SettingsStore::new(&transaction)?;
-        let auth_settings = settings_store.auth_snapshot().await?;
-
-        let results = auth_settings.find_all_sigkeys_for_pubkey(requesting_pubkey);
-
-        if results.is_empty() {
-            return Ok(None);
-        }
-
-        // Results are sorted highest first, so take the first one
-        Ok(Some(results[0].1))
+        let instance = self.instance()?;
+        let snapshot = instance
+            .require_local_engine()?
+            .verified_snapshot(tree_id)
+            .await?;
+        let auth = fold_settings_entries(
+            &super::history::verified_entries(&instance, tree_id, &snapshot).await?,
+        )?;
+        Ok(auth
+            .find_all_sigkeys_for_pubkey(requesting_pubkey)
+            .first()
+            .map(|(_, p)| *p))
     }
 
     /// Check that the caller signed this request with `claimed_key`.
@@ -527,9 +719,12 @@ impl SyncHandlerImpl {
             Err(_) => return false, // Fail closed
         };
 
-        // Use AccountSyncManager to get combined settings
+        // Directly tracked databases use their own combined settings. Durable
+        // delegated replicas inherit from the parent that caused acquisition;
+        // a later direct tracking record naturally takes precedence.
         let user_mgr = AccountSyncManager::new(&transaction);
-        match user_mgr.get_combined_settings(tree_id).await {
+        let peer_mgr = PeerManager::new(&transaction);
+        match peer_mgr.inherited_settings(tree_id, &user_mgr).await {
             Ok(Some(settings)) => settings.sync_enabled,
             _ => false, // Fail closed: no settings or error
         }
@@ -758,6 +953,25 @@ impl SyncHandlerImpl {
                 || request.requested_permission.is_none())
             {
                 return SyncResponse::Error("membership requires a named key and permission".to_owned());
+            }
+
+            // History/dependency pulls never enter the full-replica or grant
+            // lifecycle paths: their admission and response share one bound.
+            if request.bounds.is_some() || !request.dependency_path.is_empty() {
+                return match self.handle_bounded_sync(request).await {
+                    Ok(response) => response,
+                    Err(Error::Auth(_)) => SyncResponse::Error(
+                        SyncError::PermissionDenied("not authorized for the selected history".into()).to_string(),
+                    ),
+                    Err(Error::Backend(error)) if error.is_not_found()
+                        || matches!(*error, crate::backend::BackendError::EntryNotInTree { .. }) =>
+                    {
+                        SyncResponse::Error(SyncError::PermissionDenied(
+                            "not authorized for the selected history".into(),
+                        ).to_string())
+                    }
+                    Err(error) => SyncResponse::Error(error.to_string()),
+                };
             }
 
             // A named permission request must resolve its lifecycle even when
@@ -1040,14 +1254,43 @@ impl SyncHandlerImpl {
             return SyncResponse::Error(e.to_string());
         }
 
-        // NOW collect all entries after key approval (so we get the updated database state)
-        let all_entries = match self.collect_all_entries_for_bootstrap(tree_id).await {
+        // Approval can update the tree. Authorize the post-approval cut and
+        // serve that very closure; a later write must not widen this response.
+        let all_entries = match async {
+            let snapshot = instance
+                .require_local_engine()?
+                .verified_snapshot(tree_id)
+                .await?;
+            let entries = super::history::verified_entries(&instance, tree_id, &snapshot).await?;
+            let auth = fold_settings_entries(&entries)?;
+            if let (Some(key), Some(permission)) = (requesting_key, granted_permission) {
+                if !super::bootstrap::request_satisfied_at(
+                    &instance,
+                    tree_id,
+                    &snapshot,
+                    &auth,
+                    key,
+                    &permission,
+                    require_direct_key,
+                )
+                .await?
+                {
+                    return Err(SyncError::PermissionDenied(
+                        "not authorized to read this database".into(),
+                    )
+                    .into());
+                }
+            } else {
+                self.authorize_read(request, &snapshot, &auth).await?;
+            }
+            Ok::<_, Error>(entries)
+        }
+        .await
+        {
             Ok(entries) => entries,
             Err(e) => {
-                error!(tree_id = %tree_id, error = %e, "Failed to collect all entries for bootstrap after key approval");
-                return SyncResponse::Error(format!(
-                    "Failed to collect all entries for bootstrap: {e}"
-                ));
+                debug!(tree_id = %tree_id, error = %e, "Bootstrap transfer refused");
+                return SyncResponse::Error(e.to_string());
             }
         };
 
@@ -1104,31 +1347,31 @@ impl SyncHandlerImpl {
             return SyncResponse::Error(format!("Tree not found: {tree_id}"));
         }
 
-        if let Err(e) = self.authorize_read(request).await {
-            warn!(
-                tree_id = %tree_id,
-                peer_tip_count = peer_tips.len(),
-                error = %e,
-                "Incremental sync request rejected: caller is not authorized to read this database"
-            );
-            return SyncResponse::Error(e.to_string());
+        let our_tips = match async {
+            let instance = self.instance()?;
+            let snapshot = instance
+                .require_local_engine()?
+                .verified_snapshot(tree_id)
+                .await?;
+            if snapshot.is_empty() {
+                return Err(SyncError::PermissionDenied(
+                    "not authorized to read this database".into(),
+                )
+                .into());
+            }
+            let auth = Database::open(&instance, tree_id)
+                .await?
+                .auth_settings_at(&snapshot)
+                .await?;
+            self.authorize_read(request, &snapshot, &auth).await?;
+            Ok::<_, Error>(snapshot.into_tips())
         }
-
-        // Get our current tips
-        let instance = match self.instance() {
-            Ok(i) => i,
-            Err(e) => return SyncResponse::Error(format!("Instance dropped: {e}")),
-        };
-        let our_tips: Vec<ID> = match instance
-            .require_local_engine()
-            .expect("sync requires local backend")
-            .verified_snapshot(tree_id)
-            .await
+        .await
         {
-            Ok(snap) => snap.into_tips(),
+            Ok(tips) => tips,
             Err(e) => {
-                error!(tree_id = %tree_id, error = %e, "Failed to get our tips");
-                return SyncResponse::Error(format!("Failed to get tips: {e}"));
+                debug!(tree_id = %tree_id, error = %e, "Incremental transfer refused");
+                return SyncResponse::Error(e.to_string());
             }
         };
 

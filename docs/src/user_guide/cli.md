@@ -419,7 +419,9 @@ but the same invalid immutable entry will be rejected again under the new rules.
 
 The supported manual sequence is exercised by
 `test_delegated_entry_synced_unverified_then_verified`, including reset and
-rebuild on the local backend matrix. Automatic dependency acquisition and
-retry ordering are deferred to [PR #126](https://github.com/arcuru/eidetica/pull/126).
+rebuild on the local backend matrix. Sync automatically acquires required
+historical proof from the same peer and verifies dependencies before retrying parents,
+including dependencies already present but Unverified. The manual sequence
+remains available when peers cannot supply the proof.
 See the [causal authorization contract](../design/authentication.md#delegated-database-references)
 for pointer rewinds, effective removal and the nested-floor recovery limitation.

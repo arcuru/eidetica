@@ -169,7 +169,7 @@ The idea is that an "overlay" adds information to a database, backups for exampl
 2. **Distributed Consistency**: Authentication rules must merge deterministically across network partitions
 3. **Cryptographic Security**: All authentication based on Ed25519 public/private key cryptography
 4. **Hierarchical Access Control**: Support admin, read/write, and read-only permission levels
-5. **Delegation**: Support snapshot-pinned delegation to other databases without granting admin privileges; automatic dependency tracking remains future work
+5. **Delegation**: Support snapshot-pinned delegation to other databases without granting admin privileges; sync acquires and locally verifies required dependencies
 6. **Auditability**: All authentication changes are tracked in the immutable DAG history
 
 ### Non-Goals
@@ -638,8 +638,9 @@ Neither an immediate parent's label nor a published projection can independently
 
 Verification holds a per-tree lock and suppresses access-time verification during the pass.
 The resolver must not recursively verify another database under that lock: nested dependencies could acquire locks in the opposite order or re-enter verification.
-Explicitly verify dependencies first and then retry the dependent database.
-Automatic dependency acquisition and dependency-first scheduling are deferred to [PR #126](https://github.com/arcuru/eidetica/pull/126); they are not supplied by these validation rules.
+Sync performs dependency acquisition and dependency-first retries outside those locks, using the reported roots and local verification progress.
+Validation itself neither fetches nor recursively verifies other databases.
+Offline callers can explicitly verify dependencies first and then retry the dependent database.
 See the supported [reset and re-verification procedure](../user_guide/cli.md#db-reset-local-verification-offline-trust-reset).
 
 #### Local State and Snapshot Boundaries
@@ -873,7 +874,7 @@ between causal revocation and unbuilt retroactive branch invalidation — is doc
 
 ### Sync Permissions
 
-Eidetica servers require proof of read permissions before allowing database synchronization. The server challenges the client to sign a random nonce, then validates the signature against the database's authentication configuration.
+For private databases, sync requests include a fresh, signed proof of key possession. The server checks Read at the Verified database cut it will serve. Delegated sync authority comes from the effective Identity frontier recorded by that cut, not the latest Identity state available to the server. See [historical read bounds](../internal/sync.md#historical-read-bounds) for bounded pulls and recursive proof serving.
 
 ### Authenticated Bootstrap Protocol
 

@@ -80,10 +80,52 @@ impl Sync {
     ) -> Result<()> {
         let addresses = self.peer_addresses(peer_pubkey).await?;
         self.with_selected_address(&addresses, peer_pubkey, operation, |address| async move {
-            self.sync_tree_with_peer_at(&address, peer_pubkey, tree_id, signing_key)
+            self.sync_tree_with_peer_at(&address, peer_pubkey, tree_id, signing_key, None)
                 .await
         })
         .await
+    }
+
+    /// Pull a selected historical snapshot and its required delegated proofs.
+    ///
+    /// Later removal does not erase historical read entitlement. The peer
+    /// proves authority locally and never sends newer descendants or siblings.
+    /// This is a pull only; independently authorized full replicas still use
+    /// [`Self::sync_tree_with_peer_as`]. Partial progress is returned through
+    /// [`SyncError::PartialSync`], and received Unverified data stays available
+    /// through the existing [`Database::allow_unverified`] opt-in.
+    pub async fn sync_tree_snapshot_with_peer_as(
+        &self,
+        peer_pubkey: &PublicKey,
+        tree_id: &ID,
+        snapshot: &crate::Snapshot,
+        signing_key: Option<&PrivateKey>,
+    ) -> Result<()> {
+        let mut operation = SyncOperation::new("sync_snapshot");
+        let span = operation.span();
+        let result = async {
+            let addresses = self.peer_addresses(peer_pubkey).await?;
+            self.with_selected_address(
+                &addresses,
+                peer_pubkey,
+                &mut operation,
+                |address| async move {
+                    self.sync_tree_with_peer_at(
+                        &address,
+                        peer_pubkey,
+                        tree_id,
+                        signing_key,
+                        Some(snapshot.clone()),
+                    )
+                    .await
+                },
+            )
+            .await
+        }
+        .instrument(span)
+        .await;
+        operation.finish(&result);
+        result
     }
 
     /// One address's attempt at [`Self::sync_tree_with_peer_as`].
@@ -94,8 +136,42 @@ impl Sync {
         peer_pubkey: &PublicKey,
         tree_id: &ID,
         signing_key: Option<&PrivateKey>,
+        snapshot: Option<crate::Snapshot>,
     ) -> Result<()> {
-        debug!("Starting tree synchronization");
+        // Persist the parent's same-peer relationship before discovery so each
+        // dependency edge can inherit it atomically as it is recorded.
+        self.add_tree_sync(peer_pubkey, tree_id).await?;
+        super::dependencies::acquire(
+            &self.instance()?,
+            &self.sync_tree,
+            tree_id,
+            snapshot,
+            |tree, path, bounds| async move {
+                self.sync_one_tree_with_peer_at(
+                    address,
+                    peer_pubkey,
+                    &tree,
+                    signing_key,
+                    &path,
+                    bounds.as_ref(),
+                )
+                .await
+            },
+        )
+        .await?;
+        debug!("Completed tree synchronization");
+        Ok(())
+    }
+
+    async fn sync_one_tree_with_peer_at(
+        &self,
+        address: &Address,
+        peer_pubkey: &PublicKey,
+        tree_id: &ID,
+        signing_key: Option<&PrivateKey>,
+        dependency_path: &[ID],
+        bounds: Option<&protocol::SyncBounds>,
+    ) -> Result<crate::database::VerifyReport> {
         // Get our current tips for this tree (empty if tree doesn't exist)
         let our_tips = self.tree_pull_tips(tree_id).await?;
 
@@ -104,11 +180,13 @@ impl Sync {
 
         // Send unified sync request, signed so the peer can authorize the pull
         let instance = self.instance()?;
-        let auth = SyncRequestAuth::sign(
+        let auth = SyncRequestAuth::sign_bounded(
             signing_key.unwrap_or(instance.signing_key()?),
             peer_pubkey,
             tree_id,
             &our_tips,
+            dependency_path,
+            bounds,
             instance.clock().now_millis(),
         );
         let request = SyncRequest::SyncTree(SyncTreeRequest {
@@ -120,6 +198,8 @@ impl Sync {
             requested_permission: None,
             metadata: None,
             auth: Some(auth),
+            dependency_path: dependency_path.to_vec(),
+            bounds: bounds.cloned(),
         });
 
         // Send request via background sync command
@@ -140,13 +220,22 @@ impl Sync {
             .await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))??;
 
-        match response {
+        let report = match response {
             SyncResponse::Bootstrap(bootstrap_response) => {
-                self.handle_bootstrap_response(bootstrap_response).await?;
+                self.handle_bootstrap_response(bootstrap_response).await?
+            }
+            SyncResponse::Incremental(incremental_response) if bounds.is_some() => {
+                // A bounded pull cannot push unrelated/newer local tips back
+                // through the full-replica bidirectional path.
+                self.store_received_entries(
+                    &incremental_response.tree_id,
+                    incremental_response.missing_entries,
+                )
+                .await?
             }
             SyncResponse::Incremental(incremental_response) => {
                 self.handle_incremental_response(incremental_response, address)
-                    .await?;
+                    .await?
             }
             SyncResponse::Error(msg) => {
                 return Err(SyncError::SyncProtocolError(format!("Sync error: {msg}")).into());
@@ -158,21 +247,21 @@ impl Sync {
                 }
                 .into());
             }
-        }
-
-        // Track tree/peer relationship for sync_on_commit to work
-        // This allows on_local_write() to find this peer when queueing entries
-        self.add_tree_sync(peer_pubkey, tree_id).await?;
-
-        debug!("Completed tree synchronization");
-        Ok(())
+        };
+        // Empty exchanges still verify present Unverified history. Retain the
+        // ingest-time invalid-proof verdict instead of laundering the next
+        // no-op verification into a successful empty report.
+        let mut retry = Database::open(&instance, tree_id).await?.verify().await?;
+        retry.verified += report.verified;
+        retry.failed += report.failed;
+        Ok(retry)
     }
 
     /// Handle bootstrap response by storing root and all entries
     pub(super) async fn handle_bootstrap_response(
         &self,
         response: protocol::BootstrapResponse,
-    ) -> Result<()> {
+    ) -> Result<crate::database::VerifyReport> {
         tracing::info!(tree_id = %response.tree_id, "Processing bootstrap response");
 
         // Integrity check: the root entry's content must hash to the declared
@@ -196,11 +285,12 @@ impl Sync {
         all_entries.extend(response.all_entries);
 
         // Store all entries and fire callbacks once
-        self.store_received_entries(&response.tree_id, all_entries)
+        let report = self
+            .store_received_entries(&response.tree_id, all_entries)
             .await?;
 
         tracing::info!(tree_id = %response.tree_id, "Bootstrap completed successfully");
-        Ok(())
+        Ok(report)
     }
 
     /// Handle incremental response by storing missing entries and sending back what server is missing
@@ -208,11 +298,12 @@ impl Sync {
         &self,
         response: protocol::IncrementalResponse,
         peer_address: &peer_types::Address,
-    ) -> Result<()> {
+    ) -> Result<crate::database::VerifyReport> {
         tracing::debug!(tree_id = %response.tree_id, "Processing incremental response");
 
         // Step 1: Store missing entries
-        self.store_received_entries(&response.tree_id, response.missing_entries)
+        let report = self
+            .store_received_entries(&response.tree_id, response.missing_entries)
             .await?;
 
         // Step 2: Check if server is missing entries from us
@@ -259,7 +350,7 @@ impl Sync {
         }
 
         tracing::debug!(tree_id = %response.tree_id, "Incremental sync completed");
-        Ok(())
+        Ok(report)
     }
 
     /// Send entries that the server is missing back to complete bidirectional sync
@@ -321,7 +412,7 @@ impl Sync {
         &self,
         tree_id: &ID,
         entries: Vec<Entry>,
-    ) -> Result<()> {
+    ) -> Result<crate::database::VerifyReport> {
         // These entries arrive without per-entry declared IDs — they were batched
         // under a single tree_id by the sender. Content is stored under whatever
         // ID our local `entry.id()` derives, so substitution attacks on individual
@@ -329,9 +420,6 @@ impl Sync {
         // than a per-entry hash check here. Root-level integrity is verified by
         // the bootstrap handler against the declared tree_id.
         //
-        // TODO: Add signature verification and parent-existence / DAG-connectivity
-        // checks before marking entries as verified.
-
         // Store entries and fire callbacks via Instance::put_remote_entries.
         // Stored Unverified: these arrived from a peer and have not been
         // verified by this node.
@@ -339,9 +427,7 @@ impl Sync {
         instance
             .put_remote_entries(tree_id, entries)
             .await
-            .map_err(|e| SyncError::BackendError(format!("Failed to store entries: {e}")))?;
-
-        Ok(())
+            .map_err(|e| SyncError::BackendError(format!("Failed to store entries: {e}")).into())
     }
 
     /// Send a batch of entries to a sync peer (async version).
@@ -468,7 +554,10 @@ impl Sync {
         let user_mgr = AccountSyncManager::new(&tx);
         let peer_mgr = PeerManager::new(&tx);
 
-        let combined_settings = match user_mgr.get_combined_settings(database.root_id()).await? {
+        let combined_settings = match peer_mgr
+            .inherited_settings(database.root_id(), &user_mgr)
+            .await?
+        {
             Some(settings) => settings,
             None => {
                 // No settings configured for this database - no sync needed
@@ -683,7 +772,7 @@ impl Sync {
                 .await?;
             self.add_peer_address(&peer_pubkey, address.clone()).await?;
             let result = self
-                .sync_tree_with_peer_at(&address, &peer_pubkey, &database_id, None)
+                .sync_tree_with_peer_at(&address, &peer_pubkey, &database_id, None, None)
                 .await;
             operation.tree_result(&result);
             result
@@ -813,6 +902,7 @@ impl Sync {
             peer_pubkey,
             tree_id,
             &our_tips,
+            &[],
             instance.clock().now_millis(),
         );
         let request = SyncTreeRequest {
@@ -824,8 +914,10 @@ impl Sync {
             requested_permission,
             metadata,
             auth: Some(auth),
+            dependency_path: vec![],
+            bounds: None,
         };
-        self.exchange_tree_request_at(address, peer_pubkey, request)
+        self.exchange_tree_request_at(address, peer_pubkey, request, Some(signing_key))
             .await
     }
 
@@ -840,6 +932,7 @@ impl Sync {
         address: &Address,
         peer_pubkey: &PublicKey,
         request: SyncTreeRequest,
+        signing_key: Option<&PrivateKey>,
     ) -> Result<()> {
         debug!("Starting tree synchronization");
         let tree_id = request.tree_id.clone();
@@ -894,8 +987,14 @@ impl Sync {
                 all_entries.push(bootstrap_response.root_entry);
                 all_entries.extend(bootstrap_response.all_entries);
 
-                self.store_verified_response_entries(&tree_id, all_entries)
-                    .await?;
+                self.store_verified_response_entries(
+                    &tree_id,
+                    all_entries,
+                    address,
+                    peer_pubkey,
+                    signing_key,
+                )
+                .await?;
 
                 info!(peer = %peer_pubkey, tree = %tree_id, "Bootstrap sync completed successfully");
             }
@@ -923,6 +1022,9 @@ impl Sync {
                 self.store_verified_response_entries(
                     &tree_id,
                     std::mem::take(&mut incremental_response.missing_entries),
+                    address,
+                    peer_pubkey,
+                    signing_key,
                 )
                 .await?;
                 self.handle_incremental_response(incremental_response, address)
@@ -961,7 +1063,7 @@ impl Sync {
                 )
                 .into());
             }
-        }
+        };
 
         if let Some((key, permission)) = requested_access
             && !super::bootstrap::request_satisfied(
@@ -979,7 +1081,14 @@ impl Sync {
             .into());
         }
         // Publication follows verified transfer and current requested authority.
-        self.add_tree_sync(peer_pubkey, &tree_id).await?;
+        let mut pending = vec![tree_id];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(tree) = pending.pop() {
+            if seen.insert(tree.clone()) {
+                self.add_tree_sync(peer_pubkey, &tree).await?;
+                pending.extend(self.database_dependencies(&tree).await?);
+            }
+        }
 
         debug!("Completed tree synchronization");
         Ok(())
@@ -992,10 +1101,62 @@ impl Sync {
         &self,
         tree_id: &ID,
         entries: Vec<Entry>,
+        address: &Address,
+        peer_pubkey: &PublicKey,
+        signing_key: Option<&PrivateKey>,
     ) -> Result<()> {
         let ids: Vec<_> = entries.iter().map(Entry::id).collect();
         let instance = self.instance()?;
-        instance.put_remote_entries(tree_id, entries).await?;
+        let initial_report = instance.put_remote_entries(tree_id, entries).await?;
+        // Settle the supplied history before publishing routing or sending back
+        // local data. A remote signer keeps its private key: dependency pulls
+        // then use only the daemon's own authority and may remain unavailable.
+        super::dependencies::acquire(
+            &instance,
+            &self.sync_tree,
+            tree_id,
+            None,
+            |tree, path, bounds| {
+                let initial_report = &initial_report;
+                let instance = &instance;
+                async move {
+                    if path.is_empty() {
+                        let mut report = Database::open(instance, &tree).await?.verify().await?;
+                        report.verified += initial_report.verified;
+                        report.failed += initial_report.failed;
+                        Ok(report)
+                    } else {
+                        if let Some(bounds) = &bounds {
+                            match super::history::verified_entries(
+                                instance,
+                                &tree,
+                                &bounds.snapshot,
+                            )
+                            .await
+                            {
+                                Ok(_) => return Ok(crate::database::VerifyReport::default()),
+                                Err(crate::Error::Auth(error))
+                                    if matches!(
+                                        *error,
+                                        crate::auth::AuthError::DelegatedTreeUnsynced { .. }
+                                    ) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        self.sync_one_tree_with_peer_at(
+                            address,
+                            peer_pubkey,
+                            &tree,
+                            signing_key,
+                            &path,
+                            bounds.as_ref(),
+                        )
+                        .await
+                    }
+                }
+            },
+        )
+        .await?;
         let backend = instance.require_local_engine()?;
         for id in ids {
             let status = backend.get_verification_status(&id).await?;

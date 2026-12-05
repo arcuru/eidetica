@@ -749,6 +749,7 @@ async fn access_http_forged_bootstrap_proof_cannot_enqueue_a_request() {
             &peer.instance.id(),
             peer.db.root_id(),
             &Snapshot::EMPTY,
+            &[],
             SystemClock.now_millis(),
         )),
     ] {
@@ -761,6 +762,8 @@ async fn access_http_forged_bootstrap_proof_cannot_enqueue_a_request() {
             requested_permission: Some(Permission::Admin(0)),
             metadata: None,
             auth,
+            dependency_path: vec![],
+            bounds: None,
         });
         let response: SyncResponse = peer
             .web

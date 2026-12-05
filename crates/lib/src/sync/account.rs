@@ -3,7 +3,7 @@
 use tracing::{debug, info};
 
 use super::{Sync, SyncError, account_sync_manager::AccountSyncManager};
-use crate::{Result, Snapshot, entry::ID, instance::settings_merge::merge_sync_settings};
+use crate::{Instance, Result, Snapshot, entry::ID, instance::settings_merge::merge_sync_settings};
 
 impl Sync {
     // === AccountSession Synchronization Methods ===
@@ -66,11 +66,10 @@ impl Sync {
         let local = crate::account::local_state::read(&instance, user_uuid_str).await?;
         let mut all_tracked: Vec<_> = local.databases.into_values().collect();
         all_tracked.sort_by_key(|tracked| tracked.database_id.to_string());
-        let value = serde_json::to_value(&all_tracked)
+        // Version the observer-local token: old projections omitted disabled
+        // direct policies even when preferences have not changed.
+        let bytes = serde_json::to_vec(&("direct-serving-policy-v1", &all_tracked))
             .map_err(|_| crate::account::AccountError::InvalidLocalState)?;
-        let bytes = serde_json::to_vec(&value)
-            .map_err(|_| crate::account::AccountError::InvalidLocalState)?;
-        // A change token for local preferences, not a portable Account frontier.
         let current_snapshot = Snapshot::from(vec![ID::from_bytes(bytes)]);
         if current_snapshot == Snapshot::from(old_tips) {
             return Ok(());
@@ -80,11 +79,8 @@ impl Sync {
         let old_databases = user_mgr.get_linked_databases(user_uuid_str).await?;
 
         // Build set of current database IDs
-        let current_databases: std::collections::HashSet<_> = all_tracked
-            .iter()
-            .filter(|t| t.sync_settings.sync_enabled)
-            .map(|t| t.database_id.clone())
-            .collect();
+        let current_databases: std::collections::HashSet<_> =
+            all_tracked.iter().map(|t| t.database_id.clone()).collect();
 
         // Track which databases need settings recomputation
         let mut affected_databases = std::collections::HashSet::new();
@@ -101,42 +97,19 @@ impl Sync {
         }
 
         // Add/update user for current databases
+        // Disabled direct tracking is still an explicit policy. Dropping it
+        // would incorrectly restore inherited dependency serving settings.
         for tracked in &all_tracked {
-            if tracked.sync_settings.sync_enabled {
-                user_mgr
-                    .link_account_to_database(&tracked.database_id, user_uuid_str)
-                    .await?;
-                affected_databases.insert(tracked.database_id.clone());
-            }
+            user_mgr
+                .link_account_to_database(&tracked.database_id, user_uuid_str)
+                .await?;
+            affected_databases.insert(tracked.database_id.clone());
         }
 
         // Recompute combined settings for all affected databases
         let affected_count = affected_databases.len();
         for db_id in affected_databases {
-            let users = user_mgr.get_linked_accounts(&db_id).await?;
-
-            if users.is_empty() {
-                // unlink_account_from_database removes the whole record, including
-                // stale combined settings, when the last user leaves.
-                continue;
-            }
-
-            let mut settings_list = Vec::new();
-            for uuid in &users {
-                let state = crate::account::local_state::read(&instance, uuid).await?;
-                if let Some(tracked) = state.databases.get(&db_id.to_string())
-                    && tracked.sync_settings.sync_enabled
-                {
-                    settings_list.push(tracked.sync_settings.clone());
-                }
-            }
-
-            // Merge settings using most aggressive strategy
-            if !settings_list.is_empty() {
-                let combined = merge_sync_settings(settings_list);
-                user_mgr.set_combined_settings(&db_id, &combined).await?;
-                debug!(database_id = %db_id, "Updated combined settings for database");
-            }
+            refresh_combined_settings(&instance, &user_mgr, &db_id).await?;
         }
 
         // Update stored tips to reflect processed state
@@ -163,6 +136,7 @@ impl Sync {
     /// A Result indicating success or an error.
     pub async fn remove_account(&self, login_id: impl AsRef<str>) -> Result<()> {
         let _guard = self.reconciliation.lock().await;
+        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
         let user_uuid_str = login_id.as_ref();
         let tx = self.sync_tree.new_transaction().await?;
         let user_mgr = AccountSyncManager::new(&tx);
@@ -176,17 +150,7 @@ impl Sync {
                 .unlink_account_from_database(db_id, user_uuid_str)
                 .await?;
 
-            // Recompute combined settings for this database
-            let remaining_users = user_mgr.get_linked_accounts(db_id).await?;
-            if remaining_users.is_empty() {
-                // No more users, settings will be cleared automatically
-                continue;
-            }
-
-            // Recompute settings from remaining users
-            // (simplified - in practice would read each user's preferences)
-            // For now, just note that settings need updating
-            debug!(database_id = %db_id, "Database needs settings recomputation after user removal");
+            refresh_combined_settings(&instance, &user_mgr, db_id).await?;
         }
 
         tx.commit().await?;
@@ -196,12 +160,36 @@ impl Sync {
     }
 }
 
+/// Keep disabled direct preferences distinct from no tracking; otherwise a
+/// remaining disabled user would inherit another database's serving policy.
+async fn refresh_combined_settings(
+    instance: &Instance,
+    manager: &AccountSyncManager<'_>,
+    database: &ID,
+) -> Result<()> {
+    let mut settings = Vec::new();
+    let key = database.to_string();
+    for login in manager.get_linked_accounts(database).await? {
+        let state = crate::account::local_state::read(instance, &login).await?;
+        if let Some(tracked) = state.databases.get(&key) {
+            settings.push(tracked.sync_settings.clone());
+        }
+    }
+    if settings.is_empty() {
+        return Ok(()); // Unlinking the last user already removed the record.
+    }
+    if settings.iter().any(|policy| policy.sync_enabled) {
+        settings.retain(|policy| policy.sync_enabled);
+    }
+    manager
+        .set_combined_settings(database, &merge_sync_settings(settings))
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Instance, NewAccount, account::SyncSettings, backend::database::InMemory, crdt::Doc,
-    };
+    use crate::{NewAccount, account::SyncSettings, backend::database::InMemory, crdt::Doc};
 
     #[tokio::test]
     async fn direct_preference_refresh_serializes_shared_account_links() -> Result<()> {
@@ -264,16 +252,27 @@ mod tests {
             .await?;
         let tx = sync.sync_tree.new_transaction().await?;
         let manager = AccountSyncManager::new(&tx);
-        assert_eq!(
-            manager.get_linked_accounts(target.root_id()).await?,
-            vec![second.login_id()]
-        );
+        let linked = manager.get_linked_accounts(target.root_id()).await?;
+        assert_eq!(linked.len(), 2);
+        assert!(linked.iter().any(|id| id == first.login_id()));
+        assert!(linked.iter().any(|id| id == second.login_id()));
         assert!(
             manager
                 .get_combined_settings(target.root_id())
                 .await?
                 .unwrap()
                 .sync_enabled
+        );
+        sync.remove_account(second.login_id()).await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        let manager = AccountSyncManager::new(&tx);
+        assert!(
+            !manager
+                .get_combined_settings(target.root_id())
+                .await?
+                .unwrap()
+                .sync_enabled,
+            "when the last enabled user leaves, the remaining disabled direct policy must win"
         );
         Ok(())
     }

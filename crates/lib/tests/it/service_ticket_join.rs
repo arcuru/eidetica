@@ -910,6 +910,7 @@ async fn daemon_refuses_unproven_keys_and_mismatched_proofs() {
             &route_peer,
             &tree,
             &tips,
+            &[],
             now,
         )),
     )
@@ -929,6 +930,7 @@ async fn daemon_refuses_unproven_keys_and_mismatched_proofs() {
             &route_peer,
             &other_tree,
             &tips,
+            &[],
             now,
         )),
     )
@@ -954,7 +956,7 @@ async fn daemon_refuses_unproven_keys_and_mismatched_proofs() {
             requesting_key_name: "device".to_string(),
             requested_permission: Permission::Write(5),
             metadata: None,
-            auth: SyncRequestAuth::sign(&login_key, &impostor, &tree, &tips, now),
+            auth: SyncRequestAuth::sign(&login_key, &impostor, &tree, &tips, &[], now),
         })),
     )
     .await;
@@ -1044,7 +1046,14 @@ async fn daemon_refuses_unproven_keys_and_mismatched_proofs() {
             requesting_key_name: "outsider".to_string(),
             requested_permission: Permission::Read,
             metadata: None,
-            auth: SyncRequestAuth::sign(&outsider, &route_peer, &private_tree, &private_tips, now),
+            auth: SyncRequestAuth::sign(
+                &outsider,
+                &route_peer,
+                &private_tree,
+                &private_tips,
+                &[],
+                now,
+            ),
         })),
     )
     .await;
@@ -1082,6 +1091,7 @@ async fn daemon_refuses_unproven_keys_and_mismatched_proofs() {
             &route_peer,
             &tree,
             &tips,
+            &[],
             now,
         )),
     )
@@ -1172,6 +1182,7 @@ async fn disconnected_join_requires_explicit_retry_after_peer_approval() {
                 &route_peer,
                 &tree,
                 &tips,
+                &[],
                 eidetica::Clock::now_millis(&eidetica::SystemClock),
             ),
             peer: route_peer,

@@ -1,9 +1,9 @@
 # Verification Model
 
-**Implemented:** local entry status, causal authorization, ancestor-closed
+**Implemented:** bounded delegated dependency acquisition, local entry status, causal authorization, ancestor-closed
 promotion, retained Verified tips, cascading demotion and conservative repair.
-**Not implemented:** retroactive branch invalidation, peer-attested `Trusted`
-status, automatic dependency acquisition or dependency-first verification.
+**Not implemented:** retroactive branch invalidation or peer-attested `Trusted`
+status.
 
 This is the canonical contract for local verification status and visibility.
 The [authentication design](authentication.md#causal-snapshot-validation) defines
@@ -96,6 +96,16 @@ suppressed within that pass. The validator neither fetches dependencies nor
 recursively verifies another tree under the lock. Verify delegated dependencies
 first, then retry their dependents. A `VerifyReport` counts entries considered
 in that pass, not all stored failures; an empty report is not a health inventory.
+
+Receiving dependency bytes does not necessarily settle them. Access/sync may
+attempt verification, but the validator does not fetch dependencies or recursively
+verify another tree under its lock. The sync acquisition walker fetches required
+historical proof scopes from the same peer, locally verifies dependencies and retries waiting
+parents outside those locks.
+Historical serving uses locally Verified authorization and snapshot bounds, even after later delegation removal; it does not expand an older entitlement to a full current child replica.
+Independent acquisition continues after a refusal, with original errors and partial verification reported through `SyncError::PartialSync`. Empty exchanges still verify present-but-Unverified
+history. Offline callers can explicitly verify dependencies first, then retry
+the dependent database.
 
 ### Store-parent frontiers
 

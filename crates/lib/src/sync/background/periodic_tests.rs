@@ -401,3 +401,112 @@ async fn verified_sync_queue_and_retry_reject_nonverified_payloads_at_actual_sen
     recipient.engine.stop_server(None).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn periodic_round_settles_chained_and_present_unverified_dependencies() -> Result<()> {
+    use crate::{
+        auth::{
+            DelegatedTreeRef, DelegationStep, KeyHint, PermissionBounds, SigKey, TreeReference,
+            crypto::PrivateKey,
+        },
+        backend::VerificationStatus,
+        database::DatabaseKey,
+    };
+    let mut source = LocalPeer::new().await?;
+    let parent = source.shared_tree().await?;
+    let leaf_key = PrivateKey::generate();
+    let leaf = Database::create(&source.instance, leaf_key.clone(), Doc::new()).await?;
+    let middle = Database::create(&source.instance, PrivateKey::generate(), Doc::new()).await?;
+    let leaf_step = DelegationStep {
+        tree: leaf.root_id().clone(),
+        tips: leaf.snapshot().await?.into_tips(),
+    };
+    let tx = middle.new_transaction().await?;
+    tx.get_settings()?
+        .add_delegated_tree(DelegatedTreeRef {
+            permission_bounds: PermissionBounds {
+                max: Permission::Write(0),
+                min: None,
+            },
+            tree: TreeReference {
+                root: leaf_step.tree.clone(),
+                tips: leaf_step.tips.clone(),
+            },
+        })
+        .await?;
+    tx.commit().await?;
+    let via_leaf = middle.clone().with_key(DatabaseKey::with_identity(
+        leaf_key.clone(),
+        SigKey::Delegation {
+            path: vec![leaf_step.clone()],
+            hint: KeyHint::from_pubkey(&leaf_key.public_key()),
+        },
+    ));
+    let middle_write = write(&via_leaf, "nested").await?;
+    let middle_step = DelegationStep {
+        tree: middle.root_id().clone(),
+        tips: middle.snapshot().await?.into_tips(),
+    };
+    let tx = parent.new_transaction().await?;
+    tx.get_settings()?
+        .add_delegated_tree(DelegatedTreeRef {
+            permission_bounds: PermissionBounds {
+                max: Permission::Write(0),
+                min: None,
+            },
+            tree: TreeReference {
+                root: middle_step.tree.clone(),
+                tips: middle_step.tips.clone(),
+            },
+        })
+        .await?;
+    tx.commit().await?;
+    let via_middle = parent.clone().with_key(DatabaseKey::with_identity(
+        leaf_key.clone(),
+        SigKey::Delegation {
+            path: vec![middle_step, leaf_step],
+            hint: KeyHint::from_pubkey(&leaf_key.public_key()),
+        },
+    ));
+    let parent_write = write(&via_middle, "parent").await?;
+    source.engine.start_server(None).await?;
+    for preload in [false, true] {
+        let recipient = LocalPeer::new().await?;
+        let backend = recipient.instance.require_local_engine()?;
+        if preload {
+            for tree in [&leaf, &middle] {
+                for entry in source
+                    .instance
+                    .require_local_engine()?
+                    .get_tree(tree.root_id())
+                    .await?
+                {
+                    let id = entry.id();
+                    backend.put(entry).await?;
+                    assert_eq!(
+                        backend.get_verification_status(&id).await?,
+                        VerificationStatus::Unverified
+                    );
+                }
+            }
+        }
+        recipient.follow(&source, &[&parent]).await?;
+        recipient.engine.periodic_sync_all_peers().await;
+        for id in [&middle_write, &parent_write] {
+            assert_eq!(
+                backend.get_verification_status(id).await?,
+                VerificationStatus::Verified,
+                "periodic sync must promote dependencies before parents without a viewer retry"
+            );
+        }
+        assert_eq!(
+            recipient
+                .sync
+                .database_dependencies(middle.root_id())
+                .await?,
+            vec![leaf.root_id().clone()]
+        );
+    }
+    source.engine.stop_server(None).await?;
+    Ok(())
+}

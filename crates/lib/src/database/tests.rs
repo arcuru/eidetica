@@ -466,11 +466,20 @@ async fn test_remote_ingest_missing_delegated_root_stays_retryable() {
     .unwrap();
 
     let target_db = ingest_target_fixture(&receiver, &fixture).await;
-    assert_retryable_and_invisible(&receiver, &target_db, &fixture).await;
+    let report = target_db.verify().await.unwrap();
     let missing = Snapshot::from(vec![
         fixture.delegated_root.clone(),
         fixture.delegated_entries.last().unwrap().id(),
     ]);
+    assert_eq!(
+        report.dependencies,
+        vec![VerificationDependency {
+            database_id: fixture.delegated_root.clone(),
+            missing: missing.clone().into_tips(),
+        }],
+        "verification must expose every directly known missing proof entry"
+    );
+    assert_retryable_and_invisible(&receiver, &target_db, &fixture).await;
     assert_delegated_dependency(
         &delegated_dependency_error(&receiver, &fixture).await,
         &fixture.delegated_root,

@@ -223,11 +223,12 @@ impl Sync {
             // Held/unreadable acquisition remains fail-closed. Empty tips protect
             // confidentiality; they do not settle native competing grant/revoke rules.
             if !instance.backend().snapshot(&database_id).await?.is_empty()
-                && !Database::can_access(
+                && !request_satisfied(
                     &instance,
                     &database_id,
                     &requesting_key.public_key(),
                     &Permission::Read,
+                    false,
                 )
                 .await?
             {
@@ -268,7 +269,10 @@ impl Sync {
                         requested_permission: Some(requested_permission),
                         metadata,
                         auth: Some(auth),
+                        dependency_path: vec![],
+                        bounds: None,
                     },
+                    Some(requesting_key),
                 )
                 .await;
             operation.tree_result(&result);
@@ -354,7 +358,14 @@ impl Sync {
             let permission = request.requested_permission.ok_or_else(|| SyncError::SyncProtocolError(
                     "bootstrap request must name a permission".to_string(),
                 ))?;
-            auth.verify_access(peer_pubkey, &request.tree_id, &request.our_tips, Some(permission))
+            auth.verify_request(
+                peer_pubkey,
+                &request.tree_id,
+                &request.our_tips,
+                &request.dependency_path,
+                request.bounds.as_ref(),
+                Some(permission),
+            )
                 .map_err(|_| {
                     SyncError::AuthenticationFailed(
                         "request proof does not cover this peer, database, tip set or membership intent".to_string(),
@@ -373,7 +384,7 @@ impl Sync {
             request.peer_pubkey = self.get_device_pubkey().ok();
             self.add_peer_address(peer_pubkey, address.clone()).await?;
             let result = self
-                .exchange_tree_request_at(address, peer_pubkey, request)
+                .exchange_tree_request_at(address, peer_pubkey, request, None)
                 .await;
             operation.tree_result(&result);
             result
@@ -698,13 +709,37 @@ pub(crate) async fn request_satisfied(
     permission: &Permission,
     require_direct_key: bool,
 ) -> Result<bool> {
-    if !require_direct_key {
-        return Database::can_access(instance, tree, key, permission).await;
-    }
-    let auth = Database::open(instance, tree)
-        .await?
-        .live_auth_settings()
+    let snapshot = instance
+        .require_local_engine()?
+        .verified_snapshot(tree)
         .await?;
+    let auth = crate::database::fold_settings_entries(
+        &super::history::verified_entries(instance, tree, &snapshot).await?,
+    )?;
+    request_satisfied_at(
+        instance,
+        tree,
+        &snapshot,
+        &auth,
+        key,
+        permission,
+        require_direct_key,
+    )
+    .await
+}
+
+pub(super) async fn request_satisfied_at(
+    instance: &crate::Instance,
+    tree: &ID,
+    snapshot: &Snapshot,
+    auth: &crate::auth::AuthSettings,
+    key: &PublicKey,
+    permission: &Permission,
+    require_direct_key: bool,
+) -> Result<bool> {
+    if !require_direct_key {
+        return super::history::grants_at(instance, tree, snapshot, auth, key, *permission).await;
+    }
     Ok(auth
         .get_key_by_pubkey(key)
         .is_ok_and(|grant| grant.is_active() && grant.permissions() >= permission))

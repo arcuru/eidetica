@@ -182,13 +182,16 @@ impl TestApp {
         }
     }
 
-    async fn wait_combined(&self, expected: Option<(bool, Option<u64>)>) {
+    async fn wait_combined(&self, expected: Option<(bool, bool, Option<u64>)>) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let actual = self
-                    .combined()
-                    .await
-                    .map(|settings| (settings.sync_on_commit, settings.interval_seconds));
+                let actual = self.combined().await.map(|settings| {
+                    (
+                        settings.sync_enabled,
+                        settings.sync_on_commit,
+                        settings.interval_seconds,
+                    )
+                });
                 if actual == expected {
                     break;
                 }
@@ -306,19 +309,17 @@ async fn sync_preferences_http_roundtrip_preserves_state_and_reconciles() {
             account_before
         );
         assert_form(&app.reload().await, enabled, on_commit, &interval_text);
-        app.wait_combined(if enabled {
-            Some((on_commit, interval))
-        } else {
-            None
-        })
-        .await;
+        // An explicitly disabled direct policy must remain present so that
+        // inherited delegated serving cannot silently enable this database.
+        app.wait_combined(Some((enabled, on_commit, interval)))
+            .await;
     }
     // The same preference-only operation also uses the scoped native service path.
     app.user
         .set_sync_preferences(&id, true, true, Some(23))
         .await
         .unwrap();
-    app.wait_combined(Some((true, Some(23)))).await;
+    app.wait_combined(Some((true, true, Some(23)))).await;
     let snapshot = app.account().await.snapshot().await.unwrap();
     app.post(&app.values("true", "true", "23"))
         .await
@@ -378,12 +379,12 @@ async fn sync_preferences_http_accounts_are_independent() {
         bob.database(app.database.root_id()).await.unwrap(),
         bob_before
     );
-    app.wait_combined(Some((true, Some(11)))).await;
+    app.wait_combined(Some((true, true, Some(11)))).await;
     assert_eq!(
         app.post(&app.values("false", "false", "")).await.status(),
         StatusCode::SEE_OTHER
     );
-    app.wait_combined(Some((true, Some(11)))).await; // Alice's disable is not a global stop.
+    app.wait_combined(Some((true, true, Some(11)))).await; // Alice's disable is not a global stop.
     let cookie = login(&app.http, &app.origin, "bob").await;
     let html = app
         .http
