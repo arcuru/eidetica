@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
-use eidetica::Snapshot;
-use eidetica::entry::{Entry, ID};
+use eidetica::{
+    Error, Snapshot,
+    backend::BackendError,
+    entry::{Entry, ID},
+};
 
 use super::helpers::test_backend;
 
@@ -159,18 +162,17 @@ async fn test_backend_store_at() {
     );
 
     // --- Test with non-existent tip ---
-    let subtree_bad_tip = backend
+    let missing = ID::from_bytes("bad_tip_id");
+    let err = backend
         .store_at(
             &root_entry_id,
             subtree_name,
-            &Snapshot::from([ID::from_bytes("bad_tip_id")]),
+            &Snapshot::from([e2a_id.clone(), missing.clone()]),
         )
         .await
-        .expect("Failed to get subtree with non-existent tip");
-    assert!(
-        subtree_bad_tip.is_empty(),
-        "Getting subtree from non-existent tip should return empty list"
-    );
+        .expect_err("an unknown tip must not be silently dropped");
+    assert!(matches!(err, Error::Backend(error)
+        if matches!(error.as_ref(), BackendError::EntryNotFound { id } if id == &missing)));
 
     // --- Test with non-existent tree root ---
     // When given a valid tip but an invalid root (tree_id doesn't match),

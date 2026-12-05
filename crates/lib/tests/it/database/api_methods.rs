@@ -4,12 +4,12 @@
 //! authentication, validation, and error handling.
 
 use eidetica::{
-    Database, Instance, Snapshot,
+    Database, Error, Instance, NewAccount, Snapshot,
     auth::{
         crypto::generate_keypair,
         types::{AuthKey, KeyStatus, Permission, SigKey},
     },
-    backend::{VerificationStatus, database::InMemory},
+    backend::{BackendError, VerificationStatus, database::InMemory},
     crdt::Doc,
     entry::ID,
     store::DocStore,
@@ -598,6 +598,85 @@ async fn test_verified_frontier_prefix_cut_and_allow_unverified() {
     // The setting is per-handle and composes with the original handle being
     // unchanged.
     assert_eq!(tree.snapshot().await.unwrap().into_tips(), vec![a]);
+}
+
+#[tokio::test]
+async fn test_store_read_retries_missing_ancestor_single_tip() -> eidetica::Result<()> {
+    check_store_read_retries_missing_ancestor(false).await
+}
+
+#[tokio::test]
+async fn test_store_read_retries_missing_ancestor_fork() -> eidetica::Result<()> {
+    check_store_read_retries_missing_ancestor(true).await
+}
+
+/// A raw cut can contain a child whose Store parent has not arrived yet.
+async fn check_store_read_retries_missing_ancestor(forked: bool) -> eidetica::Result<()> {
+    let (_author, tree, _) = setup_tree_with_user_key_local().await;
+    let root = tree.root_id();
+    let base = add_data_to_subtree(&tree, "data", &[("base", "present")]).await;
+    let parent = add_data_to_subtree(&tree, "data", &[("parent", "arrived")]).await;
+    let side = create_branch_from_entry(&tree, &base, "data", &[("side", "present")]).await;
+    let child = add_data_to_subtree(&tree, "data", &[("child", "arrived")]).await;
+
+    let (replica, _) =
+        Instance::create_backend(test_backend().await, NewAccount::passwordless("admin")).await?;
+    let backend = replica.backend();
+    for id in [root, &base, &side, &child] {
+        backend.put(tree.get_entry(id).await?).await?;
+    }
+    if forked {
+        let sibling =
+            create_branch_from_entry(&tree, &base, "data", &[("sibling", "arrived")]).await;
+        // Join the tree without consuming either tip of the Store under test.
+        let join = add_data_to_subtree(&tree, "other", &[("join", "present")]).await;
+        for id in [sibling, join] {
+            backend.put(tree.get_entry(id).await?).await?;
+        }
+    }
+
+    let db = Database::open(&replica, root).await?;
+    let cut = backend.snapshot(root).await?;
+    assert_eq!(cut.len(), 1);
+    let store_cut = backend.store_snapshot_at(root, "data", &cut).await?;
+    assert_eq!(store_cut.len(), if forked { 2 } else { 1 });
+    assert!(store_cut.tips().contains(&child));
+    let tx = db.new_transaction_at(&cut).await?;
+    let store = tx.get_store::<DocStore>("data").await?;
+    let err = store
+        .get_all()
+        .await
+        .expect_err("incomplete history was folded");
+    assert!(
+        matches!(&err, Error::Backend(error)
+            if matches!(error.as_ref(), BackendError::EntryNotFound { id } if id == &parent)),
+        "expected the missing parent, got {err:?}"
+    );
+
+    backend.put(tree.get_entry(&parent).await?).await?;
+    assert_eq!(backend.snapshot(root).await?, cut);
+    assert_eq!(
+        backend.store_snapshot_at(root, "data", &cut).await?,
+        store_cut
+    );
+
+    // No cache clear or new transaction: the same cut must now fold the new parent.
+    let state = store.get_all().await?;
+    assert_eq!(state.get("base").and_then(|v| v.as_text()), Some("present"));
+    assert_eq!(
+        state.get("parent").and_then(|v| v.as_text()),
+        Some("arrived")
+    );
+    assert_eq!(
+        state.get("child").and_then(|v| v.as_text()),
+        Some("arrived")
+    );
+    assert_eq!(state.get("side").and_then(|v| v.as_text()), Some("present"));
+    assert_eq!(
+        state.get("sibling").and_then(|v| v.as_text()),
+        forked.then_some("arrived")
+    );
+    Ok(())
 }
 
 /// Verification is prefix-closed: it must be impossible for an entry to be

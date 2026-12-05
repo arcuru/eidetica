@@ -114,8 +114,27 @@ async fn test_store_tips_out_of_order_arrival() {
         .into_tips();
     assert!(tips.contains(&id_c), "C should be a store tip");
 
+    // Tips can be listed before their ancestry can be read.
+    let err = backend
+        .get_path_from_to(&id_a, store_name, Some(&id_a), std::slice::from_ref(&id_c))
+        .await
+        .expect_err("the path must not skip the missing parent");
+    assert!(err.is_not_found());
+    let err = backend
+        .find_merge_base(&id_a, store_name, &[id_a.clone(), id_c.clone()])
+        .await
+        .expect_err("the incomplete history must not look disjoint");
+    assert!(err.is_not_found());
+
     // Now store B
     backend.put(entry_b).await.unwrap();
+    assert_eq!(
+        backend
+            .find_merge_base(&id_a, store_name, &[id_a.clone(), id_c.clone()])
+            .await
+            .unwrap(),
+        Some(id_a.clone())
+    );
 
     // After storing B, only C should be a store tip
     let tips = backend
