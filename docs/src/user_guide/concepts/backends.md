@@ -46,7 +46,7 @@ SQLite uses a cooperative advisory lock on a stable `.eidetica-owner` sidecar ne
 
 PostgreSQL stores an ownership token in the active schema: every pooled session holds a shared namespace lock and validates that token, while takeover requires the exclusive namespace lock. A surviving old session therefore blocks takeover, and a stale pool cannot reconnect after ownership changes. The operating system or database server releases the locks when their sessions exit or crash. Dropping a PostgreSQL backend closes its sessions without waiting for the server, so an immediate reopen of the same namespace can still briefly fail with `BackendError::StorageAlreadyOwned`.
 
-Both SQL backends use an internal integer schema counter, independent of releases and the InMemory file counter. Mainline schema `0` migrates directly to current `5`; current opens reuse both persisted frontiers and local-account records. The experimental `1` prefix format is unsupported. See the [migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
+Both SQL backends use an internal integer schema counter, independent of releases and the InMemory file counter. Mainline schema `0` migrates directly to current `6`; current opens reuse persisted frontiers and local-account records. The v6 upgrade rebuilds the raw main and Store tips once without changing verification decisions. The experimental `1` prefix format is unsupported. See the [migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
 Both SQL backends reject a stored schema version newer than the supported version before creating schema tables or indexes or running migrations.
 Refusal leaves the version marker, Entries, instance metadata and Store-state records unchanged.
 The error names both versions.
@@ -136,10 +136,10 @@ Online `clear_derived_store_state` instead preserves a generation for live reade
 its byte limit is live payload, not a physical filesystem quota. WAL/NORMAL
 synchronous defaults are unchanged for both files.
 
-The history file uses schema **5**, including `local_accounts` and the non-Failed
-frontier. The v4 upgrade preserves local records and trust decisions; SQLite discards
+The history file uses schema **6**, including `local_accounts` and the non-Failed
+frontier. Upgrading to v6 preserves local records and trust decisions; SQLite discards
 legacy single-file Derived rows on open while retaining Authoritative records.
-No extra H schema bump is required. The unreleased `history_identity` H layout
+Cache separation does not require another history revision. The unreleased `history_identity` H layout
 and `cache_binding` C format from an earlier candidate are unsupported and refused,
 not silently converted. Preserve those files and use their matching candidate
 binary for recovery; this is not approval to migrate live candidate data.

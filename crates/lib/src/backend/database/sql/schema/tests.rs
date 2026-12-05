@@ -1406,6 +1406,126 @@ async fn local_accounts_v4_missing_native_table_is_not_recreated_as_empty() {
 }
 
 #[tokio::test]
+async fn raw_tips_only_consider_children_in_the_owning_tree() {
+    use crate::Snapshot;
+
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    let root = Entry::root_builder()
+        .set_subtree_data("data", b"one tree".to_vec())
+        .build()
+        .unwrap();
+    let other = Entry::root_builder()
+        .set_subtree_data("data", b"another tree".to_vec())
+        .build()
+        .unwrap();
+    let id = root.id();
+    let pending = Entry::builder(other.id())
+        .add_parent(id.clone())
+        .add_subtree_parent("data", id.clone())
+        .build()
+        .unwrap();
+
+    // Raw storage can hold unresolved out-of-order edges. A child belonging
+    // to a different tree must not change either frontier when its parent arrives.
+    backend.put(other).await.unwrap();
+    backend.put(pending).await.unwrap();
+    backend.put(root).await.unwrap();
+    let expected = Snapshot::from([id.clone()]);
+    assert_eq!(
+        (
+            backend.snapshot(&id).await.unwrap(),
+            backend.store_snapshot(&id, "data").await.unwrap()
+        ),
+        (expected.clone(), expected),
+    );
+
+    // Conversely, an out-of-order child from the same tree consumes its parent.
+    let parent = Entry::builder(id.clone())
+        .add_parent(id.clone())
+        .add_subtree_parent("data", id.clone())
+        .build()
+        .unwrap();
+    let child = Entry::builder(id.clone())
+        .add_parent(parent.id())
+        .add_subtree_parent("data", parent.id())
+        .build()
+        .unwrap();
+    let expected = Snapshot::from([child.id()]);
+    backend.put(child).await.unwrap();
+    backend.put(parent).await.unwrap();
+    assert_eq!(backend.snapshot(&id).await.unwrap(), expected);
+    assert_eq!(backend.store_snapshot(&id, "data").await.unwrap(), expected);
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_v5_rebuilds_raw_tips_without_changing_trust_or_content() {
+    use crate::{ID, Snapshot, backend::VerificationStatus};
+
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    let before = db.content().await;
+    let (tip, tree, _) = before.tips.iter().find(|row| row.2.is_empty()).unwrap();
+    let tree = ID::parse(tree).unwrap();
+    let tip = ID::parse(tip).unwrap();
+    for verified in [&tree, &tip] {
+        backend
+            .update_verification_status(verified, VerificationStatus::Verified)
+            .await
+            .unwrap();
+    }
+    let other = Entry::root_builder()
+        .set_subtree_data("data", b"independent tree")
+        .build()
+        .unwrap();
+    let pending = Entry::builder(other.id())
+        .add_parent(tip.clone())
+        .add_subtree_parent("data", tip.clone())
+        .build()
+        .unwrap();
+    backend.put(other).await.unwrap();
+    backend.put(pending).await.unwrap();
+    let before = db.content().await;
+    let frontier = Snapshot::from([tip]);
+    assert_eq!(backend.verified_snapshot(&tree).await.unwrap(), frontier);
+    db.close_backend(backend).await;
+
+    // v5 retained exactly this layout but could omit derived raw tips.
+    db.pool
+        .execute("UPDATE schema_version SET version = 5")
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tips WHERE tree_id = $1 AND store_name IN ('', 'data')")
+        .bind(tree.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let backend = db.open().await.unwrap();
+        assert_eq!(backend.snapshot(&tree).await.unwrap(), frontier);
+        assert_eq!(
+            backend
+                .try_verified_store_boundary(&tree, "data")
+                .await
+                .unwrap(),
+            Some((frontier.clone(), frontier.clone()))
+        );
+        assert_eq!(backend.verified_snapshot(&tree).await.unwrap(), frontier);
+        assert_eq!(db.content().await, before);
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+        db.close_backend(backend).await;
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn non_failed_v4_migration_and_current_reopen_preserve_accounts_and_trust() {
     use crate::{backend::VerificationStatus, snapshot::Snapshot};
     let Some(db) = TestDatabase::new().await else {
@@ -1459,7 +1579,7 @@ async fn non_failed_v4_migration_and_current_reopen_preserve_accounts_and_trust(
             .await
             .unwrap();
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(5,)]);
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
     assert_eq!(
         backend.local_account_record("app").await.unwrap().unwrap(),
         b"encrypted"

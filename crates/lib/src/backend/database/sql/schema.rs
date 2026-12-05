@@ -3,11 +3,10 @@
 //! This module contains the database schema used by SQL backends.
 //! The schema is designed to be portable between SQLite and Postgres.
 //!
-//! Mainline v0 migrates directly to v5 in one transaction. v2 adds cache
-//! accounting, v3 adds empty local account storage, and v4 reconstructs only
-//! the non-Failed frontier. Version 1 was an unsupported prefix-tracking
-//! candidate and is refused before schema writes. Ordinary v5 opens do not
-//! reconstruct history.
+//! Mainline v0 migrates directly to v6 in one transaction. v6 rebuilds raw
+//! tips from the existing tree and Store edges without changing trust labels.
+//! Version 1 was an unsupported prefix-tracking candidate and is refused
+//! before schema writes. Ordinary v6 opens do not reconstruct tips.
 
 use crate::Result;
 use crate::backend::errors::BackendError;
@@ -20,7 +19,7 @@ mod tests;
 /// Internal SQL format revision counter, independent of release versions and
 /// the InMemory persistence counter. Increment for changes requiring migration,
 /// with an explicit forward path from each supported stored format.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub(super) const CREATE_STORE_STATE_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS store_state_namespaces (
@@ -293,6 +292,9 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     }
     if matches!(row, Some((0 | 2 | 3 | 4,))) {
         super::non_failed::rebuild_all_in_tx(&mut tx).await?;
+    }
+    if matches!(row, Some((0 | 2 | 3 | 4 | 5,))) {
+        rebuild_raw_tips(&mut tx).await?;
         sqlx::query("UPDATE schema_version SET version = $1")
             .bind(SCHEMA_VERSION)
             .execute(&mut *tx)
@@ -308,6 +310,33 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     tx.commit()
         .await
         .sql_context("Failed to commit schema initialization")
+}
+
+/// Rebuild once under exclusive backend ownership. Older writers could omit
+/// tips on out-of-order insertion; reading only their retained rows cannot
+/// distinguish a complete frontier from one missing a Settings branch.
+async fn rebuild_raw_tips(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<()> {
+    sqlx::query("DELETE FROM tips")
+        .execute(&mut **tx)
+        .await
+        .sql_context("Failed to clear raw tips")?;
+    sqlx::query(
+        "INSERT INTO tips (tree_id, entry_id, store_name)
+         SELECT e.tree_id, e.id, '' FROM entries e
+         WHERE NOT EXISTS (
+             SELECT 1 FROM tree_parents p JOIN entries child ON child.id = p.child_id
+             WHERE p.parent_id = e.id AND child.tree_id = e.tree_id)
+         UNION ALL
+         SELECT s.tree_id, s.entry_id, s.store_name FROM subtrees s
+         WHERE NOT EXISTS (
+             SELECT 1 FROM store_parents p JOIN entries child ON child.id = p.child_id
+             WHERE p.parent_id = s.entry_id AND p.store_name = s.store_name
+               AND child.tree_id = s.tree_id)",
+    )
+    .execute(&mut **tx)
+    .await
+    .sql_context("Failed to rebuild raw tips")?;
+    Ok(())
 }
 
 fn malformed(reason: &str) -> crate::Error {

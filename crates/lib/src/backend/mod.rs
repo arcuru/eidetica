@@ -724,9 +724,25 @@ pub trait BackendImpl: Send + Sync + Any {
     /// Return `None` if unavailable; never reconstruct either frontier here.
     async fn try_verified_store_snapshot(
         &self,
+        tree: &ID,
+        store: &str,
+    ) -> Result<Option<Snapshot>> {
+        Ok(self
+            .try_verified_store_boundary(tree, store)
+            .await?
+            .map(|(_, tips)| tips))
+    }
+
+    /// Like [`Self::try_verified_store_snapshot`], but retain the paired main
+    /// frontier so a caller can bind multiple Store reads to the same cut.
+    /// Requires complete tree-scoped raw main and Store tips, ancestor-closed
+    /// verification evidence, and a single view of those indices. If the
+    /// backend cannot establish completeness, return `None`. No history fallback.
+    async fn try_verified_store_boundary(
+        &self,
         _tree: &ID,
         _store: &str,
-    ) -> Result<Option<Snapshot>> {
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
         Ok(None)
     }
 

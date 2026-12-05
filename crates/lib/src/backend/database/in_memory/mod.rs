@@ -128,6 +128,8 @@ pub struct InMemory {
     store_state_scan_reads: AtomicUsize,
     #[cfg(feature = "testing")]
     store_history_reads: AtomicUsize,
+    #[cfg(test)]
+    read_trace: Mutex<Option<Vec<ReadEvent>>>,
     /// Bounds for the derived Store-state materialization cache (one policy
     /// surface; see [`DerivedCachePolicy`]).
     derived_cache_policy: RwLock<DerivedCachePolicy>,
@@ -135,6 +137,38 @@ pub struct InMemory {
     /// while holding it (publish/eviction take it under the `inner` write
     /// lock; record reads may take it under the `inner` read lock).
     cache_recency: Mutex<RecencyState>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadEvent {
+    Entry(ID),
+    Status(ID),
+    Indexed(String),
+    General(&'static str),
+}
+
+#[cfg(test)]
+impl InMemory {
+    pub(crate) fn start_read_trace(&self) {
+        assert!(
+            self.read_trace
+                .lock()
+                .unwrap()
+                .replace(Vec::new())
+                .is_none()
+        );
+    }
+
+    pub(crate) fn take_read_trace(&self) -> Vec<ReadEvent> {
+        self.read_trace.lock().unwrap().take().unwrap()
+    }
+
+    fn record_read(&self, event: ReadEvent) {
+        if let Some(trace) = self.read_trace.lock().unwrap().as_mut() {
+            trace.push(event);
+        }
+    }
 }
 
 impl InMemory {
@@ -216,6 +250,8 @@ impl InMemory {
             store_state_scan_reads: AtomicUsize::new(0),
             #[cfg(feature = "testing")]
             store_history_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            read_trace: Mutex::new(None),
             derived_cache_policy: RwLock::new(policy),
             cache_recency: Mutex::new(RecencyState::default()),
         }
@@ -810,6 +846,8 @@ impl BackendImpl for InMemory {
     /// A `Result` containing the `Entry` if found, or a `DatabaseError::EntryNotFound` otherwise.
     /// Returns an owned copy to support concurrent access with internal synchronization.
     async fn get(&self, id: &ID) -> Result<Entry> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::Entry(id.clone()));
         let inner = self.inner.read().unwrap();
         storage::get(&inner, id)
     }
@@ -822,6 +860,8 @@ impl BackendImpl for InMemory {
     /// # Returns
     /// A `Result` containing the `VerificationStatus` if the entry exists, or a `DatabaseError::VerificationStatusNotFound` otherwise.
     async fn get_verification_status(&self, id: &ID) -> Result<VerificationStatus> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::Status(id.clone()));
         let inner = self.inner.read().unwrap();
         inner
             .verification_status
@@ -853,6 +893,8 @@ impl BackendImpl for InMemory {
         id: &ID,
         verification_status: VerificationStatus,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("update_verification_status"));
         let mut inner = self.inner.write().unwrap();
         storage::update_verification_status(&mut inner, id, verification_status)
     }
@@ -882,6 +924,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn snapshot(&self, tree: &ID) -> Result<Snapshot> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("snapshot"));
         // Fast path: check cache with read lock
         {
             let inner = self.inner.read().unwrap();
@@ -895,6 +939,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn non_failed_snapshot(&self, tree: &ID) -> Result<Snapshot> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("non_failed_snapshot"));
         let inner = self.inner.read().unwrap();
         Ok(inner
             .non_failed
@@ -904,6 +950,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("verified_snapshot"));
         let inner = self.inner.read().unwrap();
         Ok(storage::verified_snapshot(&inner, tree))
     }
@@ -914,6 +962,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn store_snapshot(&self, tree: &ID, subtree: &str) -> Result<Snapshot> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("store_snapshot"));
         // Fast path: check cache with read lock
         {
             let inner = self.inner.read().unwrap();
@@ -934,16 +984,20 @@ impl BackendImpl for InMemory {
         subtree: &str,
         main_snapshot: &Snapshot,
     ) -> Result<Snapshot> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("store_snapshot_at"));
         let mut inner = self.inner.write().unwrap();
         traversal::store_snapshot_at(&mut inner, tree, subtree, main_snapshot.tips())
             .map(Snapshot::new)
     }
 
-    async fn try_verified_store_snapshot(
+    async fn try_verified_store_boundary(
         &self,
         tree: &ID,
         store: &str,
-    ) -> Result<Option<Snapshot>> {
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::Indexed(store.to_owned()));
         let inner = self.inner.read().unwrap();
         let Some((raw, verified)) = inner.tips.get(tree).zip(inner.verified.get(tree)) else {
             return Ok(None);
@@ -955,7 +1009,12 @@ impl BackendImpl for InMemory {
             .subtree_tips
             .get(store)
             .filter(|tips| !tips.is_empty())
-            .map(|tips| Snapshot::new(tips.iter().cloned().collect())))
+            .map(|tips| {
+                (
+                    Snapshot::new(verified.frontier.iter().cloned().collect()),
+                    Snapshot::new(tips.iter().cloned().collect()),
+                )
+            }))
     }
 
     /// Retrieves the IDs of all top-level root entries stored in the database.
@@ -993,21 +1052,29 @@ impl BackendImpl for InMemory {
     }
 
     async fn get_tree(&self, tree: &ID) -> Result<Vec<Entry>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("get_tree"));
         let inner = self.inner.read().unwrap();
         storage::get_tree(&inner, tree)
     }
 
     async fn get_store(&self, tree: &ID, subtree: &str) -> Result<Vec<Entry>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("get_store"));
         let inner = self.inner.read().unwrap();
         storage::get_store(&inner, tree, subtree)
     }
 
     async fn get_tree_from_tips(&self, tree: &ID, tips: &[ID]) -> Result<Vec<Entry>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("get_tree_from_tips"));
         let inner = self.inner.read().unwrap();
         storage::get_tree_from_tips(&inner, tree, tips)
     }
 
     async fn store_at(&self, tree: &ID, subtree: &str, snapshot: &Snapshot) -> Result<Vec<Entry>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("store_at"));
         #[cfg(feature = "testing")]
         self.store_history_reads.fetch_add(1, Ordering::Relaxed);
         let inner = self.inner.read().unwrap();

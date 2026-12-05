@@ -321,11 +321,12 @@ file or treats corrupt JSON as an empty instance.
 #### Storage compatibility and older candidate data
 
 SQL schema and InMemory persistence versions are independent internal integer
-format counters, not release versions or stability levels. SQL currently uses `5`
-and InMemory uses `4`. Mainline SQL `0` migrates directly to `5`; unversioned or
+format counters, not release versions or stability levels. SQL currently uses `6`
+and InMemory uses `4`. Mainline SQL `0` migrates directly to `6`; unversioned or
 explicit `_v: 0` InMemory files reconstruct retained state on load and write `4`
-on next save. SQL `4` and JSON `3` mainline upgrades preserve account records and
-trust state, reconstructing only the non-Failed frontier (and InMemory child counts).
+on next save. SQL `4` reconstructs the non-Failed frontier on upgrade, and the
+v6 upgrade rebuilds raw main and Store tips once. JSON `3` reconstructs only the
+non-Failed frontier and child counts. These upgrades preserve account records and trust state.
 The v0 upgrade reuses conservative repair, not cryptographic re-verification.
 SQL schema, version and any label/tip changes commit together. Clean current-format opens load
 persisted tips without a history scan. See the canonical
