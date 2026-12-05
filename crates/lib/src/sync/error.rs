@@ -64,6 +64,17 @@ pub enum SyncError {
         actual: String,
     },
 
+    /// Acquisition retained data and verification progress, but did not settle
+    /// every scope. Original errors distinguish refusals/unavailability from
+    /// operational failures; reports retain pending and proven-invalid counts.
+    #[error("Sync made partial progress; see verification reports and dependency failures")]
+    PartialSync {
+        /// Per-database verification results from this attempt.
+        reports: Vec<(ID, crate::database::VerifyReport)>,
+        /// Original unresolved acquisition errors, with their database roots.
+        failures: Vec<(ID, crate::Error)>,
+    },
+
     /// Network communication error.
     #[error("Network error: {0}")]
     Network(String),

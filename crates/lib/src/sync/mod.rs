@@ -107,6 +107,7 @@ pub mod background;
 pub mod error;
 pub mod handler;
 mod handler_tree_ops;
+mod history;
 pub mod peer_manager;
 pub mod peer_types;
 pub mod protocol;
@@ -119,6 +120,7 @@ mod account;
 mod account_sync_manager;
 mod bootstrap;
 mod bootstrap_request_manager;
+mod dependencies;
 #[cfg(any(test, feature = "testing"))]
 mod dial_testing;
 #[cfg(test)]
@@ -155,6 +157,10 @@ const TRANSPORTS_SUBTREE: &str = "transports";
 
 /// Private constant for the transport state store name (persisted identity/state per transport instance)
 const TRANSPORT_STATE_STORE: &str = "transport_state";
+
+/// Maximum delegated-database dependency depth followed by one sync operation.
+/// This mirrors authentication's delegation-path limit.
+const MAX_DEPENDENCY_DEPTH: usize = 10;
 
 /// Authentication parameters for sync operations.
 #[derive(Debug, Clone)]

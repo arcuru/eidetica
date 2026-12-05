@@ -1608,7 +1608,7 @@ impl Instance {
     /// A storage failure stops ingestion and is returned to the caller. Entries
     /// already stored remain available to a later retry and are published to
     /// opt-in watches; this is not rollback.
-    /// Returns the number of supplied entries successfully persisted.
+    /// Returns the verification report for the resulting Unverified region.
     ///
     /// Serialized per-tree against [`Self::put_entry`] and other concurrent
     /// `put_remote_entries` calls so selection is ordered with mutations.
@@ -1625,7 +1625,7 @@ impl Instance {
         &self,
         tree_id: &ID,
         entries: Vec<Entry>,
-    ) -> Result<usize> {
+    ) -> Result<crate::database::VerifyReport> {
         // Validate the entire envelope before the first write. The backend files
         // entries under their own root, not under this caller-supplied tree.
         for entry in &entries {
@@ -1638,12 +1638,12 @@ impl Instance {
             }
         }
         if entries.is_empty() {
-            return Ok(0);
+            return Ok(crate::database::VerifyReport::default());
         }
 
         // Store the batch under the tree lock; release before calling
         // `verify`, which acquires its own lock for verification and publication.
-        let stored_count = {
+        {
             let guard = self.tree_lock(tree_id).lock_owned().await;
             let mut count = 0;
             let mut ingestion = Ok(());
@@ -1662,7 +1662,6 @@ impl Instance {
             };
             // Report the storage error even if publication also failed.
             ingestion.and(publication)?;
-            count
         };
 
         // Run verify inline. `Database::verify` walks the Unverified
@@ -1670,9 +1669,7 @@ impl Instance {
         // one batched `Verified` event for the promotions. Sync-ingest
         // subscribers see the promotion without needing to schedule
         // their own verify pass.
-        Database::open(self, tree_id).await?.verify().await?;
-
-        Ok(stored_count)
+        Database::open(self, tree_id).await?.verify().await
     }
 
     /// Demote `entry_id` to [`VerificationStatus::Unverified`] and

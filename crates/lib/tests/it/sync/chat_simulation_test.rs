@@ -14,8 +14,8 @@
 //!   single server.
 
 use super::helpers::{
-    enable_sync_for_instance_database, set_global_wildcard_permission, setup_sync_enabled_client,
-    setup_sync_enabled_server, setup_sync_enabled_server_with_auto_approve, start_sync_server,
+    set_global_wildcard_permission, setup_sync_enabled_client, setup_sync_enabled_server,
+    setup_sync_enabled_server_with_auto_approve, start_sync_server,
 };
 use crate::helpers::test_local_instance_with_user_and_key as test_instance_with_user_and_key;
 use eidetica::{
@@ -357,7 +357,12 @@ async fn test_multiple_databases_sync() {
         set_global_wildcard_permission(&database).await.unwrap();
 
         let tree_id = database.root_id().clone();
-        enable_sync_for_instance_database(&server_sync, &tree_id)
+        server_user
+            .track_database(
+                tree_id.clone(),
+                &server_key_id,
+                eidetica::account::SyncSettings::enabled(),
+            )
             .await
             .unwrap();
 

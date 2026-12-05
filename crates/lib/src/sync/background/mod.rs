@@ -1069,6 +1069,27 @@ impl BackgroundSync {
         tree_id: &ID,
         address: &Address,
     ) -> Result<()> {
+        super::dependencies::acquire(
+            &self.instance()?,
+            &self.get_sync_tree().await?,
+            tree_id,
+            None,
+            |tree, path, bounds| async move {
+                self.sync_one_tree_with_peer(peer_id, &tree, address, &path, bounds.as_ref())
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn sync_one_tree_with_peer(
+        &self,
+        peer_id: &PeerId,
+        tree_id: &ID,
+        address: &Address,
+        dependency_path: &[ID],
+        bounds: Option<&super::protocol::SyncBounds>,
+    ) -> Result<crate::database::VerifyReport> {
         async move {
             trace!(peer = %peer_id, tree = %tree_id, "Starting unified tree synchronization");
 
@@ -1086,11 +1107,13 @@ impl BackgroundSync {
             debug!(peer = %peer_id, tree = %tree_id, our_tips = our_tips.len(), "Sending sync tree request");
 
             // Send unified sync request, signed so the peer can authorize the pull
-            let auth = SyncRequestAuth::sign(
+            let auth = SyncRequestAuth::sign_bounded(
                 instance.signing_key()?,
                 peer_id.public_key(),
                 tree_id,
                 &our_tips,
+                dependency_path,
+                bounds,
                 instance.clock().now_millis(),
             );
             let request = SyncRequest::SyncTree(SyncTreeRequest {
@@ -1102,21 +1125,23 @@ impl BackgroundSync {
                 requested_permission: None,
                 metadata: None,
                 auth: Some(auth),
+                dependency_path: dependency_path.to_vec(),
+                bounds: bounds.cloned(),
             });
 
             let response = self.transport_manager.send_request(address, &request).await?;
 
-            match response {
+            let report = match response {
                 SyncResponse::Bootstrap(bootstrap_response) => {
                     info!(peer = %peer_id, tree = %tree_id, entry_count = bootstrap_response.all_entries.len() + 1, "Received bootstrap response");
-                    self.handle_bootstrap_response(bootstrap_response).await?;
+                    self.handle_bootstrap_response(bootstrap_response).await?
                 }
                 SyncResponse::Incremental(incremental_response) => {
                     debug!(peer = %peer_id, tree = %tree_id,
                            their_tips = incremental_response.their_tips.len(),
                            missing_count = incremental_response.missing_entries.len(),
                            "Received incremental sync response");
-                    self.handle_incremental_response(incremental_response).await?;
+                    self.handle_incremental_response(incremental_response).await?
                 }
                 SyncResponse::Error(msg) => {
                     return Err(SyncError::SyncProtocolError(format!("Sync error: {msg}")).into());
@@ -1127,10 +1152,15 @@ impl BackgroundSync {
                         actual: format!("{response:?}"),
                     }.into());
                 }
-            }
+            };
 
+            // Ingest verifies nonempty batches. No-op exchanges must also
+            // discover and settle locally present but Unverified proofs.
+            let mut retry = Database::open(&instance, tree_id).await?.verify().await?;
+            retry.verified += report.verified;
+            retry.failed += report.failed;
             trace!(peer = %peer_id, tree = %tree_id, "Completed unified tree synchronization");
-            Ok(())
+            Ok(retry)
         }
         .instrument(info_span!("sync_tree", peer = %peer_id, tree = %tree_id))
         .await

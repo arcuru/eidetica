@@ -1022,3 +1022,26 @@ async fn test_sqlite_in_memory_url_round_trip() -> Result<(), Error> {
     assert_eq!(alice2.username(), "alice");
     Ok(())
 }
+
+#[tokio::test]
+#[cfg(feature = "sqlite")]
+async fn remote_ingest_propagates_operational_storage_failure() -> Result<()> {
+    use crate::{auth::crypto::PrivateKey, backend::database::Sqlite};
+    let (source, _) = instance_with_admin().await?;
+    let database = Database::create(&source, PrivateKey::generate(), Doc::new()).await?;
+    let entries = source
+        .require_local_engine()?
+        .get_tree(database.root_id())
+        .await?;
+    let backend = Sqlite::in_memory().await?;
+    let pool = backend.pool().clone();
+    let (recipient, _) =
+        Instance::create_backend(Box::new(backend), NewAccount::passwordless("recipient")).await?;
+    pool.close().await;
+    let error = recipient
+        .put_remote_entries(database.root_id(), entries)
+        .await
+        .expect_err("a storage outage must not become a successful empty verification report");
+    assert!(matches!(error, Error::Backend(ref error) if error.is_sql_error()));
+    Ok(())
+}

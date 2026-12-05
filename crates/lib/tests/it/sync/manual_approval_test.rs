@@ -386,6 +386,8 @@ async fn named_bootstrap_request_requires_matching_proof() {
         requested_permission: None,
         metadata: None,
         auth: None,
+        dependency_path: vec![],
+        bounds: None,
     });
     assert_authentication_failure(handler.handle_request(&incomplete, &context).await);
 }
@@ -480,6 +482,8 @@ async fn public_sync_distinguishes_anonymous_reads_from_named_access_requests() 
         requested_permission: None,
         metadata: None,
         auth: None,
+        dependency_path: vec![],
+        bounds: None,
     });
     assert!(matches!(
         handler.handle_request(&anonymous, &context).await,
@@ -1883,6 +1887,7 @@ async fn named_rejection_cannot_be_bypassed_with_nonempty_tips() {
             &instance.id(),
             &tree_id,
             &inner.our_tips,
+            &[],
             eidetica::Clock::now_millis(&eidetica::FixedClock::default()),
         ));
         let response = handler.handle_request(&request, &context).await;

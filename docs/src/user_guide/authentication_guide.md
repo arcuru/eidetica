@@ -383,9 +383,9 @@ Historical entries created by revoked keys remain valid.
 
 ### Removing a key from a delegated identity
 
-1. Call `Identity::revoke_key` with an authorized identity handle. Once a serving replica verifies that commit, the key no longer has **current** Read through that identity. It cannot discover the database or capture a new Snapshot on the strength of that membership alone.
+1. Call `Identity::revoke_key` with an authorized identity handle. Once a replica verifies that commit, live application access through that membership stops there: the key cannot discover the database or capture a new Snapshot on that basis alone. Peer sync uses the delegating database's own Verified cut, so the Identity change alone does not revoke sync access.
 2. In each database that delegates to the identity, use a signer authorized to update its Settings. In a transaction, read the existing delegation, keep its permission bounds, and use `Identity::as_delegation` with those bounds to build the updated reference. Check that the new identity Snapshot includes the revocation and advances the existing pin, then call `SettingsStore::add_delegated_tree` and commit. Syncing the identity alone does not write this commit for the delegating database.
-3. To confirm the cutoff on a replica, check its Verified database Snapshot: the committed delegation must point to identity history that includes the revocation. An explicit read at that cut can no longer use the removed membership. A cut that still pins the grant remains readable, **even if it contains data written after the identity revoked the key**. Advancing the pin does not change those earlier cuts.
+3. To confirm the sync cutoff on a replica, check that the Verified target has recorded Identity history containing the revocation. A cut that still records the old grant remains eligible for a bounded pull, even if it contains writes made after the Identity revoked the key. Advancing the frontier does not change those earlier cuts or authorize disclosure beyond them.
 
 This cutoff is per database and causal, not a timestamp or a guarantee about offline replicas. It does not withdraw an independent grant or erase data already disclosed.
 
@@ -516,6 +516,8 @@ transaction.commit().await?;
 
 Now any key in Alice's personal database can access the project database, with permissions clamped to the specified bounds.
 
+When a peer first receives a project entry signed through this delegation, it may not yet hold Alice's database. Sync fetches the required historical snapshots from the same peer, including nested delegated proofs, before retrying the project entry. These dependency replicas are durable and may be served onward within authenticated snapshot bounds and the project's sync policy. Tracking Alice's database directly later reuses the same local replica and applies the direct tracking settings.
+
 ### Understanding Delegation Paths
 
 **Critical concept**: A delegation path traverses through databases using **two different types of identifiers**:
@@ -618,8 +620,8 @@ complete locally `Verified` dependency history is required.
 Admins may rewind a configured pointer, but that alone does not erase inherited
 floors. Effective removal resets only the direct component, not nested observations.
 See the canonical [causal rules and examples](../design/authentication.md#causal-snapshot-validation).
-If proof is incomplete, [verify dependencies first and retry](cli.md#re-verification-after-reset-or-incomplete-proof);
-automatic dependency acquisition/retry is deferred to [PR #126](https://github.com/arcuru/eidetica/pull/126).
+Sync acquires and locally verifies required dependencies before retrying parents.
+For offline recovery or unavailable peers, [verify dependencies first and retry](cli.md#re-verification-after-reset-or-incomplete-proof).
 
 A delegation path is a sequence of steps that traverses from the delegating database to the signing key:
 

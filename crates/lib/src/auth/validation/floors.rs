@@ -122,6 +122,27 @@ impl DerivedFloors {
         }
     }
 
+    /// Effective delegation observations at an already checked Verified cut.
+    /// Include the tips' own signed claims, not just their parents' floors.
+    pub(crate) async fn at_verified_cut(
+        backend: std::sync::Arc<dyn BackendImpl>,
+        tree: &ID,
+        cut: &Snapshot,
+    ) -> Result<Self> {
+        let mut floors = Self {
+            backend,
+            tree: tree.clone(),
+            state: State::default(),
+            removed_direct: HashMap::new(),
+        };
+        let mut tips = Vec::with_capacity(cut.len());
+        for tip in cut {
+            tips.push(floors.parent_state(tip).await?);
+        }
+        floors.state = floors.join(tips.iter());
+        Ok(floors)
+    }
+
     fn request(&self, id: &ID) -> StoreStateRequest {
         StoreStateRequest {
             database: self.tree.clone(),
@@ -219,6 +240,16 @@ impl DerivedFloors {
         root: &ID,
         tips: &Snapshot,
     ) -> Result<()> {
+        Self::verified_history(backend, root, tips)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn verified_history(
+        backend: &dyn BackendImpl,
+        root: &ID,
+        tips: &Snapshot,
+    ) -> Result<Vec<Entry>> {
         if tips.is_empty() {
             return Err(AuthError::InvalidDelegationTips {
                 tree_id: root.clone(),
@@ -284,7 +315,7 @@ impl DerivedFloors {
             }
             .into());
         }
-        Ok(())
+        Ok(entries)
     }
 
     // A complete main ancestry scan supplies the expected causal settings

@@ -82,6 +82,8 @@ fn request(tree: &ID, tips: Snapshot) -> SyncRequest {
         requested_permission: None,
         metadata: None,
         auth: None,
+        dependency_path: vec![],
+        bounds: None,
     })
 }
 

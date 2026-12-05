@@ -1927,6 +1927,8 @@ async fn handle_ticket_bootstrap(
         requested_permission: Some(request.requested_permission),
         metadata: request.metadata,
         auth: Some(request.auth),
+        dependency_path: vec![],
+        bounds: None,
     };
     let outcome = match sync
         .bootstrap_with_signed_request(&request.address, &request.peer, sync_request)

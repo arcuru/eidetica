@@ -74,8 +74,8 @@ Entry validation resolves delegation at the signed snapshots, subject to the
 configured and inherited causal floors. Later membership removal or downgrade
 does not by itself change that historical signature predicate.
 
-Live service access, `Database::current_permission`, and sync's
-`Database::can_access` instead use current accepted authority at every path step.
+Live service access, `Database::current_permission`, and `Database::can_access`
+instead use current accepted authority at every path step.
 The target's current accepted declarations and bounds apply, even on a diagnostic
 `allow_unverified` handle or while verification uses raw history internally.
 Claimed tips remain bounded hints; they cannot select older authority or trigger
@@ -86,14 +86,18 @@ verify delegated databases while the caller holds a verification lock.
 
 A public wildcard Read grant exposes identity metadata, not delegated membership.
 An active Read member can still be promoted by `PermissionBounds.min`.
-Independent direct target grants remain valid; sync's pubkey-only discovery is
-still single-hop, while a supplied identity may name a bounded nested path.
+Independent direct target grants remain valid. A supplied identity may name a
+bounded nested path. Peer sync's pubkey-only check remains single-hop and uses
+the effective Identity frontier recorded by the delegating database at its
+[Verified serving cut](sync.md#historical-read-bounds), rather than the
+Identity's latest locally visible head.
 
 This is observer-local authorization. A peer that has not accepted a removal can
 still use older state. There is no globally latest-state guarantee, wall-clock
 revocation bound during partitions, or new concurrent branch-validity policy.
-The `live_delegation` tests cover retained local and service identities, sync
-disclosure, reductions, bounds, path tampering and unaccepted identity state.
+The `live_delegation` tests cover retained local and service identities,
+reductions, bounds, path tampering and unaccepted Identity state. Sync tests
+cover adoption and disclosure at current and historical target cuts.
 
 ## Validation Seams
 
@@ -169,4 +173,17 @@ For iteration, select these filters with `cargo nextest run --all-features -E
 The completion gate is `nix develop -c nix run .#fix` followed by
 `nix develop -c just nix full`, including all backend matrices and integration VMs.
 A green suite is evidence for these invariants, not a proof of arbitrary security
-properties or automatic dependency acquisition.
+properties.
+
+## Delegated database acquisition
+
+Verification reports delegated roots whose complete ancestry is missing or not
+locally Verified. Sync records durable parent-to-dependency edges, acquires required
+historical snapshots from the same peer, verifies dependencies before retrying their parents,
+and bounds the walk to ten delegation steps with per-run deduplication.
+Empty exchanges also verify already-present Unverified dependencies. Waiting
+parents retry as proofs advance, including finite historical proofs across replica
+cycles; a no-progress cycle remains retryable, never implicitly authorized.
+Dependencies inherit all parent policies unless explicitly tracked directly,
+including an explicit disabled policy. Acquisition does not change causal floors,
+removal/reset rules or local trust.

@@ -402,7 +402,10 @@ impl<'a> AccountSyncManager<'a> {
                 })?;
                 Ok(Some(settings))
             }
-            Err(_) => Ok(None),
+            // Only an absent policy permits dependency inheritance. A read
+            // or type error must not restore an enabled ancestor's policy.
+            Err(Error::Store(error)) if error.is_not_found() => Ok(None),
+            Err(error) => Err(error),
         }
     }
 }

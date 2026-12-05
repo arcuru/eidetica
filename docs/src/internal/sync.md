@@ -59,6 +59,47 @@ The same protocol handles both cases:
 
 Both transports implement the same `SyncTransport` trait. Multiple transports can be enabled simultaneously.
 
+## Delegated database dependencies
+
+Verification can discover that an entry's delegated authentication snapshot is missing or present but not locally Verified.
+Immediate, authenticated-bootstrap and periodic sync share an acquisition walker that pulls each required immutable proof scope once from the same peer, verifies even empty exchanges, and retries waiting parents when local proof advances.
+Configured historical pointers and signed delegation paths identify the required snapshots; later delegation removal does not erase those references.
+Nested requests retain every direct step, including intermediate serving policies.
+Replica cycles with finite signed history can settle; no-progress cycles terminate without turning incomplete proof into a verdict.
+
+A denied or unavailable child does not stop independent acquisition.
+`SyncError::PartialSync` exposes per-database verification reports and original acquisition errors when proof remains pending, invalid, or unavailable.
+Storage/operational errors are not replaced with empty successful reports, and invalid proof remains Failed rather than pending.
+Received bytes stay local: default reads use the Verified frontier and `Database::allow_unverified()` uses the existing opt-in projection.
+Neither API changes its [Failed-exclusion semantics](../design/verification.md#default-reads-and-allow_unverified).
+Later retries can promote valid history when its proof becomes available.
+
+Dependency edges are retained lifecycle state, including declarations in older ancestry and already-Verified shared children.
+They preserve peer relationships and inherited local settings; direct tracking takes precedence without duplicating the database.
+Historical-only acquisition is **not** permission to fetch a full current dependency replica.
+Full replicas remain available through independently authorized ordinary sync.
+
+## Historical read bounds
+
+`SyncTreeRequest::bounds` selects a target snapshot and one historical parent snapshot per dependency-path step.
+Protocol version 2 signatures authenticate these bounds, the path, peer tips, responding server, timestamp and nonce; no unsigned bounds are accepted as a fallback.
+A signed dependency request without explicit bounds selects server-side required history, not unrestricted child heads.
+Wire snapshots are limited to 64 tips, paths to ten steps; nonce/freshness and finite scope deduplication still apply.
+
+The server admits historical reads only from complete locally Verified historical authorization state.
+A historical reader may fetch its authorized snapshot and ancestry even after later removal; a current reader may select ancestry of its current authorized snapshot.
+Neither mode includes newer descendants or unrelated siblings.
+Pubkey-only sync authorization remains one hop. It resolves membership at the effective Identity frontier recorded by the delegating database: at the Verified head for ordinary sync, or at the selected Verified snapshot for a historical pull.
+A verified change on the Identity alone does not grant or revoke sync access. The delegating database must adopt the new frontier, whether through Settings or a signed entry that advances it without changing Settings.
+An intervening write under the old grant remains eligible, even if the serving peer already knows of the revocation. After adoption, the old member can select an authorized older cut, but not newer data through that grant.
+The server derives required child history from Verified declarations and signed paths, checks tree membership and ancestry bounds, and respects explicit local serving choices, including disabled direct tracking and fail-closed policy-read errors.
+Invalid/missing historical authority receives an opaque refusal; operational failures remain errors.
+For a full pull containing an invalid sibling, acquisition can request proof through the actual referencing ancestor rather than asking the server to authorize that invalid raw frontier.
+
+`Sync::sync_tree_snapshot_with_peer_as` offers a bounded historical pull and recursive proof acquisition without a reverse full-replica push.
+Historical requests do not enter the named-key grant/approval lifecycle or add read authority.
+The existing unbounded API continues to perform independently authorized bidirectional full-replica sync.
+
 ## Architecture
 
 ```mermaid

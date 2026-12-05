@@ -467,6 +467,7 @@ in {
         grep -qi '; secure' "$TMPDIR/public-login-headers"
         curl -fsS -c "$TMPDIR/public-cookies" -o /dev/null -H "Host: db.example:$PORT" \
           -H "Origin: http://db.example:$PORT" -d 'username=admin' "http://127.0.0.1:$PORT/login"
+        # Drain the response so an early match cannot break curl under pipefail.
         curl -fsS -b "$TMPDIR/public-cookies" -H "Host: db.example:$PORT" \
           "http://127.0.0.1:$PORT/dashboard" | grep "$(cat "$EIDETICA_EXTERNAL_DB_ID_FILE")" >/dev/null
         kill -TERM "$DAEMON_PID"

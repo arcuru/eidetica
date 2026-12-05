@@ -62,6 +62,24 @@ still requires its exact causal pre-write frontier and signed pin. See
 [Store-parent frontiers](../design/verification.md#store-parent-frontiers) and the
 [verification examples](examples_snippets.md#10-verifying-synced-data).
 
+If received entries use delegated authentication, sync acquires and locally verifies their required historical snapshots from that peer before retrying blocked parents.
+This includes already-present Unverified proof, nested/shared dependencies, authenticated bootstrap and periodic sync.
+Later delegation removal does not erase the ability to acquire an older authorized proof, but an old grant never authorizes newer child data or unrelated branches.
+Explicitly disabled direct tracking and unreadable local serving policies still prevent serving through a parent path.
+
+One unavailable or refused proof does not stop independent children from settling.
+`SyncError::PartialSync` carries verification reports and original unresolved errors; it is not a promise that all received data was verified.
+Default reads retain the Verified frontier; use the existing `Database::allow_unverified()` opt-in to inspect retained Unverified data.
+Its existing [Failed-tip filter](../design/verification.md#default-reads-and-allow_unverified) is unchanged, not a recursive pruning of rejected ancestry.
+Retry sync later when missing proof becomes available.
+Storage errors and proven-invalid proof are reported, not hidden as successful or pending verification.
+
+For ordinary historical access, `Sync::sync_tree_snapshot_with_peer_as` pulls only the selected authorized snapshot, its ancestry and required proofs.
+For delegated sync, the database's Verified cut determines which Identity changes apply. A grant or revocation in the Identity does not change sync access until the database adopts it.
+After adoption, a revoked reader can still fetch an older authorized snapshot, including writes made while the database still recorded the old grant. A current reader can select ancestry of the current authorized snapshot.
+This operation does not push unrelated local history or grant new permissions.
+Use ordinary full-replica sync when independently authorized to read current data.
+
 ### 4. Share a Database
 
 Sharing has two caller-visible operations: save this user's durable signed
