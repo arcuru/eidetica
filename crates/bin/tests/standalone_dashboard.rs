@@ -102,7 +102,6 @@ impl Installation {
             .env("EIDETICA_CACHE_DIR", self.directory.path().join("cache"))
             .env("EIDETICA_SOCKET", &self.native)
             .env_remove("EIDETICA_DEVICE_KEY_DIR")
-            .env_remove("EIDETICA_DASHBOARD")
             .env_remove("EIDETICA_SYNC_TICKETS")
             .kill_on_drop(true);
         cmd
@@ -334,6 +333,17 @@ async fn standalone_packaged_login_browsing_and_restarts() {
 
     let (mut gui, browser) = start_gui(&installation.native).await;
     assert_eq!(browser.get("/health", "").await.status(), StatusCode::OK);
+    let port = reqwest::Url::parse(&browser.base).unwrap().port().unwrap();
+    // The companion's bind failure must not affect the existing daemon.
+    let failed_gui = Command::new(dashboard_binary())
+        .arg("--socket")
+        .arg(&installation.native)
+        .args(["--port", &port.to_string()])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(!failed_gui.status.success());
     assert_eq!(
         browser.post("/api/v0", "", &[]).await.status(),
         StatusCode::NOT_FOUND
@@ -552,6 +562,7 @@ async fn standalone_packaged_login_browsing_and_restarts() {
             .contains("Alice only database")
     );
     gui.kill().await.unwrap();
+    assert!(daemon.try_wait().unwrap().is_none());
     assert!(
         browser
             .client
@@ -575,6 +586,82 @@ async fn standalone_packaged_login_browsing_and_restarts() {
     );
     gui.kill().await.unwrap();
     daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn packaged_bare_cli_serves_peer_sync_but_not_the_web_ui() {
+    use eidetica::{
+        auth::crypto::{PublicKey, generate_challenge, verify_challenge_response},
+        sync::protocol::{HandshakeRequest, PROTOCOL_VERSION, SyncRequest, SyncResponse},
+    };
+
+    let installation = Installation::new().await;
+    let removed_flag = installation
+        .command()
+        .args(["daemon", "--dashboard"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(removed_flag.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&removed_flag.stderr).contains("unexpected argument '--dashboard'")
+    );
+
+    let mut server = installation
+        .command()
+        .env("EIDETICA_HOST", "127.0.0.1")
+        .env("EIDETICA_PORT", "0")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let base = ready(&mut server, "HTTP sync listening on ").await;
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let health = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(
+        health.json::<serde_json::Value>().await.unwrap()["backend"],
+        "sqlite"
+    );
+    for path in ["/", "/login", "/dashboard", "/stats"] {
+        let page = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(page.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let key = PublicKey::random();
+    let challenge = generate_challenge();
+    let request = SyncRequest::Handshake(HandshakeRequest {
+        device_id: key.clone(),
+        public_key: key,
+        display_name: None,
+        protocol_version: PROTOCOL_VERSION,
+        challenge: challenge.clone(),
+        listen_addresses: Vec::new(),
+    });
+    let response = client
+        .post(format!("{base}/api/v0"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<SyncResponse>()
+        .await
+        .unwrap();
+    let SyncResponse::Handshake(response) = response else {
+        panic!("expected a peer handshake, got {response:?}");
+    };
+    verify_challenge_response(
+        &challenge,
+        &response.challenge_response,
+        &response.public_key,
+    )
+    .unwrap();
+    server.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

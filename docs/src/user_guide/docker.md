@@ -23,12 +23,14 @@ docker run -d --name eidetica -p 127.0.0.1:5942:5942 \
 unset EIDETICA_ADMIN_PASSWORD
 ```
 
-Log in as `admin` with that password. Environment credentials are visible in
+The default container runs peer sync (`serve`), not a browser login page.
+Environment credentials are visible in
 `docker inspect`; for a deployed service, prefer a secret file readable by UID
 1000 mounted read-only at `/run/secrets/admin_password`. The file takes priority
 over `EIDETICA_ADMIN_PASSWORD`. Missing/unreadable credentials refuse bootstrap.
 `EIDETICA_ALLOW_PASSWORDLESS_ADMIN=1` is an explicit local-development opt-in,
-not a production default; anyone who can reach the web listener can then log in.
+not a production default; a client that can reach the trusted Unix service
+socket can then log in as admin without a password.
 
 On restart, keep `/data` and omit the bootstrap password. Do not run a second
 direct backend process while the server owns its files. The HTTP listener is
@@ -44,7 +46,10 @@ To run the socket-only `daemon` (or another subcommand) in this image, initializ
 container, then run `docker run ... image daemon --socket /config/eidetica.sock`
 against the same volumes. The image's built-in health check calls
 `eidetica health`, an HTTP probe of `serve`/dashboard listeners; a socket-only
-daemon has no HTTP listener, so that check does not apply to it.
+daemon has no HTTP listener, so that check does not apply to it. For browser
+access, run `eidetica-dashboard` separately wherever it can reach the trusted
+socket, with a loopback bind in that environment. See [Service Mode](service.md#standalone-web-dashboard).
+Do not publish the trusted socket or forward it to an untrusted client.
 
 ## Configuration, data and cache directories
 

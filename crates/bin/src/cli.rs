@@ -40,7 +40,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Run the Eidetica server
+    /// Run the Eidetica peer sync server
     Serve(ServeArgs),
     /// Run the Eidetica local service daemon (Unix socket)
     Daemon(DaemonArgs),
@@ -150,18 +150,6 @@ pub struct DaemonArgs {
         value_delimiter = ','
     )]
     pub sync_tickets: Vec<String>,
-
-    /// Also host the web dashboard (disabled by default).
-    #[arg(long, env = "EIDETICA_DASHBOARD", default_value_t = false)]
-    pub dashboard: bool,
-
-    /// Dashboard bind address; only used with --dashboard.
-    #[arg(long, env = "EIDETICA_DASHBOARD_HOST", default_value = "127.0.0.1")]
-    pub dashboard_host: String,
-
-    /// Dashboard port; only used with --dashboard.
-    #[arg(long, env = "EIDETICA_DASHBOARD_PORT", default_value_t = 5942)]
-    pub dashboard_port: u16,
 
     /// Unix socket path (default: $XDG_RUNTIME_DIR/eidetica/service.sock).
     /// Only used when running the daemon — ignored by `daemon init`.

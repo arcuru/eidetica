@@ -6,6 +6,8 @@
 }:
 with lib; let
   cfg = config.services.eidetica;
+  dashboard = import ./dashboard-service.nix lib cfg;
+  socket = cfg.environment.EIDETICA_SOCKET or "${cfg.dataDir}/service.sock";
 in {
   options.services.eidetica = {
     enable = mkEnableOption "Eidetica decentralized database server";
@@ -26,7 +28,7 @@ in {
     dashboard = mkOption {
       type = types.bool;
       default = false;
-      description = "Host the daemon web dashboard at the configured bind address and port; requires daemon.";
+      description = "Run eidetica-dashboard alongside the Unix daemon, at the configured loopback address and port.";
     };
 
     port = mkOption {
@@ -38,7 +40,7 @@ in {
     host = mkOption {
       type = types.str;
       default = "127.0.0.1";
-      description = "Bind address. Use 0.0.0.0 for all interfaces.";
+      description = "Bind address for HTTP sync in serve mode, or a numeric loopback address for the dashboard.";
     };
 
     backend = mkOption {
@@ -72,7 +74,7 @@ in {
     openFirewall = mkOption {
       type = types.bool;
       default = false;
-      description = "Whether to open the firewall port for eidetica.";
+      description = "Whether to open the firewall port for HTTP sync in serve mode. Does not expose the loopback dashboard.";
     };
 
     user = mkOption {
@@ -147,6 +149,7 @@ in {
         assertion = !cfg.dashboard || cfg.daemon;
         message = "services.eidetica.dashboard requires services.eidetica.daemon";
       }
+      dashboard.loopbackAssertion
       {
         assertion = !(cfg.backend == "inmemory" && cfg.cacheBackend == "sqlite");
         message = "services.eidetica.cacheBackend = \"sqlite\" requires a persistent backend";
@@ -177,11 +180,10 @@ in {
     # Warn loudly when the operator opted into a passwordless admin AND a web
     # listener is running. The assertion above already ensures the opt-in is
     # explicit; this makes the consequence visible at rebuild time.
-    warnings = optional (cfg.allowPasswordlessAdmin && (!cfg.daemon || cfg.dashboard)) ''
-      services.eidetica.allowPasswordlessAdmin is true and the web listener is on ${cfg.host}:${toString cfg.port}.
-      Anyone who can reach it can log in as admin, including other local users and web
-      pages open in a local browser (DNS rebinding). Restrict access or use
-      services.eidetica.initialPasswordFile.
+    warnings = optional (cfg.allowPasswordlessAdmin && cfg.dashboard) ''
+      services.eidetica.allowPasswordlessAdmin is true and the dashboard listens on ${cfg.host}:${toString cfg.port}.
+      Anyone who can reach it, including other local users, can log in as admin.
+      Use services.eidetica.initialPasswordFile to bootstrap with a password.
     '';
 
     # Create user and group
@@ -208,7 +210,7 @@ in {
           EIDETICA_BACKEND = cfg.backend;
           EIDETICA_DATA_DIR = cfg.dataDir;
           XDG_CACHE_HOME = "/var/cache";
-          EIDETICA_SOCKET = "${cfg.dataDir}/service.sock";
+          EIDETICA_SOCKET = socket;
         }
         // optionalAttrs (cfg.postgresUrl != null) {
           EIDETICA_POSTGRES_URL = cfg.postgresUrl;
@@ -260,7 +262,7 @@ in {
             if cfg.daemon
             then "daemon"
             else "serve"
-          }${optionalString cfg.dashboard " --dashboard --dashboard-host ${escapeShellArg cfg.host} --dashboard-port ${toString cfg.port}"}";
+          }";
           Restart = "on-failure";
           RestartSec = "5s";
 
@@ -280,7 +282,27 @@ in {
         };
     };
 
+    systemd.services.eidetica-dashboard = mkIf cfg.dashboard {
+      description = "Eidetica Web Dashboard";
+      wantedBy = ["multi-user.target"];
+      requires = ["eidetica.service"];
+      after = ["eidetica.service"];
+      partOf = ["eidetica.service"];
+      environment.EIDETICA_SOCKET = socket;
+      serviceConfig = {
+        ExecStart = dashboard.command;
+        User = cfg.user;
+        Group = cfg.group;
+        Restart = "on-failure";
+        RestartSec = "5s";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+      };
+    };
+
     # Firewall configuration
-    networking.firewall.allowedTCPPorts = mkIf (cfg.openFirewall && (!cfg.daemon || cfg.dashboard)) [cfg.port];
+    networking.firewall.allowedTCPPorts = mkIf (cfg.openFirewall && !cfg.daemon) [cfg.port];
   };
 }
