@@ -60,7 +60,7 @@ The unstable service protocol is v0.2: handshakes and acknowledgments require `p
 Both values must match before any operation is sent.
 Legacy v0 peers without a revision and peers with another revision are rejected; upgrade clients and daemon together.
 There is no capability negotiation, downgrade, or legacy watch fallback.
-Snapshot notification coalescing changes only scheduling, not the v0.1 frame format, version, or peer-to-peer sync protocol.
+Snapshot notification coalescing changes only scheduling, not the frame format or peer-to-peer sync protocol.
 
 Updated service peers tolerate additions at four named extension points:
 
