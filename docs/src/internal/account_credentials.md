@@ -1,6 +1,7 @@
 # Local credential and signer ownership
 
-Login records, private keys, signer mappings, access timestamps and activation preferences use native installation-local records.
+Login records, unlocked-key custody and login timestamps use native installation-local records.
+Working state uses the selected native or managed format described below.
 Fresh Account histories contain portable references and public Auth, not key or unlock records.
 Existing histories are not rewritten or scrubbed.
 All convenience and caller-held credentials use the same authenticated `CredentialBundle` format.
@@ -28,9 +29,67 @@ InMemory JSON revision `3` persists the map; it reads supported older revisions 
 SQL revision `4` adds an empty native table when opening supported earlier formats, retaining existing Entries, metadata/secrets, verification and Store-state data.
 The JSON `3` → `4` and SQL `4` → `5` upgrades preserve existing local-account records without verification repair or cache backfill.
 Missing credential storage under a v4 marker is corruption and refuses open rather than silently recreating an empty directory.
-Older binaries refuse the new format counters instead of silently dropping credentials.
+Older SQL constructors and InMemory decoders reject unsupported format counters; this is not a rollback guarantee for the CLI.
 These are tested synthetic storage transitions, not permission to open/migrate live installations.
 A binary rollback does not roll back data; see the [format matrix](../design/verification.md#persistence-restart-and-forward-migration).
+
+## Instance-local Account state database
+
+Applications can call `BackendImpl::activate_managed_local_account_state` before initializing a fresh primary.
+Managed storage (SQL `6`, InMemory `5`) then uses a signed Instance-local Account state database for each exact Account and a versioned native `account-credentials:<UUID>` record for each login.
+The login directory, encrypted bundle, wrapping data and login timestamp remain outside all Entries.
+Managed clients do not interpret `account-state:<UUID>` as a second authority; the daemon rejects the native state shape on managed storage.
+The exact service revision must match before any login (v0.2 for this format).
+
+Each exact (Instance, Account) pair gets one signed database.
+Its genesis Auth is a single delegation to the Account (permission ceiling `Admin(0)`, no floor), with no direct key or global grant, and its genesis carries the `_local_account_state` marker binding the Account and Instance IDs; that marker excludes the tree from network sync from its first Entry.
+Only an Account admin can author the genesis; publishing its locator also checks the genesis signature against current Account Admin authority.
+The install-private native record `account-db:<Account ID>` binds the Account to that root, published once with an absent → present compare/exchange.
+Every login for the Account resolves the same root; another Account or Instance gets a different one, and an Account's delegation path cannot open a sibling's root.
+A losing concurrent provision opens the winner and leaves its empty, unpublished candidate; it never overwrites the binding or appends working rows to the orphan.
+A present binding naming a missing, foreign or unmarked database is an error, never treated as first use.
+The connected service exposes only the proved login's format and locator, or an absent-to-ready publication of its validated candidate.
+It does not send a mapping snapshot or subscription over a separate Account metadata protocol.
+
+The working set stores public key descriptions, `(target, key)` signer choices, tracked databases and Identity activation as typed rows.
+Managed edits refuse nonempty extension `properties` rather than copying opaque native values into immutable shared history.
+New target opens probe only the login's held keys at a newly captured verified cut; a stored direct mapping is different from an absent mapping.
+Target Auth still decides access, and an existing keyed handle is not rebound by a remap.
+A managed target handle retains its own signer, not a second login key; its separate sharing capability ends when the originating login goes away.
+Synchronous lookups use the session's public compatibility view.
+Existing database watches refresh it when the working state or its Account authority changes; an observed read denial retires it.
+`AccountSession::databases()` reads tracking and installs mappings from the same verified cut before returning.
+On Unix, passive delivery may lag a writer's reply; direct opens do not wait for callbacks.
+Embedded writes to either observed tree refresh the affected internal views after releasing the tree lock; arbitrary application callbacks are not awaited.
+
+An edit signs the verified parents at which its condition was evaluated.
+The owning engine compares those parents to the current verified and non-failed cuts and verifies the signed edit before inserting it.
+Admission also resolves the signing path against current Account authority under the proof trees' write locks. Historical verification still uses the original signed pins: a later revocation refuses new edits but does not invalidate earlier ones.
+Conflict rejects the submission without allocating a stale branch; ordinary application databases retain their normal CRDT behavior.
+If private custody persisted but a later description write failed, the key remains in its original login's bundle; a missing description does not select the key for a target.
+
+### Native compatibility and offline boundary
+
+Opening an existing native primary retains its native version and per-login authority; first login is not a conversion trigger.
+No live conversion or automatic downgrade is provided.
+A protected restoration of the same installation must keep the device identity, exact locators, verified state and proof dependencies, and each separate native login bundle together, offline and outside peer sync.
+Portable Account history alone neither reconstructs local preferences nor unlocks a login.
+`InMemory::prepare_managed_account_restore` prepares a separate managed JSON image from a trusted, protected native JSON backup (revision 3 or 4).
+It takes immutable bytes, not an Instance, service URL, SQL pool or destination path.
+Each active alias unlocks its own frozen directory anchor and current bundle; the login UUID, directory bytes, encrypted envelope and timestamp stay private to that alias.
+The restore groups public rows by exact Account, deduplicates identical rows and retains disjoint rows, including mappings for different keys to one target.
+A disagreement on the same row, an unclassified property, a disabled or unavailable alias, an orphan native record or missing Account admin stops preparation.
+Nothing from a held Account is published: the format version covers the whole image, so no output is returned until all Accounts have verified their signed rows.
+A failed or interrupted preparation leaves the original backup authoritative.
+
+The result is a private installation backup containing the device secret and login envelopes, **not** a nonsecret Entry export.
+Keep the old backup; verify and select the complete replacement offline, with the original writer and peer sync stopped.
+Do not overwrite an active store or start two copies of one device identity.
+Preparation replaces derived login-UUID activation with verified Account-scoped settings without starting sync.
+If the device cannot read an Account's imported preferences, they do not activate sync.
+Peer configuration and the existing sync history stay intact.
+After later writes, rollback requires a matched backup and an explicit decision about those writes.
+There is no SQL dump converter, live promotion or automatic installation of a prepared image.
 
 ## Device signing key trial
 
@@ -84,13 +143,22 @@ Both bundles use the same wrapping key/salt and one password; they are not two d
 References remain ordinary Account Entries, never inputs to key import or activation.
 A fresh installation does not learn another installation's keys or activation choices by replicating AccountDB.
 
-All local edits reread and compare/exchange the observed native bytes.
-Mapping and preference edits are one atomic replacement, so concurrent sessions retain unrelated changes.
+On native (unmanaged) storage, local edits reread and compare/exchange the observed bytes.
+Mapping and preference edits there are one atomic replacement, so concurrent sessions retain unrelated changes.
 After a lost acknowledgement, mapping caches are refreshed from persisted local state before the original error is reported.
+
+Sessions sharing a login see each other's mappings without logging in again.
+`open_database`, `open_database_with_key` and `open_reference` read current local state before selecting a signer.
+The synchronous `find_key` and `key_mapping` answer from the session's latest completed read: any async local-state read, such as `databases()` or `tracked_database()`, and the session's own edits install a fresh view before returning.
+A read publishes only if no other publication happened since it began, so an older read never replaces a newer view; under sustained contention a barrier fails with a retryable error rather than returning stale mappings.
+On native storage the next such read picks up another session's edit; managed sessions also refresh through database watches.
+Mappings select only keys this session holds and never change an existing handle.
 This is not a transaction with peer approval, database creation or login registration; those earlier effects can survive later bookkeeping failure.
 
 For all convenience logins, `KeyStorage::Encrypted` contains a `CredentialBundle` as described below.
-Adding a key unlocks the observed complete bundle with the session wrapping key, explicitly adds the generated key and reseals with a fresh nonce in the same native compare/exchange as the metadata update.
+Adding a key unlocks the observed complete bundle with the session wrapping key and reseals it with a fresh nonce.
+On native storage one compare/exchange saves the bundle and key metadata together.
+On managed storage it saves only private custody; an existing shared key description and its mappings are left intact, and a missing description is written separately.
 A stale session therefore preserves independent key additions rather than writing its old list over them.
 A changed salt/password, tampered ciphertext or foreign Account locator fails closed.
 There is no separate password hash.

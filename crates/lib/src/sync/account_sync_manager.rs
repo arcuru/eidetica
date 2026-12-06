@@ -30,6 +30,48 @@ impl<'a> AccountSyncManager<'a> {
         Self { txn }
     }
 
+    /// Clear the derived activation before rebuilding it in a detached restore
+    /// image. Preserve the same signed tree, including peer/configuration stores
+    /// and history. A native image may contain links for former login UUIDs
+    /// that are no longer in the login directory.
+    pub(super) async fn clear_derived_activation(&self) -> Result<bool> {
+        use crate::crdt::{Codec, Doc};
+
+        let mut changed = false;
+        for name in [USER_TRACKING_SUBTREE, DATABASE_USERS_SUBTREE] {
+            let current = self
+                .txn
+                .get_store::<DocStore>(name)
+                .await?
+                .get_all()
+                .await?;
+            if current.keys().next().is_some() {
+                let mut delta = Doc::new();
+                for key in current.keys() {
+                    delta.remove_literal(key.clone());
+                }
+                self.txn.update_subtree(name, delta.encode()?).await?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Exact Account IDs for previously reconciled managed preference owners.
+    pub(super) async fn managed_accounts(&self) -> Result<Vec<ID>> {
+        let sources = self
+            .txn
+            .get_store::<DocStore>(USER_TRACKING_SUBTREE)
+            .await?
+            .get_all()
+            .await?;
+        sources
+            .keys()
+            .filter_map(|key| key.strip_prefix("account:"))
+            .map(ID::parse)
+            .collect()
+    }
+
     /// Track a user's preferences database for sync monitoring.
     ///
     /// This establishes the connection between the user and their preferences database
@@ -285,11 +327,15 @@ impl<'a> AccountSyncManager<'a> {
         let db_id_str = database_id.to_string();
 
         let users_path = path!(&db_id_str, "users");
-        let users_result = database_users.get_path_as::<String>(&users_path).await;
-        let users: Vec<serde_json::Value> = users_result
-            .ok()
+        // Reconciliation reads after unlink has staged a tombstone for
+        // the whole database row. A historical path fallback at `users`
+        // would see the removed link and resurrect it under a new setting.
+        let users: Vec<serde_json::Value> = database_users
+            .try_get_path(&users_path)
+            .await?
+            .and_then(|value| String::try_from(&value).ok())
             .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_else(Vec::new);
+            .unwrap_or_default();
 
         let mut result = Vec::new();
         for user in users {

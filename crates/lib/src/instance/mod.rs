@@ -17,7 +17,7 @@ use std::{
 
 use crate::{
     Clock, Database, Entry, Result, SystemClock,
-    account::AccountSession,
+    account::{AccountSession, local_state::MappingView},
     auth::crypto::{PrivateKey, PublicKey},
     backend::{BackendError, BackendImpl, InstanceMetadata, InstanceSecrets, VerificationStatus},
     entry::ID,
@@ -175,6 +175,7 @@ pub(crate) struct InstanceInternal {
     snapshot_path: Mutex<Option<PathBuf>>,
     /// Handle-scoped mailboxes, grouped by tree for selected-frontier fan-out.
     write_callbacks: Mutex<HashMap<ID, PerDbCallbackVec>>,
+    managed_account_views: Mutex<HashMap<ID, Vec<Weak<MappingView>>>>,
     /// Global callbacks fired for every write across every database.
     /// Tree-agnostic — no per-callback cursor.
     global_write_callbacks: Mutex<GlobalCallbackVec>,
@@ -732,6 +733,7 @@ impl Instance {
             secrets: None,
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
+            managed_account_views: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
@@ -926,6 +928,7 @@ impl Instance {
             secrets: Some(secrets),
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
+            managed_account_views: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
@@ -980,6 +983,7 @@ impl Instance {
                 secrets: Some(secrets.clone()),
                 snapshot_path: Mutex::new(None),
                 write_callbacks: Mutex::new(HashMap::new()),
+                managed_account_views: Mutex::new(HashMap::new()),
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
@@ -1011,6 +1015,7 @@ impl Instance {
             secrets: Some(secrets),
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
+            managed_account_views: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
@@ -1040,6 +1045,7 @@ impl Instance {
             account_info
                 .credentials
                 .unlock(&account_info.account_id, &initial.password)?,
+            None,
         )
         .await?;
 
@@ -1245,13 +1251,14 @@ impl Instance {
         // on `_users` couldn't re-read it over the wire anyway, so we don't try.
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.remote_connection() {
-            let (login_id, account_info, signing_key) =
+            let (login_id, account_info, unlocked, proof_epoch) =
                 conn.trusted_login(user_id, password).await?;
             return crate::account::system_databases::build_account_session(
                 self,
                 &login_id,
                 &account_info,
-                signing_key,
+                unlocked,
+                Some(proof_epoch),
             )
             .await;
         }
@@ -1441,6 +1448,13 @@ impl Instance {
     // All entry writes go through Instance::put_entry() which handles backend storage
     // and callback dispatch. This centralizes write coordination and ensures hooks fire.
 
+    pub(crate) fn register_managed_account_view(&self, root: &ID, view: &Arc<MappingView>) {
+        let mut by_root = self.inner.managed_account_views.lock().unwrap();
+        let views = by_root.entry(root.clone()).or_default();
+        views.retain(|view| view.strong_count() != 0);
+        views.push(Arc::downgrade(view));
+    }
+
     /// Install a handle-scoped mailbox. Caller supplies the initial Snapshot
     /// under the tree lock locally; a remote registration gets it over the wire.
     pub(crate) fn register_write_callback<F, Fut>(
@@ -1569,9 +1583,18 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
+        // Genesis was authored against a temporary bootstrap handle; take
+        // the same real root lock that locator publication will acquire.
+        let managed_root;
+        let tree_id = if entry.is_instance_local_root() {
+            managed_root = entry.id();
+            &managed_root
+        } else {
+            tree_id
+        };
         let lock = self.tree_lock(tree_id);
         let guard = lock.lock_owned().await;
-        self.put_entry_under_tree_lock(guard, tree_id, verification, entry, source)
+        self.store_locked_entry(guard, true, tree_id, verification, entry, source)
             .await
     }
 
@@ -1584,9 +1607,52 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
+        self.store_locked_entry(guard, false, tree_id, verification, entry, source)
+            .await
+    }
+
+    async fn store_locked_entry(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        may_yield: bool,
+        tree_id: &ID,
+        verification: VerificationStatus,
+        entry: Entry,
+        source: WriteSource,
+    ) -> Result<()> {
+        let (guard, authority, managed) = if let Some(engine) = self.backend().local_engine()
+            && engine.local_account_state_format().await?
+                == crate::backend::LocalAccountStateFormat::Managed
+        {
+            // Proof resolution is a large future; keep it out of the generic
+            // transaction frame used by every ordinary database operation.
+            Box::pin(crate::account::local_db::validate_managed_write(
+                self,
+                engine.as_ref(),
+                tree_id,
+                &entry,
+                guard,
+                may_yield,
+            ))
+            .await?
+        } else {
+            (guard, Vec::new(), None)
+        };
+        let verification = if managed.is_some() {
+            VerificationStatus::Verified
+        } else {
+            verification
+        };
+        let managed_edit = match managed {
+            Some(crate::account::local_db::ManagedWrite::Append(account)) => {
+                Some((account, entry.id()))
+            }
+            _ => None,
+        };
         self.backend()
             .write_entry(verification, entry, source)
             .await?;
+        drop(authority);
         // Connected writes are published only by the daemon. Locally even
         // Unverified/Failed insertion can change an opt-in selected frontier.
         if self.backend().local_engine().is_some() {
@@ -1597,6 +1663,18 @@ impl Instance {
                 verification == VerificationStatus::Verified,
             )
             .await?;
+        }
+        if let Some((account, entry_id)) = managed_edit
+            && let Some(sync) = self.sync()
+        {
+            Box::pin(sync.sync_managed_account(&account))
+                .await
+                .map_err(
+                    |error| crate::account::AccountError::LocalStateSyncPending {
+                        entry_id,
+                        source: Box::new(error),
+                    },
+                )?;
         }
         Ok(())
     }
@@ -1636,6 +1714,7 @@ impl Instance {
                 }
                 .into());
             }
+            crate::sync::utils::require_network_genesis(entry)?;
         }
         if entries.is_empty() {
             return Ok(crate::database::VerifyReport::default());
@@ -1645,6 +1724,11 @@ impl Instance {
         // `verify`, which acquires its own lock for verification and publication.
         {
             let guard = self.tree_lock(tree_id).lock_owned().await;
+            crate::sync::utils::require_network_root(
+                self.require_local_engine()?.as_ref(),
+                tree_id,
+            )
+            .await?;
             let mut count = 0;
             let mut ingestion = Ok(());
             for entry in entries {
@@ -1732,6 +1816,23 @@ impl Instance {
         source: WriteSource,
         run_hooks: bool,
     ) -> Result<()> {
+        let account_views = {
+            let mut by_root = self.inner.managed_account_views.lock().unwrap();
+            if let Some(registered) = by_root.get_mut(tree_id) {
+                registered.retain(|view| view.strong_count() != 0);
+                registered
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
+        // Fence in-flight samples before dropping the writer lock. Only
+        // internal Account views participate, never arbitrary callbacks.
+        for view in &account_views {
+            view.invalidate();
+        }
         let entries = self
             .inner
             .write_callbacks
@@ -1762,6 +1863,11 @@ impl Instance {
         }
         .await;
         drop(guard);
+        for view in account_views {
+            if let Err(error) = Box::pin(view.refresh()).await {
+                tracing::warn!(%error, "local Account mapping view unavailable");
+            }
+        }
         // Watch reads can fail after the write commits. Still notify sync of eligible writes.
         if run_hooks {
             let mut joins = tokio::task::JoinSet::new();

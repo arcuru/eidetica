@@ -45,6 +45,27 @@ remains an exact causal authority frontier; omitted ordinary tips do not relax
 its signed pin checks. Transfers contain whole Entries, and missing evidence
 stays pending: there is no sparse verification or contribution-local status.
 
+### Instance-local Account state
+
+The canonical genesis Entry can mark a root as ineligible for ordinary peer
+sync with the reserved `_local_account_state` subtree. The marker takes effect
+with the first Entry and does not depend on mutable settings or a login
+locator. Sync excludes the marked root from discovery, tickets, peer links,
+and inbound and outbound transfers, including when other Entries in the
+database are Verified and sharing preferences would otherwise allow transfer.
+An unknown marker payload is still excluded.
+
+On a fresh managed primary, the verified local working set is one source of
+derived activation per exact Account on this Instance, not one source per login
+alias. The device uses only its existing Account Read authority, not unlocked
+credentials. Derived links are a candidate index: when serving a tree, scheduling
+an on-commit send or selecting a sync interval, only linked Accounts whose
+verified preference the device can still read contribute. A device grant can
+end before the next reconciliation updates the stored combined settings.
+This does not cancel a transfer already admitted or remove an explicit peer link.
+Direct host backup/restore is a separate operation, not a peer-sync exception.
+See [local Account state and the format boundary](account_credentials.md#instance-local-account-state-database).
+
 ## Bootstrap vs Incremental
 
 The same protocol handles both cases:

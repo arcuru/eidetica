@@ -274,8 +274,9 @@ impl SyncHandlerImpl {
             // Explicit local serving choices win, including policy read errors.
             let sync_tree = self.get_sync_tree().await?;
             let txn = sync_tree.new_transaction().await?;
+            super::utils::require_network_root(backend.as_ref(), child).await?;
             if AccountSyncManager::new(&txn)
-                .get_combined_settings(child)
+                .effective_settings(&instance, child)
                 .await?
                 .is_some_and(|settings| !settings.sync_enabled)
             {
@@ -559,6 +560,11 @@ impl SyncHandler for SyncHandlerImpl {
                             stored_count += batch_size;
                             debug!(tree_id = %tree_id, requested = batch_size, stored = batch_size, "Stored entries");
                         }
+                        Err(Error::Sync(error))
+                            if matches!(*error, SyncError::InstanceLocalDatabase(_)) =>
+                        {
+                            return SyncResponse::Error(format!("Tree not found: {tree_id}"));
+                        }
                         Err(e) => {
                             error!(tree_id = %tree_id, error = %e, "Failed to store entries batch");
                         }
@@ -680,7 +686,7 @@ impl SyncHandlerImpl {
         Ok(true) // Auth required
     }
 
-    /// Check if a database has sync enabled by at least one user.
+    /// Check whether an eligible local root has sync enabled by at least one user.
     ///
     /// This is a security-critical check that determines if a database should accept
     /// any sync requests at all. A database is only eligible for sync if at least one
@@ -704,6 +710,18 @@ impl SyncHandlerImpl {
             Err(_) => return false, // Fail closed
         };
 
+        let Ok(engine) = instance.require_local_engine() else {
+            return false;
+        };
+        // A serving request needs an already present genesis, not merely a
+        // preference for a CID that could materialize during the request.
+        let Ok(genesis) = engine.get(tree_id).await else {
+            return false;
+        };
+        if genesis.is_instance_local_root() {
+            return false;
+        }
+
         let signing_key = match instance.signing_key() {
             Ok(k) => k.clone(),
             Err(_) => return false, // Fail closed
@@ -724,7 +742,10 @@ impl SyncHandlerImpl {
         // a later direct tracking record naturally takes precedence.
         let user_mgr = AccountSyncManager::new(&transaction);
         let peer_mgr = PeerManager::new(&transaction);
-        match peer_mgr.inherited_settings(tree_id, &user_mgr).await {
+        match peer_mgr
+            .inherited_settings(&instance, tree_id, &user_mgr)
+            .await
+        {
             Ok(Some(settings)) => settings.sync_enabled,
             _ => false, // Fail closed: no settings or error
         }
@@ -1061,28 +1082,6 @@ impl SyncHandlerImpl {
             return SyncResponse::Error(format!("Tree not found: {tree_id}"));
         }
 
-        // Get the root entry (to verify tree exists)
-        let instance = match self.instance() {
-            Ok(i) => i,
-            Err(e) => return SyncResponse::Error(format!("Instance dropped: {e}")),
-        };
-        let _root_entry = match instance.backend().get(tree_id).await {
-            Ok(entry) => entry,
-            Err(e) if e.is_not_found() => {
-                warn!(
-                    tree_id = %tree_id,
-                    requesting_key = ?requesting_key,
-                    requesting_key_name = ?requesting_key_name,
-                    "Bootstrap request rejected: a user has this tree marked sync-enabled but the backend has no root entry for it"
-                );
-                return SyncResponse::Error(format!("Tree not found: {tree_id}"));
-            }
-            Err(e) => {
-                error!(tree_id = %tree_id, error = %e, "Failed to get root entry");
-                return SyncResponse::Error(format!("Failed to get tree root: {e}"));
-            }
-        };
-
         // Check if database has authentication configured
         let auth_configured = match self.check_if_database_has_auth(tree_id).await {
             Ok(has_auth) => has_auth,
@@ -1257,6 +1256,7 @@ impl SyncHandlerImpl {
         // Approval can update the tree. Authorize the post-approval cut and
         // serve that very closure; a later write must not widen this response.
         let all_entries = match async {
+            let instance = self.instance()?;
             let snapshot = instance
                 .require_local_engine()?
                 .verified_snapshot(tree_id)

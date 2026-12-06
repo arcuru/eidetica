@@ -402,7 +402,7 @@ async fn v0_unsupported_key_registration_preserves_session_and_retries() {
             let login = tokio::spawn(async move { login_conn.trusted_login("alice", "").await });
             send_login_challenge_and_check_proof(&mut peer, &login_key).await;
             send_raw(&mut peer, r#"{"Response":"TrustedLoginOk"}"#).await;
-            let (uuid, info, key) = tokio::time::timeout(TIMEOUT, login)
+            let (uuid, info, key, proof_epoch) = tokio::time::timeout(TIMEOUT, login)
                 .await
                 .unwrap()
                 .unwrap()
@@ -410,6 +410,7 @@ async fn v0_unsupported_key_registration_preserves_session_and_retries() {
             assert_eq!(uuid, "uuid-alice");
             assert_eq!(info.credentials.root_key_id, login_key.public_key());
             assert_eq!(key.key_ids(), [login_key.public_key()]);
+            assert_eq!(conn.proof_epoch(), Some(proof_epoch));
             let original_cache = conn.inner.registered_keys.lock().await.clone();
             assert_eq!(original_cache, HashSet::from([login_key.public_key()]));
 

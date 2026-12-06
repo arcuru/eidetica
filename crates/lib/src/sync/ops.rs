@@ -549,13 +549,22 @@ impl Sync {
             return Ok(());
         }
 
+        let engine = self.instance()?.require_local_engine()?;
+        if engine
+            .get(database.root_id())
+            .await?
+            .is_instance_local_root()
+        {
+            return Ok(());
+        }
+
         // Look up combined settings for this database
         let tx = self.sync_tree.new_transaction().await?;
         let user_mgr = AccountSyncManager::new(&tx);
         let peer_mgr = PeerManager::new(&tx);
 
         let combined_settings = match peer_mgr
-            .inherited_settings(database.root_id(), &user_mgr)
+            .inherited_settings(&self.instance()?, database.root_id(), &user_mgr)
             .await?
         {
             Some(settings) => settings,
@@ -623,9 +632,29 @@ impl Sync {
     /// Activation tokens suppress unchanged combined-setting writes.
     pub(crate) async fn reconcile_account_settings(&self) -> Result<()> {
         let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-        for (login_id, account_info) in crate::account::local_logins::records(&instance).await? {
-            self.sync_account(&login_id, &account_info.account_id)
-                .await?;
+        let logins = crate::account::local_logins::records(&instance).await?;
+        if instance
+            .require_local_engine()?
+            .local_account_state_format()
+            .await?
+            == crate::backend::LocalAccountStateFormat::Managed
+        {
+            let tx = self.sync_tree.new_transaction().await?;
+            let mut accounts: std::collections::BTreeSet<_> =
+                super::account_sync_manager::AccountSyncManager::new(&tx)
+                    .managed_accounts()
+                    .await?
+                    .into_iter()
+                    .collect();
+            accounts.extend(logins.into_iter().map(|(_, info)| info.account_id));
+            for account in accounts {
+                self.sync_managed_account(&account).await?;
+            }
+        } else {
+            for (login_id, account_info) in logins {
+                self.sync_account(&login_id, &account_info.account_id)
+                    .await?;
+            }
         }
         Ok(())
     }

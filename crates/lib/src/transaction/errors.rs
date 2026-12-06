@@ -17,6 +17,10 @@ use crate::entry::ID;
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum TransactionError {
+    /// Another writer changed the local Account state before this edit landed.
+    #[error("Local Account state changed before commit")]
+    LocalAccountStateConflict,
+
     /// Transaction has already been committed and cannot be used again
     #[error("Transaction has already been committed")]
     TransactionAlreadyCommitted,

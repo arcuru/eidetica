@@ -209,7 +209,7 @@ pub struct Database {
     /// Private user context carried only by handles opened or created through
     /// an [`AccountSession`](crate::account::AccountSession) session. This owns caller-local sharing
     /// preferences; ordinary database handles remain context-free.
-    local_account: Option<(String, ID)>,
+    local_account: Option<crate::account::local_state::LocalShareScope>,
     /// When `false` (default), reads expose only the maximal all-`Verified`
     /// prefix of the DAG (the "Verified frontier"). When `true`, reads also
     /// include `Unverified` entries. `Failed` entries are dropped regardless.
@@ -534,9 +534,12 @@ impl Database {
         }
     }
 
-    pub(crate) fn with_local_account(self, login_id: &str, account_id: &ID) -> Self {
+    pub(crate) fn with_local_account(
+        self,
+        scope: crate::account::local_state::LocalShareScope,
+    ) -> Self {
         Self {
-            local_account: Some((login_id.to_owned(), account_id.clone())),
+            local_account: Some(scope),
             ..self
         }
     }
@@ -958,10 +961,11 @@ impl Database {
     /// Read this handle owner's private synchronization preferences.
     ///
     /// Database settings belong to the replicated database. Synchronization
-    /// preferences instead live in the owning login's native local record, so only
+    /// preferences instead live in the owning Account's working state, so only
     /// handles returned by [`AccountSession::create_database`](crate::account::AccountSession::create_database)
     /// or [`AccountSession::open_database`](crate::account::AccountSession::open_database) carry this
-    /// capability.
+    /// capability. The managed capability needs the live originating login;
+    /// dropping that login does not revoke the handle's separate target Auth.
     pub async fn sync_settings(&self) -> Result<SyncSettings> {
         self.authorize_sharing().await?;
         Ok(self.tracked_database().await?.sync_settings)
@@ -979,9 +983,14 @@ impl Database {
     /// [`Self::sync_settings`] again.
     pub async fn set_shared(&self, shared: bool) -> Result<()> {
         self.authorize_sharing().await?;
-        let (login_id, account_id) = self.account()?;
+        let scope = self.account()?;
         let instance = self.instance()?;
-        crate::account::local_state::update(&instance, login_id, |state| {
+        if shared {
+            crate::sync::utils::require_network_genesis(
+                &self.get_entry(self.root_id().clone()).await?,
+            )?;
+        }
+        crate::account::local_state::update(&instance, &scope, |state| {
             let tracked = state
                 .databases
                 .get_mut(&self.root_id().to_string())
@@ -992,7 +1001,8 @@ impl Database {
             Ok(())
         })
         .await?;
-        crate::account::local_state::refresh_sync(&instance, login_id, account_id).await?;
+        crate::account::local_state::refresh_sync(&instance, &scope.login_id, &scope.account_id)
+            .await?;
         Ok(())
     }
 
@@ -1038,10 +1048,10 @@ impl Database {
         crate::account::ticket_locator(&self.instance()?, self.root_id()).await
     }
 
-    fn account(&self) -> Result<(&str, &ID)> {
+    fn account(&self) -> Result<Arc<crate::account::local_state::LocalScope>> {
         self.local_account
             .as_ref()
-            .map(|(login, account)| (login.as_str(), account))
+            .and_then(|scope| scope.upgrade())
             .ok_or_else(|| {
                 AccountError::MissingDatabaseCapability {
                     database_id: self.root_id().clone(),
@@ -1051,8 +1061,8 @@ impl Database {
     }
 
     async fn tracked_database(&self) -> Result<TrackedDatabase> {
-        let (login_id, _) = self.account()?;
-        crate::account::local_state::read(&self.instance()?, login_id)
+        let account = self.account()?;
+        crate::account::local_state::read(&self.instance()?, &account)
             .await?
             .databases
             .get(&self.root_id().to_string())
@@ -1452,6 +1462,26 @@ impl Database {
         backend.non_failed_snapshot(self.root_id()).await
     }
 
+    /// An authorized boundary for local Account working-state reads. The
+    /// embedded observer never opportunistically verifies under an append.
+    pub(crate) async fn local_account_snapshot(&self) -> Result<Snapshot> {
+        let instance = self.instance()?;
+        if instance.backend().local_engine().is_none() {
+            return self.snapshot().await;
+        }
+        let key = self
+            .key
+            .as_ref()
+            .ok_or(AuthError::InvalidAuthConfiguration {
+                reason: "Local Account state requires an acting key".to_owned(),
+            })?;
+        Ok(crate::state::StateReader::new(&instance, key)
+            .capture(self.root_id(), crate::state::ReadScope::Verified)
+            .await?
+            .snapshot()
+            .clone())
+    }
+
     /// Keep every tip except `Failed` ones.
     pub(crate) async fn drop_failed(&self, tips: &[ID]) -> Result<Snapshot> {
         let instance = self.instance()?;
@@ -1738,6 +1768,26 @@ impl Database {
                 reason: "No signing key configured for this database".to_string(),
             })?;
         self.validate_key(key).await
+    }
+
+    /// Managed writes cannot leave a reservation behind on a failed proof.
+    /// At this point the caller holds the root lock and already checked the
+    /// accepted main parents. Reuse the verifier without first storing bytes.
+    pub(crate) async fn validate_managed_append(&self, entry: &Entry) -> Result<bool> {
+        let instance = self.instance()?;
+        IN_VERIFY
+            .scope(true, async {
+                entry.validate()?;
+                let PinnedSettings::Complete(auth) =
+                    self.get_historical_settings_for_entry(entry).await?
+                else {
+                    return Ok(false);
+                };
+                AuthValidator::new()
+                    .validate_entry(entry, &auth, Some(&instance))
+                    .await
+            })
+            .await
     }
 
     /// Reconstruct the `_settings` auth config an entry's signature is pinned

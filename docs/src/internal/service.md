@@ -56,7 +56,7 @@ The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
 
 Each frame is a 4-byte big-endian length prefix followed by a JSON-serialized payload. Maximum frame size is 64 MiB (`MAX_FRAME_SIZE`); frames exceeding this are rejected on both read and write. `write_frame`/`read_frame` handle serialization and framing; `read_frame` returns `None` on clean EOF (before any length-prefix byte) and an `UnexpectedEof` I/O error when the stream ends mid-prefix or mid-payload.
 
-The unstable service protocol is v0.1: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 1`.
+The unstable service protocol is v0.2: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 2`.
 Both values must match before any operation is sent.
 Legacy v0 peers without a revision and peers with another revision are rejected; upgrade clients and daemon together.
 There is no capability negotiation, downgrade, or legacy watch fallback.
@@ -70,7 +70,7 @@ Updated service peers tolerate additions at four named extension points:
 
 These are externally tagged JSON enums: a unit variant is a string; a payload variant is a single-key object. Known payloads still use their original strict serde decoders. Malformed JSON or known payloads, unknown required nested types (including auth identities and read scopes), unknown or ambiguous outer server envelopes, and oversize/truncated frames retire the connection. No authority is inferred from an unknown operation. The existing length prefix and 64 MiB cap are unchanged.
 
-These extension points apply only after the v0.1 handshake.
+These extension points apply only after the v0.2 handshake.
 They do not make required payload changes backward compatible.
 In particular, Snapshot-only watches replace bracket notifications, and `GetSnapshot { scope }` replaces `GetVerifiedTips`.
 `#[non_exhaustive]` protects Rust source compatibility, not the wire.
