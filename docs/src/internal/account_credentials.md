@@ -86,7 +86,7 @@ The result is a private installation backup containing the device secret and log
 Keep the old backup; verify and select the complete replacement offline, with the original writer and peer sync stopped.
 Do not overwrite an active store or start two copies of one device identity.
 Preparation replaces derived login-UUID activation with verified Account-scoped settings without starting sync.
-If the device cannot read an Account's imported preferences, they do not activate sync.
+If the device cannot read an Account's imported preferences, its direct policies remain disabled rather than inheriting settings from a parent dependency.
 Peer configuration and the existing sync history stay intact.
 After later writes, rollback requires a matched backup and an explicit decision about those writes.
 There is no SQL dump converter, live promotion or automatic installation of a prepared image.

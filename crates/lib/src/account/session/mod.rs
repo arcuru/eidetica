@@ -244,18 +244,17 @@ impl AccountSession {
     async fn read_state_unpublished(&self) -> Result<super::local_state::LocalAccountState> {
         match &self.caller_state {
             Some(state) => Ok(state.lock().await.clone()),
-            None => super::local_state::read(&self.instance, self.scope()?).await,
+            None => Box::pin(super::local_state::read(&self.instance, self.scope()?)).await,
         }
     }
 
     pub(crate) async fn observe_local_state(&mut self) -> Result<()> {
         let scope = self.scope.as_ref().ok_or(AccountError::InvalidLocalState)?;
         if let Some(database) = scope.managed_database(&self.instance).await? {
-            self.mapping_watches = Some(
-                self.mapping_view
-                    .observe(database, self.account.database(), scope)
-                    .await?,
-            );
+            self.mapping_watches = self
+                .mapping_view
+                .observe(database, self.account.database(), scope)
+                .await?;
             // Register first, then baseline from the authorized handle. A
             // write in the startup gap cannot leave a quiet view stale.
             self.read_local_state().await?;

@@ -62,6 +62,7 @@ credentials. Derived links are a candidate index: when serving a tree, schedulin
 an on-commit send or selecting a sync interval, only linked Accounts whose
 verified preference the device can still read contribute. A device grant can
 end before the next reconciliation updates the stored combined settings.
+A failed preference read preserves known direct policies, so a dependency cannot inherit a parent's enabled setting merely because its own policy is unreadable.
 This does not cancel a transfer already admitted or remove an explicit peer link.
 Direct host backup/restore is a separate operation, not a peer-sync exception.
 See [local Account state and the format boundary](account_credentials.md#instance-local-account-state-database).

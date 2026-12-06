@@ -148,7 +148,13 @@ impl InMemory {
         }
         inner.managed_account_state = true;
         let instance = Instance::open_backend(Box::new(candidate)).await?;
+        let mut direct = Vec::new();
         for (id, (rows, signers)) in groups {
+            direct.extend(
+                rows.databases
+                    .values()
+                    .map(|row| (id.clone(), row.database_id.clone())),
+            );
             let mut admin = None;
             for signer in signers {
                 let account = signer.open_account(&instance).await?;
@@ -176,7 +182,7 @@ impl InMemory {
             .await?
             .and_then(|metadata| metadata.sync_db)
         {
-            crate::sync::Sync::reconcile_account_restore(&instance, &sync_root).await?;
+            crate::sync::Sync::reconcile_account_restore(&instance, &sync_root, &direct).await?;
         }
         let engine = instance.require_local_engine()?;
         let backend = engine
