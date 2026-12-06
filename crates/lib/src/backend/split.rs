@@ -275,6 +275,14 @@ impl BackendImpl for SplitBackend {
         self.primary.local_account_names().await
     }
 
+    async fn local_account_state_format(&self) -> Result<crate::backend::LocalAccountStateFormat> {
+        self.primary.local_account_state_format().await
+    }
+
+    async fn activate_managed_local_account_state(&self) -> Result<()> {
+        self.primary.activate_managed_local_account_state().await
+    }
+
     async fn resolve_store_state(&self, request: &StoreStateRequest) -> Result<Option<RecordView>> {
         if request.lifecycle == StoreStateLifecycle::Derived {
             let view = self.cache.resolve_store_state(request).await?;

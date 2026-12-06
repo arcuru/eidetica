@@ -68,8 +68,8 @@ pub async fn list(
     Ok(())
 }
 
-/// Reset only local trust state. This must not use the general backend factory:
-/// that factory creates directories and treats corrupt in-memory files as empty.
+/// Reset only local trust state. Unlike the general backend factory, this
+/// operation requires existing storage and must not create an empty database.
 pub async fn reset_local_verification(
     args: &DbResetArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {

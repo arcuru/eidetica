@@ -350,8 +350,11 @@ file or treats corrupt JSON as an empty instance.
 #### Storage compatibility and older candidate data
 
 SQL schema and InMemory persistence versions are independent internal integer
-format counters, not release versions or stability levels. SQL currently uses `7`
-and InMemory uses `4`. Mainline SQL `0` migrates directly to `7`; unversioned or
+format counters, not release versions or stability levels. Native stores use SQL `7`
+and InMemory `4`; SQL `8` and InMemory `5` mark stores with managed local Account state.
+Opening a native store does not activate this format. To prepare a separate managed JSON image, see [offline restore](../internal/account_credentials.md#native-compatibility-and-offline-boundary).
+Do not point an older CLI at the managed image: some versions interpret an InMemory load failure as a fresh database.
+Mainline SQL `0` migrates directly to `7`; unversioned or
 explicit `_v: 0` InMemory files reconstruct retained state on load and write `4`
 on next save. SQL `4` reconstructs the non-Failed frontier on upgrade, and the
 v6 upgrade rebuilds raw main and Store tips once. SQL v7 backfills verified

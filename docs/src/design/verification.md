@@ -395,8 +395,9 @@ replace Doc's deterministic conflict resolution.
 ## Persistence, restart and forward migration
 
 SQL `schema_version` and InMemory JSON `_v` are **independent internal integer
-format revision counters**. SQL uses `7` and InMemory uses `4`; they are not release
-versions, SemVer or a stability scale. A format change requiring migration
+format revision counters**. Native stores use SQL `7` and InMemory `4`; they are not release
+versions, SemVer or a stability scale.
+SQL `8` and InMemory `5` mark managed local Account state (below). A format change requiring migration
 advances the relevant counter and supplies an explicit supported forward path.
 Do not renumber existing data or infer a migration merely from integer ordering.
 The current supported matrix is:
@@ -410,13 +411,16 @@ The current supported matrix is:
 | Mainline SQL `4`                                          | Build the non-Failed frontier and rebuild raw tips; preserve local accounts, cache accounting and trust state.            |
 | SQL `5`                                                   | Rebuild raw main and Store tips, then backfill verified index ancestry.                                                   |
 | SQL `6`                                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
-| SQL `7`                                                   | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
+| SQL `7` with the required ancestry layout                  | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
+| SQL `7` missing the required ancestry layout               | Refuse before schema initialization, including earlier managed Account candidates.                                       |
+| SQL `8`                                                   | Same layout as native `7`, with managed local Account state; never produced by migration.                                  |
 | SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
-| SQL above `7`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
+| SQL above `8`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
 | InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `4`.                  |
 | InMemory `_v: 2`                                          | Reconstruct only the non-Failed frontier and child counts; next save writes `4` with empty local-account storage.         |
 | Mainline InMemory `_v: 3`                                 | Reconstruct only the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `4`. |
 | InMemory `_v: 4`                                          | Use persisted labels, frontiers, child counts and local accounts without history repair.                                  |
+| InMemory `_v: 5`                                          | As `4`, with managed local Account state; saves keep `5`.                                                                 |
 | InMemory other `_v`                                       | Refuse; includes experimental `1` and future versions. Invalid encodings also fail deserialization.                       |
 
 SQL migration preserves immutable Entry bytes, parent/subtree records and instance
@@ -433,6 +437,19 @@ Promotion maintains these links atomically with verification. A lookup checks th
 owning tree and current status; the links contain no decoded Type or config data.
 The divergent experimental SQL `4` and JSON `3` non-Failed formats are not
 supported mainline upgrade sources.
+Managed local Account state is selected with
+`BackendImpl::activate_managed_local_account_state` only on positively fresh
+storage: no Entries, Instance metadata or secrets, or local account records.
+Any populated store is refused and keeps its native format; no migration or
+save promotes a native store, and a managed store never saves as native.
+Preparing a [separate managed JSON restore image](../internal/account_credentials.md#native-compatibility-and-offline-boundary) does not change the source image.
+The mainline SQL `7` constructor and InMemory `4` decoder reject managed stores.
+Do not use earlier managed Account candidate binaries on mainline SQL `7`: they use the same marker for a different format.
+Some older CLIs treat an InMemory load error as an empty database; do not use them to open or test a managed image.
+Roll back only with a compatible backup restored to a separate location.
+On managed storage, native per-login `account-state:` records are neither read
+nor written, embedded or through the service, so a missing record is never
+treated as empty state. Custom backends report native and cannot be activated.
 Exclusive startup may reclaim disposable retired/abandoned cache rows. Failed decisions remain Failed. Failure rolls back
 the migration; version refusal is not a wholly read-only open, since ownership
 bookkeeping and SQLite WAL setup can precede the schema check.

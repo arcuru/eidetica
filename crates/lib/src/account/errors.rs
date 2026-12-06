@@ -8,6 +8,55 @@ pub enum AccountError {
     #[error("Invalid installation-local account state")]
     InvalidLocalState,
 
+    #[error("Opaque sync properties cannot be stored in shared local Account state")]
+    UnclassifiedLocalProperties,
+
+    #[error("Offline restore held for Account {account_id}: {reason}")]
+    OfflineRestoreHeld {
+        account_id: ID,
+        reason: &'static str,
+    },
+
+    #[error(
+        "Native per-login Account state is unavailable on storage using managed local Account state"
+    )]
+    NativeLocalStateOnManagedStorage,
+
+    #[error("Invalid local Account state database: {reason}")]
+    InvalidLocalAccountDatabase { reason: String },
+
+    #[error("Local Account state kept changing during a read; retry")]
+    LocalStateContended,
+
+    #[error("Local Account state is unavailable: {reason}")]
+    LocalStateUnavailable { reason: String },
+
+    #[error(
+        "Private Account state persisted, but the working-state update did not complete: {source}"
+    )]
+    LocalStatePartiallyUpdated { source: Box<crate::Error> },
+
+    /// The signed working-set Entry may already be stored. Check its CID before retrying.
+    #[error("Local Account state Entry {entry_id} was not acknowledged: {source}")]
+    LocalStateCommitUnacknowledged {
+        entry_id: ID,
+        source: Box<crate::Error>,
+    },
+
+    #[error("Key {key_id} is held, but its working-state update did not complete: {source}")]
+    KeyMetadataIncomplete {
+        key_id: String,
+        source: Box<crate::Error>,
+    },
+
+    #[error(
+        "Local Account state Entry {entry_id} committed, but sync reconciliation failed: {source}"
+    )]
+    LocalStateSyncPending {
+        entry_id: ID,
+        source: Box<crate::Error>,
+    },
+
     #[error("Account not found: {username}")]
     AccountNotFound { username: String },
 
