@@ -350,12 +350,17 @@ file or treats corrupt JSON as an empty instance.
 #### Storage compatibility and older candidate data
 
 SQL schema and InMemory persistence versions are independent internal integer
-format counters, not release versions or stability levels. Check the
-[supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
+format counters, not release versions or stability levels. Native stores use SQL `7`
+and InMemory `4`; SQL `8` and InMemory `5` mark stores with managed local Account state.
+Opening a native store does not activate the managed format. To prepare a separate managed
+JSON image, see [offline restore](../internal/account_credentials.md#native-compatibility-and-offline-boundary).
+Do not point an older CLI at the managed image: some versions interpret an InMemory load failure as a fresh database.
+
+Check the [supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
 for your stored format before upgrading. SQL schema, version and any label or tip
 changes commit together. The SQL v7 upgrade backfills verified index ancestry;
 subsequent opens use the persisted frontiers and index. InMemory rebuilds the
-index on load and still writes JSON `_v: 4`. Format migration does not reverify history.
+index on load. Format migration does not reverify history.
 
 A matching version number does not make a candidate layout a supported mainline
 format. The divergent experimental SQL `4` and InMemory JSON `3` layouts are

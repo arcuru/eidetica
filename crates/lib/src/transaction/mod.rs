@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Database, Error, Result, Snapshot, Store,
+    account::AccountError,
     auth::{
         AuthSettings,
         crypto::PrivateKey,
@@ -1550,7 +1551,12 @@ impl Transaction {
     /// A `Result<ID>` containing the ID of the committed entry.
     pub async fn commit(self) -> Result<ID> {
         // Committing is already near the limit of a 2 MiB stack in deep callers.
-        Box::pin(self.commit_inner(None)).await
+        Box::pin(self.commit_inner(None, false)).await
+    }
+
+    /// A working-set edit must not be replayed if the signed append may have landed.
+    pub(crate) async fn commit_working_set(self) -> Result<ID> {
+        Box::pin(self.commit_inner(None, true)).await
     }
 
     /// Commit while the caller holds this database's per-tree write lock.
@@ -1561,10 +1567,14 @@ impl Transaction {
         self,
         guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<ID> {
-        Box::pin(self.commit_inner(Some(guard))).await
+        Box::pin(self.commit_inner(Some(guard), false)).await
     }
 
-    async fn commit_inner(mut self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
+    async fn commit_inner(
+        mut self,
+        guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+        working_set: bool,
+    ) -> Result<ID> {
         let structured = self.freeze_staging()?;
         {
             let staged = self.logical_record_mutations.lock().unwrap().clone();
@@ -1953,27 +1963,48 @@ impl Transaction {
         let id = entry.id();
 
         // Write entry through Instance which handles backend storage and callback dispatch
-        if let Some(guard) = guard {
+        let submitted = if let Some(guard) = guard {
             instance
                 .put_entry_under_tree_lock(
                     guard,
                     self.db.root_id(),
                     verification_status,
-                    entry.clone(),
+                    entry,
                     WriteSource::Local,
                 )
-                .await?;
+                .await
         } else {
             instance
                 .put_entry(
                     self.db.root_id(),
                     verification_status,
-                    entry.clone(),
+                    entry,
                     WriteSource::Local,
                 )
-                .await?;
+                .await
+        };
+        match submitted {
+            Ok(()) => Ok(id),
+            Err(error) if !working_set => Err(error),
+            Err(Error::Transaction(error))
+                if matches!(
+                    *error,
+                    TransactionError::LocalAccountStateConflict
+                        | TransactionError::EntryValidationFailed
+                ) =>
+            {
+                Err(Error::Transaction(error))
+            }
+            Err(Error::Account(error))
+                if matches!(*error, AccountError::LocalStateSyncPending { .. }) =>
+            {
+                Err(Error::Account(error))
+            }
+            Err(error) => Err(AccountError::LocalStateCommitUnacknowledged {
+                entry_id: id,
+                source: Box::new(error),
+            }
+            .into()),
         }
-
-        Ok(id)
     }
 }

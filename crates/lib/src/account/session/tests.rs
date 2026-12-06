@@ -64,7 +64,11 @@ async fn local_mapping_edit_without_exchange_does_not_publish_cache() -> Result<
     let key = user.get_default_key()?;
     let tree = ID::from_bytes("staged-only");
     let before = super::super::local_state::read_raw(&instance, user.login_id()).await?;
-    let mut staged = super::super::local_state::read(&instance, user.login_id()).await?;
+    let mut staged = super::super::local_state::read(
+        &instance,
+        &super::super::local_state::LocalScope::background(user.login_id(), user.account().id()),
+    )
+    .await?;
     AccountSession::map_key_in_state(&mut staged, &key, &tree, SigKey::from_pubkey(&key))?;
     assert_eq!(user.key_mapping(&key, &tree)?, None);
     drop(staged);

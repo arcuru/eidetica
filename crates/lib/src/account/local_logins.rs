@@ -101,7 +101,12 @@ pub(crate) async fn list(users_db: &Database) -> Result<Vec<String>> {
 
 /// Internal daemon enumeration includes disabled logins without unlocking keys.
 pub(crate) async fn records(instance: &Instance) -> Result<Vec<(String, AccountInfo)>> {
-    let backend = instance.require_local_engine()?;
+    records_from(instance.require_local_engine()?.as_ref()).await
+}
+
+pub(super) async fn records_from(
+    backend: &dyn crate::backend::BackendImpl,
+) -> Result<Vec<(String, AccountInfo)>> {
     let mut records = Vec::new();
     for name in backend.local_account_names().await? {
         if let Some(username) = name.strip_prefix(PREFIX) {

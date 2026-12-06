@@ -94,6 +94,9 @@ pub fn service_error_to_eidetica_error(err: ServiceError) -> crate::Error {
             crate::transaction::TransactionError::EntryValidationFailed.into()
         }
         ("sync", "AccessGrantRequired") => crate::sync::SyncError::AccessGrantRequired.into(),
+        ("transaction", "LocalAccountStateConflict") => {
+            crate::transaction::TransactionError::LocalAccountStateConflict.into()
+        }
         ("state", "Refused") => StateError::Refused.into(),
         ("state", "Denied") => StateError::Denied.into(),
         ("state", "InvalidBoundary") => StateError::InvalidBoundary.into(),
