@@ -21,16 +21,16 @@ async fn read_tracked(
     login_id: &str,
     account_id: &ID,
     managed: bool,
-) -> Result<BTreeMap<String, TrackedDatabase>> {
+) -> Result<Option<BTreeMap<String, TrackedDatabase>>> {
     if !managed {
         let scope = local_state::LocalScope::background(login_id, account_id);
-        return Ok(local_state::read(instance, &scope).await?.databases);
+        return Ok(Some(local_state::read(instance, &scope).await?.databases));
     }
-    match local_db::read_tracking(instance, account_id).await {
-        Ok(tracked) => Ok(tracked),
+    match Box::pin(local_db::read_tracking(instance, account_id)).await {
+        Ok(tracked) => Ok(Some(tracked)),
         Err(error) => {
             tracing::warn!(%login_id, %error, "local Account state reconciliation unavailable");
-            Ok(Default::default())
+            Ok(None)
         }
     }
 }
@@ -82,8 +82,12 @@ impl AccountSyncManager<'_> {
         let mut settings = Vec::new();
         for source in self.get_linked_accounts(target).await? {
             if let Some(account) = source.strip_prefix("account:")
-                && let Ok(preference) =
-                    local_db::device_preference(instance, &ID::parse(account)?, target).await
+                && let Ok(preference) = Box::pin(local_db::device_preference(
+                    instance,
+                    &ID::parse(account)?,
+                    target,
+                ))
+                .await
                 && preference.sync_enabled
             {
                 settings.push(preference);
@@ -100,13 +104,28 @@ impl Sync {
     pub(crate) async fn reconcile_account_restore(
         instance: &crate::Instance,
         sync_root: &ID,
+        direct: &[(ID, ID)],
     ) -> Result<()> {
         let sync = Self::open(instance, sync_root).await?;
         let tx = sync.sync_tree.new_transaction().await?;
-        if AccountSyncManager::new(&tx)
-            .clear_derived_activation()
-            .await?
-        {
+        let manager = AccountSyncManager::new(&tx);
+        if manager.clear_derived_activation().await? {
+            tx.commit().await?;
+        }
+        let tx = sync.sync_tree.new_transaction().await?;
+        let manager = AccountSyncManager::new(&tx);
+        // Import only the existence of direct policies, initially disabled.
+        // A later device-authorized read may enable them. A denied read is
+        // not evidence of absence and must never restore inheritance.
+        for (account, target) in direct {
+            manager
+                .link_account_to_database(target, source_id(true, "", account))
+                .await?;
+            manager
+                .set_combined_settings(target, &SyncSettings::disabled())
+                .await?;
+        }
+        if !direct.is_empty() {
             tx.commit().await?;
         }
         sync.reconcile_account_settings().await
@@ -189,7 +208,22 @@ impl Sync {
 
         let local = match login_accounts.get(user_uuid_str) {
             Some((login, account)) => read_tracked(&instance, login, account, managed).await?,
-            None => BTreeMap::new(),
+            None => Some(BTreeMap::new()),
+        };
+        let Some(local) = local else {
+            // Keep existing links as direct policies. Their own unreadable
+            // contributions are suppressed; other readable Accounts still count.
+            // A fresh read must reconcile even if its rows have not changed.
+            if old_tips.is_empty() {
+                return Ok(());
+            }
+            for target in user_mgr.get_linked_databases(user_uuid_str).await? {
+                refresh_combined_settings(&instance, &user_mgr, &target, managed, &login_accounts)
+                    .await?;
+            }
+            user_mgr.update_tracked_tips(user_uuid_str, &[]).await?;
+            tx.commit().await?;
+            return Ok(());
         };
         let mut all_tracked: Vec<_> = local.into_values().collect();
         all_tracked.sort_by_key(|tracked| tracked.database_id.to_string());
@@ -318,8 +352,9 @@ async fn refresh_combined_settings(
         let Some((login, account)) = login_accounts.get(&source) else {
             continue;
         };
-        let tracked = read_tracked(instance, login, account, managed).await?;
-        if let Some(tracked) = tracked.get(&key) {
+        if let Some(rows) = read_tracked(instance, login, account, managed).await?
+            && let Some(tracked) = rows.get(&key)
+        {
             settings.push(tracked.sync_settings.clone());
         }
     }
@@ -408,12 +443,15 @@ mod tests {
         sync.reconcile_account_settings().await?;
         let tx = sync.sync_tree.new_transaction().await?;
         let manager = AccountSyncManager::new(&tx);
-        assert!(manager.get_linked_accounts(&target_id).await?.is_empty());
+        assert_eq!(
+            manager.get_linked_accounts(&target_id).await?,
+            [source_id(true, "", account.root_id())]
+        );
         assert!(
-            !manager
+            manager
                 .get_combined_settings(&target_id)
                 .await?
-                .is_some_and(|settings| settings.sync_enabled)
+                .is_some_and(|settings| !settings.sync_enabled)
         );
         Ok(())
     }
@@ -500,17 +538,15 @@ mod tests {
         let db = Database::open(&restored, &sync_root).await?;
         let tx = db.new_transaction().await?;
         let manager = AccountSyncManager::new(&tx);
-        assert!(
-            manager
-                .get_linked_accounts(denied.root_id())
-                .await?
-                .is_empty()
+        assert_eq!(
+            manager.get_linked_accounts(denied.root_id()).await?,
+            [source_id(true, "", first.account().id())]
         );
         assert!(
-            !manager
+            manager
                 .get_combined_settings(denied.root_id())
                 .await?
-                .is_some_and(|settings| settings.sync_enabled)
+                .is_some_and(|settings| !settings.sync_enabled)
         );
         assert_eq!(
             manager.get_linked_accounts(allowed.root_id()).await?,
