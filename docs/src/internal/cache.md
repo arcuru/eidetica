@@ -12,6 +12,9 @@ The default opaque builder folds Store deltas in canonical historical order, ser
 A cold read builds and publishes the record set; a warm read resolves the published record set and reads that record.
 The runtime is generic over the Store CRDT type and does not assume `Doc`.
 
+Entries may arrive before their parents, so the raw frontier can be available before the Store history is complete.
+A cold read that reaches a missing Store ancestor fails without publishing a value; retrying the same Snapshot after the ancestor arrives can fold the complete history.
+
 Cached-state construction writes into a private build first.
 A failed fold, serialization, private write, or publish leaves no partial published record set.
 Published derived record sets are immutable.
