@@ -325,7 +325,9 @@ Once configured, the sync system handles:
 - **Immediate sync** on commit (if `sync_on_commit: true`)
 - **Periodic sync** at configured intervals
 - **Retry** with exponential backoff for failed sends
-- **Bidirectional transfer** in each sync operation
+- **Reverse sends** when the receiving peer is entitled to the data
+
+Public databases can send over any configured transport. Protected sends need a channel that proves the receiving device's key (currently Iroh) and Read permission at the sender's current Verified cut. A grant to a user key supports authenticated pulls; it does not authorize a push to that user's device. See [device membership on a second laptop](identity_guide.md#add-a-second-laptops-device-key).
 
 ## Troubleshooting
 
