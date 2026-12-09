@@ -178,7 +178,7 @@ async fn verified_sync_bootstrap_and_incremental_serve_only_verified_frontier() 
 async fn verified_sync_direct_send_refuses_nonverified_payload_before_network() -> Result<()> {
     use eidetica::{
         Database,
-        auth::crypto::PrivateKey,
+        auth::{AuthKey, Permission, crypto::PrivateKey},
         crdt::Doc,
         sync::{Address, transports::http::HttpTransport},
     };
@@ -195,6 +195,18 @@ async fn verified_sync_direct_send_refuses_nonverified_payload_before_network() 
     let db = Database::create(&source, PrivateKey::generate(), Doc::new()).await?;
     let engine = source.backend().local_engine().unwrap();
     let root = engine.get(db.root_id()).await?;
+    assert!(
+        sender
+            .send_entries(std::slice::from_ref(&root), &address)
+            .await
+            .is_err()
+    );
+    assert!(!recipient.has_entry(&root.id()).await);
+    let tx = db.new_transaction().await?;
+    tx.get_settings()?
+        .set_global_auth_key(AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
     sender
         .send_entries(std::slice::from_ref(&root), &address)
         .await?;

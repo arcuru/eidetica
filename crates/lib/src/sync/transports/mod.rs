@@ -11,6 +11,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     Entry, Result,
+    auth::crypto::PublicKey,
     crdt::Doc,
     store::Registered,
     sync::{
@@ -109,6 +110,13 @@ pub trait TransportBuilder: Send {
     async fn build(self, persisted: Doc) -> Result<(Self::Transport, Option<Doc>)>;
 }
 
+/// A connection bound to a device's proven Instance key, not just its address.
+#[async_trait]
+pub trait AuthenticatedSyncConnection: Send + Sync {
+    /// Submit a request on the very connection that proved the recipient key.
+    async fn send_request(&self, request: &SyncRequest) -> Result<SyncResponse>;
+}
+
 /// Trait for implementing sync communication over different transports.
 ///
 /// Each transport implementation (HTTP, Iroh, etc.) must
@@ -156,6 +164,18 @@ pub trait SyncTransport: Send + Sync {
     /// # Returns
     /// The response from the peer, or an error if the request failed.
     async fn send_request(&self, address: &Address, request: &SyncRequest) -> Result<SyncResponse>;
+
+    /// Open a confidential channel and verify that its other endpoint holds
+    /// `expected`. An earlier handshake on a different connection is not proof.
+    /// `None` means this transport cannot prove a recipient; protected entries
+    /// must not be submitted through `send_request` as a fallback.
+    async fn connect_authenticated(
+        &self,
+        _address: &Address,
+        _expected: &PublicKey,
+    ) -> Result<Option<Box<dyn AuthenticatedSyncConnection>>> {
+        Ok(None)
+    }
 
     /// Send entries to a sync peer and ensure they are acknowledged.
     ///
