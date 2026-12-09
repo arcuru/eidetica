@@ -417,6 +417,10 @@ impl BackendImpl for SplitBackend {
         self.primary.verified_snapshot(tree).await
     }
 
+    async fn verified_snapshot_bounded(&self, tree: &ID, max_tips: usize) -> Result<Snapshot> {
+        self.primary.verified_snapshot_bounded(tree, max_tips).await
+    }
+
     async fn non_failed_snapshot(&self, tree: &ID) -> Result<Snapshot> {
         self.primary.non_failed_snapshot(tree).await
     }
