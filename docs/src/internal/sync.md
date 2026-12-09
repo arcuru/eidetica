@@ -110,7 +110,13 @@ For a full pull containing an invalid sibling, acquisition can request proof thr
 
 `Sync::sync_tree_snapshot_with_peer_as` offers a bounded historical pull and recursive proof acquisition without a reverse full-replica push.
 Historical requests do not enter the named-key grant/approval lifecycle or add read authority.
-The existing unbounded API continues to perform independently authorized bidirectional full-replica sync.
+The unbounded API can also send entries back to the peer, but a successful pull does not authorize a reverse send.
+
+## Outgoing entries
+
+Queue drains, retries, direct sends and incremental send-back check every database in the batch at its current, locally adopted Verified cut. Prior grants, peer registration, and the sender's foreground credentials don't authorize disclosure. Removing a member from an Identity stops new protected sends after the sending replica adopts removal for the target database.
+
+Public batches still travel over ordinary routes. To send a protected batch, the recipient must hold Read and prove its Instance key on the same encrypted connection that will carry the entries. Iroh derives a connection binding using its TLS exporter; the receiving Instance signs it with a separate Ed25519ph context. The transport probe does not change application request or entry formats. HTTP and peers without that proof cannot receive protected pushes; an authorized user can still use a signed foreground pull over a trusted channel. The address-only `Sync::send_entries` cannot select a device for protected entries.
 
 ## Architecture
 

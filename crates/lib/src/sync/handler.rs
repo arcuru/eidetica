@@ -28,7 +28,7 @@ use crate::{
     Database, Entry, Error, Instance, Result, Snapshot, WeakInstance,
     auth::{
         AuthSettings, Permission,
-        crypto::{PublicKey, create_challenge_response, generate_challenge},
+        crypto::{CHALLENGE_SIZE, PublicKey, create_challenge_response, generate_challenge},
     },
     database::fold_settings_entries,
     entry::ID,
@@ -56,6 +56,13 @@ pub trait SyncHandler: Send + std::marker::Sync {
     /// The appropriate response for the given request.
     async fn handle_request(&self, request: &SyncRequest, context: &RequestContext)
     -> SyncResponse;
+
+    /// Prove this Instance key on a transport's confidential channel. The
+    /// binding must be derived locally by the receiving transport, never taken
+    /// from a network request. Not all handlers represent an Instance.
+    fn prove_recipient(&self, _binding: &[u8; 32]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// How far a request's timestamp may sit from our clock, in either direction.
@@ -529,6 +536,14 @@ fn allows_incoming_route_updates(context: &RequestContext) -> bool {
 
 #[async_trait]
 impl SyncHandler for SyncHandlerImpl {
+    fn prove_recipient(&self, binding: &[u8; 32]) -> Option<Vec<u8>> {
+        let instance = self.instance().ok()?;
+        Some(crate::auth::crypto::sign_sync_recipient(
+            binding,
+            instance.signing_key().ok()?,
+        ))
+    }
+
     async fn handle_request(
         &self,
         request: &SyncRequest,
@@ -880,6 +895,11 @@ impl SyncHandlerImpl {
                     "Protocol version mismatch: expected {}, got {}",
                     PROTOCOL_VERSION, request.protocol_version
                 ));
+            }
+
+            // A discovery handshake is not a general-purpose signing API.
+            if request.challenge.len() != CHALLENGE_SIZE {
+                return SyncResponse::Error("invalid handshake challenge length".into());
             }
 
             // Get device signing key from backend
