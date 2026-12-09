@@ -49,12 +49,41 @@ pub(super) async fn lock_tree(
 
 /// Read only the retained frontier; ordinary opens and reads never repair history.
 pub async fn verified_snapshot(backend: &SqlxBackend, tree: &ID) -> Result<Snapshot> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT entry_id FROM verified_tips WHERE tree_id = $1")
-            .bind(tree.to_string())
-            .fetch_all(backend.pool())
-            .await
-            .sql_context("Failed to read verified frontier")?;
+    read_frontier(backend, tree, None).await
+}
+
+pub(super) async fn verified_snapshot_bounded(
+    backend: &SqlxBackend,
+    tree: &ID,
+    max_tips: usize,
+) -> Result<Snapshot> {
+    read_frontier(backend, tree, Some(max_tips)).await
+}
+
+async fn read_frontier(
+    backend: &SqlxBackend,
+    tree: &ID,
+    max_tips: Option<usize>,
+) -> Result<Snapshot> {
+    let tree_id = tree.to_string();
+    let query = match max_tips {
+        Some(max_tips) => {
+            let limit = i64::try_from(max_tips.saturating_add(1)).unwrap_or(i64::MAX);
+            sqlx::query_as("SELECT entry_id FROM verified_tips WHERE tree_id = $1 LIMIT $2")
+                .bind(tree_id)
+                .bind(limit)
+        }
+        None => {
+            sqlx::query_as("SELECT entry_id FROM verified_tips WHERE tree_id = $1").bind(tree_id)
+        }
+    };
+    let rows: Vec<(String,)> = query
+        .fetch_all(backend.pool())
+        .await
+        .sql_context("Failed to read verified frontier")?;
+    if let Some(max_tips) = max_tips.filter(|&max_tips| rows.len() > max_tips) {
+        return Err(BackendError::VerifiedFrontierTooLarge { max_tips }.into());
+    }
     Ok(Snapshot::new(
         rows.into_iter()
             .map(|(id,)| ID::parse(&id))

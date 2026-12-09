@@ -943,6 +943,18 @@ impl BackendImpl for InMemory {
         Ok(storage::verified_snapshot(&inner, tree))
     }
 
+    async fn verified_snapshot_bounded(&self, tree: &ID, max_tips: usize) -> Result<Snapshot> {
+        let inner = self.inner.read().unwrap();
+        if inner
+            .verified
+            .get(tree)
+            .is_some_and(|state| state.frontier.len() > max_tips)
+        {
+            return Err(BackendError::VerifiedFrontierTooLarge { max_tips }.into());
+        }
+        Ok(storage::verified_snapshot(&inner, tree))
+    }
+
     async fn repair_verification(&self, tree: &ID) -> Result<crate::backend::VerificationRepair> {
         let mut inner = self.inner.write().unwrap();
         storage::repair_verification(&mut inner, tree)

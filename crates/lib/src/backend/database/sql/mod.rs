@@ -1366,6 +1366,10 @@ impl BackendImpl for SqlxBackend {
         verified::verified_snapshot(self, tree).await
     }
 
+    async fn verified_snapshot_bounded(&self, tree: &ID, max_tips: usize) -> Result<Snapshot> {
+        verified::verified_snapshot_bounded(self, tree, max_tips).await
+    }
+
     async fn repair_verification(&self, tree: &ID) -> Result<crate::backend::VerificationRepair> {
         verified::repair_verification(self, tree).await
     }

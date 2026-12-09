@@ -82,6 +82,14 @@ pub enum BackendError {
     #[error("Bounded Entry reads are not supported by this backend")]
     BoundedEntryReadUnsupported,
 
+    /// The retained verified frontier exceeds the caller's tip cap.
+    #[error("Verified frontier exceeds the {max_tips}-tip read limit")]
+    VerifiedFrontierTooLarge { max_tips: usize },
+
+    /// The backend cannot read the verified frontier with a tip cap.
+    #[error("Bounded verified frontier reads are not supported by this backend")]
+    BoundedVerifiedFrontierUnsupported,
+
     /// Entry failed structural validation.
     #[error("Entry {entry_id} failed validation: {reason}")]
     EntryValidationFailed {

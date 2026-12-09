@@ -15,10 +15,11 @@ use std::{
 };
 
 use eidetica::{
-    Instance, NewAccount, Snapshot,
+    Error, Instance, NewAccount, Snapshot,
     backend::{
-        BackendImpl, InstanceMetadata, InstanceSecrets, RecordMutations, RecordPage, RecordRange,
-        RecordView, StagingToken, StoreStateRequest, VerificationStatus,
+        BackendError, BackendImpl, InstanceMetadata, InstanceSecrets, RecordMutations, RecordPage,
+        RecordRange, RecordView, SplitBackend, StagingToken, StoreStateRequest, VerificationStatus,
+        database::InMemory,
     },
     crdt::Doc,
     entry::{Entry, ID},
@@ -146,6 +147,50 @@ async fn verified_snapshot_empty_until_root_verified() {
         .await
         .unwrap();
     assert_verified(&*backend, &root_id, std::slice::from_ref(&root_id)).await;
+}
+
+#[tokio::test]
+async fn bounded_verified_snapshot_counts_only_verified_tips() {
+    let primary = test_backend().await;
+    let root = root_entry();
+    let tree = root.id();
+    primary.put(root).await.unwrap();
+    let split = SplitBackend::new(primary, Box::new(InMemory::new()));
+    let backends = [split.primary(), &split as &dyn BackendImpl];
+    for backend in backends {
+        assert_eq!(
+            backend.verified_snapshot_bounded(&tree, 0).await.unwrap(),
+            Snapshot::EMPTY
+        );
+    }
+
+    let parents = std::slice::from_ref(&tree);
+    let a = child_entry(&tree, parents, "a", 1);
+    let b = child_entry(&tree, parents, "b", 1);
+    let unverified = child_entry(&tree, parents, "unverified", 1);
+    let expected = Snapshot::new(vec![a.id(), b.id()]);
+    let raw = Snapshot::new(vec![a.id(), b.id(), unverified.id()]);
+    promote(&split, parents).await;
+    split.primary().put_verified(a).await.unwrap();
+    split.primary().put_verified(b).await.unwrap();
+    split.put(unverified).await.unwrap();
+    assert_eq!(split.snapshot(&tree).await.unwrap(), raw);
+
+    for backend in backends {
+        for cap in [2, usize::MAX] {
+            assert_eq!(
+                backend.verified_snapshot_bounded(&tree, cap).await.unwrap(),
+                expected
+            );
+        }
+        for cap in [0, 1] {
+            assert!(matches!(
+                backend.verified_snapshot_bounded(&tree, cap).await,
+                Err(Error::Backend(err))
+                    if matches!(*err, BackendError::VerifiedFrontierTooLarge { max_tips } if max_tips == cap)
+            ));
+        }
+    }
 }
 
 #[tokio::test]
