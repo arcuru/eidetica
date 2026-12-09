@@ -1,0 +1,99 @@
+//! Authorization for unsolicited entries. Pull responses use `history` directly.
+
+use std::collections::HashSet;
+
+use crate::{Entry, Instance, Result, auth::crypto::PublicKey};
+
+use super::{
+    Address, SyncError,
+    history::{self, ReadAccess},
+    protocol::{SyncRequest, SyncResponse},
+    transports::{AuthenticatedSyncConnection, SyncTransport},
+    utils::require_verified_entries,
+};
+
+/// Check every represented database at its own locally adopted Verified cut.
+/// Returns whether a recipient proof is required before transmitting the batch.
+pub(super) async fn requires_recipient_proof(
+    instance: &Instance,
+    entries: &[Entry],
+    recipient: Option<&PublicKey>,
+) -> Result<bool> {
+    let engine = instance.require_local_engine()?;
+    require_verified_entries(engine.as_ref(), entries).await?;
+    let trees: HashSet<_> = entries
+        .iter()
+        .map(|entry| entry.root().unwrap_or_else(|| entry.id()))
+        .collect();
+    let mut protected = false;
+    for tree in trees {
+        let cut = engine.verified_snapshot(&tree).await?;
+        match history::read_access_at(instance, &tree, &cut, recipient).await? {
+            ReadAccess::Public => {}
+            ReadAccess::Recipient => protected = true,
+            ReadAccess::Denied => {
+                return Err(SyncError::PermissionDenied(
+                    "recipient is not authorized to read an outgoing database".into(),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(protected)
+}
+
+pub(super) struct RecipientConnection {
+    key: PublicKey,
+    channel: Box<dyn AuthenticatedSyncConnection>,
+}
+
+pub(super) async fn connect_recipient(
+    transport: &dyn SyncTransport,
+    address: &Address,
+    recipient: &PublicKey,
+) -> Result<RecipientConnection> {
+    let channel = transport
+        .connect_authenticated(address, recipient)
+        .await?
+        .ok_or_else(|| {
+            SyncError::AuthenticationFailed("transport cannot prove the recipient key".into())
+        })?;
+    Ok(RecipientConnection {
+        key: recipient.clone(),
+        channel,
+    })
+}
+
+pub(super) async fn send_to_address(
+    instance: &Instance,
+    transport: &dyn SyncTransport,
+    address: &Address,
+    entries: Vec<Entry>,
+    recipient: Option<&PublicKey>,
+) -> Result<SyncResponse> {
+    let channel = match recipient {
+        Some(key) if requires_recipient_proof(instance, &entries, Some(key)).await? => {
+            Some(connect_recipient(transport, address, key).await?)
+        }
+        _ => None,
+    };
+    send_entries(instance, transport, address, entries, channel.as_ref()).await
+}
+
+/// Recheck at transport submission, after any route race or recipient proof.
+/// An unbound address can carry only public data, even if its earlier
+/// registration handshake answered as the expected device.
+pub(super) async fn send_entries(
+    instance: &Instance,
+    transport: &dyn SyncTransport,
+    address: &Address,
+    entries: Vec<Entry>,
+    authenticated: Option<&RecipientConnection>,
+) -> Result<SyncResponse> {
+    requires_recipient_proof(instance, &entries, authenticated.map(|conn| &conn.key)).await?;
+    let request = SyncRequest::SendEntries(entries);
+    match authenticated {
+        Some(conn) => conn.channel.send_request(&request).await,
+        None => transport.send_request(address, &request).await,
+    }
+}

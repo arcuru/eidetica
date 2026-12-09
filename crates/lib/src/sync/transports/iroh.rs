@@ -24,9 +24,12 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
-use super::{SyncTransport, TransportBuilder, TransportConfig, shared::*};
+use super::{
+    AuthenticatedSyncConnection, SyncTransport, TransportBuilder, TransportConfig, shared::*,
+};
 use crate::{
     Result,
+    auth::crypto::{PublicKey, verify_sync_recipient},
     crdt::Doc,
     store::Registered,
     sync::{
@@ -38,6 +41,17 @@ use crate::{
 };
 
 const SYNC_ALPN: &[u8] = b"eidetica/v0";
+// Not a JSON application request. Older peers cannot answer this probe.
+const RECIPIENT_PROBE: &[u8] = b"eidetica:push-recipient:v1";
+
+fn recipient_binding(conn: &Connection) -> Result<[u8; 32]> {
+    let mut binding = [0; 32];
+    conn.export_keying_material(&mut binding, b"EXPORTER-eidetica-push-recipient-v1", b"")
+        .map_err(|_| {
+            SyncError::AuthenticationFailed("recipient channel binding unavailable".into())
+        })?;
+    Ok(binding)
+}
 
 /// Maximum time spent establishing a connection to a peer.
 ///
@@ -726,6 +740,7 @@ impl IrohTransport {
                 recv_stream,
                 handler.clone(),
                 remote_address.clone(),
+                &conn,
             )
             .await;
         }
@@ -737,6 +752,7 @@ impl IrohTransport {
         mut recv_stream: RecvStream,
         handler: Arc<dyn SyncHandler>,
         remote_address: Address,
+        conn: &Connection,
     ) {
         // Read the request with size limit (1MB)
         let buffer: Vec<u8> = match recv_stream.read_to_end(1024 * 1024).await {
@@ -746,6 +762,16 @@ impl IrohTransport {
                 return;
             }
         };
+
+        if buffer == RECIPIENT_PROBE {
+            if let Ok(binding) = recipient_binding(conn)
+                && let Some(proof) = handler.prove_recipient(&binding)
+                && send_stream.write_all(&proof).await.is_ok()
+            {
+                let _ = send_stream.finish();
+            }
+            return;
+        }
 
         // Deserialize the request using JsonHandler
         let request: SyncRequest = match JsonHandler::deserialize_request(&buffer) {
@@ -786,6 +812,103 @@ impl IrohTransport {
                 tracing::error!("Failed to serialize response: {e}");
             }
         }
+    }
+}
+
+struct IrohConnection {
+    conn: Connection,
+    address: Address,
+}
+
+impl IrohTransport {
+    async fn open_connection(&self, address: &Address) -> Result<IrohConnection> {
+        if !self.can_handle_address(address) {
+            return Err(SyncError::UnsupportedTransport {
+                transport_type: address.transport_type.clone(),
+            }
+            .into());
+        }
+
+        // Ensure we have an endpoint (lazy initialization)
+        let endpoint = self.ensure_endpoint().await?;
+
+        // Deserialize the EndpointTicket address
+        let endpoint_ticket =
+            <EndpointTicket as Ticket>::decode_string(&address.address).map_err(|e| {
+                SyncError::SerializationError(format!(
+                    "Failed to parse EndpointTicket '{}': {e}",
+                    address.address
+                ))
+            })?;
+        let endpoint_addr = endpoint_ticket.endpoint_addr().clone();
+
+        // Connect to the peer, bounding how long an unreachable one can cost.
+        let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(endpoint_addr, SYNC_ALPN))
+            .await
+            .map_err(|_| SyncError::Timeout {
+                address: address.address.clone(),
+                phase: TimeoutPhase::Connect,
+                elapsed: CONNECT_TIMEOUT,
+            })?
+            .map_err(|e| SyncError::ConnectionFailed {
+                address: address.address.clone(),
+                reason: e.to_string(),
+            })?;
+
+        Ok(IrohConnection {
+            conn,
+            address: address.clone(),
+        })
+    }
+}
+
+impl IrohConnection {
+    async fn exchange(&self, request_bytes: &[u8], response_limit: usize) -> Result<Vec<u8>> {
+        // One deadline covers the whole exchange: a peer can otherwise stall
+        // any single step of it indefinitely.
+        timeout(REQUEST_TIMEOUT, async {
+            // Open a bidirectional stream
+            let (mut send_stream, mut recv_stream) = self
+                .conn
+                .open_bi()
+                .await
+                .map_err(|e| SyncError::Network(format!("Failed to open stream: {e}")))?;
+
+            send_stream
+                .write_all(request_bytes)
+                .await
+                .map_err(|e| SyncError::Network(format!("Failed to write request: {e}")))?;
+
+            send_stream
+                .finish()
+                .map_err(|e| SyncError::Network(format!("Failed to finish send stream: {e}")))?;
+
+            recv_stream
+                .read_to_end(response_limit)
+                .await
+                .map_err(|e| SyncError::Network(format!("Failed to read response: {e}")))
+        })
+        .await
+        .map_err(|_| {
+            // The peer answered the connection attempt, so it is reachable:
+            // the phase records that, rather than the peer being reported as
+            // unreachable.
+            SyncError::Timeout {
+                address: self.address.address.clone(),
+                phase: TimeoutPhase::Request,
+                elapsed: REQUEST_TIMEOUT,
+            }
+        })?
+        .map_err(Into::into)
+    }
+}
+
+#[async_trait]
+impl AuthenticatedSyncConnection for IrohConnection {
+    async fn send_request(&self, request: &SyncRequest) -> Result<SyncResponse> {
+        let request_bytes = JsonHandler::serialize_request(request)?;
+        let response = self.exchange(&request_bytes, 1024 * 1024).await?;
+        JsonHandler::deserialize_response(&response).map_err(Into::into)
     }
 }
 
@@ -837,82 +960,31 @@ impl SyncTransport for IrohTransport {
     }
 
     async fn send_request(&self, address: &Address, request: &SyncRequest) -> Result<SyncResponse> {
-        if !self.can_handle_address(address) {
-            return Err(SyncError::UnsupportedTransport {
-                transport_type: address.transport_type.clone(),
-            }
-            .into());
-        }
-
-        // Ensure we have an endpoint (lazy initialization)
-        let endpoint = self.ensure_endpoint().await?;
-
-        // Deserialize the EndpointTicket address
-        let endpoint_ticket =
-            <EndpointTicket as Ticket>::decode_string(&address.address).map_err(|e| {
-                SyncError::SerializationError(format!(
-                    "Failed to parse EndpointTicket '{}': {e}",
-                    address.address
-                ))
-            })?;
-        let endpoint_addr = endpoint_ticket.endpoint_addr().clone();
-
-        // Connect to the peer, bounding how long an unreachable one can cost.
-        let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(endpoint_addr, SYNC_ALPN))
+        self.open_connection(address)
+            .await?
+            .send_request(request)
             .await
-            .map_err(|_| SyncError::Timeout {
-                address: address.address.clone(),
-                phase: TimeoutPhase::Connect,
-                elapsed: CONNECT_TIMEOUT,
-            })?
-            .map_err(|e| SyncError::ConnectionFailed {
-                address: address.address.clone(),
-                reason: e.to_string(),
+    }
+
+    async fn connect_authenticated(
+        &self,
+        address: &Address,
+        expected: &PublicKey,
+    ) -> Result<Option<Box<dyn AuthenticatedSyncConnection>>> {
+        let channel = self.open_connection(address).await?;
+        let binding = recipient_binding(&channel.conn)?;
+        let proof = channel
+            .exchange(RECIPIENT_PROBE, crate::auth::crypto::ED25519_SIGNATURE_SIZE)
+            .await
+            .map_err(|_| {
+                SyncError::AuthenticationFailed("recipient channel proof unavailable".into())
             })?;
-
-        // Serialize the request before starting the exchange clock.
-        let request_bytes = JsonHandler::serialize_request(request)?;
-
-        // One deadline covers the whole exchange: a peer can otherwise stall
-        // any single step of it indefinitely.
-        let response_bytes: Vec<u8> = timeout(REQUEST_TIMEOUT, async {
-            // Open a bidirectional stream
-            let (mut send_stream, mut recv_stream) = conn
-                .open_bi()
-                .await
-                .map_err(|e| SyncError::Network(format!("Failed to open stream: {e}")))?;
-
-            send_stream
-                .write_all(&request_bytes)
-                .await
-                .map_err(|e| SyncError::Network(format!("Failed to write request: {e}")))?;
-
-            send_stream
-                .finish()
-                .map_err(|e| SyncError::Network(format!("Failed to finish send stream: {e}")))?;
-
-            // Read the response with size limit (1MB)
-            recv_stream
-                .read_to_end(1024 * 1024)
-                .await
-                .map_err(|e| SyncError::Network(format!("Failed to read response: {e}")))
-        })
-        .await
-        .map_err(|_| {
-            // The peer answered the connection attempt, so it is reachable:
-            // the phase records that, rather than the peer being reported as
-            // unreachable.
-            SyncError::Timeout {
-                address: address.address.clone(),
-                phase: TimeoutPhase::Request,
-                elapsed: REQUEST_TIMEOUT,
-            }
-        })??;
-
-        // Deserialize the response using JsonHandler
-        let response: SyncResponse = JsonHandler::deserialize_response(&response_bytes)?;
-
-        Ok(response)
+        verify_sync_recipient(&binding, &proof, expected).map_err(|_| {
+            SyncError::AuthenticationFailed(
+                "recipient did not prove its Instance key on this connection".into(),
+            )
+        })?;
+        Ok(Some(Box::new(channel)))
     }
 
     fn is_server_running(&self) -> bool {

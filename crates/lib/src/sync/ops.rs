@@ -15,7 +15,7 @@ use super::{
     protocol::{self, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
 };
 use crate::{
-    Database, Entry, Result,
+    Database, Entry, Error, Result,
     auth::Permission,
     auth::crypto::{PrivateKey, PublicKey},
     crdt::Doc,
@@ -30,8 +30,8 @@ impl Sync {
     /// Synchronize a specific tree with a peer using bidirectional sync.
     ///
     /// This is the main synchronization method that implements tip exchange
-    /// and bidirectional entry transfer to keep trees in sync between peers.
-    /// It performs both pull (fetch missing entries) and push (send our entries).
+    /// to fetch missing entries. It may send entries back for public databases
+    /// or when the recipient proves its device key and has Read at our current cut.
     ///
     /// # Arguments
     /// * `peer_pubkey` - The public key of the peer to sync with
@@ -210,6 +210,7 @@ impl Sync {
                 span: tracing::Span::current(),
                 address: address.clone(),
                 request: Box::new(request),
+                recipient: None,
                 response: tx,
             })
             .await
@@ -223,6 +224,12 @@ impl Sync {
             SyncResponse::Bootstrap(bootstrap_response) => {
                 self.handle_bootstrap_response(bootstrap_response).await?
             }
+            SyncResponse::Incremental(ref response) if &response.tree_id != tree_id => {
+                return Err(SyncError::InvalidEntry(
+                    "incremental response for another tree".into(),
+                )
+                .into());
+            }
             SyncResponse::Incremental(incremental_response) if bounds.is_some() => {
                 // A bounded pull cannot push unrelated/newer local tips back
                 // through the full-replica bidirectional path.
@@ -233,7 +240,7 @@ impl Sync {
                 .await?
             }
             SyncResponse::Incremental(incremental_response) => {
-                self.handle_incremental_response(incremental_response, address)
+                self.handle_incremental_response(incremental_response, address, peer_pubkey)
                     .await?
             }
             SyncResponse::Error(msg) => {
@@ -297,6 +304,7 @@ impl Sync {
         &self,
         response: protocol::IncrementalResponse,
         peer_address: &peer_types::Address,
+        recipient: &PublicKey,
     ) -> Result<crate::database::VerifyReport> {
         tracing::debug!(tree_id = %response.tree_id, "Processing incremental response");
 
@@ -341,6 +349,7 @@ impl Sync {
                 // Send these entries back to server
                 self.send_missing_entries_to_peer(
                     peer_address,
+                    recipient,
                     &response.tree_id,
                     entries_for_server,
                 )
@@ -356,6 +365,7 @@ impl Sync {
     async fn send_missing_entries_to_peer(
         &self,
         peer_address: &peer_types::Address,
+        recipient: &PublicKey,
         tree_id: &ID,
         entries: Vec<Entry>,
     ) -> Result<()> {
@@ -380,15 +390,29 @@ impl Sync {
                 span: tracing::Span::current(),
                 address: peer_address.clone(),
                 request: Box::new(request),
+                recipient: Some(recipient.clone()),
                 response: tx,
             })
             .await
             .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
 
-        // Wait for acknowledgment
-        let response = rx
+        // A successful pull need not imply a reverse grant or a confidential
+        // channel to a device. Suppressing that send does not undo the pull.
+        let response = match rx
             .await
-            .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))??;
+            .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
+        {
+            Err(Error::Sync(e))
+                if matches!(
+                    *e,
+                    SyncError::PermissionDenied(_) | SyncError::AuthenticationFailed(_)
+                ) =>
+            {
+                tracing::debug!(tree_id = %tree_id, "Skipping unauthorized incremental reverse send");
+                return Ok(());
+            }
+            result => result?,
+        };
 
         match response {
             protocol::SyncResponse::Ack | protocol::SyncResponse::Count(_) => {
@@ -432,8 +456,9 @@ impl Sync {
     /// Send a batch of entries to a sync peer (async version).
     ///
     /// # Arguments
-    /// * `entries` - Locally held, Verified entries to send. The entire batch
-    ///   is rechecked immediately before transport submission.
+    /// * `entries` - Locally held, Verified entries from publicly readable databases.
+    ///   An address alone cannot authorize private data; use
+    ///   [`Self::send_entries_to_peer`] with the known device instead.
     /// * `address` - The address of the peer to send to
     ///
     /// # Returns
@@ -651,6 +676,7 @@ impl Sync {
                 span: tracing::Span::current(),
                 address: address.clone(),
                 request: Box::new(request.clone()),
+                recipient: None,
                 response: tx,
             })
             .await
@@ -962,6 +988,7 @@ impl Sync {
                 span: tracing::Span::current(),
                 address: address.clone(),
                 request: Box::new(request),
+                recipient: None,
                 response: tx,
             })
             .await
@@ -1033,7 +1060,7 @@ impl Sync {
                     signing_key,
                 )
                 .await?;
-                self.handle_incremental_response(incremental_response, address)
+                self.handle_incremental_response(incremental_response, address, peer_pubkey)
                     .await?;
 
                 debug!(peer = %peer_pubkey, tree = %tree_id, "Incremental sync completed");

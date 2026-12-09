@@ -129,6 +129,7 @@ mod operation;
 #[cfg(test)]
 mod operation_tests;
 mod ops;
+mod outbound;
 pub(crate) mod passive;
 mod peer;
 mod peer_state;

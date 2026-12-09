@@ -167,6 +167,30 @@ pub(super) async fn can_read_at(
     cut: &Snapshot,
     key: &PublicKey,
 ) -> Result<bool> {
+    Ok(read_access_at(instance, tree, cut, Some(key)).await? != ReadAccess::Denied)
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum ReadAccess {
+    Public,
+    Recipient,
+    Denied,
+}
+
+pub(super) async fn read_access_at(
+    instance: &Instance,
+    tree: &ID,
+    cut: &Snapshot,
+    key: Option<&PublicKey>,
+) -> Result<ReadAccess> {
     let auth = fold_settings_entries(&verified_entries(instance, tree, cut).await?)?;
-    Ok(public_read(&auth) || grants_at(instance, tree, cut, &auth, key, Permission::Read).await?)
+    if public_read(&auth) {
+        return Ok(ReadAccess::Public);
+    }
+    if let Some(key) = key
+        && grants_at(instance, tree, cut, &auth, key, Permission::Read).await?
+    {
+        return Ok(ReadAccess::Recipient);
+    }
+    Ok(ReadAccess::Denied)
 }
