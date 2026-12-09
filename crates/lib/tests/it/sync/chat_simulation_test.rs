@@ -76,7 +76,7 @@ async fn test_chat_app_authenticated_bootstrap() {
     let server_addr = start_sync_server(&server_sync).await;
 
     // Setup client
-    let (client_instance, client_user, client_key_id, client_sync) =
+    let (client_instance, mut client_user, client_key_id, client_sync) =
         setup_sync_enabled_client("client_user", "client_key").await;
     client_sync
         .register_transport("http", HttpTransport::builder())
@@ -180,7 +180,7 @@ async fn test_chat_app_authenticated_bootstrap() {
     }
 
     // Client adds a new message using their registered key
-    {
+    let client_write = {
         let tx = client_database.new_transaction().await.unwrap();
         let store = tx
             .get_store::<Table<ChatMessage>>("messages")
@@ -196,10 +196,10 @@ async fn test_chat_app_authenticated_bootstrap() {
             .unwrap();
         tx.commit()
             .await
-            .expect("Client should commit with registered key");
-    }
+            .expect("Client should commit with registered key")
+    };
 
-    // Sync back to server, signing as the key the server granted during bootstrap
+    // The user can still pull; the server's ungranted device cannot receive a reverse send.
     client_sync
         .sync_with_peer_as(
             &server_addr,
@@ -208,7 +208,28 @@ async fn test_chat_app_authenticated_bootstrap() {
         )
         .await
         .unwrap();
-    client_sync.flush().await.ok();
+    assert!(!server_instance.has_entry(&client_write).await);
+
+    // The server can fetch the write as its authorized foreground key without
+    // granting either device permanent access to the private room.
+    client_user
+        .track_database(
+            &tree_id,
+            &client_key_id,
+            eidetica::account::SyncSettings::enabled(),
+        )
+        .await
+        .unwrap();
+    let client_addr = start_sync_server(&client_sync).await;
+    server_sync
+        .sync_with_peer_as(
+            &client_addr,
+            Some(&tree_id),
+            Some(&server_user.get_signing_key(&server_key_id).unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!(server_instance.has_entry(&client_write).await);
 
     // Verify server received client's message
     {
@@ -225,6 +246,7 @@ async fn test_chat_app_authenticated_bootstrap() {
     }
 
     // Cleanup
+    client_sync.stop_server().await.unwrap();
     server_sync.stop_server().await.unwrap();
     drop(server_instance);
 }
