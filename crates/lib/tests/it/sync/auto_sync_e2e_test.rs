@@ -7,9 +7,11 @@ use crate::helpers::test_local_instance as test_instance;
 use eidetica::{
     Result,
     account::types::SyncSettings,
+    auth::{AuthKey, Permission},
     crdt::Doc,
     store::DocStore,
     sync::{peer_types::Address, transports::http::HttpTransport},
+    testing::set_global_auth_key,
 };
 use std::time::Duration;
 use tokio::time::sleep;
@@ -72,6 +74,7 @@ async fn test_auto_sync_between_instances() -> Result<()> {
     db_settings.set("name", "shared_notes");
     let key_id = user1.get_default_key()?;
     let db1 = user1.create_database(db_settings, &key_id).await?;
+    set_global_auth_key(&db1, AuthKey::active(None, Permission::Read)).await?;
     let db_id = db1.root_id().clone();
 
     println!("Created database with ID: {db_id}");
@@ -190,11 +193,13 @@ async fn test_bidirectional_auto_sync() -> Result<()> {
     db_settings.set("name", "collaboration_space");
     let key1 = user1.get_default_key()?;
     let db1 = user1.create_database(db_settings.clone(), &key1).await?;
+    set_global_auth_key(&db1, AuthKey::active(None, Permission::Read)).await?;
     let db1_id = db1.root_id().clone();
 
     // Create database on instance2 (in real scenario, would bootstrap from instance1)
     let key2 = user2.get_default_key()?;
     let db2 = user2.create_database(db_settings, &key2).await?;
+    set_global_auth_key(&db2, AuthKey::active(None, Permission::Read)).await?;
     let db2_id = db2.root_id().clone();
 
     // Configure sync on both instances
@@ -278,6 +283,7 @@ async fn test_enable_sync_after_user_setup() -> Result<()> {
     db_settings.set("name", "notes");
     let key_id = user1.get_default_key()?;
     let db1 = user1.create_database(db_settings, &key_id).await?;
+    set_global_auth_key(&db1, AuthKey::active(None, Permission::Read)).await?;
     let db_id = db1.root_id().clone();
 
     // Add database preferences - but sync isn't enabled yet!
@@ -401,6 +407,7 @@ async fn test_auto_sync_after_restart() -> Result<()> {
     db_settings.set("name", "persistent_notes");
     let key_id = user1.get_default_key()?;
     let db1 = user1.create_database(db_settings, &key_id).await?;
+    set_global_auth_key(&db1, AuthKey::active(None, Permission::Read)).await?;
     let db_id = db1.root_id().clone();
 
     // Add database preferences (this registers user and updates settings)
