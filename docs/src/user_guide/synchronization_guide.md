@@ -26,7 +26,7 @@ The same calls apply when each peer is a separate process or host.
 ## Two-Peer Walkthrough
 
 This example is compiled and executed by the book tests.
-The owner listens on an ephemeral loopback HTTP port; the joiner uses HTTP without opening a listener.
+Each peer listens on an ephemeral loopback HTTP port when the other needs to pull from it.
 
 ```rust
 # extern crate eidetica;
@@ -38,7 +38,7 @@ The owner listens on an ephemeral loopback HTTP port; the joiner uses HTTP witho
 #     backend::database::InMemory,
 #     crdt::Doc,
 #     store::DocStore,
-#     sync::{SyncError, transports::http::HttpTransport},
+#     sync::{Address, SyncError, transports::http::HttpTransport},
 # };
 #
 # fn is_pending(error: &Error) -> bool {
@@ -80,9 +80,9 @@ let (joiner_instance, mut joiner) =
         .await?;
 joiner_instance.enable_sync().await?;
 let joiner_sync = joiner_instance.sync().expect("sync enabled");
-// Outbound requests need a registered transport; no listener is required.
+// Outbound requests need only a registered transport. We'll listen later.
 joiner_sync
-    .register_transport("http", HttpTransport::builder())
+    .register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
     .await?;
 let joiner_key = joiner.get_default_key()?;
 
@@ -115,14 +115,12 @@ let welcome = joined
 assert_eq!(welcome, "hello from the owner");
 
 // The joiner's write is signed with its granted user key.
-joined
-    .with_transaction(|tx| async move {
-        tx.get_store::<DocStore>("messages")
-            .await?
-            .set_string("reply", "hello from the joiner")
-            .await
-    })
+let tx = joined.new_transaction().await?;
+tx.get_store::<DocStore>("messages")
+    .await?
+    .set_string("reply", "hello from the joiner")
     .await?;
+let reply_id = tx.commit().await?;
 
 // Approval granted the joiner's user key, not its instance device key, so a
 // sync signed by the device key (the default) is refused.
@@ -131,11 +129,19 @@ assert!(joiner_sync
     .await
     .is_err());
 
-// Sync explicitly as the granted user key. The owner verifies the received
-// entry against its own auth settings before exposing it.
+// The joiner can pull as the granted user. This does not push the reply.
 let joiner_signer = joiner.get_signing_key(&joiner_key)?;
 joiner_sync
     .sync_tree_with_peer_as(&owner_instance.id(), room.root_id(), Some(&joiner_signer))
+    .await?;
+assert!(!owner_instance.has_entry(&reply_id).await);
+
+// The join enabled sharing. Start listening so the owner can pull the reply.
+joiner_sync.accept_connections().await?;
+let joiner_addr = Address::http(joiner_sync.get_server_address_for("http").await?);
+let owner_signer = owner.get_signing_key(&owner_key)?;
+owner_sync
+    .sync_with_peer_as(&joiner_addr, Some(room.root_id()), Some(&owner_signer))
     .await?;
 let reply = room
     .get_store_viewer::<DocStore>("messages")
@@ -172,6 +178,7 @@ let rejected = other
 assert!(is_rejected(&rejected));
 assert!(!other_instance.has_database(room.root_id()).await);
 #
+# joiner_sync.stop_server().await?;
 # owner_sync.stop_server().await?;
 # Ok(())
 # }
@@ -248,6 +255,11 @@ Later exchanges happen only when they are configured:
 | Periodic sync            | A running background engine, an `Active` peer with a relationship for the database                                                |
 | Background authorization | The remote database authorizes this instance's device key (directly, by delegation or globally)                                   |
 
+A pull uses the request signer's authority. A **protected push**, including a reverse send during sync,
+requires Read for the receiving device at the sender's current Verified cut and a connection that
+proves that device's key (currently Iroh). HTTP supports authenticated pulls and public pushes,
+not protected pushes. See [adding a second laptop](identity_guide.md#add-a-second-laptops-device-key).
+
 A successful outgoing tree sync records a peer relationship. So does a successful incoming
 non-HTTP tree sync. Inbound HTTP does not register the peer, its addresses or a relationship:
 configure the serving peer separately if it should initiate future sync with the requester.
@@ -260,8 +272,8 @@ Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
 - Committed entries are queued for each related peer and sent in batches about every 5 seconds.
   Queued means not acknowledged; the queue is held in memory.
 - Periodic sync runs every 300 seconds by default, or at the smallest `interval_seconds`
-  among tracked databases (checked once a minute). Each round syncs every `Active` peer's
-  related databases in both directions.
+  among tracked databases (checked once a minute). Each round attempts to pull each `Active` peer's
+  related databases and sends local changes only to eligible recipients.
 - Failed sends enter an in-memory retry queue checked every 30 seconds, with exponential backoff
   from 2 to 64 seconds. A batch is dropped after 10 attempts. After a restart, periodic DAG
   comparison, not the queue, recovers unsent entries.
