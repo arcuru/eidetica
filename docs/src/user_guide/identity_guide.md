@@ -57,6 +57,55 @@ Reading a specific historical Snapshot with `StateReader::read_doc` follows a di
 
 The legacy JSON `GetStoreState` operation checks live delegated Read at the serving engine's latest Verified Identity frontier. Once that engine verifies step 3, the legacy check can deny access even though Capture still succeeds. See [Snapshot-bound State](../internal/service.md#snapshot-bound-state) for the internal authorization rules.
 
+## Add a second laptop's device key
+
+Use this flow when the second laptop should replicate databases in the background, without using a user's Account key for that sync. Suppose Notes and Projects already delegate to Team, and the owner is sharing both databases. The owner approves one Read membership on Team; choosing Notes and Projects on the second laptop does not add grants to them.
+
+Enable sync and a listening Iroh transport on both installations to allow protected background sends. Give the second laptop the Team ticket, the expected owner peer key, and both database IDs through your app's trusted onboarding channel. The owner can obtain the ticket with `team.database().share_ticket().await?`. The second laptop's listener address lets the owner's device find it; save it with `owner_sync.add_peer_address(&device, address).await?` after discovering the peer. The address grants no access.
+
+```rust,no_run
+use eidetica::{AccountSession, Error, ID, PublicKey, Result,
+    account::Identity, auth::Permission,
+    sync::{DatabaseTicket, Sync, SyncError}};
+
+// Laptop 2: call once to request membership, then again after owner approval.
+async fn request_device(sync: &Sync, team_ticket: &DatabaseTicket) -> Result<bool> {
+    match sync.request_device_membership(team_ticket, "Laptop 2").await {
+        Ok(()) => Ok(true),
+        Err(Error::Sync(e)) if matches!(*e, SyncError::BootstrapPending { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// Laptop 1: `confirmed_device` is the key the owner compared out of band
+// against Laptop 2's Instance ID. The request label alone is not identity.
+async fn approve_device(
+    owner: &AccountSession, owner_sync: &Sync, team: &Identity,
+    confirmed_device: &PublicKey,
+) -> Result<()> {
+    for (id, request) in owner.pending_access_requests(team.root_id(), team.key_id()).await? {
+        if &request.requesting_pubkey == confirmed_device
+            && request.require_direct_key && request.requested_permission == Permission::Read
+        {
+            return owner.approve_bootstrap_request(owner_sync, &id, team.key_id()).await;
+        }
+    }
+    Err(SyncError::PermissionDenied("no matching Read membership request".into()).into())
+}
+
+// Laptop 2: run after request_device returned true and the targets adopted the grant.
+async fn sync_selected(
+    sync: &Sync, owner: &PublicKey, notes: &ID, projects: &ID,
+) -> Result<()> {
+    sync.sync_tree_with_peer(owner, notes).await?;
+    sync.sync_tree_with_peer(owner, projects).await
+}
+```
+
+Pending doesn't grant access. A successful membership request confirms that the second laptop has verified its explicit device grant on Team. That alone does not make a target readable: each target must adopt the grant in its Verified history, for example through an ordinary write using the existing `team.open_database(target_id)` signing context. No per-target Auth edit is needed. Once each target adopts the grant, the two pulls can bring their replicas up to date. If the owner has on-commit sync enabled, it can also send new entries to that device over Iroh.
+
+A target's delegation bounds still apply, including any minimum permission that promotes Read. After the sender's target cut adopts a removal, new protected sends stop; removal does not erase copies or invalidate otherwise authorized historical pulls. Enrollment neither opens an Account session nor changes its write signer. `request_device_membership` uses the same ordinary bootstrap when the selected root is an Account database; sharing that Account and configuring a login on another installation are separate steps in [linked Accounts](linked_accounts.md#reuse-the-root-on-another-installation).
+
 ## Join an existing Identity from another installation
 
 If you are setting up a second installation of the same Account, [join that Account and register its local login](linked_accounts.md#reuse-the-root-on-another-installation) first. Then request only the memberships you need from that login.

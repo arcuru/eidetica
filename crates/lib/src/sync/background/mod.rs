@@ -4,7 +4,7 @@
 //! in a single background thread, removing circular dependency issues and providing
 //! automatic retry, periodic sync, and reconnection handling.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{mpsc, oneshot},
@@ -16,6 +16,7 @@ use super::{
     error::SyncError,
     handler::SyncHandlerImpl,
     operation::SyncOperation,
+    outbound,
     peer_manager::PeerManager,
     peer_state::PeerStates,
     peer_types::{Address, PeerId, PeerStatus},
@@ -97,6 +98,8 @@ pub enum SyncCommand {
         span: tracing::Span,
         address: Address,
         request: Box<SyncRequest>,
+        /// Expected Instance key for an incremental reverse send, never a user signer.
+        recipient: Option<PublicKey>,
         response: oneshot::Sender<Result<SyncResponse>>,
     },
 
@@ -155,6 +158,12 @@ impl std::fmt::Debug for SyncCommand {
             Self::Flush { .. } => write!(f, "Flush"),
         }
     }
+}
+
+struct SelectedRoute {
+    transport: Arc<dyn SyncTransport>,
+    address: Address,
+    channel: Option<outbound::RecipientConnection>,
 }
 
 /// Entry in the retry queue for failed sends
@@ -493,6 +502,7 @@ impl BackgroundSync {
                 span,
                 address,
                 request,
+                recipient,
                 response,
             } => {
                 // Serve this from a task of its own rather than inline.
@@ -515,16 +525,22 @@ impl BackgroundSync {
                             async move {
                                 debug!(address = ?address, "Sending sync request");
                                 let result = async {
-                                    if let SyncRequest::SendEntries(entries) = request.as_ref() {
-                                        let instance =
-                                            instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-                                        super::utils::require_verified_entries(
-                                            instance.require_local_engine()?.as_ref(),
-                                            entries,
-                                        )
-                                        .await?;
+                                    match *request {
+                                        SyncRequest::SendEntries(entries) => {
+                                            let instance = instance
+                                                .upgrade()
+                                                .ok_or(SyncError::InstanceDropped)?;
+                                            outbound::send_to_address(
+                                                &instance,
+                                                transport.as_ref(),
+                                                &address,
+                                                entries,
+                                                recipient.as_ref(),
+                                            )
+                                            .await
+                                        }
+                                        request => transport.send_request(&address, &request).await,
                                     }
-                                    transport.send_request(&address, &request).await
                                 }
                                 .await;
                                 let _ = response.send(result);
@@ -564,14 +580,16 @@ impl BackgroundSync {
         Ok(())
     }
 
-    /// Select among already-filtered outbound addresses, proving the expected identity.
+    /// Select among already-filtered outbound addresses. Protected sends keep
+    /// the exact connection on which the expected recipient proved its key.
     async fn select_route(
         &self,
         addresses: &[Address],
         expected: &PublicKey,
+        prove_recipient: bool,
         operation: &mut SyncOperation,
-    ) -> Result<(Arc<dyn SyncTransport>, Address)> {
-        let (transport, address, _) = super::route::race_routes(
+    ) -> Result<SelectedRoute> {
+        let ((transport, channel), address, _) = super::route::race_routes(
             addresses,
             Some(expected),
             operation,
@@ -579,15 +597,25 @@ impl BackgroundSync {
                 let ctx = self.handshake_ctx(&address).ok()?;
                 let transport = Arc::clone(&ctx.transport);
                 Some(async move {
-                    conn::run_handshake(ctx, address)
-                        .await
-                        .map(|peer| (transport, peer))
+                    let (peer, channel) = if prove_recipient {
+                        let channel =
+                            outbound::connect_recipient(transport.as_ref(), &address, expected)
+                                .await?;
+                        (expected.clone(), Some(channel))
+                    } else {
+                        (conn::run_handshake(ctx, address).await?, None)
+                    };
+                    Ok(((transport, channel), peer))
                 })
             },
             SyncError::InvalidAddress("No matching transport for any address".into()),
         )
         .await?;
-        Ok((transport, address))
+        Ok(SelectedRoute {
+            transport,
+            address,
+            channel,
+        })
     }
 
     /// Send specific entries to a peer without duplicate filtering.
@@ -620,16 +648,21 @@ impl BackgroundSync {
                     .await?
             }; // Transaction is dropped here
 
-            let (transport, address) = self
-                .select_route(&addresses, peer.public_key(), &mut operation)
+            let instance = self.instance()?;
+            let expected = peer.public_key();
+            let proof =
+                outbound::requires_recipient_proof(&instance, &entries, Some(expected)).await?;
+            let route = self
+                .select_route(&addresses, expected, proof, &mut operation)
                 .await?;
-            super::utils::require_verified_entries(
-                self.instance()?.require_local_engine()?.as_ref(),
-                &entries,
+            let response = outbound::send_entries(
+                &instance,
+                route.transport.as_ref(),
+                &route.address,
+                entries,
+                route.channel.as_ref(),
             )
             .await?;
-            let request = SyncRequest::SendEntries(entries);
-            let response = transport.send_request(&address, &request).await?;
 
             match response {
                 SyncResponse::Ack | SyncResponse::Count(_) => Ok(()),
@@ -662,11 +695,11 @@ impl BackgroundSync {
         });
     }
 
-    /// Process entries from the sync queue, batching by peer.
+    /// Process entries from the sync queue, batching by peer and database.
     ///
     /// Drains the queue and sends entries to each peer. Failed sends
     /// are added to the retry queue with exponential backoff.
-    /// Returns the number of peers that failed to receive entries.
+    /// Returns the number of failed batches.
     async fn process_queue(&mut self) -> usize {
         let batches = self.queue.drain();
         if batches.is_empty() {
@@ -684,25 +717,27 @@ impl BackgroundSync {
         let mut failures = 0;
         for (peer, entry_ids) in batches {
             // Fetch entries from backend
-            let mut entries = Vec::with_capacity(entry_ids.len());
+            let mut by_tree: BTreeMap<ID, Vec<Entry>> = BTreeMap::new();
             for (entry_id, _tree_id) in &entry_ids {
                 match instance.backend().get(entry_id).await {
-                    Ok(entry) => entries.push(entry),
+                    Ok(entry) => by_tree
+                        .entry(entry.root().unwrap_or_else(|| entry.id()))
+                        .or_default()
+                        .push(entry),
                     Err(e) => {
                         tracing::warn!("Failed to fetch entry {entry_id} for peer {peer}: {e}");
                     }
                 }
             }
 
-            if entries.is_empty() {
-                continue;
-            }
-
-            // Send batched entries to peer
-            if let Err(e) = self.send_to_peer(&peer, entries.clone()).await {
-                let now_ms = instance.clock().now_millis();
-                self.add_to_retry_queue(peer, entries, e, now_ms);
-                failures += 1;
+            // A refused private tree must not hold up a public tree queued
+            // for the same peer. Derive the root from the entry, not the queue hint.
+            for entries in by_tree.into_values() {
+                if let Err(e) = self.send_to_peer(&peer, entries.clone()).await {
+                    let now_ms = instance.clock().now_millis();
+                    self.add_to_retry_queue(peer.clone(), entries, e, now_ms);
+                    failures += 1;
+                }
             }
         }
         failures
@@ -869,9 +904,10 @@ impl BackgroundSync {
             // Race bounded handshakes to select one route. Other successful
             // handshakes may finish registration, but only the selected route
             // continues into the tree exchange.
-            let (_transport, address) = self
-                .select_route(&addresses, peer_id.public_key(), &mut operation)
-                .await?;
+            let address = self
+                .select_route(&addresses, peer_id.public_key(), false, &mut operation)
+                .await?
+                .address;
 
             info!(peer = %peer_id, tree_count = sync_trees.len(), "Synchronizing trees with peer");
 

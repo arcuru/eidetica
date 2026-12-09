@@ -5,7 +5,7 @@
 //! crypto-agility by dispatching to algorithm-specific implementations.
 
 use base64ct::{Base64, Encoding};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Digest, Sha512, Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::Rng;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -393,10 +393,57 @@ pub fn verify_challenge_response(
     public_key.verify(challenge.as_ref(), response.as_ref())
 }
 
+// Ed25519ph keeps this proof distinct even from a signature over arbitrary
+// challenge bytes returned by an ordinary (including older) peer handshake.
+const SYNC_RECIPIENT_CONTEXT: &[u8] = b"eidetica sync recipient v1";
+
+pub(crate) fn sign_sync_recipient(binding: &[u8; 32], key: &PrivateKey) -> Vec<u8> {
+    match key {
+        PrivateKey::Ed25519(key) => key
+            .sign_prehashed(
+                Sha512::new_with_prefix(binding),
+                Some(SYNC_RECIPIENT_CONTEXT),
+            )
+            .expect("fixed context is within the Ed25519ph length bound")
+            .to_bytes()
+            .to_vec(),
+    }
+}
+
+pub(crate) fn verify_sync_recipient(
+    binding: &[u8; 32],
+    response: &[u8],
+    expected: &PublicKey,
+) -> Result<(), AuthError> {
+    match expected {
+        PublicKey::Ed25519(key) => {
+            let signature =
+                Signature::from_slice(response).map_err(|_| AuthError::InvalidSignature)?;
+            key.verify_prehashed_strict(
+                Sha512::new_with_prefix(binding),
+                Some(SYNC_RECIPIENT_CONTEXT),
+                &signature,
+            )
+            .map_err(|_| AuthError::InvalidSignature)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::types::{AuthInfo, SigKey};
+
+    #[test]
+    fn recipient_proof_binds_channel_key_and_signature_mode() {
+        let (device, key) = generate_keypair();
+        let binding = [7; 32];
+        let proof = sign_sync_recipient(&binding, &device);
+        verify_sync_recipient(&binding, &proof, &key).unwrap();
+        assert!(verify_sync_recipient(&[8; 32], &proof, &key).is_err());
+        assert!(verify_sync_recipient(&binding, &proof, &PublicKey::random()).is_err());
+        assert!(verify_sync_recipient(&binding, &device.sign(&binding), &key).is_err());
+    }
 
     #[test]
     fn test_keypair_generation() {

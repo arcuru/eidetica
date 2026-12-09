@@ -8,10 +8,11 @@ use std::time::Duration;
 use eidetica::{
     Database, Instance, Result,
     account::{AccountSession, types::SyncSettings},
-    auth::crypto::PublicKey,
+    auth::{AuthKey, Permission, crypto::PublicKey},
     crdt::Doc,
     store::DocStore,
     sync::Sync,
+    testing::set_global_auth_key,
 };
 use tokio::time::sleep;
 
@@ -107,6 +108,7 @@ async fn setup_sync_hooks(
     let mut settings1 = Doc::new();
     settings1.set("name", "test_tree_1");
     let tree1 = user1.create_database(settings1, key_id1).await?;
+    set_global_auth_key(&tree1, AuthKey::active(None, Permission::Read)).await?;
     user1
         .track_database(tree1.root_id().clone(), key_id1, SyncSettings::on_commit())
         .await?;
@@ -115,6 +117,7 @@ async fn setup_sync_hooks(
     let mut settings2 = Doc::new();
     settings2.set("name", "test_tree_2");
     let tree2 = user2.create_database(settings2, key_id2).await?;
+    set_global_auth_key(&tree2, AuthKey::active(None, Permission::Read)).await?;
     user2
         .track_database(tree2.root_id().clone(), key_id2, SyncSettings::on_commit())
         .await?;
