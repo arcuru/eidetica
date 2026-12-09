@@ -140,7 +140,7 @@ for (request_id, request) in owner.pending_bootstrap_requests(sync).await? {
 ```
 
 Approval adds the requesting key to the database's auth settings.
-It does not complete the requester's join, and it does not authorize the requester's device key.
+Approving a user key does not complete the requester's join or authorize the requester's device key.
 See [Bootstrapping](bootstrap.md) for global-permission auto-approval.
 
 ## Explicit Sync
@@ -168,6 +168,9 @@ The peer authorizes a pull against that key, so a database that granted only a u
 A successful outgoing tree sync records a relationship for later background rounds.
 Inbound HTTP does not register the requester, its addresses or a relationship for future pushes;
 configure those separately on the serving peer.
+A signed pull does not entitle the peer to a reverse send. For protected pushes, the receiving device
+must prove its key on the connection (currently Iroh) and have Read at the sender's current Verified cut.
+Over HTTP, have each peer pull as an authorized key instead.
 
 ## Ongoing Replication
 
