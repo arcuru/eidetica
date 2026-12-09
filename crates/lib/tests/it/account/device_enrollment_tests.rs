@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use eidetica::{
     Database, Error, FixedClock, Instance, Result,
+    account::SyncSettings,
     auth::{Permission, PermissionBounds, SigKey},
     backend::database::InMemory,
     crdt::Doc,
     store::DocStore,
-    sync::{Address, BootstrapRequest, SyncError, transports::http::HttpTransport},
+    sync::{Address, BootstrapRequest, SyncError, transports::iroh::IrohTransport},
 };
 
 use super::helpers::{login_account, setup_local_instance_with_users};
@@ -35,10 +36,10 @@ async fn device_membership_enrolls_once_and_syncs_two_cold_delegators() -> Resul
     owner_laptop.enable_sync().await?;
     let owner_sync = owner_laptop.sync().unwrap();
     owner_sync
-        .register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+        .register_transport("iroh", IrohTransport::builder().loopback_for_tests(0))
         .await?;
     owner_sync.accept_connections().await?;
-    let owner_address = Address::http(&owner_sync.get_server_address().await?);
+    let owner_address = Address::iroh(&owner_sync.get_server_address().await?);
 
     let mut owner = login_account(&owner_laptop, "owner", "").await;
     let owner_key = owner.get_default_key()?;
@@ -59,7 +60,9 @@ async fn device_membership_enrolls_once_and_syncs_two_cold_delegators() -> Resul
             .await?;
         tx.commit().await?;
         write_note(db, "private before enrollment").await?;
-        db.share().await?;
+        owner
+            .track_database(db.root_id(), &owner_key, SyncSettings::on_commit())
+            .await?;
     }
 
     // Laptop 2 starts cold and has an unrelated foreground Account signer.
@@ -70,7 +73,7 @@ async fn device_membership_enrolls_once_and_syncs_two_cold_delegators() -> Resul
     assert_ne!(local_key, laptop.id());
     laptop.enable_sync().await?;
     let sync = laptop.sync().unwrap();
-    sync.register_transport("http", HttpTransport::builder())
+    sync.register_transport("iroh", IrohTransport::builder().loopback_for_tests(0))
         .await?;
     let peer = sync.connect_to_peer(&owner_address).await?;
     assert_eq!(peer, owner_laptop.id());
@@ -136,7 +139,11 @@ async fn device_membership_enrolls_once_and_syncs_two_cold_delegators() -> Resul
     let mut local = login_account(&laptop, "local", "").await;
     laptop.enable_sync().await?;
     let sync = laptop.sync().unwrap();
-    sync.register_transport("http", HttpTransport::builder())
+    sync.register_transport("iroh", IrohTransport::builder().loopback_for_tests(0))
+        .await?;
+    sync.accept_connections().await?;
+    owner_sync
+        .add_peer_address(&device, Address::iroh(&sync.get_server_address().await?))
         .await?;
     sync.request_device_membership(&team_ticket, "new laptop")
         .await?;
@@ -181,6 +188,23 @@ async fn device_membership_enrolls_once_and_syncs_two_cold_delegators() -> Resul
         );
     }
 
+    // The owner now sends an on-commit batch without any pull from Laptop 2.
+    let writer = team.open_database(notes.root_id()).await?;
+    let pushed = write_note(&writer, "queued owner update").await?;
+    owner_laptop.flush_sync().await?;
+    assert!(
+        laptop.has_entry(&pushed).await,
+        "authorized recipient must receive the queued write"
+    );
+    let authorized_notes = notes.snapshot().await?;
+    assert_eq!(
+        Database::open(&laptop, notes.root_id())
+            .await?
+            .snapshot()
+            .await?,
+        authorized_notes
+    );
+
     // Device enrollment did not create or replace a foreground signing handle.
     assert_eq!(local.get_default_key()?, local_key);
     assert!(local.identities().await?.is_empty());
@@ -193,12 +217,24 @@ async fn device_membership_enrolls_once_and_syncs_two_cold_delegators() -> Resul
     );
 
     team.revoke_key(&laptop.id()).await?;
+    let mut refused = Vec::new();
     for db in [&notes, &projects] {
         let writer = team.open_database(db.root_id()).await?;
         let post_revocation = write_note(&writer, "post-revocation content").await?;
         assert_read_refused(sync.sync_tree_with_peer(&peer, db.root_id()).await);
-        assert!(!laptop.has_entry(&post_revocation).await);
+        refused.push(post_revocation);
     }
+    // Flush attempts the queued sends, then the retries, after both targets
+    // have adopted removal. The same route delivered an earlier update.
+    for _ in 0..2 {
+        assert!(owner_laptop.flush_sync().await.is_err());
+        for id in &refused {
+            assert!(!laptop.has_entry(id).await);
+        }
+    }
+    sync.sync_tree_snapshot_with_peer_as(&peer, notes.root_id(), &authorized_notes, None)
+        .await?;
+    assert!(!laptop.has_entry(&refused[0]).await);
     // An old approval can be acknowledged but cannot restore the grant.
     let removed = team.database().snapshot().await?;
     owner
