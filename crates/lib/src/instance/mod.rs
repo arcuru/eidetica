@@ -1271,6 +1271,29 @@ impl Instance {
         login_account(&users_db, self, user_id, password).await
     }
 
+    /// Change a login's wrapping password on an embedded instance.
+    ///
+    /// Requires the current password. Atomically replaces the login anchor and
+    /// its complete credential bundle, retaining all signers, mappings, login
+    /// and Account IDs. Does not change Auth or invalidate already unlocked
+    /// signers. Old backup copies still open with their original password.
+    /// A concurrent record change is never overwritten.
+    /// Connected instances do not support this operation.
+    pub async fn change_login_password(
+        &self,
+        username: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<()> {
+        crate::account::local_logins::change_password(
+            self,
+            username,
+            current_password,
+            new_password,
+        )
+        .await
+    }
+
     // === AccountSession-Sync Integration ===
 
     // === Device Identity Management ===

@@ -291,6 +291,23 @@ impl UnlockedCredentials {
     pub fn rewrap(&self, password: &str) -> Result<CredentialBundle> {
         CredentialBundle::seal(&self.account_id, &self.keys, password)
     }
+
+    /// Reseal the root-only anchor and complete local bundle under the same
+    /// new wrapping key. Each envelope receives its own nonce.
+    pub(crate) fn rewrap_login(
+        &self,
+        login_key: &PublicKey,
+        password: &str,
+    ) -> Result<(super::KeyStorage, super::KeyStorage)> {
+        let anchor = self.signer(login_key)?;
+        let salt = crypto::generate_salt();
+        let wrapping_key = Zeroizing::new(crypto::derive_encryption_key(password, &salt)?);
+        let seal = |keys: &[PrivateKey]| {
+            CredentialBundle::encrypt(&self.account_id, keys, &salt, &wrapping_key)
+                .map(|bundle| super::KeyStorage::Encrypted { bundle })
+        };
+        Ok((seal(&[anchor])?, seal(&self.keys)?))
+    }
 }
 
 struct ByteCount(usize);

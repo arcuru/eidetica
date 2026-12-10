@@ -62,9 +62,9 @@ use sqlx::{AnyPool, Executor};
 use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
-    BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
-    RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-    VerificationStatus,
+    BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, LocalAccountRecordUpdate,
+    RecordMutations, RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle,
+    StoreStateRequest, VerificationStatus,
 };
 use crate::entry::{Entry, ID};
 use crate::snapshot::Snapshot;
@@ -99,6 +99,35 @@ pub enum DbKind {
     Sqlite,
     /// PostgreSQL database
     Postgres,
+}
+
+async fn exchange_local_account_record<'e>(
+    executor: impl Executor<'e, Database = sqlx::Any>,
+    update: LocalAccountRecordUpdate<'_>,
+) -> Result<bool> {
+    let LocalAccountRecordUpdate {
+        name,
+        expected,
+        replacement,
+    } = update;
+    let result = if let Some(expected) = expected {
+        sqlx::query("UPDATE local_accounts SET data = $1 WHERE name = $2 AND data = $3")
+            .bind(replacement)
+            .bind(name)
+            .bind(expected)
+            .execute(executor)
+            .await
+    } else {
+        sqlx::query(
+            "INSERT INTO local_accounts (name, data) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(name)
+        .bind(replacement)
+        .execute(executor)
+        .await
+    }
+    .sql_context("Failed to persist local account record")?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// SQL-based backend implementing `BackendImpl` using sqlx.
@@ -1475,16 +1504,44 @@ impl BackendImpl for SqlxBackend {
         expected: Option<&[u8]>,
         replacement: &[u8],
     ) -> Result<bool> {
-        let result = if let Some(expected) = expected {
-            sqlx::query("UPDATE local_accounts SET data = $1 WHERE name = $2 AND data = $3")
-                .bind(replacement).bind(name).bind(expected)
-                .execute(self.pool()).await
-        } else {
-            sqlx::query("INSERT INTO local_accounts (name, data) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING")
-                .bind(name).bind(replacement)
-                .execute(self.pool()).await
-        }.sql_context("Failed to persist local account record")?;
-        Ok(result.rows_affected() == 1)
+        exchange_local_account_record(
+            self.pool(),
+            LocalAccountRecordUpdate {
+                name,
+                expected,
+                replacement,
+            },
+        )
+        .await
+    }
+
+    async fn compare_exchange_local_account_records(
+        &self,
+        mut updates: [LocalAccountRecordUpdate<'_>; 2],
+    ) -> Result<bool> {
+        if updates[0].name == updates[1].name {
+            return Ok(false);
+        }
+        // Acquire row locks in one order even when the caller supplies the
+        // two records in reverse order.
+        updates.sort_unstable_by(|a, b| a.name.cmp(b.name));
+        let mut tx = self
+            .pool()
+            .begin()
+            .await
+            .sql_context("Failed to start local account transaction")?;
+        for update in updates {
+            if !exchange_local_account_record(&mut *tx, update).await? {
+                tx.rollback()
+                    .await
+                    .sql_context("Failed to roll back local account transaction")?;
+                return Ok(false);
+            }
+        }
+        tx.commit()
+            .await
+            .sql_context("Failed to commit local account transaction")?;
+        Ok(true)
     }
 
     async fn local_account_names(&self) -> Result<Vec<String>> {

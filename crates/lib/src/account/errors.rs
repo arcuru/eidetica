@@ -109,6 +109,9 @@ pub enum AccountError {
         registration: Box<crate::Error>,
         cleanup: Box<crate::Error>,
     },
+
+    #[error("Login or its local state changed concurrently; read back and retry")]
+    LoginMaintenanceConflict,
 }
 
 impl AccountError {

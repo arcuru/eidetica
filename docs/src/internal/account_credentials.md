@@ -86,6 +86,10 @@ A fresh installation does not learn another installation's keys or activation ch
 
 All local edits reread and compare/exchange the observed native bytes.
 Mapping and preference edits are one atomic replacement, so concurrent sessions retain unrelated changes.
+Embedded password changes compare/exchange the exact observed login and state records as a single operation.
+The two updated envelopes have one new wrapping key and distinct nonces.
+An unsupported backend or stale observation refuses the write; neither record is changed in isolation.
+Existing sessions cannot use their old wrapping key to overwrite the rewrapped bundle, but their independently unlocked signers retain existing Auth.
 After a lost acknowledgement, mapping caches are refreshed from persisted local state before the original error is reported.
 This is not a transaction with peer approval, database creation or login registration; those earlier effects can survive later bookkeeping failure.
 

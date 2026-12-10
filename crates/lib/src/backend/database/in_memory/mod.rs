@@ -24,9 +24,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Result,
     backend::{
-        BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
-        RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-        VerificationStatus, errors::BackendError, private_cache,
+        BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets,
+        LocalAccountRecordUpdate, RecordMutations, RecordPage, RecordRange, RecordView,
+        StagingToken, StoreStateLifecycle, StoreStateRequest, VerificationStatus,
+        errors::BackendError, private_cache,
     },
     entry::{Entry, ID},
     snapshot::Snapshot,
@@ -1090,6 +1091,26 @@ impl BackendImpl for InMemory {
             .keys()
             .cloned()
             .collect())
+    }
+
+    async fn compare_exchange_local_account_records(
+        &self,
+        updates: [LocalAccountRecordUpdate<'_>; 2],
+    ) -> Result<bool> {
+        let mut inner = self.inner.write().unwrap();
+        if updates[0].name == updates[1].name
+            || updates.iter().any(|update| {
+                inner.local_accounts.get(update.name).map(Vec::as_slice) != update.expected
+            })
+        {
+            return Ok(false);
+        }
+        for update in updates {
+            inner
+                .local_accounts
+                .insert(update.name.to_owned(), update.replacement.to_vec());
+        }
+        Ok(true)
     }
 
     async fn get_instance_metadata(&self) -> Result<Option<InstanceMetadata>> {
