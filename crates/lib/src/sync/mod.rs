@@ -329,6 +329,7 @@ impl Sync {
     pub async fn new(instance: Instance) -> Result<Self> {
         // Get device key from instance
         let signing_key = instance.signing_key()?.clone();
+        instance.admit_service_or_sync().await?;
 
         let mut sync_settings = Doc::new();
         sync_settings.set("name", "_sync");
@@ -362,6 +363,7 @@ impl Sync {
     /// A Sync instance loaded from the existing tree.
     pub async fn load(instance: Instance, sync_tree_root_id: &ID) -> Result<Self> {
         let device_key = instance.signing_key()?.clone();
+        instance.admit_service_or_sync().await?;
 
         let sync_tree = Database::open(&instance, sync_tree_root_id)
             .await?

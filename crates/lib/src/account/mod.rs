@@ -51,6 +51,7 @@ pub mod key_manager;
 pub(crate) mod local_logins;
 pub(crate) mod local_state;
 mod root;
+pub(crate) mod rotation;
 pub mod session;
 mod sharing;
 pub mod system_databases;

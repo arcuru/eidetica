@@ -377,6 +377,7 @@ impl<'a> InstanceAdmin<'a> {
             .tree_lock(instance.databases_db_id())
             .lock_owned()
             .await;
+        super::rotation::require_idle(instance).await?;
         let users = self
             .admin_keyed_system_db(instance.users_db_id())
             .await?

@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -185,6 +185,8 @@ pub(crate) struct InstanceInternal {
     /// Serialize tree mutation, selected-frontier publication and registration.
     /// No guard is held while invoking or awaiting application callbacks.
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
+    // Set under the _users tree lock before exposing the instance to a service or sync.
+    login_rotation_exposed: AtomicBool,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -738,6 +740,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            login_rotation_exposed: AtomicBool::new(false),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -933,6 +936,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            login_rotation_exposed: AtomicBool::new(false),
         });
         Ok(Self { inner })
     }
@@ -988,6 +992,7 @@ impl Instance {
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
+                login_rotation_exposed: AtomicBool::new(false),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1020,6 +1025,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            login_rotation_exposed: AtomicBool::new(false),
         });
 
         let instance = Self { inner };
@@ -1292,6 +1298,50 @@ impl Instance {
             new_password,
         )
         .await
+    }
+
+    /// Stage a fresh signing key for an offline rotation. Returns the public ID
+    /// to pass to [`Self::finish_login_key_rotation`]. Repeating with the same
+    /// expected old key returns the staged ID, even after an interruption.
+    /// Requires a fresh embedded instance that has not started service or sync.
+    pub async fn stage_login_key_rotation(
+        &self,
+        username: &str,
+        password: &str,
+        expected_old: &PublicKey,
+    ) -> Result<PublicKey> {
+        crate::account::rotation::stage(self, username, password, expected_old).await
+    }
+
+    /// Resume an offline rotation with the exact staged key IDs. Grants the new
+    /// direct Account signer, switches the native login anchor, then revokes the
+    /// old direct Account grant. Other trees and historical signatures are not
+    /// changed. The old key remains available for existing tracked mappings.
+    pub async fn finish_login_key_rotation(
+        &self,
+        username: &str,
+        password: &str,
+        expected_old: &PublicKey,
+        expected_new: &PublicKey,
+    ) -> Result<()> {
+        crate::account::rotation::finish(self, username, password, expected_old, expected_new).await
+    }
+
+    pub(crate) fn require_offline_login_rotation(&self) -> Result<()> {
+        self.require_local_engine()?;
+        if self.inner.login_rotation_exposed.load(Ordering::Relaxed) {
+            return Err(crate::account::AccountError::LoginRotationRequiresOffline.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn admit_service_or_sync(&self) -> Result<()> {
+        let _users = self.tree_lock(self.users_db_id()).lock_owned().await;
+        crate::account::rotation::require_idle(self).await?;
+        self.inner
+            .login_rotation_exposed
+            .store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     // === AccountSession-Sync Integration ===
@@ -1617,6 +1667,13 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
+        if self.backend().local_engine().is_some()
+            && (tree_id == self.users_db_id() || tree_id == self.databases_db_id())
+            && entry.in_subtree(crate::constants::SETTINGS)
+        {
+            // Guard the first-admin bootstrap path as well as named role changes.
+            crate::account::rotation::require_idle(self).await?;
+        }
         self.backend()
             .write_entry(verification, entry, source)
             .await?;

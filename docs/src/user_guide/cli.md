@@ -212,6 +212,37 @@ After success, update or replace any private client password files before
 restarting clients. The login ID, keys, Account root and tracked databases stay
 the same. Rewrapping does not invalidate already unlocked keys or old backups.
 
+To rotate an ordinary login's signing key, read its current public key from
+`inventory`. If it holds instance admin on either system tree, first use a
+separate admin login to demote it. A login that shares its key with another
+login or does not have direct Admin on its Account cannot rotate this way.
+
+```bash
+eidetica account --data-dir ./data --username alice stage-key-rotation --old-key "$old"
+eidetica account --data-dir ./data --username alice finish-key-rotation --old-key "$old" --new-key "$new"
+```
+
+Set `$new` to the public key printed by the first command. Keep both public IDs.
+The second command grants the replacement the old key's direct Account role,
+switches the native login anchor, then revokes the old direct grant. If you lose
+the first command's output, rerun it with the **original** old ID; it returns the
+same replacement. If finishing is interrupted, rerun the second command with
+the same pair and the current password, even if inventory now shows the new ID.
+A finished pair remains retryable until another rotation is staged.
+
+Only one rotation may be pending per installation. Finish it before starting
+the daemon, enabling sync, registering logins, changing instance-admin roles,
+or downgrading to a release that does not understand the rotation record. Keep
+independent changes to the Account's Auth paused until completion; a conflicting
+grant causes rotation to stop rather than overwrite it. Grant instance admin
+again separately if needed.
+
+Rotation keeps the login ID, Account root and tracked database mappings. The
+old key stays in the local bundle for existing mappings; rotation does not
+revoke independent database or Identity access, public access, historical
+signatures or copies of private keys. Use separate Auth maintenance on those
+targets if the old key is no longer trusted.
+
 ### `db list`
 
 Lists all user-created databases with their root IDs and tip counts. System databases are excluded.

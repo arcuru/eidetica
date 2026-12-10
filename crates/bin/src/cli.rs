@@ -228,7 +228,7 @@ pub struct DaemonInitArgs {
 pub struct AccountArgs {
     #[command(flatten)]
     pub backend_config: BackendConfig,
-    /// Operator login (or the login whose password is being changed)
+    /// Operator login (or the login whose credentials are being changed)
     #[arg(long)]
     pub username: String,
     /// Private file containing the current password (otherwise prompt without echo)
@@ -251,6 +251,21 @@ pub enum AccountCommand {
         /// Private file containing the new password (otherwise prompt without echo)
         #[arg(long)]
         new_password_file: Option<PathBuf>,
+    },
+    /// Stage a replacement for a non-admin login; prints its new public key
+    StageKeyRotation {
+        /// Expected old public login key (from inventory)
+        #[arg(long)]
+        old_key: String,
+    },
+    /// Finish or resume a staged signing-key rotation
+    FinishKeyRotation {
+        /// Same old public login key used to stage this rotation
+        #[arg(long)]
+        old_key: String,
+        /// Public key printed by stage-key-rotation
+        #[arg(long)]
+        new_key: String,
     },
 }
 

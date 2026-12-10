@@ -29,6 +29,26 @@ pub async fn run(args: &AccountArgs, format: OutputFormat) -> Result<(), Box<dyn
         return Ok(());
     }
 
+    match &args.command {
+        AccountCommand::StageKeyRotation { old_key } => {
+            let old = eidetica::PublicKey::from_prefixed_string(old_key)?;
+            let new = instance
+                .stage_login_key_rotation(&args.username, &current, &old)
+                .await?;
+            println!("{new}");
+            return Ok(());
+        }
+        AccountCommand::FinishKeyRotation { old_key, new_key } => {
+            let old = eidetica::PublicKey::from_prefixed_string(old_key)?;
+            let new = eidetica::PublicKey::from_prefixed_string(new_key)?;
+            instance
+                .finish_login_key_rotation(&args.username, &current, &old, &new)
+                .await?;
+            return Ok(());
+        }
+        _ => (),
+    }
+
     let login = instance.login_account(&args.username, &current).await?;
     drop(current);
     let admin = login.admin().await?;
@@ -65,7 +85,9 @@ pub async fn run(args: &AccountArgs, format: OutputFormat) -> Result<(), Box<dyn
         }
         AccountCommand::GrantAdmin { login } => admin.grant_login_admin(login).await?,
         AccountCommand::RevokeAdmin { login } => admin.revoke_login_admin(login).await?,
-        AccountCommand::ChangePassword { .. } => unreachable!("handled before admin login"),
+        AccountCommand::ChangePassword { .. }
+        | AccountCommand::StageKeyRotation { .. }
+        | AccountCommand::FinishKeyRotation { .. } => unreachable!("handled before admin login"),
     }
     Ok(())
 }

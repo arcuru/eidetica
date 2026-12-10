@@ -303,6 +303,38 @@ async fn offline_account_maintenance_preserves_login_and_tracked_root() -> eidet
     .await);
     assert_eq!(f.inventory("replacement", "replacement").await, inventory);
 
+    let old_key = owner_key.to_string();
+    let mut stage = f.account("owner", "new");
+    let output = ok(run(stage.args(["stage-key-rotation", "--old-key", &old_key])).await);
+    let new_key = std::str::from_utf8(&output).unwrap().trim();
+    assert_ne!(new_key, old_key);
+    assert_eq!(ok(run(&mut stage).await), output);
+    refused(
+        run(f.account("owner", "new").args([
+            "finish-key-rotation",
+            "--old-key",
+            &old_key,
+            "--new-key",
+            &replacement_key.to_string(),
+        ]))
+        .await,
+        "LoginRotationMismatch",
+    );
+    let mut finish = f.account("owner", "new");
+    finish.args([
+        "finish-key-rotation",
+        "--old-key",
+        &old_key,
+        "--new-key",
+        new_key,
+    ]);
+    ok(run(&mut finish).await);
+    ok(run(&mut finish).await);
+    let rotated = f.inventory("replacement", "replacement").await;
+    assert_eq!(rotated["logins"][0]["login_key"], json!(new_key));
+    assert_eq!(rotated["users_admins"], inventory["users_admins"]);
+    assert_eq!(rotated["databases_admins"], inventory["databases_admins"]);
+
     let (mut daemon, remote) = f.start().await;
     assert!(
         remote
@@ -316,7 +348,7 @@ async fn offline_account_maintenance_preserves_login_and_tracked_root() -> eidet
     assert!(owner.admin().await.is_err());
     assert_eq!(owner.login_id(), owner_id);
     assert_eq!(owner.account().id(), &owner_root);
-    assert_eq!(owner.get_default_key()?, owner_key);
+    assert_eq!(owner.get_default_key()?.to_string(), new_key);
     assert_eq!(
         owner
             .open_reference("agents", "example")
