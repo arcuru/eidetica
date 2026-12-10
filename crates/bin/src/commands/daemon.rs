@@ -10,6 +10,7 @@
 //!   the backend is empty.
 
 use std::{
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -91,13 +92,11 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let shared_http_sync = web_listener.as_ref().is_some_and(|listener| {
-        // Compare the configured port, including zero, rather than the allocated
-        // ephemeral port. The bound IP also handles dashboard host resolution.
-        args.http_sync_bind
-            == Some(std::net::SocketAddr::new(
-                listener.local_addr().expect("bound listener").ip(),
-                args.dashboard_port,
-            ))
+        http_sync_shares_dashboard(
+            listener.local_addr().expect("bound listener"),
+            args.dashboard_port,
+            args.http_sync_bind,
+        )
     });
 
     instance.enable_sync().await?;
@@ -277,6 +276,16 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn http_sync_shares_dashboard(
+    mut bound_dashboard: SocketAddr,
+    dashboard_port: u16,
+    http_sync_bind: Option<SocketAddr>,
+) -> bool {
+    // Compare the configured port (including zero) and retain IPv6 scope.
+    bound_dashboard.set_port(dashboard_port);
+    http_sync_bind == Some(bound_dashboard)
+}
+
 #[derive(Default)]
 struct DashboardAdmission {
     closed: AtomicBool,
@@ -430,6 +439,36 @@ mod tests {
                 cache_bytes: None,
                 cache_namespaces: 1024,
             },
+        }
+    }
+
+    #[test]
+    fn shared_http_sync_requires_matching_ipv6_scope() {
+        let dashboard = "[fe80::1%2]:5942".parse().unwrap();
+        assert!(http_sync_shares_dashboard(dashboard, 5942, Some(dashboard)));
+        for bind in ["[fe80::1%3]:5942", "[fe80::1]:5942"] {
+            assert!(!http_sync_shares_dashboard(
+                dashboard,
+                5942,
+                Some(bind.parse().unwrap()),
+            ));
+        }
+    }
+
+    #[test]
+    fn shared_http_sync_compares_configured_port_zero() {
+        for (bound, configured) in [
+            ("[fe80::1%2]:49152", "[fe80::1%2]:0"),
+            ("127.0.0.1:49152", "127.0.0.1:0"),
+        ] {
+            let dashboard = bound.parse().unwrap();
+            assert!(http_sync_shares_dashboard(
+                dashboard,
+                0,
+                Some(configured.parse().unwrap()),
+            ));
+            assert!(!http_sync_shares_dashboard(dashboard, 0, Some(dashboard)));
+            assert!(!http_sync_shares_dashboard(dashboard, 0, None));
         }
     }
 
