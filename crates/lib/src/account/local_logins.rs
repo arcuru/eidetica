@@ -8,13 +8,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-const PREFIX: &str = "login:";
+pub(super) const PREFIX: &str = "login:";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LoginRecord {
-    login_id: String,
-    info: AccountInfo,
+pub(super) struct LoginRecord {
+    pub(super) login_id: String,
+    pub(super) info: AccountInfo,
 }
 
 /// Wrap exactly one installation key for the ordinary login path.
@@ -49,13 +49,29 @@ pub(crate) async fn register(
     if let Some(connection) = instance.remote_connection() {
         return connection.register_local_account(login_id, info).await;
     }
+    let _registration = instance
+        .tree_lock(instance.users_db_id())
+        .lock_owned()
+        .await;
+    super::rotation::require_idle(instance).await?;
+    // Recheck at registration, not just when an admin first opens the Account.
+    // An alias request begun before rotation cannot register the retired key.
+    let backend = instance.require_local_engine()?;
+    let account = Database::open(instance, &info.account_id).await?;
+    let snapshot = backend.verified_snapshot(&info.account_id).await?;
+    let direct = account.auth_settings_at(&snapshot).await?;
+    if !direct
+        .get_key_by_pubkey(&info.credentials.root_key_id)?
+        .is_active()
+    {
+        return Err(AccountError::InsufficientPermissions.into());
+    }
     let bytes = serde_json::to_vec(&LoginRecord {
         login_id: login_id.to_owned(),
         info: info.clone(),
     })
     .map_err(|_| AccountError::InvalidLocalState)?;
-    if !instance
-        .require_local_engine()?
+    if !backend
         .compare_exchange_local_account_record(&format!("{PREFIX}{}", info.username), None, &bytes)
         .await?
     {
@@ -79,7 +95,7 @@ pub(crate) async fn lookup(instance: &Instance, username: &str) -> Result<(Strin
     Ok((record.login_id, record.info))
 }
 
-fn active_record(bytes: &[u8], username: &str) -> Result<LoginRecord> {
+pub(super) fn active_record(bytes: &[u8], username: &str) -> Result<LoginRecord> {
     let record: LoginRecord =
         serde_json::from_slice(bytes).map_err(|_| AccountError::InvalidLocalState)?;
     if record.info.username != username || record.login_id.is_empty() {

@@ -316,8 +316,8 @@ impl ServiceServer {
         published_view_idle_ttl: Duration,
     ) -> crate::Result<Self> {
         Ok(Self {
+            socket: BoundSocket::bind(&instance, socket_path).await?,
             instance,
-            socket: BoundSocket::bind(socket_path).await?,
             staging_idle_ttl,
             published_view_idle_ttl,
             capabilities: Capabilities {
@@ -621,8 +621,9 @@ fn remove_socket_if_owned(socket_path: &Path, identity: Option<SocketIdentity>) 
 }
 
 impl BoundSocket {
-    pub(super) async fn bind(path: PathBuf) -> crate::Result<Self> {
+    pub(super) async fn bind(instance: &Instance, path: PathBuf) -> crate::Result<Self> {
         let path = absolute_socket_path(path)?;
+        instance.admit_service_or_sync().await?;
         prepare_parent(&path).await?;
         let lock_file = acquire_endpoint_lock(&path)?;
         recover_stale_socket(&path).await?;

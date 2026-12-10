@@ -285,6 +285,17 @@ impl UnlockedCredentials {
         )
     }
 
+    pub(crate) fn seal_login_anchor(&self, key: &PublicKey) -> Result<super::KeyStorage> {
+        let key = self.signer(key)?;
+        let bundle = CredentialBundle::encrypt(
+            &self.account_id,
+            &[key],
+            self.salt.as_deref().ok_or_else(invalid_bundle)?,
+            self.wrapping_key.as_deref().ok_or_else(invalid_bundle)?,
+        )?;
+        Ok(super::KeyStorage::Encrypted { bundle })
+    }
+
     /// Rewrap with a new password and salt. Does not revoke or rotate signing
     /// keys, invalidate existing handles or render old copies unrecoverable.
     /// The caller must explicitly persist the result before discarding it.
