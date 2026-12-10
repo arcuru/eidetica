@@ -39,6 +39,7 @@ use eidetica::sync::DatabaseTicket;
 use eidetica::sync::transports::http::HttpTransport;
 use eidetica::sync::transports::iroh::IrohTransport;
 
+use super::serve::{http_sync_handler, web_router};
 use crate::backend::{create_backend, open_instance};
 use crate::cli::{BackendConfig, DaemonArgs, DaemonInitArgs};
 
@@ -141,12 +142,16 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let web = web_listener.map(|listener| {
         let addr = listener.local_addr().expect("bound listener");
         println!("Dashboard listening on http://{addr}");
-        if shared_http_sync {
+        let app = web_router(instance.clone()).route_layer(middleware::from_fn_with_state(
+            dashboard.clone(),
+            dashboard_admission,
+        ));
+        let app = if shared_http_sync {
             println!("HTTP sync listening on http://{addr} (shared dashboard listener)");
-        }
-        let app = super::serve::web_router(instance.clone(), shared_http_sync).route_layer(
-            middleware::from_fn_with_state(dashboard.clone(), dashboard_admission),
-        );
+            app.merge(HttpTransport::create_router(http_sync_handler(&instance)))
+        } else {
+            app
+        };
         (listener, app)
     });
 
@@ -198,7 +203,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     drop(shutdown_tx);
     let drain = Duration::from_secs(10);
     // Stop browser writes and wait for admitted requests before flushing. The
-    // shared /api/v0 route bypasses this gate and stays served during the flush.
+    // shared sync router stays served during the flush.
     let dashboard_result = dashboard.close_and_drain(drain).await;
     if !shared_http_sync {
         let _ = web_shutdown_tx.send(());
@@ -296,9 +301,6 @@ async fn dashboard_admission(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if request.uri().path() == "/api/v0" {
-        return next.run(request).await;
-    }
     let Ok(_active) = admission.active.try_read() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -514,7 +516,7 @@ mod tests {
         let app = {
             let admitted = admitted.clone();
             let release = release.clone();
-            super::super::serve::web_router(instance, true)
+            web_router(instance.clone())
                 .route(
                     "/write",
                     axum::routing::post(move || {
@@ -531,6 +533,7 @@ mod tests {
                     admission.clone(),
                     dashboard_admission,
                 ))
+                .merge(HttpTransport::create_router(http_sync_handler(&instance)))
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

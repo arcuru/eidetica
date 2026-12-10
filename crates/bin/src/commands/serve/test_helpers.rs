@@ -7,6 +7,7 @@ use tokio::task::JoinHandle;
 pub(super) struct Web {
     pub(super) url: String,
     pub(super) state: AppState,
+    pub(super) sync_handler: Arc<dyn SyncHandler>,
     pub(super) client: Client,
     task: JoinHandle<()>,
 }
@@ -19,18 +20,15 @@ impl Drop for Web {
 
 impl Web {
     pub(super) async fn start(instance: &Instance) -> Self {
-        let sync = instance.sync().unwrap();
         let state = AppState {
             instance: Arc::new(instance.clone()),
-            sync_handler: Arc::new(SyncHandlerImpl::new(
-                instance.clone(),
-                sync.sync_tree_root_id().clone(),
-            )),
             sessions: SessionStore::new(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = dashboard_router(state.clone(), true);
+        let sync_handler = http_sync_handler(instance);
+        let app = dashboard_router(state.clone())
+            .merge(HttpTransport::create_router(sync_handler.clone()));
         let task = tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -42,6 +40,7 @@ impl Web {
         Self {
             url,
             state,
+            sync_handler,
             task,
             client: Client::builder()
                 .redirect(Policy::none())

@@ -1,12 +1,17 @@
 //! Real browser HTTP requests and peer bootstrap exchanges, not mocked grants.
 use super::test_helpers::{Web, instance};
 use super::*;
+use axum::Json;
 use eidetica::{
     AccountSession, Database, NewAccount,
     auth::{AuthKey, KeyStatus},
     crdt::Doc,
     store::DocStore,
-    sync::{DatabaseTicket, RequestStatus, peer_types::Address},
+    sync::{
+        DatabaseTicket, RequestStatus,
+        peer_types::Address,
+        protocol::{RequestContext, SyncRequest, SyncResponse},
+    },
 };
 use tokio::task::JoinHandle;
 
@@ -548,8 +553,8 @@ struct Gate {
 
 async fn gated_sync(
     State(gate): State<Gate>,
-    ExtractJson(request): ExtractJson<SyncRequest>,
-) -> axum::Json<SyncResponse> {
+    Json(request): Json<SyncRequest>,
+) -> Json<SyncResponse> {
     if matches!(&request, SyncRequest::SyncTree(request) if request.requesting_key.is_some())
         && gate
             .pause_next
@@ -560,7 +565,7 @@ async fn gated_sync(
             .await
             .unwrap();
     }
-    axum::Json(
+    Json(
         gate.handler
             .handle_request(&request, &RequestContext::default())
             .await,
@@ -569,7 +574,7 @@ async fn gated_sync(
 
 async fn gated_peer(peer: &Sharing) -> (Gate, DatabaseTicket, JoinHandle<()>) {
     let gate = Gate {
-        handler: peer.web.state.sync_handler.clone(),
+        handler: peer.web.sync_handler.clone(),
         pause_next: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         entered: Arc::new(tokio::sync::Notify::new()),
         resume: Arc::new(tokio::sync::Notify::new()),
