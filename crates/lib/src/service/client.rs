@@ -27,15 +27,16 @@ use tokio::sync::mpsc;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::account::types::AccountInfo;
+use crate::auth::AuthError;
 use crate::auth::crypto::{PrivateKey, PublicKey};
 use crate::auth::types::SigKey;
 use crate::backend::{
     InstanceMetadata, RecordMutations, RecordPage, RecordRange, StoreStateRequest,
 };
-use crate::database::VerifiedStoreTip;
+use crate::database::{DatabaseKey, VerifiedStoreTip};
 use crate::entry::{Entry, ID};
 use crate::instance::{CallbackId, WeakInstance};
-use crate::service::error::service_error_to_eidetica_error;
+use crate::service::error::{service_error_to_eidetica_error, write_check_error};
 #[cfg(test)]
 use crate::service::protocol::ServerFrame;
 use crate::service::protocol::{
@@ -521,8 +522,13 @@ impl RemoteConnection {
 
     /// Send a request and convert error responses to `crate::Error`.
     pub(crate) async fn request_ok(&self, req: ServiceRequest) -> crate::Result<ServiceResponse> {
+        // Keep legacy I/O denials for existing callers. Only the Write preflight
+        // promises typed auth denials across the wire.
+        let check_write = matches!(&req, ServiceRequest::AuthenticatedDb(db)
+            if matches!(db.op, DatabaseOp::CheckWritePermission));
         let resp = self.request(req).await?;
         match resp {
+            ServiceResponse::Error(e) if check_write => Err(write_check_error(e)),
             ServiceResponse::Error(e) => Err(service_error_to_eidetica_error(e)),
             ServiceResponse::Unsupported => Err(crate::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -548,6 +554,35 @@ impl RemoteConnection {
         }
         self.request_ok(Self::authenticated_db_request(root_id, identity, op))
             .await
+    }
+
+    pub(crate) async fn check_write_permission(
+        &self,
+        root_id: ID,
+        key: &DatabaseKey,
+    ) -> crate::Result<()> {
+        let mut identity = key.identity().clone();
+        let pubkey = key.public_key();
+        if let Some(claimed) = &identity.hint().pubkey
+            && *claimed != pubkey
+        {
+            return Err(AuthError::SigningKeyMismatch {
+                reason: format!("pubkey '{pubkey}' but identity claims '{claimed}'"),
+            }
+            .into());
+        }
+        // Preserve the delegation path and bind the request to the actual
+        // signer, even if this connection is logged in with another key.
+        identity.hint_mut().pubkey = Some(pubkey);
+        match self
+            .clone()
+            .with_signer(key.signing_key().clone())
+            .db_request(root_id, identity, DatabaseOp::CheckWritePermission)
+            .await?
+        {
+            ServiceResponse::Ok => Ok(()),
+            other => Err(unexpected_response("Ok", &other)),
+        }
     }
 
     fn authenticated_db_request(root_id: ID, identity: SigKey, op: DatabaseOp) -> ServiceRequest {

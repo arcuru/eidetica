@@ -17,6 +17,7 @@
 //!
 //! ## Application References
 //!
+//! - **`check_reference_write()`** - Check current Account Write permission for an alias
 //! - **`set_reference()`** - Store a direct database reference in the Account
 //! - **`reference()`** - Read a reference (`None` only when absent)
 //! - **`open_reference()`** - Read a reference and open its database
@@ -423,7 +424,8 @@ impl AccountSession {
     ///
     /// The builder collects settings, key policy, and store initializers, then
     /// produces a fully-initialized database in a single genesis entry when
-    /// [`DatabaseBuilder::build`] is called.
+    /// [`DatabaseBuilder::build`] is called. It leaves the database unlinked
+    /// unless [`DatabaseBuilder::with_reference`] is set.
     ///
     /// For the lower-level direct constructor see [`Self::create_database`].
     pub fn new_database(&mut self) -> DatabaseBuilder<'_> {
@@ -434,6 +436,7 @@ impl AccountSession {
     ///
     /// This method requires you to specify which key should be used to create and manage
     /// the database, providing explicit control over key-database relationships.
+    /// It does not write an Account reference.
     ///
     /// # Arguments
     /// * `settings` - Initial database settings (metadata, name, etc.)
@@ -477,6 +480,7 @@ impl AccountSession {
     /// After the genesis entry commits, this method performs the standard
     /// installation-local tracking write (key mapping and `TrackedDatabase`)
     /// in one atomic native record replacement, separate from genesis.
+    /// This method does not write an Account reference.
     ///
     /// # Errors
     /// After genesis succeeds, failures in session-key registration, local
@@ -864,17 +868,36 @@ impl AccountSession {
     // namespace lives in its own replicated store. Keys and local tracking
     // are outside the DAG. A reference grants no access and activates nothing.
 
+    /// Validate an alias and check whether this session's Account signing key
+    /// has Write permission under the current accepted Account Auth.
+    ///
+    /// Names must be nonempty and contain no dots. This does not read the
+    /// reference value, open a target, or write reference data or Auth. The
+    /// result is not a reservation; [`Self::set_reference`] checks again.
+    pub async fn check_reference_write(&self, namespace: &str, name: &str) -> Result<()> {
+        self.checked_reference_store(namespace, name).await?;
+        Ok(())
+    }
+
+    async fn checked_reference_store(&self, namespace: &str, name: &str) -> Result<String> {
+        let store = Account::reference_store(namespace);
+        Account::validate_reference_name(&store, name)?;
+        self.account.database().check_write_permission().await?;
+        Ok(store)
+    }
+
     /// Store a direct reference to a database in this Account.
     ///
     /// Names must be nonempty and contain no dots; they are aliases, not paths.
+    /// Checks current accepted Account Auth before starting the write; that
+    /// check is not atomic with the commit.
     /// Overwrites any existing reference with the same namespace and name.
     /// This is a plain CRDT write, not a compare-and-set: two initializers that
     /// both saw no reference can both create a target and both write. Serialize
     /// first-time initialization through one writer. To repair a partial
     /// initialization, write the ID of the target that was already created.
     pub async fn set_reference(&self, namespace: &str, name: &str, database_id: &ID) -> Result<()> {
-        let store = Account::reference_store(namespace);
-        Account::validate_reference_name(&store, name)?;
+        let store = self.checked_reference_store(namespace, name).await?;
         let tx = self.account.database().new_transaction().await?;
         tx.get_store::<Table<ID>>(store)
             .await?
