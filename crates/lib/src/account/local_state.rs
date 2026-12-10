@@ -1,9 +1,156 @@
 //! Installation-local key metadata and activation choices, never Account Entries.
+//!
+//! Native storage keeps one opaque record per login. Managed storage splits it:
+//! the login-private credential record stays native, and the public working
+//! set lives in the Instance-local Account state database shared by every
+//! login of the exact Account on this Instance (see [`super::local_db`]).
 
-use super::{AccountKey, TrackedDatabase};
-use crate::{ID, Instance, Result};
+mod restore;
+
+use super::{AccountKey, AccountSigner, TrackedDatabase, local_db};
+use crate::{Database, ID, Instance, Result, backend::LocalAccountStateFormat};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock, RwLock, Weak},
+};
+
+use crate::instance::WriteCallback;
+
+pub(super) const MAPPING_VIEW_ATTEMPTS: usize = 8;
+
+/// One session's public compatibility view. The callback and writer registry
+/// use weak references, and never touch session keys or native credentials.
+pub(crate) struct MappingView {
+    state: RwLock<MappingObservation>,
+    source: OnceLock<(Database, Weak<LocalScope>)>,
+}
+
+struct MappingObservation {
+    revision: u64,
+    keys: Option<BTreeMap<String, AccountKey>>,
+}
+
+impl MappingView {
+    pub(super) fn new(keys: BTreeMap<String, AccountKey>) -> Arc<Self> {
+        Arc::new(Self {
+            state: RwLock::new(MappingObservation {
+                revision: 0,
+                keys: Some(keys),
+            }),
+            source: OnceLock::new(),
+        })
+    }
+
+    pub(super) async fn observe(
+        self: &Arc<Self>,
+        database: Database,
+        account: &Database,
+        scope: &Arc<LocalScope>,
+    ) -> Result<Option<[WriteCallback; 2]>> {
+        self.source
+            .set((database.clone(), Arc::downgrade(scope)))
+            .map_err(|_| invalid_state())?;
+        // A registered login uses a direct Account key. Its working rows and
+        // the current authority to read them can change on different trees.
+        let instance = database.instance()?;
+        if instance.backend().local_engine().is_some() {
+            instance.register_managed_account_view(database.root_id(), self);
+            instance.register_managed_account_view(account.root_id(), self);
+            return Ok(None);
+        }
+        Ok(Some([
+            self.watch(&database).await?,
+            self.watch(account).await?,
+        ]))
+    }
+
+    async fn watch(self: &Arc<Self>, database: &Database) -> Result<WriteCallback> {
+        let view = Arc::downgrade(self);
+        database
+            .on_write(move |_, _| {
+                let view = view.clone();
+                async move {
+                    if let Some(view) = view.upgrade() {
+                        view.refresh().await?;
+                    }
+                    Ok(())
+                }
+            })
+            .await
+    }
+
+    pub(super) fn with_keys<T>(
+        &self,
+        f: impl FnOnce(&BTreeMap<String, AccountKey>) -> T,
+    ) -> Result<T> {
+        let state = self.state.read().unwrap();
+        state.keys.as_ref().map(f).ok_or_else(|| {
+            super::AccountError::LocalStateUnavailable {
+                reason: "mapping view needs a verified refresh".to_owned(),
+            }
+            .into()
+        })
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.state.read().unwrap().revision
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.state.write().unwrap();
+        state.revision += 1;
+        state.keys = None;
+    }
+
+    pub(super) fn publish(
+        &self,
+        revision: u64,
+        keys: Option<BTreeMap<String, AccountKey>>,
+    ) -> bool {
+        let mut state = self.state.write().unwrap();
+        if state.revision != revision {
+            return false;
+        }
+        state.revision += 1;
+        state.keys = keys;
+        true
+    }
+
+    pub(crate) async fn refresh(&self) -> Result<()> {
+        let (database, scope) = self.source.get().ok_or_else(invalid_state)?;
+        let Some(scope) = scope.upgrade() else {
+            return Ok(());
+        };
+        let instance = database.instance()?;
+        for _ in 0..MAPPING_VIEW_ATTEMPTS {
+            let revision = self.revision();
+            let result = async {
+                scope.require_live(&instance)?;
+                let public = local_db::WorkingSet::read(database).await?;
+                scope.require_live(&instance)?;
+                Ok(public)
+            }
+            .await;
+            match result {
+                Ok(public) => {
+                    if self.publish(
+                        revision,
+                        Some(compose(PrivateState::default(), public).keys),
+                    ) {
+                        return Ok(());
+                    }
+                }
+                Err(error) => {
+                    if self.publish(revision, None) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Err(super::AccountError::LocalStateContended.into())
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,25 +161,229 @@ pub(crate) struct LocalAccountState {
     pub databases: BTreeMap<String, TrackedDatabase>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub identities: BTreeMap<String, super::TrackedIdentity>,
+    /// Set when `keys` comes from a working set shared with other logins, so
+    /// it can describe keys this login does not hold. Never serialized.
+    #[serde(skip)]
+    pub shared_keys: bool,
+}
+
+/// Login-private custody on managed storage: a native record, never an Entry.
+/// Unlike [`LocalAccountState`] it has no public rows, so a client that
+/// predates managed storage can neither parse it nor write its old format
+/// over it: the server validates this exact shape.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateState {
+    format: PrivateFormat,
+    credentials: Option<super::KeyStorage>,
+    last_login: Option<i64>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+enum PrivateFormat {
+    #[default]
+    V1,
 }
 
 fn record_name(login_id: &str) -> String {
     format!("account-state:{login_id}")
 }
 
+fn private_record_name(login_id: &str) -> String {
+    format!("account-credentials:{login_id}")
+}
+
 fn invalid_state() -> crate::Error {
     super::AccountError::InvalidLocalState.into()
 }
 
+/// Whose local state an operation addresses, and with which authority the
+/// shared working set may be opened on managed storage.
+pub(crate) struct LocalScope {
+    pub login_id: String,
+    pub account_id: ID,
+    /// The login's proved Account signer. Without it, managed working state
+    /// is readable only through the Instance's device grant and not writable.
+    signer: Option<AccountSigner>,
+    format: tokio::sync::OnceCell<LocalAccountStateFormat>,
+    local_db: tokio::sync::OnceCell<Database>,
+    #[cfg(all(unix, feature = "service"))]
+    proof_epoch: Option<u64>,
+}
+
+/// Sharing is separate from the immutable target signer. A managed handle
+/// has a non-owning share capability so it cannot keep a login key alive
+/// after logout. Native sharing still needs only the login locator.
+#[derive(Clone, Debug)]
+pub(crate) enum LocalShareScope {
+    Native(Arc<LocalScope>),
+    Managed(Weak<LocalScope>),
+}
+
+impl LocalShareScope {
+    pub(crate) fn upgrade(&self) -> Option<Arc<LocalScope>> {
+        match self {
+            Self::Native(scope) => Some(scope.clone()),
+            Self::Managed(scope) => scope.upgrade(),
+        }
+    }
+}
+
+impl std::fmt::Debug for LocalScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalScope")
+            .field("login_id", &self.login_id)
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalScope {
+    pub(super) fn sharing(self: &Arc<Self>) -> LocalShareScope {
+        if self.local_db.get().is_some() {
+            LocalShareScope::Managed(Arc::downgrade(self))
+        } else {
+            LocalShareScope::Native(Arc::new(Self::background(&self.login_id, &self.account_id)))
+        }
+    }
+
+    /// A registered session's scope, holding its proved login signer.
+    pub(crate) fn session(
+        login_id: &str,
+        signer: AccountSigner,
+        _proof_epoch: Option<u64>,
+    ) -> Self {
+        Self {
+            login_id: login_id.to_owned(),
+            account_id: signer.account_id().clone(),
+            signer: Some(signer),
+            format: tokio::sync::OnceCell::new(),
+            local_db: tokio::sync::OnceCell::new(),
+            #[cfg(all(unix, feature = "service"))]
+            proof_epoch: _proof_epoch,
+        }
+    }
+
+    /// A scope for background reconciliation without any unlocked key.
+    pub(crate) fn background(login_id: &str, account_id: &ID) -> Self {
+        Self {
+            login_id: login_id.to_owned(),
+            account_id: account_id.clone(),
+            signer: None,
+            format: tokio::sync::OnceCell::new(),
+            local_db: tokio::sync::OnceCell::new(),
+            #[cfg(all(unix, feature = "service"))]
+            proof_epoch: None,
+        }
+    }
+
+    pub(super) fn require_live(&self, _instance: &Instance) -> Result<()> {
+        #[cfg(all(unix, feature = "service"))]
+        if self.format.get() == Some(&LocalAccountStateFormat::Managed)
+            && let Some(connection) = _instance.remote_connection()
+            && (self.proof_epoch.is_none() || connection.proof_epoch() != self.proof_epoch)
+        {
+            return Err(super::AccountError::LocalStateUnavailable {
+                reason: "registered login proof has ended".to_owned(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The working-set database: opened (and on first use provisioned) with
+    /// the login signer, or read-only through the device grant.
+    async fn working_database(&self, instance: &Instance, write: bool) -> Result<Database> {
+        // A cold initializer can prepare and sign a genesis. Keep that
+        // transaction frame out of native readers and cached-scope callers.
+        if let Some(database) = self.local_db.get() {
+            return Ok(database.clone());
+        }
+        Box::pin(self.local_db.get_or_try_init(|| async {
+            match &self.signer {
+                Some(signer) => local_db::open_or_provision(instance, signer).await,
+                None if write => Err(super::AccountError::LocalStateUnavailable {
+                    reason: "writing needs the login's signer".to_owned(),
+                }
+                .into()),
+                None => {
+                    let unavailable = |reason: String| -> crate::Error {
+                        super::AccountError::LocalStateUnavailable { reason }.into()
+                    };
+                    let device = AccountSigner::new(
+                        self.account_id.clone(),
+                        instance.signing_key()?.clone(),
+                    );
+                    // A missing device grant or binding is an unavailable read,
+                    // never empty state.
+                    local_db::open_existing(instance, &device)
+                        .await
+                        .map_err(|error| unavailable(error.to_string()))?
+                        .ok_or_else(|| {
+                            unavailable("no local Account state database is bound yet".to_owned())
+                        })
+                }
+            }
+        }))
+        .await
+        .cloned()
+    }
+
+    pub(super) async fn managed_database(&self, instance: &Instance) -> Result<Option<Database>> {
+        match self.format(instance).await? {
+            LocalAccountStateFormat::Native => Ok(None),
+            LocalAccountStateFormat::Managed => {
+                self.working_database(instance, false).await.map(Some)
+            }
+        }
+    }
+}
+
+/// The local Account state format of the store this Instance writes to,
+/// fixed for the life of a store. Connected clients ask the daemon for their
+/// proved login, without guessing a format when the request fails.
+async fn format(instance: &Instance) -> Result<LocalAccountStateFormat> {
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(connection) = instance.remote_connection() {
+        return Ok(match connection.local_account_storage().await? {
+            crate::service::protocol::LocalAccountStateStorage::Native => {
+                LocalAccountStateFormat::Native
+            }
+            crate::service::protocol::LocalAccountStateStorage::Managed { .. } => {
+                LocalAccountStateFormat::Managed
+            }
+        });
+    }
+    instance
+        .require_local_engine()?
+        .local_account_state_format()
+        .await
+}
+
+impl LocalScope {
+    async fn format(&self, instance: &Instance) -> Result<LocalAccountStateFormat> {
+        let format = *self.format.get_or_try_init(|| format(instance)).await?;
+        // Native reads keep the existing per-login checks and wire errors.
+        // Only managed views need to retire on replacement of this proof.
+        self.require_live(instance)?;
+        Ok(format)
+    }
+}
+
+/// The login's native record: the whole state on native storage, only the
+/// private credential record on managed storage. A connected client reaches
+/// the same record through its proved login on the daemon.
 pub(crate) async fn read_raw(instance: &Instance, login_id: &str) -> Result<Option<Vec<u8>>> {
     #[cfg(all(unix, feature = "service"))]
     if let Some(connection) = instance.remote_connection() {
         return connection.local_account_state(login_id).await;
     }
-    instance
-        .require_local_engine()?
-        .local_account_record(&record_name(login_id))
-        .await
+    let engine = instance.require_local_engine()?;
+    let name = match engine.local_account_state_format().await? {
+        LocalAccountStateFormat::Native => record_name(login_id),
+        LocalAccountStateFormat::Managed => private_record_name(login_id),
+    };
+    engine.local_account_record(&name).await
 }
 
 pub(crate) async fn exchange_raw(
@@ -41,57 +392,223 @@ pub(crate) async fn exchange_raw(
     expected: Option<&[u8]>,
     value: &[u8],
 ) -> Result<bool> {
-    // Refuse malformed state before enabling a durable writer. No old DAG data
-    // is imported or deleted; missing native state starts empty.
-    let _: LocalAccountState = serde_json::from_slice(value).map_err(|_| invalid_state())?;
     #[cfg(all(unix, feature = "service"))]
     if let Some(connection) = instance.remote_connection() {
         return connection
             .exchange_local_account_state(login_id, expected, value)
             .await;
     }
-    instance
-        .require_local_engine()?
-        .compare_exchange_local_account_record(&record_name(login_id), expected, value)
+    // Refuse malformed state before enabling a durable writer. No old DAG data
+    // is imported or deleted; missing native state starts empty. Each format
+    // accepts only its own shape, which also fences old clients of a daemon.
+    let engine = instance.require_local_engine()?;
+    let name = match engine.local_account_state_format().await? {
+        LocalAccountStateFormat::Native => {
+            let _: LocalAccountState =
+                serde_json::from_slice(value).map_err(|_| invalid_state())?;
+            record_name(login_id)
+        }
+        LocalAccountStateFormat::Managed => {
+            let _: PrivateState = serde_json::from_slice(value).map_err(|_| {
+                crate::Error::from(super::AccountError::NativeLocalStateOnManagedStorage)
+            })?;
+            private_record_name(login_id)
+        }
+    };
+    engine
+        .compare_exchange_local_account_record(&name, expected, value)
         .await
 }
 
-pub(crate) async fn read(instance: &Instance, login_id: &str) -> Result<LocalAccountState> {
-    match read_raw(instance, login_id).await? {
-        Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| invalid_state()),
-        None => Ok(LocalAccountState::default()),
+fn parse<T: for<'de> Deserialize<'de> + Default>(bytes: Option<&[u8]>) -> Result<T> {
+    match bytes {
+        Some(bytes) => serde_json::from_slice(bytes).map_err(|_| invalid_state()),
+        None => Ok(T::default()),
     }
+}
+
+fn compose(private: PrivateState, public: local_db::WorkingSet) -> LocalAccountState {
+    let mut keys: BTreeMap<String, AccountKey> = public
+        .keys
+        .into_iter()
+        .map(|(id, row)| {
+            let key = AccountKey {
+                key_id: row.key_id,
+                display_name: row.display_name,
+                created_at: row.created_at,
+                last_used: row.last_used,
+                is_default: row.is_default,
+                database_sigkeys: Default::default(),
+            };
+            (id, key)
+        })
+        .collect();
+    for mapping in public.mappings.into_values() {
+        // A mapping for a key without a description row is inert.
+        if let Some(key) = keys.get_mut(&mapping.key_id.to_string()) {
+            key.database_sigkeys
+                .insert(mapping.database_id, mapping.sigkey);
+        }
+    }
+    LocalAccountState {
+        credentials: private.credentials,
+        keys,
+        last_login: private.last_login,
+        databases: public.databases,
+        identities: public.identities,
+        shared_keys: true,
+    }
+}
+
+fn split(state: &LocalAccountState) -> Result<(PrivateState, local_db::WorkingSet)> {
+    // Extensible native properties have no shared-data classification.
+    // Refuse rather than copy opaque values into immutable history.
+    if state
+        .databases
+        .values()
+        .any(|row| !row.sync_settings.properties.is_empty())
+        || state
+            .identities
+            .values()
+            .any(|row| !row.sync_settings.properties.is_empty())
+    {
+        return Err(super::AccountError::UnclassifiedLocalProperties.into());
+    }
+    let mut public = local_db::WorkingSet {
+        databases: state.databases.clone(),
+        identities: state.identities.clone(),
+        ..Default::default()
+    };
+    for (id, key) in &state.keys {
+        public.keys.insert(
+            id.clone(),
+            local_db::KeyRow {
+                key_id: key.key_id.clone(),
+                display_name: key.display_name.clone(),
+                created_at: key.created_at,
+                last_used: key.last_used,
+                is_default: key.is_default,
+            },
+        );
+        for (database_id, sigkey) in &key.database_sigkeys {
+            public.mappings.insert(
+                local_db::mapping_row_key(database_id, &key.key_id),
+                local_db::MappingRow {
+                    database_id: database_id.clone(),
+                    key_id: key.key_id.clone(),
+                    sigkey: sigkey.clone(),
+                },
+            );
+        }
+    }
+    let private = PrivateState {
+        format: PrivateFormat::V1,
+        credentials: state.credentials.clone(),
+        last_login: state.last_login,
+    };
+    Ok((private, public))
+}
+
+pub(crate) async fn read(instance: &Instance, scope: &LocalScope) -> Result<LocalAccountState> {
+    scope.require_live(instance)?;
+    let raw = read_raw(instance, &scope.login_id).await?;
+    let state = match scope.format(instance).await? {
+        LocalAccountStateFormat::Native => parse(raw.as_deref()),
+        LocalAccountStateFormat::Managed => {
+            let private: PrivateState = parse(raw.as_deref())?;
+            let database = scope.working_database(instance, false).await?;
+            Ok(compose(
+                private,
+                Box::pin(local_db::WorkingSet::read(&database)).await?,
+            ))
+        }
+    }?;
+    scope.require_live(instance)?;
+    Ok(state)
 }
 
 /// Retry against the observed bytes, so independent sessions do not lose each
 /// other's keys, mappings or preferences. The closure only edits local data and
 /// may run more than once; network operations and key generation stay outside.
+///
+/// On managed storage the private record keeps the same compare-and-exchange.
+/// Public rows are written afterwards, in one signed commit of only the rows
+/// this edit changed, so edits of independent rows from other logins merge.
 pub(crate) async fn update(
     instance: &Instance,
-    login_id: &str,
+    scope: &LocalScope,
     mut edit: impl FnMut(&mut LocalAccountState) -> Result<()>,
 ) -> Result<LocalAccountState> {
-    loop {
-        let before = read_raw(instance, login_id).await?;
-        let mut state: LocalAccountState = match &before {
-            Some(bytes) => serde_json::from_slice(bytes).map_err(|_| invalid_state())?,
-            None => LocalAccountState::default(),
-        };
-        edit(&mut state)?;
-        let bytes = serde_json::to_vec(&state).map_err(|_| invalid_state())?;
-        if exchange_raw(instance, login_id, before.as_deref(), &bytes).await? {
-            return Ok(state);
+    let managed = scope.format(instance).await? == LocalAccountStateFormat::Managed;
+    for _ in 0..8 {
+        scope.require_live(instance)?;
+        let before = read_raw(instance, &scope.login_id).await?;
+        if !managed {
+            let mut state: LocalAccountState = parse(before.as_deref())?;
+            edit(&mut state)?;
+            let bytes = serde_json::to_vec(&state).map_err(|_| invalid_state())?;
+            if exchange_raw(instance, &scope.login_id, before.as_deref(), &bytes).await? {
+                return Ok(state);
+            }
+            continue;
         }
+        let private: PrivateState = parse(before.as_deref())?;
+        let bound = scope.working_database(instance, true).await?;
+        let signer = scope.signer.as_ref().ok_or_else(invalid_state)?;
+        // The locator is stable; a signer path prepared at login is not.
+        // A more recent Account proof in another edit may advance the floor.
+        let database = local_db::open_bound(instance, signer, bound.root_id()).await?;
+        let snapshot = database.local_account_snapshot().await?;
+        let public = local_db::WorkingSet::read_at(&database, &snapshot).await?;
+        let mut state = compose(private.clone(), public.clone());
+        edit(&mut state)?;
+        let (next_private, next_public) = split(&state)?;
+        let public_changed = next_public != public;
+        // Commit private custody first. Never replay the edit closure after
+        // that write succeeded: it can describe a non-repeatable key import.
+        let bytes = serde_json::to_vec(&next_private).map_err(|_| invalid_state())?;
+        let private_changed = serde_json::to_vec(&private).map_err(|_| invalid_state())? != bytes;
+        if private_changed
+            && !exchange_raw(instance, &scope.login_id, before.as_deref(), &bytes).await?
+        {
+            continue;
+        }
+        if public_changed {
+            match next_public
+                .write_changes(&database, &snapshot, &public)
+                .await
+            {
+                Err(crate::Error::Transaction(error))
+                    if !private_changed
+                        && matches!(
+                            *error,
+                            crate::transaction::TransactionError::LocalAccountStateConflict
+                        ) =>
+                {
+                    continue;
+                }
+                Err(error) if private_changed => {
+                    return Err(super::AccountError::LocalStatePartiallyUpdated {
+                        source: Box::new(error),
+                    }
+                    .into());
+                }
+                result => result?,
+            }
+        }
+        return Ok(compose(next_private, next_public));
     }
+    Err(super::AccountError::LocalStateContended.into())
 }
 
+/// Reconcile derived sync settings for a login on this Instance.
 pub(crate) async fn refresh_sync(
     instance: &Instance,
     login_id: &str,
     account_id: &ID,
 ) -> Result<()> {
     if let Some(sync) = instance.sync() {
-        sync.sync_account(login_id, account_id).await?;
+        Box::pin(sync.sync_account(login_id, account_id)).await?;
     }
     Ok(())
 }
@@ -113,14 +630,23 @@ mod tests {
     };
     use std::os::unix::fs::PermissionsExt;
 
-    async fn two_installations(connected: bool) -> Result<()> {
+    async fn two_installations(connected: bool, managed: bool) -> Result<()> {
+        use crate::backend::BackendImpl;
+        let first_backend = InMemory::new();
+        let second_backend = InMemory::new();
+        if managed {
+            first_backend.activate_managed_local_account_state().await?;
+            second_backend
+                .activate_managed_local_account_state()
+                .await?;
+        }
         let (first_server, _) = Instance::create_backend(
-            Box::new(InMemory::new()),
+            Box::new(first_backend),
             NewAccount::with_password("device-one", "first-password"),
         )
         .await?;
         let (second_server, _) = Instance::create_backend(
-            Box::new(InMemory::new()),
+            Box::new(second_backend),
             NewAccount::passwordless("second-admin"),
         )
         .await?;
@@ -207,6 +733,15 @@ mod tests {
             .login_account("device-two", "second-password")
             .await?;
         assert_eq!(first.account().id(), second.account().id());
+        if managed {
+            let first_root = local_db::local_bound_root(&first_server, first.account().id())
+                .await?
+                .unwrap();
+            let second_root = local_db::local_bound_root(&second_server, second.account().id())
+                .await?
+                .unwrap();
+            assert_ne!(first_root, second_root);
+        }
         assert_eq!(first.list_keys()?, vec![a.clone()]);
         assert_eq!(second.list_keys()?, vec![b.clone()]);
         assert!(second.get_signing_key(&a).is_err());
@@ -271,11 +806,141 @@ mod tests {
 
     #[tokio::test]
     async fn two_installations_keep_distinct_signers_and_local_activation_embedded() -> Result<()> {
-        two_installations(false).await
+        two_installations(false, false).await
     }
     #[tokio::test]
     async fn two_installations_keep_distinct_signers_and_local_activation_connected() -> Result<()>
     {
-        two_installations(true).await
+        two_installations(true, false).await
+    }
+
+    #[tokio::test]
+    async fn managed_two_installations_keep_distinct_signers_and_local_activation_connected()
+    -> Result<()> {
+        two_installations(true, true).await
+    }
+
+    #[tokio::test]
+    async fn managed_scope_uses_the_proof_that_established_it() -> Result<()> {
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+                .await?;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join("proof.sock");
+        let service = ServiceServer::bind(instance, &path).await?;
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(service.run(rx));
+        let client = Instance::connect(format!("unix://{}", path.display())).await?;
+        let connection = client.remote_connection().unwrap();
+
+        let (login_id, info, unlocked, first_proof) = connection.trusted_login("owner", "").await?;
+        let signer = AccountSigner::new(
+            info.account_id,
+            unlocked.signer(&info.credentials.root_key_id)?,
+        );
+        // Establish another proof for the same account and key before the first
+        // login constructs its scope. No timing or database operation is needed.
+        let (_, _, _, replacement_proof) = connection.trusted_login("owner", "").await?;
+        let current = LocalScope::session(&login_id, signer.clone(), Some(replacement_proof));
+        let stale = LocalScope::session(&login_id, signer.clone(), Some(first_proof));
+        let native = LocalScope::session(&login_id, signer, Some(first_proof));
+        current
+            .format
+            .set(LocalAccountStateFormat::Managed)
+            .unwrap();
+        stale.format.set(LocalAccountStateFormat::Managed).unwrap();
+        native.format.set(LocalAccountStateFormat::Native).unwrap();
+
+        current.require_live(&client)?;
+        native.require_live(&client)?;
+        let result = stale.require_live(&client);
+        drop(client);
+        drop(shutdown);
+        task.await.unwrap()?;
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::Error::Account(error))
+                    if matches!(*error, super::super::AccountError::LocalStateUnavailable { .. })
+            ),
+            "a managed scope constructed late must not inherit the replacement proof"
+        );
+        Ok(())
+    }
+
+    /// Managed storage neither reads nor writes native per-login state, for
+    /// embedded and connected clients alike. A store holding a legacy record
+    /// still logs in through the private record and the local database, and
+    /// a client that predates managed storage can neither parse the private
+    /// record nor write its old format over it.
+    #[tokio::test]
+    async fn managed_storage_ignores_and_fences_native_account_state() -> Result<()> {
+        let (instance, session) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("native-owner"),
+        )
+        .await?;
+        let login_id = session.login_id().to_owned();
+        drop(session);
+        let engine = instance.require_local_engine()?;
+        let before = engine.local_account_record(&record_name(&login_id)).await?;
+        let legacy = before
+            .clone()
+            .expect("positive control: native state exists");
+        // Disposable fixture: flag a populated store to model managed storage
+        // holding a legacy record. Real activation refuses non-fresh storage.
+        engine
+            .as_any()
+            .downcast_ref::<InMemory>()
+            .unwrap()
+            .inner
+            .write()
+            .unwrap()
+            .managed_account_state = true;
+        let fenced =
+            |error: &crate::Error| error.to_string().contains("managed local Account state");
+
+        let embedded = instance.login_account("native-owner", "").await?;
+        assert_eq!(embedded.list_keys()?.len(), 1);
+        drop(embedded);
+        assert!(fenced(
+            &exchange_raw(&instance, &login_id, None, &legacy)
+                .await
+                .unwrap_err()
+        ));
+
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join("managed.sock");
+        let service = ServiceServer::bind(instance.clone(), &path).await?;
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(service.run(rx));
+        let client = Instance::connect(format!("unix://{}", path.display())).await?;
+        let connected = client.login_account("native-owner", "").await?;
+        assert_eq!(connected.list_keys()?.len(), 1);
+        let connection = client.remote_connection().unwrap();
+        let private = connection.local_account_state(&login_id).await?.unwrap();
+        assert!(
+            serde_json::from_slice::<LocalAccountState>(&private).is_err(),
+            "an old client must not parse the private record as native state"
+        );
+        let error = connection
+            .exchange_local_account_state(&login_id, Some(&private), &legacy)
+            .await
+            .expect_err("the daemon must refuse the native format on managed storage");
+        assert!(fenced(&error), "{error}");
+        drop(connected);
+        drop(client);
+        drop(shutdown);
+        task.await.unwrap()?;
+
+        assert_eq!(
+            engine.local_account_record(&record_name(&login_id)).await?,
+            before,
+            "native record unchanged"
+        );
+        Ok(())
     }
 }

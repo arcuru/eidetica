@@ -63,7 +63,7 @@
 //! invoking or awaiting user work. Local watches use the same dispatcher.
 //! Neither local nor service commits wait for application callbacks.
 //! Dropping a callback cancels its local work and defers wire cancellation to
-//! a sweep; disconnect releases every daemon registration. v0.1 peers must
+//! a sweep; disconnect releases every daemon registration. v0.2 peers must
 //! match the required handshake version/revision; there is no legacy fallback.
 //!
 //! ## V1 Limitations

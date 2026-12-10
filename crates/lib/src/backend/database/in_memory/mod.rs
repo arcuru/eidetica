@@ -88,6 +88,9 @@ pub(crate) struct InMemoryInner {
     /// Retained verified frontier per tree, maintained under this same lock.
     pub(crate) verified: HashMap<ID, VerifiedState>,
     pub(crate) non_failed: HashMap<ID, NonFailedState>,
+    /// Managed local Account state format, never enabled in a populated live store,
+    /// persisted as its own snapshot revision.
+    pub(crate) managed_account_state: bool,
 }
 
 #[derive(Debug)]
@@ -230,6 +233,7 @@ impl InMemory {
                 tips: HashMap::new(),
                 verified: HashMap::new(),
                 non_failed: HashMap::new(),
+                managed_account_state: false,
             }),
             store_state_point_reads: AtomicUsize::new(0),
             store_state_scan_reads: AtomicUsize::new(0),
@@ -1090,6 +1094,36 @@ impl BackendImpl for InMemory {
             .keys()
             .cloned()
             .collect())
+    }
+
+    async fn local_account_state_format(&self) -> Result<crate::backend::LocalAccountStateFormat> {
+        Ok(if self.inner.read().unwrap().managed_account_state {
+            crate::backend::LocalAccountStateFormat::Managed
+        } else {
+            crate::backend::LocalAccountStateFormat::Native
+        })
+    }
+
+    async fn activate_managed_local_account_state(&self) -> Result<()> {
+        let mut inner = self.inner.write().unwrap();
+        if inner.managed_account_state {
+            return Ok(());
+        }
+        // Positively fresh: no history, Instance identity or local records.
+        // Disposable Derived cache state does not make a store non-fresh.
+        if !inner.entries.is_empty()
+            || !inner.verification_status.is_empty()
+            || inner.instance_metadata.is_some()
+            || inner.instance_secrets.is_some()
+            || !inner.local_accounts.is_empty()
+            || !inner.tips.is_empty()
+            || !inner.verified.is_empty()
+            || !inner.non_failed.is_empty()
+        {
+            return Err(BackendError::ManagedLocalAccountStateRequiresFreshStorage.into());
+        }
+        inner.managed_account_state = true;
+        Ok(())
     }
 
     async fn get_instance_metadata(&self) -> Result<Option<InstanceMetadata>> {

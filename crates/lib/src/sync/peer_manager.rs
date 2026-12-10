@@ -508,6 +508,7 @@ impl<'a> PeerManager<'a> {
     /// tracked parent dependency edges when the database has no direct setting.
     pub(super) async fn inherited_settings(
         &self,
+        instance: &crate::Instance,
         database_id: &ID,
         user_mgr: &super::account_sync_manager::AccountSyncManager<'_>,
     ) -> Result<Option<crate::account::SyncSettings>> {
@@ -520,7 +521,7 @@ impl<'a> PeerManager<'a> {
             if !seen.insert(candidate.clone()) {
                 continue;
             }
-            if let Some(settings) = user_mgr.get_combined_settings(&candidate).await? {
+            if let Some(settings) = user_mgr.effective_settings(instance, &candidate).await? {
                 if candidate == *database_id {
                     return Ok(Some(settings));
                 }
@@ -835,7 +836,7 @@ mod tests {
         peers.add_dependency(&parent_b, &dependency).await.unwrap();
 
         let inherited = peers
-            .inherited_settings(&dependency, &users)
+            .inherited_settings(&instance, &dependency, &users)
             .await
             .unwrap()
             .unwrap();
@@ -848,7 +849,7 @@ mod tests {
             .await
             .unwrap();
         let direct = peers
-            .inherited_settings(&dependency, &users)
+            .inherited_settings(&instance, &dependency, &users)
             .await
             .unwrap()
             .unwrap();
@@ -880,7 +881,7 @@ mod tests {
         peers.add_dependency(&parent, &dependency).await.unwrap();
         assert!(
             !peers
-                .inherited_settings(&dependency, &users)
+                .inherited_settings(&instance, &dependency, &users)
                 .await
                 .unwrap()
                 .unwrap()
@@ -896,7 +897,7 @@ mod tests {
             .await
             .unwrap();
         peers
-            .inherited_settings(&dependency, &users)
+            .inherited_settings(&instance, &dependency, &users)
             .await
             .expect_err("an invalid direct policy must not enable inherited serving");
     }

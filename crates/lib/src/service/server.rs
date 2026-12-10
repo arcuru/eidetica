@@ -31,9 +31,10 @@ use crate::entry::ID;
 use crate::instance::{WriteCallback, WriteSource};
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
-    AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MergeState, Notification,
-    PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServerFrame, ServiceRequest, ServiceResponse,
-    TicketBootstrapOutcome, TicketBootstrapRequest, read_frame, write_frame,
+    AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, LocalAccountStateStorage,
+    MergeState, Notification, PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServerFrame,
+    ServiceRequest, ServiceResponse, TicketBootstrapOutcome, TicketBootstrapRequest, read_frame,
+    write_frame,
 };
 use crate::state::{StateAdmission, StateError, StateReader};
 use crate::sync::{SyncError, protocol::SyncTreeRequest};
@@ -835,6 +836,7 @@ async fn dispatch_inner(
                 | ServiceRequest::ListLocalAccounts
                 | ServiceRequest::LocalAccountState { .. }
                 | ServiceRequest::ExchangeLocalAccountState { .. }
+                | ServiceRequest::LocalAccountDatabase { .. }
         )
     {
         // TrustedLoginProve completes signer proof too. Disable the hosted
@@ -947,7 +949,14 @@ async fn dispatch_inner(
                 &value,
             )
             .await?;
-            if exchanged && instance.sync().is_some() {
+            if exchanged
+                && instance.sync().is_some()
+                && instance
+                    .require_local_engine()?
+                    .local_account_state_format()
+                    .await?
+                    == crate::backend::LocalAccountStateFormat::Native
+            {
                 let username = match state {
                     ConnectionState::Authenticated { username, .. } => username.clone(),
                     _ => unreachable!(),
@@ -958,6 +967,56 @@ async fn dispatch_inner(
                     .await?;
             }
             Ok(ServiceResponse::LocalAccountStateExchanged(exchanged))
+        }
+        ServiceRequest::LocalAccountDatabase { candidate } => {
+            let (username, proved_login, proved_key) = match state {
+                ConnectionState::Authenticated {
+                    username,
+                    login_id,
+                    login_pubkey,
+                    ..
+                } if !login_id.starts_with(SIGNER_SCOPE_PREFIX) => {
+                    (username.clone(), login_id.clone(), login_pubkey.clone())
+                }
+                _ => return Err(crate::account::AccountError::InsufficientPermissions.into()),
+            };
+            let engine = instance.require_local_engine()?;
+            if engine.local_account_state_format().await?
+                == crate::backend::LocalAccountStateFormat::Native
+            {
+                return Ok(ServiceResponse::LocalAccountDatabase(
+                    LocalAccountStateStorage::Native,
+                ));
+            }
+            let (login_id, info) =
+                lookup_account_record(&instance.users_db().await?, &username).await?;
+            if login_id != proved_login
+                || info.credentials.root_key_id != proved_key
+                || !matches!(info.status, crate::account::AccountStatus::Active)
+            {
+                return Err(crate::account::AccountError::InsufficientPermissions.into());
+            }
+            gate_tree_permission(
+                instance,
+                &proved_key,
+                &SigKey::from_pubkey(&proved_key),
+                &info.account_id,
+                Permission::Read,
+                true,
+            )
+            .await?;
+            let root = match candidate {
+                None => {
+                    crate::account::local_db::local_bound_root(instance, &info.account_id).await?
+                }
+                Some(candidate) => Some(
+                    crate::account::local_db::local_publish(instance, &info.account_id, &candidate)
+                        .await?,
+                ),
+            };
+            Ok(ServiceResponse::LocalAccountDatabase(
+                LocalAccountStateStorage::Managed { root },
+            ))
         }
 
         // === Authenticated storage operations ===

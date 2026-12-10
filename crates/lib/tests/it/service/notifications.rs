@@ -1,4 +1,4 @@
-//! End-to-end v0.1 Snapshot watches: distinct registration/view/identity,
+//! End-to-end Snapshot watches: distinct registration/view/identity,
 //! initial ordering, coalescing and cancellation.
 
 use std::{

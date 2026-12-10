@@ -302,10 +302,11 @@ impl BackgroundSync {
         };
 
         // Find the minimum interval across all databases
+        let instance = self.instance().ok()?;
         let mut min_interval: Option<u64> = None;
         for db_id_str in all_dbs.keys() {
             if let Ok(db_id) = ID::parse(db_id_str)
-                && let Ok(Some(settings)) = user_mgr.get_combined_settings(&db_id).await
+                && let Ok(Some(settings)) = user_mgr.effective_settings(&instance, &db_id).await
                 && let Some(interval) = settings.interval_seconds
             {
                 min_interval = Some(match min_interval {
@@ -522,14 +523,28 @@ impl BackgroundSync {
                             async move {
                                 debug!(address = ?address, "Sending sync request");
                                 let result = async {
-                                    if let SyncRequest::SendEntries(entries) = request.as_ref() {
-                                        let instance =
-                                            instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-                                        super::utils::require_verified_entries(
-                                            instance.require_local_engine()?.as_ref(),
-                                            entries,
-                                        )
-                                        .await?;
+                                    match request.as_ref() {
+                                        SyncRequest::SendEntries(entries) => {
+                                            let instance = instance
+                                                .upgrade()
+                                                .ok_or(SyncError::InstanceDropped)?;
+                                            super::utils::require_verified_entries(
+                                                instance.require_local_engine()?.as_ref(),
+                                                entries,
+                                            )
+                                            .await?;
+                                        }
+                                        SyncRequest::SyncTree(request) => {
+                                            let instance = instance
+                                                .upgrade()
+                                                .ok_or(SyncError::InstanceDropped)?;
+                                            super::utils::require_network_root(
+                                                instance.require_local_engine()?.as_ref(),
+                                                &request.tree_id,
+                                            )
+                                            .await?;
+                                        }
+                                        SyncRequest::Handshake(_) => {}
                                     }
                                     transport.send_request(&address, &request).await
                                 }
@@ -1095,11 +1110,12 @@ impl BackgroundSync {
 
             // Get our tips for this tree (empty if tree doesn't exist)
             let instance = self.instance()?;
-            let our_tips = instance
-                .require_local_engine()?
+            let engine = instance.require_local_engine()?;
+            let our_tips = engine
                 .verified_snapshot(tree_id)
                 .await
                 .map_err(|e| SyncError::BackendError(format!("Failed to get local tips: {e}")))?;
+            super::utils::require_network_root(engine.as_ref(), tree_id).await?;
 
             // Get our device public key for automatic peer tracking
             let our_device_pubkey = Some(instance.id());
