@@ -3,10 +3,11 @@ use eidetica::{
     Database, Entry, Instance, NewAccount, Snapshot,
     auth::{
         crypto::{PrivateKey, verify_entry_signature},
-        types::SigKey,
+        types::{AuthKey, Permission, SigKey},
     },
     backend::VerificationStatus,
-    crdt::Doc,
+    constants::SETTINGS,
+    crdt::{Doc, doc::Value},
     database::scoped::{Decision, EntryVerification, Rejection, ScopedOutcome, Selection},
     entry::ID,
     store::DocStore,
@@ -740,6 +741,106 @@ async fn test_scoped_omitted_settings_is_invalid_even_with_a_missing_parent() {
             .await
             .unwrap();
     assert_eq!(settled.outcome, ScopedOutcome::FullCutSettled);
+}
+
+#[tokio::test]
+async fn test_scoped_settings_distinguishes_malformed_policy_from_empty() {
+    let f = Fixture::new().await;
+    let mut empty = Doc::new();
+    empty.set("auth.keys", Doc::new());
+    empty.set("auth.delegations", Doc::new());
+    empty.remove("auth.global");
+    let mut cases = vec![("absent", Doc::new(), true), ("empty", empty, true)];
+
+    let pubkey = f.key.public_key();
+    for path in [
+        "auth.keys".into(),
+        format!("auth.keys.{pubkey}.status"),
+        "auth.delegations".into(),
+        format!("auth.delegations.{}.tree", f.db.root_id()),
+        "auth.global.permissions".into(),
+    ] {
+        let mut malformed = Doc::new();
+        malformed.set(&path, "not a native policy value");
+        cases.push(("malformed", malformed, false));
+    }
+
+    for (index, (label, settings, valid)) in cases.into_iter().enumerate() {
+        // Unsigned history is permitted for genuinely empty policy, not for
+        // an unreadable policy. Check both genesis and a later Settings write.
+        for genesis in [true, false] {
+            let bytes = serde_json::to_vec(&settings).unwrap();
+            let root = Entry::root_builder()
+                .set_metadata(
+                    serde_json::to_vec(&serde_json::json!({
+                        "settings_tips": [], "entropy": 2 * index + usize::from(genesis)
+                    }))
+                    .unwrap(),
+                )
+                .set_subtree_data(
+                    SETTINGS,
+                    if genesis {
+                        bytes.clone()
+                    } else {
+                        serde_json::to_vec(&Doc::new()).unwrap()
+                    },
+                )
+                .build()
+                .unwrap();
+            f.instance.backend().put(root.clone()).await.unwrap();
+            let db = Database::open(&f.instance, &root.id()).await.unwrap();
+            let entry = if genesis {
+                root
+            } else {
+                let entry = Entry::builder(root.id())
+                    .set_parents(vec![root.id()])
+                    .set_height(1)
+                    .set_metadata(
+                        serde_json::to_vec(&serde_json::json!({
+                            "settings_tips": [root.id()], "entropy": null
+                        }))
+                        .unwrap(),
+                    )
+                    .set_subtree_parents(SETTINGS, vec![root.id()])
+                    .set_subtree_data(SETTINGS, bytes)
+                    .build()
+                    .unwrap();
+                f.instance.backend().put(entry.clone()).await.unwrap();
+                entry
+            };
+            let report = db
+                .verify_scoped(&Snapshot::from([entry.id()]), Selection::All)
+                .await
+                .unwrap();
+            assert_eq!(
+                report.entries[&entry.id()].shared,
+                if valid {
+                    Decision::Accepted
+                } else {
+                    Decision::Invalid(Rejection::HistoricalAuthority)
+                },
+                "{label} policy, genesis={genesis}: {settings:?}"
+            );
+        }
+    }
+
+    let root = f.db.root_id().clone();
+    let native = f.build_entry(std::slice::from_ref(&root), 1, |builder| {
+        let mut delta = Doc::new();
+        delta.set("auth.global", AuthKey::active(None, Permission::Read));
+        delta.set(
+            format!("auth.keys.{}", PrivateKey::generate().public_key()),
+            Value::Deleted,
+        );
+        builder.set_subtree_parents_mut(SETTINGS, vec![root.clone()]);
+        builder.set_subtree_data_mut(SETTINGS, serde_json::to_vec(&delta).unwrap());
+    });
+    f.ingest(&native, VerificationStatus::Verified).await;
+    let report =
+        f.db.verify_scoped(&Snapshot::from([native.id()]), Selection::All)
+            .await
+            .unwrap();
+    assert_eq!(report.entries[&native.id()].shared, Decision::Accepted);
 }
 
 #[tokio::test]
