@@ -10,7 +10,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::interval,
 };
-use tracing::{Instrument, debug, info, info_span, trace, warn};
+use tracing::{Instrument, debug, info, info_span, trace};
 
 use super::{
     error::SyncError,
@@ -191,13 +191,6 @@ pub struct BackgroundSync {
 /// periodic sync can hold open. Bounds a large peer set; well above the point
 /// where the work stops being dominated by any single unreachable peer.
 const MAX_CONCURRENT_PEER_SYNCS: usize = 16;
-
-/// Bound on a single registration handshake while a route is being selected.
-///
-/// It covers the handshake only. The transfer that follows runs outside it, so
-/// a legitimately large exchange is never cut short by a connect-shaped deadline
-/// — the transports impose their own read-silence timeouts for that.
-const ADDRESS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl BackgroundSync {
     /// Start the background sync engine and return a command sender.
@@ -571,131 +564,30 @@ impl BackgroundSync {
         Ok(())
     }
 
-    /// Race bounded registration handshakes and return the first usable route
-    /// **to `expected`**.
-    ///
-    /// For each address a transport handle is obtained via
-    /// [`TransportManager::handle_for_address`]. One task is spawned per
-    /// address, each subject to [`ADDRESS_ATTEMPT_TIMEOUT`]. Once a usable
-    /// route is selected, every attempt that has not succeeded is cancelled
-    /// and no queued one starts dialing — RFC 8305 section 5 — so a losing
-    /// attempt holds its socket, buffers, and task only until the winner,
-    /// not until its own deadline. The caller performs the real operation
-    /// once on the selected route, outside this timeout.
-    ///
-    /// A handshake identifies who actually answered, and only a route that
-    /// answers as `expected` is selected. A peer's address list only ever grows,
-    /// so a stale entry can be reoccupied by an unrelated node; that node
-    /// completes a handshake perfectly well. Taking it as the route would send
-    /// this peer's traffic to a stranger and, worse, stop the working address
-    /// behind it from ever being tried — the exact failure this whole path
-    /// exists to remove.
-    ///
-    /// If no address has a matching transport an error is returned. If all
-    /// tasks fail the last error is returned.
+    /// Select among already-filtered outbound addresses, proving the expected identity.
     async fn select_route(
         &self,
         addresses: &[Address],
         expected: &PublicKey,
         operation: &mut SyncOperation,
-    ) -> Result<(std::sync::Arc<dyn SyncTransport>, Address)> {
-        // Collect transport handles upfront (before any spawn).
-        let mut tasks: Vec<(std::sync::Arc<dyn SyncTransport>, Address)> = Vec::new();
-        for addr in addresses {
-            if let Some(transport) = self.transport_manager.handle_for_address(addr) {
-                tasks.push((transport, addr.clone()));
-            }
-        }
-
-        operation.routes(addresses.len(), tasks.len());
-        if tasks.is_empty() {
-            return Err(
-                SyncError::InvalidAddress("No matching transport for any address".into()).into(),
-            );
-        }
-
-        let (tx, mut rx) = mpsc::channel(tasks.len());
-        let mut attempts = Vec::with_capacity(tasks.len());
-
-        for (transport, addr) in tasks {
-            let tx = tx.clone();
-            let mut ctx = self.handshake_ctx(&addr)?;
-            ctx.transport = Arc::clone(&transport);
-            let addr_info = addr.clone();
-            attempts.push(tokio::spawn(
-                async move {
-                    let result = tokio::time::timeout(
-                        ADDRESS_ATTEMPT_TIMEOUT,
-                        conn::run_handshake(ctx, addr.clone()),
-                    )
-                    .await;
-                    let attempt_timed_out = result.is_err();
-                    let result = match result {
-                        Ok(Ok(answered)) => Ok((transport, addr, answered)),
-                        Ok(Err(error)) => Err(error),
-                        Err(_) => {
-                            warn!(
-                                address = ?addr_info,
-                                timeout = ?ADDRESS_ATTEMPT_TIMEOUT,
-                                "Address attempt timed out",
-                            );
-                            Err(SyncError::Network(format!(
-                                "Address attempt timed out after {ADDRESS_ATTEMPT_TIMEOUT:?}"
-                            ))
-                            .into())
-                        }
-                    };
-                    let _ = tx.send((result, attempt_timed_out)).await;
-                }
-                .in_current_span(),
-            ));
-        }
-        drop(tx);
-
-        let mut last_err = None;
-        while let Some((result, attempt_timed_out)) = rx.recv().await {
-            match result {
-                Ok((transport, addr, answered)) if &answered == expected => {
-                    // Cancel every attempt that has not succeeded and let no
-                    // queued one dial (RFC 8305 section 5). The selected
-                    // attempt's task has already finished, and aborting a
-                    // finished task is a no-op. Awaiting the handles returns
-                    // once each loser's connection and buffers are actually
-                    // dropped, so teardown is complete when the route is.
-                    for attempt in &attempts {
-                        attempt.abort();
-                    }
-                    for attempt in attempts {
-                        let _ = attempt.await;
-                    }
-                    operation.selected(&addr);
-                    debug!(address = ?addr, "Selected sync route");
-                    return Ok((transport, addr));
-                }
-                Ok((_, addr, answered)) => {
-                    operation.wrong_peer();
-                    warn!(
-                        address = ?addr,
-                        expected = %expected,
-                        answered = %answered,
-                        "Address answered as a different peer; not selecting it as the route"
-                    );
-                    last_err = Some(
-                        SyncError::HandshakeFailed(format!(
-                            "{addr:?} answered as {answered}, not {expected}"
-                        ))
-                        .into(),
-                    );
-                }
-                Err(e) => {
-                    operation.failed_route(&e, attempt_timed_out);
-                    debug!(error = %e, "Address attempt failed");
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        Err(last_err.expect("at least one task was spawned"))
+    ) -> Result<(Arc<dyn SyncTransport>, Address)> {
+        let (transport, address, _) = super::route::race_routes(
+            addresses,
+            Some(expected),
+            operation,
+            |address| {
+                let ctx = self.handshake_ctx(&address).ok()?;
+                let transport = Arc::clone(&ctx.transport);
+                Some(async move {
+                    conn::run_handshake(ctx, address)
+                        .await
+                        .map(|peer| (transport, peer))
+                })
+            },
+            SyncError::InvalidAddress("No matching transport for any address".into()),
+        )
+        .await?;
+        Ok((transport, address))
     }
 
     /// Send specific entries to a peer without duplicate filtering.
@@ -723,12 +615,9 @@ impl BackgroundSync {
             let addresses = {
                 let sync_tree = self.get_sync_tree().await?;
                 let txn = sync_tree.new_transaction().await?;
-                let peer_info = PeerManager::new(&txn)
-                    .get_peer_info(peer.public_key())
+                PeerManager::new(&txn)
+                    .outbound_addresses(peer.public_key())
                     .await?
-                    .ok_or_else(|| SyncError::PeerNotFound(peer.to_string()))?;
-
-                peer_info.addresses.clone()
             }; // Transaction is dropped here
 
             let (transport, address) = self
@@ -962,12 +851,9 @@ impl BackgroundSync {
                 let txn = sync_tree.new_transaction().await?;
                 let peer_manager = PeerManager::new(&txn);
 
-                let peer_info = peer_manager
-                    .get_peer_info(peer_id.public_key())
-                    .await?
-                    .ok_or_else(|| SyncError::PeerNotFound(peer_id.to_string()))?;
-
-                let addresses = peer_info.addresses.clone();
+                let addresses = peer_manager
+                    .outbound_addresses(peer_id.public_key())
+                    .await?;
 
                 // Find all trees that sync with this peer from sync tree
                 let sync_trees = peer_manager.get_peer_trees(peer_id.public_key()).await?;

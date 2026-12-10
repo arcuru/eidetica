@@ -76,19 +76,19 @@ impl Sync {
             // Store the address for this peer
             self.add_peer_address(&peer_pubkey, address.clone()).await?;
 
-            // Sync tree with authentication
-            self.sync_tree_with_peer_auth_in_operation(
-                &peer_pubkey,
-                tree_id,
-                Some(requesting_key),
-                Some(requesting_key_name),
-                Some(requested_permission),
-                metadata,
-                &mut operation,
-            )
-            .await?;
-
-            Ok(())
+            let result = self
+                .sync_tree_with_peer_auth_at(
+                    address,
+                    &peer_pubkey,
+                    tree_id,
+                    Some(requesting_key),
+                    Some(requesting_key_name),
+                    Some(requested_permission),
+                    metadata,
+                )
+                .await;
+            operation.tree_result(&result);
+            result
         }
         .instrument(span)
         .await;
@@ -149,8 +149,8 @@ impl Sync {
 
     /// Bootstrap with a peer using a [`DatabaseTicket`].
     ///
-    /// Races bounded handshakes against every address hint, then performs the
-    /// bootstrap exchange once through the first usable route.
+    /// Prefers Iroh, then custom transports, then ticket-supplied HTTP if the
+    /// other routes cannot be established. Performs the bootstrap exchange once.
     ///
     /// # Arguments
     /// * `ticket` - A ticket containing the database ID and address hints.
@@ -162,7 +162,7 @@ impl Sync {
     ///
     /// # Errors
     /// Returns [`SyncError::InvalidAddress`] if the ticket has no address hints.
-    /// Returns the last sync error if no address succeeded.
+    /// A handshake failure unrelated to connectivity prevents HTTP fallback.
     #[tracing::instrument(skip_all, fields(tree = %ticket.database_id()))]
     pub async fn bootstrap_with_ticket(
         &self,

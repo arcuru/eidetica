@@ -59,6 +59,18 @@ The same protocol handles both cases:
 
 Both transports implement the same `SyncTransport` trait. Multiple transports can be enabled simultaneously.
 
+Outbound ticket, known-peer and background sync prefer Iroh, then custom transports, then explicitly configured HTTP.
+Each tier races bounded handshakes, cancels losing attempts and performs the tree exchange only on the selected route.
+HTTP is tried only if the non-HTTP routes are absent, unsupported or fail to connect (including a connection-phase timeout).
+Wrong peer identities, protocol or authentication errors, request timeouts and other non-connect failures do not authorize HTTP fallback.
+Transfer failures never trigger a second exchange on another route.
+APIs given a specific address still use that address directly.
+
+HTTP hints learned during handshakes are not used for automatic outbound sync.
+Supply HTTP through a ticket, `add_peer_address` or `register_sync_peer` to opt in.
+`sync_with_ticket` remembers the ticket's explicit HTTP alternatives even when Iroh wins; later sync checks that the alternative answers as the same peer.
+Older saved addresses without local provenance remain visible but must be explicitly re-added to enable HTTP fallback.
+
 ## Delegated database dependencies
 
 Verification can discover that an entry's delegated authentication snapshot is missing or present but not locally Verified.

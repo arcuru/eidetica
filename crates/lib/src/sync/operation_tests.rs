@@ -441,7 +441,7 @@ async fn failed_route_summary_counts_a_real_handshake_timeout() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn address_wrapper_reuses_one_operation_and_does_not_fail_losing_routes() -> Result<()> {
+async fn address_wrapper_uses_only_the_explicit_route_and_one_operation() -> Result<()> {
     let trace = Trace::default();
     let _guard = trace.capture();
     let bridge = Bridge::start(Reply::Normal, Duration::ZERO).await?;
@@ -462,11 +462,11 @@ async fn address_wrapper_reuses_one_operation_and_does_not_fail_losing_routes() 
         &[
             "kind=\"sync_address\"",
             "outcome=\"success\"",
-            "routes=3",
-            "attempted=3",
+            "routes=1",
+            "attempted=1",
             "route_failures=0",
             "route_timeouts=0",
-            "unobserved=1",
+            "unobserved=0",
             "trees_ok=1",
         ],
     );
@@ -475,10 +475,7 @@ async fn address_wrapper_reuses_one_operation_and_does_not_fail_losing_routes() 
         .lines()
         .filter(|line| line.contains("Starting peer handshake"))
         .collect();
-    assert!(
-        handshakes.len() >= 2,
-        "initial handshake and route selection: {output}"
-    );
+    assert_eq!(handshakes.len(), 1, "only the explicit handshake: {output}");
     for event in handshakes {
         assert_eq!(operation_id(event), id, "{event}");
     }

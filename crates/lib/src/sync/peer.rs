@@ -9,7 +9,7 @@ use super::{
     Address, ConnectionState, PeerId, PeerInfo, PeerStatus, Sync, SyncError, SyncHandle,
     SyncPeerInfo, SyncStatus, background::SyncCommand, peer_manager::PeerManager,
 };
-use crate::{Result, Snapshot, auth::crypto::PublicKey, entry::ID};
+use crate::{Result, Snapshot, Transaction, auth::crypto::PublicKey, entry::ID};
 
 impl Sync {
     // === Peer Management Methods ===
@@ -88,9 +88,9 @@ impl Sync {
     /// # Returns
     /// A Result indicating success or an error.
     pub async fn remove_peer(&self, pubkey: &PublicKey) -> Result<()> {
-        let txn = self.sync_tree.new_transaction().await?;
+        let (txn, guard) = self.peer_address_transaction().await?;
         PeerManager::new(&txn).remove_peer(pubkey).await?;
-        txn.commit().await?;
+        txn.commit_under_tree_lock(guard).await?;
         Ok(())
     }
 
@@ -136,7 +136,7 @@ impl Sync {
     /// # }
     /// ```
     pub async fn register_sync_peer(&self, info: SyncPeerInfo) -> Result<SyncHandle> {
-        let txn = self.sync_tree.new_transaction().await?;
+        let (txn, guard) = self.peer_address_transaction().await?;
         let peer_mgr = PeerManager::new(&txn);
 
         // Register peer if it doesn't exist
@@ -149,7 +149,7 @@ impl Sync {
         // Add all address hints
         for addr in &info.addresses {
             peer_mgr
-                .add_address(&info.peer_pubkey, addr.clone())
+                .add_configured_address(&info.peer_pubkey, addr.clone())
                 .await?;
         }
 
@@ -161,7 +161,7 @@ impl Sync {
         // TODO: Store auth params if provided for bootstrap
         // For now, auth is passed during the actual sync handshake via on_local_write callback
 
-        txn.commit().await?;
+        txn.commit_under_tree_lock(guard).await?;
 
         info!(
             peer = %info.peer_pubkey,
@@ -312,27 +312,9 @@ impl Sync {
     /// # Returns
     /// A Result containing the peer's public key if successful.
     pub async fn connect_to_peer(&self, address: &Address) -> Result<PublicKey> {
-        // A single dial outside any race: the subscription lives as long as
-        // this call, so it never closes and the dial is bounded only by its
-        // own handshake outcome.
-        let (cancel, subscription) = tokio::sync::watch::channel(());
-        let result = self
-            .connect_to_peer_with_cancel(address, subscription)
-            .await;
-        drop(cancel);
-        result
-    }
-
-    /// [`Self::connect_to_peer`] with the dial's race subscription attached.
-    ///
-    /// `cancel` closes when the race that started this dial no longer needs
-    /// it — a usable route was selected elsewhere — and the engine-side dial
-    /// is abandoned instead of running to its attempt deadline.
-    pub(super) async fn connect_to_peer_with_cancel(
-        &self,
-        address: &Address,
-        cancel: tokio::sync::watch::Receiver<()>,
-    ) -> Result<PublicKey> {
+        // If the caller drops this future (a different address won, or an
+        // attempt timed out), the engine must abandon this dial as well.
+        let (_cancel, cancel) = tokio::sync::watch::channel(());
         let (tx, rx) = oneshot::channel();
 
         self.background_tx
@@ -429,6 +411,14 @@ impl Sync {
     /// # Returns
     /// A Result indicating success or an error.
     pub async fn add_peer_address(&self, peer_pubkey: &PublicKey, address: Address) -> Result<()> {
+        self.add_peer_addresses(peer_pubkey, [address].into_iter())
+            .await
+    }
+
+    /// Serialize mixed-list and provenance updates with incoming handshakes.
+    async fn peer_address_transaction(
+        &self,
+    ) -> Result<(Transaction, tokio::sync::OwnedMutexGuard<()>)> {
         let instance = self.instance()?;
         self.sync_tree.snapshot().await?;
         let guard = instance
@@ -437,16 +427,26 @@ impl Sync {
             .await;
         let snapshot = Snapshot::from(self.sync_tree.verified_frontier().await?);
         let txn = self.sync_tree.new_transaction_at(&snapshot).await?;
+        Ok((txn, guard))
+    }
+
+    pub(super) async fn add_peer_addresses(
+        &self,
+        peer_pubkey: &PublicKey,
+        addresses: impl Iterator<Item = Address> + Send,
+    ) -> Result<()> {
+        let (txn, guard) = self.peer_address_transaction().await?;
         let manager = PeerManager::new(&txn);
-        let info = manager
-            .get_peer_info(peer_pubkey)
-            .await?
-            .ok_or_else(|| SyncError::PeerNotFound(peer_pubkey.to_string()))?;
-        if info.addresses.contains(&address) {
-            return Ok(());
+        if manager.get_peer_info(peer_pubkey).await?.is_none() {
+            return Err(SyncError::PeerNotFound(peer_pubkey.to_string()).into());
         }
-        manager.add_address(peer_pubkey, address).await?;
-        txn.commit_under_tree_lock(guard).await?;
+        let mut changed = false;
+        for address in addresses {
+            changed |= manager.add_configured_address(peer_pubkey, address).await?;
+        }
+        if changed {
+            txn.commit_under_tree_lock(guard).await?;
+        }
 
         // Background sync will read updated peer info directly from sync tree when needed
         Ok(())
@@ -465,11 +465,11 @@ impl Sync {
         peer_pubkey: &PublicKey,
         address: &Address,
     ) -> Result<bool> {
-        let txn = self.sync_tree.new_transaction().await?;
+        let (txn, guard) = self.peer_address_transaction().await?;
         let result = PeerManager::new(&txn)
             .remove_address(peer_pubkey, address)
             .await?;
-        txn.commit().await?;
+        txn.commit_under_tree_lock(guard).await?;
         Ok(result)
     }
 

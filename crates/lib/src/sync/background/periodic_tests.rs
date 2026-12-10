@@ -291,6 +291,130 @@ async fn background_send_emits_one_route_outcome() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn route_preference_background_periodic_and_push() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sync::route_preference_tests::{Fixture, RouteLog};
+
+    let source = LocalPeer::new().await?;
+    let mut recipient = LocalPeer::new().await?;
+    let tree = source.shared_tree().await?;
+    let peer = PeerId::from(source.instance.id());
+    let handler = Arc::new(SyncHandlerImpl::new(
+        source.instance.clone(),
+        source.sync.sync_tree_root_id().clone(),
+    ));
+    let log = RouteLog::default();
+    let down = Arc::new(AtomicBool::new(false));
+    for kind in ["http", "iroh"] {
+        // Use in-process transports for deterministic dial and exchange counts.
+        recipient.engine.transport_manager.add(
+            kind,
+            Arc::new(Fixture {
+                kind,
+                log: log.clone(),
+                source: Arc::clone(&handler),
+                down: if kind == "iroh" {
+                    Arc::clone(&down)
+                } else {
+                    Arc::default()
+                },
+            }),
+        );
+    }
+    let http = Address::new("http", "source");
+    let iroh = Address::new("iroh", "source");
+    recipient
+        .sync
+        .register_peer(peer.public_key(), None)
+        .await?;
+    recipient
+        .sync
+        .add_peer_address(peer.public_key(), http.clone())
+        .await?;
+    recipient
+        .sync
+        .add_peer_address(peer.public_key(), iroh.clone())
+        .await?;
+    recipient
+        .sync
+        .add_tree_sync(peer.public_key(), tree.root_id())
+        .await?;
+
+    recipient.engine.periodic_sync_all_peers().await;
+    assert!(recipient.instance.has_entry(tree.root_id()).await);
+    assert_eq!(log.take(), [("iroh", "handshake"), ("iroh", "tree")]);
+    recipient.engine.send_to_peer(&peer, vec![]).await?;
+    assert_eq!(log.take(), [("iroh", "handshake"), ("iroh", "push")]);
+
+    down.store(true, Ordering::Relaxed);
+    assert!(
+        recipient
+            .sync
+            .remove_peer_address(peer.public_key(), &http)
+            .await?
+    );
+    let txn = recipient.sync.sync_tree.new_transaction().await?;
+    PeerManager::new(&txn)
+        .add_address(peer.public_key(), http.clone())
+        .await?;
+    txn.commit().await?;
+    let next = write(&tree, "next").await?;
+    recipient.engine.periodic_sync_all_peers().await;
+    assert!(!recipient.instance.has_entry(&next).await);
+    assert_eq!(log.take(), [("iroh", "handshake")]);
+    assert!(recipient.engine.send_to_peer(&peer, vec![]).await.is_err());
+    assert_eq!(log.take(), [("iroh", "handshake")]);
+
+    recipient
+        .sync
+        .add_peer_address(peer.public_key(), http)
+        .await?;
+    recipient.engine.periodic_sync_all_peers().await;
+    assert!(recipient.instance.has_entry(&next).await);
+    assert_eq!(
+        log.take(),
+        [
+            ("iroh", "handshake"),
+            ("http", "handshake"),
+            ("http", "tree")
+        ]
+    );
+    recipient.engine.send_to_peer(&peer, vec![]).await?;
+    assert_eq!(
+        log.take(),
+        [
+            ("iroh", "handshake"),
+            ("http", "handshake"),
+            ("http", "push")
+        ]
+    );
+
+    // Reachable Iroh endpoint serving a different device must not downgrade.
+    let stranger = LocalPeer::new().await?;
+    recipient.engine.transport_manager.add(
+        "iroh",
+        Arc::new(Fixture {
+            kind: "iroh",
+            log: log.clone(),
+            source: Arc::new(SyncHandlerImpl::new(
+                stranger.instance.clone(),
+                stranger.sync.sync_tree_root_id().clone(),
+            )),
+            down: Arc::default(),
+        }),
+    );
+    let err = recipient
+        .engine
+        .send_to_peer(&peer, vec![])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Sync(e) if matches!(*e, SyncError::HandshakeFailed(_))));
+    assert_eq!(log.take(), [("iroh", "handshake")]);
+    Ok(())
+}
+
 struct RecordVerifiedPull {
     inner: SyncHandlerImpl,
     tips: Arc<std::sync::Mutex<Vec<crate::Snapshot>>>,
