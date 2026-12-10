@@ -8,7 +8,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Form, Router,
-    extract::{ConnectInfo, Json as ExtractJson, Query, State},
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -26,8 +26,6 @@ use eidetica::{
     sync::{
         DatabaseTicket, SyncError,
         handler::{SyncHandler, SyncHandlerImpl},
-        peer_types::Address,
-        protocol::{RequestContext, SyncRequest, SyncResponse},
         transports::{http::HttpTransport, iroh::IrohTransport},
     },
 };
@@ -49,7 +47,6 @@ const SESSION_COOKIE: &str = "eidetica_session";
 #[derive(Clone)]
 struct AppState {
     instance: Arc<Instance>,
-    sync_handler: Arc<dyn SyncHandler>,
     sessions: SessionStore,
 }
 
@@ -105,7 +102,8 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let iroh_address = sync.get_server_address_for("iroh").await?;
     tracing::info!("Iroh server started: {}", iroh_address);
 
-    let app = web_router(instance.clone(), true);
+    let app = web_router(instance.clone())
+        .merge(HttpTransport::create_router(http_sync_handler(&instance)));
 
     // Bind server
     let addr = format!("{}:{}", args.host, args.port);
@@ -190,27 +188,28 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Build only the existing web surface; never mount the trusted service RPC here.
-/// HTTP peer sync is mounted only for serve mode or an explicitly shared daemon bind.
-pub(super) fn web_router(instance: Instance, include_http_sync: bool) -> Router {
-    let sync_handler: Arc<dyn SyncHandler> = Arc::new(SyncHandlerImpl::new(
+/// Build the peer-sync handler separately from browser state.
+pub(super) fn http_sync_handler(instance: &Instance) -> Arc<dyn SyncHandler> {
+    Arc::new(SyncHandlerImpl::new(
         instance.clone(),
         instance
             .sync()
             .expect("sync enabled")
             .sync_tree_root_id()
             .clone(),
-    ));
-    let state = AppState {
-        instance: Arc::new(instance),
-        sync_handler,
-        sessions: SessionStore::new(),
-    };
-    dashboard_router(state, include_http_sync)
+    ))
 }
 
-fn dashboard_router(state: AppState, include_http_sync: bool) -> Router {
-    let mut app = Router::new()
+/// Build only the browser surface, without peer sync or trusted service RPC.
+pub(super) fn web_router(instance: Instance) -> Router {
+    dashboard_router(AppState {
+        instance: Arc::new(instance),
+        sessions: SessionStore::new(),
+    })
+}
+
+fn dashboard_router(state: AppState) -> Router {
+    Router::new()
         .route("/", get(handle_root_request))
         .route("/health", get(handle_health_endpoint))
         .route("/login", get(handle_login_page).post(handle_login_submit))
@@ -226,11 +225,9 @@ fn dashboard_router(state: AppState, include_http_sync: bool) -> Router {
         .route("/dashboard/requests", get(handle_access_requests))
         .route("/dashboard/requests/decide", post(handle_access_decision))
         .route("/dashboard/database/sync", post(handle_sync_preferences))
-        .route("/stats", get(handle_stats_request));
-    if include_http_sync {
-        app = app.route("/api/v0", post(handle_sync_request));
-    }
-    app.layer(CookieManagerLayer::new()).with_state(state)
+        .route("/stats", get(handle_stats_request))
+        .layer(CookieManagerLayer::new())
+        .with_state(state)
 }
 
 // All browser form writes (including login) require an Origin matching the
@@ -914,27 +911,6 @@ async fn handle_stats_request(State(state): State<AppState>) -> Html<String> {
 
     html.push_str("</body>\n</html>");
     Html(html)
-}
-
-/// Handler for POST /api/v0 - Eidetica sync endpoint
-async fn handle_sync_request(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    ExtractJson(request): ExtractJson<SyncRequest>,
-) -> axum::Json<SyncResponse> {
-    let context = RequestContext {
-        remote_address: Some(Address {
-            transport_type: HttpTransport::TRANSPORT_TYPE.to_string(),
-            address: addr.to_string(),
-        }),
-        peer_pubkey: match &request {
-            SyncRequest::SyncTree(request) => request.peer_pubkey.clone(),
-            _ => None,
-        },
-    };
-
-    let response = state.sync_handler.handle_request(&request, &context).await;
-    axum::Json(response)
 }
 
 #[cfg(test)]

@@ -202,8 +202,12 @@ impl HttpTransport {
         HttpTransportBuilder::new()
     }
 
-    /// Create the axum router with single JSON endpoint and handler state.
-    fn create_router(handler: Arc<dyn SyncHandler>) -> Router {
+    /// Create an axum router serving HTTP peer sync at `POST /api/v0`.
+    ///
+    /// Requests require `ConnectInfo<SocketAddr>` for the peer address. When
+    /// serving this router (including after merging it into another router),
+    /// use `Router::into_make_service_with_connect_info::<SocketAddr>()`.
+    pub fn create_router(handler: Arc<dyn SyncHandler>) -> Router {
         Router::new()
             .route("/api/v0", post(handle_sync_request))
             .with_state(handler)
