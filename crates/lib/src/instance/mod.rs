@@ -22,7 +22,7 @@ use crate::{
     backend::{BackendError, BackendImpl, InstanceMetadata, InstanceSecrets, VerificationStatus},
     entry::ID,
     snapshot::Snapshot,
-    sync::Sync,
+    sync::{Sync, handler::SpentRequestNonces},
 };
 #[cfg(all(unix, feature = "service"))]
 use crate::{auth::SigKey, service::client::RemoteConnection};
@@ -155,6 +155,8 @@ pub(crate) struct InstanceInternal {
     /// Synchronization module for this database instance
     /// TODO: Overengineered, Sync can be created by default but disabled
     sync: std::sync::OnceLock<Arc<Sync>>,
+    /// Single-use request state outlives handlers and listener restarts.
+    spent_request_nonces: SpentRequestNonces,
     /// Public instance metadata (device identity, system database IDs)
     metadata: InstanceMetadata,
     /// Private instance secrets (None for remote instances without key access)
@@ -728,6 +730,7 @@ impl Instance {
             backend,
             clock,
             sync: std::sync::OnceLock::new(),
+            spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: None,
             snapshot_path: Mutex::new(None),
@@ -922,6 +925,7 @@ impl Instance {
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
             snapshot_path: Mutex::new(None),
@@ -971,6 +975,7 @@ impl Instance {
                 backend: Arc::new(LocalBackend::new(Arc::clone(&backend))),
                 clock: Arc::clone(&clock),
                 sync: std::sync::OnceLock::new(),
+                spent_request_nonces: SpentRequestNonces::default(),
                 metadata: InstanceMetadata {
                     id: device_id.clone(),
                     users_db: ID::default(), // Placeholder - system DBs don't exist yet
@@ -1007,6 +1012,7 @@ impl Instance {
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
             snapshot_path: Mutex::new(None),
@@ -1105,6 +1111,10 @@ impl Instance {
     /// The clock is used for timestamps in height calculations and peer tracking.
     pub(crate) fn clock(&self) -> &dyn Clock {
         &*self.inner.clock
+    }
+
+    pub(crate) fn spent_request_nonces(&self) -> &SpentRequestNonces {
+        &self.inner.spent_request_nonces
     }
 
     /// Get a cloned Arc of the clock.
