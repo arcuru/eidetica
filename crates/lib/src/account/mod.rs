@@ -63,7 +63,7 @@ mod sharing;
 pub mod system_databases;
 pub mod types;
 
-pub use admin::InstanceAdmin;
+pub use admin::{InstanceAdmin, LoginInventory, LoginSummary};
 pub use errors::AccountError;
 pub use key_manager::AccountKeyManager;
 pub use root::Account;

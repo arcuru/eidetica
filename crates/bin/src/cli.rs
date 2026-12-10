@@ -52,6 +52,8 @@ pub enum Commands {
     ///
     /// Cache options are accepted for compatibility but ignored.
     Maintain(MaintainArgs),
+    /// Maintain accounts on an existing local store while the daemon is stopped
+    Account(AccountArgs),
     /// Database management commands
     Db {
         #[command(subcommand)]
@@ -221,6 +223,37 @@ pub struct DaemonInitArgs {
     /// against a bundle holder. Not recommended for production.
     #[arg(long, conflicts_with = "password")]
     pub passwordless: bool,
+}
+
+/// Offline account maintenance arguments.
+#[derive(clap::Args, Debug)]
+pub struct AccountArgs {
+    #[command(flatten)]
+    pub backend_config: BackendConfig,
+    /// Operator login (or the login whose password is being changed)
+    #[arg(long)]
+    pub username: String,
+    /// Private file containing the current password (otherwise prompt without echo)
+    #[arg(long)]
+    pub password_file: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: AccountCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AccountCommand {
+    /// List local logins, Account roots and active direct admin grants
+    Inventory,
+    /// Grant admin on both instance system trees to a login
+    GrantAdmin { login: String },
+    /// Revoke a login's instance admin grants; sign in as its replacement
+    RevokeAdmin { login: String },
+    /// Rewrap a login's credentials without changing any key or root ID
+    ChangePassword {
+        /// Private file containing the new password (otherwise prompt without echo)
+        #[arg(long)]
+        new_password_file: Option<PathBuf>,
+    },
 }
 
 /// Database subcommands

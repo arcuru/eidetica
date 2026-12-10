@@ -38,7 +38,7 @@ pub(crate) async fn has_instance_admin(
         if pubkey_str == device_pubkey_str {
             continue;
         }
-        if matches!(key.permissions(), Permission::Admin(_)) {
+        if key.is_active() && matches!(key.permissions(), Permission::Admin(_)) {
             return Ok(true);
         }
     }
