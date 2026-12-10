@@ -1,7 +1,6 @@
 //! Core sync operations for the sync system.
 
 use std::future::Future;
-use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tracing::{Instrument, debug, info, warn};
@@ -726,14 +725,11 @@ impl Sync {
             self.add_peer_address(&peer_pubkey, address.clone()).await?;
 
             if let Some(tree_id) = tree_id {
-                // Sync specific tree
-                self.sync_tree_with_peer_as_in_operation(
-                    &peer_pubkey,
-                    tree_id,
-                    signing_key,
-                    &mut operation,
-                )
-                .await?;
+                let result = self
+                    .sync_tree_with_peer_at(address, &peer_pubkey, tree_id, signing_key, None)
+                    .await;
+                operation.tree_result(&result);
+                result?;
             } else {
                 // TODO: Sync all available trees
                 tracing::warn!(
@@ -751,16 +747,15 @@ impl Sync {
 
     /// Sync with a peer using a [`DatabaseTicket`].
     ///
-    /// Races bounded handshakes against every address hint, then performs the
-    /// tree exchange once through the first usable route. Other successful
-    /// handshakes may finish peer registration in the background.
+    /// Prefers Iroh, then custom transports, then ticket-supplied HTTP if the
+    /// other routes cannot be established. Exchanges the tree only once.
     ///
     /// # Arguments
     /// * `ticket` - A ticket containing the database ID and address hints.
     ///
     /// # Errors
     /// Returns [`SyncError::InvalidAddress`] if the ticket has no address hints.
-    /// Returns the last sync error if no address succeeded.
+    /// A handshake failure unrelated to connectivity prevents HTTP fallback.
     #[tracing::instrument(skip_all, fields(tree = %ticket.database_id()))]
     pub async fn sync_with_ticket(&self, ticket: &DatabaseTicket) -> Result<()> {
         let mut operation = SyncOperation::new("sync_ticket");
@@ -770,7 +765,18 @@ impl Sync {
             let (address, peer_pubkey) = self
                 .select_address(ticket.addresses(), None, &mut operation)
                 .await?;
-            self.add_peer_address(&peer_pubkey, address.clone()).await?;
+            // All hints in this caller-supplied ticket describe one peer.
+            // A later fallback must handshake as this identity before use.
+            let alternatives = ticket
+                .addresses()
+                .iter()
+                .filter(|hint| super::route::is_http(hint) && *hint != &address)
+                .cloned();
+            self.add_peer_addresses(
+                &peer_pubkey,
+                std::iter::once(address.clone()).chain(alternatives),
+            )
+            .await?;
             let result = self
                 .sync_tree_with_peer_at(&address, &peer_pubkey, &database_id, None, None)
                 .await;
@@ -1198,38 +1204,24 @@ impl Sync {
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
     }
 
-    /// Every address recorded for `peer_pubkey`.
+    /// Addresses eligible for automatic outbound selection to `peer_pubkey`.
     async fn peer_addresses(&self, peer_pubkey: &PublicKey) -> Result<Vec<Address>> {
-        let peer_info = self
-            .get_peer_info(peer_pubkey)
-            .await?
-            .ok_or_else(|| SyncError::PeerNotFound(peer_pubkey.to_string()))?;
-        if peer_info.addresses.is_empty() {
+        let txn = self.sync_tree.new_transaction().await?;
+        let addresses = PeerManager::new(&txn)
+            .outbound_addresses(peer_pubkey)
+            .await?;
+        if addresses.is_empty() {
             return Err(
                 SyncError::Network(format!("No addresses found for peer {peer_pubkey}")).into(),
             );
         }
-        Ok(peer_info.addresses)
+        Ok(addresses)
     }
 
     /// Select a route with bounded handshakes, then run the real operation once.
     ///
-    /// A peer's address list only ever grows: anything that changes address on
-    /// restart appends a new entry and leaves the old one in place. Dialing just
-    /// one of them makes a peer that is up and reachable permanently unreachable
-    /// as soon as the entry that happens to be dialed goes stale — and the
-    /// failure presents as a timeout, which reads as "the peer is down", the one
-    /// diagnosis that leads away from the cause.
-    ///
-    /// Ticket bootstrap has always raced its address hints. This puts every
-    /// subsequent sync on the same footing, which makes an accumulated list
-    /// harmless rather than fatal. Pruning dead addresses is a separate concern
-    /// and is not needed for reachability once all of them are tried.
-    ///
-    /// On total failure the last error is returned unchanged — callers match on
-    /// specific variants (`BootstrapPending`, for one), so it must not be
-    /// flattened into a connectivity error. The attempted addresses are logged
-    /// instead, since a bare timeout naming no address is not actionable.
+    /// Return selection or transfer errors unchanged; in particular the
+    /// caller may need to handle `BootstrapPending` from the exchange.
     async fn with_selected_address<F, Fut>(
         &self,
         addresses: &[Address],
@@ -1263,130 +1255,24 @@ impl Sync {
         result
     }
 
-    /// Timeout applied to each address attempt in
-    /// [`select_address`](Self::select_address).
-    const ADDRESS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
-
-    /// Race registration handshakes and return the first usable address, along
-    /// with the identity that answered on it.
-    ///
-    /// Spawns one task per address via [`tokio::spawn`]. Once a usable route
-    /// is selected the race's cancel subscription closes: dials that have not
-    /// succeeded are torn down, and attempts that have not started dialing
-    /// never do (RFC 8305 section 5) — a losing attempt holds its socket,
-    /// buffers, and task only until the winner, not until its own deadline.
-    /// The real operation runs separately and is therefore not bounded by
-    /// this timeout.
-    ///
-    /// `expected` is the peer the caller means to reach, when it knows. A
-    /// handshake says who actually answered, and a route that answers as
-    /// somebody else is rejected rather than selected: a peer's address list
-    /// only ever grows, so a stale entry can be reoccupied by an unrelated node
-    /// that handshakes perfectly well, and selecting it would both misdirect the
-    /// exchange and stop the working address behind it from ever being tried.
-    /// Ticket paths pass `None` — a ticket's whole purpose is to learn an
-    /// identity the caller does not yet have.
-    ///
-    /// If all tasks fail the last error is returned. If `addresses` is empty
-    /// an [`SyncError::InvalidAddress`] error is returned.
+    /// Select a route from caller-supplied hints or provenance-filtered peer addresses.
     pub(super) async fn select_address(
         &self,
         addresses: &[Address],
         expected: Option<&PublicKey>,
         operation: &mut SyncOperation,
     ) -> Result<(Address, PublicKey)> {
-        operation.routes(addresses.len(), addresses.len());
-        if addresses.is_empty() {
-            return Err(SyncError::InvalidAddress("Ticket has no address hints".into()).into());
-        }
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel(addresses.len());
-        // Closes when this race is over — the moment a usable route is
-        // selected, or once every attempt has finished on its own. Every
-        // attempt carries a subscription, so closing it abandons the dials
-        // that have not succeeded and stops the ones that have not started
-        // (RFC 8305 section 5).
-        let (cancel, _) = tokio::sync::watch::channel(());
-
-        for addr in addresses {
-            let tx = tx.clone();
-            let sync = self.clone();
-            let addr = addr.clone();
-            let addr_info = addr.clone();
-            let cancel = cancel.subscribe();
-            tokio::spawn(
-                async move {
-                    let result = tokio::time::timeout(
-                        Self::ADDRESS_ATTEMPT_TIMEOUT,
-                        sync.connect_to_peer_with_cancel(&addr, cancel),
-                    )
-                    .await;
-                    let attempt_timed_out = result.is_err();
-                    let result = match result {
-                        Ok(Ok(peer_pubkey)) => Ok((addr, peer_pubkey)),
-                        Ok(Err(error)) => Err(error),
-                        Err(_) => {
-                            warn!(
-                                address = ?addr_info,
-                                "Address attempt timed out after {:?}",
-                                Self::ADDRESS_ATTEMPT_TIMEOUT,
-                            );
-                            Err(SyncError::Network(format!(
-                                "Address attempt timed out after {:?}",
-                                Self::ADDRESS_ATTEMPT_TIMEOUT,
-                            ))
-                            .into())
-                        }
-                    };
-                    match &result {
-                        Ok(_) => debug!(address = ?addr_info, "Address attempt succeeded"),
-                        Err(e) => {
-                            debug!(address = ?addr_info, error = %e, "Address attempt failed")
-                        }
-                    }
-                    // Ignore send errors — the receiver is dropped once a winner
-                    // was selected and this loser's dial has been abandoned.
-                    let _ = tx.send((result, attempt_timed_out)).await;
-                }
-                .in_current_span(),
-            );
-        }
-        // Drop our sender so the channel closes when all tasks finish.
-        drop(tx);
-
-        let mut last_err = None;
-        while let Some((result, attempt_timed_out)) = rx.recv().await {
-            match result {
-                Ok((addr, answered)) => match expected {
-                    Some(want) if want != &answered => {
-                        operation.wrong_peer();
-                        warn!(
-                            address = ?addr,
-                            expected = %want,
-                            answered = %answered,
-                            "Address answered as a different peer; not selecting it as the route"
-                        );
-                        last_err = Some(
-                            SyncError::HandshakeFailed(format!(
-                                "{addr:?} answered as {answered}, not {want}"
-                            ))
-                            .into(),
-                        );
-                    }
-                    _ => {
-                        operation.selected(&addr);
-                        debug!(address = ?addr, "Selected sync route");
-                        return Ok((addr, answered));
-                    }
-                },
-                Err(e) => {
-                    operation.failed_route(&e, attempt_timed_out);
-                    last_err = Some(e);
-                }
-            }
-        }
-
-        Err(last_err.expect("at least one task was spawned"))
+        let ((), address, peer) = super::route::race_routes(
+            addresses,
+            expected,
+            operation,
+            |address| {
+                Some(async move { self.connect_to_peer(&address).await.map(|peer| ((), peer)) })
+            },
+            SyncError::InvalidAddress("Ticket has no address hints".into()),
+        )
+        .await?;
+        Ok((address, peer))
     }
 }
 

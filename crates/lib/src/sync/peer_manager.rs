@@ -8,6 +8,7 @@ use tracing::{debug, info};
 use super::{
     error::SyncError,
     peer_types::{Address, ConnectionState, PeerInfo, PeerStatus},
+    route::is_http,
 };
 use crate::{
     Error, Result, Transaction, auth::crypto::PublicKey, crdt::doc::path, entry::ID,
@@ -18,6 +19,7 @@ use crate::{
 pub(super) const PEERS_SUBTREE: &str = "peers"; // Maps peer pubkey -> PeerInfo
 pub(super) const TREES_SUBTREE: &str = "trees"; // Maps tree ID -> list of peer pubkeys
 pub(super) const DEPENDENCIES_SUBTREE: &str = "dependencies"; // Maps parent tree -> delegated database roots
+const CONFIGURED_HTTP: &str = "configured_http";
 
 /// Internal peer manager for the sync module.
 ///
@@ -172,14 +174,6 @@ impl<'a> PeerManager<'a> {
         if let Some(error) = &peer_info.last_error {
             peers
                 .set_path(path!(&pk_str, "last_error"), error.clone())
-                .await?;
-        }
-
-        // Store addresses if any
-        if !peer_info.addresses.is_empty() {
-            let addresses_json = serde_json::to_string(&peer_info.addresses).unwrap_or_default();
-            peers
-                .set_path(path!(&pk_str, "addresses"), addresses_json)
                 .await?;
         }
 
@@ -381,6 +375,9 @@ impl<'a> PeerManager<'a> {
         if peers.contains_path_str(&pk_str).await {
             peers
                 .set_path(path!(&pk_str, "status"), "blocked".to_string())
+                .await?;
+            peers
+                .set_path(path!(&pk_str, CONFIGURED_HTTP), "[]")
                 .await?;
         }
 
@@ -666,7 +663,64 @@ impl<'a> PeerManager<'a> {
 
     // === Address Management Methods ===
 
-    /// Add an address to a peer.
+    /// The additive marker does not change the mixed address list older
+    /// readers use. An absent marker never authorizes a legacy HTTP hint.
+    async fn configured_http(peers: &DocStore, peer: &str) -> Result<Vec<String>> {
+        let Some(value) = peers.try_get_path(path!(peer, CONFIGURED_HTTP)).await? else {
+            return Ok(Vec::new());
+        };
+        let json = String::try_from(&value)?;
+        serde_json::from_str(&json)
+            .map_err(|error| SyncError::SerializationError(error.to_string()).into())
+    }
+
+    /// Return addresses eligible for automatic outbound selection.
+    pub(super) async fn outbound_addresses(&self, peer_pubkey: &PublicKey) -> Result<Vec<Address>> {
+        let mut info = self
+            .get_peer_info(peer_pubkey)
+            .await?
+            .ok_or_else(|| SyncError::PeerNotFound(peer_pubkey.to_string()))?;
+        if info.addresses.iter().any(is_http) {
+            let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+            let configured = Self::configured_http(&peers, &peer_pubkey.to_string()).await?;
+            info.addresses
+                .retain(|address| !is_http(address) || configured.contains(&address.address));
+        }
+        Ok(info.addresses)
+    }
+
+    /// Record local configuration, including explicit re-adds of learned hints.
+    pub(super) async fn add_configured_address(
+        &self,
+        peer_pubkey: &PublicKey,
+        address: Address,
+    ) -> Result<bool> {
+        let http = is_http(&address).then(|| address.address.clone());
+        let added = self.add_address(peer_pubkey, address).await?;
+        if let Some(http) = http {
+            let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+            let pk_str = peer_pubkey.to_string();
+            let mut configured = Self::configured_http(&peers, &pk_str).await?;
+            if !configured.contains(&http) {
+                configured.push(http);
+                Self::write_configured_http(&peers, &pk_str, &configured).await?;
+                return Ok(true);
+            }
+        }
+        Ok(added)
+    }
+
+    async fn write_configured_http(
+        peers: &DocStore,
+        peer: &str,
+        addresses: &[String],
+    ) -> Result<()> {
+        let json = serde_json::to_string(addresses)
+            .map_err(|error| SyncError::SerializationError(error.to_string()))?;
+        peers.set_path(path!(peer, CONFIGURED_HTTP), json).await
+    }
+
+    /// Add an address hint without authorizing outbound HTTP.
     ///
     /// # Arguments
     /// * `peer_pubkey` - The peer's public key
@@ -678,7 +732,7 @@ impl<'a> PeerManager<'a> {
         &self,
         peer_pubkey: &PublicKey,
         address: Address,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let pk_str = peer_pubkey.to_string();
         let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
 
@@ -709,9 +763,10 @@ impl<'a> PeerManager<'a> {
             // Update last_seen timestamp
             let now = self.txn.now_rfc3339()?;
             peers.set_path(path!(&pk_str, "last_seen"), now).await?;
+            return Ok(true);
         }
 
-        Ok(())
+        Ok(false)
     }
 
     /// Remove a specific address from a peer.
@@ -745,6 +800,14 @@ impl<'a> PeerManager<'a> {
             .unwrap_or_else(Vec::new);
 
         // Remove the address
+        if is_http(address) {
+            let mut configured = Self::configured_http(&peers, &pk_str).await?;
+            let initial_len = configured.len();
+            configured.retain(|configured| configured != &address.address);
+            if configured.len() != initial_len {
+                Self::write_configured_http(&peers, &pk_str, &configured).await?;
+            }
+        }
         let initial_len = all_addresses.len();
         all_addresses.retain(|a| a != address);
 

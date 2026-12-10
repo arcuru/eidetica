@@ -216,6 +216,9 @@ for (transport_name, addr) in addresses {
 ```
 
 Requests are automatically routed to the appropriate transport based on address type.
+When sync chooses among several addresses for a peer, it tries Iroh first.
+HTTP is a fallback only when no non-HTTP route can connect and the HTTP address was supplied explicitly in a ticket or registered locally.
+A peer advertising an HTTP address does not enable that fallback. If you rely on an HTTP address saved by an older version, re-add it with `add_peer_address` or `register_sync_peer`.
 
 ## Declarative Sync API
 

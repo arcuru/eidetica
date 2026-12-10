@@ -132,6 +132,9 @@ mod ops;
 mod peer;
 mod peer_state;
 mod queue;
+mod route;
+#[cfg(test)]
+mod route_preference_tests;
 mod transport;
 mod transport_manager;
 #[cfg(test)]
