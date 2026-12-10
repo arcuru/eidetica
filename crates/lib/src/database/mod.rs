@@ -1759,13 +1759,39 @@ impl Database {
     /// # }
     /// ```
     pub async fn current_permission(&self) -> Result<Permission> {
-        let key = self
-            .key
-            .as_ref()
-            .ok_or(AuthError::InvalidAuthConfiguration {
+        self.validate_key(self.configured_key()?).await
+    }
+
+    fn configured_key(&self) -> Result<&DatabaseKey> {
+        self.key.as_ref().ok_or_else(|| {
+            AuthError::InvalidAuthConfiguration {
                 reason: "No signing key configured for this database".to_string(),
-            })?;
-        self.validate_key(key).await
+            }
+            .into()
+        })
+    }
+
+    /// Check current Write authority for the exact signing key on this handle.
+    pub(crate) async fn check_write_permission(&self) -> Result<()> {
+        // On a service, resolve live delegation on the daemon, not by reading
+        // other trees under the client's connection-wide login identity.
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.ops().remote_connection() {
+            return conn
+                .check_write_permission(self.root.clone(), self.configured_key()?)
+                .await;
+        }
+
+        if !self.current_permission().await?.can_write() {
+            return Err(AuthError::PermissionDenied {
+                reason: format!(
+                    "tree {}: configured signer not permitted for Write",
+                    self.root
+                ),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Reconstruct the `_settings` auth config an entry's signature is pinned

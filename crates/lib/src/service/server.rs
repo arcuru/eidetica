@@ -1108,6 +1108,7 @@ async fn dispatch_inner(
             // cancellation drops a connection-, root- and identity-bound handle
             // without needing an active Read grant. Private cache staging and
             // indexed reads require Read, not create-flow passthrough.
+            // An explicit Write check must also fail closed on a missing tree.
             if is_set_metadata {
                 gate_tree_permission(
                     instance,
@@ -1124,7 +1125,8 @@ async fn dispatch_inner(
             {
                 let require_existing = matches!(
                     &op,
-                    DatabaseOp::BeginStoreStateStaging { .. }
+                    DatabaseOp::CheckWritePermission
+                        | DatabaseOp::BeginStoreStateStaging { .. }
                         | DatabaseOp::StageStoreStateRecords { .. }
                         | DatabaseOp::PublishStoreState { .. }
                         | DatabaseOp::AbortStoreState { .. }
@@ -1213,6 +1215,7 @@ async fn dispatch_database_op(
     op: DatabaseOp,
 ) -> crate::Result<ServiceResponse> {
     match op {
+        DatabaseOp::CheckWritePermission => Ok(ServiceResponse::Ok),
         DatabaseOp::ResolveStoreState { request } => {
             let request = session_store_state_request(request, login_id, &root_id)?;
             let view = match instance.backend().resolve_store_state(&request).await? {
