@@ -29,7 +29,13 @@ invoking cargo directly. `just test` and the Nix test packages already do.
 The `testing` feature is not in `default` or `full` and must never be taken as a
 normal dependency by a workspace member: that would compile the hooks into every
 release binary built with `--workspace`. The `release-features` lint fails the
-build if `eidetica-bin`'s feature graph ever enables it.
+build if either `eidetica-bin` or `eidetica-dashboard` enables it for release.
+
+The dashboard's process tests use both workspace binaries. Run them with the
+workspace suite (for example, `cargo nextest run --workspace --all-features -E
+'binary(=standalone_dashboard)'`), or set `EIDETICA_TEST_DAEMON` and
+`EIDETICA_TEST_DASHBOARD` to the packaged executables. The Nix integration uses
+the packaged pair.
 
 ## Backend Matrix Testing
 

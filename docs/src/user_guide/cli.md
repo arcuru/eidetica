@@ -6,7 +6,7 @@ The `eidetica` binary provides a server and management commands for inspecting a
 
 ### `serve` (default)
 
-Starts the Eidetica server with HTTP and sync endpoints.
+Starts peer sync over HTTP (`POST /api/v0`) and Iroh, with an HTTP `/health` endpoint. It does not serve a web dashboard.
 
 Running `eidetica` with no subcommand is equivalent to `eidetica serve`. This default is likely to change in the future. Do not run `serve` alongside `daemon` on the same SQLite backend.
 
@@ -21,6 +21,22 @@ eidetica serve [OPTIONS]
 | `--backend`      | `-b`  | `sqlite`    | `EIDETICA_BACKEND`      | Storage backend (`sqlite`, `postgres`, `inmemory`)              |
 | `--data-dir`     | `-d`  | current dir | `EIDETICA_DATA_DIR`     | Data directory for storage files                                |
 | `--postgres-url` |       | —           | `EIDETICA_POSTGRES_URL` | PostgreSQL connection URL (required when backend is `postgres`) |
+
+### `eidetica-dashboard` (separate executable)
+
+Runs the loopback-only web dashboard as a client of a running `daemon`.
+It never opens the daemon's storage directly.
+The dashboard is included in the Nix package. When building from source, use
+`cargo build -p eidetica-dashboard`; `cargo build -p eidetica-bin` builds only
+`eidetica`.
+
+```bash
+eidetica-dashboard --socket /path/to/service.sock [--host 127.0.0.1] [--port 5942]
+```
+
+`--socket` is required and takes the daemon's absolute Unix socket path.
+`--host` takes a numeric loopback address. For old dashboard CLI flags and
+variables, see [Migrating from the embedded dashboard](service.md#migrating-from-the-embedded-dashboard).
 
 ### `health`
 
@@ -102,16 +118,13 @@ Runs the Eidetica service daemon against an already-initialised backend. Fails w
 eidetica daemon [OPTIONS]
 ```
 
-| Option             | Short | Default       | Env Var                   | Description                                                     |
-| ------------------ | ----- | ------------- | ------------------------- | --------------------------------------------------------------- |
-| `--dashboard`      |       | off           | `EIDETICA_DASHBOARD`      | Enable web dashboard (never service RPC)                        |
-| `--dashboard-host` |       | `127.0.0.1`   | `EIDETICA_DASHBOARD_HOST` | Dashboard bind address (only with `--dashboard`)                |
-| `--dashboard-port` |       | `5942`        | `EIDETICA_DASHBOARD_PORT` | Dashboard port (only with `--dashboard`)                        |
-| `--socket`         | `-s`  | auto-detected | `EIDETICA_SOCKET`         | Unix socket path (see [Service Mode](service.md) for defaults)  |
-| `--backend`        | `-b`  | `sqlite`      | `EIDETICA_BACKEND`        | Storage backend (`sqlite`, `postgres`, `inmemory`)              |
-| `--data-dir`       | `-d`  | current dir   | `EIDETICA_DATA_DIR`       | Data directory for storage files                                |
-| `--postgres-url`   |       | —             | `EIDETICA_POSTGRES_URL`   | PostgreSQL connection URL (required when backend is `postgres`) |
-| `--cache-backend`  |       | primary's own | `EIDETICA_CACHE_BACKEND`  | Derived-cache engine (`sqlite`, `inmemory`)                     |
+| Option            | Short | Default       | Env Var                  | Description                                                     |
+| ----------------- | ----- | ------------- | ------------------------ | --------------------------------------------------------------- |
+| `--socket`        | `-s`  | auto-detected | `EIDETICA_SOCKET`        | Unix socket path (see [Service Mode](service.md) for defaults)  |
+| `--backend`       | `-b`  | `sqlite`      | `EIDETICA_BACKEND`       | Storage backend (`sqlite`, `postgres`, `inmemory`)              |
+| `--data-dir`      | `-d`  | current dir   | `EIDETICA_DATA_DIR`      | Data directory for storage files                                |
+| `--postgres-url`  |       | —             | `EIDETICA_POSTGRES_URL`  | PostgreSQL connection URL (required when backend is `postgres`) |
+| `--cache-backend` |       | primary's own | `EIDETICA_CACHE_BACKEND` | Derived-cache engine (`sqlite`, `inmemory`)                     |
 
 `--cache-backend` selects where disposable Derived state lives, independently of
 `--backend`. Omitted, each backend keeps its own cache: a SQLite file for `sqlite`,

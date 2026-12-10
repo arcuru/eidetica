@@ -1,4 +1,4 @@
-# Core eidetica package (binary)
+# Eidetica distribution: CLI and companion dashboard binaries
 {
   craneLib,
   releaseArgs,
@@ -9,7 +9,7 @@
       pname = "eidetica-bin";
       doCheck = false; # Tests run separately with nextest
       meta = {
-        description = "Eidetica binary";
+        description = "Eidetica CLI and companion dashboard";
         mainProgram = "eidetica";
       };
     });

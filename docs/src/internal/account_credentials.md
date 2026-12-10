@@ -226,7 +226,7 @@ This reuses the retained Identity validation seam rather than adding an Identity
 
 The socket remains a filesystem-trusted local API.
 This does not protect login records from hostile socket callers or shared-file processes.
-The optional dashboard still unlocks signing keys in daemon memory for its existing web sessions; extracting it into a socket client is not part of this implementation.
+The dashboard connects through the same trusted socket and unlocks each login's keys in the separate dashboard process.
 No stronger live revocation, private-key recovery or isolation guarantee follows from this split.
 
 ## Regression map

@@ -49,9 +49,8 @@
           package = pkgs.hello; # Dummy package for eval test
           port = 8080;
           backend = "sqlite";
-          host = "0.0.0.0";
-          # Opt in explicitly so the bootstrap assertion passes. The legacy
-          # serve listener also surfaces the passwordless web warning.
+          host = lib.mkDefault "0.0.0.0";
+          openFirewall = true;
           allowPasswordlessAdmin = true;
         };
       }
@@ -70,7 +69,7 @@
         default = {};
       };
       systemd.user.services = lib.mkOption {
-        type = lib.types.attrs;
+        type = lib.types.attrsOf lib.types.attrs;
         default = {};
       };
       # Required for assertions in the module
@@ -112,43 +111,33 @@
   nixosEnabledResult = nixosEvalEnabled.config.services.eidetica;
   hmDisabledResult = hmEvalDisabled.config.services.eidetica.enable;
   hmEnabledResult = hmEvalEnabled.config.services.eidetica;
-  nixosCombined =
+  nixosVariant = settings:
     (nixosEvalEnabled.extendModules {
-      modules = [
-        {
-          services.eidetica = {
-            daemon = true;
-            dashboard = true;
-            host = "0.0.0.0";
-            openFirewall = true;
-          };
-        }
-      ];
-    }).config.systemd.services.eidetica.serviceConfig.ExecStart;
-  nixosDashboardFirewall =
-    (nixosEvalEnabled.extendModules {
-      modules = [
-        {
-          services.eidetica = {
-            daemon = true;
-            dashboard = true;
-            openFirewall = true;
-          };
-        }
-      ];
-    }).config.networking.firewall.allowedTCPPorts;
-  hmCombined =
+      modules = [{services.eidetica = settings;}];
+    }).config;
+  nixosHeadless = nixosVariant {daemon = true;};
+  nixosPaired = nixosVariant {
+    daemon = true;
+    dashboard = true;
+    host = "::1";
+    environment.EIDETICA_SOCKET = "/var/lib/eidetica/private/custom service.sock";
+  };
+  hmVariant = settings:
     (hmEvalEnabled.extendModules {
-      modules = [
-        {
-          services.eidetica = {
-            daemon = true;
-            dashboard = true;
-            host = "0.0.0.0";
-          };
-        }
-      ];
-    }).config.systemd.user.services.eidetica.Service.ExecStart;
+      modules = [{services.eidetica = settings;}];
+    }).config;
+  hmHeadless = hmVariant {daemon = true;};
+  hmPaired = hmVariant {
+    daemon = true;
+    dashboard = true;
+    host = "127.0.0.2";
+    environment.EIDETICA_SOCKET = "/home/test/private/custom service.sock";
+  };
+  loopbackRefused = config:
+    lib.any (a: !a.assertion && lib.hasInfix "requires a numeric loopback" a.message) config.assertions;
+  pairedExec = host: port: "/bin/eidetica-dashboard --host ${host} --port ${toString port} --socket \${EIDETICA_SOCKET}";
+  nixosGui = nixosPaired.systemd.services.eidetica-dashboard;
+  hmGui = hmPaired.systemd.user.services.eidetica-dashboard;
 in {
   eval = {
     # Fast module evaluation test for NixOS module
@@ -180,9 +169,26 @@ in {
       ${
         if
           lib.hasSuffix "/bin/eidetica serve" nixosEvalEnabled.config.systemd.services.eidetica.serviceConfig.ExecStart
-          && lib.hasSuffix "/bin/eidetica daemon --dashboard --dashboard-host 0.0.0.0 --dashboard-port 8080" nixosCombined
-          && lib.elem 8080 nixosDashboardFirewall
-        then "echo '✓ Legacy serve and combined daemon commands evaluate correctly'"
+          && lib.elem 8080 nixosEvalEnabled.config.networking.firewall.allowedTCPPorts
+          && lib.hasSuffix "/bin/eidetica daemon" nixosHeadless.systemd.services.eidetica.serviceConfig.ExecStart
+          && !(nixosHeadless.systemd.services ? eidetica-dashboard)
+          && lib.hasSuffix "/bin/eidetica daemon" nixosPaired.systemd.services.eidetica.serviceConfig.ExecStart
+          && lib.hasSuffix (pairedExec "::1" 8080) nixosGui.serviceConfig.ExecStart
+          && nixosGui.environment.EIDETICA_SOCKET == "/var/lib/eidetica/private/custom service.sock"
+          && nixosGui.environment.EIDETICA_SOCKET == nixosPaired.systemd.services.eidetica.environment.EIDETICA_SOCKET
+          && nixosGui.serviceConfig.User == nixosPaired.systemd.services.eidetica.serviceConfig.User
+          && nixosGui.serviceConfig.Group == nixosPaired.systemd.services.eidetica.serviceConfig.Group
+          && nixosGui.requires == ["eidetica.service"]
+          && nixosGui.partOf == ["eidetica.service"]
+          && lib.elem "eidetica.service" nixosGui.after
+          && !(lib.elem "eidetica-dashboard.service" nixosPaired.systemd.services.eidetica.requires)
+          && !(lib.elem 8080 nixosPaired.networking.firewall.allowedTCPPorts)
+          && !(loopbackRefused nixosPaired)
+          && loopbackRefused (nixosVariant {
+            daemon = true;
+            dashboard = true;
+          })
+        then "echo '✓ NixOS: serve, headless daemon, and private dashboard companion; wildcard dashboard refused'"
         else "echo '✗ NixOS service command mismatch' && exit 1"
       }
 
@@ -216,8 +222,24 @@ in {
       ${
         if
           lib.hasSuffix "/bin/eidetica serve" hmEvalEnabled.config.systemd.user.services.eidetica.Service.ExecStart
-          && lib.hasSuffix "/bin/eidetica daemon --dashboard --dashboard-host 0.0.0.0 --dashboard-port 9000" hmCombined
-        then "echo '✓ Legacy serve and combined daemon commands evaluate correctly'"
+          && lib.hasSuffix "/bin/eidetica daemon" hmHeadless.systemd.user.services.eidetica.Service.ExecStart
+          && !(hmHeadless.systemd.user.services ? eidetica-dashboard)
+          && lib.elem (builtins.toJSON "EIDETICA_SOCKET=%t/eidetica/service.sock") hmHeadless.systemd.user.services.eidetica.Service.Environment
+          && lib.hasSuffix "/bin/eidetica daemon" hmPaired.systemd.user.services.eidetica.Service.ExecStart
+          && lib.hasSuffix (pairedExec "127.0.0.2" 9000) hmGui.Service.ExecStart
+          && hmGui.Service.Environment == [(builtins.toJSON "EIDETICA_SOCKET=/home/test/private/custom service.sock")]
+          && lib.all (v: lib.elem v hmPaired.systemd.user.services.eidetica.Service.Environment) hmGui.Service.Environment
+          && hmGui.Unit.Requires == ["eidetica.service"]
+          && hmGui.Unit.After == ["eidetica.service"]
+          && hmGui.Unit.PartOf == ["eidetica.service"]
+          && !(hmPaired.systemd.user.services.eidetica.Unit ? Requires)
+          && !(loopbackRefused hmPaired)
+          && loopbackRefused (hmVariant {
+            daemon = true;
+            dashboard = true;
+            host = "192.0.2.1";
+          })
+        then "echo '✓ Home Manager: serve, headless daemon, and private dashboard companion; non-loopback dashboard refused'"
         else "echo '✗ Home Manager service command mismatch' && exit 1"
       }
 
@@ -276,7 +298,7 @@ in {
     };
 
     # Full NixOS VM integration test
-    # Boots a VM, starts the service, and verifies it responds
+    # Exercise the actual generated units without changing the host services.
     nixos = pkgs.testers.nixosTest {
       name = "eidetica-nixos-service";
 
@@ -286,32 +308,31 @@ in {
         services.eidetica = {
           enable = true;
           package = eidetica-bin;
-          host = "0.0.0.0";
+          daemon = true;
+          dashboard = true;
+          port = 5943;
+          environment.EIDETICA_SOCKET = "/var/lib/eidetica/custom service.sock";
           backend = "sqlite";
           # VM test runs against a fresh backend with no operator-supplied
           # credential; opt in to the passwordless bootstrap so the
           # ExecStartPre check succeeds.
           allowPasswordlessAdmin = true;
         };
-
-        # Ensure networking is available
-        networking.firewall.allowedTCPPorts = [5942];
       };
 
       testScript = ''
         machine.start()
         machine.wait_for_unit("eidetica.service")
-        machine.wait_for_open_port(5942)
-
-        # Verify the service responds (follow redirects since / redirects to /login)
-        result = machine.succeed("curl -fL http://localhost:5942/")
-        machine.log(f"HTTP response: {result}")
-
-        # Verify service is running as correct user
-        machine.succeed("pgrep -u eidetica eidetica")
-
-        # Verify data directory exists
-        machine.succeed("test -d /var/lib/eidetica")
+        machine.wait_for_unit("eidetica-dashboard.service")
+        machine.wait_until_succeeds("curl -fsS http://127.0.0.1:5943/health | grep '\"backend\":\"daemon\"'", timeout=30)
+        machine.succeed("test -S '/var/lib/eidetica/custom service.sock'")
+        machine.succeed("test $(systemctl show -p User --value eidetica-dashboard.service) = eidetica")
+        daemon_pid = machine.succeed("systemctl show -p MainPID --value eidetica.service").strip()
+        assert int(daemon_pid) > 0
+        machine.succeed("systemctl stop eidetica-dashboard.service")
+        machine.fail("curl -fsS --max-time 2 http://127.0.0.1:5943/health")
+        machine.succeed("systemctl is-active eidetica.service")
+        assert machine.succeed("systemctl show -p MainPID --value eidetica.service").strip() == daemon_pid
 
         machine.log("NixOS service integration test passed!")
       '';
@@ -333,7 +354,7 @@ in {
     # correctly over the real Unix socket protocol.
     service =
       pkgs.runCommand "integration-service" {
-        nativeBuildInputs = [eidetica-bin pkgs.cargo-nextest pkgs.curl];
+        nativeBuildInputs = [eidetica-bin pkgs.cargo-nextest];
       } ''
         SOCKET="$TMPDIR/test.sock"
         DATA="$TMPDIR/data"
@@ -347,7 +368,6 @@ in {
           --username admin --passwordless
         DAEMON_LOG="$TMPDIR/daemon.log"
         eidetica daemon --backend sqlite --data-dir "$DATA" --socket "$SOCKET" \
-          --dashboard --dashboard-port 0 \
           >"$DAEMON_LOG" 2>&1 &
         DAEMON_PID=$!
         trap 'if [ -n "$DAEMON_PID" ]; then kill "$DAEMON_PID" 2>/dev/null || true; wait "$DAEMON_PID" 2>/dev/null || true; fi' EXIT
@@ -371,29 +391,6 @@ in {
           exit 1
         fi
 
-        # Only the dashboard routes are exposed; no trusted service RPC on HTTP.
-        PORT=$(sed -n 's/.*Dashboard listening on http:\/\/127.0.0.1:\([0-9]*\).*/\1/p' "$DAEMON_LOG" | head -1)
-        test -n "$PORT"
-        curl -fsS "http://127.0.0.1:$PORT/health" | grep '"backend":"sqlite"' >/dev/null
-        test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/api/v0")" = 404
-        test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'username=admin' "http://127.0.0.1:$PORT/login")" = 403
-        curl -fsS -D "$TMPDIR/login-headers" -c "$TMPDIR/admin-cookies" -o /dev/null -X POST \
-          -H "Origin: http://127.0.0.1:$PORT" -d 'username=admin' "http://127.0.0.1:$PORT/login"
-        grep -qi 'samesite=strict' "$TMPDIR/login-headers"
-        grep -qi 'httponly' "$TMPDIR/login-headers"
-        # No Secure flag on direct HTTP; verify same-origin writes and CSRF denials.
-        if grep -qi '; secure' "$TMPDIR/login-headers"; then
-          echo "Direct HTTP login set an unusable Secure cookie"
-          exit 1
-        fi
-        test "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
-          -d 'username=attacker' "http://127.0.0.1:$PORT/register")" = 403
-        test "$(curl -s -o /dev/null -w '%{http_code}' -b "$TMPDIR/admin-cookies" -X POST \
-          "http://127.0.0.1:$PORT/logout")" = 403
-        test "$(curl -s -o /dev/null -w '%{http_code}' -b "$TMPDIR/admin-cookies" -X POST \
-          -H "Origin: http://127.0.0.1:$PORT" -d 'ticket=invalid&permission=read' \
-          "http://127.0.0.1:$PORT/dashboard/track")" = 400
-
         echo "Daemon started (pid=$DAEMON_PID, socket=$SOCKET)"
 
         # Copy source to a writable location (nextest creates target/nextest/ in the workspace)
@@ -412,67 +409,12 @@ in {
           --show-progress=none \
           -E 'test(=account::account_lifecycle_tests::test_complete_lifecycle_passwordless)'
 
-        # A separate process writes through the *external* daemon socket.
-        export EIDETICA_EXTERNAL_SOCKET="$SOCKET"
-        export EIDETICA_EXTERNAL_DB_ID_FILE="$TMPDIR/external-db-id"
-        cargo-nextest nextest run \
-          --archive-file ${testPkgs.archive}/archive.tar.zst \
-          --workspace-remap "$TMPDIR/src" --show-progress=none \
-          -E 'test(=socket_write_visible_to_dashboard)'
-        curl -fsS -c "$TMPDIR/admin-cookies" -o /dev/null -X POST \
-          -H "Origin: http://127.0.0.1:$PORT" -d 'username=admin' "http://127.0.0.1:$PORT/login"
-        curl -fsS -b "$TMPDIR/admin-cookies" "http://127.0.0.1:$PORT/dashboard" > "$TMPDIR/dashboard.html"
-        test -s "$EIDETICA_EXTERNAL_DB_ID_FILE"
-        if ! grep -q "$(cat "$EIDETICA_EXTERNAL_DB_ID_FILE")" "$TMPDIR/dashboard.html"; then
-          echo "Dashboard did not show database written over external socket"
-          cat "$TMPDIR/dashboard.html"
-          cat "$DAEMON_LOG"
-          exit 1
-        fi
-        test "$(curl -s -o /dev/null -w '%{http_code}' -b "$TMPDIR/admin-cookies" -X POST \
-          -H 'Origin: http://attacker.invalid' -d 'ticket=bad&permission=read' \
-          "http://127.0.0.1:$PORT/dashboard/track")" = 403
-
         kill -TERM "$DAEMON_PID"
         wait "$DAEMON_PID"
         DAEMON_PID=""
         grep -q "All sync servers stopped" "$DAEMON_LOG"
         grep -q "Daemon shut down" "$DAEMON_LOG"
-
-        # The dashboard listens exactly where configured. A wildcard bind accepts
-        # whatever Host the browser uses; form writes still need a matching
-        # Origin. The same socket and persisted instance survive a restart.
-        DAEMON_LOG="$TMPDIR/daemon-public.log"
-        eidetica daemon --backend sqlite --data-dir "$DATA" --socket "$SOCKET" \
-          --dashboard --dashboard-host 0.0.0.0 --dashboard-port "$PORT" >"$DAEMON_LOG" 2>&1 &
-        DAEMON_PID=$!
-        for i in $(seq 1 50); do
-          if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
-            break
-          fi
-          if ! kill -0 "$DAEMON_PID" 2>/dev/null; then cat "$DAEMON_LOG"; exit 1; fi
-          sleep 0.1
-        done
-        grep -q "Dashboard listening on http://0.0.0.0:$PORT" "$DAEMON_LOG"
-        # /proc/net/tcp records the kernel listener address in hex.
-        awk -v port="$(printf '%04X' "$PORT")" \
-          '$2 == "00000000:" port && $4 == "0A" { found=1 } END { exit !found }' /proc/net/tcp
-        curl -fsS -H "Host: db.example:$PORT" "http://127.0.0.1:$PORT/health" | grep '"backend":"sqlite"' >/dev/null
-        test "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: db.example:$PORT" \
-          -H "Origin: http://attacker.invalid" -d 'username=admin' "http://127.0.0.1:$PORT/login")" = 403
-        curl -fsS -D "$TMPDIR/public-login-headers" -c "$TMPDIR/public-cookies" -o /dev/null \
-          -H "Host: db.example" -H "Origin: https://db.example" -d 'username=admin' \
-          "http://127.0.0.1:$PORT/login"
-        # Behind a TLS proxy the browser origin is HTTPS, so the cookie is Secure.
-        grep -qi '; secure' "$TMPDIR/public-login-headers"
-        curl -fsS -c "$TMPDIR/public-cookies" -o /dev/null -H "Host: db.example:$PORT" \
-          -H "Origin: http://db.example:$PORT" -d 'username=admin' "http://127.0.0.1:$PORT/login"
-        # Drain the response so an early match cannot break curl under pipefail.
-        curl -fsS -b "$TMPDIR/public-cookies" -H "Host: db.example:$PORT" \
-          "http://127.0.0.1:$PORT/dashboard" | grep "$(cat "$EIDETICA_EXTERNAL_DB_ID_FILE")" >/dev/null
-        kill -TERM "$DAEMON_PID"
-        wait "$DAEMON_PID"
-        DAEMON_PID=""
+        test ! -e "$SOCKET"
 
         EIDETICA_TEST_DAEMON=${eidetica-bin}/bin/eidetica \
           EIDETICA_TEST_DASHBOARD=${eidetica-bin}/bin/eidetica-dashboard \
@@ -608,15 +550,35 @@ in {
         )
         machine.wait_until_succeeds("curl -fsS http://localhost:5942/health", timeout=30)
 
-        def login(password_file=None, passwordless=False):
+        machine.fail("curl -fsS http://localhost:5942/login")
+        machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
+
+        def start_dashboard(mounts, options=""):
+            # Loopback is shared with this disposable VM only. Password checks
+            # go through the packaged dashboard and the container's own socket.
+            machine.succeed(
+                f"podman run -d --name eidetica-test --network=host {mounts} {options} "
+                f"eidetica:dev {entrypoint} daemon --socket /data/service.sock"
+            )
+            machine.wait_until_succeeds("podman exec eidetica-test ${pkgs.coreutils}/bin/test -S /data/service.sock", timeout=30)
+            machine.succeed("podman exec -d eidetica-test /bin/eidetica-dashboard --socket /data/service.sock")
+            machine.wait_until_succeeds("curl -fsS http://localhost:5942/health", timeout=30)
+
+        def login(password_file=None):
             password = f"--data-urlencode password@{password_file}" if password_file else "--data 'password='"
-            if passwordless:
-                password = ""
             return machine.succeed(
-                "curl -sS -o /dev/null -w '%{http_code}' -H 'Origin: http://localhost:5942' "
-                f"--data username=admin {password} http://localhost:5942/login"
+                "set -eu; umask 077; cookies=$(mktemp); trap 'rm -f \"$cookies\"' EXIT; "
+                "url=http://localhost:5942/login; "
+                "page=$(curl -fsS -c \"$cookies\" \"$url\"); "
+                r"""generation=$(printf '%s' "$page" | sed -n 's/.*name="generation" value="\([^"]*\)".*/\1/p'); """
+                "test -n \"$generation\"; "
+                "status=$(curl -sS -o /dev/null -w '%{http_code}' -b \"$cookies\" -c \"$cookies\" -H 'Origin: http://localhost:5942' "
+                f"--data username=admin --data \"generation=$generation\" {password} \"$url\"); "
+                "if [ \"$status\" = 303 ]; then curl -fsS -b \"$cookies\" http://localhost:5942/dashboard >/dev/null; fi; "
+                "printf '%s' \"$status\""
             ).strip()
 
+        start_dashboard(mounts)
         correct, empty, wrong = login("/var/lib/admin-password"), login(), login("/var/lib/wrong-password")
         machine.log(f"Secret-file login status: correct={correct}, empty={empty}, wrong={wrong}")
         assert correct == "303", "secret-file password must authenticate"
@@ -635,8 +597,7 @@ in {
         assert old_names, "real login reads must populate Derived records in /cache"
         assert machine.succeed(f"sqlite3 {cache_path} \"SELECT count(*) FROM sqlite_master WHERE name IN ('entries','local_accounts','instance_secrets','verified_tips')\"").strip() == "0"
         # Restart without any credential source: skip bootstrap and preserve admin.
-        machine.succeed(f"podman run -d --name eidetica-test -p 5942:5942 {mounts} eidetica:dev")
-        machine.wait_until_succeeds("curl -fsS http://localhost:5942/health", timeout=30)
+        start_dashboard(mounts)
         assert login("/var/lib/admin-password") == "303"
         assert login() == "200"
         machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
@@ -651,8 +612,7 @@ in {
         machine.succeed(f"podman run --rm {mounts} eidetica:dev /bin/eidetica info")
         machine.succeed("sqlite3 /var/lib/secret-data/eidetica.db .dump > /var/lib/history-after-recreate.sql; cmp /var/lib/history-before-recreate.sql /var/lib/history-after-recreate.sql")
         machine.succeed(f"test -s {cache_path}")
-        machine.succeed(f"podman run -d --name eidetica-test -p 5942:5942 {mounts} eidetica:dev")
-        machine.wait_until_succeeds("curl -fsS http://localhost:5942/health", timeout=30)
+        start_dashboard(mounts)
         assert login("/var/lib/admin-password") == "303", "cache recreation must preserve native credentials"
         machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
 
@@ -697,8 +657,7 @@ in {
         device = lambda text: [line for line in text.splitlines() if line.startswith("Device ID:")]
         assert device(legacy_info) and device(legacy_info) == device(relocated_info), "relocation must keep the instance"
         legacy_unchanged()
-        machine.succeed(f"podman run -d --name eidetica-test -p 5942:5942 {relocated} eidetica:dev")
-        machine.wait_until_succeeds("curl -fsS http://localhost:5942/health", timeout=30)
+        start_dashboard(relocated)
         assert login("/var/lib/admin-password") == "303", "relocation must preserve native credentials"
         assert login() == "200"
         machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
@@ -725,21 +684,13 @@ in {
 
         # No /cache mount: the image-owned writable directory is disposable.
         mounts = data("env-data", persistent_cache=False)
-        machine.succeed(
-            f"podman run -d --name eidetica-test -p 5942:5942 {mounts} "
-            '-e EIDETICA_ADMIN_PASSWORD="$(cat /var/lib/admin-password)" eidetica:dev'
-        )
-        machine.wait_until_succeeds("curl -fsS http://localhost:5942/health", timeout=30)
+        start_dashboard(mounts, '-e EIDETICA_ADMIN_PASSWORD="$(cat /var/lib/admin-password)"')
         assert login("/var/lib/admin-password") == "303"
         assert login() == "200"
         machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
 
-        machine.succeed(
-            "podman run -d --name eidetica-test -p 5942:5942 " + data("passwordless-data") +
-            " -e EIDETICA_ALLOW_PASSWORDLESS_ADMIN=1 eidetica:dev"
-        )
-        machine.wait_until_succeeds("curl -fsS http://localhost:5942/health", timeout=30)
-        assert login(passwordless=True) == "303"
+        start_dashboard(data("passwordless-data"), "-e EIDETICA_ALLOW_PASSWORDLESS_ADMIN=1")
+        assert login() == "303"
         machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
         machine.log("OCI container integration test passed: distinct config/data/cache mounts, restart, legacy refusal/relocation, offline cache recreation, credentials, refusal and disposable image cache")
       '';
