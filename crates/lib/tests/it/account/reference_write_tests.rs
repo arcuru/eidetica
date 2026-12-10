@@ -335,6 +335,31 @@ async fn test_account_reference_write_connected() {
         .unwrap();
     let mut caller = exercise_reference_writes(&server, &client, &owner).await;
 
+    let engine = server.backend().local_engine().unwrap();
+    let backend = engine.as_any().downcast_ref::<InMemory>().unwrap();
+    let account_root = owner.account().database().root_id().clone();
+    let before = roots(&server).await;
+    backend.testing_fail_verified_snapshot_for(Some(account_root));
+    let check = caller.check_reference_write(APP, ALIAS).await;
+    let build = caller
+        .new_database()
+        .with_reference(APP, ALIAS)
+        .build()
+        .await;
+    backend.testing_fail_verified_snapshot_for(None);
+    assert_eq!(
+        roots(&server).await,
+        before,
+        "authority failure allocated a root"
+    );
+    for error in [check.unwrap_err(), build.unwrap_err()] {
+        assert!(error.created_database_id().is_none());
+        assert!(
+            matches!(&error, Error::Io(cause) if cause.to_string().contains("injected Verified frontier read failure")),
+            "expected the daemon authority-read cause, got {error:?}"
+        );
+    }
+
     caller.check_reference_write(APP, ALIAS).await.unwrap();
     client.remote_connection().unwrap().retire();
     assert_preallocation_failure(
