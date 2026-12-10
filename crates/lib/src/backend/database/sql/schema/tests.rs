@@ -91,6 +91,7 @@ impl TestDatabase {
                 &self.url,
                 Some(schema.clone()),
                 policy,
+                false,
             )
             .await;
         }

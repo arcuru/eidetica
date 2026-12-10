@@ -174,6 +174,44 @@ truncate a WAL of at least 4 MiB without waiting for a reader or writer to
 release its lock. If the backend is busy, they try again at the next pass.
 They do not run full `VACUUM` or maintain the separate Derived cache file.
 
+### `account` (offline account maintenance)
+
+Stop the daemon and any other process using the store first. Account maintenance
+requires exclusive ownership of an existing SQLite or PostgreSQL instance. Use
+the daemon's storage flags, including `--device-key-dir` if configured. JSON
+InMemory stores are not supported. These commands do not use the daemon socket.
+
+```bash
+eidetica account --data-dir ./data --username alice inventory --json
+eidetica account --data-dir ./data --username alice grant-admin bob
+eidetica account --data-dir ./data --username bob revoke-admin alice
+eidetica account --data-dir ./data --username alice change-password
+```
+
+Inventory reports login IDs, names, status, Account roots and public login keys.
+It lists active direct admin keys on each system tree separately (including keys
+with no login, but excluding the instance device key). Inventory does not change
+roles or credentials; signing in uses the usual login bookkeeping.
+
+Grant a replacement admin first, then sign in as that distinct login to revoke
+the old login's admin role. Self-demotion and changes to a named login whose
+signing key is shared by another login are refused. The two system trees commit
+separately. If a change is interrupted, inspect inventory and rerun the command
+as a login with admin on both trees. Revocation does not remove the login, its
+Account, or access to tracked application databases.
+
+Passwords are prompted without echo. On Unix, `--password-file` (before the
+subcommand) and `change-password --new-password-file` accept files owned by the
+invoking user with mode `0400` or `0600`. Each must contain one nonempty UTF-8
+line, at most 4096 bytes including an optional trailing newline. Passwordless
+logins use an empty response at the current-password prompt. These commands take
+no plaintext passwords in arguments or environment variables.
+
+`change-password` rewraps stored credentials, not the password file itself.
+After success, update or replace any private client password files before
+restarting clients. The login ID, keys, Account root and tracked databases stay
+the same. Rewrapping does not invalidate already unlocked keys or old backups.
+
 ### `db list`
 
 Lists all user-created databases with their root IDs and tip counts. System databases are excluded.

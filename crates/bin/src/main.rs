@@ -25,6 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Some(Commands::Info(ref args)) => commands::info::run(args, format).await,
         Some(Commands::Maintain(ref args)) => commands::maintain::run(args, format).await,
+        Some(Commands::Account(ref args)) => commands::account::run(args, format).await,
         Some(Commands::Db {
             command: DbCommands::List(ref args),
         }) => commands::db::list(args, format).await,

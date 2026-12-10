@@ -34,6 +34,17 @@ pub enum AccountError {
     #[error("Operation requires admin permission")]
     InsufficientPermissions,
 
+    #[error(
+        "Sign in as a distinct active replacement admin login with Admin on both system databases"
+    )]
+    ReplacementAdminRequired,
+
+    #[error("Cannot change a named login's admin role: another login shares its signing key")]
+    SharedLoginRoleKey,
+
+    #[error("Cannot change the instance device key's role through login maintenance")]
+    DeviceLoginRoleKey,
+
     #[error("No admin key available for database: {database_id}")]
     NoAdminKey { database_id: ID },
 
