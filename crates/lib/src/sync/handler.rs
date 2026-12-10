@@ -5,7 +5,7 @@
 //! used by any transport implementation through the SyncHandler trait.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map},
     sync::Mutex,
 };
 
@@ -65,15 +65,50 @@ pub trait SyncHandler: Send + std::marker::Sync {
 /// replay exposure.
 const MAX_REQUEST_AGE_MS: u64 = 60_000;
 
+fn check_request_freshness(now: u64, timestamp_ms: u64) -> Result<()> {
+    if now.abs_diff(timestamp_ms) > MAX_REQUEST_AGE_MS {
+        return Err(SyncError::AuthenticationFailed(
+            "request timestamp outside the freshness window".to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// In-memory single-use guard shared by all handlers of a live instance.
+#[derive(Default)]
+pub(crate) struct SpentRequestNonces {
+    timestamps: Mutex<HashMap<(PublicKey, Vec<u8>), u64>>,
+}
+
+impl SpentRequestNonces {
+    fn consume(&self, instance: &Instance, auth: &SyncRequestAuth) -> Result<()> {
+        let mut spent = self
+            .timestamps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Recheck freshness under the lock: another handler may already have
+        // expired this nonce since the signature and timestamp were checked.
+        let now = instance.clock().now_millis();
+        check_request_freshness(now, auth.timestamp_ms)?;
+
+        // Retain only nonces whose timestamps are still in the freshness window.
+        spent.retain(|_, timestamp_ms| now.abs_diff(*timestamp_ms) <= MAX_REQUEST_AGE_MS);
+        let hash_map::Entry::Vacant(slot) = spent.entry((auth.key.clone(), auth.nonce.clone()))
+        else {
+            return Err(
+                SyncError::AuthenticationFailed("request nonce already spent".to_string()).into(),
+            );
+        };
+        slot.insert(auth.timestamp_ms);
+        Ok(())
+    }
+}
+
 /// Default implementation of SyncHandler with database backend access.
 pub struct SyncHandlerImpl {
     instance: WeakInstance,
     sync_tree_id: ID,
-    /// Nonces spent within the freshness window, keyed by the claiming key.
-    ///
-    /// Makes each signature single-use: without this, anyone who observes a
-    /// signed request can replay it verbatim until it ages out.
-    spent_nonces: Mutex<HashMap<(PublicKey, Vec<u8>), u64>>,
 }
 
 impl SyncHandlerImpl {
@@ -86,7 +121,6 @@ impl SyncHandlerImpl {
         Self {
             instance: instance.downgrade(),
             sync_tree_id,
-            spent_nonces: Mutex::new(HashMap::new()),
         }
     }
 
@@ -100,25 +134,8 @@ impl SyncHandlerImpl {
     fn authenticate_request(&self, request: &SyncTreeRequest) -> Result<PublicKey> {
         let key = self.verify_request_signature(request)?;
         let auth = request.auth.as_ref().expect("signature was verified");
-        let now = self.instance()?.clock().now_millis();
-
-        // The map holds one entry per verified request in the last window, so
-        // it is bounded by request rate, not by uptime. Cap it if a peer can
-        // ever outrun that.
-        let mut spent = self
-            .spent_nonces
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        spent.retain(|_, spent_at| now.abs_diff(*spent_at) <= MAX_REQUEST_AGE_MS);
-        if spent
-            .insert((auth.key.clone(), auth.nonce.clone()), auth.timestamp_ms)
-            .is_some()
-        {
-            return Err(
-                SyncError::AuthenticationFailed("request nonce already spent".to_string()).into(),
-            );
-        }
-
+        let instance = self.instance()?;
+        instance.spent_request_nonces().consume(&instance, auth)?;
         Ok(key)
     }
 
@@ -142,13 +159,7 @@ impl SyncHandlerImpl {
             request.requested_permission,
         )
         .map_err(|_| SyncError::AuthenticationFailed("invalid request signature".to_string()))?;
-        let now = instance.clock().now_millis();
-        if now.abs_diff(auth.timestamp_ms) > MAX_REQUEST_AGE_MS {
-            return Err(SyncError::AuthenticationFailed(
-                "request timestamp outside the freshness window".to_string(),
-            )
-            .into());
-        }
+        check_request_freshness(instance.clock().now_millis(), auth.timestamp_ms)?;
         Ok(auth.key.clone())
     }
 
@@ -1445,7 +1456,8 @@ mod tests {
         // Each transport can build its own handler. No listener is needed to
         // check that replacing a handler leaves the instance's guard intact.
         assert_eq!(
-            SyncHandlerImpl::new(instance.clone(), tree_id.clone()).authenticate_request(&request)?,
+            SyncHandlerImpl::new(instance.clone(), tree_id.clone())
+                .authenticate_request(&request)?,
             signer.public_key()
         );
         let replacement = SyncHandlerImpl::new(instance.clone(), tree_id);
