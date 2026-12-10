@@ -12,6 +12,7 @@ use axum::{
     response::Json,
     routing::post,
 };
+use reqwest::{Client, ClientBuilder, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -49,13 +50,54 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// that has stopped sending.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Build the outbound HTTP client with both deadlines applied.
-fn build_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+fn client_builder() -> ClientBuilder {
+    Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(REQUEST_TIMEOUT)
+        // A sync body must stay with the configured peer and scheme.
+        .redirect(Policy::none())
+}
+
+/// Build the outbound HTTP client with both deadlines applied.
+fn build_client() -> Result<Client> {
+    client_builder()
         .build()
         .map_err(|e| SyncError::Network(format!("Failed to build HTTP client: {e}")).into())
+}
+
+fn sync_endpoint(address: &str) -> Result<Url> {
+    let invalid = || SyncError::InvalidAddress("expected an HTTP(S) origin or host:port".into());
+    let (scheme, authority) = match address.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            (scheme, rest.strip_suffix('/').unwrap_or(rest))
+        }
+        Some(_) => return Err(invalid().into()),
+        None if address.rsplit_once(':').is_some_and(|(_, port)| {
+            !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+        }) =>
+        {
+            ("http", address)
+        }
+        None => return Err(invalid().into()),
+    };
+
+    // Check the raw authority before URL parsing can erase empty userinfo,
+    // normalize a path, or repair a malformed separator.
+    if authority.is_empty()
+        || authority.ends_with(':')
+        || authority.contains(['/', '\\', '@', '?', '#'])
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid().into());
+    }
+
+    let mut url = Url::parse(&format!("{scheme}://{authority}")).map_err(|_| invalid())?;
+    url.set_path("/api/v0");
+    Ok(url)
 }
 
 /// The timeout a failed request represents, or `None` if it failed some other
@@ -181,7 +223,7 @@ pub struct HttpTransport {
     bind_address: Option<String>,
     /// Outbound HTTP client, shared across requests so its connection pool
     /// survives between sends rather than being rebuilt per request.
-    client: reqwest::Client,
+    client: Client,
 }
 
 impl HttpTransport {
@@ -331,11 +373,16 @@ impl SyncTransport for HttpTransport {
             .into());
         }
 
-        let url = format!("http://{}/api/v0", address.address);
+        let url = sync_endpoint(&address.address)?;
+        if url.scheme() == "http" {
+            tracing::warn!(
+                "Attempting plaintext HTTP sync request; configure an HTTPS peer origin to encrypt traffic"
+            );
+        }
 
         let response = self
             .client
-            .post(&url)
+            .post(url)
             .json(&request) // Send SyncRequest as JSON body
             .send()
             .await
@@ -406,9 +453,128 @@ async fn handle_sync_request(
 mod tests {
     use std::future::pending;
 
-    use tokio::net::TcpListener;
+    use axum::response::Redirect;
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
     use super::*;
+    use crate::sync::operation_tests::Trace;
+
+    #[test]
+    fn sync_endpoint_accepts_only_http_origins_and_legacy_host_ports() {
+        for (address, expected) in [
+            ("localhost:8080", "http://localhost:8080/api/v0"),
+            ("[::1]:80", "http://[::1]/api/v0"),
+            ("http://peer.example/", "http://peer.example/api/v0"),
+            ("https://peer.example", "https://peer.example/api/v0"),
+            ("HTTPS://[::1]:8443/", "https://[::1]:8443/api/v0"),
+        ] {
+            assert_eq!(sync_endpoint(address).unwrap().as_str(), expected);
+        }
+
+        for address in [
+            "",
+            "peer.example",
+            "peer.example:65536",
+            "ftp://peer.example",
+            "https:/peer.example",
+            "https:///peer.example",
+            "https://",
+            "https://peer.example:",
+            "https://peer.example//",
+            "https://peer.example/a/..",
+            "https://peer.example/%2e",
+            "https://peer.example?",
+            "https://peer.example#",
+            "https://@peer.example",
+            "https://user:password@peer.example",
+            "http://peer.example\\",
+            "ht\ttps://peer.example",
+            "https://peer.example\n",
+        ] {
+            assert!(
+                matches!(sync_endpoint(address), Err(crate::Error::Sync(e)) if matches!(*e, SyncError::InvalidAddress(_))),
+                "accepted or misclassified {address:?}"
+            );
+        }
+    }
+
+    fn loopback_transport() -> HttpTransport {
+        HttpTransport {
+            server_state: ServerState::new(),
+            bind_address: None,
+            client: client_builder().no_proxy().build().unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn plaintext_send_warns_and_does_not_follow_a_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Address {
+            transport_type: HttpTransport::TRANSPORT_TYPE.into(),
+            address: listener.local_addr().unwrap().to_string(),
+        };
+        let router = Router::new().route(
+            "/api/v0",
+            post(async |ExtractJson(request): ExtractJson<SyncRequest>| {
+                assert_eq!(request, SyncRequest::SendEntries(Vec::new()));
+                Redirect::temporary("/other")
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let trace = Trace::default();
+        let _capture = trace.capture();
+        let transport = loopback_transport();
+        let request = SyncRequest::SendEntries(Vec::new());
+        let result = timeout(
+            Duration::from_secs(5),
+            transport.send_request(&address, &request),
+        )
+        .await;
+        server.abort();
+        let error = result.unwrap().unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(reason) if reason.contains("307"))),
+            "expected the original redirect status, got {error:?}"
+        );
+        assert!(trace.output().lines().any(|line| {
+            line.contains("WARN") && line.contains("Attempting plaintext HTTP sync request")
+        }));
+    }
+
+    #[tokio::test]
+    async fn https_send_starts_tls_without_a_plaintext_warning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Address {
+            transport_type: HttpTransport::TRANSPORT_TYPE.into(),
+            address: format!("https://{}", listener.local_addr().unwrap()),
+        };
+        let receive = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Observe a TLS handshake record, then close without negotiating TLS.
+            let mut header = [0; 2];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header, [0x16, 0x03]);
+        };
+
+        let trace = Trace::default();
+        let _capture = trace.capture();
+        let transport = loopback_transport();
+        let request = SyncRequest::SendEntries(Vec::new());
+        let (_, result) = timeout(Duration::from_secs(5), async {
+            tokio::join!(receive, transport.send_request(&address, &request))
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(crate::Error::Sync(e)) if matches!(*e, SyncError::ConnectionFailed { .. }))
+        );
+        assert!(
+            !trace
+                .output()
+                .contains("Attempting plaintext HTTP sync request")
+        );
+    }
 
     /// A peer that accepts the connection and then says nothing is reported as
     /// a timeout, in the phase that records it was reachable. This is the
