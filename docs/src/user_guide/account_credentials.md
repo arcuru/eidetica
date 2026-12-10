@@ -57,6 +57,12 @@ Password derivation, key decryption and signing run on the client; additional lo
 The socket is still filesystem-trusted, including the pre-auth encrypted-login lookup.
 Logout drops that session's key owners; it does not revoke Auth or erase independent signer/database handles.
 
+On an embedded instance, `Instance::change_login_password(name, current, replacement)` changes the password for future logins.
+It rewraps the login anchor and all of the login's stored signing keys together, preserving the login ID, Account root, and tracked databases.
+It is not an administrator password reset: it requires the current password.
+Already unlocked signers and old backup copies are unaffected; change the corresponding password file separately if a client uses one.
+This API does not work on a connected daemon client.
+
 ## Set up, unlock and retain an explicit signer
 
 Supply only keys the caller is intended to hold.
