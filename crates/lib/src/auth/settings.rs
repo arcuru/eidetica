@@ -58,6 +58,62 @@ impl AuthSettings {
         &mut self.inner
     }
 
+    /// Check recognized policy before scoped verification uses the permissive
+    /// native lookup APIs. Doc lookups and iteration exclude tombstones.
+    pub(crate) fn validate_scoped_policy(&self) -> Result<()> {
+        let malformed = |field: &str| AuthError::InvalidAuthConfiguration {
+            reason: format!("malformed scoped auth field: {field}"),
+        };
+        let valid_key = |value: &Value| {
+            value.as_doc().is_some_and(|doc| {
+                AuthKey::try_from(doc).is_ok()
+                    && doc.get("name").is_none_or(|name| name.as_text().is_some())
+            })
+        };
+
+        if let Some(keys) = self.inner.get("keys") {
+            for (name, value) in keys.as_doc().ok_or_else(|| malformed("keys"))?.iter() {
+                if PublicKey::from_prefixed_string(name).is_err() || !valid_key(value) {
+                    return Err(malformed("keys").into());
+                }
+            }
+        }
+        if let Some(global) = self.inner.get("global")
+            && !valid_key(global)
+        {
+            return Err(malformed("global").into());
+        }
+        if let Some(delegations) = self.inner.get("delegations") {
+            let invalid = || malformed("delegations");
+            for (name, value) in delegations.as_doc().ok_or_else(invalid)?.iter() {
+                let doc = value.as_doc().ok_or_else(invalid)?;
+                let reference = DelegatedTreeRef::try_from(doc).map_err(|_| invalid())?;
+                let root = ID::parse(name).map_err(|_| invalid())?;
+                if root.is_empty() || root != reference.tree.root {
+                    return Err(invalid().into());
+                }
+                // The native decoder can skip malformed optional fields.
+                if doc
+                    .get("permission_bounds.min")
+                    .is_some_and(|v| v.as_doc().is_none())
+                {
+                    return Err(invalid().into());
+                }
+                if let Some(tips) = doc.get("tree.tips") {
+                    for (index, value) in tips.as_doc().ok_or_else(invalid)?.iter() {
+                        if index.parse::<usize>().is_err() || value.as_text().is_none() {
+                            return Err(invalid().into());
+                        }
+                    }
+                    if reference.tree.tips.iter().any(ID::is_empty) {
+                        return Err(invalid().into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // ==================== Key Operations ====================
 
     /// Add a new authentication key by pubkey (fails if key already exists)

@@ -372,7 +372,11 @@ pub(crate) fn strict_settings(entries: &[Entry]) -> Result<AuthSettings> {
         }
     }
     match settings.get("auth") {
-        Some(Value::Doc(auth)) => Ok(auth.clone().into()),
+        Some(Value::Doc(auth)) => {
+            let auth = AuthSettings::from(auth.clone());
+            auth.validate_scoped_policy()?;
+            Ok(auth)
+        }
         None if !settings.is_tombstone("auth") => Ok(AuthSettings::new()),
         _ => Err(AuthError::InvalidAuthConfiguration {
             reason: "invalid auth state at scoped Settings cut".into(),
