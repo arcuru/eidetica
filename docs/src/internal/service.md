@@ -19,7 +19,9 @@ The server wraps a full `Instance` (not just a backend) so it can handle both st
 The daemon always runs Iroh and an outbound HTTP sync client on this same
 Instance. `--http-sync-bind` opts into inbound HTTP peer sync. An equal enabled
 dashboard bind shares one listener; otherwise HTTP sync has its own listener.
-Neither mode exposes service RPC over HTTP. Shutdown stops socket clients and
+Both layouts use the library HTTP router. The signed-request single-use guard
+belongs to the `Instance`, so changing listeners does not reset it. Neither
+mode exposes service RPC over HTTP. Shutdown stops socket clients and
 quiesces dashboard handlers before the final sync flush, while HTTP peer sync
 remains available until that flush finishes.
 
