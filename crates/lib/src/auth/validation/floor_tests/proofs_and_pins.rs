@@ -597,6 +597,20 @@ async fn scoped_mixed_revocation_rejects_descendant_with_old_settings_pin() {
         .unwrap();
     let grant = tx.commit().await.unwrap();
     let member_db = fx.target.clone().with_key(fx.member.clone());
+    #[cfg(all(unix, feature = "service"))]
+    let member_key = crate::DatabaseKey::new(fx.member.clone());
+    #[cfg(all(unix, feature = "service"))]
+    let reader = crate::state::StateReader::new(&fx.instance, &member_key);
+    #[cfg(all(unix, feature = "service"))]
+    assert_eq!(
+        reader
+            .read_current_doc(fx.target.root_id(), SETTINGS)
+            .await
+            .unwrap()
+            .context
+            .snapshot(),
+        &Snapshot::from([grant.clone()]),
+    );
     assert_eq!(
         member_db.current_permission().await.unwrap(),
         Permission::Write(5)
@@ -663,6 +677,24 @@ async fn scoped_mixed_revocation_rejects_descendant_with_old_settings_pin() {
         member_db.current_permission().await.is_err(),
         "live authority must not use the stale legacy display prefix"
     );
+    #[cfg(all(unix, feature = "service"))]
+    {
+        use crate::state::{StateError, StateReader};
+
+        assert!(matches!(
+            reader.read_current_doc(fx.target.root_id(), SETTINGS).await,
+            Err(Error::State(StateError::Denied))
+        ));
+        let owner = crate::DatabaseKey::new(fx.target_admin.clone());
+        let computed = StateReader::new(&fx.instance, &owner)
+            .read_current_doc(fx.target.root_id(), SETTINGS)
+            .await
+            .unwrap();
+        assert_eq!(
+            computed.context.snapshot(),
+            &Snapshot::from([grant.clone()])
+        );
+    }
     let unrelated = Database::create(&fx.instance, PrivateKey::generate(), Doc::new())
         .await
         .unwrap();
@@ -712,24 +744,43 @@ async fn scoped_mixed_revocation_rejects_descendant_with_old_settings_pin() {
 }
 
 #[tokio::test]
-async fn scoped_source_revocation_cuts_off_live_delegation_only() {
+async fn scoped_source_revocation_removes_state_fallback_before_adoption() {
     use crate::{
         Snapshot,
         database::{
             DatabaseKey,
             scoped::{ScopedOutcome, Selection},
         },
+        state::{ReadContext, ReadScope, StateError, StateReader},
     };
     let fx = fixture().await;
     let prior = fx.via_identity(&fx.tips().await, &fx.i1).await;
-    let live = fx.target.clone().with_key(DatabaseKey::with_identity(
-        fx.member.clone(),
-        prior.auth().key.clone(),
-    ));
+    let key = DatabaseKey::with_identity(fx.member.clone(), prior.auth().key.clone());
+    let reader = StateReader::new(&fx.instance, &key);
+    let live = fx.target.clone().with_key(key.clone());
+    let before_grant = ReadContext::at(
+        fx.target.root_id().clone(),
+        Snapshot::from([fx.target.root_id().clone()]),
+        ReadScope::Verified,
+    );
     assert!(live.current_permission().await.is_ok());
     assert_eq!(
         fx.submit_remote(prior.clone()).await,
         VerificationStatus::Verified
+    );
+    let granted = reader
+        .capture(fx.target.root_id(), ReadScope::Verified)
+        .await
+        .unwrap();
+    assert_eq!(granted.snapshot(), &Snapshot::from([prior.id()]));
+    assert_eq!(
+        reader
+            .read_doc(&before_grant, SETTINGS)
+            .await
+            .unwrap()
+            .context,
+        before_grant,
+        "the adopted live grant permits a cut without its own grant"
     );
     let tx = fx.identity.new_transaction().await.unwrap();
     tx.get_settings()
@@ -774,6 +825,20 @@ async fn scoped_source_revocation_cuts_off_live_delegation_only() {
     assert!(
         live.current_permission().await.is_err(),
         "live delegation follows current shared authority, not the caller's old source cut"
+    );
+    assert_eq!(
+        fx.target.snapshot().await.unwrap(),
+        *granted.snapshot(),
+        "the target has not adopted the revocation"
+    );
+    assert!(matches!(
+        reader.read_doc(&before_grant, SETTINGS).await,
+        Err(Error::State(StateError::Denied))
+    ));
+    assert_eq!(
+        reader.read_doc(&granted, SETTINGS).await.unwrap().context,
+        granted,
+        "a requested cut with its own historical grant remains readable"
     );
     assert_eq!(
         fx.target
