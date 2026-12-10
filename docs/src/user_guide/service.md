@@ -151,9 +151,12 @@ need owner-approved access to that directory.
 
 ### HTTP peer sync
 
-The daemon always registers an HTTP client alongside Iroh. Outbound sync to
-HTTP peers, including `--sync-ticket` bootstrap, works without an HTTP listener
-or a dashboard. Inbound HTTP peer sync is opt-in:
+The daemon always registers an HTTP client alongside Iroh. It tries Iroh first
+and only falls back to a peer's explicitly configured HTTP address if it cannot
+establish an Iroh route. Include an HTTP address in the `--sync-ticket` ticket to
+allow this fallback; an address learned from a peer does not enable it. A sync or
+authorization error after route selection does not trigger fallback. Outbound HTTP
+sync works without an HTTP listener or a dashboard. Inbound HTTP peer sync is opt-in:
 
 ```bash
 # A separate HTTP sync listener, with no dashboard
@@ -172,8 +175,10 @@ listener, serving only `/api/v0`. HTTP sync does not use browser cookies and
 does not require a form `Origin` header. Per-database sync authorization still
 applies. Inbound HTTP requests do not register push recipients or their addresses.
 Configure those relationships separately if the server should push updates to a peer.
-This transport is plaintext HTTP: use Iroh for encrypted peer transport when the
-network is untrusted.
+The built-in listener serves plain HTTP. For encrypted HTTP sync, terminate TLS
+at a reverse proxy and configure peers with the `https://` origin. A bare
+`host:port` means `http://`; outbound plain HTTP sync emits a warning. Iroh and
+HTTPS protect the connection in transit; signed sync requests alone do not.
 
 Generated tickets advertise transport-owned listeners, not the shared HTTP
 endpoint. To connect over the shared port, supply that HTTP address explicitly

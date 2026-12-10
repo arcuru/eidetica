@@ -521,9 +521,10 @@ direct connections or enabled n0 services. These selections are also runtime-onl
 
 The Iroh transport uses iroh's standard `EndpointTicket` format
 (postcard + base32-lower with `endpoint` prefix) for addresses.
-HTTP transport addresses are plain `host:port` strings. In
-`DatabaseTicket` URLs, each address is prefixed by its transport name
-and a colon (e.g., `iroh:endpoint...`, `http:192.168.1.1:8080`).
+HTTP transport addresses can be `http://` or `https://` origins, or bare
+`host:port` strings (plain HTTP). In `DatabaseTicket` URLs, each address is
+prefixed by its transport name and a colon (e.g., `iroh:endpoint...`,
+`http:192.168.1.1:8080`, `http:https://sync.example.com`).
 
 Both transports expose `get_server_address()` for addresses used in
 `DatabaseTicket` URLs and peer handshakes.

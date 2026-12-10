@@ -104,6 +104,8 @@ async fn daemon_http_inbound_sync() {
                 requested_permission: None,
                 metadata: None,
                 auth: None,
+                dependency_path: Vec::new(),
+                bounds: None,
             }))
             .send()
             .await
@@ -259,9 +261,10 @@ async fn daemon_http_outbound_without_listener() {
         sync.accept_connections_on("http").await.unwrap();
         let ticket = DatabaseTicket::with_addresses(
             db.root_id().clone(),
-            vec![Address::http(
-                sync.get_server_address_for("http").await.unwrap(),
-            )],
+            vec![Address::http(format!(
+                "http://{}",
+                sync.get_server_address_for("http").await.unwrap()
+            ))],
         );
         let mut daemon = DaemonChild::spawn(&binary, &ticket, &[]);
         let client = daemon.connect().await;
@@ -281,7 +284,13 @@ async fn daemon_http_outbound_without_listener() {
             copied.snapshot().await.unwrap(),
             db.snapshot().await.unwrap()
         );
-        assert!(!daemon.log().contains("HTTP sync listening"));
+        let log = daemon.log();
+        assert!(!log.contains("HTTP sync listening"));
+        assert!(
+            log.lines().any(|line| line.contains("WARN")
+                && line.contains("Attempting plaintext HTTP sync request")),
+            "outbound plaintext warning missing from daemon log: {log}"
+        );
         drop(copied);
         drop(admin);
         drop(client);
