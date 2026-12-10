@@ -1410,3 +1410,50 @@ impl SyncHandlerImpl {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NewAccount, auth::crypto::PrivateKey};
+
+    #[tokio::test]
+    async fn signed_request_nonce_survives_handler_replacement() -> Result<()> {
+        let (instance, _) =
+            Instance::connect_or_create("memory://", NewAccount::passwordless("owner")).await?;
+        let tree_id = ID::default();
+        let signer = PrivateKey::generate();
+        let request = SyncTreeRequest {
+            auth: Some(SyncRequestAuth::sign(
+                &signer,
+                &instance.id(),
+                &tree_id,
+                &Snapshot::EMPTY,
+                &[],
+                instance.clock().now_millis(),
+            )),
+            tree_id: tree_id.clone(),
+            our_tips: Snapshot::EMPTY,
+            peer_pubkey: None,
+            requesting_key: None,
+            requesting_key_name: None,
+            requested_permission: None,
+            metadata: None,
+            dependency_path: Vec::new(),
+            bounds: None,
+        };
+
+        // Each transport can build its own handler. No listener is needed to
+        // check that replacing a handler leaves the instance's guard intact.
+        assert_eq!(
+            SyncHandlerImpl::new(instance.clone(), tree_id.clone()).authenticate_request(&request)?,
+            signer.public_key()
+        );
+        let replacement = SyncHandlerImpl::new(instance.clone(), tree_id);
+        assert!(matches!(
+            replacement.authenticate_request(&request),
+            Err(Error::Sync(err)) if matches!(&*err, SyncError::AuthenticationFailed(message)
+                if message == "request nonce already spent")
+        ));
+        Ok(())
+    }
+}
