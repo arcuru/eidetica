@@ -25,9 +25,10 @@ jobs:
         uses: $/.github/actions/setup-nix
 
       - name: Coverage
+        # Avoid running multiple instrumented test suites on the same runner at once.
         run: |
-          nix-fast-build --no-nom --no-link \
-            -f '.#legacyPackages.x86_64-linux.coverage.all'
+          nix build --max-jobs 1 --print-build-logs --no-link \
+            '.#legacyPackages.x86_64-linux.coverage.all'
 
       - name: Extract coverage data
         run: |
