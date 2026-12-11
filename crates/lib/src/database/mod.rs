@@ -22,7 +22,10 @@ use crate::{
         errors::AuthError,
         settings::AuthSettings,
         types::{AuthKey, Permission, SigKey},
-        validation::AuthValidator,
+        validation::{
+            AuthValidator,
+            permissions::{LiveMode, resolve_live_permission},
+        },
     },
     backend::VerificationStatus,
     constants::{ROOT, SETTINGS},
@@ -598,7 +601,7 @@ impl Database {
     /// Returns the effective permission for the validated key. Callers wanting
     /// to fail fast on an invalid key should call
     /// [`current_permission`](Self::current_permission), which wraps this.
-    async fn validate_key(&self, key: &DatabaseKey) -> Result<Permission> {
+    async fn validate_key(&self, key: &DatabaseKey, mode: LiveMode) -> Result<Permission> {
         let auth_settings = self.live_auth_settings().await?;
         let actual_pubkey = key.public_key();
         let instance = match key.identity() {
@@ -607,11 +610,12 @@ impl Database {
             SigKey::Delegation { .. } => Some(self.instance()?),
             _ => None,
         };
-        crate::auth::validation::permissions::resolve_identity_permission(
+        resolve_live_permission(
             &actual_pubkey,
             key.identity(),
             &auth_settings,
             instance.as_ref(),
+            mode,
         )
         .await
     }
@@ -1735,7 +1739,8 @@ impl Database {
     /// # }
     /// ```
     pub async fn current_permission(&self) -> Result<Permission> {
-        self.validate_key(self.configured_key()?).await
+        self.validate_key(self.configured_key()?, LiveMode::Live)
+            .await
     }
 
     fn configured_key(&self) -> Result<&DatabaseKey> {
@@ -1758,7 +1763,11 @@ impl Database {
                 .await;
         }
 
-        if !self.current_permission().await?.can_write() {
+        if !self
+            .validate_key(self.configured_key()?, LiveMode::WriteCheck)
+            .await?
+            .can_write()
+        {
             return Err(AuthError::PermissionDenied {
                 reason: format!(
                     "tree {}: configured signer not permitted for Write",

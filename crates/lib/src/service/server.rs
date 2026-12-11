@@ -21,7 +21,7 @@ use crate::account::system_databases::lookup_account_record;
 use crate::auth::crypto::{PublicKey, generate_challenge, verify_challenge_response};
 use crate::auth::errors::AuthError;
 use crate::auth::types::{Permission, SigKey};
-use crate::auth::validation::permissions::resolve_identity_permission;
+use crate::auth::validation::permissions::{LiveMode, resolve_live_permission};
 use crate::backend::{
     BackendError, CacheScope, StagingToken, StoreStateLifecycle, StoreStateRequest,
     VerificationStatus, private_cache::SIGNER_SCOPE_PREFIX,
@@ -2049,14 +2049,24 @@ async fn gate_tree_permission(
         result => result?,
     };
 
-    let resolved =
-        match resolve_identity_permission(pubkey, identity, &auth_settings, Some(instance)).await {
-            Ok(p) => p,
-            // Resolution failures (key not found, mismatch, etc.) collapse to the
-            // same shape as an insufficient-permission denial, so the client
-            // can't tell whether its identity was unknown or merely too low.
-            Err(_) => return Err(denied()),
-        };
+    let mode = if matches!(gate, TreeGate::CheckWrite) {
+        LiveMode::WriteCheck
+    } else {
+        LiveMode::Live
+    };
+    let resolution =
+        resolve_live_permission(pubkey, identity, &auth_settings, Some(instance), mode).await;
+    let resolved = match resolution {
+        Ok(permission) => permission,
+        Err(error) if matches!(gate, TreeGate::CheckWrite) && error.is_io_error() => {
+            // A request may name a configured authority without having Read on
+            // it. Keep backend diagnostics on the daemon, not on the wire.
+            tracing::debug!(%error, "Could not read live delegated authority");
+            return Err(std::io::Error::other("could not read live delegated authority").into());
+        }
+        // Unknown, invalid, or revoked identities all deny opaquely.
+        Err(_) => return Err(denied()),
+    };
 
     let allowed = match required {
         Permission::Read => true,
