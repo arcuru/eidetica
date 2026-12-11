@@ -11,7 +11,7 @@
 //! eidetica:?db=<database_id>&pr=<peer_address>&pr=<peer_address>
 //! ```
 //!
-//! - **`db`** (required): The database ID, passed through as-is (e.g., `sha256:hex`)
+//! - **`db`** (required): The database ID as a multibase CID string (e.g., `bafyr4i...`)
 //! - **`pr`** (optional, repeatable): A peer address prefixed by its transport
 //!   type (e.g., `http:host:port`, `iroh:endpointABC...`)
 //!
@@ -51,14 +51,17 @@ const PR_PARAM: &str = "pr";
 
 /// A shareable link containing a database ID and optional transport address hints.
 ///
+/// A ticket locates a database; it grants no access. The serving peer's auth
+/// settings, or an administrator approving a bootstrap request, decide that.
+///
 /// `DatabaseTicket` can be serialized to and parsed from a magnet-style URI:
 ///
 /// ```text
-/// eidetica:?db=sha256:abc...&pr=http:192.168.1.1:8080&pr=iroh:endpointABC...
+/// eidetica:?db=bafyr4i...&pr=http:192.168.1.1:8080&pr=iroh:endpointABC...
 /// ```
 ///
-/// The database ID is passed through as an opaque string. If `db` appears
-/// more than once, the last value wins. Peer addresses use the transport's
+/// The database ID is parsed with [`ID::parse`]; an invalid ID is a parse
+/// error. If `db` appears more than once, the last value wins. Peer addresses use the transport's
 /// native encoding, prefixed by the transport name and a colon if the
 /// encoding doesn't already include it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
