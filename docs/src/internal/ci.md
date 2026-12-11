@@ -141,7 +141,7 @@ The `coverage all` command runs all three backends sequentially and merges the L
 
 ### CI Coverage
 
-GitHub Actions runs coverage for each backend in parallel and uploads to [Codecov](https://codecov.io) with backend-specific flags. Codecov automatically merges the reports server-side, providing both combined coverage metrics and per-backend breakdowns.
+GitHub Actions builds coverage for the backends one at a time on the same runner and uploads to [Codecov](https://codecov.io) with backend-specific flags. Codecov automatically merges the reports server-side, providing both combined coverage metrics and per-backend breakdowns.
 
 For local development setup, see [Contributing](contributing.md).
 

@@ -31,7 +31,10 @@
     baseArgsNightly
     // {
       cargoArtifacts = coverageArtifacts;
-      cargoTarpaulinExtraArgs = "--skip-clean --output-dir $out --out lcov --all-features --engine llvm";
+      # Keep Tarpaulin's default profile, matching the instrumented artifacts above.
+      CARGO_PROFILE = "";
+      # Limit contention between instrumented tests without changing the test roster.
+      cargoTarpaulinExtraArgs = "--skip-clean --output-dir $out --out lcov --all-features --engine llvm --timeout 1200 -- --test-threads=4";
       nativeBuildInputs = coverageNativeBuildInputs;
     };
 
