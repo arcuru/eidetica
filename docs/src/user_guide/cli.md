@@ -123,7 +123,7 @@ for `sqlite` or `postgres`. A split primary retains no Derived state of its own.
 PostgreSQL reclaims Derived rows from an earlier configuration on open; a SQLite
 primary leaves its earlier cache file untouched, so remove it offline if unwanted.
 `--backend inmemory --cache-backend sqlite` is refused: a persistent cache must
-not outlive an in-memory primary. Use the same selection for every command opening the backend.
+not outlive an in-memory primary. Use the same selection for commands that use the cache.
 See [Separate cache engine](concepts/backends.md#separate-cache-engine).
 
 SQLite commands also accept `--cache-dir` (`EIDETICA_CACHE_DIR`), an application
@@ -131,13 +131,13 @@ directory rather than a SQLite filename. The default is the native platform
 cache location, with an `eidetica` subdirectory. Each initialized instance uses
 its existing device public key as a filesystem-safe filename. Initialization uses
 memory until complete metadata exists; the next open creates its disk cache.
-Use the same override for `daemon init`, `daemon`, `serve`, `info`, `maintain`,
-`db list`, reset and repair. It applies to a SQLite primary's own cache and to
+Use the same override for `daemon init`, `daemon`, `serve`, `info`, `db list`,
+reset and repair. It applies to a SQLite primary's own cache and to
 `--cache-backend sqlite`; other configurations do not use it.
 See [SQLite cache storage](concepts/backends.md#disposable-sqlite-cache) for exact
 platform defaults, permissions, sensitive contents and offline cleanup.
 
-All commands opening a backend also accept `--cache-bytes`
+Commands that use the cache also accept `--cache-bytes`
 (`EIDETICA_CACHE_BYTES`) and `--cache-namespaces`
 (`EIDETICA_CACHE_NAMESPACES`, default `1024`). They bound the selected cache
 engine. The byte defaults are `268435456` for an in-memory cache and `4294967296`
@@ -161,12 +161,14 @@ eidetica maintain --data-dir /var/lib/eidetica
 eidetica maintain --data-dir /var/lib/eidetica --vacuum
 ```
 
-Use the instance's usual cache configuration. Use `--vacuum` only to reclaim
-space after a large deletion: SQLite rewrites the file and needs extra free
-disk space. The command checkpoints after the rewrite. `--json` reports the
-WAL page count and backfilled page count at the passive sample, along with
-whether the truncating checkpoint succeeded. These are not counts of pages
-newly written by this command.
+Maintenance does not open, create, or trim the Derived cache file. Cache options
+are accepted for compatibility but ignored, and no platform cache location is needed.
+
+Use `--vacuum` only to reclaim space after a large deletion: SQLite rewrites the
+file and needs extra free disk space. The command checkpoints after the rewrite.
+`--json` reports the WAL page count and backfilled page count at the passive
+sample, along with whether the truncating checkpoint succeeded. These are not
+counts of pages newly written by this command.
 
 While running, `daemon` and `serve` check the SQLite history WAL in the
 background, first one minute after startup and then hourly. They try to
