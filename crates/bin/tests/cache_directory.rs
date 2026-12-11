@@ -9,6 +9,7 @@ fn command(home: &Path, data: &Path) -> Command {
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_eidetica").into()),
     );
     cmd.env_remove("EIDETICA_CACHE_DIR")
+        .env_remove("EIDETICA_CACHE_BACKEND")
         .env_remove("XDG_CACHE_HOME")
         .env("HOME", home)
         .env("EIDETICA_DATA_DIR", data);
@@ -166,6 +167,45 @@ fn separately_selected_cache_engines_and_refused_pairings() {
     assert!(!cache.exists() || cache_files(&cache).is_empty());
 }
 
+#[test]
+fn maintain_does_not_use_a_filesystem_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let data = tmp.path().join("data");
+    succeeds(command(&home, &data).args([
+        "daemon",
+        "--backend",
+        "sqlite",
+        "--cache-backend",
+        "inmemory",
+        "init",
+        "--username",
+        "admin",
+        "--passwordless",
+    ]));
+
+    let maintain = || {
+        let mut cmd = command(&home, &data);
+        cmd.current_dir(tmp.path())
+            .args(["maintain", "--backend", "sqlite"]);
+        cmd
+    };
+    succeeds(maintain().env_remove("HOME"));
+    succeeds(&mut maintain());
+    assert!(!home.join(".cache/eidetica").exists());
+    assert!(!data.join("eidetica.db.cache").exists());
+
+    // A path that cannot be a cache directory must not prevent maintenance.
+    let not_a_dir = tmp.path().join("not-a-directory");
+    fs::write(&not_a_dir, b"preserve").unwrap();
+    succeeds(
+        maintain()
+            .args(["--cache-backend", "sqlite", "--cache-dir"])
+            .arg(&not_a_dir),
+    );
+    assert_eq!(fs::read(not_a_dir).unwrap(), b"preserve");
+}
+
 #[tokio::test]
 async fn maintain_refuses_live_owner_and_reports_after_release() {
     use eidetica::backend::{DerivedCachePolicy, database::SqlxBackend};
@@ -174,14 +214,8 @@ async fn maintain_refuses_live_owner_and_reports_after_release() {
     let data = tmp.path().join("data");
     let maintain = || {
         command(tmp.path(), &data)
-            .args([
-                "maintain",
-                "--backend",
-                "sqlite",
-                "--cache-backend",
-                "inmemory",
-                "--json",
-            ])
+            .env_remove("HOME")
+            .args(["maintain", "--backend", "sqlite", "--json"])
             .output()
             .unwrap()
     };
