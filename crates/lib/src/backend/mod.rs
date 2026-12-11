@@ -370,6 +370,16 @@ impl VerificationStatus {
     }
 }
 
+/// One observed-value update in a native local-account transaction.
+pub struct LocalAccountRecordUpdate<'a> {
+    /// Native record name.
+    pub name: &'a str,
+    /// Exact observed bytes, or `None` if the record must not yet exist.
+    pub expected: Option<&'a [u8]>,
+    /// New bytes to persist only if all observations match.
+    pub replacement: &'a [u8],
+}
+
 /// BackendImpl trait abstracting the underlying storage mechanism for Eidetica entries.
 ///
 /// This trait defines the essential operations required for storing, retrieving,
@@ -418,6 +428,16 @@ pub trait BackendImpl: Send + Sync + Any {
         _name: &str,
         _expected: Option<&[u8]>,
         _replacement: &[u8],
+    ) -> Result<bool> {
+        Err(BackendError::LocalAccountStorageUnsupported.into())
+    }
+
+    /// Atomically exchange both native records against their exact observed
+    /// bytes. Duplicate names or a stale observation return `false` without
+    /// modifying either record.
+    async fn compare_exchange_local_account_records(
+        &self,
+        _updates: [LocalAccountRecordUpdate<'_>; 2],
     ) -> Result<bool> {
         Err(BackendError::LocalAccountStorageUnsupported.into())
     }

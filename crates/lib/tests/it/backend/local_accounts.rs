@@ -1,9 +1,77 @@
 //! Native account records must never enter the replicated Entry DAG or caches.
 use std::sync::Arc;
 
-use eidetica::backend::{BackendImpl, database::InMemory};
+use eidetica::backend::{BackendImpl, LocalAccountRecordUpdate, database::InMemory};
 
 use super::helpers::{create_and_store_root, test_backend};
+
+#[tokio::test]
+async fn test_local_account_paired_exchange_rolls_back_on_second_conflict() {
+    let backend = test_backend().await;
+    assert!(
+        backend
+            .compare_exchange_local_account_record("login:a", None, b"old")
+            .await
+            .unwrap()
+    );
+    let apply = |login_expected| {
+        [
+            LocalAccountRecordUpdate {
+                name: "account-state:1",
+                expected: None,
+                replacement: b"complete",
+            },
+            LocalAccountRecordUpdate {
+                name: "login:a",
+                expected: Some(login_expected),
+                replacement: b"anchor",
+            },
+        ]
+    };
+    assert!(
+        !backend
+            .compare_exchange_local_account_records(apply(b"stale"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        backend
+            .local_account_record("account-state:1")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        backend
+            .local_account_record("login:a")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"old".as_slice())
+    );
+    assert!(
+        backend
+            .compare_exchange_local_account_records(apply(b"old"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        backend
+            .local_account_record("account-state:1")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"complete".as_slice())
+    );
+    assert_eq!(
+        backend
+            .local_account_record("login:a")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"anchor".as_slice())
+    );
+}
 
 #[tokio::test]
 async fn test_local_account_records_are_atomic_and_outside_entry_history() {

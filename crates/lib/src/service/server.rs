@@ -311,6 +311,7 @@ impl ServiceServer {
         published_view_idle_ttl: Duration,
     ) -> crate::Result<Self> {
         let socket_path = absolute_socket_path(socket_path)?;
+        instance.admit_service_or_sync().await?;
         prepare_parent(&socket_path).await?;
         let lock_file = acquire_endpoint_lock(&socket_path)?;
         recover_stale_socket(&socket_path).await?;

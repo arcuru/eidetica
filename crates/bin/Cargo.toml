@@ -36,6 +36,9 @@ reqwest = { workspace = true }
 rpassword = "7"
 zeroize = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["process", "test-util"] }
