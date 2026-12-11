@@ -114,6 +114,39 @@ async fn build_and_check_signatures(
     (root.clone(), key)
 }
 
+async fn assert_authority_read_failure(
+    server: &Instance,
+    caller: &mut AccountSession,
+    fault_root: ID,
+    expected_cause: &str,
+) {
+    let engine = server.backend().local_engine().unwrap();
+    let backend = engine.as_any().downcast_ref::<InMemory>().unwrap();
+    let before = roots(server).await;
+    backend.testing_fail_verified_snapshot_for(Some(fault_root));
+    let check = caller.check_reference_write(APP, ALIAS).await;
+    let build = caller
+        .new_database()
+        .with_reference(APP, ALIAS)
+        .build()
+        .await;
+    backend.testing_fail_verified_snapshot_for(None);
+
+    assert_eq!(
+        roots(server).await,
+        before,
+        "authority failure allocated a root"
+    );
+    for error in [check.unwrap_err(), build.unwrap_err()] {
+        assert!(error.created_database_id().is_none());
+        assert!(
+            matches!(&error, Error::Io(cause) if cause.to_string() == expected_cause),
+            "expected the authority-read cause, got {error:?}"
+        );
+    }
+    caller.check_reference_write(APP, ALIAS).await.unwrap();
+}
+
 async fn exercise_reference_writes(
     server: &Instance,
     client: &Instance,
@@ -217,6 +250,19 @@ async fn exercise_reference_writes(
     let mut delegated = AccountSession::from_signer(client, member.with_identity(path.clone()))
         .await
         .unwrap();
+    delegated.check_reference_write(APP, ALIAS).await.unwrap();
+    let expected_cause = if client.backend().local_engine().is_some() {
+        "injected Verified frontier read failure"
+    } else {
+        "[io::Io] I/O error: could not read live delegated authority"
+    };
+    assert_authority_read_failure(
+        server,
+        &mut delegated,
+        identity.root_id().clone(),
+        expected_cause,
+    )
+    .await;
     let (linked, _) =
         build_and_check_signatures(owner, &mut delegated, &member_id, &path, "delegated").await;
     assert_ne!(linked, direct_root);
@@ -335,32 +381,13 @@ async fn test_account_reference_write_connected() {
         .unwrap();
     let mut caller = exercise_reference_writes(&server, &client, &owner).await;
 
-    let engine = server.backend().local_engine().unwrap();
-    let backend = engine.as_any().downcast_ref::<InMemory>().unwrap();
-    let account_root = owner.account().database().root_id().clone();
-    let before = roots(&server).await;
-    backend.testing_fail_verified_snapshot_for(Some(account_root));
-    let check = caller.check_reference_write(APP, ALIAS).await;
-    let build = caller
-        .new_database()
-        .with_reference(APP, ALIAS)
-        .build()
-        .await;
-    backend.testing_fail_verified_snapshot_for(None);
-    assert_eq!(
-        roots(&server).await,
-        before,
-        "authority failure allocated a root"
-    );
-    for error in [check.unwrap_err(), build.unwrap_err()] {
-        assert!(error.created_database_id().is_none());
-        assert!(
-            matches!(&error, Error::Io(cause) if cause.to_string().contains("injected Verified frontier read failure")),
-            "expected the daemon authority-read cause, got {error:?}"
-        );
-    }
-
-    caller.check_reference_write(APP, ALIAS).await.unwrap();
+    assert_authority_read_failure(
+        &server,
+        &mut caller,
+        owner.account().database().root_id().clone(),
+        "[io::Io] I/O error: injected Verified frontier read failure",
+    )
+    .await;
     client.remote_connection().unwrap().retire();
     assert_preallocation_failure(
         &server,
