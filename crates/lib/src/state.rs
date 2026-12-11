@@ -4,12 +4,14 @@
 //! entering this module. Credentials, database Read, and admission to
 //! computation are independent. The returned boundary is not a lease or a grant.
 
-#[cfg(all(unix, feature = "service"))]
-use crate::auth::validation::permissions::resolve_identity_permission;
 use crate::{
     Database, ID, Instance, Registered, Result, Snapshot,
     auth::{
-        SigKey, crypto::PublicKey, validation::permissions::resolve_snapshot_identity_permission,
+        SigKey,
+        crypto::PublicKey,
+        validation::permissions::{
+            resolve_identity_permission, resolve_snapshot_identity_permission,
+        },
     },
     backend::{BackendImpl, Reachability},
     constants::{INDEX, SETTINGS},
@@ -119,6 +121,7 @@ pub type StateAdmission = dyn Fn(&ID, StateOperation<'_>) -> bool + Send + Sync;
 /// State reads under one caller identity. Discovering the latest boundary needs
 /// Read at the target's current Verified cut, including the delegation pointers
 /// it adopts. A requested Verified cut can also be read with Read at that cut.
+/// Using the current cut's grant for another cut also requires live Read.
 /// Neither operation grants Write authority.
 pub struct StateReader<'a> {
     instance: &'a Instance,
@@ -178,7 +181,8 @@ impl<'a> StateReader<'a> {
     }
 
     /// Materialize one supported plaintext Store at the explicit Verified cut.
-    /// Require Read at that cut or the serving engine's latest Verified frontier.
+    /// Require Read at that cut, or both Read at the latest Verified cut and
+    /// Read under current accepted shared authority.
     /// A missing registration is [`StateError::StoreNotFound`], not an empty Doc.
     /// Diagnostic boundaries, encrypted Stores and custom projections are not
     /// supported; authorized raw history can be consumed separately.
@@ -186,7 +190,12 @@ impl<'a> StateReader<'a> {
         self.admit(context.database(), StateOperation::ReadDoc { store })?;
         let backend = self.instance.require_local_engine()?;
         let (db, verified) = self.verified_database(context.database()).await?;
-        let current_read = self.authorize_current_cut(&db, &verified).await;
+        // An unadopted live grant is not sufficient, and a grant at the
+        // target's current Verified cut cannot bypass a live revocation.
+        let current_read = match self.authorize_current_cut(&db, &verified).await {
+            Ok(()) => self.authorize_live(&db, &verified).await,
+            denied => denied,
+        };
         if context.scope() != ReadScope::Verified {
             current_read?;
             return Err(StateError::UnsupportedProjection.into());
@@ -213,9 +222,6 @@ impl<'a> StateReader<'a> {
         if current_read.is_ok() {
             boundary?;
         } else {
-            if context.snapshot() == &verified {
-                return Err(StateError::Denied.into());
-            }
             // Without current Read, don't report boundary details until the
             // requested cut has itself been validated and authorized.
             boundary.map_err(|_| StateError::Denied)?;
@@ -248,13 +254,7 @@ impl<'a> StateReader<'a> {
     pub(crate) async fn read_current_doc(&self, database: &ID, store: &str) -> Result<ComputedDoc> {
         self.admit(database, StateOperation::ReadDoc { store })?;
         let (db, verified) = self.verified_database(database).await?;
-        let settings = db
-            .auth_settings_at(&verified)
-            .await
-            .map_err(|_| StateError::Denied)?;
-        resolve_identity_permission(&self.pubkey, self.identity, &settings, Some(self.instance))
-            .await
-            .map_err(|_| StateError::Denied)?;
+        self.authorize_live(&db, &verified).await?;
         let context = ReadContext::at(database.clone(), verified, ReadScope::Verified);
         let backend = self.instance.require_local_engine()?;
         match compute_doc(&*backend, &context, store, None).await {
@@ -292,6 +292,17 @@ impl<'a> StateReader<'a> {
         // Every resolved permission grants at least Read. The current target cut
         // determines the adopted Identity frontier, just like an older cut.
         resolve_snapshot_identity_permission(&self.pubkey, self.identity, &settings, self.instance)
+            .await
+            .map_err(|_| StateError::Denied)?;
+        Ok(())
+    }
+
+    async fn authorize_live(&self, db: &Database, verified: &Snapshot) -> Result<()> {
+        let settings = db
+            .live_auth_settings_at(verified)
+            .await
+            .map_err(|_| StateError::Denied)?;
+        resolve_identity_permission(&self.pubkey, self.identity, &settings, Some(self.instance))
             .await
             .map_err(|_| StateError::Denied)?;
         Ok(())

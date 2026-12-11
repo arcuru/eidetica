@@ -16,6 +16,7 @@ use crate::{
         types::{Operation, ResolvedAuth, SigKey},
     },
     constants::SETTINGS,
+    database::scoped::ScopedEvidence,
 };
 
 /// Authentication validator for validating entries and resolving auth information
@@ -63,6 +64,18 @@ impl AuthValidator {
         auth_settings: &AuthSettings,
         instance: Option<&Instance>,
     ) -> Result<bool> {
+        // The shared resolver can reconstruct delegated floors and Settings;
+        // don't inline its whole future into every legacy transaction.
+        Box::pin(self.validate_entry_with_evidence(entry, auth_settings, instance, None)).await
+    }
+
+    pub(crate) async fn validate_entry_with_evidence(
+        &mut self,
+        entry: &Entry,
+        auth_settings: &AuthSettings,
+        instance: Option<&Instance>,
+        evidence: Option<ScopedEvidence<'_>>,
+    ) -> Result<bool> {
         // Malformed entries fail validation
         if entry.auth().malformed_reason().is_some() {
             debug!("Malformed entry detected");
@@ -95,6 +108,7 @@ impl AuthValidator {
         let mut floors =
             if let Some(engine) = instance.and_then(|inst| inst.backend().local_engine()) {
                 let mut floors = DerivedFloors::for_entry(engine, entry);
+                floors.evidence = evidence;
                 match floors.prepare(entry).await {
                     Err(Error::Auth(e)) if e.is_delegated_tree_unsynced() => {
                         return Err(Error::Auth(e));

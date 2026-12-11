@@ -395,7 +395,7 @@ replace Doc's deterministic conflict resolution.
 ## Persistence, restart and forward migration
 
 SQL `schema_version` and InMemory JSON `_v` are **independent internal integer
-format revision counters**. SQL uses `5` and InMemory uses `4`; they are not release
+format revision counters**. SQL uses `6` and InMemory uses `5`; they are not release
 versions, SemVer or a stability scale. A format change requiring migration
 advances the relevant counter and supplies an explicit supported forward path.
 Do not renumber existing data or infer a migration merely from integer ordering.
@@ -403,28 +403,31 @@ The current supported matrix is:
 
 | Stored format                                             | Open/load behavior                                                                                                        |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Fresh SQL database (no version row)                       | Initialize schema `5`. This does not repair populated unversioned databases.                                              |
-| Mainline SQL `0`                                          | Migrate directly to `5`, conservatively repairing Verified state and building the non-Failed frontier.                    |
-| SQL `2`                                                   | Add/backfill cache accounting, add empty native account storage, and build the non-Failed frontier.                       |
-| SQL `3`                                                   | Add empty native account storage and build the non-Failed frontier without cache backfill.                                |
-| Mainline SQL `4`                                          | Build only the non-Failed frontier; preserve local accounts, cache accounting and trust state.                            |
-| SQL `5`                                                   | Use both persisted frontiers with no history repair or backfill.                                                          |
+| Fresh SQL database (no version row)                       | Initialize schema `6`. This does not repair populated unversioned databases.                                              |
+| Mainline SQL `0`                                          | Migrate directly to `6`, conservatively repairing Verified state and building the non-Failed frontier.                    |
+| SQL `2`                                                   | Add/backfill cache accounting, add empty native account storage, and build the non-Failed frontier; advance to `6`.       |
+| SQL `3`                                                   | Add empty native account storage and build the non-Failed frontier without cache backfill; advance to `6`.                |
+| Mainline SQL `4`                                          | Build only the non-Failed frontier; preserve local accounts, cache accounting and trust state; advance to `6`.            |
+| SQL `5`                                                   | Add the scoped decision plane without changing legacy trust state or Verified tips; advance to `6`.                       |
+| SQL `6`                                                   | Use persisted state without history repair or backfill.                                                                   |
 | SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
-| SQL above `5`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
-| InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `4`.                  |
-| InMemory `_v: 2`                                          | Reconstruct only the non-Failed frontier and child counts; next save writes `4` with empty local-account storage.         |
-| Mainline InMemory `_v: 3`                                 | Reconstruct only the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `4`. |
-| InMemory `_v: 4`                                          | Use persisted labels, frontiers, child counts and local accounts without history repair.                                  |
+| SQL above `6`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
+| InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `5`.                  |
+| InMemory `_v: 2`                                          | Reconstruct only the non-Failed frontier and child counts; next save writes `5` with empty local-account storage.         |
+| Mainline InMemory `_v: 3`                                 | Reconstruct only the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `5`. |
+| InMemory `_v: 4`                                          | Load using the existing migration rules; next save writes `5`.                                                            |
+| InMemory `_v: 5`                                          | Use persisted labels, frontiers, child counts, local accounts and scoped state without history repair.                    |
 | InMemory other `_v`                                       | Refuse; includes experimental `1` and future versions. Invalid encodings also fail deserialization.                       |
 
 SQL migration preserves immutable Entry bytes, parent/subtree records, raw tips,
 instance metadata/secrets and existing Store-state namespaces/records. It changes
 only inconsistent Verified labels and the retained Verified frontier on the v0
-transition. SQL upgrades from `2`, `3`, and `4` advance to `5` without changing
-trust decisions or Verified tips. These upgrades neither copy nor delete existing
-keys. Native local-account records survive cache clearing and trust reset.
-The divergent experimental SQL `4` and JSON `3` non-Failed formats are not
-supported mainline upgrade sources.
+transition. Supported SQL upgrades from `0`, `2`, `3`, `4`, and `5` advance to `6`
+through their existing migration paths. The scoped decision plane starts empty;
+legacy labels are preserved as legacy state, not converted into scoped proof.
+These upgrades neither copy nor delete existing keys. Native local-account records
+survive cache clearing and trust reset. The divergent experimental SQL `4` and
+JSON `3` non-Failed formats are not supported mainline upgrade sources.
 Exclusive startup may reclaim disposable retired/abandoned cache rows. Failed decisions remain Failed. Failure rolls back
 the migration; version refusal is not a wholly read-only open, since ownership
 bookkeeping and SQLite WAL setup can precede the schema check.
@@ -485,3 +488,45 @@ weaken local validation or silently reinterpret existing statuses.
 - [Synchronization](synchronization.md#verification-on-receipt) — receipt and local verification.
 - [Bootstrap & Access Control](bootstrap.md#verification-of-transferred-entries) — transferred Entries and genesis trust.
 - [Internal authentication](../internal/authentication.md#invariant-to-regression-map) — implementation seams and regression filters.
+
+## Explicit scoped verification of local history
+
+`Database::verify_scoped` evaluates a supplied main-tree cut using whole Entries
+already held by the local engine. The scoped result records shared historical
+authority and Store contributions separately. Shared authority includes causal
+Settings and System edges; an ordinary Store rejection does not erase a signed,
+authorized Settings change or a valid sibling Store contribution. An ordinary
+child that explicitly names a rejected Store parent is rejected in that Store;
+no edge is substituted. Missing evidence is pending, not a rejection.
+
+A `Named` selection checks the union of the named Store-parent closures. It
+makes no discovery claim about independent Store branches at the same main
+cut. `All` inventories the whole supplied main cut and reports rejected
+contributions separately. Within either scope, only accepted children consume
+Store tips. `snapshot_scoped` does not replace a rejected named endpoint with an
+older tip. Typed reads use the same frozen cut and checked System registry, and
+fold accepted Store history in the native Store order without reusing the legacy
+materialization cache. A scoped transaction can author ordinary data at its
+pinned Store endpoints and Settings cut; registry and Settings edits remain on
+their separate transaction paths. A scoped watch delivers an initial report then
+coalesces changes, including evidence transitions at a fixed main cut.
+Compare report revisions for equality to detect a changed observation, not to
+infer order or freshness.
+
+Legacy `verify`, default snapshots, `ReadScope::Verified`, and sync inventory
+continue to describe the whole-Entry Verified prefix. They are not promotion
+channels for scoped facts. Live authority can see locally accepted shared
+Settings, including a mixed revocation absent from the legacy data prefix, at
+each delegation hop. A historical verdict remains distinct from live access.
+The connected service does not expose scoped read or verification operations;
+these methods return `Unsupported` rather than serving a different boundary.
+No wire proof, evidence-only Entry, or sparse transport is added.
+
+The scoped decisions and accepted shared tips persist locally (SQL schema v6,
+InMemory file v5). Migration leaves that plane empty; the legacy labels are
+preserved as legacy, not converted into scoped proof. Rebuild scoped decisions
+at the desired cut, checking any required source authority before retry. A trust
+reset clears scoped proof state and invalidates earlier scoped handles as well as
+legacy trust; immutable Entry bytes and authoritative Store state are retained.
+Previously checked shared tips become rebuild requirements, not proof: a live
+check cannot fall back to an older grant while that newer evidence is unsettled.

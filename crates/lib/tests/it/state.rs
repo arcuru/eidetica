@@ -348,14 +348,19 @@ async fn snapshot_first_delegated_read_uses_the_committed_pointer() -> eidetica:
     delegated
         .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&pubkey).await })
         .await?;
-    // The target still adopts the granting Identity frontier, not the revoke.
+    // The target still adopts the granting Identity frontier. Capture and a
+    // read at that exact cut can use it, but the current grant fallback cannot.
     assert_eq!(
         reader.capture(db.root_id(), ReadScope::Verified).await?,
         granted
     );
+    assert!(matches!(
+        reader.read_doc(&ungranted, "_settings").await,
+        Err(Error::State(StateError::Denied))
+    ));
     assert_eq!(
-        reader.read_doc(&ungranted, "_settings").await?.context,
-        ungranted
+        reader.read_doc(&granted, "_settings").await?.context,
+        granted
     );
 
     // A data commit does not advance the parent's identity pin.

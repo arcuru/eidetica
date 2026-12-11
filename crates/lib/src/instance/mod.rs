@@ -180,6 +180,9 @@ pub(crate) struct InstanceInternal {
     /// Global callbacks fired for every write across every database.
     /// Tree-agnostic — no per-callback cursor.
     global_write_callbacks: Mutex<GlobalCallbackVec>,
+    // A source database's newly checked authority can release any dependent
+    // scoped verifier; do not key these wakeups only by the target tree.
+    scoped_changes: tokio::sync::watch::Sender<()>,
     /// Monotonic id source for [`CallbackId`].
     next_callback_id: AtomicU64,
     /// Serialize tree mutation, selected-frontier publication and registration.
@@ -736,6 +739,7 @@ impl Instance {
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
+            scoped_changes: tokio::sync::watch::channel(()).0,
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
         });
@@ -931,6 +935,7 @@ impl Instance {
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
+            scoped_changes: tokio::sync::watch::channel(()).0,
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
         });
@@ -986,6 +991,7 @@ impl Instance {
                 snapshot_path: Mutex::new(None),
                 write_callbacks: Mutex::new(HashMap::new()),
                 global_write_callbacks: Mutex::new(Vec::new()),
+                scoped_changes: tokio::sync::watch::channel(()).0,
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
             }),
@@ -1018,6 +1024,7 @@ impl Instance {
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
+            scoped_changes: tokio::sync::watch::channel(()).0,
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
         });
@@ -1729,7 +1736,17 @@ impl Instance {
         }
         backend
             .update_verification_status(entry_id, VerificationStatus::Unverified)
-            .await
+            .await?;
+        self.publish_scoped_change();
+        Ok(())
+    }
+
+    pub(crate) fn scoped_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.inner.scoped_changes.subscribe()
+    }
+
+    pub(crate) fn publish_scoped_change(&self) {
+        self.inner.scoped_changes.send_replace(());
     }
 
     /// Publish retained selected frontiers under the tree lock, then release
@@ -1742,6 +1759,7 @@ impl Instance {
         source: WriteSource,
         run_hooks: bool,
     ) -> Result<()> {
+        self.publish_scoped_change();
         let entries = self
             .inner
             .write_callbacks
