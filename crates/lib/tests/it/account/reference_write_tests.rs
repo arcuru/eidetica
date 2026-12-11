@@ -144,14 +144,13 @@ async fn assert_authority_read_failure(
             "expected the authority-read cause, got {error:?}"
         );
     }
-    caller.check_reference_write(APP, ALIAS).await.unwrap();
 }
 
 async fn exercise_reference_writes(
     server: &Instance,
     client: &Instance,
     owner: &AccountSession,
-) -> AccountSession {
+) -> (AccountSession, AccountSession) {
     // On the wire, the owner login stays active on this very connection.
     // from_signer proves each caller's distinct key without replacing that login.
     let logged_in = client.login_account("owner", "").await.unwrap();
@@ -351,9 +350,10 @@ async fn exercise_reference_writes(
     let owner_signer = owner
         .acting_as(&owner.get_default_key().unwrap(), None)
         .unwrap();
-    AccountSession::from_signer(client, owner_signer)
+    let owner_caller = AccountSession::from_signer(client, owner_signer)
         .await
-        .unwrap()
+        .unwrap();
+    (owner_caller, caller)
 }
 
 #[tokio::test]
@@ -368,6 +368,7 @@ async fn test_account_reference_write_embedded() {
 #[cfg(all(unix, feature = "service"))]
 #[tokio::test]
 async fn test_account_reference_write_connected() {
+    use eidetica::auth::types::KeyStatus;
     use eidetica::service::ServiceServer;
     use std::os::unix::fs::PermissionsExt;
 
@@ -384,15 +385,36 @@ async fn test_account_reference_write_connected() {
     let client = Instance::connect(format!("unix://{}", path.display()))
         .await
         .unwrap();
-    let mut caller = exercise_reference_writes(&server, &client, &owner).await;
+    let (mut caller, mut revoked) = exercise_reference_writes(&server, &client, &owner).await;
 
-    assert_authority_read_failure(
-        &server,
-        &mut caller,
-        owner.account().database().root_id().clone(),
-        "[io::Io] I/O error: injected Verified frontier read failure",
-    )
-    .await;
+    // The retained signer no longer has even Read once wildcard Read is revoked.
+    let account = owner.account().database();
+    let tx = account.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_global_auth_key(AuthKey::new(None, Permission::Read, KeyStatus::Revoked))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let read_error = revoked.reference(APP, ALIAS).await.unwrap_err();
+    assert!(
+        matches!(&read_error, Error::Io(e) if e.to_string().contains("[auth::PermissionDenied]")),
+        "ordinary Read denial: {read_error:?}"
+    );
+
+    for session in [&mut revoked, &mut caller] {
+        assert_authority_read_failure(
+            &server,
+            session,
+            account.root_id().clone(),
+            "[io::Io] I/O error: could not read live target authority",
+        )
+        .await;
+    }
+    assert!(permission_denied(
+        &revoked.check_reference_write(APP, ALIAS).await.unwrap_err()
+    ));
+    caller.check_reference_write(APP, ALIAS).await.unwrap();
     client.remote_connection().unwrap().retire();
     assert_preallocation_failure(
         &server,
