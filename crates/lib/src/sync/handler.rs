@@ -28,7 +28,7 @@ use crate::{
     Database, Entry, Error, Instance, Result, Snapshot, WeakInstance,
     auth::{
         AuthSettings, Permission,
-        crypto::{PublicKey, create_challenge_response, generate_challenge},
+        crypto::{CHALLENGE_SIZE, PublicKey, create_challenge_response, generate_challenge},
     },
     database::fold_settings_entries,
     entry::ID,
@@ -56,6 +56,13 @@ pub trait SyncHandler: Send + std::marker::Sync {
     /// The appropriate response for the given request.
     async fn handle_request(&self, request: &SyncRequest, context: &RequestContext)
     -> SyncResponse;
+
+    /// Prove this Instance key on a transport's confidential channel. The
+    /// binding must be derived locally by the receiving transport, never taken
+    /// from a network request. Not all handlers represent an Instance.
+    fn prove_recipient(&self, _binding: &[u8; 32]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// How far a request's timestamp may sit from our clock, in either direction.
@@ -529,6 +536,14 @@ fn allows_incoming_route_updates(context: &RequestContext) -> bool {
 
 #[async_trait]
 impl SyncHandler for SyncHandlerImpl {
+    fn prove_recipient(&self, binding: &[u8; 32]) -> Option<Vec<u8>> {
+        let instance = self.instance().ok()?;
+        Some(crate::auth::crypto::sign_sync_recipient(
+            binding,
+            instance.signing_key().ok()?,
+        ))
+    }
+
     async fn handle_request(
         &self,
         request: &SyncRequest,
@@ -882,6 +897,11 @@ impl SyncHandlerImpl {
                 ));
             }
 
+            // A discovery handshake is not a general-purpose signing API.
+            if request.challenge.len() != CHALLENGE_SIZE {
+                return SyncResponse::Error("invalid handshake challenge length".into());
+            }
+
             // Get device signing key from backend
             let instance = match self.instance() {
                 Ok(i) => i,
@@ -1040,10 +1060,9 @@ impl SyncHandlerImpl {
     /// - If key found: Use highest available permission and approve immediately
     /// - If key not found: Reject with authentication error
     ///
-    /// ## 3. Anonymous Access
-    /// When no named-key request is made:
-    /// - Only allowed if the database has no auth configured or has a global wildcard permission
-    /// - Otherwise rejected with authentication required error
+    /// ## 3. Ordinary Cold Pull
+    /// With no key claim or grant request, use the same read gate as incremental
+    /// sync. Protected databases require a signed request from an authorized key.
     ///
     /// # Arguments
     /// * `tree_id` - The database/tree to bootstrap
@@ -1102,17 +1121,25 @@ impl SyncHandlerImpl {
             }
         };
 
-        // Check if database has authentication configured
-        let auth_configured = match self.check_if_database_has_auth(tree_id).await {
-            Ok(has_auth) => has_auth,
-            Err(e) => {
-                error!(tree_id = %tree_id, error = %e, "Failed to check if database has auth");
-                return SyncResponse::Error(format!("Failed to check database auth: {e}"));
+        let signed_pull = request.auth.is_some()
+            && requesting_key.is_none()
+            && requesting_key_name.is_none()
+            && requested_permission.is_none();
+        // Proof-only pulls use the exact served cut below, not the grant lifecycle.
+        let requires_named_approval = if signed_pull {
+            false
+        } else {
+            match self.check_if_database_has_auth(tree_id).await {
+                Ok(has_auth) => has_auth,
+                Err(e) => {
+                    error!(tree_id = %tree_id, error = %e, "Failed to check database auth");
+                    return SyncResponse::Error(format!("Failed to check database auth: {e}"));
+                }
             }
         };
 
         // If auth is configured but no credentials provided, reject the request
-        if auth_configured && requesting_key.is_none() {
+        if requires_named_approval && requesting_key.is_none() {
             warn!(
                 tree_id = %tree_id,
                 "Unauthenticated bootstrap request rejected - database requires authentication"
@@ -1244,7 +1271,7 @@ impl SyncHandlerImpl {
         // proved it holds a key with read access. Cases that fall through
         // without approval (no credentials, or a key with no key name) must not
         // be served just because they reached this point.
-        if auth_configured && !key_approved {
+        if requires_named_approval && !key_approved {
             warn!(
                 tree_id = %tree_id,
                 requesting_key = ?requesting_key,
@@ -1280,6 +1307,14 @@ impl SyncHandlerImpl {
                 .require_local_engine()?
                 .verified_snapshot(tree_id)
                 .await?;
+            if signed_pull {
+                let auth = Database::open(&instance, tree_id)
+                    .await?
+                    .auth_settings_at(&snapshot)
+                    .await?;
+                self.authorize_read(request, &snapshot, &auth).await?;
+                return super::history::verified_entries(&instance, tree_id, &snapshot).await;
+            }
             let entries = super::history::verified_entries(&instance, tree_id, &snapshot).await?;
             let auth = fold_settings_entries(&entries)?;
             if let (Some(key), Some(permission)) = (requesting_key, granted_permission) {

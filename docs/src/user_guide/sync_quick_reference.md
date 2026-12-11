@@ -314,11 +314,11 @@ println!("Welcome message: {}", store.get_string("welcome").await?);
 <!-- Code block ignored: Requires network connectivity to peer server -->
 
 ```rust,ignore
-// All changes automatically sync after bootstrap
+// On-commit sync queues changes for eligible peers.
 let txn = database.new_transaction().await?;
 let store = txn.get_store::<DocStore>("messages").await?;
 store.set("my_message", "Hello everyone!").await?;
-txn.commit().await?; // Automatically syncs to all connected peers
+txn.commit().await?;
 
 // Manually sync to get latest changes
 sync.sync_with_peer(&Address::http("peer.example.com:8080"), Some(&tree_id)).await?;

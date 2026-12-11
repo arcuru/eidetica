@@ -183,6 +183,30 @@ impl Sync {
         .await
     }
 
+    /// Request explicit Read membership for this instance's device key on the
+    /// database named by a trusted ticket (typically an Identity).
+    ///
+    /// Uses ordinary bootstrap approval. [`SyncError::BootstrapPending`] means
+    /// an Admin on that database must decide; retry with the same ticket after
+    /// approval. `Ok(())` means the returned history verified locally and
+    /// contains an active direct grant for the device. This does not select an
+    /// Account signer, grant access on a delegating database, or share a replica.
+    /// The label is for the approver to display, not proof of the device's owner.
+    pub async fn request_device_membership(
+        &self,
+        ticket: &DatabaseTicket,
+        label: &str,
+    ) -> Result<()> {
+        self.request_membership_with_ticket(
+            ticket,
+            self.instance()?.signing_key()?,
+            label,
+            Permission::Read,
+            None,
+        )
+        .await
+    }
+
     /// Request an explicit key membership grant through the ordinary bootstrap lifecycle.
     /// Public/global or delegated access does not substitute for that direct grant.
     /// Uses a distinct request identity and a proof bound to membership intent.
@@ -539,10 +563,13 @@ impl Sync {
                 let delta: Doc = serde_json::from_slice(entry.data(SETTINGS)?)?;
                 if delta.get(&key_path).is_some()
                     || delta.is_tombstone(&key_path)
-                    || delta.get("auth.global").is_some()
-                    || delta.is_tombstone("auth.global")
-                    || delta.get("auth.delegations").is_some()
-                    || delta.is_tombstone("auth.delegations")
+                    // These routes can satisfy ordinary access, but have never
+                    // satisfied a request for explicit membership.
+                    || (!request.require_direct_key
+                        && (delta.get("auth.global").is_some()
+                            || delta.is_tombstone("auth.global")
+                            || delta.get("auth.delegations").is_some()
+                            || delta.is_tombstone("auth.delegations")))
                 {
                     seen_authority = true;
                     break;

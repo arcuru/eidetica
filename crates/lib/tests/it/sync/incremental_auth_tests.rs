@@ -1255,3 +1255,60 @@ async fn ordinary_historical_pull_bootstraps_then_retries_without_expanding() {
     }
     server_sync.stop_server().await.unwrap();
 }
+
+/// An authorized pull can succeed even when sending local entries back would
+/// disclose them to a device that is no longer a reader at the sender's cut.
+#[tokio::test]
+async fn protected_reverse_sync_requires_recipient_read() -> eidetica::Result<()> {
+    use eidetica::{
+        Database,
+        crdt::Doc,
+        sync::{Address, transports::iroh::IrohTransport},
+    };
+
+    let (first, sender) = helpers::setup().await;
+    let (second, receiver) = helpers::setup().await;
+    for sync in [&sender, &receiver] {
+        sync.register_transport("iroh", IrohTransport::builder().loopback_for_tests(0))
+            .await?;
+        sync.accept_connections().await?;
+    }
+    for (sync, other, expected) in [
+        (&sender, &receiver, second.id()),
+        (&receiver, &sender, first.id()),
+    ] {
+        let address = Address::iroh(&other.get_server_address().await?);
+        assert_eq!(sync.connect_to_peer(&address).await?, expected);
+        sync.add_peer_address(&expected, address).await?;
+    }
+    let db = Database::create(&first, first.signing_key()?.clone(), Doc::new()).await?;
+    let tree = db.root_id();
+    let tx = db.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&second.id(), AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    helpers::enable_sync_for_instance_database(&sender, tree).await?;
+    receiver.sync_tree_with_peer(&first.id(), tree).await?;
+    helpers::enable_sync_for_instance_database(&receiver, tree).await?;
+
+    write_secret(&db).await;
+    let sent = db.snapshot().await?;
+    sender.sync_tree_with_peer(&second.id(), tree).await?;
+    let replica = Database::open(&second, tree).await?;
+    assert_eq!(
+        replica.snapshot().await?,
+        sent,
+        "positive control: reverse send completed"
+    );
+
+    let tx = db.new_transaction().await?;
+    tx.get_settings()?.revoke_auth_key(&second.id()).await?;
+    tx.commit().await?;
+    write_secret(&db).await;
+    let after = db.snapshot().await?;
+    sender.sync_tree_with_peer(&second.id(), tree).await?;
+    assert_eq!(replica.snapshot().await?, sent);
+    assert!(!second.has_entry(&after[0]).await);
+    Ok(())
+}
