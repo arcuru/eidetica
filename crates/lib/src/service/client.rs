@@ -33,6 +33,7 @@ use crate::auth::types::SigKey;
 use crate::backend::{
     InstanceMetadata, RecordMutations, RecordPage, RecordRange, StoreStateRequest,
 };
+use crate::database::VerifiedStoreTip;
 use crate::entry::{Entry, ID};
 use crate::instance::{CallbackId, WeakInstance};
 use crate::service::error::service_error_to_eidetica_error;
@@ -1218,6 +1219,25 @@ impl RemoteConnection {
             ServiceResponse::Ids(ids) => Ok(Some(ids)),
             ServiceResponse::Ok => Ok(None),
             other => Err(unexpected_response("Ids or Ok", &other)),
+        }
+    }
+
+    pub(crate) async fn try_verified_store_tips(
+        &self,
+        root_id: ID,
+        identity: SigKey,
+        store: String,
+    ) -> crate::Result<Option<Vec<VerifiedStoreTip>>> {
+        let resp = self
+            .db_request(
+                root_id,
+                identity,
+                DatabaseOp::TryVerifiedStoreTips { store },
+            )
+            .await?;
+        match resp {
+            ServiceResponse::VerifiedStoreTips(tips) => Ok(tips),
+            other => Err(unexpected_response("VerifiedStoreTips", &other)),
         }
     }
 

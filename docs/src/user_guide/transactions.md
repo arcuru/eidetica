@@ -30,9 +30,40 @@ A daemon client signs with its own clock, and sync preserves the original timest
 The value is advisory: it is not event or receipt time, clocks may disagree or go backwards, and it does not determine Entry height, merge order, or authorization.
 Peers can see the timestamp even when Store data is encrypted.
 
-For a view scoped to one Store, use `Database::try_verified_store_snapshot()` and read only the returned tips with `Database::get_entry()`.
-This uses the existing tip indexes instead of scanning the Store's history. It can return `None` if the index cannot provide verified tips, such as when verification is behind; do not fall back to a history scan just to display a time.
-Each tip read still loads a whole Entry. A tip can participate in the Store without changing its data, and clock skew means tip timestamps need not include the largest timestamp in the history.
+### Observe one Store's current verified tips
+
+For a tracked database, `AccountSession::try_verified_store_tips` uses the same key and identity mapping as `open_database` without opening the target.
+It works with an embedded or [service](service.md) session.
+
+```rust
+# async fn observe(account: &eidetica::AccountSession, root: &eidetica::ID) -> eidetica::Result<()> {
+if let Some(tips) = account.try_verified_store_tips(root, "content").await? {
+    for tip in tips {
+        if tip.has_delta {
+            // The time can still be unknown. Never substitute the current time.
+            println!("{}: {:?}", tip.id, tip.committed_at_ms);
+        }
+    }
+}
+# Ok(())
+# }
+```
+
+To select the signer and identity explicitly, use `AccountSigner::try_verified_store_tips` with an embedded instance or an authenticated service connection.
+Neither tracking nor binding a signer grants access on its own.
+
+The engine checks current Read, including current delegated grants, and uses its indexed verified frontier.
+It does not scan application Store history or run opportunistic verification.
+It reads whole Entries for the selected tips and a bounded amount of authority evidence (up to 64 `_settings` Entries per tree plus delegated floor Entries).
+At most 64 tips are returned, and the service sends only IDs, advisory times, and delta-presence flags, not Entry bodies.
+
+`None` means no complete observation, for example when the Store is absent, verification is unsettled, or a limit is exceeded.
+It is not proof that the Store is empty. Do not fall back to raw or historical reads just to display a time.
+A tip can participate in a Store without carrying a delta, for example a data-less merge.
+Even data-bearing tips need not contain the newest author-clock timestamp in the history.
+
+`Database::try_verified_store_snapshot` and `Database::get_entry` remain available for general reads.
+Their ordinary authorization and verification behavior is unchanged; composing them is not the same as the bounded observation above.
 
 ## Why Transactions?
 

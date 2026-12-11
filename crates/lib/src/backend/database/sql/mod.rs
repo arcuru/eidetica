@@ -1388,12 +1388,12 @@ impl BackendImpl for SqlxBackend {
             .map(Snapshot::new)
     }
 
-    async fn try_verified_store_snapshot(
+    async fn try_verified_store_boundary(
         &self,
         tree: &ID,
         store: &str,
-    ) -> Result<Option<Snapshot>> {
-        traversal::try_verified_store_snapshot(self, tree, store).await
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        traversal::try_verified_store_boundary(self, tree, store).await
     }
 
     async fn store_snapshot_at(
