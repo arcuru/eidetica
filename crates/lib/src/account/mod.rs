@@ -24,7 +24,7 @@
 //!
 //! # Key Management
 //!
-//! Keys are Ed25519 keypairs. The root key is encrypted at rest using the account's password
+//! Default keys are Ed25519. The root key is encrypted at rest using the account's password
 //! (Argon2id key derivation + AES-256-GCM). Decryption failure IS password verification —
 //! no separate password hash is stored. Each key can authenticate with multiple databases
 //! via SigKey mappings, which are auto-discovered when tracking a database.

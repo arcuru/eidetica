@@ -626,7 +626,7 @@ Example output (IDs and key vary each run):
 }
 ```
 
-The first step names Team and the second names Members. Every `tree` and element of `tips` is an Entry ID; `hint.pubkey` is the signer's Ed25519 public key.
+The first step names Team and the second names Members. Every `tree` and element of `tips` is an Entry ID; `hint.pubkey` is the signer's concrete public key (Ed25519 in this example).
 This JSON is the Entry's `sig.key`, not the settings Doc or the full Entry, which is stored as DAG-CBOR.
 
 ### Common Delegation Patterns
