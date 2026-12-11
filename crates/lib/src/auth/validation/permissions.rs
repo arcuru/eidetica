@@ -40,11 +40,27 @@ pub async fn resolve_identity_permission(
     auth_settings: &AuthSettings,
     instance: Option<&crate::Instance>,
 ) -> Result<Permission> {
+    resolve_live_permission(pubkey, identity, auth_settings, instance, LiveMode::Live).await
+}
+
+pub(crate) enum LiveMode {
+    Live,
+    /// Report delegated storage I/O separately from an invalid identity.
+    WriteCheck,
+}
+
+pub(crate) async fn resolve_live_permission(
+    pubkey: &PublicKey,
+    identity: &SigKey,
+    auth_settings: &AuthSettings,
+    instance: Option<&crate::Instance>,
+    mode: LiveMode,
+) -> Result<Permission> {
     resolve_permission(
         pubkey,
         identity,
         auth_settings,
-        Authority::Current(instance),
+        Authority::Current(instance, mode),
     )
     .await
 }
@@ -76,7 +92,7 @@ pub(crate) async fn resolve_indexed_identity_permission(
 }
 
 pub(crate) enum Authority<'a, 'b> {
-    Current(Option<&'a crate::Instance>),
+    Current(Option<&'a crate::Instance>, LiveMode),
     Committed(&'a crate::Instance),
     Indexed(&'a mut IndexedAuthority<'b>),
     #[cfg(all(unix, feature = "service-read-v1"))]
@@ -157,7 +173,7 @@ pub(crate) async fn resolve_permission(
                     .resolve_committed_delegation_path(path, hint, auth_settings, instance)
                     .await
                     .map_err(legacy_error)?,
-                Authority::Current(instance) => resolver
+                Authority::Current(instance, mode) => resolver
                     .resolve_live_delegation_path(
                         path,
                         hint,
@@ -167,7 +183,14 @@ pub(crate) async fn resolve_permission(
                         })?,
                     )
                     .await
-                    .map_err(legacy_error)?,
+                    .map_err(|error| {
+                        // Missing history and invalid proofs keep the legacy mapping.
+                        if matches!(mode, LiveMode::WriteCheck) && error.is_io_error() {
+                            error
+                        } else {
+                            legacy_error(error).into()
+                        }
+                    })?,
                 Authority::Indexed(indexed) => {
                     resolver
                         .resolve_indexed_delegation_path(path, hint, auth_settings, indexed)

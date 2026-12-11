@@ -335,11 +335,16 @@ async fn exercise_reference_writes(
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    let revoked_denial = if client.backend().local_engine().is_some() {
+        |error: &Error| matches!(error, Error::Auth(_))
+    } else {
+        permission_denied
+    };
     assert_preallocation_failure(
         server,
         owner,
         &mut delegated,
-        |error| matches!(error, Error::Auth(_)),
+        revoked_denial,
         "revoked delegation",
     )
     .await;
