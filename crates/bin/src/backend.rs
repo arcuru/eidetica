@@ -118,7 +118,7 @@ pub fn separate_cache(
 /// Retention for a primary whose Derived state moved to a separate cache:
 /// nothing is retained, and startup reclaims Derived state left by an earlier
 /// configuration.
-const PRIMARY_WITHOUT_CACHE: DerivedCachePolicy = DerivedCachePolicy {
+pub(crate) const PRIMARY_WITHOUT_CACHE: DerivedCachePolicy = DerivedCachePolicy {
     max_namespaces: 0,
     max_bytes: 0,
 };
@@ -268,7 +268,6 @@ async fn cache_dir(config: &BackendConfig) -> Result<PathBuf, Box<dyn std::error
     Ok(cache_dir)
 }
 
-/// Shared by ordinary opens and offline maintenance after its existing-file check.
 /// With a separate cache engine, the primary's own cache stays in memory and
 /// retains nothing.
 pub async fn open_sqlite(

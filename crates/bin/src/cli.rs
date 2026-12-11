@@ -49,6 +49,8 @@ pub enum Commands {
     /// Show instance information (device ID, user count, database count)
     Info(InfoArgs),
     /// Checkpoint a stopped SQLite instance's history WAL, optionally compacting the file
+    ///
+    /// Cache options are accepted for compatibility but ignored.
     Maintain(MaintainArgs),
     /// Database management commands
     Db {

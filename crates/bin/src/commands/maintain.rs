@@ -1,5 +1,8 @@
 //! Offline SQLite history maintenance.
 
+use eidetica::backend::database::SqlxBackend;
+
+use crate::backend::PRIMARY_WITHOUT_CACHE;
 use crate::cli::{Backend, MaintainArgs};
 use crate::output::OutputFormat;
 
@@ -20,7 +23,8 @@ pub async fn run(
         return Err(format!("SQLite database file does not exist: {}", path.display()).into());
     }
 
-    let mut backend = crate::backend::open_sqlite(config, &path).await?;
+    let mut backend =
+        SqlxBackend::open_sqlite_with_memory_cache(&path, PRIMARY_WITHOUT_CACHE).await?;
     let report = backend.maintain_sqlite_offline(args.vacuum).await?;
     match format {
         OutputFormat::Human => {
