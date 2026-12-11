@@ -1998,8 +1998,8 @@ enum TreeGate {
 /// a follow-up.
 ///
 /// `RequireExisting` and `CheckWrite` deny an absent target. `CheckWrite`
-/// additionally preserves errors reading authority, since callers must
-/// distinguish an unavailable check from an actual refusal.
+/// additionally reports authority read failures as opaque I/O errors, since
+/// callers must distinguish an unavailable check from an actual refusal.
 ///
 /// Identity resolution failures (key not in auth_settings, mismatched hint)
 /// and insufficient permission share the same opaque denial.
@@ -2030,9 +2030,21 @@ async fn gate_tree_permission(
             reason: format!("tree {tree_id}: pubkey {pubkey} not permitted for {role}"),
         }))
     };
+    let target_unavailable = |error| {
+        // These reads precede authorization, so only the daemon gets the cause.
+        tracing::debug!(%tree_id, %error, "Could not read live target authority");
+        crate::Error::from(std::io::Error::other(
+            "could not read live target authority",
+        ))
+    };
 
     let exists = match gate {
-        TreeGate::CheckWrite => !instance.backend().snapshot(tree_id).await?.is_empty(),
+        TreeGate::CheckWrite => !instance
+            .backend()
+            .snapshot(tree_id)
+            .await
+            .map_err(target_unavailable)?
+            .is_empty(),
         _ => instance.has_database(tree_id).await,
     };
     if !exists {
@@ -2043,10 +2055,18 @@ async fn gate_tree_permission(
         };
     }
 
-    let database = Database::open(instance, tree_id).await?;
-    let auth_settings = match database.live_auth_settings().await {
-        Err(_) if !matches!(gate, TreeGate::CheckWrite) => return Err(denied()),
+    let database = match Database::open(instance, tree_id).await {
+        Err(error) if matches!(gate, TreeGate::CheckWrite) => {
+            return Err(target_unavailable(error));
+        }
         result => result?,
+    };
+    let auth_settings = match database.live_auth_settings().await {
+        Ok(settings) => settings,
+        Err(error) if matches!(gate, TreeGate::CheckWrite) => {
+            return Err(target_unavailable(error));
+        }
+        Err(_) => return Err(denied()),
     };
 
     let mode = if matches!(gate, TreeGate::CheckWrite) {
