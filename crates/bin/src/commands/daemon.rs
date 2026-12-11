@@ -542,6 +542,8 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_drain_timeout_keeps_admission_closed() {
+        use eidetica::sync::protocol::{SyncRequest, SyncResponse};
+
         let (instance, _) = Instance::create_backend(
             Box::new(eidetica::backend::database::InMemory::new()),
             NewAccount::passwordless("admin"),
@@ -590,6 +592,30 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             let http = reqwest::Client::new();
+            let assert_login_closed = async || {
+                let response = http
+                    .post(format!("{url}/login"))
+                    .header("Origin", &url)
+                    .form(&[("username", "admin")])
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "a drain timeout must not reopen dashboard admission"
+                );
+            };
+            let sync_response = async || {
+                let response = http
+                    .post(format!("{url}/api/v0"))
+                    .json(&SyncRequest::SendEntries(Vec::new()))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                response
+            };
             let browser = {
                 let http = http.clone();
                 let url = url.clone();
@@ -603,56 +629,15 @@ mod tests {
                     .is_err(),
                 "dashboard admission must cover the handler's lifetime"
             );
-            assert_eq!(
-                http.post(format!("{url}/login"))
-                    .header("Origin", &url)
-                    .form(&[("username", "admin")])
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::SERVICE_UNAVAILABLE,
-                "a drain timeout must not reopen dashboard admission"
-            );
-            let response = http
-                .post(format!("{url}/api/v0"))
-                .json(&eidetica::sync::protocol::SyncRequest::SendEntries(
-                    Vec::new(),
-                ))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
+            assert_login_closed().await;
             assert!(matches!(
-                response
-                    .json::<eidetica::sync::protocol::SyncResponse>()
-                    .await
-                    .unwrap(),
-                eidetica::sync::protocol::SyncResponse::Ack
+                sync_response().await.json::<SyncResponse>().await.unwrap(),
+                SyncResponse::Ack
             ));
             release.add_permits(1);
             assert_eq!(browser.await.unwrap().status(), StatusCode::OK);
-            assert_eq!(
-                http.post(format!("{url}/login"))
-                    .header("Origin", &url)
-                    .form(&[("username", "admin")])
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::SERVICE_UNAVAILABLE
-            );
-            assert_eq!(
-                http.post(format!("{url}/api/v0"))
-                    .json(&eidetica::sync::protocol::SyncRequest::SendEntries(
-                        Vec::new()
-                    ))
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::OK
-            );
+            assert_login_closed().await;
+            sync_response().await;
             shutdown.send(()).unwrap();
             task.await.unwrap();
         })
