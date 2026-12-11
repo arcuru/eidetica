@@ -6,7 +6,7 @@
 
 `Database::create_with_init` stages `_settings` and `_root` before running the initializer. These two names and `_index` bypass auto-registration; the registry does not register itself. Opening a user Store through `Transaction::get_store` can register it during the initializer or in a later transaction. A settings-only rename needs no registration.
 
-`get_store` initializes the named Store's parents at the transaction's main snapshot, then reads its registration:
+`get_store` initializes the named Store's parents at the transaction's main snapshot, then reads its registration. For an ordinary Store:
 
 - **Missing named key in `_index`:** call `Store::register`. The default awaits `Store::load` and stages the type ID and default configuration `Doc` through `Store::set_config` and `Registry::set_entry`.
 - **Existing registration:** check `Registered::supports_type_id` and load the Store only if compatible. Reading a type ID does not migrate data.
@@ -53,3 +53,11 @@ assert_eq!(write.subtree_parents("notes")?, vec![registration]);
 The registration delta and the Store node are persisted in **one signed Entry**. The current registration and the Store's current tips are derived at a snapshot. Main parents record what the writer observed; ordinary Store parents select what it consumed. A Store branch can therefore omit an observed registration-bearing Entry from its own parent chain. The coupling above is an authoring rule, not a promise that a single Store chain contains all registry metadata.
 
 Sync transfers whole Entries. Verification covers the Entry, not just the `_index` payload: promotion requires complete causal ancestry and the corresponding historical authority evidence. A type ID or a matching content hash is not that evidence. See [Store-parent frontiers](verification.md#store-parent-frontiers) for the implemented checks and [selective sync](synchronization.md#selective-sync-design-direction) for the proposed, not shipped, Store-only use case.
+
+## The Type of a contribution
+
+The merged `_index` row answers what a Store is registered as at one snapshot. It does not say which Type an earlier contribution was written under.
+That Type comes from the contributing Entry's own verified main ancestry, including its own `_index` delta. A config or settings edit alone does not declare a Type. A removed or replaced row does not inherit its old Type, and concurrent declarations that disagree give no unique Type.
+Core compares only the `type` string; the config belongs to the Type.
+
+[`StructuredStore`](../user_guide/structured_stores.md) uses a literal `_index` key for the full Store name, including any dots, and checks the historical Type for reads and commits. `Transaction::inspect_contribution` reports that Type without decoding the value. Legacy Store registration and Entry verification are unchanged.
