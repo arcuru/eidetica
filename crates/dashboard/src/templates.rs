@@ -4,7 +4,7 @@
 
 use eidetica::{
     Database, Error,
-    account::{AccountSession, SyncSettings, TrackedDatabase},
+    account::{AccountSession, SyncSettings},
     store::StoreError,
     sync::BootstrapRequest,
 };
@@ -131,10 +131,6 @@ pub(crate) const COMMON_STYLES: &str = r#"
 "#;
 
 /// Render the login page
-pub fn login_page(error: Option<&str>) -> String {
-    login_form(error, None)
-}
-
 pub fn login_form(error: Option<&str>, token: Option<&str>) -> String {
     let token = form_token(token);
     let error_html = error.map_or(String::new(), |e| {
@@ -212,14 +208,6 @@ pub fn register_page() -> String {
 ///
 /// `list_error` is `Some` when the tracked-database list itself could not be
 /// read; it must not be rendered as an empty list.
-pub fn dashboard_page(
-    user: &AccountSession,
-    databases: Vec<DatabaseInfo>,
-    list_error: Option<&str>,
-) -> String {
-    dashboard_view(user, databases, list_error, None)
-}
-
 pub fn dashboard_view(
     user: &AccountSession,
     databases: Vec<DatabaseInfo>,
@@ -227,11 +215,6 @@ pub fn dashboard_view(
     generation: Option<&str>,
 ) -> String {
     let token = form_token(generation);
-    let count_heading = if generation.is_some() {
-        "Verified tips"
-    } else {
-        "Entries"
-    };
     let keys_html = match (user.list_keys(), user.get_default_key()) {
         (Ok(keys), Ok(default_key)) => {
             let rows: String = keys
@@ -316,7 +299,7 @@ pub fn dashboard_view(
             <tr>
                 <th>Database ID</th>
                 <th>Name</th>
-                <th>{count_heading}</th>
+                <th>Verified tips</th>
                 <th>Your Sync Preference</th>
                 <th>Actions</th>
             </tr>
@@ -417,20 +400,11 @@ pub fn dashboard_view(
 }
 
 /// Render only the requests the handler has authorized this session to inspect.
-pub fn access_requests_page(requests: &[(String, BootstrapRequest)]) -> String {
-    access_requests_view(requests, None)
-}
-
 pub fn access_requests_view(
     requests: &[(String, BootstrapRequest)],
     generation: Option<&str>,
 ) -> String {
     let token = form_token(generation);
-    let approve = if generation.is_some() {
-        "Grant requested access and approve"
-    } else {
-        "Approve exact request"
-    };
     let mut rows = String::new();
     for (id, request) in requests {
         rows.push_str(&format!(
@@ -448,7 +422,7 @@ pub fn access_requests_view(
                 <form method="POST" action="/dashboard/requests/decide">{token}
                     <input type="hidden" name="database_id" value="{database}">
                     <input type="hidden" name="request_id" value="{id}">
-                    <button type="submit" name="decision" value="approve">{approve}</button>
+                    <button type="submit" name="decision" value="approve">Grant requested access and approve</button>
                     <button type="submit" name="decision" value="reject">Reject request</button>
                 </form>
             </section>"#,
@@ -517,32 +491,15 @@ pub fn access_result_view(
 ///
 /// `entries` distinguishes an empty database (`Ok(vec![])`) from a failed
 /// entry read (`Err`), which must not render as an empty list.
-pub fn database_detail_page(
-    _user: &AccountSession,
-    db_info: DatabaseInfo,
-    entries: Result<Vec<String>, String>,
-) -> String {
-    database_detail_view(db_info, entries, None)
-}
-
 pub fn database_detail_view(
     db_info: DatabaseInfo,
     entries: Result<Vec<String>, String>,
     token: Option<&str>,
 ) -> String {
-    let count_heading = if token.is_some() {
-        "Verified tips on this daemon"
-    } else {
-        "Entry Count"
-    };
-    let (entries_heading, empty, noun) = if token.is_some() {
-        ("Verified frontier", "No verified tips available.", "tips")
-    } else {
-        ("Entries", "No entries in this database yet.", "entries")
-    };
     let entries_html = match entries {
         Ok(entries) if entries.is_empty() => {
-            format!(r#"<p style="color: #666; font-style: italic;">{empty}</p>"#)
+            r#"<p style="color: #666; font-style: italic;">No verified tips available.</p>"#
+                .to_owned()
         }
         Ok(entries) => {
             let entry_rows: String = entries
@@ -556,18 +513,14 @@ pub fn database_detail_view(
                 })
                 .collect();
 
-            let total = if token.is_some() {
-                db_info
-                    .entry_count
-                    .as_ref()
-                    .copied()
-                    .unwrap_or(entries.len())
-            } else {
-                entries.len()
-            };
+            let total = db_info
+                .entry_count
+                .as_ref()
+                .copied()
+                .unwrap_or(entries.len());
             let more_msg = if total > 100 {
                 format!(
-                    "<p style=\"color: #666;\">Showing first 100 of {} {noun}</p>",
+                    "<p style=\"color: #666;\">Showing first 100 of {} tips</p>",
                     total
                 )
             } else {
@@ -584,7 +537,7 @@ pub fn database_detail_view(
         }
         Err(e) => {
             format!(
-                r#"<div class="error">Failed to read {noun}: {}</div>
+                r#"<div class="error">Failed to read tips: {}</div>
         <p style="color: #666; font-style: italic;">This is a read failure, not an empty database.</p>"#,
                 html_escape(&e)
             )
@@ -625,7 +578,7 @@ pub fn database_detail_view(
             <span class="value code">{}</span>
         </div>
         <div class="info-row">
-            <span class="label">{count_heading}:</span>
+            <span class="label">Verified tips on this daemon:</span>
             <span class="value">{}</span>
         </div>
         <div class="info-row">
@@ -643,7 +596,7 @@ pub fn database_detail_view(
 
         {}
 
-        <h2>{entries_heading}</h2>
+        <h2>Verified frontier</h2>
         {}
     </div>
 </body>
@@ -755,33 +708,6 @@ pub async fn database_name(database: &Database) -> Result<String, String> {
 }
 
 impl DatabaseInfo {
-    /// Create DatabaseInfo from a tracked database and an open attempt.
-    ///
-    /// `db` is `Ok` when the database opened; `Err` carries the open failure
-    /// so the row reports it instead of degrading to placeholder values.
-    pub async fn from_tracked(tracked: &TrackedDatabase, db: Result<&Database, &str>) -> Self {
-        let (name, entry_count) = match db {
-            Ok(d) => {
-                let name = database_name(d).await;
-                let entry_count = d
-                    .get_all_entries()
-                    .await
-                    .map(|entries| entries.len())
-                    .map_err(|e| e.to_string());
-                (name, entry_count)
-            }
-            Err(open_error) => (Err(open_error.to_string()), Err(open_error.to_string())),
-        };
-
-        Self {
-            root_id: tracked.database_id.to_string(),
-            name,
-            entry_count,
-            sync_settings: tracked.sync_settings.clone(),
-            key_id: tracked.key_id.to_string(),
-        }
-    }
-
     fn name_cell(&self) -> String {
         match &self.name {
             Ok(name) => html_escape(name),
@@ -876,13 +802,21 @@ mod tests {
             peer_address: Address::http("127.0.0.1:0"),
             metadata: None,
         };
-        let page = access_requests_page(&[("\" onmouseover=\"alert(1)".to_string(), request)]);
+        let page = access_requests_view(
+            &[("\" onmouseover=\"alert(1)".to_string(), request)],
+            Some("generation"),
+        );
         assert!(page.contains("&lt;script&gt;not a verified name&lt;/script&gt;"));
         assert!(page.contains("&lt;untrusted&gt;"));
         assert!(page.contains("&quot; onmouseover=&quot;alert(1)"));
         assert!(page.contains("Admin(42)"));
         assert!(!page.contains("<script>"));
-        let result = access_result_page("<title>", "<error>", Some(("\"ticket", "\"read")));
+        let result = access_result_view(
+            "<title>",
+            "<error>",
+            Some(("\"ticket", "\"read")),
+            Some("generation"),
+        );
         for escaped in [
             "&lt;title&gt;",
             "&lt;error&gt;",

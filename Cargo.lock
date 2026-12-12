@@ -1338,7 +1338,6 @@ name = "eidetica-bin"
 version = "0.2.0"
 dependencies = [
  "axum",
- "base64ct",
  "clap",
  "eidetica",
  "reqwest 0.12.28",
@@ -1347,12 +1346,9 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tower-cookies",
  "tracing",
  "tracing-subscriber",
  "url",
- "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -1368,6 +1364,24 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "eidetica-dashboard"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "clap",
+ "eidetica",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower-cookies",
+ "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -61,8 +61,7 @@ The daemon prints its socket path on startup and runs until interrupted (SIGINT/
 ### Standalone web dashboard
 
 Run `eidetica-dashboard` as a client of a regular headless daemon. Start the
-daemon as usual, without `--dashboard`, and pass its printed socket path to
-the GUI:
+daemon as usual and pass its printed socket path to the dashboard:
 
 ```bash
 eidetica-dashboard --socket "$XDG_RUNTIME_DIR/eidetica/service.sock"
@@ -77,12 +76,17 @@ directory you trust. It neither opens the database files nor starts a sync
 listener. You can stop or restart it without stopping the daemon.
 
 Open `http://127.0.0.1:5942` in a browser. The standalone GUI only binds to
-loopback (`--host` and `--port` select the local address); it is not intended
-for remote publication or a reverse proxy. Use passwords for accounts on a
-host shared with other users. Each browser login holds its own unlocked
-keys and daemon connection in the GUI process. The daemon sees proofs and
-signed operations, not the browser password or unlocked keys. A disabled
-local login cannot sign in. Sessions are capped at 32, including sign-ins in
+a numeric loopback address (`--host` and `--port` select the local address).
+It accepts only the bound address and port or `localhost:<port>` in the
+HTTP `Host` header, and requires a matching browser `Origin` for form writes.
+This is not a general-purpose reverse-proxy setup: a proxy forwarding a
+public hostname will be rejected, and rewriting `Host` alone will leave
+form submissions with a mismatched `Origin`. Do not bypass these checks.
+Use passwords for accounts on a host shared with other users: a local user
+who can reach the dashboard can sign in to a passwordless account. Each browser
+login holds its own unlocked keys and daemon connection in the dashboard process.
+The daemon sees proofs and signed operations, not the browser password or
+unlocked keys. A disabled local login cannot sign in. Sessions are capped at 32, including sign-ins in
 progress, and expire after 15 minutes of inactivity. Logout, expiry and
 disconnect end that browser session. Sign in again after a restart; if a
 write was interrupted, inspect its outcome before retrying.
@@ -97,23 +101,39 @@ If a new grant is needed, writing it and recording the decision are separate
 steps. Approval does not replace an existing grant. If the decision is
 unconfirmed, check both the target's Auth and the queue before trying again.
 
-### Combined web dashboard
+### Migrating from the embedded dashboard
 
-`eidetica daemon --dashboard` also hosts the existing login/dashboard, health,
-and stats pages. It listens on exactly the address set by `--dashboard-host`
-and `--dashboard-port` (default **127.0.0.1:5942**). The default daemon remains
-socket-only for local clients. Both listeners and the sync transports use the **same
-Instance/backend**, whether SQLite, PostgreSQL, or in-memory; no separate
-`serve` process is needed. The dashboard does not expose the trusted Unix
-service RPC. It exposes `/api/v0` only when HTTP peer sync is explicitly
-configured to share its bind (see below). If either local listener stops unexpectedly, the daemon stops both, flushes
-sync, and exits with an error. Shutdown removes its socket.
+Remove `--dashboard`, `--dashboard-host` and `--dashboard-port` from the
+`eidetica daemon` command. The corresponding `EIDETICA_DASHBOARD`,
+`EIDETICA_DASHBOARD_HOST` and `EIDETICA_DASHBOARD_PORT` variables no longer
+have any effect. Start `eidetica-dashboard --socket <path>` separately, using
+its `--host` and `--port` options in place of the old bind settings. A legacy
+public or wildcard dashboard bind (such as `0.0.0.0` or `::`) cannot be
+carried over. Sign in again after the cutover: old browser sessions do not
+carry over. Use the dashboard's `/health` to check its socket connection;
+the daemon has no HTTP health endpoint, even with inbound peer sync enabled.
+If you previously shared a dashboard and HTTP sync port, move one of them to
+a different port and update the affected clients.
 
-The dashboard speaks plain HTTP. For remote access, terminate HTTPS at a
-reverse proxy (for example, Traefik) and forward to the dashboard's bind
-address, preserving the browser's `Host` and `Origin` headers. Who can reach
-the HTTP listener directly is up to the bind address and firewall; with a
-proxy on the same host, bind to loopback and leave the port closed.
+`eidetica serve` (also the default for bare `eidetica`) keeps `GET /health`
+and peer sync over HTTP (`POST /api/v0`) and Iroh, but no longer has login or
+other browser pages. Switching from `serve` to `daemon` plus the dashboard
+does not carry over the HTTP peer-sync listener automatically. Set
+`--http-sync-bind` (or `httpSyncBind` in the modules) explicitly to keep inbound
+HTTP sync. Do not run `serve` and `daemon` against the same storage to try to
+combine their listeners.
+
+### NixOS and Home Manager
+
+Both modules still default to `serve`. Set `services.eidetica.daemon = true;`
+for the socket daemon and `services.eidetica.dashboard = true;` for the
+companion unit (`eidetica-dashboard.service`). Its host and port are taken
+from `services.eidetica.host` and `.port`. Dashboard mode rejects non-loopback
+hosts at evaluation. Stopping the dashboard or failing to bind its port does
+not stop the daemon. NixOS `openFirewall` opens the `serve` port in serve mode
+or the configured `httpSyncBind` port in daemon mode, never the companion
+port. Home Manager leaves firewall management to the operator.
+For example, on NixOS:
 
 ```nix
 services.eidetica = {
@@ -126,33 +146,13 @@ services.eidetica = {
 };
 ```
 
-Browser sessions persist in daemon memory until logout or restart; cookies are
-HttpOnly, SameSite=Strict and host-only, and Secure when the browser origin is
-HTTPS. Unlike socket-only mode, dashboard logins decrypt signing keys inside
-the daemon's web session memory; do not enable the dashboard if the daemon
-must never hold plaintext keys. Every web form POST requires an `Origin` that
-matches the request's `Host`; requests without one are rejected.
-
-Socket clients unlock locally instead. The daemon returns the named login's
-initial encrypted credential before checking the client's proof of possession.
-Only grant socket and backend access to trusted processes, even when each app
-has its own login. See the [service security model](../internal/service.md#security-model).
-
-A passwordless account uses the ordinary encrypted bundle with an empty-string password; this provides no meaningful confidentiality against a bundle holder. It can be logged into by **anyone who can reach the
-dashboard**: other local users, other hosts if the bind allows it, and web
-pages open in a local browser through DNS rebinding. Use passwords for any
-account a dashboard can reach. The separately launched `serve` command remains
-available for legacy HTTP sync and web deployments.
-
-NixOS and Home Manager modules preserve their `serve` default. Set
-`services.eidetica.daemon = true;` to switch to the socket daemon and
-`services.eidetica.dashboard = true;` to opt into its dashboard; `host` and
-`port` set its bind address and port. A dashboard requires daemon mode. The
-NixOS module opens the port when `openFirewall = true` and a web listener
-(legacy `serve` or the dashboard) is running; an explicit `httpSyncBind` also
-opens that sync port. The NixOS daemon puts its socket
-at `dataDir/service.sock` (not in systemd's private `/tmp`); client processes
-need owner-approved access to that directory.
+The NixOS daemon uses `dataDir/service.sock`; the Home Manager daemon uses
+`$XDG_RUNTIME_DIR/eidetica/service.sock`. If you set
+`services.eidetica.environment.EIDETICA_SOCKET`, both units use that same
+absolute socket path. Keep the socket in a trusted directory accessible to
+both units (on NixOS, outside private `/tmp` and protected home directories).
+The companion uses the same service user, without changes to the socket's
+permissions. Other Unix clients still need owner-approved access.
 
 ### HTTP peer sync
 
@@ -164,41 +164,39 @@ authorization error after route selection does not trigger fallback. Outbound HT
 sync works without an HTTP listener or a dashboard. Inbound HTTP peer sync is opt-in:
 
 ```bash
-# A separate HTTP sync listener, with no dashboard
-eidetica daemon --http-sync-bind 0.0.0.0:5943
+# Terminal 1: enable inbound HTTP sync on the daemon
+eidetica daemon --http-sync-bind 127.0.0.1:5943
 
-# Share one listener between the dashboard and /api/v0
-eidetica daemon --dashboard --dashboard-host 127.0.0.1 --dashboard-port 5942 \
-  --http-sync-bind 127.0.0.1:5942
+# Terminal 2 (optional): start the dashboard on a different port
+eidetica-dashboard --socket "$XDG_RUNTIME_DIR/eidetica/service.sock" --port 5942
 ```
 
 `--http-sync-bind` (or `EIDETICA_HTTP_SYNC_BIND`) takes an IP address and port;
-bracket IPv6 addresses, for example `[::1]:5942`. It binds exactly that address,
-with no loopback restriction. When it equals the enabled dashboard bind, one
-listener serves both surfaces; otherwise the HTTP transport opens its own
-listener, serving only `/api/v0`. HTTP sync does not use browser cookies and
-does not require a form `Origin` header. Per-database sync authorization still
-applies. Inbound HTTP requests do not register push recipients or their addresses.
+bracket IPv6 addresses, for example `[::1]:5943`. It binds exactly that address,
+with no loopback restriction. The daemon's listener serves only `POST /api/v0`,
+not dashboard routes or `/health`. There is no shared bind. Use distinct ports
+so the listeners do not collide, especially with wildcard sync binds.
+HTTP sync does not use browser cookies or require a form `Origin` header.
+Per-database sync authorization still applies. Inbound HTTP requests do not register push recipients or their addresses.
 Configure those relationships separately if the server should push updates to a peer.
 The built-in listener serves plain HTTP. For encrypted HTTP sync, terminate TLS
 at a reverse proxy and configure peers with the `https://` origin. A bare
 `host:port` means `http://`; outbound plain HTTP sync emits a warning. Iroh and
 HTTPS protect the connection in transit; signed sync requests alone do not.
 
-Generated tickets advertise transport-owned listeners, not the shared HTTP
-endpoint. To connect over the shared port, supply that HTTP address explicitly
-(for example with `DatabaseTicket::with_addresses` and `Address::http`).
+Generated tickets advertise transport-owned listeners, including the daemon's
+HTTP sync listener when enabled, not the dashboard. If peers must use a different
+address (for example, a TLS proxy), supply that reachable HTTP address explicitly
+with `DatabaseTicket::with_addresses` and `Address::http`.
 
-During shutdown, socket clients and admitted dashboard requests drain before
-the final sync flush. On a shared listener, new dashboard requests receive 503
-from the start of draining, while `/api/v0` remains available through the flush.
-The shared listener closes afterward, as does the separate HTTP listener.
-A dashboard drain timeout leaves the dashboard closed to new requests and is
-reported as an error instead of flushing alongside active browser writes.
+During shutdown the Unix service stops before the final sync flush. The HTTP
+sync listener remains available through the flush and closes afterward. The
+standalone dashboard is not part of the daemon's shutdown sequence; browser
+sessions end when their socket connection is lost.
 
 Both NixOS and Home Manager expose `services.eidetica.httpSyncBind` (default
-`null`, HTTP client-only); it requires `daemon = true`. To share the dashboard
-port, set it to the same `host:port`, for example:
+`null`, HTTP client-only); it requires `daemon = true`. Enabling `dashboard`
+alone does not enable inbound sync. For example:
 
 ```nix
 services.eidetica = {
@@ -206,16 +204,9 @@ services.eidetica = {
   dashboard = true;
   host = "127.0.0.1";
   port = 5942;
-  httpSyncBind = "127.0.0.1:5942";
+  httpSyncBind = "127.0.0.1:5943";
 };
 ```
-
-**Migration from `serve`:** setting `daemon = true` does not preserve the inbound
-HTTP sync previously served on `port`. Set `httpSyncBind` explicitly to keep it.
-Enable `dashboard` too if you want to retain the web pages on that same port;
-setting `dashboard` alone does not enable inbound HTTP sync. The NixOS
-`openFirewall` opt-in opens the configured HTTP sync port as well as any web
-port; Home Manager leaves firewall management to the operator.
 
 ### Dashboard Account information
 
@@ -249,9 +240,9 @@ and examples of separate Account and data Auth.
 
 Tracked-database list failures are reported separately from an empty list.
 A database that cannot be opened remains visible as an unavailable row.
-Failed name or Entry reads show an error rather than an empty name or zero count.
-The detail page shows locally stored state, not runtime sync health.
-In combined mode, it loads the full Entry list before displaying the first 100 IDs.
+Failed name or Snapshot reads show an error rather than an empty name or zero count.
+The detail page shows the number of verified tips and lists up to 100 of
+those IDs. It does not show raw stored Entry history or runtime sync health.
 
 Self-service registration is disabled.
 The login and registration pages explain that the operator creates the initial
@@ -350,7 +341,7 @@ The returned Instance is fully transparent -- all downstream code (Database, Tra
 
 ## Security Model
 
-- **Socket-client keys and passwords stay client-side.** The socket daemon sees only encrypted key material and signed entries from those clients. Password verification and key derivation (Argon2id) happen in the client process. The [combined dashboard](#combined-web-dashboard) instead holds unlocked keys in daemon memory; the [standalone dashboard](#standalone-web-dashboard) holds them in its own process.
+- **Socket-client keys and passwords stay client-side.** The socket daemon sees only encrypted key material and signed entries from those clients. Password verification and key derivation (Argon2id) happen in the client process. The [standalone dashboard](#standalone-web-dashboard) is also a socket client; it keeps decrypted keys in its own process. The daemon returns the named login's initial encrypted credential before proof of possession. Grant socket and backend access only to trusted processes, even when each app has its own login. See the [service security model](../internal/service.md#security-model).
 - **No plaintext secrets cross the socket.** Authentication operations (user creation, login, key management) run locally in the client. PasswordStore decryption and encrypted-cache materialization are also client-side; a warm encrypted Table point read uses only encrypted point-record requests. Only storage operations (get, put, tips, etc.) are forwarded to the daemon.
 - **The socket is a local Unix domain socket.** Access is controlled by filesystem permissions on the socket file. Only processes that can reach the socket path can connect.
 - **The socket directory defines who is trusted.** Missing directories are created with mode `0700`; the socket is mode `0660`. An existing parent must be owned by the daemon user, must not be writable by group or others, and cannot be reached through a symlink. Its group, setgid bit, and traversal permissions may grant trusted Unix-group members access.
@@ -373,7 +364,7 @@ An adjacent lock coordinates cooperating daemons, stale sockets are recovered, a
 >   never needs read access to the file itself), or
 > - `services.eidetica.allowPasswordlessAdmin = true;` (INSECURE; trusted
 >   or LAN deployments only — the module warns at rebuild time when this
->   is combined with a web listener: legacy `serve` or the dashboard).
+>   is combined with the dashboard).
 >
 > **Container image** — provide one of, in priority order:
 >
@@ -445,12 +436,9 @@ instead of unwrapping.
 
 | Option / Env Var                               | Description                                                                              | Default                                         |
 | ---------------------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| `--dashboard` / `EIDETICA_DASHBOARD`           | Serve web dashboard alongside socket (boolean)                                           | disabled                                        |
-| `--dashboard-host` / `EIDETICA_DASHBOARD_HOST` | Dashboard bind address                                                                   | `127.0.0.1`                                     |
-| `--dashboard-port` / `EIDETICA_DASHBOARD_PORT` | Dashboard port                                                                           | `5942`                                          |
 | `--socket` / `EIDETICA_SOCKET`                 | Unix socket path                                                                         | See [Default Socket Path](#default-socket-path) |
 | `--sync-ticket` / `EIDETICA_SYNC_TICKETS`      | Bootstrap/reconcile a database from a native ticket (repeatable; env is comma-separated) | --                                              |
-| `--http-sync-bind` / `EIDETICA_HTTP_SYNC_BIND` | Inbound HTTP sync IP:port; shares an equal enabled dashboard bind                        | disabled (outbound HTTP remains enabled)        |
+| `--http-sync-bind` / `EIDETICA_HTTP_SYNC_BIND` | Inbound HTTP sync IP:port, separate from the dashboard                                   | disabled (outbound HTTP remains enabled)        |
 | `--backend`                                    | Storage backend (`sqlite`, `postgres`, `inmemory`)                                       | `sqlite`                                        |
 | `--data-dir`                                   | Data directory for storage files                                                         | Current directory                               |
 | `--postgres-url`                               | PostgreSQL connection URL                                                                | --                                              |
