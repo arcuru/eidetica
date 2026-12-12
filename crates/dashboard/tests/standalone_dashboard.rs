@@ -16,7 +16,6 @@ use eidetica::{
     store::Table,
 };
 use reqwest::{Client, Response, StatusCode};
-use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -259,6 +258,32 @@ fn cookie(response: &Response) -> String {
         .to_owned()
 }
 
+fn href(page: &str, label: &str) -> String {
+    let (before, _) = page.split_once(&format!(">{label}</a>")).expect(label);
+    before
+        .rsplit_once("href=\"")
+        .unwrap()
+        .1
+        .strip_suffix('"')
+        .unwrap()
+        .replace("&amp;", "&")
+}
+
+fn identity_url(page: &str, name: &str) -> String {
+    let (before, _) = page.split_once(&format!(">{name} (")).expect(name);
+    let selected = before
+        .rsplit_once("<option value=\"")
+        .unwrap()
+        .1
+        .strip_suffix('"')
+        .unwrap()
+        .replace("&quot;", "\"");
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("identity", &selected)
+        .finish();
+    format!("/dashboard/accounts?{query}")
+}
+
 fn generation(page: &str) -> &str {
     page.split_once("name=\"generation\" value=\"")
         .unwrap()
@@ -278,6 +303,8 @@ async fn standalone_packaged_login_browsing_and_restarts() {
     let mut alice = instance.login_account("alice", ALICE).await.unwrap();
     let owner_key = alice.add_private_key(None).await.unwrap();
     let identity = alice.create_identity("owner", &owner_key).await.unwrap();
+    let other_key = alice.add_private_key(None).await.unwrap();
+    alice.create_identity("other", &other_key).await.unwrap();
     let admin = alice.admin().await.unwrap();
     let app_root = admin
         .provision_owned_app("Notes", &identity, NewAccount::passwordless("notes"))
@@ -299,11 +326,24 @@ async fn standalone_packaged_login_browsing_and_restarts() {
         .await
         .unwrap();
 
+    let nested_root = admin
+        .provision_owned_app("Nested", &identity, NewAccount::passwordless("nested"))
+        .await
+        .unwrap();
+    assert!(alice.remove_reference("accounts", "Nested").await.unwrap());
     let app_conn = installation.connect().await;
     let app = app_conn.login_account("notes", "").await.unwrap();
-    for (name, payload, delegated) in [
-        ("Shared", "<standalone-visible>", true),
-        ("Direct", "DIRECT_SECRET", false),
+    app.set_reference("accounts", "Nested", &nested_root)
+        .await
+        .unwrap();
+    app.set_reference("data", "Missing", &ID::from_bytes("missing target"))
+        .await
+        .unwrap();
+    for (name, payload) in [
+        ("Shared", "<standalone-visible>"),
+        ("Direct", "DIRECT_SECRET"),
+        ("Private", "PRIVATE_SECRET"),
+        ("Legacy", "LEGACY_SECRET"),
     ] {
         let key = app
             .get_signing_key(&app.get_default_key().unwrap())
@@ -314,7 +354,7 @@ async fn standalone_packaged_login_browsing_and_restarts() {
             AuthKey::active(None, Permission::Admin(0)),
         )
         .unwrap();
-        if delegated {
+        if matches!(name, "Shared" | "Legacy") {
             auth.add_delegated_tree(
                 identity
                     .as_delegation(PermissionBounds::default())
@@ -322,22 +362,40 @@ async fn standalone_packaged_login_browsing_and_restarts() {
                     .unwrap(),
             )
             .unwrap();
-        } else {
+        } else if name == "Direct" {
             auth.add_key(&owner_key, AuthKey::active(None, Permission::Read))
                 .unwrap();
         }
         let mut settings = Doc::new();
         settings.set("name", name);
         settings.set("auth", auth.as_doc().clone());
+        if name == "Legacy" {
+            settings.set("type", "user");
+        }
         let db = Database::create(&app_conn, key, settings).await.unwrap();
         let tx = db.new_transaction().await.unwrap();
-        tx.get_store::<Table<String>>("rows")
-            .await
-            .unwrap()
-            .set("first", payload.to_owned())
-            .await
-            .unwrap();
+        let rows = tx.get_store::<Table<String>>("rows").await.unwrap();
+        rows.set("00", payload.to_owned()).await.unwrap();
+        if name == "Shared" {
+            rows.set("01", "OVERSIZE_MARKER".repeat(300)).await.unwrap();
+            for row in 2..=10 {
+                rows.set(format!("{row:02}"), format!("ROW_{row:02}"))
+                    .await
+                    .unwrap();
+            }
+            tx.get_store::<Table<String>>("_internal")
+                .await
+                .unwrap()
+                .set("secret", "INTERNAL_MARKER".to_owned())
+                .await
+                .unwrap();
+        }
         tx.commit().await.unwrap();
+        if name == "Legacy" {
+            // The chosen Identity can open this database; the browser must still deny it.
+            let legacy = identity.open_database(db.root_id()).await.unwrap();
+            assert_eq!(legacy.get_name().await.unwrap(), name);
+        }
         app.set_reference("data", name, db.root_id()).await.unwrap();
     }
 
@@ -471,6 +529,39 @@ async fn standalone_packaged_login_browsing_and_restarts() {
     );
     let mut valid = prefs;
     valid[0].1 = generation(&b_page);
+    let before = bob.database(bob_db.root_id()).await.unwrap().sync_settings;
+    for (field, bad) in [
+        ("enabled", "on"),
+        ("sync_on_commit", "yes"),
+        ("interval_seconds", "0"),
+        ("interval_seconds", "-1"),
+        ("interval_seconds", "1.5"),
+        ("interval_seconds", "abc"),
+        ("interval_seconds", "18446744073709551615"),
+        ("interval_seconds", "18446744073709551616"),
+    ] {
+        let invalid = valid.map(|(name, value)| (name, if name == field { bad } else { value }));
+        let response = browser.post("/dashboard/database/sync", &b, &invalid).await;
+        assert!(
+            response.status().is_client_error(),
+            "accepted {field}={bad}"
+        );
+    }
+    for field in ["id", "enabled", "sync_on_commit", "interval_seconds"] {
+        let invalid: Vec<_> = valid
+            .into_iter()
+            .filter(|(name, _)| *name != field)
+            .collect();
+        let response = browser.post("/dashboard/database/sync", &b, &invalid).await;
+        assert!(
+            response.status().is_client_error(),
+            "accepted missing {field}"
+        );
+    }
+    assert_eq!(
+        bob.database(bob_db.root_id()).await.unwrap().sync_settings,
+        before
+    );
     assert_eq!(
         browser
             .post("/dashboard/database/sync", &b, &valid)
@@ -487,36 +578,73 @@ async fn standalone_packaged_login_browsing_and_restarts() {
         Some(29)
     );
 
-    let selection = json!({"name":"owner", "root":identity.root_id(), "key":owner_key}).to_string();
-    let path = json!([{"name":"Notes", "root":app_root}]).to_string();
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("identity", &selection)
-        .append_pair("path", &path)
-        .finish();
-    let linked = format!("/dashboard/accounts?{query}");
+    let landing = browser
+        .page(&href(&a_page, "Browse linked Accounts"), &a)
+        .await;
+    assert!(landing.contains("none selected"));
+    assert!(!landing.contains(">Notes</a>"));
+    let owner_landing = identity_url(&landing, "owner");
+    let linked = href(&browser.page(&owner_landing, &a).await, "Notes");
     let page = browser.page(&linked, &a).await;
     assert!(page.contains("Acting Identity") && page.contains("Viewed Account"));
     assert_eq!(
         browser.get(&linked, &b).await.status(),
         StatusCode::NOT_FOUND
     );
-    let saved = |name: &str| {
-        let (before, _) = page.split_once(&format!(">{name}</a>")).unwrap();
-        before
-            .rsplit_once("href=\"")
-            .unwrap()
-            .1
-            .strip_suffix('"')
-            .unwrap()
-            .replace("&amp;", "&")
-    };
-    let shared = browser.page(&saved("Shared"), &a).await;
+    let wrong_landing = browser.page(&identity_url(&landing, "other"), &a).await;
+    assert!(wrong_landing.contains("Acting Identity:</strong> other"));
+    let wrong_denial = browser.get(&href(&wrong_landing, "Notes"), &a).await;
+    assert_eq!(wrong_denial.status(), StatusCode::NOT_FOUND);
+    let wrong_denial = wrong_denial.text().await.unwrap();
+    assert!(wrong_denial.contains("Target inaccessible or unavailable."));
+    assert!(!wrong_denial.contains("Nested"));
+
+    let nested = browser.page(&href(&page, "Nested"), &a).await;
+    assert!(nested.contains("Viewed Account:</strong> Nested"));
+    assert_eq!(href(&nested, "Back"), linked);
     assert!(
-        shared.contains("&lt;standalone-visible&gt;") && !shared.contains("<standalone-visible>")
+        browser
+            .page(&linked, &a)
+            .await
+            .contains("Viewed Account:</strong> Notes")
     );
-    let denied = browser.get(&saved("Direct"), &a).await;
-    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
-    assert!(!denied.text().await.unwrap().contains("DIRECT_SECRET"));
+
+    let shared = browser.page(&href(&page, "Shared"), &a).await;
+    assert!(shared.contains("&lt;standalone-visible&gt;"));
+    assert!(!shared.contains("<standalone-visible>"));
+    assert_eq!(shared.matches("<tr><td>").count(), 10);
+    assert!(shared.contains("Showing the first 10 rows only."));
+    assert!(shared.contains("Value too large to preview"));
+    for hidden in ["ROW_10", "OVERSIZE_MARKER", "INTERNAL_MARKER", "_internal"] {
+        assert!(!shared.contains(hidden), "leaked {hidden}");
+    }
+
+    let missing = browser.get(&href(&page, "Missing"), &a).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let missing = missing.text().await.unwrap();
+    assert!(missing.contains("Target inaccessible or unavailable."));
+    for name in ["Direct", "Private", "Legacy"] {
+        let denied = browser.get(&href(&page, name), &a).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND, "{name}");
+        assert_eq!(denied.text().await.unwrap(), missing, "{name}");
+    }
+
+    // The new target is accessible, but a saved URL pins the original root.
+    alice
+        .set_reference("accounts", "Notes", &nested_root)
+        .await
+        .unwrap();
+    assert_eq!(
+        browser.get(&linked, &a).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let updated = browser.page(&owner_landing, &a).await;
+    assert!(
+        browser
+            .page(&href(&updated, "Notes"), &a)
+            .await
+            .contains("Viewed Account:</strong> Nested")
+    );
 
     assert_eq!(
         browser

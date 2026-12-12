@@ -117,10 +117,12 @@ a different port and update the affected clients.
 
 `eidetica serve` (also the default for bare `eidetica`) keeps `GET /health`
 and peer sync over HTTP (`POST /api/v0`) and Iroh, but no longer has login or
-other browser pages. Switching from `serve` to `daemon` plus the dashboard
-does not carry over the HTTP peer-sync listener automatically. Set
-`--http-sync-bind` (or `httpSyncBind` in the modules) explicitly to keep inbound
-HTTP sync. Do not run `serve` and `daemon` against the same storage to try to
+other browser pages. Without web login, `serve` no longer starts background
+sync for an Account on sign-in. For background Account sync, use `daemon`,
+which manages sync independently of browser sessions. Switching to `daemon`
+plus the dashboard does not carry over the HTTP peer-sync listener
+implicitly. Set `--http-sync-bind` (or `httpSyncBind` in the modules) to keep
+inbound HTTP sync. Do not run `serve` and `daemon` against the same storage to try to
 combine their listeners.
 
 ### NixOS and Home Manager

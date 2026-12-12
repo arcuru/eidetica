@@ -790,6 +790,60 @@ mod tests {
     };
 
     #[test]
+    fn sync_preferences_error_escapes_untrusted_text() {
+        let html = sync_preferences_error("<script>\"&'", "<id>");
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;&quot;&amp;&#x27;"));
+        assert!(html.contains("id=&lt;id&gt;"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_distinguishes_failed_database_reads_from_empty() {
+        use eidetica::{Instance, NewAccount, backend::database::InMemory};
+
+        let (_, user) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("alice"))
+                .await
+                .unwrap();
+        let empty = dashboard_view(&user, vec![], None, None);
+        let failed = dashboard_view(&user, vec![], Some("list failure <boom>"), None);
+        assert!(empty.contains("No databases tracked yet."));
+        assert!(!empty.contains("Failed to read the tracked-database list"));
+        assert!(
+            failed.contains("Failed to read the tracked-database list: list failure &lt;boom&gt;")
+        );
+        assert!(!failed.contains("No databases tracked yet."));
+
+        let mut row = DatabaseInfo {
+            root_id: "<database>".into(),
+            name: Err("open failure <boom>".into()),
+            entry_count: Err("count failure <boom>".into()),
+            sync_settings: SyncSettings::disabled(),
+            key_id: "<key>".into(),
+        };
+        let list = dashboard_view(&user, vec![row.clone()], None, None);
+        let failed_detail =
+            database_detail_view(row.clone(), Err("tip failure <boom>".into()), None);
+        for html in [&list, &failed_detail] {
+            assert!(html.contains("unavailable: open failure &lt;boom&gt;"));
+            assert!(html.contains("unknown (count failure &lt;boom&gt;)"));
+            assert!(!html.contains("<boom>"));
+        }
+        assert!(list.contains("id=&lt;database&gt;"));
+        assert!(failed_detail.contains("Failed to read tips: tip failure &lt;boom&gt;"));
+        assert!(!failed_detail.contains("No verified tips available."));
+        assert!(!failed_detail.contains("<span class=\"value\">0</span>"));
+
+        row.name = Ok("<name>".into());
+        row.entry_count = Ok(0);
+        let empty_detail = database_detail_view(row, Ok(vec![]), None);
+        assert!(empty_detail.contains("No verified tips available."));
+        assert!(empty_detail.contains("<span class=\"value\">0</span>"));
+        assert!(empty_detail.contains("&lt;name&gt;"));
+        assert!(!empty_detail.contains("Failed to read tips"));
+    }
+
+    #[test]
     fn access_pages_escape_requester_fields_and_lifecycle_errors() {
         let request = BootstrapRequest {
             tree_id: ID::from_bytes("database"),
