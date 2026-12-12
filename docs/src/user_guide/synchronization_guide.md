@@ -272,6 +272,10 @@ Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
 
 These timers schedule attempts; they do not guarantee delivery, ordering or latency.
 
+A registered delegated dependency can use its tracked parents' sync settings
+without separate tracking. Settings tracked directly on the dependency take
+precedence. Registering a peer relationship alone does not supply sync settings.
+
 ### Sync Settings
 
 `SyncSettings` records one user's preference for a database:
