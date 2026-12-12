@@ -134,6 +134,12 @@ async fn check_frontier_moves(backend: Box<dyn BackendImpl>) -> Result<()> {
     };
     assert_eq!(response.tips, f.account.database().snapshot().await?);
     assert!(response.entries.len() >= 2);
+    let replacement = SyncHandlerImpl::new(f.instance.clone(), f.sync.sync_tree_root_id().clone());
+    assert_refused(
+        replacement
+            .serve_delegated_pull(&request, async || {})
+            .await,
+    );
     assert_refused(f.ask(request).await);
     let stale = DelegatedPull::sign(
         &f.member,
@@ -227,6 +233,13 @@ async fn check_frontier_moves(backend: Box<dyn BackendImpl>) -> Result<()> {
 #[tokio::test]
 async fn delegated_pull_inmemory_cuts_and_policy_at_handoff() -> Result<()> {
     Box::pin(check_frontier_moves(Box::new(InMemory::new()))).await
+}
+
+#[tokio::test]
+async fn delegated_pull_split_cuts_and_policy_at_handoff() -> Result<()> {
+    let split =
+        crate::backend::SplitBackend::new(Box::new(InMemory::new()), Box::new(InMemory::new()));
+    Box::pin(check_frontier_moves(Box::new(split))).await
 }
 
 #[cfg(feature = "sqlite")]
