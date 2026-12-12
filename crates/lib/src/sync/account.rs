@@ -533,6 +533,14 @@ mod tests {
                 .is_err()
         );
 
+        assert!(
+            local_db::read_tracking(&restored, second.account().id())
+                .await?
+                .get(&allowed.root_id().to_string())
+                .is_some_and(|row| row.sync_settings.sync_enabled),
+            "the restored device must be able to read the imported enabled preference"
+        );
+
         // Inspect the detached result without loading or starting Sync. A
         // later startup must not be what cleans up the legacy activation.
         let db = Database::open(&restored, &sync_root).await?;
@@ -578,6 +586,40 @@ mod tests {
                 .get_string("fixture")
                 .await?,
             "preserved"
+        );
+
+        assert!(
+            manager
+                .effective_settings(&restored, allowed.root_id())
+                .await?
+                .is_some_and(|settings| settings.sync_enabled)
+        );
+        // Revoke on the restored portable Account while retaining the same
+        // activation snapshot. The next decision must not wait for reconciliation.
+        let restored_second = restored.login_account("second", "").await?;
+        let revoke = restored_second
+            .account()
+            .database()
+            .new_transaction()
+            .await?;
+        revoke
+            .get_settings()?
+            .revoke_auth_key(&restored.id())
+            .await?;
+        revoke.commit().await?;
+        assert!(
+            local_db::read_tracking(&restored, second.account().id())
+                .await
+                .is_err(),
+            "the revoked restored device must not be able to read managed preferences"
+        );
+        assert!(restored.sync().is_none());
+        assert!(
+            manager
+                .effective_settings(&restored, allowed.root_id())
+                .await?
+                .is_some_and(|settings| !settings.sync_enabled),
+            "revocation must immediately disable the restored device's effective sync settings"
         );
         Ok(())
     }
