@@ -1,6 +1,7 @@
 //! Exercise the background round against local engines and real transports,
 //! and the automatic event loop against a controllable in-process transport.
 
+use super::schedule::Periods;
 use super::*;
 use crate::{
     NewAccount,
@@ -982,6 +983,68 @@ async fn verified_sync_queue_and_retry_reject_nonverified_payloads_at_actual_sen
 }
 
 #[tokio::test]
+async fn periodic_dependency_policy_merges_parents_and_revalidates_direct_override() -> Result<()> {
+    let recipient = LocalPeer::new().await?;
+    let engine = &recipient.engine.round;
+    let peer = PeerId::from(crate::auth::crypto::PrivateKey::generate().public_key());
+    let parent_a = ID::from_bytes("parent-a");
+    let parent_b = ID::from_bytes("parent-b");
+    let dependency = ID::from_bytes("dependency");
+
+    // Only the dependency is registered. A cycle must not hide the second
+    // parent's policy or require the two parents to share this peer.
+    let txn = engine.get_sync_tree().await?.new_transaction().await?;
+    let peers = PeerManager::new(&txn);
+    peers.add_dependency(&parent_a, &dependency).await?;
+    peers.add_dependency(&parent_b, &dependency).await?;
+    peers.add_dependency(&dependency, &parent_a).await?;
+    peers.register_peer(peer.public_key(), None).await?;
+    peers.add_tree_sync(peer.public_key(), &dependency).await?;
+    txn.commit().await?;
+    recipient
+        .set_local_settings(&parent_a, &SyncSettings::enabled().with_interval(300))
+        .await?;
+    recipient
+        .set_local_settings(&parent_b, &SyncSettings::enabled().with_interval(17))
+        .await?;
+
+    let now = Instant::now();
+    let mut schedule = Schedule::new(now, StdRng::seed_from_u64(42));
+    engine.refresh_schedule(&mut schedule).await;
+    let due = schedule
+        .wake_at(now, false)
+        .expect("inherited poll scheduled");
+    assert_eq!(schedule.due_peer(due), Some(&peer));
+    assert_eq!(
+        engine.periodic_plan(&peer).await?.1,
+        Periods::from([(dependency.clone(), 17)])
+    );
+
+    // Corrupt the direct row after the refresh, before admission. It is not
+    // absence, and an inherited enabled policy must not resurrect the dial.
+    recipient
+        .set_local_settings(&dependency, &SyncSettings::enabled().with_interval(120))
+        .await?;
+    assert_eq!(
+        engine.periodic_plan(&peer).await?.1,
+        Periods::from([(dependency.clone(), 120)])
+    );
+    let txn = engine.get_sync_tree().await?.new_transaction().await?;
+    txn.get_store::<DocStore>(crate::sync::account_sync_manager::DATABASE_USERS_SUBTREE)
+        .await?
+        .set_path(
+            crate::crdt::doc::path!(dependency.to_string(), "combined_settings"),
+            false,
+        )
+        .await?;
+    txn.commit().await?;
+    let (_, malformed) = engine.periodic_plan(&peer).await?;
+    assert!(malformed.is_empty());
+    assert!(schedule.admit(&peer, malformed, due).is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn periodic_round_settles_chained_and_present_unverified_dependencies() -> Result<()> {
     use crate::{
         auth::{
@@ -996,6 +1059,11 @@ async fn periodic_round_settles_chained_and_present_unverified_dependencies() ->
     let leaf_key = PrivateKey::generate();
     let leaf = Database::create(&source.instance, leaf_key.clone(), Doc::new()).await?;
     let middle = Database::create(&source.instance, PrivateKey::generate(), Doc::new()).await?;
+    let tx = leaf.new_transaction().await?;
+    tx.get_settings()?
+        .set_global_auth_key(AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
     let leaf_step = DelegationStep {
         tree: leaf.root_id().clone(),
         tips: leaf.snapshot().await?.into_tips(),
@@ -1048,6 +1116,12 @@ async fn periodic_round_settles_chained_and_present_unverified_dependencies() ->
         },
     ));
     let parent_write = write(&via_middle, "parent").await?;
+    let parent_tips = parent.snapshot().await?;
+    // Serving a standalone leaf poll requires local policy in addition to
+    // read authorization. Only the recipient relies on inherited policy.
+    source
+        .set_local_settings(leaf.root_id(), &SyncSettings::enabled())
+        .await?;
     source.engine.start_server(None).await?;
     for preload in [false, true] {
         let recipient = LocalPeer::new().await?;
@@ -1100,6 +1174,34 @@ async fn periodic_round_settles_chained_and_present_unverified_dependencies() ->
                 .database_dependencies(middle.root_id())
                 .await?,
             vec![leaf.root_id().clone()]
+        );
+
+        // Historical acquisition alone does not pull new leaf tips. No parent
+        // change points to this update, and the recipient tracks only the parent.
+        let leaf_update =
+            write(&leaf, &format!("dependency-only update, preload={preload}")).await?;
+        assert_eq!(parent.snapshot().await?, parent_tips);
+        assert!(!recipient.instance.has_entry(&leaf_update).await);
+        engine.refresh_schedule(&mut schedule).await;
+        let next = schedule.wake_at(due, false).expect("next poll");
+        assert!(
+            next <= due + Duration::from_secs(1),
+            "newly enrolled dependency must be due before its parent"
+        );
+        poll_at(
+            engine,
+            &mut schedule,
+            &PeerId::from(source.instance.id()),
+            next,
+        )
+        .await?;
+        assert!(
+            recipient.instance.has_entry(&leaf_update).await,
+            "the scheduled pull must recover the new dependency entry (preload={preload})"
+        );
+        assert_eq!(
+            backend.get_verification_status(&leaf_update).await?,
+            VerificationStatus::Verified
         );
     }
     source.engine.stop_server(None).await?;

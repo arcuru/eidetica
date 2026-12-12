@@ -16,7 +16,7 @@ use crate::{
     entry::ID,
     sync::{
         account_sync_manager::{AccountSyncManager, CombinedSettingsSnapshot},
-        peer_manager::PeerManager,
+        peer_manager::{DependencyParents, PeerManager},
         peer_types::{Address, PeerId, PeerStatus},
     },
 };
@@ -44,9 +44,10 @@ impl RoundContext {
         let settings = AccountSyncManager::new(&txn)
             .combined_settings_snapshot()
             .await?;
+        let parents = peers.dependency_parents().await?;
         let mut snapshot: HashMap<_, Periods> = HashMap::new();
-        for tree in settings.database_ids() {
-            if let Some(interval) = configured_interval(&settings, &tree) {
+        for tree in peers.registered_trees().await? {
+            if let Some(interval) = effective_interval(&settings, &parents, &tree).await {
                 for peer in peers.get_tree_peers(&tree).await? {
                     if active.contains(&peer) {
                         snapshot
@@ -76,9 +77,10 @@ impl RoundContext {
         let settings = AccountSyncManager::new(&txn)
             .combined_settings_snapshot()
             .await?;
+        let parents = peers.dependency_parents().await?;
         let mut periods = Periods::new();
         for tree in peers.get_peer_trees(peer.public_key()).await? {
-            if let Some(interval) = configured_interval(&settings, &tree) {
+            if let Some(interval) = effective_interval(&settings, &parents, &tree).await {
                 periods.insert(tree, interval);
             }
         }
@@ -87,8 +89,20 @@ impl RoundContext {
     }
 }
 
-fn configured_interval(settings: &CombinedSettingsSnapshot, tree: &ID) -> Option<u64> {
-    match settings.get(tree) {
+async fn effective_interval(
+    settings: &CombinedSettingsSnapshot,
+    parents: &DependencyParents,
+    tree: &ID,
+) -> Option<u64> {
+    let effective = match settings.get(tree) {
+        Ok(None) => {
+            parents
+                .inherited_settings(tree, |id| std::future::ready(settings.get(&id)))
+                .await
+        }
+        direct => direct,
+    };
+    match effective {
         Ok(Some(row)) => Some(row.interval_seconds.unwrap_or(DEFAULT_INTERVAL)),
         Ok(None) => None,
         Err(error) => {

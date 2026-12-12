@@ -33,10 +33,6 @@ pub(super) struct AccountSyncManager<'a> {
 pub(super) struct CombinedSettingsSnapshot(Doc);
 
 impl CombinedSettingsSnapshot {
-    pub(super) fn database_ids(&self) -> impl Iterator<Item = ID> + '_ {
-        self.0.keys().filter_map(|key| ID::parse(key).ok())
-    }
-
     pub(super) fn get(&self, database_id: &ID) -> Result<Option<SyncSettings>> {
         let Some(row) = self.0.get(path!(database_id.to_string())) else {
             return Ok(None);

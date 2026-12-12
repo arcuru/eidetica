@@ -132,10 +132,16 @@ A refused or failed tree cannot join another database's round before its next
 due-time. A transport failure leaves interrupted or unattempted pairs due and
 backs off the peer.
 Eligibility is checked again at admission against current local state.
-Malformed settings are reported and exclude only their own database; a failed
-snapshot read retains the previous schedule and cannot authorize a dial.
+Malformed settings are reported and exclude the database whose effective policy
+cannot be resolved; unrelated databases still run. A failed snapshot read retains
+the previous schedule and cannot authorize a dial.
 The registration matrix selects candidates; it does not confer authority.
 Live read checks still run when the peer serves each request.
+
+A registered delegated dependency without direct policy inherits the merged
+settings of its tracked ancestors. Direct policy takes precedence; malformed
+direct policy never falls back to inheritance. Registration without direct or
+inherited policy is not enough to schedule a poll.
 
 The target interval is per database, defaults to 300 seconds and is clamped to
 5–3,600 seconds before ±25% jitter. Startup spreads the first due-times across

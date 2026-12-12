@@ -3,6 +3,8 @@
 //! This module handles all peer registration, status tracking, and tree-peer
 //! sync relationships. It operates on the sync tree but doesn't own it.
 
+use std::collections::{HashMap, HashSet};
+
 use tracing::{debug, info};
 
 use super::{
@@ -11,8 +13,14 @@ use super::{
     route::is_http,
 };
 use crate::{
-    Error, Result, Transaction, auth::crypto::PublicKey, crdt::doc::path, entry::ID,
-    instance::settings_merge::merge_sync_settings, store::DocStore, sync::PeerId,
+    Error, Result, Transaction,
+    account::SyncSettings,
+    auth::crypto::PublicKey,
+    crdt::doc::{Value, path},
+    entry::ID,
+    instance::settings_merge::merge_sync_settings,
+    store::DocStore,
+    sync::PeerId,
 };
 
 /// Private constants for peer management subtree names
@@ -20,6 +28,38 @@ pub(super) const PEERS_SUBTREE: &str = "peers"; // Maps peer pubkey -> PeerInfo
 pub(super) const TREES_SUBTREE: &str = "trees"; // Maps tree ID -> list of peer pubkeys
 pub(super) const DEPENDENCIES_SUBTREE: &str = "dependencies"; // Maps parent tree -> delegated database roots
 const CONFIGURED_HTTP: &str = "configured_http";
+
+/// Reverse dependency edges from one transaction, reusable for a set of trees.
+pub(super) struct DependencyParents(HashMap<ID, Vec<ID>>);
+
+impl DependencyParents {
+    pub(super) async fn inherited_settings<F>(
+        &self,
+        database_id: &ID,
+        mut direct_settings: impl FnMut(ID) -> F,
+    ) -> Result<Option<SyncSettings>>
+    where
+        F: Future<Output = Result<Option<SyncSettings>>>,
+    {
+        let mut current = vec![database_id];
+        let mut seen = HashSet::new();
+        let mut inherited = Vec::new();
+        while let Some(candidate) = current.pop() {
+            if !seen.insert(candidate) {
+                continue;
+            }
+            if candidate != database_id
+                && let Some(settings) = direct_settings(candidate.clone()).await?
+            {
+                inherited.push(settings);
+            }
+            if let Some(parents) = self.0.get(candidate) {
+                current.extend(parents);
+            }
+        }
+        Ok((!inherited.is_empty()).then(|| merge_sync_settings(inherited)))
+    }
+}
 
 /// Internal peer manager for the sync module.
 ///
@@ -492,13 +532,27 @@ impl<'a> PeerManager<'a> {
     pub(super) async fn get_dependencies(&self, parent: &ID) -> Result<Vec<ID>> {
         let dependencies = self.txn.get_store::<DocStore>(DEPENDENCIES_SUBTREE).await?;
         let list_path = path!(&parent.to_string(), "database_ids");
-        let database_ids: Vec<String> = dependencies
-            .get_path_as::<String>(&list_path)
-            .await
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default();
-        database_ids.into_iter().map(|id| ID::parse(&id)).collect()
+        let json = dependencies.get_path_as::<String>(&list_path).await.ok();
+        decode_dependencies(json.as_deref())
+    }
+
+    pub(super) async fn dependency_parents(&self) -> Result<DependencyParents> {
+        let dependencies = self.txn.get_store::<DocStore>(DEPENDENCIES_SUBTREE).await?;
+        let all = dependencies.get_all().await?;
+        let mut parents: HashMap<ID, Vec<ID>> = HashMap::new();
+        for key in all.keys() {
+            let Ok(parent) = ID::parse(key) else {
+                continue;
+            };
+            let json = match all.get(path!(key, "database_ids")) {
+                Some(Value::Text(json)) => Some(json.as_str()),
+                _ => None,
+            };
+            for dependency in decode_dependencies(json)? {
+                parents.entry(dependency).or_default().push(parent.clone());
+            }
+        }
+        Ok(DependencyParents(parents))
     }
 
     /// Resolve the effective sync settings for a database, inheriting from all
@@ -507,36 +561,16 @@ impl<'a> PeerManager<'a> {
         &self,
         database_id: &ID,
         user_mgr: &super::account_sync_manager::AccountSyncManager<'_>,
-    ) -> Result<Option<crate::account::SyncSettings>> {
-        let dependencies = self.txn.get_store::<DocStore>(DEPENDENCIES_SUBTREE).await?;
-        let all = dependencies.get_all().await?;
-        let mut current = vec![database_id.clone()];
-        let mut seen = std::collections::HashSet::new();
-        let mut inherited = Vec::new();
-        while let Some(candidate) = current.pop() {
-            if !seen.insert(candidate.clone()) {
-                continue;
-            }
-            if let Some(settings) = user_mgr.get_combined_settings(&candidate).await? {
-                if candidate == *database_id {
-                    return Ok(Some(settings));
-                }
-                inherited.push(settings);
-            }
-            for parent in all.keys() {
-                let Ok(parent_id) = ID::parse(parent) else {
-                    continue;
-                };
-                if self
-                    .get_dependencies(&parent_id)
-                    .await?
-                    .contains(&candidate)
-                {
-                    current.push(parent_id);
-                }
-            }
+    ) -> Result<Option<SyncSettings>> {
+        if let Some(settings) = user_mgr.get_combined_settings(database_id).await? {
+            return Ok(Some(settings));
         }
-        Ok((!inherited.is_empty()).then(|| merge_sync_settings(inherited)))
+        self.dependency_parents()
+            .await?
+            .inherited_settings(database_id, |id| async move {
+                user_mgr.get_combined_settings(&id).await
+            })
+            .await
     }
 
     /// Remove a tree from the sync relationship with a peer.
@@ -607,6 +641,13 @@ impl<'a> PeerManager<'a> {
         }
 
         Ok(synced_trees)
+    }
+
+    /// Registered tree candidates, independent of account sync policy.
+    pub(super) async fn registered_trees(&self) -> Result<Vec<ID>> {
+        let trees = self.txn.get_store::<DocStore>(TREES_SUBTREE).await?;
+        let all = trees.get_all().await?;
+        Ok(all.keys().filter_map(|key| ID::parse(key).ok()).collect())
     }
 
     /// Get all peers that sync a specific tree.
@@ -854,6 +895,13 @@ impl<'a> PeerManager<'a> {
             Ok(Vec::new())
         }
     }
+}
+
+fn decode_dependencies(json: Option<&str>) -> Result<Vec<ID>> {
+    let ids: Vec<String> = json
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default();
+    ids.into_iter().map(|id| ID::parse(&id)).collect()
 }
 
 #[cfg(test)]
