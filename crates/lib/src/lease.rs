@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-#[cfg(all(unix, feature = "service"))]
-use crate::auth::SigKey;
 use crate::{Database, Instance, Result, WeakInstance, entry::ID};
+#[cfg(all(unix, feature = "service"))]
+use crate::{auth::SigKey, service::client::WeakRemoteConnection};
 
 /// Maximum UTF-8 byte length of an opaque lease name (also enforced on the wire).
 pub const MAX_LEASE_NAME_BYTES: usize = 256;
@@ -62,7 +62,7 @@ pub struct Lease {
     instance: WeakInstance,
     pub(crate) key: LeaseKey,
     #[cfg(all(unix, feature = "service"))]
-    identity: SigKey,
+    remote: Option<(WeakRemoteConnection, Option<SigKey>)>,
 }
 
 impl Lease {
@@ -74,7 +74,10 @@ impl Lease {
                 name,
             },
             #[cfg(all(unix, feature = "service"))]
-            identity: database.ops().remote_identity(),
+            remote: database
+                .ops()
+                .remote_connection()
+                .map(|conn| (conn.downgrade(), database.ops().remote_bound_identity())),
         }
     }
 
@@ -89,8 +92,11 @@ impl Lease {
     pub async fn status(&self) -> Result<LeaseStatus> {
         let instance = self.instance()?;
         #[cfg(all(unix, feature = "service"))]
-        if let Some(conn) = instance.remote_connection() {
-            return conn.lease_status(&self.key, self.identity.clone()).await;
+        if let Some((conn, identity)) = &self.remote {
+            return conn
+                .upgrade()?
+                .lease_status(&self.key, identity.clone())
+                .await;
         }
         require_database(&instance, &self.key.root).await?;
         Ok(instance.lease_registry().status(&self.key))
@@ -100,8 +106,9 @@ impl Lease {
     pub async fn try_acquire(&self) -> Result<LeaseAcquire> {
         let instance = self.instance()?;
         #[cfg(all(unix, feature = "service"))]
-        if let Some(conn) = instance.remote_connection() {
-            let response = conn.lease_acquire(&self.key, self.identity.clone()).await?;
+        if let Some((conn, identity)) = &self.remote {
+            let conn = conn.upgrade()?;
+            let response = conn.lease_acquire(&self.key, identity.clone()).await?;
             return Ok(self.acquisition(response, Some(conn.lease_loss_receiver())));
         }
         require_database(&instance, &self.key.root).await?;
@@ -124,17 +131,10 @@ impl Lease {
                 active: true,
                 #[cfg(all(unix, feature = "service"))]
                 cleanup: self
-                    .instance
-                    .upgrade()
-                    .and_then(|i| i.remote_connection())
-                    .map(|conn| {
-                        conn.lease_cleanup_on_drop(
-                            self.key.clone(),
-                            self.identity.clone(),
-                            None,
-                            Some(grant_id),
-                        )
-                    }),
+                    .remote
+                    .as_ref()
+                    .and_then(|(conn, _)| conn.upgrade().ok())
+                    .map(|conn| conn.lease_cleanup_on_drop(self.key.clone(), None, Some(grant_id))),
             }),
             LeaseAcquireResponse::Held(status) => LeaseAcquire::Held(status),
             LeaseAcquireResponse::AlreadyHeld(status) => LeaseAcquire::AlreadyHeld(status),
@@ -157,14 +157,10 @@ impl Lease {
             cleanup: None,
         };
         #[cfg(all(unix, feature = "service"))]
-        if let Some(conn) = instance.remote_connection() {
-            watcher.cleanup = Some(conn.lease_cleanup_on_drop(
-                self.key.clone(),
-                self.identity.clone(),
-                Some(id),
-                None,
-            ));
-            conn.lease_watch(&self.key, self.identity.clone(), id, tx)
+        if let Some((conn, identity)) = &self.remote {
+            let conn = conn.upgrade()?;
+            watcher.cleanup = Some(conn.lease_cleanup_on_drop(self.key.clone(), Some(id), None));
+            conn.lease_watch(&self.key, identity.clone(), id, tx)
                 .await?;
             watcher.rx.borrow_and_update();
             return Ok(watcher);
@@ -206,10 +202,8 @@ impl Lease {
     async fn release(&self, grant_id: Uuid) -> Result<()> {
         let instance = self.instance()?;
         #[cfg(all(unix, feature = "service"))]
-        if let Some(conn) = instance.remote_connection() {
-            return conn
-                .lease_release(&self.key, self.identity.clone(), grant_id)
-                .await;
+        if let Some((conn, _)) = &self.remote {
+            return conn.upgrade()?.lease_release(&self.key, grant_id).await;
         }
         if instance
             .lease_registry()
