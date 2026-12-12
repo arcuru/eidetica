@@ -149,7 +149,6 @@ struct PendingRequest {
 struct PendingLeaseAcquire {
     connection: Weak<RemoteConnectionInner>,
     key: LeaseKey,
-    identity: SigKey,
     grant: std::sync::Mutex<Option<Uuid>>,
     accepted: AtomicBool,
 }
@@ -168,12 +167,7 @@ impl Drop for PendingLeaseAcquire {
                 _live: None,
                 signer: None,
             }
-            .lease_cleanup(
-                self.key.clone(),
-                self.identity.clone(),
-                None,
-                Some(grant_id),
-            );
+            .lease_cleanup(self.key.clone(), None, Some(grant_id));
         }
     }
 }
@@ -380,6 +374,24 @@ pub struct RemoteConnection {
 /// after, as part of this drop.
 struct ConnLiveness(Arc<RemoteConnectionInner>);
 
+/// Keeps the database's signer available without extending socket lifetime.
+#[derive(Clone, Debug)]
+pub(crate) struct WeakRemoteConnection {
+    live: Weak<ConnLiveness>,
+    signer: Option<PrivateKey>,
+}
+
+impl WeakRemoteConnection {
+    pub(crate) fn upgrade(&self) -> crate::Result<RemoteConnection> {
+        let live = self.live.upgrade().ok_or_else(connection_aborted)?;
+        Ok(RemoteConnection {
+            inner: live.0.clone(),
+            signer: self.signer.clone(),
+            _live: Some(live),
+        })
+    }
+}
+
 /// An interrupted frame cannot share its connection with another request.
 /// Dropping an owned write half shuts down the socket's write side immediately.
 struct FrameWriteGuard<'a> {
@@ -509,6 +521,13 @@ impl RemoteConnection {
         self
     }
 
+    pub(crate) fn downgrade(&self) -> WeakRemoteConnection {
+        WeakRemoteConnection {
+            live: self._live.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            signer: self.signer.clone(),
+        }
+    }
+
     /// Permanently retire this connection and every clone of it.
     ///
     /// Shuts down both socket directions, fences new requests and releases
@@ -577,7 +596,6 @@ impl RemoteConnection {
                         root: request.root_id.clone(),
                         name: name.clone(),
                     },
-                    identity: request.identity.clone(),
                     grant: std::sync::Mutex::new(None),
                     accepted: AtomicBool::new(false),
                 })),
@@ -638,18 +656,22 @@ impl RemoteConnection {
 
     /// Wrap a `DatabaseOp` in the `AuthenticatedDb` envelope and send it.
     ///
-    /// `(root_id, identity)` scope and `request_ok` error conversion, carrying
-    /// a `DatabaseOp` in an `AuthenticatedDbRequest`.
+    /// Resolve an unbound identity while holding the authentication lock so
+    /// it cannot become stale while waiting for a concurrent login.
     async fn db_request(
         &self,
         root_id: ID,
-        identity: SigKey,
+        identity: impl Into<Option<SigKey>>,
         op: DatabaseOp,
     ) -> crate::Result<ServiceResponse> {
         let _guard = self.inner.authentication.lock().await;
         if let Some(signer) = &self.signer {
             self.register_session_key_locked(signer).await?;
         }
+        let identity = identity
+            .into()
+            .or_else(|| self.session_identity())
+            .unwrap_or_default();
         self.request_ok(Self::authenticated_db_request(root_id, identity, op))
             .await
     }
@@ -669,7 +691,7 @@ impl RemoteConnection {
     pub(crate) async fn lease_status(
         &self,
         key: &LeaseKey,
-        identity: SigKey,
+        identity: Option<SigKey>,
     ) -> crate::Result<LeaseStatus> {
         match self
             .db_request(
@@ -689,7 +711,7 @@ impl RemoteConnection {
     pub(crate) async fn lease_acquire(
         &self,
         key: &LeaseKey,
-        identity: SigKey,
+        identity: Option<SigKey>,
     ) -> crate::Result<LeaseAcquireResponse> {
         match self
             .db_request(
@@ -706,32 +728,32 @@ impl RemoteConnection {
         }
     }
 
-    pub(crate) async fn lease_release(
-        &self,
-        key: &LeaseKey,
-        identity: SigKey,
-        grant_id: Uuid,
-    ) -> crate::Result<()> {
-        // Cleanup proves the current session, not a database identity that a
-        // relogin may have removed from the keyset. The grant is connection-owned.
-        let identity = self.session_identity().unwrap_or(identity);
+    pub(crate) async fn lease_release(&self, key: &LeaseKey, grant_id: Uuid) -> crate::Result<()> {
+        self.lease_cleanup_request(
+            key.root.clone(),
+            DatabaseOp::ReleaseLease {
+                name: key.name.clone(),
+                grant_id,
+            },
+        )
+        .await
+    }
+
+    async fn lease_cleanup_request(&self, root: ID, op: DatabaseOp) -> crate::Result<()> {
+        // Cleanup needs the current authenticated session, not database
+        // authority or database signer registration.
+        let _guard = self.inner.authentication.lock().await;
+        let identity = self.session_identity().unwrap_or_default();
         Self::expect_ok(
-            self.db_request(
-                key.root.clone(),
-                identity,
-                DatabaseOp::ReleaseLease {
-                    name: key.name.clone(),
-                    grant_id,
-                },
-            )
-            .await?,
+            self.request_ok(Self::authenticated_db_request(root, identity, op))
+                .await?,
         )
     }
 
     pub(crate) async fn lease_watch(
         &self,
         key: &LeaseKey,
-        identity: SigKey,
+        identity: Option<SigKey>,
         id: Uuid,
         tx: watch::Sender<Option<LeaseStatus>>,
     ) -> crate::Result<()> {
@@ -775,7 +797,6 @@ impl RemoteConnection {
     pub(crate) fn lease_cleanup_on_drop(
         &self,
         key: LeaseKey,
-        identity: SigKey,
         watch_id: Option<Uuid>,
         grant_id: Option<Uuid>,
     ) -> Box<dyn Fn() + Send + Sync> {
@@ -787,7 +808,7 @@ impl RemoteConnection {
                     _live: None,
                     signer: None,
                 }
-                .lease_cleanup(key.clone(), identity.clone(), watch_id, grant_id);
+                .lease_cleanup(key.clone(), watch_id, grant_id);
             }
         })
     }
@@ -797,7 +818,6 @@ impl RemoteConnection {
     pub(crate) fn lease_cleanup(
         &self,
         key: LeaseKey,
-        identity: SigKey,
         watch_id: Option<Uuid>,
         grant_id: Option<Uuid>,
     ) {
@@ -830,10 +850,9 @@ impl RemoteConnection {
             } else {
                 return;
             };
-            let identity = conn.session_identity().unwrap_or(identity);
             if tokio::time::timeout(
                 UNSUBSCRIBE_RTT_TIMEOUT,
-                conn.db_request(key.root, identity, op),
+                conn.lease_cleanup_request(key.root, op),
             )
             .await
             .is_err()
@@ -2153,7 +2172,7 @@ mod tests {
         let pending_key = key.clone();
         let watch_task = tokio::spawn(async move {
             pending_conn
-                .lease_watch(&pending_key, SigKey::default(), id, tx)
+                .lease_watch(&pending_key, Some(SigKey::default()), id, tx)
                 .await
         });
         let _: ServiceRequest = read_frame(&mut peer).await.unwrap().unwrap();
@@ -2196,7 +2215,7 @@ mod tests {
         );
         assert!(!rx.has_changed().unwrap());
         assert_eq!(*rx.borrow(), Some(newer));
-        let cleanup = conn.lease_cleanup_on_drop(key, SigKey::default(), Some(id), None);
+        let cleanup = conn.lease_cleanup_on_drop(key, Some(id), None);
         let (_, pubkey) = crate::auth::crypto::generate_keypair();
         *conn.inner.session.write().unwrap() = Some(SessionState {
             session_pubkey: pubkey.clone(),
@@ -2230,7 +2249,7 @@ mod tests {
         let request_key = key.clone();
         let acquisition = tokio::spawn(async move {
             request_conn
-                .lease_acquire(&request_key, SigKey::default())
+                .lease_acquire(&request_key, Some(SigKey::default()))
                 .await
         });
         let _: ServiceRequest = read_frame(&mut peer).await.unwrap().unwrap();
@@ -2319,7 +2338,7 @@ mod tests {
         let request_key = key.clone();
         let acquisition = tokio::spawn(async move {
             request_conn
-                .lease_acquire(&request_key, SigKey::default())
+                .lease_acquire(&request_key, Some(SigKey::default()))
                 .await
         });
         let _: ServiceRequest = read_frame(&mut peer).await.unwrap().unwrap();

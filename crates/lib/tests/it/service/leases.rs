@@ -563,6 +563,93 @@ async fn test_lease_owner_can_release_after_connection_relogin() {
 }
 
 #[tokio::test]
+async fn test_lease_keyed_handle_reregisters_after_relogin() {
+    let (path, _shutdown, server, _dir) = start_test_server().await;
+    create_user_via_admin(&server, "other").await;
+    let client = login_client(&path, "admin").await;
+    let (key, pubkey) = generate_keypair();
+    let db = Database::create(&client, key, Doc::new()).await.unwrap();
+    let keyless = Database::open_remote(
+        &client,
+        remote_conn(&client),
+        db.root_id(),
+        SigKey::from_pubkey(&pubkey),
+    )
+    .await
+    .unwrap()
+    .lease("runtime");
+    let lease = db.lease("runtime");
+    drop(db);
+
+    // Each re-login clears the registered database key. Exercise each lease
+    // RPC before another operation can prove possession for it.
+    client.login_account("other", "").await.unwrap();
+    assert!(keyless.status().await.is_err());
+    assert_eq!(lease.status().await.unwrap().holder, None);
+    assert_eq!(keyless.status().await.unwrap().holder, None);
+
+    client.login_account("admin", "").await.unwrap();
+    let mut watcher = lease.watch().await.unwrap();
+    assert_eq!(watcher.status().holder, None);
+
+    client.login_account("other", "").await.unwrap();
+    let guard = granted(lease.try_acquire().await.unwrap());
+    assert!(
+        timeout(Duration::from_secs(3), watcher.changed())
+            .await
+            .unwrap()
+            .unwrap()
+            .holder
+            .is_some()
+    );
+
+    client.login_account("admin", "").await.unwrap();
+    assert!(!guard.is_lost());
+    guard.release().await.unwrap();
+    // Release should not need to register the key again.
+    assert!(keyless.status().await.is_err());
+    drop(watcher);
+    let mut guard = timeout(Duration::from_secs(3), lease.wait_acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(client);
+    timeout(Duration::from_secs(3), guard.lost()).await.unwrap();
+    assert!(guard.is_lost());
+    assert!(lease.status().await.is_err());
+}
+
+#[tokio::test]
+async fn test_lease_unbound_handle_follows_current_login() {
+    let (path, _shutdown, server, _dir) = start_test_server().await;
+    let local = admin_db(&server).await;
+    create_user_via_admin(&server, "reader").await;
+    create_user_via_admin(&server, "outsider").await;
+    let reader = server.login_account("reader", "").await.unwrap();
+    let key = reader.get_default_key().unwrap();
+    let tx = local.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let client = login_client(&path, "admin").await;
+    let db = Database::open(&client, local.root_id()).await.unwrap();
+    let lease = db.lease("runtime");
+    client.login_account("reader", "").await.unwrap();
+    assert_eq!(lease.status().await.unwrap().holder, None);
+    assert_eq!(lease.watch().await.unwrap().status().holder, None);
+    assert!(lease.try_acquire().await.is_err());
+
+    client.login_account("outsider", "").await.unwrap();
+    assert!(lease.status().await.is_err());
+    assert!(lease.watch().await.is_err());
+    assert!(lease.try_acquire().await.is_err());
+}
+
+#[tokio::test]
 async fn test_lease_per_database_identity_and_shutdown_loss() {
     let (path, shutdown, _server, _dir) = start_test_server().await;
     let client = login_client(&path, "admin").await;
