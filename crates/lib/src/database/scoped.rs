@@ -1154,3 +1154,51 @@ fn outcome(
         _ => ScopedOutcome::Pending,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::database::InMemory;
+
+    #[tokio::test]
+    async fn scoped_edge_keeps_missing_main_parent_until_next_walk() {
+        let engine = InMemory::new();
+        let parent = Entry::root_builder()
+            .set_subtree_data("data", b"a")
+            .build()
+            .unwrap();
+        let id = parent.id();
+        let child = Entry::builder(id.clone())
+            .add_parent(id.clone())
+            .set_height(1)
+            .set_subtree_data("data", b"b")
+            .set_subtree_parents("data", vec![id.clone()])
+            .build()
+            .unwrap();
+        let cut = Snapshot::from([child.id()]);
+        engine.put(child.clone()).await.unwrap();
+        let history = History::load(&engine, &id, &cut).await.unwrap();
+        let past = history.past(&child.parents().unwrap());
+        let missing = Decision::Pending(vec![Need::Whole {
+            database: id.clone(),
+            entry: id.clone(),
+        }]);
+        // Ingestion races the Store check after the main walk missed the parent.
+        engine.put(parent).await.unwrap();
+        assert_eq!(
+            history
+                .edge(&engine, &id, &child, &id, "data", &past)
+                .await
+                .unwrap(),
+            missing
+        );
+        let retry = History::load(&engine, &id, &cut).await.unwrap();
+        assert_eq!(
+            retry
+                .edge(&engine, &id, &child, &id, "data", &past)
+                .await
+                .unwrap(),
+            Decision::Accepted
+        );
+    }
+}
