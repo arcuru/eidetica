@@ -74,7 +74,7 @@ Both check Account Auth without a daemon login lookup and keep their tracking/ke
 
 No historical key deletion, compatibility import, live migration or deployment occurs here.
 Old histories can still contain credentials and must not be advertised as scrubbed.
-Trusted Unix-socket clients unlock and sign in-process, but the initial wrapped credential is available before proof of possession. The combined dashboard receives browser passwords and keeps unlocked web sessions in the daemon process; the standalone dashboard handles both in its own process as a socket client. Encryption at rest does not make either interface a hostile-client sandbox. See the [service threat model](../internal/service.md#security-model).
+Trusted Unix-socket clients unlock and sign in-process, but the initial wrapped credential is available before proof of possession. The dashboard handles browser passwords and unlocked web sessions in its own process as a socket client. Encryption at rest does not make the trusted socket a hostile-client sandbox. See the [service threat model](../internal/service.md#security-model).
 See [local record formats and lifetimes](../internal/account_credentials.md).
 The [`linked_accounts_tests`](https://github.com/arcuru/eidetica/blob/main/crates/lib/tests/it/account/linked_accounts_tests.rs) join one Account by ticket from two isolated instances with distinct local keys, then reopen the joined root through ordinary login. They explicitly fetch public Identity history and test that it grants neither membership nor automatic activation.
 

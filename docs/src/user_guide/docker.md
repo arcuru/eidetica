@@ -23,12 +23,14 @@ docker run -d --name eidetica -p 127.0.0.1:5942:5942 \
 unset EIDETICA_ADMIN_PASSWORD
 ```
 
-Log in as `admin` with that password. Environment credentials are visible in
-`docker inspect`; for a deployed service, prefer a secret file readable by UID
+The default container runs peer sync (`serve`), not a browser login page.
+Environment credentials are visible in `docker inspect`; for a deployed service,
+prefer a secret file readable by UID
 1000 mounted read-only at `/run/secrets/admin_password`. The file takes priority
 over `EIDETICA_ADMIN_PASSWORD`. Missing/unreadable credentials refuse bootstrap.
 `EIDETICA_ALLOW_PASSWORDLESS_ADMIN=1` is an explicit local-development opt-in,
-not a production default; anyone who can reach the web listener can then log in.
+not a production default; a client that can reach the trusted Unix service
+socket can then log in as admin without a password.
 
 On restart, keep `/data` and omit the bootstrap password. Do not run a second
 direct backend process while the server owns its files. The HTTP listener is
@@ -39,12 +41,29 @@ plain HTTP: keep it on a trusted interface or put HTTPS in front of it.
 The bootstrap script above is the image's default command, and the image sets no
 separate entrypoint. Any arguments after the image name replace that script
 entirely: name the executable as well as its arguments. No credential bootstrap runs.
-To run the socket-only `daemon` (or another subcommand) in this image, initialize
-`/data` first — e.g. start once with a credential as shown above, stop the
-container, then run `docker run --no-healthcheck ... image /bin/eidetica daemon --socket /config/eidetica.sock`
-against the same volumes with a private, writable socket directory. The image's built-in health check calls
-`eidetica health`, an HTTP probe of `serve`/dashboard listeners; a socket-only
-daemon has no HTTP listener, so that check does not apply to it.
+To switch to the socket-only daemon, first complete the quick start, then stop
+the original container and reuse its initialized data and cache volumes:
+
+```bash
+docker stop eidetica
+docker run -d --name eidetica-daemon --no-healthcheck \
+  --mount type=volume,source=eidetica-data,target=/data \
+  --mount type=volume,source=eidetica-cache,target=/cache \
+  ghcr.io/arcuru/eidetica:dev /bin/eidetica daemon --socket /config/run/service.sock
+```
+
+The daemon creates `/config/run` with mode `0700` if it is missing. If you
+mount a socket directory to share it with a trusted client, the socket's
+parent must be owned by UID 1000, writable by that user, and not writable by
+group or others. Do not put the socket directly under a shared `/tmp`.
+The image's built-in `eidetica health` probe does not apply to the daemon,
+even with [inbound HTTP peer sync](service.md#http-peer-sync) enabled, because
+the daemon serves no `/health` endpoint.
+
+For browser access, run `eidetica-dashboard` separately wherever it can reach
+the trusted socket. Bind it to loopback on a different port from daemon HTTP
+sync. See [Service Mode](service.md#standalone-web-dashboard). Do not publish
+the trusted socket or forward it to an untrusted client.
 
 ## Configuration, data and cache directories
 
@@ -200,7 +219,7 @@ not a SQLite file. See [CLI reference](cli.md) for cache bounds and other option
 The built-in `eidetica health` probe targets `127.0.0.1:5942` inside the container. Changing the host port mapping doesn't change that address. If you change the **internal** port, replace the check with one using the actual listener URL. To probe the default manually without opening the backend:
 
 ```bash
-docker exec eidetica eidetica health
+docker exec eidetica /bin/eidetica health
 ```
 
 ## Building locally

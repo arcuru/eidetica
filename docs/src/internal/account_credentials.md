@@ -237,7 +237,7 @@ Submit stores untrusted input for verification, but a successful commit acknowle
 An incomplete proof or rejection is an error, not rollback: stored unverified content can remain for later verification.
 The resolver checks the proof against target Auth, including the declared snapshot and inherited causal floors; possession proof alone cannot establish that path. It uses locally verified histories on the verifier, not snapshots supplied without their history. The owned-app walkthrough explicitly fetches the public owner Identity on the receiving sync host before verifying the Account's delegated genesis. Ticket bootstrap can also request bounded proof from the same peer, using the daemon's device key for follow-up pulls when the requester is a socket client. It cannot recover a held database the joining key cannot read. See [transfer acceptance](bootstrap.md#transfer-acceptance) and [causal snapshot validation](../design/authentication.md#causal-snapshot-validation).
 
-The socket remains a filesystem-trusted local API. The combined dashboard unlocks signing keys in daemon memory; the standalone dashboard unlocks them in its own process as a socket client. Neither mode supplies hostile-client isolation, background-device enrollment, or private-key recovery. See the [service security model](service.md#security-model).
+The socket remains a filesystem-trusted local API. The dashboard unlocks signing keys in its own process as a socket client. This split does not supply hostile-client isolation, stronger live revocation, background-device enrollment, or private-key recovery. See the [service security model](service.md#security-model).
 
 ## Regression map
 

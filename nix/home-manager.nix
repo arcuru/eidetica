@@ -6,6 +6,9 @@
 }:
 with lib; let
   cfg = config.services.eidetica;
+  dashboard = import ./dashboard-service.nix lib cfg;
+  socket = cfg.environment.EIDETICA_SOCKET or "%t/eidetica/service.sock";
+  socketEnvironment = builtins.toJSON "EIDETICA_SOCKET=${socket}";
 in {
   options.services.eidetica = {
     enable = mkEnableOption "Eidetica decentralized database server (user service)";
@@ -26,7 +29,7 @@ in {
     dashboard = mkOption {
       type = types.bool;
       default = false;
-      description = "Host the daemon web dashboard at the configured bind address and port; requires daemon.";
+      description = "Run eidetica-dashboard alongside the Unix daemon, at the configured loopback address and port.";
     };
 
     httpSyncBind = mkOption {
@@ -35,7 +38,7 @@ in {
       example = "0.0.0.0:5942";
       description = ''
         Inbound HTTP peer sync bind (IP:port); requires daemon. Null keeps HTTP
-        client-only. An address equal to the dashboard bind shares its listener.
+        client-only. Use a distinct port when the dashboard is enabled.
         IPv6 addresses must be bracketed, for example [::1]:5942.
       '';
     };
@@ -49,7 +52,7 @@ in {
     host = mkOption {
       type = types.str;
       default = "127.0.0.1";
-      description = "Bind address. Use 0.0.0.0 for all interfaces.";
+      description = "Bind address for HTTP sync in serve mode, or a numeric loopback address for the dashboard.";
     };
 
     backend = mkOption {
@@ -88,6 +91,8 @@ in {
         assertion = !cfg.dashboard || cfg.daemon;
         message = "services.eidetica.dashboard requires services.eidetica.daemon";
       }
+      dashboard.loopbackAssertion
+      dashboard.distinctPortsAssertion
       {
         assertion = cfg.backend != "postgres" || cfg.postgresUrl != null;
         message = "services.eidetica.postgresUrl is required when backend is postgres";
@@ -114,7 +119,7 @@ in {
           if cfg.daemon
           then "daemon"
           else "serve"
-        }${optionalString cfg.dashboard " --dashboard --dashboard-host ${escapeShellArg cfg.host} --dashboard-port ${toString cfg.port}"}";
+        }";
         Restart = "on-failure";
         RestartSec = "5s";
         Environment =
@@ -124,14 +129,35 @@ in {
             "EIDETICA_BACKEND=${cfg.backend}"
             "EIDETICA_DATA_DIR=${cfg.dataDir}"
           ]
+          ++ optional cfg.daemon socketEnvironment
           ++ optional (cfg.postgresUrl != null) "EIDETICA_POSTGRES_URL=${cfg.postgresUrl}"
           ++ optional (cfg.httpSyncBind != null) "EIDETICA_HTTP_SYNC_BIND=${cfg.httpSyncBind}"
-          ++ mapAttrsToList (name: value: "${name}=${value}") cfg.environment;
+          ++ mapAttrsToList (name: value: "${name}=${value}") (
+            if cfg.daemon
+            then removeAttrs cfg.environment ["EIDETICA_SOCKET"]
+            else cfg.environment
+          );
       };
 
       Install = {
         WantedBy = ["default.target"];
       };
+    };
+
+    systemd.user.services.eidetica-dashboard = mkIf cfg.dashboard {
+      Unit = {
+        Description = "Eidetica Web Dashboard";
+        Requires = ["eidetica.service"];
+        After = ["eidetica.service"];
+        PartOf = ["eidetica.service"];
+      };
+      Service = {
+        ExecStart = dashboard.command;
+        Environment = [socketEnvironment];
+        Restart = "on-failure";
+        RestartSec = "5s";
+      };
+      Install.WantedBy = ["default.target"];
     };
   };
 }

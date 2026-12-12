@@ -2,20 +2,20 @@
 
 use std::{fmt::Write, io::Cursor};
 
-use axum::{extract::RawQuery, http::header};
+use axum::{
+    http::{StatusCode, header},
+    response::{Html, IntoResponse, Response},
+};
 use eidetica::{
-    Database, Result, Snapshot,
-    account::{Account, IdentityStatus},
+    Database, ID, Result, Snapshot,
+    account::{Account, AccountSession, IdentityStatus},
+    auth::crypto::PublicKey,
     store::{Registered, Table},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::form_urlencoded;
 
-use super::{
-    AccountSession, AppState, Cookies, Html, ID, IntoResponse, PublicKey, Redirect, Response,
-    SESSION_COOKIE, State, StatusCode,
-};
 use crate::templates::{COMMON_STYLES, html_escape as escape};
 
 const ROUTE: &str = "/dashboard/accounts";
@@ -144,22 +144,7 @@ fn data_namespace(namespace: &str) -> bool {
     !matches!(namespace, "accounts" | "identities")
 }
 
-pub(super) async fn browse(
-    State(state): State<AppState>,
-    cookies: Cookies,
-    RawQuery(query): RawQuery,
-) -> Response {
-    let Some(cookie) = cookies.get(SESSION_COOKIE) else {
-        return Redirect::to("/login").into_response();
-    };
-    let Some(user) = state.sessions.get_user(cookie.value()).await else {
-        return Redirect::to("/login").into_response();
-    };
-    let user = user.read().await;
-    browse_session(&user, query.as_deref()).await
-}
-
-pub(crate) async fn browse_session(user: &AccountSession, query: Option<&str>) -> Response {
+pub(super) async fn browse_session(user: &AccountSession, query: Option<&str>) -> Response {
     let location = Location::parse(query.unwrap_or_default());
     let content = match &location {
         Some(location) => content(user, location).await,

@@ -47,8 +47,13 @@ Use the same socket path for the daemon and its clients. Protect the daemon
 data directory and socket path. An empty password does not protect a
 passwordless login's key bundle from someone who can read it.
 
-`eidetica serve` is a separate HTTP server and dashboard mode, normally on port 5942 (`--port`/`EIDETICA_PORT`). It opens the backend directly, so do not run it against the same SQLite
-data directory while `eidetica daemon` owns that directory.
+`eidetica serve` is a separate peer HTTP sync server, normally on port 5942
+(`--port`/`EIDETICA_PORT`). It opens the backend directly, so do not run it
+against the same SQLite data directory while `eidetica daemon` owns that
+directory. To accept [inbound HTTP peer sync](../../docs/src/user_guide/service.md#http-peer-sync),
+configure `--http-sync-bind` on the daemon instead. For browser access, run
+`eidetica-dashboard --socket "$EIDETICA_SOCKET"` with the daemon's actual
+socket path and a different port from the daemon's HTTP sync listener.
 
 The daemon owns synchronization and advertises the addresses embedded in an
 Eidetica database ticket. `setup` calls the public `AccountSession::join` API through the

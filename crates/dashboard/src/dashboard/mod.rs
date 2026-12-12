@@ -1,4 +1,6 @@
-//! Standalone HTTP adapter for the shared dashboard presentation.
+//! Web dashboard backed by ordinary Unix Service clients.
+
+mod accounts;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -32,7 +34,6 @@ use tower_cookies::{Cookie, CookieManagerLayer, Cookies, cookie::SameSite};
 use uuid::Uuid;
 
 use crate::{
-    commands::serve::{accounts, form_origin, handle_register_submit},
     forms::{
         self, AccessDecisionForm, DatabaseQuery, LoginForm, SyncPreferencesForm, TrackDatabaseForm,
     },
@@ -192,6 +193,48 @@ fn router(state: Web) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), local_host))
         .layer(CookieManagerLayer::new())
         .with_state(state)
+}
+
+// All browser form writes (including login) require an Origin matching the
+// request's own Host.
+fn form_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|h| h.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let parsed = url::Url::parse(origin).map_err(|_| StatusCode::FORBIDDEN)?;
+    let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
+    let host = if host.contains(':') && !host.ends_with(']') {
+        host.to_string()
+    } else {
+        format!("{host}:{default_port}")
+    };
+    if matches!(parsed.scheme(), "http" | "https")
+        && parsed.path() == "/"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed
+            .host_str()
+            .is_some_and(|h| format!("{h}:{}", parsed.port_or_known_default().unwrap_or(0)) == host)
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+/// Handler for POST /register - Registration is disabled
+async fn handle_register_submit(headers: HeaderMap) -> Response {
+    if let Err(code) = form_origin(&headers) {
+        return code.into_response();
+    }
+    Html(templates::register_page()).into_response()
 }
 
 async fn local_host(State(state): State<Web>, request: Request, next: Next) -> Response {
@@ -849,3 +892,50 @@ fn unavailable() -> Response {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    fn headers(host: &str, origin: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::HOST, host.parse().unwrap());
+        if let Some(origin) = origin {
+            headers.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn form_posts_require_same_origin() {
+        let host = "127.0.0.1:3000";
+        assert_eq!(
+            form_origin(&headers(host, None)),
+            Err(StatusCode::FORBIDDEN)
+        );
+        for bad in ["http://elsewhere:3000", "http://127.0.0.1:3001", "null"] {
+            assert_eq!(
+                form_origin(&headers(host, Some(bad))),
+                Err(StatusCode::FORBIDDEN),
+                "accepted {bad}"
+            );
+        }
+        assert_eq!(
+            form_origin(&headers(host, Some("http://127.0.0.1:3000"))),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn form_origin_applies_default_ports() {
+        let proxied = headers("db.example.com", Some("https://db.example.com"));
+        assert_eq!(form_origin(&proxied), Ok(()));
+        let downgraded = headers("db.example.com", Some("http://db.example.com:443"));
+        assert_eq!(form_origin(&downgraded), Err(StatusCode::FORBIDDEN));
+        assert_eq!(
+            form_origin(&headers("[::1]:3000", Some("http://[::1]:3000"))),
+            Ok(())
+        );
+        assert_eq!(form_origin(&headers("[::1]", Some("http://[::1]"))), Ok(()));
+    }
+}
