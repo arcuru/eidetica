@@ -27,29 +27,6 @@ use std::{
 };
 use tokio::sync::{Notify, Semaphore};
 
-#[tokio::test]
-async fn socket_write_visible_to_dashboard() {
-    let Ok(socket) = std::env::var("EIDETICA_EXTERNAL_SOCKET") else {
-        return;
-    };
-    let instance = eidetica::Instance::connect(format!("unix://{socket}"))
-        .await
-        .expect("connect to real daemon");
-    let mut admin = instance.login_account("admin", "").await.expect("login");
-    let mut settings = eidetica::crdt::Doc::new();
-    settings.set("name", "socket_written_database");
-    let key = admin.get_default_key().expect("default key");
-    let db = admin
-        .create_database(settings, &key)
-        .await
-        .expect("write over socket");
-    std::fs::write(
-        std::env::var("EIDETICA_EXTERNAL_DB_ID_FILE").expect("result path"),
-        db.root_id().to_string(),
-    )
-    .expect("record ID for dashboard assertion");
-}
-
 async fn public_database(instance: &Instance, username: &str) -> eidetica::Database {
     let mut user = instance.login_account(username, "").await.unwrap();
     let key = user.get_default_key().unwrap();
@@ -88,6 +65,11 @@ async fn daemon_http_inbound_sync() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let daemon = Instance::connect(format!("unix://{socket}")).await.unwrap();
         let mut admin = daemon.login_account("admin", "").await.unwrap();
+        assert_eq!(
+            reqwest::get(format!("http://{address}/login")).await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "the peer sync listener must not serve a UI"
+        );
         let private = admin
             .create_database(Doc::new(), &admin.get_default_key().unwrap())
             .await
@@ -304,7 +286,7 @@ async fn daemon_http_outbound_without_listener() {
 }
 
 #[tokio::test]
-async fn daemon_shared_http_listener_survives_final_flush() {
+async fn daemon_http_listener_survives_final_flush() {
     let Ok(binary) = std::env::var("EIDETICA_BIN") else {
         return;
     };
@@ -374,23 +356,13 @@ async fn daemon_shared_http_listener_survives_final_flush() {
                 .await
                 .unwrap();
         });
-        let mut daemon = DaemonChild::spawn(
-            &binary,
-            &ticket,
-            &[
-                "--dashboard",
-                "--dashboard-port",
-                "0",
-                "--http-sync-bind",
-                "127.0.0.1:0",
-            ],
-        );
+        let mut daemon = DaemonChild::spawn(&binary, &ticket, &["--http-sync-bind", "127.0.0.1:0"]);
         let client = daemon.connect().await;
         let url = daemon
             .log()
             .lines()
-            .find_map(|line| line.strip_prefix("Dashboard listening on "))
-            .expect("shared dashboard address")
+            .find_map(|line| line.strip_prefix("HTTP sync listening on "))
+            .expect("HTTP peer address")
             .to_string();
         let mut admin = client.login_account("admin", "").await.unwrap();
         let key = admin.get_default_key().unwrap();
@@ -417,19 +389,8 @@ async fn daemon_shared_http_listener_survives_final_flush() {
             .timeout(Duration::from_millis(200))
             .build()
             .unwrap();
-        loop {
+        while daemon.socket.exists() {
             daemon.assert_running();
-            if let Ok(response) = http
-                .post(format!("{url}/login"))
-                .header("Origin", &url)
-                .form(&[("username", "admin")])
-                .send()
-                .await
-                && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                && !daemon.socket.exists()
-            {
-                break;
-            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
@@ -459,5 +420,5 @@ async fn daemon_shared_http_listener_survives_final_flush() {
         peer_task.await.unwrap();
     })
     .await
-    .expect("shared listener final flush must be bounded");
+    .expect("HTTP listener final flush must be bounded");
 }
