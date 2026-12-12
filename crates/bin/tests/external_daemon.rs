@@ -494,6 +494,30 @@ async fn daemon_shared_http_listener_survives_final_flush() {
             .expect("shared dashboard address")
             .to_string();
         let mut admin = client.login_account("admin", "").await.unwrap();
+        let bytes = b"blob from the shared daemon listener";
+        let cid = client.put_blob(bytes.to_vec()).await.unwrap();
+        let outbound = peer.sync().unwrap();
+        outbound
+            .register_transport("http", HttpTransport::builder())
+            .await
+            .unwrap();
+        let address = Address::http(url.as_str());
+        assert_eq!(
+            outbound
+                .query_blob_availability(&address, std::slice::from_ref(&cid))
+                .await
+                .unwrap(),
+            [true]
+        );
+        assert_eq!(
+            outbound
+                .fetch_blob_range_from_peer(&address, &cid, 2..12)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&bytes[2..12])
+        );
+        println!("BLOB_SHARED_DAEMON both POSTs reached the shared listener; verified range=10");
         let key = admin.get_default_key().unwrap();
         admin
             .track_database(db.root_id().clone(), &key, SyncSettings::on_commit())
