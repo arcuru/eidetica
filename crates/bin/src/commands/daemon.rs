@@ -489,6 +489,7 @@ mod tests {
                 device_key_dir: None,
                 cache_bytes: None,
                 cache_namespaces: 1024,
+                blob_dir: None,
             },
         }
     }
@@ -541,6 +542,7 @@ mod tests {
             device_key_dir: None,
             cache_bytes: None,
             cache_namespaces: 1024,
+            blob_dir: None,
         })
         .await
         .unwrap();
@@ -572,6 +574,7 @@ mod tests {
             device_key_dir: None,
             cache_bytes: None,
             cache_namespaces: 1024,
+            blob_dir: None,
         })
         .await
         .unwrap();
@@ -724,6 +727,7 @@ mod tests {
             device_key_dir: None,
             cache_bytes: None,
             cache_namespaces: 1024,
+            blob_dir: None,
         })
         .await
         .unwrap();
@@ -762,6 +766,7 @@ mod tests {
             device_key_dir: None,
             cache_bytes: None,
             cache_namespaces: 1024,
+            blob_dir: None,
         })
         .await
         .unwrap();

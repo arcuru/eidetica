@@ -354,16 +354,20 @@ format counters, not release versions or stability levels. Check the
 [supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
 for your stored format before upgrading. SQL schema, version and any label or tip
 changes commit together. The SQL v7 upgrade backfills verified index ancestry;
-v9 adds Verified Store tips. Rehearse on an offline copy first. An inconsistent
-Verified prefix aborts the upgrade; preserve the backup rather than rewriting
-labels. InMemory rebuilds both indexes on load and still writes JSON `_v: 4`. Format migration does not reverify history.
+v9 adds Verified Store tips; v10 adds blob storage. Upgrading from mainline v9
+preserves the already retained history indexes. Rehearse on an offline copy
+first. An inconsistent Verified prefix aborts the v9 backfill; preserve the
+backup rather than rewriting labels. InMemory rebuilds both indexes on load
+and writes JSON `_v: 5` with blob storage. Format migration does not reverify
+history.
 
 A matching version number does not make a candidate layout a supported mainline
 format. The divergent experimental SQL `4` and InMemory JSON `3` layouts are
 unsupported even though their mainline counterparts can be upgraded. SQL
 version `1` and any SQL layout containing `verified_prefix` are refused before
 schema initialization. InMemory version `1` is also refused. A trust reset does
-not convert unsupported formats.
+not convert unsupported formats. SQL version `8` and experimental blob
+layouts on older markers are refused, not migrated.
 
 For an old candidate instance, keep it stopped and retain an untouched offline
 backup (including SQLite WAL/SHM files when present, or a consistent PostgreSQL
@@ -453,3 +457,11 @@ including dependencies already present but Unverified. The manual sequence
 remains available when peers cannot supply the proof.
 See the [causal authorization contract](../design/authentication.md#delegated-database-references)
 for pointer rewinds, effective removal and the nested-floor recovery limitation.
+
+### Blob directory
+
+Commands opening a backend accept `--blob-dir` (`EIDETICA_BLOB_DIR`).
+SQL backends use it for large blob files, defaulting to `<data-dir>/blobs`; small blobs and Bao outboards stay in SQL.
+InMemory stores blobs in its saved snapshot and does not use this directory.
+Back up SQL storage together with the blob directory while the backend is stopped.
+See [Blob Storage](concepts/blobs.md).

@@ -220,18 +220,23 @@ pub async fn create_backend(
                 "Using in-memory backend with persistence at {}",
                 json_path.display()
             );
-            match InMemory::load_from_file_with_cache_policy(&json_path, policy).await {
-                Ok(backend) => {
-                    tracing::info!("Loaded existing data from {}", json_path.display());
-                    Ok(Box::new(backend))
-                }
-                Err(_) => {
-                    tracing::info!("Starting with fresh database");
-                    Ok(Box::new(InMemory::new_with_cache_policy(policy)))
-                }
-            }
+            // Missing snapshots start empty; malformed or unsupported files must
+            // surface their error, never become a fresh backend on the next save.
+            Ok(Box::new(
+                InMemory::load_from_file_with_cache_policy(&json_path, policy).await?,
+            ))
         }
     }
+}
+
+fn blob_dir(config: &BackendConfig) -> PathBuf {
+    config.blob_dir.clone().unwrap_or_else(|| {
+        config
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("blobs")
+    })
 }
 
 async fn connect_postgres(
@@ -249,7 +254,7 @@ async fn connect_postgres(
     match Postgres::connect_with_cache_policy(url, policy).await {
         Ok(backend) => {
             tracing::info!("Connected to PostgreSQL successfully");
-            Ok(backend)
+            Ok(backend.with_blob_dir(blob_dir(config)))
         }
         Err(e) => Err(format!("Failed to connect to PostgreSQL at {}: {}", display_url, e).into()),
     }
@@ -276,11 +281,17 @@ pub async fn open_sqlite(
 ) -> Result<SqlxBackend, Box<dyn std::error::Error>> {
     if separate_cache(config)?.is_some() {
         return Ok(
-            SqlxBackend::open_sqlite_with_memory_cache(path, primary_policy(config)?).await?,
+            SqlxBackend::open_sqlite_with_memory_cache(path, primary_policy(config)?)
+                .await?
+                .with_blob_dir(blob_dir(config)),
         );
     }
     let cache_dir = cache_dir(config).await?;
-    Ok(SqlxBackend::open_sqlite_with_cache_dir(path, &cache_dir, cache_policy(config)).await?)
+    Ok(
+        SqlxBackend::open_sqlite_with_cache_dir(path, &cache_dir, cache_policy(config))
+            .await?
+            .with_blob_dir(blob_dir(config)),
+    )
 }
 
 /// Route Derived state from an opened primary to the selected cache engine.
@@ -338,7 +349,7 @@ mod cache_policy_tests {
     use crate::cli::{Cli, Commands};
     use clap::Parser;
 
-    fn parse(args: &[&str]) -> BackendConfig {
+    pub(super) fn parse(args: &[&str]) -> BackendConfig {
         let cli = Cli::try_parse_from(args).unwrap();
         let Some(Commands::Daemon(daemon)) = cli.command else {
             panic!("expected daemon");
@@ -507,5 +518,112 @@ mod maintenance_tests {
         drop(schedule);
         sleep(Duration::from_secs(3600)).await;
         assert_eq!(passes.get(), 2);
+    }
+}
+
+#[cfg(test)]
+mod blob_integration_tests {
+    use super::*;
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn blob_candidate_inmemory_open_refuses_without_replacing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eidetica.json");
+        let original = br#"{"_v":3,"entries":{},"blobs":{},"blob_accessed":{},"blob_pins":[]}"#;
+        std::fs::write(&path, original).unwrap();
+        let cli = Cli::try_parse_from([
+            "eidetica",
+            "daemon",
+            "--backend",
+            "inmemory",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        let Some(Commands::Daemon(args)) = cli.command else {
+            panic!("daemon config");
+        };
+        assert!(
+            create_backend(&args.backend_config).await.is_err(),
+            "must not turn unsupported storage into a fresh backend"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn blob_sqlite_split_cache_preserves_disk_tier_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let blobs = dir.path().join("chosen-blobs");
+        let cli = Cli::try_parse_from([
+            "eidetica",
+            "daemon",
+            "--backend",
+            "sqlite",
+            "--cache-backend",
+            "inmemory",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--blob-dir",
+            blobs.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Some(Commands::Daemon(args)) = cli.command else {
+            panic!("daemon config");
+        };
+        let bytes = vec![71u8; 40_000];
+        let cid = eidetica::ID::from_bytes(&bytes);
+        let backend = create_backend(&args.backend_config).await.unwrap();
+        backend.put_blob(&cid, bytes.clone()).await.unwrap();
+        let mut entries = std::fs::read_dir(&blobs).unwrap();
+        let file = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+        backend.clear_derived_store_state().await.unwrap();
+        assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(bytes.clone()));
+        drop(backend);
+        let reopened = create_backend(&args.backend_config).await.unwrap();
+        assert_eq!(reopened.get_blob(&cid).await.unwrap(), Some(bytes));
+    }
+
+    #[tokio::test]
+    async fn blob_sqlite_independent_databases_can_share_the_configured_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("shared-blobs");
+        let config = |name| {
+            let data = dir.path().join(name);
+            super::cache_policy_tests::parse(&[
+                "eidetica",
+                "daemon",
+                "--backend",
+                "sqlite",
+                "--cache-dir",
+                dir.path().to_str().unwrap(),
+                "--data-dir",
+                data.to_str().unwrap(),
+                "--blob-dir",
+                blobs.to_str().unwrap(),
+            ])
+        };
+        let first_config = config("first");
+        let second_config = config("second");
+        let first = create_backend(&first_config).await.unwrap();
+        let second = create_backend(&second_config).await.unwrap();
+        let bytes = vec![71u8; 40_000];
+        let cid = eidetica::ID::from_bytes(&bytes);
+        first.put_blob(&cid, bytes.clone()).await.unwrap();
+        second.put_blob(&cid, bytes.clone()).await.unwrap();
+        assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 2);
+        drop(first);
+        drop(second);
+
+        let reopened = create_backend(&first_config).await.unwrap();
+        assert!(reopened.delete_blob(&cid).await.unwrap());
+        assert_eq!(reopened.get_blob(&cid).await.unwrap(), None);
+        let other = create_backend(&second_config).await.unwrap();
+        assert_eq!(other.get_blob(&cid).await.unwrap(), Some(bytes));
+        assert_eq!(std::fs::read_dir(&blobs).unwrap().count(), 1);
     }
 }

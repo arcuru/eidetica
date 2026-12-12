@@ -4,7 +4,7 @@
 //! the in-memory database state to/from JSON files.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{Mutex, RwLock},
 };
@@ -25,8 +25,10 @@ use crate::{
 /// Internal JSON format revision counter, independent of release versions and
 /// the SQL schema counter. v0 reconstructs verification on load; v2 persists
 /// Verified tips; v3 adds local account records; v4 retains the non-Failed
-/// frontier and child counts. Unreleased v1 prefix files are refused.
-const PERSISTENCE_VERSION: u8 = 4;
+/// frontier and child counts; v5 adds blob storage. Experimental layouts
+/// that reused mainline markers are refused.
+const NON_FAILED_VERSION: u8 = 4;
+const PERSISTENCE_VERSION: u8 = 5;
 
 /// Helper to check if version is default (0) for serde skip_serializing_if
 fn is_v0(v: &u8) -> bool {
@@ -40,7 +42,10 @@ where
 {
     use serde::Deserialize;
     let version = u8::deserialize(deserializer)?;
-    if !matches!(version, 0 | 2 | 3 | PERSISTENCE_VERSION) {
+    if !matches!(
+        version,
+        0 | 2 | 3 | NON_FAILED_VERSION | PERSISTENCE_VERSION
+    ) {
         return Err(serde::de::Error::custom(format!(
             "unsupported persistence version {version}; newest supported version \
              is {PERSISTENCE_VERSION} (v0 files rebuild retained state on load)"
@@ -90,6 +95,26 @@ struct SerializableDatabase {
     /// Persisted since v4; older supported files reconstruct only this index.
     #[serde(default)]
     non_failed: Option<HashMap<ID, NonFailedState>>,
+    /// Blob bytes cannot be rebuilt from Entries, so snapshots include them.
+    /// Presence is tracked so experimental snapshots cannot masquerade as mainline.
+    #[serde(default, deserialize_with = "present")]
+    blobs: Option<HashMap<ID, Vec<u8>>>,
+    /// Per-blob last-access time (epoch ms) for LRU eviction.
+    #[serde(default, deserialize_with = "present")]
+    blob_accessed: Option<HashMap<ID, i64>>,
+    /// Blob pins (`(user_id, database_id, blob_cid)`): the local GC root set.
+    #[serde(default, deserialize_with = "present")]
+    blob_pins: Option<HashSet<(String, String, ID)>>,
+}
+
+// Unlike Option's normal decoder, an explicitly present null is not treated as
+// an absent field. Old supported snapshots have no blob fields at all.
+fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 impl Serialize for InMemory {
@@ -125,6 +150,9 @@ impl Serialize for InMemory {
                     })
                     .collect(),
                 non_failed: Some(inner.non_failed.clone()),
+                blobs: Some(inner.blobs.clone()),
+                blob_accessed: Some(inner.blob_accessed.clone()),
+                blob_pins: Some(inner.blob_pins.clone()),
             }
         };
 
@@ -139,6 +167,24 @@ impl<'de> Deserialize<'de> for InMemory {
     {
         // Version validation happens via deserialize_with on SerializableDatabase._v
         let serializable = SerializableDatabase::deserialize(deserializer)?;
+        let blob_fields = [
+            serializable.blobs.is_some(),
+            serializable.blob_accessed.is_some(),
+            serializable.blob_pins.is_some(),
+        ];
+        if serializable.version < PERSISTENCE_VERSION && blob_fields.iter().any(|present| *present)
+        {
+            return Err(serde::de::Error::custom(
+                "unsupported experimental blob snapshot",
+            ));
+        }
+        if serializable.version == PERSISTENCE_VERSION
+            && blob_fields.iter().any(|present| !*present)
+        {
+            return Err(serde::de::Error::custom(
+                "current snapshot is missing authoritative blob fields",
+            ));
+        }
 
         if serializable.version == 3 && serializable.non_failed.is_some() {
             return Err(serde::de::Error::custom(
@@ -159,6 +205,9 @@ impl<'de> Deserialize<'de> for InMemory {
             verified: serializable.verified,
             verified_index_parents: HashMap::new(),
             non_failed: serializable.non_failed.unwrap_or_default(),
+            blobs: serializable.blobs.unwrap_or_default(),
+            blob_accessed: serializable.blob_accessed.unwrap_or_default(),
+            blob_pins: serializable.blob_pins.unwrap_or_default(),
         };
         // v0 files predate the retained verified state: rebuild every
         // touched tree from entries and statuses so the hot path never
@@ -204,7 +253,7 @@ impl<'de> Deserialize<'de> for InMemory {
             }
         }
 
-        if serializable.version < PERSISTENCE_VERSION {
+        if serializable.version < NON_FAILED_VERSION {
             inner.non_failed =
                 storage::rebuild_all_non_failed(&inner, false).map_err(serde::de::Error::custom)?;
         }
@@ -355,7 +404,7 @@ mod persistence_tests {
         assert_eq!(before.tips(), std::slice::from_ref(&a_id));
 
         let value = serde_json::to_value(&backend).expect("serializes");
-        assert_eq!(value["_v"], 4);
+        assert_eq!(value["_v"], PERSISTENCE_VERSION);
         let tree_key = root_id.to_string();
         assert_eq!(
             value["verified"][tree_key.as_str()]
@@ -392,12 +441,12 @@ mod persistence_tests {
         assert_eq!(loaded.main_history_read_counts().1, 0);
 
         let mut future = value;
-        future["_v"] = 5.into();
+        future["_v"] = (PERSISTENCE_VERSION + 1).into();
         assert!(
             serde_json::from_value::<InMemory>(future)
                 .unwrap_err()
                 .to_string()
-                .contains("unsupported persistence version 5")
+                .contains(&format!("unsupported persistence version {}", PERSISTENCE_VERSION + 1))
         );
     }
 
@@ -409,6 +458,10 @@ mod persistence_tests {
         let mut value = serde_json::to_value(&backend).expect("serializes");
         value.as_object_mut().unwrap().remove("verified");
         value.as_object_mut().unwrap().remove("_v");
+        value.as_object_mut().unwrap().remove("non_failed");
+        for field in ["blobs", "blob_accessed", "blob_pins"] {
+            value.as_object_mut().unwrap().remove(field);
+        }
 
         let loaded: InMemory = serde_json::from_value(value).expect("v0 still loads");
         let after =
@@ -424,6 +477,9 @@ mod persistence_tests {
         let (backend, root_id, _) = verified_chain();
         let mut value = serde_json::to_value(&backend).expect("serializes");
         value["_v"] = 2.into();
+        for field in ["blobs", "blob_accessed", "blob_pins"] {
+            value.as_object_mut().unwrap().remove(field);
+        }
         value.as_object_mut().unwrap().remove("local_accounts");
         value.as_object_mut().unwrap().remove("non_failed");
         value["verified"] = serde_json::Value::Object(Default::default());
@@ -670,16 +726,21 @@ mod non_failed_tests {
                 .unwrap()
         );
         let original = serde_json::to_value(&backend).unwrap();
-        for version in [2, 3, PERSISTENCE_VERSION] {
+        for version in [2, 3, NON_FAILED_VERSION, PERSISTENCE_VERSION] {
             let mut value = original.clone();
             value["_v"] = version.into();
+            if version < PERSISTENCE_VERSION {
+                for field in ["blobs", "blob_accessed", "blob_pins"] {
+                    value.as_object_mut().unwrap().remove(field);
+                }
+            }
             if version == 3 {
                 assert!(
                     serde_json::from_value::<InMemory>(value.clone()).is_err(),
                     "the divergent experimental v3 layout is not a mainline fixture"
                 );
             }
-            if version < PERSISTENCE_VERSION {
+            if version < NON_FAILED_VERSION {
                 value.as_object_mut().unwrap().remove("non_failed");
             }
             if version == 2 {
@@ -736,8 +797,22 @@ mod non_failed_tests {
         backend.put(root).await.unwrap();
         let mut value = serde_json::to_value(&backend).unwrap();
         value["non_failed"] = serde_json::json!({});
-        let loaded: InMemory = serde_json::from_value(value).unwrap();
+        let loaded: InMemory = serde_json::from_value(value.clone()).unwrap();
         assert!(loaded.non_failed_snapshot(&tree).await.unwrap().is_empty());
+
+        value["_v"] = NON_FAILED_VERSION.into();
+        assert!(serde_json::from_value::<InMemory>(value.clone()).is_err());
+        for field in ["blobs", "blob_accessed", "blob_pins"] {
+            value.as_object_mut().unwrap().remove(field);
+        }
+        let upgraded: InMemory = serde_json::from_value(value).unwrap();
+        assert!(
+            upgraded
+                .non_failed_snapshot(&tree)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         loaded.repair_verification(&tree).await.unwrap();
         assert_eq!(
             loaded.non_failed_snapshot(&tree).await.unwrap(),

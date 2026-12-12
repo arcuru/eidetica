@@ -27,6 +27,14 @@ fn private_tempdir() -> tempfile::TempDir {
     dir
 }
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub fn only_blob_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut files = std::fs::read_dir(dir).unwrap();
+    let file = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    file
+}
+
 // Re-export tokio test macro for convenience
 pub use tokio;
 

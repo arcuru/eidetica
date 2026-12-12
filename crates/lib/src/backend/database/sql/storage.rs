@@ -2,12 +2,17 @@
 //!
 //! This module implements the core CRUD operations for entries using sqlx.
 
+use std::collections::HashSet;
+
+use sqlx::Connection;
+use uuid::Uuid;
+
 use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
-    CacheScope, InstanceMetadata, InstanceSecrets, RecordMutations, RecordPage, RecordRange,
-    RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest, VerificationStatus,
-    private_cache,
+    BlobMeta, CacheScope, InstanceMetadata, InstanceSecrets, RecordMutations, RecordPage,
+    RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
+    VerificationStatus, private_cache,
 };
 use crate::entry::{Entry, ID};
 
@@ -1262,4 +1267,432 @@ pub async fn set_instance_secrets(backend: &SqlxBackend, secrets: &InstanceSecre
     }
 
     Ok(())
+}
+// === Blob Storage (content-addressed, durable) ===
+
+/// Blobs up to 16 KiB stay inline in SQL. Larger blobs use a content-addressed
+/// file when a blob directory is configured. This internal threshold affects
+/// new writes only; reads follow each row's recorded location.
+const INLINE_BLOB_THRESHOLD: u64 = 16 * 1024;
+
+fn parse_file_id(file_id: Option<String>) -> Result<Option<Uuid>> {
+    file_id
+        .map(|id| {
+            Uuid::parse_str(&id).map_err(|_| {
+                BackendError::StateInconsistency {
+                    reason: "invalid blob file ID".into(),
+                }
+                .into()
+            })
+        })
+        .transpose()
+}
+
+/// Store verified bytes under their content address. The file is durable before
+/// the row can commit; an interrupted publication can leave only an orphan.
+pub async fn put_blob(backend: &SqlxBackend, cid: &ID, data: Vec<u8>) -> Result<()> {
+    let size = data.len() as i64;
+    let outboard = crate::blob::bao::compute_outboard(&data);
+    // Physical files belong to a row generation, not a CID. Two databases
+    // may use the same directory, and reinsertions must not reuse a name
+    // that a previously committed deletion may still be unlinking.
+    let proposed_id = (backend.blob_dir().is_some() && data.len() as u64 > INLINE_BLOB_THRESHOLD)
+        .then(Uuid::new_v4);
+    let inline_data = proposed_id.is_none().then_some(data.as_slice());
+
+    let mut tx = backend
+        .pool()
+        .begin()
+        .await
+        .sql_context("Failed to begin blob put")?;
+    let cid = cid.to_string();
+    let inserted = sqlx::query(
+        "INSERT INTO blobs (cid, size, file_id, data, outboard) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (cid) DO NOTHING",
+    )
+    .bind(&cid)
+    .bind(size)
+    .bind(proposed_id.map(|id| id.to_string()))
+    .bind(inline_data)
+    .bind(&outboard)
+    .execute(&mut *tx)
+    .await
+    .sql_context("Failed to store blob")?
+    .rows_affected()
+        != 0;
+
+    let file_id = if inserted {
+        proposed_id
+    } else {
+        // Follow the existing row's tier (including reopen without a tier).
+        // Hold the row stable through republication. SQLite is already holding
+        // its writer lock, obtained by the INSERT.
+        let query = if backend.is_sqlite() {
+            "SELECT file_id FROM blobs WHERE cid = $1"
+        } else {
+            "SELECT file_id FROM blobs WHERE cid = $1 FOR UPDATE"
+        };
+        let (file_id,): (Option<String>,) = sqlx::query_as(query)
+            .bind(&cid)
+            .fetch_one(&mut *tx)
+            .await
+            .sql_context("Failed to read existing blob tier")?;
+        parse_file_id(file_id)?
+    };
+    if let Some(file_id) = file_id {
+        let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
+        super::blob_disk::write_atomic(dir, file_id, &data).await?;
+    }
+    tx.commit().await.sql_context("Failed to commit blob put")
+}
+
+/// Read a byte range of a blob's `data` without materializing the whole blob,
+/// using the backend's native 1-indexed substring (SQLite `substr(b, from,
+/// for)`, Postgres `substring(b FROM from FOR for)`). `range` is clamped to the
+/// stored bytes: an over-long `end` yields the available tail and an
+/// empty/past-the-end range yields empty bytes. Returns `Ok(None)` only if the
+/// blob is not held.
+///
+/// Offsets are bound as `i32`, the native width of both dialects' substring
+/// arguments — the `DEFAULT_MAX_BLOB_BYTES` cap keeps every offset well inside
+/// 32 bits, so the saturating casts never actually clamp. Raising the cap past
+/// ~2 GiB would require widening this (and moving to a disk tier for the data
+/// anyway, since a >2 GiB SQL BLOB column is its own problem).
+pub async fn get_blob_range(
+    backend: &SqlxBackend,
+    cid: &ID,
+    range: std::ops::Range<u64>,
+) -> Result<Option<Vec<u8>>> {
+    let pool = backend.pool();
+    // 1-indexed start for both dialects; length is the half-open span. Bound as
+    // i32 so each dialect hits its native substring(_, int, int) signature.
+    let start = range.start.saturating_add(1).min(i32::MAX as u64) as i32;
+    let len = range.end.saturating_sub(range.start).min(i32::MAX as u64) as i32;
+
+    // Check the backing length even when metadata selected an empty window.
+    // For inline data the length and substring come from the same row.
+    let sql = if backend.is_sqlite() {
+        "SELECT size, file_id, CAST(length(data) AS BIGINT), substr(data, $2, $3) FROM blobs WHERE cid = $1"
+    } else {
+        "SELECT size, file_id, CAST(octet_length(data) AS BIGINT), substring(data FROM $2 FOR $3) FROM blobs WHERE cid = $1"
+    };
+
+    let row = sqlx::query_as::<_, (i64, Option<String>, Option<i64>, Option<Vec<u8>>)>(sql)
+        .bind(cid.to_string())
+        .bind(start)
+        .bind(len)
+        .fetch_optional(pool)
+        .await
+        .sql_context("Failed to read blob range")?;
+
+    let Some((size, file_id, inline_size, bytes)) = row else {
+        return Ok(None);
+    };
+    let size = blob_size(cid, size)?;
+    if let Some(file_id) = parse_file_id(file_id)? {
+        let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
+        return super::blob_disk::read_range(dir, file_id, cid, size, range)
+            .await?
+            .map(Some)
+            .ok_or_else(|| blob_file_missing(cid));
+    }
+    let inline_size = inline_size.ok_or_else(|| blob_inline_missing(cid))?;
+    verify_blob_size(cid, size, blob_size(cid, inline_size)?)?;
+    // SQLite substr() of an empty BLOB returns NULL even though length() is 0.
+    if size == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    bytes.map(Some).ok_or_else(|| blob_inline_missing(cid))
+}
+
+fn blob_size(cid: &ID, size: i64) -> Result<u64> {
+    u64::try_from(size).map_err(|_| {
+        BackendError::StateInconsistency {
+            reason: format!("negative size for blob {cid}"),
+        }
+        .into()
+    })
+}
+
+pub(super) fn verify_blob_size(cid: &ID, declared: u64, actual: u64) -> Result<()> {
+    if declared != actual {
+        return Err(BackendError::BlobSizeMismatch {
+            cid: cid.clone(),
+            declared,
+            actual,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn blob_inline_missing(cid: &ID) -> crate::Error {
+    BackendError::StateInconsistency {
+        reason: format!("missing inline data for blob {cid}"),
+    }
+    .into()
+}
+
+/// Error for an on-disk blob whose backend has no blob dir —
+/// i.e. the database was opened without the blob tier that originally wrote it.
+/// The bytes exist on disk but we can't locate them. Reopen the backend with
+/// the same `with_blob_dir` (or `open_sqlite`) directory it was created with.
+fn disk_tier_unavailable() -> crate::Error {
+    BackendError::StateInconsistency {
+        reason: "blob stored on disk but this backend has no blob directory; \
+                 reopen the backend with its on-disk blob tier (with_blob_dir / open_sqlite)"
+            .to_string(),
+    }
+    .into()
+}
+
+/// Error for an on-disk blob whose backing file is gone — the
+/// metadata row says we hold it but the bytes are absent (a lost rename after a
+/// crash, an external deletion, or bit-rot). Distinct from "blob not held" so a
+/// vanished blob does not read back as if it were never stored.
+fn blob_file_missing(cid: &ID) -> crate::Error {
+    BackendError::BlobFileMissing { cid: cid.clone() }.into()
+}
+
+/// Fetch a blob's `(size, pre-order outboard)` without materializing its data —
+/// the input a verified range serve needs before reading the window.
+/// Returns `Ok(None)` if the blob is not held.
+pub async fn get_blob_header(backend: &SqlxBackend, cid: &ID) -> Result<Option<(u64, Vec<u8>)>> {
+    let pool = backend.pool();
+    let row: Option<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT size, outboard FROM blobs WHERE cid = $1")
+            .bind(cid.to_string())
+            .fetch_optional(pool)
+            .await
+            .sql_context("Failed to read blob header")?;
+    row.map(|(size, outboard)| Ok((blob_size(cid, size)?, outboard)))
+        .transpose()
+}
+
+/// Fetch a blob's bytes by content address, or `None` if not held locally.
+pub async fn get_blob(backend: &SqlxBackend, cid: &ID) -> Result<Option<Vec<u8>>> {
+    let row: Option<(Option<String>, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT file_id, data FROM blobs WHERE cid = $1")
+            .bind(cid.to_string())
+            .fetch_optional(backend.pool())
+            .await
+            .sql_context("Failed to get blob")?;
+    let Some((file_id, data)) = row else {
+        return Ok(None);
+    };
+    if let Some(file_id) = parse_file_id(file_id)? {
+        let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
+        return super::blob_disk::read_whole(dir, file_id)
+            .await?
+            .map(Some)
+            .ok_or_else(|| blob_file_missing(cid));
+    }
+    data.map(Some).ok_or_else(|| blob_inline_missing(cid))
+}
+
+/// Cheap existence check for a blob, without materializing its bytes.
+pub async fn has_blob(backend: &SqlxBackend, cid: &ID) -> Result<bool> {
+    let pool = backend.pool();
+
+    let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM blobs WHERE cid = $1")
+        .bind(cid.to_string())
+        .fetch_optional(pool)
+        .await
+        .sql_context("Failed to check blob existence")?;
+
+    Ok(row.is_some())
+}
+
+/// Stamp a blob's `last_accessed` to `now_ms` (epoch ms). No-op if the blob is
+/// not held locally. Called on every put and every local read hit so LRU
+/// eviction reflects recency.
+pub async fn touch_blob_accessed(backend: &SqlxBackend, cid: &ID, now_ms: i64) -> Result<()> {
+    let pool = backend.pool();
+    sqlx::query("UPDATE blobs SET last_accessed = $1 WHERE cid = $2")
+        .bind(now_ms)
+        .bind(cid.to_string())
+        .execute(pool)
+        .await
+        .sql_context("Failed to touch blob access time")?;
+    Ok(())
+}
+
+/// Delete a blob's row and backing bytes without changing any pins. GC asks
+/// for a conditional delete so a pin established after candidate selection
+/// still retains the blob.
+pub async fn delete_blob(backend: &SqlxBackend, cid: &ID, only_unpinned: bool) -> Result<bool> {
+    let mut conn = backend
+        .pool()
+        .acquire()
+        .await
+        .sql_context("Failed to acquire blob delete connection")?;
+    if backend.is_sqlite() && backend._owner.is_some() && backend.blob_dir().is_some() {
+        // WAL/NORMAL can acknowledge a commit before syncing it. Use FULL on
+        // this connection only, and never return the changed setting to the
+        // pool, even if the future is cancelled.
+        conn.close_on_drop();
+        sqlx::query("PRAGMA synchronous = FULL")
+            .execute(&mut *conn)
+            .await
+            .sql_context("Failed to enable durable blob deletion")?;
+    }
+    let mut tx = if backend.is_sqlite() {
+        conn.begin().await
+    } else {
+        conn.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+    }
+    .sql_context("Failed to begin blob delete")?;
+    if only_unpinned && backend.is_postgres() {
+        // Wait out any concurrent pin writers and exclude new ones until
+        // commit, then let DELETE take a fresh snapshot. SQLite serializes
+        // writers for the DELETE itself.
+        sqlx::query("LOCK TABLE blob_pins IN SHARE MODE")
+            .execute(&mut *tx)
+            .await
+            .sql_context("Failed to lock blob retention roots")?;
+    }
+    let query = if only_unpinned {
+        "DELETE FROM blobs WHERE cid = $1
+         AND NOT EXISTS (SELECT 1 FROM blob_pins WHERE blob_cid = $1) RETURNING file_id"
+    } else {
+        "DELETE FROM blobs WHERE cid = $1 RETURNING file_id"
+    };
+    let row: Option<(Option<String>,)> = sqlx::query_as(query)
+        .bind(cid.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .sql_context("Failed to delete blob")?;
+    let Some((file_id,)) = row else {
+        return Ok(false);
+    };
+    let disk = if let Some(file_id) = parse_file_id(file_id)? {
+        let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
+        if backend.is_postgres() {
+            sqlx::query("SET LOCAL synchronous_commit = on")
+                .execute(&mut *tx)
+                .await
+                .sql_context("Failed to enable durable blob deletion")?;
+        }
+        Some((dir, file_id))
+    } else {
+        None
+    };
+    tx.commit()
+        .await
+        .sql_context("Failed to commit blob delete")?;
+    // Do not unlink until SQL has confirmed a durable commit; after that point
+    // a crash can leave an orphan, but not a recoverable row without its file.
+    if let Some((dir, file_id)) = disk {
+        super::blob_disk::delete(dir, file_id).await?;
+    }
+    Ok(true)
+}
+
+/// Enumerate every locally-held blob's `(cid, size, last_accessed)` — the GC
+/// sweep input. This trusted engine substrate is not exposed as an Instance
+/// method or service inventory operation.
+pub async fn all_blob_meta(backend: &SqlxBackend) -> Result<Vec<BlobMeta>> {
+    let pool = backend.pool();
+    let rows: Vec<(String, i64, i64)> =
+        sqlx::query_as("SELECT cid, size, last_accessed FROM blobs")
+            .fetch_all(pool)
+            .await
+            .sql_context("Failed to list blob metadata")?;
+    rows.into_iter()
+        .map(|(cid, size, last_accessed)| {
+            Ok(BlobMeta {
+                cid: ID::parse(&cid)?,
+                size: size.max(0) as u64,
+                last_accessed,
+            })
+        })
+        .collect()
+}
+
+/// Pin a blob for `(user, database)`. Idempotent. A pin keeps the blob from
+/// being GC'd while it exists.
+pub async fn pin_blob(
+    backend: &SqlxBackend,
+    user_id: &str,
+    database_id: &str,
+    blob_cid: &ID,
+) -> Result<()> {
+    let pool = backend.pool();
+    let sql = if backend.is_sqlite() {
+        "INSERT OR IGNORE INTO blob_pins (user_id, database_id, blob_cid) VALUES ($1, $2, $3)"
+    } else {
+        "INSERT INTO blob_pins (user_id, database_id, blob_cid) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, database_id, blob_cid) DO NOTHING"
+    };
+    sqlx::query(sql)
+        .bind(user_id)
+        .bind(database_id)
+        .bind(blob_cid.to_string())
+        .execute(pool)
+        .await
+        .sql_context("Failed to pin blob")?;
+    Ok(())
+}
+
+/// Remove a `(user, database, blob)` pin. Returns whether a pin existed.
+pub async fn unpin_blob(
+    backend: &SqlxBackend,
+    user_id: &str,
+    database_id: &str,
+    blob_cid: &ID,
+) -> Result<bool> {
+    let pool = backend.pool();
+    let result = sqlx::query(
+        "DELETE FROM blob_pins WHERE user_id = $1 AND database_id = $2 AND blob_cid = $3",
+    )
+    .bind(user_id)
+    .bind(database_id)
+    .bind(blob_cid.to_string())
+    .execute(pool)
+    .await
+    .sql_context("Failed to unpin blob")?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// The GC root set: every distinct blob CID with at least one live pin.
+pub async fn pinned_cids(backend: &SqlxBackend) -> Result<HashSet<ID>> {
+    let pool = backend.pool();
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT blob_cid FROM blob_pins")
+        .fetch_all(pool)
+        .await
+        .sql_context("Failed to list pinned blobs")?;
+    rows.into_iter().map(|(cid,)| ID::parse(&cid)).collect()
+}
+
+/// Every `(user_id, database_id, blob_cid)` pin row.
+pub async fn all_blob_pins(backend: &SqlxBackend) -> Result<Vec<(String, String, ID)>> {
+    let pool = backend.pool();
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT user_id, database_id, blob_cid FROM blob_pins")
+            .fetch_all(pool)
+            .await
+            .sql_context("Failed to list blob pins")?;
+    rows.into_iter()
+        .map(|(user, database, cid)| Ok((user, database, ID::parse(&cid)?)))
+        .collect()
+}
+
+/// Total bytes of the distinct blobs pinned by `user_id` (data-provenance /
+/// quota accounting). A blob pinned under several `(user, database)` rows for
+/// the same user counts once.
+pub async fn pinned_size_by_user(backend: &SqlxBackend, user_id: &str) -> Result<u64> {
+    let pool = backend.pool();
+    // Postgres SUM(bigint) returns NUMERIC, which sqlx's Any driver cannot
+    // decode. Keep the aggregate in the same integer domain as stored sizes.
+    let row: Option<(Option<i64>,)> = sqlx::query_as(
+        "SELECT CAST(COALESCE(SUM(b.size), 0) AS BIGINT) FROM (
+             SELECT DISTINCT blob_cid FROM blob_pins WHERE user_id = $1
+         ) p JOIN blobs b ON b.cid = p.blob_cid",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .sql_context("Failed to sum pinned size for user")?;
+    Ok(row.and_then(|(s,)| s).unwrap_or(0).max(0) as u64)
 }
