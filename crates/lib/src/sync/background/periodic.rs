@@ -103,8 +103,8 @@ async fn effective_interval(
         direct => direct,
     };
     match effective {
-        Ok(Some(row)) => Some(row.interval_seconds.unwrap_or(DEFAULT_INTERVAL)),
-        Ok(None) => None,
+        Ok(Some(row)) if row.sync_enabled => Some(row.interval_seconds.unwrap_or(DEFAULT_INTERVAL)),
+        Ok(_) => None,
         Err(error) => {
             warn!(%tree, %error, "Ignoring malformed combined sync settings");
             None

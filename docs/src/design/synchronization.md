@@ -131,7 +131,9 @@ pair to its normal interval, but only success updates the last-success time.
 A refused or failed tree cannot join another database's round before its next
 due-time. A transport failure leaves interrupted or unattempted pairs due and
 backs off the peer.
-Eligibility is checked again at admission against current local state.
+Automatic rounds include only databases whose combined local settings enable
+sync. Opted-out databases neither schedule a round nor join another database's
+round. Eligibility is checked again at admission against current local state.
 Malformed settings are reported and exclude the database whose effective policy
 cannot be resolved; unrelated databases still run. A failed snapshot read retains
 the previous schedule and cannot authorize a dial.
