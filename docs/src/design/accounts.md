@@ -67,14 +67,14 @@ This is separation of histories and proof dependencies, not anonymity. Readers o
 Fresh Account histories contain public Auth and portable application references, not private-key/unlock records or installation activation preferences.
 Native `login:<name>` records anchor convenience logins; `_users` retains instance-admin Auth only.
 The native format keeps each login's bundle and bookkeeping in `account-state:<UUID>`.
-The managed format keeps the private bundle native and shares typed working rows only among authorized logins for the same Account on this Instance.
+The opt-in managed format keeps each private bundle in a native per-login record and shares typed working rows in a separate Instance-local Account state database only among authorized logins for the same exact (Instance, Account) pair.
 Persisted convenience logins and caller-sealed bundles use `CredentialBundle`: the Account locator and explicit keys are one authenticated payload under the Account Argon2id/AES-GCM primitives.
 Passwords are required string values; every string, including empty, uses the same encrypted format.
 Empty-string wrapping provides no meaningful confidentiality against a bundle holder.
 `AccountSession::from_credentials` consumes caller-unlocked credentials and a selected Account key ID. For unwrapped keys, build `AccountSigner::new(account_id, key)`, optionally choose a path with `with_identity`, and pass the bound signer to `AccountSession::from_signer(&instance, signer)`.
 Both check Account Auth without a daemon login lookup and keep their tracking/key hints in session memory. An existing acting handle is not rebound by another selection. The [key management design](key_management.md) separates key lifetime, rewrap and revocation.
 
-No historical key deletion, compatibility import, live migration or deployment occurs here.
+There is no live conversion or import of historical keys. The [detached offline restore](../internal/account_credentials.md#native-compatibility-and-offline-boundary) can merge nonsecret working rows from a supported native backup into a separate managed image while preserving each login's bundle separately.
 Old histories can still contain credentials and must not be advertised as scrubbed.
 Trusted Unix-socket clients unlock and sign in-process, but the initial wrapped credential is available before proof of possession. The combined dashboard receives browser passwords and keeps unlocked web sessions in the daemon process; the standalone dashboard handles both in its own process as a socket client. Encryption at rest does not make either interface a hostile-client sandbox. See the [service threat model](../internal/service.md#security-model).
 See [local record formats and lifetimes](../internal/account_credentials.md).

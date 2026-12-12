@@ -15,10 +15,10 @@ For a normal daemon login with a separate app key, see [Linked Accounts and app 
 Use the [explicit-authority creation API](authentication_guide.md#creating-with-explicit-authority) to initialize a database with direct or delegated Auth and a selected `DatabaseKey` signer, without an implicit creator grant.
 Creating or referencing an Identity remains a separate operation.
 
-The ordinary `Instance::login_account` convenience path stores login credentials, additional keys, signer hints and sync preferences in native installation-local records.
-These records are not Entries and do not replicate with AccountDB.
+The ordinary `Instance::login_account` convenience path keeps credentials, including additional private keys, in native records for that login. These records are not Entries.
+On native storage, signer hints and sync preferences are per login too. With [opt-in managed storage](../internal/account_credentials.md#instance-local-account-state-database), authorized logins on the same Instance for the same Account share nonsecret working state in a separate Instance-local Account state database. Neither the private records nor that database replicate with AccountDB.
 Adding an Account reference neither imports credentials nor activates its target.
-Existing Account histories are not made secret-free by removing current fields; this change does not delete or migrate live data.
+Existing Account histories are not made secret-free by removing current fields. Only the [detached offline restore](../internal/account_credentials.md#native-compatibility-and-offline-boundary) can merge native working rows into a managed image; it does not convert a live store or combine login bundles.
 
 All convenience logins use the same authenticated `CredentialBundle` format as explicit caller-held credentials.
 `AccountSession::from_credentials` consumes an unlocked bundle and an explicit Account key selection; `from_signer` accepts one `AccountSigner`, including an explicit delegated identity.
@@ -53,7 +53,7 @@ assert_eq!(returning.get_signing_key(&key_id)?.public_key(), retained.key_id());
 ```
 
 Connected logins use the same `login_account` call on an `Instance::connect("unix:///path/to/eidetica.sock")` result.
-Password derivation, key decryption and signing run on the client; additional local key records are returned only within that authenticated login's scope.
+Password derivation, key decryption and signing run on the client; the current encrypted bundle is returned only within that authenticated login's scope.
 The socket is still filesystem-trusted, including the pre-auth encrypted-login lookup.
 Logout drops that session's key owners; it does not revoke Auth or erase independent signer/database handles.
 
