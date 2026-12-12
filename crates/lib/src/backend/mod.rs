@@ -370,6 +370,8 @@ impl VerificationStatus {
     }
 }
 
+use crate::database::scoped::ScopedEntry;
+
 /// BackendImpl trait abstracting the underlying storage mechanism for Eidetica entries.
 ///
 /// This trait defines the essential operations required for storing, retrieving,
@@ -397,6 +399,41 @@ impl VerificationStatus {
 /// signature, causal-settings and delegation checks.
 #[async_trait]
 pub trait BackendImpl: Send + Sync + Any {
+    /// Current trust generation for the separate scoped decision plane.
+    #[doc(hidden)]
+    async fn scoped_generation(&self) -> Result<i64> {
+        Err(crate::database::scoped::ScopedError::Unsupported.into())
+    }
+
+    /// Retained tips of the ancestor-closed shared-accepted DAG.
+    #[doc(hidden)]
+    async fn scoped_shared_snapshot(&self, _tree: &ID, _generation: i64) -> Result<Snapshot> {
+        Err(crate::database::scoped::ScopedError::Unsupported.into())
+    }
+
+    /// Prior shared tips that current evidence must cover before live access.
+    /// These are obligations after a trust reset, not trusted decisions.
+    #[doc(hidden)]
+    async fn scoped_required_snapshot(&self, _tree: &ID, _generation: i64) -> Result<Snapshot> {
+        Err(crate::database::scoped::ScopedError::Unsupported.into())
+    }
+
+    /// Retrieve a locally recorded decision, never an imported peer receipt.
+    #[doc(hidden)]
+    async fn scoped_decision(&self, _id: &ID, _generation: i64) -> Result<Option<ScopedEntry>> {
+        Err(crate::database::scoped::ScopedError::Unsupported.into())
+    }
+
+    /// Atomically publish one verifier pass if trust has not been reset.
+    #[doc(hidden)]
+    async fn publish_scoped_decisions(
+        &self,
+        _generation: i64,
+        _entries: &[(ID, ScopedEntry)],
+    ) -> Result<()> {
+        Err(crate::database::scoped::ScopedError::Unsupported.into())
+    }
+
     /// Whether login-scoped Derived builds have storage-owned per-login and
     /// aggregate admission across Begin, Stage and Publish. The service refuses
     /// optional uploads on engines that do not provide this boundary.
@@ -501,6 +538,18 @@ pub trait BackendImpl: Send + Sync + Any {
     /// backends fail without a partial reset.
     async fn reset_local_verification(&self) -> Result<()> {
         Err(BackendError::StoreStateStorageUnsupported.into())
+    }
+
+    /// Publish a locally authored whole Entry with its scoped decisions.
+    /// A stale generation must not write even the raw Entry.
+    #[doc(hidden)]
+    async fn put_scoped(
+        &self,
+        _generation: i64,
+        _entry: Entry,
+        _decision: ScopedEntry,
+    ) -> Result<()> {
+        Err(crate::database::scoped::ScopedError::Unsupported.into())
     }
 
     /// Retrieves an entry by its unique content-addressable ID.

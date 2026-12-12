@@ -35,6 +35,7 @@ use std::{
 pub use errors::TransactionError;
 use serde::{Deserialize, Serialize};
 
+use crate::database::scoped::ScopedView;
 use crate::{
     Database, Error, Result, Snapshot, Store,
     auth::{
@@ -176,6 +177,7 @@ pub struct Transaction {
     entry_builder: Arc<Mutex<Option<EntryBuilder>>>,
     /// The database this transaction belongs to
     db: Database,
+    scoped: Option<ScopedView>,
     /// Provided signing key paired with its auth identity
     provided_signing_key: Option<(PrivateKey, SigKey)>,
     /// Registered encryptors for transparent encryption/decryption of specific subtrees
@@ -260,6 +262,7 @@ impl Transaction {
         Ok(Self {
             entry_builder: Arc::new(Mutex::new(Some(builder))),
             db: database.clone(),
+            scoped: None,
             provided_signing_key: None,
             encryptors: Arc::new(Mutex::new(HashMap::new())),
             system_subtrees_locked: Arc::new(AtomicBool::new(false)),
@@ -270,6 +273,17 @@ impl Transaction {
             #[cfg(test)]
             snapshot_pause: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub(crate) fn bind_scope(&mut self, view: ScopedView) {
+        self.scoped = Some(view);
+    }
+
+    async fn check_scope(&self) -> Result<()> {
+        if let Some(view) = &self.scoped {
+            view.check(&self.db).await?;
+        }
+        Ok(())
     }
 
     /// Lock the system subtrees (`_settings`, `_root`, `_index`) for the
@@ -788,7 +802,9 @@ impl Transaction {
             .ops()
             .store_at(self.db.root_id(), store, &Snapshot::from(parents))
             .await?;
-        self.fold_store_entries(store, &entries)
+        let state = self.fold_store_entries(store, &entries)?;
+        self.check_scope().await?;
+        Ok(state)
     }
 
     async fn record_get_from_history(&self, store: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -936,7 +952,7 @@ impl Transaction {
         store: &str,
         projection: &dyn RecordProjection<Doc>,
     ) -> Result<RecordView> {
-        if self.record_bypass.lock().unwrap().contains(store) {
+        if self.scoped.is_some() || self.record_bypass.lock().unwrap().contains(store) {
             return Err(crate::backend::BackendError::StoreStateNotRetained {
                 reason: "transaction history bypass".into(),
             }
@@ -1049,6 +1065,10 @@ impl Transaction {
                 if matches!(error.as_ref(), StoreError::KeyNotFound { store, key }
                     if store == INDEX && key == &subtree_name) =>
             {
+                if self.scoped.is_some() {
+                    // A scoped read must never stage a new registry operation.
+                    return Err(Error::Store(error));
+                }
                 T::register(self, subtree_name).await
             }
             Err(error) => Err(error),
@@ -1057,6 +1077,9 @@ impl Transaction {
 
     /// Get the subtree tips reachable from the given main tree entries.
     async fn get_subtree_tips(&self, subtree_name: &str, main_parents: &[ID]) -> Result<Vec<ID>> {
+        if let Some(view) = &self.scoped {
+            return Ok(view.tips(subtree_name)?.into_tips());
+        }
         let boundary = Snapshot::from(main_parents.to_vec());
         self.db
             .ops()
@@ -1068,6 +1091,7 @@ impl Transaction {
     /// Initialize subtree parents if this is the first time accessing this subtree
     /// in this transaction.
     pub(crate) async fn init_subtree_parents(&self, subtree_name: &str) -> Result<()> {
+        self.check_scope().await?;
         let main_parents = {
             let builder_ref = self.entry_builder.lock().unwrap();
             let builder = builder_ref
@@ -1212,6 +1236,18 @@ impl Transaction {
             builder.subtree_parents(subtree_name).unwrap_or_default()
         };
 
+        if self.scoped.is_some() {
+            // Scoped reads never reuse the legacy materialization cache. The
+            // boundary is the selected Store closure, not all of T's tips.
+            let entries = self
+                .db
+                .ops()
+                .store_at(self.db.root_id(), subtree_name, &Snapshot::from(parents))
+                .await?;
+            let state = self.fold_store_entries(subtree_name, &entries)?;
+            self.check_scope().await?;
+            return Ok(state);
+        }
         // If there are no parents, return a default
         if parents.is_empty() {
             return Ok(T::default());
@@ -1474,6 +1510,7 @@ impl Transaction {
     }
 
     async fn commit_inner(self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
+        self.check_scope().await?;
         {
             let staged = self.logical_record_mutations.lock().unwrap().clone();
             for (store, mutations) in staged {
@@ -1593,11 +1630,10 @@ impl Transaction {
         // Pin the builder's pre-write main-parent settings, not the live database head.
         // Resolve before borrowing the builder across the async backend call.
         let parents_snapshot = Snapshot::from(main_parents);
-        let settings_snapshot = self
-            .db
-            .ops()
-            .store_snapshot_at(self.db.root_id(), SETTINGS, &parents_snapshot)
-            .await?;
+        let settings_snapshot = Snapshot::from(
+            self.get_subtree_tips(SETTINGS, parents_snapshot.tips())
+                .await?,
+        );
 
         // Clone the builder from RefCell (limit borrow scope to avoid holding across await)
         let mut builder = {
@@ -1677,7 +1713,11 @@ impl Transaction {
             //
             // If a subtree has no override, its height is left as None, which means
             // Entry.subtree_height() will return the tree height (inheritance).
-            let index = self.get_index().await.ok();
+            let index = if self.scoped.is_some() {
+                Some(self.get_index().await?)
+            } else {
+                self.get_index().await.ok()
+            };
 
             for subtree_name in builder.subtrees() {
                 // Determine the effective strategy for this subtree:
@@ -1761,13 +1801,22 @@ impl Transaction {
         // This catches any issues early in the transaction, providing clear error
         // messages before the entry is signed or reaches the backend storage layer.
         entry.validate()?;
-        if !self.db.validate_entry_parents(&entry).await? {
+        if self.scoped.is_none() && !self.db.validate_entry_parents(&entry).await? {
             return Err(TransactionError::EntryValidationFailed.into());
         }
 
         // Sign the entry if we have a signing key
         if let Some(signing_key) = signing_key {
             entry = entry.sign(&signing_key)?;
+        }
+
+        if let Some(view) = &self.scoped {
+            debug_assert!(
+                guard.is_none(),
+                "scoped commit must acquire its own tree lock"
+            );
+            // Keep the cold verifier off the legacy commit future's stack.
+            return Box::pin(self.db.commit_scoped_entry(view, entry)).await;
         }
 
         // Validate authentication (all entries must be authenticated)
