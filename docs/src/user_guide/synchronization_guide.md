@@ -247,7 +247,7 @@ Later exchanges happen only when they are configured:
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
 | Explicit sync            | A call such as `sync_tree_with_peer_as`, `sync_with_ticket` or `sync_with_peer`                                                   |
 | Sync on commit           | A running background engine, a user preference with `sync_enabled` and `sync_on_commit`, and a peer relationship for the database |
-| Periodic sync            | A running background engine, an `Active` peer with a relationship for the database                                                |
+| Periodic sync            | A running background engine, `sync_enabled` and an `Active` peer with a relationship for the database                             |
 | Background authorization | The remote database authorizes this instance's device key (directly, by delegation or globally)                                   |
 
 A successful outgoing tree sync records a peer relationship. So does a successful incoming
@@ -265,6 +265,7 @@ Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
   before ±25% jitter). When a database is due, the receiver pulls from that `Active` peer
   and can include other eligible databases shared with it. Unrelated peers do not wake.
   Startup spread, concurrency limits and peer backoff mean this is not a delivery deadline.
+  A database disabled by all local users never triggers or joins an automatic round.
 - Failed sends enter an in-memory retry queue checked every 30 seconds, with exponential backoff
   from 2 to 64 seconds. A batch is dropped after 10 attempts. After a restart, periodic DAG
   comparison, not the queue, recovers unsent entries.

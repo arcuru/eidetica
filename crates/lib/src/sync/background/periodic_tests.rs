@@ -126,13 +126,14 @@ async fn automatic_rounds_use_current_scope_without_waking_unrelated_peers() -> 
     let (a_id, b_id) = (a.instance.id(), b.instance.id());
     let fast = a.shared_tree().await?;
     let shared = a.shared_tree().await?;
+    let disabled = a.shared_tree().await?;
     let absent = a.shared_tree().await?;
     let unrelated = b.shared_tree().await?;
     recipient
         .follow_at(
             &a_id,
             transport.serve(&a.sync).await?,
-            &[&fast, &shared, &absent],
+            &[&fast, &shared, &disabled, &absent],
         )
         .await?;
     recipient
@@ -141,7 +142,7 @@ async fn automatic_rounds_use_current_scope_without_waking_unrelated_peers() -> 
     recipient
         .set_local_settings(fast.root_id(), &SyncSettings::enabled().with_interval(5))
         .await?;
-    for db in [&shared, &unrelated] {
+    for db in [&shared, &disabled, &unrelated] {
         recipient
             .set_local_settings(db.root_id(), &SyncSettings::enabled().with_interval(3600))
             .await?;
@@ -152,13 +153,19 @@ async fn automatic_rounds_use_current_scope_without_waking_unrelated_peers() -> 
     recipient.sync.stop_server().await?;
 
     tokio::time::sleep(Duration::from_secs(70)).await;
-    for db in [&fast, &shared, &unrelated] {
+    for db in [&fast, &shared, &disabled, &unrelated] {
         assert!(
             recipient.instance.has_entry(db.root_id()).await,
             "startup is the positive control for every enabled route"
         );
     }
     assert!(!recipient.instance.has_entry(absent.root_id()).await);
+    recipient
+        .set_local_settings(
+            disabled.root_id(),
+            &SyncSettings::disabled().with_interval(10),
+        )
+        .await?;
 
     trace.clear();
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -181,6 +188,11 @@ async fn automatic_rounds_use_current_scope_without_waking_unrelated_peers() -> 
         peer_rounds(&b_id),
         0,
         "the fast database must not dial the unrelated peer"
+    );
+    assert_eq!(
+        requests(&disabled),
+        0,
+        "a disabled database must not ride along with an enabled one"
     );
     // Ignore a round straddling either edge of the observation window.
     let mut coalesced = 0;
@@ -222,6 +234,20 @@ async fn automatic_rounds_use_current_scope_without_waking_unrelated_peers() -> 
         pull_count(&events, &shared),
         0,
         "registration revoked before the next round"
+    );
+
+    // Lengthening the remaining enabled interval may leave one pending fast
+    // deadline. After it completes, the disabled 10s database must not wake A.
+    recipient
+        .set_local_settings(fast.root_id(), &SyncSettings::enabled().with_interval(3600))
+        .await?;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    trace.clear();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        pull_count(&trace.output(), &fast),
+        0,
+        "the disabled database cannot drive the peer's cadence"
     );
     Ok(())
 }
