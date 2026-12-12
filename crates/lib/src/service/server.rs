@@ -27,7 +27,7 @@ use crate::backend::{
 };
 use crate::database::{Database, store_tips::StoreTipObservation};
 use crate::entry::ID;
-use crate::instance::{WriteCallback, WriteSource};
+use crate::instance::{WriteCallback, WriteSource, wanted_blobs::BlobOwner};
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
     AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MergeState, Notification,
@@ -825,6 +825,32 @@ fn require_local_login(state: &ConnectionState, requested: &str) -> crate::Resul
     }
 }
 
+async fn local_login_account_id(
+    instance: &Instance,
+    state: &ConnectionState,
+    login_id: &str,
+) -> crate::Result<ID> {
+    require_local_login(state, login_id)?;
+    let ConnectionState::Authenticated { username, .. } = state else {
+        unreachable!("require_local_login accepts only authenticated logins");
+    };
+    let (recorded, info) = lookup_account_record(&instance.users_db().await?, username).await?;
+    if recorded != login_id {
+        return Err(crate::account::AccountError::InsufficientPermissions.into());
+    }
+    Ok(info.account_id)
+}
+
+/// The registration owner for the authenticated login's wanted blob sets.
+async fn local_blob_owner(
+    instance: &Instance,
+    state: &ConnectionState,
+    login_id: &str,
+) -> crate::Result<BlobOwner> {
+    let account_id = local_login_account_id(instance, state, login_id).await?;
+    BlobOwner::new(login_id, &account_id)
+}
+
 /// Inner dispatch that returns Result for ergonomic error handling.
 async fn dispatch_inner(
     instance: &Instance,
@@ -946,24 +972,30 @@ async fn dispatch_inner(
             value,
         } => {
             require_local_login(state, &login_id)?;
-            let exchanged = crate::account::local_state::exchange_raw(
+            let removed = crate::account::local_state::exchange_raw(
                 instance,
                 &login_id,
                 expected.as_deref(),
                 &value,
             )
             .await?;
-            if exchanged && instance.sync().is_some() {
-                let username = match state {
-                    ConnectionState::Authenticated { username, .. } => username.clone(),
-                    _ => unreachable!(),
-                };
-                let (_, info) =
-                    lookup_account_record(&instance.users_db().await?, &username).await?;
-                crate::account::local_state::refresh_sync(instance, &login_id, &info.account_id)
-                    .await?;
+            let Some(removed) = removed else {
+                return Ok(ServiceResponse::LocalAccountStateExchanged(false));
+            };
+            if !removed.is_empty() || instance.sync().is_some() {
+                let account_id = local_login_account_id(instance, state, &login_id).await?;
+                // Recheck each committed removal under the blob lock. A
+                // concurrent retrack keeps its new set, and reconciliation
+                // handles an interruption between the exchange and release.
+                if !removed.is_empty() {
+                    let owner = BlobOwner::new(&login_id, &account_id)?;
+                    for database in removed {
+                        instance.release_if_unregistered(&owner, &database).await?;
+                    }
+                }
+                crate::account::local_state::refresh_sync(instance, &login_id, &account_id).await?;
             }
-            Ok(ServiceResponse::LocalAccountStateExchanged(exchanged))
+            Ok(ServiceResponse::LocalAccountStateExchanged(true))
         }
 
         // === Post-auth: global content-addressed blobs ===
@@ -1008,6 +1040,50 @@ async fn dispatch_inner(
             require_authenticated(state, "GcBlobs")?;
             let report = instance.gc_blobs(opts).await?;
             Ok(ServiceResponse::GcReport(report))
+        }
+
+        // === Post-auth: the authenticated login's wanted blob sets ===
+        //
+        // A wanted set is part of a login's Database registration, so these
+        // carry the same login scope as `LocalAccountState`: a connection can
+        // only read or change its own login's registrations.
+        ServiceRequest::SetWantedBlobs {
+            login_id,
+            database,
+            cids,
+        } => {
+            let owner = local_blob_owner(instance, state, &login_id).await?;
+            instance
+                .set_wanted_blobs_local(
+                    &owner,
+                    &database,
+                    crate::instance::wanted_blobs::normalize_wanted(cids)?,
+                )
+                .await?;
+            Ok(ServiceResponse::Ok)
+        }
+        ServiceRequest::WantedBlobs { login_id, database } => {
+            let owner = local_blob_owner(instance, state, &login_id).await?;
+            Ok(ServiceResponse::Cids(
+                instance.wanted_blobs_local(&owner, &database).await?,
+            ))
+        }
+        ServiceRequest::FetchWantedBlobs { login_id, database } => {
+            let owner = local_blob_owner(instance, state, &login_id).await?;
+            instance.fetch_registration_blobs(&owner, &database).await?;
+            Ok(ServiceResponse::Ok)
+        }
+        ServiceRequest::ReleaseUntrackedBlobs { login_id, database } => {
+            // Retain the idempotent request for older wanted-aware clients.
+            let owner = local_blob_owner(instance, state, &login_id).await?;
+            instance.release_if_unregistered(&owner, &database).await?;
+            Ok(ServiceResponse::Ok)
+        }
+        ServiceRequest::BlobStatus { cids } => {
+            require_authenticated(state, "BlobStatus")?;
+            Ok(ServiceResponse::BlobStatus(
+                instance.blob_status_local(&cids).await?,
+            ))
         }
 
         // === Authenticated storage operations ===
@@ -2448,6 +2524,198 @@ mod tests {
         .await
         .expect("expired build survived while the response FIFO was full");
         assert!(sent);
+    }
+
+    #[tokio::test]
+    async fn blob_wanted_service_requests_require_the_owning_login() -> crate::Result<()> {
+        let dir = private_tempdir();
+        let socket = dir.path().join("wanted.sock");
+        let (instance, mut owner) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            crate::NewAccount::passwordless("owner"),
+        )
+        .await?;
+        owner
+            .admin()
+            .await?
+            .create_account(crate::NewAccount::passwordless("other"))
+            .await?;
+        let key = owner.get_default_key()?;
+        let database = owner.create_database(crate::crdt::Doc::new(), &key).await?;
+        let cid = ID::from_bytes(b"private wanted intent");
+        database.set_wanted_blobs([cid.clone()]).await?;
+
+        let server = ServiceServer::bind(instance, &socket).await?;
+        let (shutdown, rx) = watch::channel(());
+        let server = tokio::spawn(server.run(rx));
+        let url = format!("unix://{}", socket.display());
+        let login = Instance::connect(&url).await?;
+        let other = login.login_account("other", "").await?;
+        let signer = Instance::connect(&url).await?;
+        let (secret, _) = crate::auth::crypto::generate_keypair();
+        signer
+            .remote_connection()
+            .unwrap()
+            .authenticate_signer(&secret)
+            .await?;
+        for client in [&login, &signer] {
+            let conn = client.remote_connection().unwrap();
+            let asking_as = owner.login_id();
+            let root = database.root_id();
+            for result in [
+                conn.wanted_blobs_remote(asking_as, root.clone())
+                    .await
+                    .map(|_| ()),
+                conn.set_wanted_blobs_remote(asking_as, root.clone(), vec![])
+                    .await,
+                conn.fetch_wanted_blobs_remote(asking_as, root.clone())
+                    .await,
+                conn.request_ok(ServiceRequest::ReleaseUntrackedBlobs {
+                    login_id: asking_as.to_owned(),
+                    database: root.clone(),
+                })
+                .await
+                .map(|_| ()),
+            ] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("InsufficientPermissions")
+                );
+            }
+            // These identities may still observe the status of explicitly named bytes.
+            assert_eq!(conn.blob_status_remote(vec![cid.clone()]).await?.len(), 1);
+        }
+        drop((login, signer, other));
+        let connected = Instance::connect(&url).await?;
+        let same_owner = connected.login_account("owner", "").await?;
+        assert_eq!(
+            same_owner.wanted_blobs(database.root_id()).await?,
+            vec![cid]
+        );
+        let untracked = ID::from_dagcbor_bytes(b"not tracked");
+        assert!(matches!(same_owner.set_wanted_blobs(&untracked, []).await,
+            Err(crate::Error::Account(e)) if matches!(&*e, crate::account::AccountError::DatabaseNotTracked { database_id } if database_id == &untracked)
+        ));
+        drop((same_owner, connected));
+        drop(shutdown);
+        server.await.unwrap()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn state_exchange_releases_only_the_removed_registration() -> crate::Result<()> {
+        use crate::{
+            NewAccount,
+            account::{local_state::LocalAccountState, types::SyncSettings},
+            auth::AuthKey,
+            crdt::Doc,
+        };
+
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+                .await?;
+        owner
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("other"))
+            .await?;
+        let mut other = instance.login_account("other", "").await?;
+        let other_key = other.get_default_key()?;
+        let owner_key = owner.get_default_key()?;
+        let database = owner.create_database(Doc::new(), &owner_key).await?;
+        let root = database.root_id();
+        database
+            .with_transaction(|tx| {
+                let other_key = other_key.clone();
+                async move {
+                    tx.get_settings()?
+                        .set_auth_key(&other_key, AuthKey::active(None, Permission::Read))
+                        .await
+                }
+            })
+            .await?;
+        let removed = ID::from_bytes(b"removed owner's blob");
+        let retained = ID::from_bytes(b"other owner's blob");
+        let replacement = ID::from_bytes(b"replacement registration blob");
+        owner.set_wanted_blobs(root, [removed.clone()]).await?;
+        other
+            .track_database_with_wanted_blobs(
+                root,
+                &other_key,
+                SyncSettings::disabled(),
+                [retained.clone()],
+            )
+            .await?;
+
+        let dir = private_tempdir();
+        let socket = dir.path().join("wanted.sock");
+        let (shutdown, rx) = watch::channel(());
+        let server = tokio::spawn(
+            ServiceServer::bind(instance.clone(), &socket)
+                .await?
+                .run(rx),
+        );
+        let connected = Instance::connect(format!("unix://{}", socket.display())).await?;
+        let login = connected.login_account("owner", "").await?;
+        let conn = connected.remote_connection().unwrap();
+        let login_id = login.login_id();
+        let engine = instance.require_local_engine()?;
+        assert_eq!(
+            engine.pinned_cids().await?,
+            [removed, retained.clone()].into_iter().collect()
+        );
+
+        let before = conn.local_account_state(login_id).await?.unwrap();
+        let mut after: LocalAccountState = serde_json::from_slice(&before).unwrap();
+        assert!(after.databases.remove(&root.to_string()).is_some());
+        let after = serde_json::to_vec(&after).unwrap();
+        // This is the entire untrack performed by pre-wanted clients. Do not
+        // run explicit GC, which would independently prune abandoned pins.
+        assert!(
+            conn.exchange_local_account_state(login_id, Some(&before), &after)
+                .await?
+        );
+        assert_eq!(
+            conn.local_account_state(login_id).await?,
+            Some(after.clone())
+        );
+        assert_eq!(
+            engine.pinned_cids().await?,
+            [retained.clone()].into_iter().collect()
+        );
+
+        owner
+            .track_database_with_wanted_blobs(
+                root,
+                &owner_key,
+                SyncSettings::on_commit(),
+                [replacement.clone()],
+            )
+            .await?;
+        assert!(
+            !conn
+                .exchange_local_account_state(login_id, Some(&before), &after)
+                .await?
+        );
+        // A legacy client's delayed follow-up must not clear the replacement.
+        assert!(matches!(
+            conn.request_ok(ServiceRequest::ReleaseUntrackedBlobs {
+                login_id: login_id.to_owned(),
+                database: root.clone(),
+            })
+            .await?,
+            ServiceResponse::Ok
+        ));
+        assert_eq!(
+            engine.pinned_cids().await?,
+            [replacement, retained].into_iter().collect()
+        );
+        drop((login, connected));
+        drop(shutdown);
+        server.await.unwrap()?;
+        Ok(())
     }
 
     #[tokio::test]
