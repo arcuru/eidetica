@@ -27,6 +27,7 @@ struct Pair {
     configured: u64,
     due: Instant,
     completed: Option<Instant>,
+    failed_poll: bool,
     jitter: f64,
     last_attempt_ms: Option<u64>,
     last_success_ms: Option<u64>,
@@ -143,6 +144,7 @@ impl Schedule {
                         configured,
                         due: new_due,
                         completed: None,
+                        failed_poll: false,
                         jitter: 1.0,
                         last_attempt_ms: None,
                         last_success_ms: None,
@@ -221,12 +223,33 @@ impl Schedule {
             .map(|(_, peer)| peer)
     }
 
-    pub(super) fn start(&mut self, id: &PeerId, now: Instant) {
+    pub(super) fn admit(&mut self, id: &PeerId, periods: Periods, now: Instant) -> Option<Vec<ID>> {
+        self.update_peer(id, periods, now);
+        if self.due_peer(now) != Some(id) {
+            return None;
+        }
+        let trees = self.round_trees(id, now);
+        self.start(id, now);
+        Some(trees)
+    }
+
+    fn start(&mut self, id: &PeerId, now: Instant) {
         debug_assert_eq!(self.due_peer(now), Some(id));
         self.credit = (self.credit + now.duration_since(self.accounted_at)).min(BURST) - TOKEN;
         self.accounted_at = now;
         self.peers.get_mut(id).expect("due peer").in_flight = true;
         self.requeue(id);
+    }
+
+    fn round_trees(&self, id: &PeerId, now: Instant) -> Vec<ID> {
+        // Coalesce healthy siblings, but not a tree still waiting out the
+        // interval after its last refused or otherwise unsuccessful poll.
+        self.peers[id]
+            .pairs
+            .iter()
+            .filter(|(_, pair)| !pair.failed_poll || pair.due <= now)
+            .map(|(tree, _)| tree.clone())
+            .collect()
     }
 
     /// A local policy read failed. Keep the schedule, but don't dial using
@@ -246,7 +269,10 @@ impl Schedule {
                 pair.last_attempt_ms = result.attempted_ms;
                 if let Some(success_ms) = result.success_ms {
                     pair.last_success_ms = Some(success_ms);
+                }
+                if result.poll_completed {
                     pair.completed = Some(completed);
+                    pair.failed_poll = result.success_ms.is_none();
                     pair.jitter = self.rng.gen_range(0.75..=1.25);
                     pair.due = completed + pair.delay();
                 }
