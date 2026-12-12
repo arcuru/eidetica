@@ -232,7 +232,7 @@ async fn opaque_non_doc_state_materializes_cold_warm_and_after_clear() {
             name: "eidetica/opaque".to_string(),
             version: 0,
         },
-        source_key: Snapshot::from([entry_id]).cache_key_bytes(),
+        source_key: Snapshot::from([entry_id]).store_cache_key_bytes(),
     };
     let view = backend
         .resolve_store_state(&request)

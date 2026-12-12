@@ -6,8 +6,9 @@
 use eidetica::{
     Snapshot,
     backend::{CacheScope, ProjectionDescriptor, StoreStateLifecycle, StoreStateRequest},
+    crdt::{Codec, Doc},
     entry::ID,
-    store::DocStore,
+    store::{DocStore, OPAQUE_STATE_KEY},
 };
 
 use super::helpers::*;
@@ -24,7 +25,7 @@ fn opaque_cache_request(database: &ID, store: &str, snapshot: &Snapshot) -> Stor
             name: "eidetica/opaque".to_string(),
             version: 0,
         },
-        source_key: snapshot.cache_key_bytes(),
+        source_key: snapshot.store_cache_key_bytes(),
     }
 }
 
@@ -698,6 +699,22 @@ async fn test_multi_tip_merge_state_caching() {
         "Cache should be empty before first read"
     );
 
+    // A previous builder could publish a valid but partial Doc before a
+    // parent arrived. The canonical tips alone don't distinguish that result.
+    let mut legacy = cache_request.clone();
+    legacy.source_key = merge_snapshot.cache_key_bytes();
+    let backend = ctx.database().backend().unwrap();
+    let token = backend
+        .begin_store_state_staging(legacy.clone())
+        .await
+        .unwrap();
+    let partial = Doc::new().encode().unwrap();
+    backend
+        .stage_store_state_records(&token, [(OPAQUE_STATE_KEY.to_vec(), Some(partial))].into())
+        .await
+        .unwrap();
+    let old_view = backend.publish_store_state(token).await.unwrap();
+
     // Read state with multiple tips - this should populate the cache
     let tx = ctx
         .database()
@@ -729,6 +746,11 @@ async fn test_multi_tip_merge_state_caching() {
     assert!(
         cached_after.is_some(),
         "Cache should be populated after first read"
+    );
+
+    assert_eq!(
+        backend.resolve_store_state(&legacy).await.unwrap(),
+        Some(old_view)
     );
 
     // Reverse the tips without clearing: the same namespace must serve both.

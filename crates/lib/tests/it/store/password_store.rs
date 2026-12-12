@@ -210,7 +210,7 @@ async fn test_password_store_cache_is_encrypted() {
             name: "eidetica/opaque".to_string(),
             version: 0,
         },
-        source_key: Snapshot::from([entry_id2]).cache_key_bytes(),
+        source_key: Snapshot::from([entry_id2]).store_cache_key_bytes(),
     };
     let view = backend
         .resolve_store_state(&request)

@@ -955,7 +955,7 @@ impl Transaction {
             .subtree_parents(store)
             .unwrap_or_default();
         let boundary = Snapshot::from(&parents);
-        let source_key = boundary.cache_key_bytes();
+        let source_key = boundary.store_cache_key_bytes();
         let descriptor = self.encrypted_projection_descriptor(store, projection.descriptor());
         let request = state::records_request(
             self.db.root_id(),
@@ -1268,7 +1268,7 @@ impl Transaction {
             self.db.root_id(),
             subtree_name,
             descriptor.clone(),
-            boundary.cache_key_bytes(),
+            boundary.store_cache_key_bytes(),
             crate::backend::CacheScope::Shared,
         );
         if let Some(bytes) = state::load_cached(self.db.ops(), &cache_request).await? {
@@ -1353,7 +1353,7 @@ impl Transaction {
                 self.db.root_id(),
                 subtree_name,
                 descriptor.clone(),
-                boundary.cache_key_bytes(),
+                boundary.store_cache_key_bytes(),
                 crate::backend::CacheScope::Shared,
             );
             if let Some(bytes) = state::load_cached(self.db.ops(), &request).await? {

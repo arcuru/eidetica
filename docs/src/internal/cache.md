@@ -12,6 +12,8 @@ The default opaque builder folds Store deltas in canonical historical order, ser
 A cold read builds and publishes the record set; a warm read resolves the published record set and reads that record.
 The runtime is generic over the Store CRDT type and does not assume `Doc`.
 
+A raw frontier can include a child before its parents arrive. A Store history read that reaches a missing tip or parent fails without publishing a result. Retry the same Snapshot after ingest; no cache clear is needed.
+
 Cached-state construction writes into a private build first.
 A failed fold, serialization, private write, or publish leaves no partial published record set.
 Published derived record sets are immutable.
@@ -52,6 +54,13 @@ Derived materializations use domain-separated BLAKE3-256 digests of complete
 canonical Snapshots, within separate database, Store, lifecycle, projection and
 trust-scope namespaces. Frontier width does not enlarge the SQL unique key.
 Old full-frontier keys are disposable cold rows, not relabelled digests.
+Store projections (opaque and rows, including encrypted variants) use
+`Snapshot::store_cache_key_bytes` in the `eidetica-store-history-v2` domain.
+A previous builder could omit a late parent without changing the tips, so a
+record under the original Snapshot digest cannot establish a complete fold.
+Those records stay cold until eviction; neither Shared nor login lookups fall
+back to them. This does not change Snapshot identity, authorization-floor keys,
+Authoritative records, or the storage schema.
 Verification status is not a key: the same immutable Snapshot has the same
 materialization before or after a local status transition. A verification change
 can select a different Snapshot and therefore a different key. A cached value is

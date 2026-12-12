@@ -15,7 +15,7 @@ use std::{
 };
 
 use eidetica::{
-    Database, Instance, NewAccount, Result, Snapshot,
+    Database, DatabaseKey, Error, Instance, NewAccount, Result, Snapshot,
     auth::crypto::generate_keypair,
     backend::database::InMemory,
     backend::{
@@ -24,10 +24,13 @@ use eidetica::{
     },
     crdt::Doc,
     entry::{Entry, ID},
+    state::{ReadScope, StateError, StateReader},
     store::{DocStore, PasswordStore, Table},
 };
 
 static ENCRYPTED_FALLBACK_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const MISSING_INDEXED_TIP: &str = "missing_indexed_tip";
+const MISSING_PINNED_ENTRY: &str = "missing_pinned_entry";
 
 /// A pre-record-substrate backend: full entry storage, no record support.
 struct Recordless<B>(B, Option<Arc<StaleThenUnsupported>>);
@@ -109,6 +112,22 @@ impl<B: BackendImpl> BackendImpl for Recordless<B> {
         self.0.store_snapshot(tree, store).await
     }
 
+    async fn try_verified_store_snapshot(
+        &self,
+        tree: &ID,
+        store: &str,
+    ) -> Result<Option<Snapshot>> {
+        if store == MISSING_INDEXED_TIP {
+            // Only corrupt an existing index result (which requires raw == Verified).
+            return Ok(self
+                .0
+                .try_verified_store_snapshot(tree, store)
+                .await?
+                .map(|_| Snapshot::new(vec![ID::from_bytes(b"missing indexed Store tip")])));
+        }
+        Ok(None)
+    }
+
     async fn store_snapshot_at(
         &self,
         tree: &ID,
@@ -148,6 +167,11 @@ impl<B: BackendImpl> BackendImpl for Recordless<B> {
     }
 
     async fn store_at(&self, tree: &ID, store: &str, snapshot: &Snapshot) -> Result<Vec<Entry>> {
+        if store == MISSING_PINNED_ENTRY
+            && let Some(id) = snapshot.tips().first()
+        {
+            return Err(BackendError::EntryNotFound { id: id.clone() }.into());
+        }
         self.0.store_at(tree, store, snapshot).await
     }
 
@@ -350,6 +374,43 @@ async fn old_backend_without_record_support_reads_through_history() {
         assert_eq!(viewer.get_string("alpha").await.unwrap(), "1");
         assert_eq!(viewer.get_string("beta").await.unwrap(), "2");
     }
+}
+
+#[tokio::test]
+async fn state_reader_distinguishes_indexed_and_pinned_history_misses() -> Result<()> {
+    let (instance, _) = Instance::create_backend(
+        Box::new(Recordless(InMemory::new(), None)),
+        NewAccount::passwordless("admin"),
+    )
+    .await?;
+    let (owner, _) = generate_keypair();
+    let key = DatabaseKey::new(owner.clone());
+    let database = Database::create(&instance, owner, Doc::new()).await?;
+    let tx = database.new_transaction().await?;
+    for store in [MISSING_INDEXED_TIP, MISSING_PINNED_ENTRY] {
+        tx.get_store::<DocStore>(store)
+            .await?
+            .set("key", "pinned value")
+            .await?;
+    }
+    tx.commit().await?;
+
+    let reader = StateReader::new(&instance, &key);
+    let cut = reader
+        .capture(database.root_id(), ReadScope::Verified)
+        .await?;
+
+    let computed = reader.read_doc(&cut, MISSING_INDEXED_TIP).await?;
+    assert_eq!(computed.context, cut);
+    assert_eq!(
+        computed.value.get("key").and_then(|value| value.as_text()),
+        Some("pinned value")
+    );
+    assert!(matches!(
+        reader.read_doc(&cut, MISSING_PINNED_ENTRY).await,
+        Err(Error::State(StateError::UnavailableHistory))
+    ));
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]

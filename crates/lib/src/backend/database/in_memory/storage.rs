@@ -532,6 +532,49 @@ pub(crate) fn get_tree_from_tips(
     Ok(result)
 }
 
+/// Canonical tree-namespace membership, matching SQL's `entries.tree_id`.
+///
+/// Unlike [`Entry::in_tree`], this does not match a non-root entry against its
+/// own ID.
+pub(super) fn entry_in_tree(entry: &Entry, tree: &ID) -> bool {
+    match entry.root() {
+        Some(root) => root == *tree,
+        None => entry.id_ref() == tree,
+    }
+}
+
+/// Resolve an existing entry belonging to both `tree` and `subtree` without
+/// cloning it.
+pub(crate) fn require_store_entry<'a>(
+    inner: &'a InMemoryInner,
+    tree: &ID,
+    subtree: &str,
+    entry_id: &ID,
+) -> Result<&'a Entry> {
+    let entry = inner
+        .entries
+        .get(entry_id)
+        .ok_or_else(|| BackendError::EntryNotFound {
+            id: entry_id.clone(),
+        })?;
+    if !entry_in_tree(entry, tree) {
+        return Err(BackendError::EntryNotInTree {
+            entry_id: entry_id.clone(),
+            tree_id: tree.clone(),
+        }
+        .into());
+    }
+    if !entry.in_subtree(subtree) {
+        return Err(BackendError::EntryNotInSubtree {
+            entry_id: entry_id.clone(),
+            tree_id: tree.clone(),
+            subtree: subtree.to_string(),
+        }
+        .into());
+    }
+    Ok(entry)
+}
+
 /// Retrieves all entries belonging to a specific subtree within a tree up to the given tips, sorted topologically.
 pub(crate) fn store_at(
     inner: &InMemoryInner,
@@ -546,42 +589,32 @@ pub(crate) fn store_at(
     // Use breadth-first search to collect all entries reachable from tips within the subtree
     let mut result = Vec::new();
     let mut to_process = std::collections::VecDeque::new();
-    let mut processed = std::collections::HashSet::new();
+    let mut visited = std::collections::HashSet::new();
 
-    // Initialize with tips
+    // Every requested tip must exist; known foreign or non-Store seeds are ignored
+    // as tips but still rejected if they appear as named Store parents.
     for tip in tips {
-        if let Some(entry) = inner.entries.get(tip) {
-            // Only include entries that are part of both the tree and the subtree
-            if entry.in_tree(tree) && entry.in_subtree(subtree) {
-                to_process.push_back(tip.clone());
-            }
+        let entry = inner
+            .entries
+            .get(tip)
+            .ok_or_else(|| BackendError::EntryNotFound { id: tip.clone() })?;
+        if entry_in_tree(entry, tree) && entry.in_subtree(subtree) && visited.insert(tip.clone()) {
+            to_process.push_back(entry);
         }
     }
 
-    // Process entries in breadth-first order
-    while let Some(current_id) = to_process.pop_front() {
-        // Skip if already processed
-        if processed.contains(&current_id) {
-            continue;
-        }
-
-        if let Some(entry) = inner.entries.get(&current_id) {
-            // Entry must be in both the tree and subtree to be included
-            if entry.in_tree(tree) && entry.in_subtree(subtree) {
-                // Add subtree parents to be processed
-                if let Ok(store_parents) = entry.subtree_parents(subtree) {
-                    for parent in store_parents {
-                        if !processed.contains(&parent) {
-                            to_process.push_back(parent);
-                        }
-                    }
-                }
-
-                // Include this entry in the result
-                result.push(entry.clone());
-                processed.insert(current_id);
+    // Process entries in breadth-first order. Every named Store parent edge must
+    // resolve to an existing entry in the same tree and Store.
+    while let Some(entry) = to_process.pop_front() {
+        for parent_id in entry.subtree_parents(subtree)? {
+            if !visited.insert(parent_id.clone()) {
+                continue;
             }
+            to_process.push_back(require_store_entry(inner, tree, subtree, &parent_id)?);
         }
+
+        // Include this entry in the result
+        result.push(entry.clone());
     }
 
     // Sort the result by subtree height

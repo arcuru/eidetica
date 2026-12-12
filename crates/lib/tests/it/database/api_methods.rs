@@ -4,12 +4,12 @@
 //! authentication, validation, and error handling.
 
 use eidetica::{
-    Database, Instance, Snapshot,
+    Database, Error, Instance, NewAccount, Snapshot,
     auth::{
         crypto::generate_keypair,
         types::{AuthKey, KeyStatus, Permission, SigKey},
     },
-    backend::{VerificationStatus, database::InMemory},
+    backend::{BackendError, VerificationStatus, database::InMemory},
     crdt::Doc,
     entry::ID,
     store::DocStore,
@@ -598,6 +598,102 @@ async fn test_verified_frontier_prefix_cut_and_allow_unverified() {
     // The setting is per-handle and composes with the original handle being
     // unchanged.
     assert_eq!(tree.snapshot().await.unwrap().into_tips(), vec![a]);
+}
+
+#[tokio::test]
+async fn test_docstore_retries_late_parent_at_raw_snapshot_single_tip() -> eidetica::Result<()> {
+    check_docstore_retries_late_parent_at_raw_snapshot(false).await
+}
+
+#[tokio::test]
+async fn test_docstore_retries_late_parent_at_raw_snapshot_fork() -> eidetica::Result<()> {
+    check_docstore_retries_late_parent_at_raw_snapshot(true).await
+}
+
+async fn check_docstore_retries_late_parent_at_raw_snapshot(forked: bool) -> eidetica::Result<()> {
+    let (_instance, author, _) = setup_tree_with_user_key_local().await;
+    let root = author.root_id();
+    let base = add_data_to_subtree(&author, "data", &[("base", "present")]).await;
+    let parent = add_data_to_subtree(&author, "data", &[("parent", "late")]).await;
+    let side = create_branch_from_entry(&author, &base, "data", &[("side", "present")]).await;
+
+    // Consume the present side branch as well as the late parent, so the
+    // base is already consumed and neither raw frontier moves on arrival.
+    let tx = author
+        .new_transaction_at(&Snapshot::from([parent.clone(), side.clone()]))
+        .await?;
+    tx.get_store::<DocStore>("data")
+        .await?
+        .set("child", "present")
+        .await?;
+    let child = tx.commit().await?;
+
+    let (replica, _) =
+        Instance::create_backend(test_backend().await, NewAccount::passwordless("admin")).await?;
+    let backend = replica.backend();
+    for id in [root, &base, &side, &child] {
+        backend.put(author.get_entry(id).await?).await?;
+    }
+    let mut store_tips = vec![child.clone()];
+    let main_tip = if forked {
+        let sibling =
+            create_branch_from_entry(&author, &base, "data", &[("sibling", "present")]).await;
+        // Join the main DAG without joining the two tips of `data`.
+        let join = add_data_to_subtree(&author, "other", &[("join", "present")]).await;
+        for id in [&sibling, &join] {
+            backend.put(author.get_entry(id).await?).await?;
+        }
+        store_tips.push(sibling);
+        join
+    } else {
+        child
+    };
+
+    let cut = backend.snapshot(root).await?;
+    assert_eq!(cut, Snapshot::from([main_tip]));
+    let store_cut = Snapshot::from(store_tips);
+    assert_eq!(
+        backend.store_snapshot_at(root, "data", &cut).await?,
+        store_cut
+    );
+
+    let db = Database::open(&replica, root).await?;
+    let tx = db.new_transaction_at(&cut).await?;
+    let store = tx.get_store::<DocStore>("data").await?;
+    let err = store.get_all().await.expect_err("partial Store history");
+    assert!(
+        matches!(&err, Error::Backend(error)
+            if matches!(error.as_ref(), BackendError::EntryNotFound { id } if id == &parent)),
+        "expected missing Store parent {parent}, got {err:?}"
+    );
+
+    backend.put(author.get_entry(&parent).await?).await?;
+    assert_eq!(backend.snapshot(root).await?, cut);
+    assert_eq!(
+        backend.store_snapshot_at(root, "data", &cut).await?,
+        store_cut
+    );
+
+    // Retry through the same Store handle, without invalidating the cache.
+    let state = store.get_all().await?;
+    let mut expected = vec![
+        ("base", "present"),
+        ("parent", "late"),
+        ("side", "present"),
+        ("child", "present"),
+    ];
+    if forked {
+        expected.push(("sibling", "present"));
+    }
+    assert_eq!(state.len(), expected.len());
+    for (key, value) in expected {
+        assert_eq!(
+            state.get(key).and_then(|v| v.as_text()),
+            Some(value),
+            "{key}"
+        );
+    }
+    Ok(())
 }
 
 /// Verification is prefix-closed: it must be impossible for an entry to be

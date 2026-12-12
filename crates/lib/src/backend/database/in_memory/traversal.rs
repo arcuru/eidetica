@@ -6,20 +6,23 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use super::InMemoryInner;
+use super::{
+    InMemoryInner,
+    storage::{entry_in_tree, require_store_entry},
+};
 use crate::{Result, backend::database::sorting, backend::errors::BackendError, entry::ID};
 
-/// Pair each ID with its embedded subtree height (0 when absent), for
-/// [`sorting::sort_ids_by_height`].
-fn ids_with_subtree_heights(inner: &InMemoryInner, subtree: &str, ids: Vec<ID>) -> Vec<(ID, u64)> {
+/// Never give an unresolved Store parent a synthetic height.
+fn ids_with_subtree_heights(
+    inner: &InMemoryInner,
+    tree: &ID,
+    subtree: &str,
+    ids: impl IntoIterator<Item = ID>,
+) -> Result<Vec<(ID, u64)>> {
     ids.into_iter()
         .map(|id| {
-            let height = inner
-                .entries
-                .get(&id)
-                .and_then(|e| e.subtree_height(subtree).ok())
-                .unwrap_or(0);
-            (id, height)
+            let entry = require_store_entry(inner, tree, subtree, &id)?;
+            Ok((id, entry.subtree_height(subtree)?))
         })
         .collect()
 }
@@ -46,58 +49,8 @@ pub(crate) fn get_path_from_to(
     from_id: Option<&ID>,
     to_ids: &[ID],
 ) -> Result<Vec<ID>> {
-    if to_ids.is_empty() {
-        return Ok(vec![]);
-    }
-
-    // If any target is the same as from_id, we still process others
-    // Use breadth-first search to find ALL entries between from_id and any of the to_ids
-    let mut result = Vec::new();
-    let mut to_process = VecDeque::new();
-    let mut processed = HashSet::new();
-
-    // Start from all to_ids
-    for to_id in to_ids {
-        if Some(to_id) != from_id {
-            to_process.push_back(to_id.clone());
-        }
-    }
-
-    while let Some(current) = to_process.pop_front() {
-        // Skip if already processed
-        if processed.contains(&current) {
-            continue;
-        }
-
-        // If we've reached the from_id, stop processing this path. With no
-        // base the walk runs to the store roots, collecting the full ancestry.
-        if Some(&current) == from_id {
-            processed.insert(current);
-            continue;
-        }
-
-        // Add current to result (unless it's the from_id)
-        result.push(current.clone());
-        processed.insert(current.clone());
-
-        // Get parents in the subtree
-        let parents = get_sorted_store_parents(inner, tree_id, &current, subtree)?;
-
-        // Add all parents to be processed
-        for parent in parents {
-            if !processed.contains(&parent) {
-                to_process.push_back(parent);
-            }
-        }
-    }
-
-    // Deduplicate result
-    result.sort();
-    result.dedup();
-
-    // Sort by subtree height then ID for deterministic ordering
-    // Fetch entries to get their embedded heights
-    let mut rows = ids_with_subtree_heights(inner, subtree, result);
+    let path = collect_ancestors(inner, tree_id, subtree, to_ids, from_id)?;
+    let mut rows = ids_with_subtree_heights(inner, tree_id, subtree, path)?;
     sorting::sort_ids_by_height(&mut rows);
 
     Ok(rows.into_iter().map(|(id, _)| id).collect())
@@ -129,18 +82,15 @@ pub(crate) fn get_sorted_store_parents(
             id: entry_id.clone(),
         })?;
 
-    if !entry.in_tree(tree_id) || !entry.in_subtree(subtree) {
+    if !entry_in_tree(entry, tree_id) || !entry.in_subtree(subtree) {
         return Ok(Vec::new());
     }
 
-    let parents = match entry.subtree_parents(subtree) {
-        Ok(parents) => parents,
-        Err(_) => return Ok(Vec::new()),
-    };
+    let parents = entry.subtree_parents(subtree)?;
 
     // Sort parents by height (ascending), then by ID for determinism
     // Heights are embedded in entries, so we read them directly
-    let mut rows = ids_with_subtree_heights(inner, subtree, parents);
+    let mut rows = ids_with_subtree_heights(inner, tree_id, subtree, parents)?;
     sorting::sort_ids_by_height(&mut rows);
 
     Ok(rows.into_iter().map(|(id, _)| id).collect())
@@ -173,6 +123,7 @@ pub(crate) fn find_merge_base(
     }
 
     if entry_ids.len() == 1 {
+        require_store_entry(inner, tree, subtree, &entry_ids[0])?;
         return Ok(Some(entry_ids[0].clone()));
     }
 
@@ -184,52 +135,22 @@ pub(crate) fn find_merge_base(
         "Starting merge base algorithm"
     );
 
-    // Verify that all entries exist and belong to the specified tree
     for entry_id in entry_ids {
-        match super::storage::get(inner, entry_id) {
-            Ok(entry) => {
-                if let Err(validation_error) = entry.validate() {
-                    tracing::error!(
-                        entry_id = %entry_id,
-                        error = %validation_error,
-                        "Entry failed validation in merge base algorithm"
-                    );
-                    return Err(BackendError::EntryValidationFailed {
-                        entry_id: entry_id.clone(),
-                        reason: validation_error.to_string(),
-                    }
-                    .into());
-                }
-
-                if !entry.in_tree(tree) {
-                    tracing::warn!(
-                        entry_id = %entry_id,
-                        tree_id = %tree,
-                        actual_tree = ?entry.root(),
-                        "Entry is not in the expected tree"
-                    );
-                    return Err(BackendError::EntryNotInTree {
-                        entry_id: entry_id.clone(),
-                        tree_id: tree.clone(),
-                    }
-                    .into());
-                }
-            }
-            Err(_) => {
-                tracing::error!(entry_id = %entry_id, "Entry not found");
-                return Err(BackendError::EntryNotFound {
-                    id: entry_id.clone(),
-                }
-                .into());
-            }
-        }
+        let entry = require_store_entry(inner, tree, subtree, entry_id)?;
+        entry
+            .validate()
+            .map_err(|err| BackendError::EntryValidationFailed {
+                entry_id: entry_id.clone(),
+                reason: err.to_string(),
+            })?;
     }
 
     // Step 1: Collect all ancestors for each entry
     // FIXME(perf): Improve this, it's correct but leaves optimizations on the table.
     let mut ancestor_sets: Vec<HashSet<ID>> = Vec::with_capacity(entry_ids.len());
     for entry_id in entry_ids {
-        let ancestors = collect_ancestors(inner, subtree, entry_id)?;
+        let ancestors =
+            collect_ancestors(inner, tree, subtree, std::slice::from_ref(entry_id), None)?;
         ancestor_sets.push(ancestors);
     }
 
@@ -256,11 +177,7 @@ pub(crate) fn find_merge_base(
 
     // Step 3: Get heights for sorting (we want highest height first = closest to tips)
     let common_ancestor_count = common_ancestors.len();
-    let mut candidates: Vec<(ID, u64)> = Vec::with_capacity(common_ancestor_count);
-    for id in common_ancestors {
-        let height = get_subtree_height(inner, subtree, &id)?;
-        candidates.push((id, height));
-    }
+    let mut candidates = ids_with_subtree_heights(inner, tree, subtree, common_ancestors)?;
     // Sort by height descending (highest first = closest to tips)
     candidates.sort_by_key(|b| std::cmp::Reverse(b.1));
 
@@ -273,7 +190,7 @@ pub(crate) fn find_merge_base(
     for (candidate, height) in candidates {
         let mut all_paths_pass = true;
         for entry_id in entry_ids {
-            if !all_paths_pass_through(inner, subtree, entry_id, &candidate)? {
+            if !all_paths_pass_through(inner, tree, subtree, entry_id, &candidate)? {
                 all_paths_pass = false;
                 break;
             }
@@ -332,40 +249,28 @@ fn empty_base_topology(
     (walked_entry_count, roots.len() > 1)
 }
 
-/// Collect all ancestors of an entry in a subtree (including the entry itself).
-fn collect_ancestors(inner: &InMemoryInner, subtree: &str, entry: &ID) -> Result<HashSet<ID>> {
-    let mut ancestors: HashSet<ID> = HashSet::new();
-    let mut queue: VecDeque<ID> = VecDeque::new();
-    queue.push_back(entry.clone());
-
+/// Follow Store parents from every tip. Validate an exclusive boundary if
+/// reached, but neither include it in the result nor walk beyond it.
+fn collect_ancestors(
+    inner: &InMemoryInner,
+    tree: &ID,
+    subtree: &str,
+    tips: &[ID],
+    stop: Option<&ID>,
+) -> Result<HashSet<ID>> {
+    let mut ancestors = HashSet::new();
+    let mut queue = VecDeque::from(tips.to_vec());
     while let Some(current) = queue.pop_front() {
         if ancestors.contains(&current) {
             continue;
         }
-        ancestors.insert(current.clone());
-
-        if let Ok(entry_data) = super::storage::get(inner, &current)
-            && let Ok(parents) = entry_data.subtree_parents(subtree)
-        {
-            for parent in parents {
-                queue.push_back(parent);
-            }
+        let entry = require_store_entry(inner, tree, subtree, &current)?;
+        if Some(&current) != stop {
+            queue.extend(entry.subtree_parents(subtree)?);
+            ancestors.insert(current);
         }
     }
-
     Ok(ancestors)
-}
-
-/// Get the subtree height for an entry.
-fn get_subtree_height(inner: &InMemoryInner, subtree: &str, entry: &ID) -> Result<u64> {
-    if let Ok(entry_data) = super::storage::get(inner, entry) {
-        // Try to get subtree-specific height, fall back to tree height
-        Ok(entry_data
-            .subtree_height(subtree)
-            .unwrap_or_else(|_| entry_data.height()))
-    } else {
-        Ok(0)
-    }
 }
 
 /// Check if ALL paths from entry to root pass through candidate.
@@ -375,6 +280,7 @@ fn get_subtree_height(inner: &InMemoryInner, subtree: &str, entry: &ID) -> Resul
 /// is not on all paths.
 fn all_paths_pass_through(
     inner: &InMemoryInner,
+    tree: &ID,
     subtree: &str,
     entry: &ID,
     candidate: &ID,
@@ -396,24 +302,13 @@ fn all_paths_pass_through(
         }
         visited.insert(current.clone());
 
-        // Get parents in subtree
-        if let Ok(entry_data) = super::storage::get(inner, &current) {
-            match entry_data.subtree_parents(subtree) {
-                Ok(parents) => {
-                    if parents.is_empty() {
-                        // Reached a root while avoiding the candidate - there's a bypass path!
-                        return Ok(false);
-                    }
-                    for parent in parents {
-                        queue.push_back(parent);
-                    }
-                }
-                Err(_) => {
-                    // Entry doesn't have this subtree - treat as root
-                    return Ok(false);
-                }
-            }
+        let entry = require_store_entry(inner, tree, subtree, &current)?;
+        let parents = entry.subtree_parents(subtree)?;
+        if parents.is_empty() {
+            // Reached a root while avoiding the candidate.
+            return Ok(false);
         }
+        queue.extend(parents);
     }
 
     // Couldn't reach any root without going through the candidate
