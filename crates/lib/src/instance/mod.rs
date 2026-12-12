@@ -1352,6 +1352,23 @@ impl Instance {
         Ok(())
     }
 
+    /// Encode a range for a peer from local storage only.
+    pub(crate) async fn encode_blob_range_for_peer(
+        &self,
+        cid: &ID,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        crate::backend::validate_blob_cid(cid)?;
+        let _guard = self.inner.blob_lock.lock().await;
+        let engine = self.local_blob_engine()?;
+        let encoded = Self::encode_blob_range_local(engine.as_ref(), cid, range).await?;
+        if encoded.is_some() {
+            let now = self.inner.clock.now_millis() as i64;
+            engine.touch_blob_accessed(cid, now).await?;
+        }
+        Ok(encoded)
+    }
+
     /// Read and encode the chunk-aligned window without stamping access.
     /// The caller holds the GC lock across read, admission and stamping.
     async fn encode_blob_range_local(
@@ -1386,6 +1403,52 @@ impl Instance {
             range,
         )?;
         Ok(Some(encoded))
+    }
+
+    /// Whether local storage records a complete blob for `cid`.
+    /// Advisory: never consults peers or verifies the bytes again.
+    pub(crate) async fn has_blob_local(&self, cid: &ID) -> Result<bool> {
+        crate::backend::validate_blob_cid(cid)?;
+        let engine = self.local_blob_engine()?;
+        engine.has_blob(cid).await
+    }
+
+    /// Receive `range` of a blob for a Database: local storage first, then
+    /// that Database's peers. Check a local hit before stamping recency, or
+    /// check received bytes before returning them without storing them.
+    ///
+    /// `Ok(None)` only when the blob is not local and every provider asked
+    /// answered that it lacks it. Any other failure — no providers, or some
+    /// unreachable, stalled, unsupported or invalid — is
+    /// [`SyncError::BlobUnavailable`](crate::sync::SyncError::BlobUnavailable).
+    pub(crate) async fn fetch_blob_range_for_database(
+        &self,
+        database: &ID,
+        cid: &ID,
+        range: std::ops::Range<u64>,
+        check: impl Fn(&[u8]) -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self
+            .get_blob_range_local_checked(cid, range.clone(), &check)
+            .await?
+        {
+            return Ok(Some(bytes));
+        }
+        let sync = self.sync().ok_or(crate::sync::SyncError::SyncNotEnabled)?;
+        let providers = sync.blob_providers(database).await?;
+        let (bytes, attempt) = sync.fetch_blob_from_providers(&providers, cid, range).await;
+        match bytes {
+            Some(bytes) => {
+                check(&bytes)?;
+                Ok(Some(bytes))
+            }
+            None if attempt.absent_from_all_queried() => Ok(None),
+            None => Err(crate::sync::SyncError::BlobUnavailable {
+                cid: cid.clone(),
+                attempt,
+            }
+            .into()),
+        }
     }
 
     // === Local blob garbage collection ===

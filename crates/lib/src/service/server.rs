@@ -16,7 +16,6 @@ use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::Instance;
 use crate::account::system_databases::lookup_account_record;
 use crate::auth::crypto::{PublicKey, generate_challenge, verify_challenge_response};
 use crate::auth::errors::AuthError;
@@ -39,6 +38,7 @@ use crate::service::protocol::{
 };
 use crate::state::{StateAdmission, StateError, StateReader};
 use crate::sync::{SyncError, protocol::SyncTreeRequest};
+use crate::{Error, Instance};
 
 mod notifications;
 use notifications::{NotificationLane, Registration};
@@ -1165,7 +1165,8 @@ async fn dispatch_inner(
             // Signed submits, computed State and tip observation have their own gates. Watch
             // cancellation drops a connection-, root- and identity-bound handle
             // without needing an active Read grant. Private cache staging and
-            // indexed reads require Read, not create-flow passthrough.
+            // indexed Store reads and Database blob fetches require an
+            // existing root and Read, not create-flow passthrough.
             if is_set_metadata {
                 gate_tree_permission(
                     instance,
@@ -1188,6 +1189,7 @@ async fn dispatch_inner(
                         | DatabaseOp::AbortStoreState { .. }
                         | DatabaseOp::TryVerifiedStoreSnapshot { .. }
                         | DatabaseOp::VerifiedIndexParents { .. }
+                        | DatabaseOp::FetchBlobRange { .. }
                 );
                 gate_tree_permission(
                     instance,
@@ -1711,6 +1713,22 @@ async fn dispatch_database_op(
             Ok(ServiceResponse::Ok)
         }
 
+        DatabaseOp::FetchBlobRange { cid, start, end } => {
+            let blob = match instance
+                .fetch_blob_range_for_database(&root_id, &cid, start..end, ensure_blob_fits)
+                .await
+            {
+                Ok(blob) => blob,
+                Err(Error::Sync(error)) => match *error {
+                    SyncError::BlobUnavailable { cid, attempt } => {
+                        return Ok(ServiceResponse::BlobUnavailable { cid, attempt });
+                    }
+                    error => return Err(error.into()),
+                },
+                Err(error) => return Err(error),
+            };
+            Ok(ServiceResponse::Blob(blob))
+        }
         DatabaseOp::CreateTicket => Ok(ServiceResponse::DatabaseTicket(
             crate::account::ticket_locator(instance, &root_id).await?,
         )),
