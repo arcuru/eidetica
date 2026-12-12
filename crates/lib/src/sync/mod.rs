@@ -179,7 +179,8 @@ pub struct AuthParams {
 
 /// Information needed to register a peer for syncing.
 ///
-/// This is used with [`Sync::register_sync_peer()`] to declare sync intent.
+/// This is used with [`Sync::register_sync_peer()`] to record a route and
+/// database relationship, independently of the account's sync settings.
 #[derive(Debug, Clone)]
 pub struct SyncPeerInfo {
     /// The peer's public key
@@ -226,6 +227,8 @@ impl SyncHandle {
     /// not convergence with the peer, and it is already true for a locally
     /// created database. There is no timeout; wrap the call in one if the peer
     /// may be unreachable or may refuse the device key.
+    /// Polling does not initiate a pull. See [`Sync::register_sync_peer`]
+    /// for the foreground pull and tracking sequence.
     pub async fn wait_for_initial_sync(&self) -> Result<()> {
         loop {
             let status = self.status().await?;

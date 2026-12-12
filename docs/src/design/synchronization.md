@@ -126,7 +126,14 @@ Peer authentication and a successful transfer never confer local trust.
 The engine keeps one monotonic due-time per registered peer/database pair and
 waits on the earliest eligible peer deadline. A round selects a route once,
 then attempts each eligible database shared with that peer using the existing
-v0 per-database request. Only successful database exchanges advance due-times.
+v0 per-database request. A success or database-specific error advances that
+pair to its normal interval, but only success updates the last-success time.
+A refused or failed tree cannot join another database's round before its next
+due-time. A transport failure leaves interrupted or unattempted pairs due and
+backs off the peer.
+Eligibility is checked again at admission against current local state.
+Malformed settings are reported and exclude only their own database; a failed
+snapshot read retains the previous schedule and cannot authorize a dial.
 The registration matrix selects candidates; it does not confer authority.
 Live read checks still run when the peer serves each request.
 
@@ -323,10 +330,11 @@ An authorized pull is not permission to send future writes to the requester.
 
 ### 7. Declarative Sync API
 
-**Decision:** Provide `register_sync_peer()` for declaring sync intent with `SyncHandle` for status tracking
+**Decision:** Provide `register_sync_peer()` for recording a route and database relationship, with `SyncHandle` for status tracking.
 
-`register_sync_peer()` records the peer, its address hints and a relationship in one local write; it performs no network exchange.
-Transfer happens on the background engine's next periodic round, signed with the device key; `SyncPeerInfo::auth` is not stored.
+`register_sync_peer()` records the peer, its address hints and a relationship in one local write; it performs no network exchange and does not enable replication.
+For [cold enrollment](../user_guide/synchronization_guide.md#cold-enrollment), pull in the foreground before tracking with sync enabled.
+Background pulls use the device key; `SyncPeerInfo::auth` is not stored.
 `SyncHandle::status()` (and `Sync::get_sync_status`) reports whether this instance holds any local entries for the database and when the last successful round with the peer finished.
 Neither is convergence: `has_local_data` is true for a locally created database, and `wait_for_initial_sync()` only polls until it is true.
 Status is polled; there are no async events.
@@ -490,7 +498,7 @@ committed entries reach the engine through the shared `SyncQueue`.
 - Authentication failures
 - Protocol incompatibilities
 
-**Recovery:** a failed periodic round is logged and retried on the next round.
+**Recovery:** periodic pulls back off on transport failure. A database-specific refusal waits for that database's next normal interval.
 Queue and retry state are not persisted and expose no metrics API.
 
 ### Transport Layer Design
