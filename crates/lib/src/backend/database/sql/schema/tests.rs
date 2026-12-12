@@ -1075,6 +1075,8 @@ async fn v6_backfills_verified_index_parents_for_the_verified_prefix_only() {
     }
     db.close_backend(backend).await;
 
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
     db.pool
         .execute("DROP TABLE verified_index_parents")
         .await
@@ -1291,14 +1293,17 @@ include!("parent_v2.rs");
 /// Literal verification-only DDL and rows, never a cache database downgraded
 /// by dropping columns or editing its version marker.
 async fn parent_v2_fixture(db: &TestDatabase) -> StoreStateRequest {
-    use crate::backend::VerificationStatus;
-
     for statement in PARENT_V2 {
         db.pool
             .execute(sqlx::AssertSqlSafe(statement.replace("BLOB", "BYTEA")))
             .await
             .unwrap();
     }
+    verification_fixture_rows(db).await
+}
+
+async fn verification_fixture_rows(db: &TestDatabase) -> StoreStateRequest {
+    use crate::backend::VerificationStatus;
     let root = Entry::root_builder().build().unwrap();
     let child = Entry::builder(root.id())
         .add_parent(root.id())
@@ -1797,6 +1802,9 @@ async fn local_accounts_upgrade_adds_empty_storage_without_rewriting_v3_data() {
     db.populate(&backend).await;
     db.close_backend(backend).await;
     // Synthetic previous mainline layout. This is not a migration of live keys.
+    db.pool.execute("DROP TABLE non_failed_tips").await.unwrap();
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
     db.pool.execute("DROP TABLE local_accounts").await.unwrap();
     db.pool
         .execute("UPDATE schema_version SET version = 3")
@@ -1957,7 +1965,13 @@ async fn sql_v5_rebuilds_raw_tips_without_changing_trust_or_content() {
     assert_eq!(backend.verified_snapshot(&tree).await.unwrap(), frontier);
     db.close_backend(backend).await;
 
-    // v5 retained exactly this layout but could omit derived raw tips.
+    // v5 lacked blob storage and could omit derived raw tips.
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
+    db.pool
+        .execute("DROP TABLE verified_index_parents")
+        .await
+        .unwrap();
     db.pool
         .execute("UPDATE schema_version SET version = 5")
         .await
@@ -2216,5 +2230,512 @@ async fn non_failed_hot_path_uses_retained_and_direct_edge_indexes() {
     );
     eprintln!("non-Failed mutation query plan:\n{plan}");
     db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+/// Mainline v7 adds only blob storage to the already-indexed history layout.
+#[tokio::test]
+async fn blob_tables_upgrade_mainline_v7_and_persist_on_reopen() {
+    use crate::{backend::VerificationStatus, constants::INDEX};
+
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    let root = Entry::root_builder()
+        .set_subtree_data(INDEX, b"root index")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    let child = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .build()
+        .unwrap();
+    let child_id = child.id();
+    for entry in [root, child] {
+        let id = entry.id();
+        backend.put(entry).await.unwrap();
+        backend
+            .update_verification_status(&id, VerificationStatus::Verified)
+            .await
+            .unwrap();
+    }
+    let verified = backend.verified_snapshot(&tree).await.unwrap();
+    let non_failed = backend.non_failed_snapshot(&tree).await.unwrap();
+    let index_rows = db.verified_index_rows().await;
+    assert_eq!(index_rows.len(), 2);
+    db.close_backend(backend).await;
+    // v8 DDL is strictly additive over mainline v7. Dropping these tables
+    // also drops the only v8 index, leaving the v7 schema and retained rows.
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
+    db.pool
+        .execute("UPDATE schema_version SET version = 7")
+        .await
+        .unwrap();
+    let before = db.content().await;
+    let backend = db.open().await.expect("mainline v7 must migrate to v8");
+    assert_eq!(db.versions().await, vec![(SCHEMA_VERSION,)]);
+    assert!(backend.all_blob_meta().await.unwrap().is_empty());
+    assert!(backend.pinned_cids().await.unwrap().is_empty());
+    assert_eq!(db.content().await, before);
+    assert_eq!(db.verified_index_rows().await, index_rows);
+    let data = b"new bytes after supported reopen".to_vec();
+    let cid = crate::ID::from_bytes(&data);
+    backend.put_blob(&cid, data.clone()).await.unwrap();
+    backend.pin_blob("local-owner", "db", &cid).await.unwrap();
+    backend.touch_blob_accessed(&cid, 1234).await.unwrap();
+    db.close_backend(backend).await;
+    let backend = db.open().await.unwrap();
+    assert_eq!(db.versions().await, [(8,)]);
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(data));
+    assert!(backend.pinned_cids().await.unwrap().contains(&cid));
+    assert_eq!(
+        backend.all_blob_meta().await.unwrap()[0].last_accessed,
+        1234
+    );
+    assert_eq!(db.content().await, before);
+    assert_eq!(db.verified_index_rows().await, index_rows);
+    assert_eq!(backend.verified_snapshot(&tree).await.unwrap(), verified);
+    assert_eq!(backend.non_failed_snapshot(&tree).await.unwrap(), non_failed);
+    assert_eq!(
+        backend.verified_index_parents(&tree, &child_id).await.unwrap(),
+        Some(vec![tree.clone()])
+    );
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_current_missing_table_refuses_without_recreating_content() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.close_backend(backend).await;
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
+    let before = db.catalog().await;
+    assert!(db.open().await.is_err());
+    assert_eq!(db.catalog().await, before);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_missing_required_index_ancestry_refuses_without_writes() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    db.close_backend(backend).await;
+    db.pool
+        .execute("DROP TABLE verified_index_parents")
+        .await
+        .unwrap();
+    // Pre-replay candidate v8 has blob tables but no ancestry table.
+    let content = db.content().await;
+    for version in [8_i64, 7] {
+        if version == 7 {
+            db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+            db.pool.execute("DROP TABLE blobs").await.unwrap();
+            db.pool.execute("UPDATE schema_version SET version = 7").await.unwrap();
+        }
+        let catalog = db.catalog().await;
+        let error = match db.open().await {
+            Ok(backend) => {
+                db.close_backend(backend).await;
+                panic!("SQL v{version} opened without required ancestry");
+            }
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("missing columns in verified_index_parents"), "{error}");
+        assert_eq!(db.versions().await, [(version,)]);
+        assert_eq!(db.catalog().await, catalog);
+        assert_eq!(db.content().await, content);
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_corrupt_range_metadata_returns_error() {
+    check_blob_range_metadata(false).await;
+    check_blob_range_metadata(true).await;
+}
+
+async fn check_blob_range_metadata(disk: bool) {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap();
+    let backend = if disk {
+        backend.with_blob_dir(dir.path())
+    } else {
+        backend
+    };
+    let (instance, admin) = crate::Instance::create_backend(
+        Box::new(backend),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let bytes = vec![7u8; 100_000];
+    let cid = instance.put_blob(bytes.clone()).await.unwrap();
+    assert_eq!(
+        instance.get_blob_range(&cid, 40_000..40_123).await.unwrap(),
+        Some(bytes[40_000..40_123].to_vec())
+    );
+    for range in [40_000..40_000, 100_001..100_002] {
+        assert_eq!(
+            instance.get_blob_range(&cid, range).await.unwrap(),
+            Some(Vec::new())
+        );
+    }
+    let empty = instance.put_blob(Vec::new()).await.unwrap();
+    assert_eq!(
+        instance.get_blob_range(&empty, 0..1).await.unwrap(),
+        Some(Vec::new())
+    );
+    sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+        .bind(vec![0u8])
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        matches!(instance.get_blob_range(&cid, 40_000..40_123).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobStreamInvalid { .. }))
+    );
+
+    // A failed verification must not make a blob younger. Also test a window
+    // that fits the real data but would look past-EOF with the recorded size.
+    let access_time = || async {
+        sqlx::query_scalar::<_, i64>("SELECT last_accessed FROM blobs WHERE cid = $1")
+            .bind(cid.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    sqlx::query("UPDATE blobs SET last_accessed = 1 WHERE cid = $1")
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(instance.get_blob_range(&cid, 40_000..40_123).await.is_err());
+    assert_eq!(access_time().await, 1);
+
+    sqlx::query("UPDATE blobs SET size = 3 WHERE cid = $1")
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        matches!(instance.get_blob_range(&cid, 40_000..40_123).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobSizeMismatch { declared: 3, actual: 100_000, .. }))
+    );
+    assert_eq!(access_time().await, 1);
+
+    // Invalid persisted sizes are rejected before they select a byte window.
+    // Mark the file ID invalid so that touching backing storage first would
+    // give the wrong error instead of triggering the up-front size guard.
+    sqlx::query("UPDATE blobs SET size = $1, file_id = 'invalid', data = NULL WHERE cid = $2")
+        .bind(crate::backend::DEFAULT_MAX_BLOB_BYTES as i64 + 1)
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(instance.get_blob_range(&cid, 0..u64::MAX).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobTooLarge { .. })));
+    sqlx::query("UPDATE blobs SET size = -1 WHERE cid = $1")
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(instance.get_blob_range(&cid, 0..1).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::StateInconsistency { .. })));
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_blob_unlink_requires_durable_commit() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    if !db.url.starts_with("sqlite:") {
+        db.cleanup().await;
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let bytes = vec![73u8; 40_000];
+    let cid = crate::ID::from_bytes(&bytes);
+    backend.put_blob(&cid, bytes.clone()).await.unwrap();
+    let file = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let (sync,): (i64,) = sqlx::query_as("PRAGMA synchronous")
+        .fetch_one(backend.pool())
+        .await
+        .unwrap();
+    assert_eq!(sync, 1, "ordinary history connection uses WAL/NORMAL");
+    db.pool
+        .execute(
+            "CREATE TRIGGER require_durable_blob_delete BEFORE DELETE ON blobs
+         WHEN (SELECT synchronous FROM pragma_synchronous) < 2
+         BEGIN SELECT RAISE(ABORT, 'blob deletion is not durable'); END",
+        )
+        .await
+        .unwrap();
+    let normal_error = sqlx::query("DELETE FROM blobs WHERE cid = $1")
+        .bind(cid.to_string())
+        .execute(backend.pool())
+        .await
+        .unwrap_err();
+    assert!(
+        normal_error
+            .to_string()
+            .contains("blob deletion is not durable")
+    );
+    // Make the DELETE itself succeed but the final COMMIT fail.
+    db.pool.execute(
+        "CREATE TABLE blob_commit_guard (cid TEXT REFERENCES blobs(cid) DEFERRABLE INITIALLY DEFERRED)"
+    ).await.unwrap();
+    sqlx::query("INSERT INTO blob_commit_guard VALUES ($1)")
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let error = backend.evict_blob(&cid).await.unwrap_err().to_string();
+    assert!(
+        error.contains("Failed to commit blob delete") && error.contains("FOREIGN KEY"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(bytes));
+
+    db.pool
+        .execute("DELETE FROM blob_commit_guard")
+        .await
+        .unwrap();
+    assert!(backend.evict_blob(&cid).await.unwrap());
+    assert!(!file.exists());
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), None);
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+include!("mainline_v4.rs");
+
+/// Literal mainline SQL4 (not a renamed blob candidate) retains native opaque
+/// credentials, verified frontiers, Entries and authoritative Store records.
+#[tokio::test]
+async fn blob_mainline_v4_migration_preserves_authority_and_credentials() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let blob_type = if db.url.starts_with("sqlite:") {
+        "BLOB"
+    } else {
+        "BYTEA"
+    };
+    for statement in MAINLINE_V4_CREATE_TABLES
+        .iter()
+        .chain(MAINLINE_V4_CREATE_STORE_STATE_TABLES)
+    {
+        db.pool
+            .execute(sqlx::AssertSqlSafe(
+                statement
+                    .replace("BYTEA", blob_type)
+                    .replace("BLOB", blob_type),
+            ))
+            .await
+            .unwrap();
+    }
+    db.pool
+        .execute("INSERT INTO schema_version VALUES (4)")
+        .await
+        .unwrap();
+    let request = verification_fixture_rows(&db).await;
+    // Credential bytes belong to the native backend, not the Entry DAG.
+    let credentials = b"opaque mainline encrypted account bundle".to_vec();
+    sqlx::query("INSERT INTO local_accounts (name, data) VALUES ($1, $2)")
+        .bind("account-state:mainline")
+        .bind(&credentials)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.pool
+        .execute("UPDATE store_state_namespaces SET size_bytes = 13, last_access_tick = 9000")
+        .await
+        .unwrap();
+    // SQLite's separate cache intentionally discards old Derived rows on open;
+    // authoritative namespaces and their accounting must remain byte-verbatim.
+    let mut before = db.content().await;
+    before.namespaces.retain(|row| row.0 != "unlinked-parent");
+    before.records.retain(|row| row.0 != "unlinked-parent");
+    if db.url.starts_with("sqlite:") {
+        before.namespaces.retain(|row| row.0 == "authority-parent");
+        before.records.retain(|row| row.0 == "authority-parent");
+        db.pool.execute("CREATE TRIGGER forbid_blob_repair BEFORE DELETE ON verified_tips BEGIN SELECT RAISE(ABORT, 'unexpected blob migration repair'); END").await.unwrap();
+    } else {
+        db.pool.execute("CREATE FUNCTION forbid_blob_repair() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'unexpected blob migration repair'; END $$").await.unwrap();
+        db.pool.execute("CREATE TRIGGER forbid_blob_repair BEFORE DELETE ON verified_tips FOR EACH ROW EXECUTE FUNCTION forbid_blob_repair()").await.unwrap();
+    }
+    for _ in 0..2 {
+        let backend = db.open().await.unwrap();
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+        assert_eq!(db.content().await, before);
+        assert_eq!(
+            backend
+                .local_account_record("account-state:mainline")
+                .await
+                .unwrap(),
+            Some(credentials.clone())
+        );
+        let counters: Vec<(i64, i64)> = sqlx::query_as("SELECT size_bytes, last_access_tick FROM store_state_namespaces WHERE namespace_id = 'authority-parent'")
+            .fetch_all(&db.pool).await.unwrap();
+        assert_eq!(
+            counters,
+            [(13, 9000)],
+            "SQL4 migration must not backfill counters"
+        );
+        assert!(
+            !backend
+                .verified_snapshot(&request.database)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let cid = crate::ID::from_bytes(b"new mainline blob");
+        backend
+            .put_blob(&cid, b"new mainline blob".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.get_blob(&cid).await.unwrap(),
+            Some(b"new mainline blob".to_vec())
+        );
+        db.close_backend(backend).await;
+    }
+    db.cleanup().await;
+}
+
+type BlobRow = (
+    String,
+    i64,
+    Option<String>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    i64,
+);
+
+#[tokio::test]
+async fn blob_experimental_sql5_refused_without_mutation() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    let data = b"unsupported experimental candidate bytes".to_vec();
+    let cid = crate::ID::from_bytes(&data);
+    backend.put_blob(&cid, data.clone()).await.unwrap();
+    backend
+        .pin_blob("candidate", "database", &cid)
+        .await
+        .unwrap();
+    db.close_backend(backend).await;
+    // The unmerged blob SQL5 layout stores blobs and native accounts, but
+    // has no non-Failed frontier. The number alone does not identify it.
+    db.pool.execute("DROP TABLE non_failed_tips").await.unwrap();
+    db.pool
+        .execute("UPDATE schema_version SET version = 5")
+        .await
+        .unwrap();
+    let catalog = db.catalog().await;
+    let content = db.content().await;
+    let blobs: Vec<BlobRow> = sqlx::query_as(
+        "SELECT cid, size, file_id, data, outboard, last_accessed FROM blobs ORDER BY cid",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let pins: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT user_id, database_id, blob_cid FROM blob_pins ORDER BY 1, 2, 3")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let file = db
+        ._directory
+        .as_ref()
+        .map(|dir| dir.path().join("schema.db"));
+    let file_before = file.as_ref().map(|path| std::fs::read(path).unwrap());
+    let error = match db.open().await {
+        Ok(backend) => {
+            db.close_backend(backend).await;
+            panic!("experimental blob SQL5 was accepted");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported experimental blob layout"),
+        "{error}"
+    );
+    assert_eq!(db.catalog().await, catalog);
+    assert_eq!(db.content().await, content);
+    assert_eq!(db.versions().await, [(5,)]);
+    let after: Vec<BlobRow> = sqlx::query_as(
+        "SELECT cid, size, file_id, data, outboard, last_accessed FROM blobs ORDER BY cid",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, blobs);
+    let after: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT user_id, database_id, blob_cid FROM blob_pins ORDER BY 1, 2, 3")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(after, pins);
+    if let Some(file) = file {
+        assert_eq!(std::fs::read(file).unwrap(), file_before.unwrap());
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_experimental_sql6_and_sql7_refused_before_layout_changes() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    // Unlike mainline v6, the candidate already has blob tables, even if empty.
+    let backend = db.open().await.unwrap();
+    db.close_backend(backend).await;
+    let before = db.catalog().await;
+    for version in [6_i64, 7] {
+        sqlx::query("UPDATE schema_version SET version = $1")
+            .bind(version)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let error = match db.open().await {
+            Ok(backend) => {
+                db.close_backend(backend).await;
+                panic!("experimental blob SQL v{version} was accepted");
+            }
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("unsupported experimental blob layout"), "{error}");
+        assert_eq!(db.versions().await, [(version,)]);
+        assert_eq!(db.catalog().await, before);
+    }
     db.cleanup().await;
 }

@@ -39,10 +39,10 @@ use crate::service::error::service_error_to_eidetica_error;
 #[cfg(test)]
 use crate::service::protocol::ServerFrame;
 use crate::service::protocol::{
-    AuthenticatedDbRequest, DatabaseOp, Handshake, HandshakeAck, IncomingServerFrame, MergeState,
-    Notification, PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServiceRequest, ServiceResponse,
-    TicketBootstrapOutcome, TicketBootstrapRequest, TransactionContext, WireCrdtValue, read_frame,
-    write_frame,
+    AuthenticatedDbRequest, DatabaseOp, EncodedFrame, Handshake, HandshakeAck, IncomingServerFrame,
+    MergeState, Notification, PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServiceRequest,
+    ServiceResponse, TicketBootstrapOutcome, TicketBootstrapRequest, TransactionContext,
+    WireCrdtValue, read_frame, write_frame,
 };
 use crate::snapshot::Snapshot;
 
@@ -501,8 +501,7 @@ impl RemoteConnection {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(connection_aborted());
         }
-        let (tx, rx) = oneshot::channel::<ServiceResponse>();
-        {
+        let rx = {
             let mut writer = self.inner.writer.lock().await;
             // Re-check under the writer lock to close the race where the
             // reader exits and clears `pending` between our pre-check and
@@ -511,6 +510,11 @@ impl RemoteConnection {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(connection_aborted());
             }
+            // Local encoding errors must not reserve a FIFO slot or arm the
+            // partial-write guard. Serialize under the writer lock to bound
+            // the number of buffered payloads per connection.
+            let payload = EncodedFrame::new(&req)?;
+            let (tx, rx) = oneshot::channel::<ServiceResponse>();
             // Cancellation/error while writing retires the whole connection:
             // a partial frame cannot be completed by a subsequent request.
             let mut frame = FrameWriteGuard {
@@ -524,11 +528,14 @@ impl RemoteConnection {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(connection_aborted());
             }
-            write_frame(frame.writer.as_mut().ok_or_else(connection_aborted)?, &req).await?;
+            payload
+                .write(frame.writer.as_mut().ok_or_else(connection_aborted)?)
+                .await?;
             #[cfg(feature = "testing")]
             self.inner.requests_sent.fetch_add(1, Ordering::Relaxed);
             frame.complete = true;
-        }
+            rx
+        };
         rx.await.map_err(|_| connection_aborted())
     }
 
@@ -1488,6 +1495,60 @@ impl RemoteConnection {
         {
             ServiceResponse::RecordPage(page) => Ok(page),
             other => Err(unexpected_response("RecordPage", &other)),
+        }
+    }
+
+    /// Fetch a global blob by content address from the daemon (`GetBlob`).
+    ///
+    /// Blobs are global/unscoped: no `root_id`, no identity hint — the
+    /// authenticated connection is the whole gate. `None` on miss.
+    pub(crate) async fn get_blob_remote(&self, cid: ID) -> crate::Result<Option<Vec<u8>>> {
+        let resp = self.request_ok(ServiceRequest::GetBlob { cid }).await?;
+        match resp {
+            ServiceResponse::Blob(blob) => Ok(blob),
+            other => Err(unexpected_response("Blob", &other)),
+        }
+    }
+
+    /// Store a global blob under its content address on the daemon (`PutBlob`).
+    /// The daemon re-verifies `cid == hash(data)` and the size cap.
+    pub(crate) async fn put_blob_remote(&self, cid: ID, data: Vec<u8>) -> crate::Result<()> {
+        let resp = self
+            .request_ok(ServiceRequest::PutBlob { cid, data })
+            .await?;
+        match resp {
+            ServiceResponse::Ok => Ok(()),
+            other => Err(unexpected_response("Ok", &other)),
+        }
+    }
+
+    /// Read a byte range of a global blob from the daemon (`GetBlobRange`). The
+    /// daemon serves only the requested window, so this never whole-loads a
+    /// large blob. `None` on miss.
+    pub(crate) async fn get_blob_range_remote(
+        &self,
+        cid: ID,
+        start: u64,
+        end: u64,
+    ) -> crate::Result<Option<Vec<u8>>> {
+        let resp = self
+            .request_ok(ServiceRequest::GetBlobRange { cid, start, end })
+            .await?;
+        match resp {
+            ServiceResponse::Blob(blob) => Ok(blob),
+            other => Err(unexpected_response("Blob", &other)),
+        }
+    }
+
+    /// Run a blob GC pass on the daemon (`GcBlobs`).
+    pub(crate) async fn gc_blobs_remote(
+        &self,
+        opts: crate::instance::GcOptions,
+    ) -> crate::Result<crate::instance::GcReport> {
+        let resp = self.request_ok(ServiceRequest::GcBlobs { opts }).await?;
+        match resp {
+            ServiceResponse::GcReport(report) => Ok(report),
+            other => Err(unexpected_response("GcReport", &other)),
         }
     }
 }

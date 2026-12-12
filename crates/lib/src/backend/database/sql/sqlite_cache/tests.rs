@@ -858,7 +858,7 @@ async fn directory_bootstrap_reuses_instance_key_without_premature_metadata() {
 }
 
 #[tokio::test]
-async fn v4_credentials_and_authority_survive_split_but_unreleased_layouts_refuse() {
+async fn credentials_and_authority_survive_split_but_unreleased_layouts_refuse() {
     let files = Files::new();
     let backend = files.open().await;
     let keep = publish(
@@ -871,9 +871,11 @@ async fn v4_credentials_and_authority_survive_split_but_unreleased_layouts_refus
         .await
         .unwrap();
     close(backend).await;
-    // Seed the landed single-file v4 layout, including a legacy Derived row.
+    // Seed a legacy Derived row alongside current authoritative storage.
     let h = raw(&files.history).await;
     h.execute("DROP TABLE non_failed_tips").await.unwrap();
+    h.execute("DROP TABLE blob_pins").await.unwrap();
+    h.execute("DROP TABLE blobs").await.unwrap();
     h.execute("UPDATE schema_version SET version = 4")
         .await
         .unwrap();

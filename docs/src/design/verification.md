@@ -395,7 +395,7 @@ replace Doc's deterministic conflict resolution.
 ## Persistence, restart and forward migration
 
 SQL `schema_version` and InMemory JSON `_v` are **independent internal integer
-format revision counters**. SQL uses `9` and InMemory uses `4`; they are not release
+format revision counters**. SQL uses `10` and InMemory uses `5`; they are not release
 versions, SemVer or a stability scale. A format change requiring migration
 advances the relevant counter and supplies an explicit supported forward path.
 Do not renumber existing data or infer a migration merely from integer ordering.
@@ -403,7 +403,7 @@ The current supported matrix is:
 
 | Stored format                                             | Open/load behavior                                                                                                        |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Fresh SQL database (no version row)                       | Initialize schema `9`. This does not repair populated unversioned databases.                                              |
+| Fresh SQL database (no version row)                       | Initialize schema `10`. This does not repair populated unversioned databases.                                              |
 | Mainline SQL `0`                                          | Conservatively repair Verified state and build the non-Failed frontier; rebuild raw tips.                                 |
 | SQL `2`                                                   | Backfill cache accounting, add empty native account storage, build the non-Failed frontier and rebuild raw tips.          |
 | SQL `3`                                                   | Add empty native account storage, build the non-Failed frontier and rebuild raw tips without cache backfill.              |
@@ -412,29 +412,36 @@ The current supported matrix is:
 | SQL `6`                                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
 | SQL `7`                                                   | Backfill Verified Store tips without changing trust decisions.                                                            |
 | SQL `8`                                                   | Refuse the incompatible experimental scoped verification layout.                                                          |
-| SQL `9`                                                   | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
+| SQL `9`                                                   | Add empty blob storage without backfilling history or changing retained tips and index ancestry. |
+| SQL `10`                                                  | Use persisted frontiers, index ancestry and blob storage without history repair or backfill. |
 | SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
-| SQL above `9`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
-| InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `4`.                  |
-| InMemory `_v: 2`                                          | Reconstruct only the non-Failed frontier and child counts; next save writes `4` with empty local-account storage.         |
-| Mainline InMemory `_v: 3`                                 | Reconstruct only the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `4`. |
-| InMemory `_v: 4`                                          | Use persisted labels, frontiers, child counts and local accounts without history repair.                                  |
-| InMemory other `_v`                                       | Refuse; includes experimental `1` and future versions. Invalid encodings also fail deserialization.                       |
+| SQL above `10`, below `0`, or old markers with blob tables | Refuse before schema initialization, even for empty experimental blob tables. |
+| InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `5`. |
+| InMemory `_v: 2`                                          | Reconstruct the non-Failed frontier and child counts; next save writes `5` with empty local accounts and blob storage. |
+| Mainline InMemory `_v: 3`                                 | Reconstruct the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `5`. |
+| InMemory `_v: 4`                                          | Preserve persisted labels, frontiers, child counts and local accounts. Next save writes `5` with empty blob storage. |
+| InMemory `_v: 5`                                          | Preserve persisted state, blob bytes, access times and retention roots. Refuse missing authoritative blob fields. |
+| InMemory other `_v`, or old markers with blob fields     | Refuse without rewriting the input, even if experimental fields are empty. |
 
 SQL migration preserves immutable Entry bytes, parent/subtree records and instance
 metadata/secrets. The v6 upgrade rebuilds raw tips from the existing relationships,
 counting only children in the owning tree. This runs once at backend open, in the
 schema transaction, not on the observation path. It adds no tables or indexes and
 does not change trust decisions or Verified tips; only the v0 upgrade repairs those.
-Native local-account records survive upgrades, cache clearing and trust reset.
+Supported older SQL formats gain empty blob storage. Native local-account
+records survive upgrades, cache clearing and trust reset.
 
-All supported SQL upgrades through v7 derive `verified_index_parents` once from immutable
+Upgrades from before v7 derive `verified_index_parents` once from immutable
 main edges. InMemory rebuilds this index on load. Each Verified Entry records the
 first ancestor with an `_index` payload on each main path, not the Store parents.
 Promotion maintains these links atomically with verification. A lookup checks the
 owning tree and current status; the links contain no decoded Type or config data.
+SQL upgrades from `2` through `5` neither copy nor delete existing keys, and
+supported SQL `5` and later and JSON `4` and later do not rebuild the non-Failed frontier.
+Native local accounts and blob storage survive cache clearing and trust reset.
 The divergent experimental SQL `4` and JSON `3` non-Failed formats are not
-supported mainline upgrade sources.
+supported mainline upgrade sources. New markers make older readers refuse
+rather than ignore the new authoritative data.
 Exclusive startup may reclaim disposable retired/abandoned cache rows. Failed decisions remain Failed. Failure rolls back
 the migration; version refusal is not a wholly read-only open, since ownership
 bookkeeping and SQLite WAL setup can precede the schema check.
@@ -469,8 +476,8 @@ do not hide Verified Store tips. Historical cuts still use their own ancestry;
 raw reads remain raw. This is not a proof of an arbitrary supplied snapshot,
 and the observation API still requires matching raw and Verified frontiers.
 
-SQLite's history file uses schema v9 with native local accounts and the retained
-non-Failed frontier. Separating Derived storage does not require an additional
+SQLite's history file uses schema v10 with native local accounts, retained
+frontiers, verified index ancestry and blob storage. Separating Derived storage does not require an additional
 history schema revision. Old in-history Derived rows may be reclaimed; all
 Authoritative records and local credentials stay durable. The
 unreleased history-identity candidate layout is refused, not treated as mainline
