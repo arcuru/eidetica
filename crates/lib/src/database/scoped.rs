@@ -455,14 +455,21 @@ impl History {
         let node = if let Some(node) = self.entries.get(parent) {
             node
         } else {
+            let missing = || {
+                Decision::pending(vec![Need::Whole {
+                    database: database.clone(),
+                    entry: parent.clone(),
+                }])
+            };
+            // A parent arriving after the main walk cannot contribute facts
+            // until the next walk. Re-fetching it here would drop its Whole
+            // need from just the Store edge and emit a spurious watch revision.
+            if self.missing.contains(parent) {
+                return Ok(missing());
+            }
             fetched = match engine.get(parent).await {
                 Ok(e) => e,
-                Err(e) if e.is_not_found() => {
-                    return Ok(Decision::pending(vec![Need::Whole {
-                        database: database.clone(),
-                        entry: parent.clone(),
-                    }]));
-                }
+                Err(e) if e.is_not_found() => return Ok(missing()),
                 Err(e) => return Err(e),
             };
             &fetched
