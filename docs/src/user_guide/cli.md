@@ -349,12 +349,14 @@ file or treats corrupt JSON as an empty instance.
 #### Storage compatibility and older candidate data
 
 SQL schema and InMemory persistence versions are independent internal integer
-format counters, not release versions or stability levels. SQL currently uses `6`
-and InMemory uses `4`. Mainline SQL `0` migrates directly to `6`; unversioned or
-explicit `_v: 0` InMemory files reconstruct retained state on load and write `4`
-on next save. SQL `4` reconstructs the non-Failed frontier on upgrade, and the
-v6 upgrade rebuilds raw main and Store tips once. JSON `3` reconstructs only the
-non-Failed frontier and child counts. These upgrades preserve account records and trust state.
+format counters, not release versions or stability levels. SQL currently uses `8`
+and InMemory uses `5`. Mainline SQL `0` migrates directly to `8`; unversioned or
+explicit `_v: 0` InMemory files reconstruct retained state on load and write `5`
+on next save. SQL `4` and JSON `3` mainline upgrades preserve account records and
+trust state, reconstructing the non-Failed frontier (and InMemory child counts).
+Upgrades from before SQL `6` also rebuild raw main and Store tips once.
+Mainline SQL `6` and JSON `4` gain blob storage without rebuilding either
+frontier. Old experimental blob layouts are refused, not migrated.
 The v0 upgrade reuses conservative repair, not cryptographic re-verification.
 SQL schema, version and any label/tip changes commit together. Clean current-format opens load
 persisted tips without a history scan. See the canonical
@@ -454,3 +456,11 @@ including dependencies already present but Unverified. The manual sequence
 remains available when peers cannot supply the proof.
 See the [causal authorization contract](../design/authentication.md#delegated-database-references)
 for pointer rewinds, effective removal and the nested-floor recovery limitation.
+
+### Blob directory
+
+Commands opening a backend accept `--blob-dir` (`EIDETICA_BLOB_DIR`).
+SQL backends use it for large blob files, defaulting to `<data-dir>/blobs`; small blobs and Bao outboards stay in SQL.
+InMemory stores blobs in its saved snapshot and does not use this directory.
+Back up SQL storage together with the blob directory while the backend is stopped.
+See [Blob Storage](concepts/blobs.md).
