@@ -247,7 +247,7 @@ println!("{} known peers", sync.list_peers().await?.len());
 ```
 
 Lower-level equivalents are `register_peer(&pubkey, name)` and `add_tree_sync(&pubkey, &tree_id)`.
-Registration performs no network exchange.
+Registration neither fetches data nor enables replication. For [cold enrollment](synchronization_guide.md#cold-enrollment), pull first, then track with sync enabled.
 `SyncHandle::wait_for_initial_sync` polls until any local data exists and has no timeout.
 
 ### Background Engine Timing
@@ -257,7 +257,7 @@ Traced in `crates/lib/src/sync/background/mod.rs`; these schedule attempts and g
 | Activity           | Interval                                                                  |
 | ------------------ | ------------------------------------------------------------------------- |
 | Commit queue drain | About 5 seconds (batches commits per peer)                                |
-| Periodic round     | Per database and peer, 300 seconds by default                              |
+| Periodic round     | Per database and peer, 300 seconds by default                             |
 | Retry queue        | Checked every 30 seconds; backoff 2–64 seconds; dropped after 10 attempts |
 | Connection health  | Not implemented                                                           |
 

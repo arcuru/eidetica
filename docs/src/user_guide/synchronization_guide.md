@@ -313,8 +313,8 @@ Preferences describe intent; they do not register a peer or authorize a key.
 ### Declarative peer registration
 
 `register_sync_peer` records a peer, its address hints and a relationship for one database,
-then returns a `SyncHandle`. It performs no network exchange; the background engine syncs on its
-next periodic round, signing with the device key. The `auth` field is not stored.
+then returns a `SyncHandle`. It neither fetches data nor enables replication.
+Background pulls sign with the device key. The `auth` field is not stored.
 
 ```rust
 # extern crate eidetica;
@@ -355,6 +355,24 @@ assert!(status.last_sync.is_none());
 
 `has_local_data` is not convergence. `SyncHandle::wait_for_initial_sync` polls until any local
 data exists and has no timeout; wrap it in one if the peer may be unreachable.
+
+### Cold enrollment
+
+For a private database, use the two-peer `join` walkthrough above with `SyncSettings::enabled()`.
+For a public-read database, register a reachable peer on a configured transport as above,
+then use the returned handle to fetch the database before tracking it:
+
+```rust
+# use eidetica::{AccountSession, Result, account::SyncSettings, sync::{Sync, SyncHandle}};
+# async fn enroll(sync: &Sync, user: &mut AccountSession, handle: &SyncHandle) -> Result<()> {
+sync.sync_tree_with_peer(handle.peer_pubkey(), handle.tree_id()).await?;
+let key = user.get_default_key()?;
+user.track_database(handle.tree_id().clone(), &key, SyncSettings::enabled()).await?;
+# Ok(())
+# }
+```
+
+The peer must allow the device key to read the database for subsequent background pulls.
 
 ## Connection Architecture
 
