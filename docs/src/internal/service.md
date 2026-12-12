@@ -662,3 +662,18 @@ Neither operation publishes received bytes, changes registration ownership, expo
 The request/response classifiers recognize these variants explicitly.
 Current v0 readers refuse unknown operations or responses, so an older daemon cannot silently turn a peer fetch into a local read or a failed fetch into absence.
 This adds no persisted record format; connect clients and daemons with blob protocol support to use the new read.
+
+## Wanted blob sets
+
+`SetWantedBlobs`, `WantedBlobs`, `FetchWantedBlobs` and `ReleaseUntrackedBlobs` carry a `login_id` and a Database ID, and use the same login scope as `LocalAccountState`: the connection must be authenticated as that login.
+The daemon derives the registration owner from the authenticated login's record and its Account root, so a client can read or change only its own registrations.
+`SetWantedBlobs` refuses even an empty set for a Database the login does not track; the registration is re-read under the blob/GC lock.
+After an authenticated `ExchangeLocalAccountState` commits a removal, the daemon releases that registration's wanted set.
+It rechecks absence under the blob/GC lock so a registration tracked again in the meantime keeps its new set.
+Reconciliation and explicit GC also prune pins left by an interrupted release.
+Clients use the existing state exchange to untrack, including with daemons that predate wanted sets.
+`ReleaseUntrackedBlobs` remains available as an idempotent request for older wanted-aware clients.
+`BlobStatus { cids }` reports daemon-local availability and any recorded unsuccessful fetch outcome for named CIDs; it needs only an authenticated session, like other by-CID blob operations.
+Responses are `Ok`, `Cids` and `BlobStatus`.
+Wanted sets are stored as daemon-local engine retention records, not in the replicated Account, and no operation lists other registrations or hosted CIDs.
+These variants are new to the classifiers; older daemons refuse them rather than silently dropping intent.

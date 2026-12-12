@@ -36,6 +36,7 @@ impl LocalPeer {
             command_rx,
             blob_tasks: JoinSet::new(),
             outbound_blob_slots: instance.outbound_blob_slots(),
+            blob_reconciliation: None,
         };
         engine.transport_manager.add(
             "http",

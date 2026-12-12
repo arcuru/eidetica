@@ -3,7 +3,7 @@
 use super::{AccountKey, TrackedDatabase};
 use crate::{ID, Instance, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,25 +35,67 @@ pub(crate) async fn read_raw(instance: &Instance, login_id: &str) -> Result<Opti
         .await
 }
 
+/// `None` is a CAS miss. Otherwise report Database IDs removed by this
+/// local exchange; a remote exchange leaves cleanup to the daemon.
 pub(crate) async fn exchange_raw(
     instance: &Instance,
     login_id: &str,
     expected: Option<&[u8]>,
     value: &[u8],
-) -> Result<bool> {
+) -> Result<Option<Vec<ID>>> {
     // Refuse malformed state before enabling a durable writer. No old DAG data
     // is imported or deleted; missing native state starts empty.
-    let _: LocalAccountState = serde_json::from_slice(value).map_err(|_| invalid_state())?;
+    let after: LocalAccountState = serde_json::from_slice(value).map_err(|_| invalid_state())?;
     #[cfg(all(unix, feature = "service"))]
     if let Some(connection) = instance.remote_connection() {
-        return connection
+        return Ok(connection
             .exchange_local_account_state(login_id, expected, value)
-            .await;
+            .await?
+            .then(Vec::new));
     }
-    instance
+    // Persisted state is always valid, so unparsable expected bytes cannot
+    // match it: they add no registration and the exchange below reports a
+    // mismatch rather than an error.
+    let before: Option<LocalAccountState> = match expected {
+        None => Some(LocalAccountState::default()),
+        Some(bytes) => serde_json::from_slice(bytes).ok(),
+    };
+    let added: BTreeSet<&str> = match &before {
+        Some(before) => after
+            .databases
+            .keys()
+            .filter(|db| !before.databases.contains_key(*db))
+            .map(String::as_str)
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let _blob_guard = if added.is_empty() {
+        None
+    } else {
+        // Creating a registration, setting its pins, and releasing stale
+        // pins must serialize. Before pruning, prove it is an addition to
+        // the persisted state and not to a stale CAS attempt.
+        let guard = instance.blob_lock().lock().await;
+        if read_raw(instance, login_id).await?.as_deref() != expected {
+            return Ok(None);
+        }
+        instance
+            .clear_retracked_blob_pins_locked(login_id, &added)
+            .await?;
+        Some(guard)
+    };
+    let exchanged = instance
         .require_local_engine()?
         .compare_exchange_local_account_record(&record_name(login_id), expected, value)
-        .await
+        .await?;
+    Ok(exchanged.then(|| {
+        before
+            .into_iter()
+            .flat_map(|state| state.databases.into_keys())
+            .filter(|key| !after.databases.contains_key(key))
+            .filter_map(|key| ID::parse(&key).ok().filter(|id| id.to_string() == key))
+            .collect()
+    }))
 }
 
 pub(crate) async fn read(instance: &Instance, login_id: &str) -> Result<LocalAccountState> {
@@ -79,7 +121,10 @@ pub(crate) async fn update(
         };
         edit(&mut state)?;
         let bytes = serde_json::to_vec(&state).map_err(|_| invalid_state())?;
-        if exchange_raw(instance, login_id, before.as_deref(), &bytes).await? {
+        if exchange_raw(instance, login_id, before.as_deref(), &bytes)
+            .await?
+            .is_some()
+        {
             return Ok(state);
         }
     }
@@ -92,6 +137,9 @@ pub(crate) async fn refresh_sync(
 ) -> Result<()> {
     if let Some(sync) = instance.sync() {
         sync.sync_account(login_id, account_id).await?;
+        // Resumed or newly tracked registrations fetch their wanted blobs
+        // without waiting for periodic reconciliation.
+        instance.spawn_login_blob_fetch(login_id, account_id);
     }
     Ok(())
 }
