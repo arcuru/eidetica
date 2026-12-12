@@ -1868,13 +1868,23 @@ impl Database {
         previous_tips: &Snapshot,
         post_tips: &Snapshot,
     ) -> Result<Vec<ID>> {
+        Ok(self.added_history(previous_tips, post_tips).await?.0)
+    }
+
+    // Keep the fetched entries for callers replaying history over a connection.
+    // Refetching by ID would incur a second round trip per entry.
+    pub(crate) async fn added_history(
+        &self,
+        previous_tips: &Snapshot,
+        post_tips: &Snapshot,
+    ) -> Result<(Vec<ID>, std::collections::HashMap<ID, Entry>)> {
         use std::collections::{HashMap, HashSet, VecDeque};
 
         // Set-equality on the canonical tip-sets: order- and
         // duplication-insensitive, so a cursor that hasn't advanced
         // short-circuits regardless of how its tips were ordered.
         if previous_tips == post_tips {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         }
 
         // `previous_tips` is the stop-frontier: everything reachable from it has
@@ -1947,7 +1957,7 @@ impl Database {
                 && let (Some(post_h), Some(prev_h)) = (max_post, min_prev)
                 && prev_h > post_h
             {
-                return Ok(Vec::new());
+                return Ok(Default::default());
             }
         }
 
@@ -2002,7 +2012,7 @@ impl Database {
             order.push(id);
         }
 
-        Ok(order)
+        Ok((order, added))
     }
 
     /// Attempt to verify every `Unverified` entry in this database.

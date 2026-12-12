@@ -381,8 +381,8 @@ Historical entries created by revoked keys remain valid.
 
 ### Removing a key from a delegated identity
 
-1. Call `Identity::revoke_key` with an authorized identity handle. Once a replica verifies that commit, live application access through that membership stops there: the key cannot discover the database or capture a new Snapshot on that basis alone. Peer sync uses the delegating database's own Verified cut, so the Identity change alone does not revoke sync access.
-2. In each database that delegates to the identity, use a signer authorized to update its Settings. In a transaction, read the existing delegation, keep its permission bounds, and use `Identity::as_delegation` with those bounds to build the updated reference. Check that the new identity Snapshot includes the revocation and advances the existing pin, then call `SettingsStore::add_delegated_tree` and commit. Syncing the identity alone does not write this commit for the delegating database.
+1. Call `Identity::revoke_key` with an authorized Identity handle. Verify the removal on the Identity. This changes live membership, but peer sync uses each delegating database's own Verified cut.
+2. Have a remaining delegated writer [advance the Identity floor](identity_guide.md#advance-the-identity-floor-after-a-membership-change) on each target. This needs no Settings change. For [Snapshot-bound Read](identity_guide.md#when-delegated-read-changes), an authorized Settings signer must separately update the configured pointer with `SettingsStore::add_delegated_tree`, preserving its bounds and covering the previous pointer and the revocation.
 3. To confirm the sync cutoff on a replica, check that the Verified target has recorded Identity history containing the revocation. A cut that still records the old grant remains eligible for a bounded pull, even if it contains writes made after the Identity revoked the key. Advancing the frontier does not change those earlier cuts or authorize disclosure beyond them.
 
 This cutoff is per database and causal, not a timestamp or a guarantee about offline replicas. It does not withdraw an independent grant or erase data already disclosed.
