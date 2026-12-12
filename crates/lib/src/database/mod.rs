@@ -618,6 +618,14 @@ impl Database {
     /// [`current_permission`](Self::current_permission), which wraps this.
     async fn validate_key(&self, key: &DatabaseKey) -> Result<Permission> {
         let auth_settings = self.live_auth_settings().await?;
+        self.validate_key_with_settings(key, &auth_settings).await
+    }
+
+    async fn validate_key_with_settings(
+        &self,
+        key: &DatabaseKey,
+        auth_settings: &AuthSettings,
+    ) -> Result<Permission> {
         let actual_pubkey = key.public_key();
         let instance = match key.identity() {
             // Delegation resolution needs an Instance for cross-tree lookups;
@@ -628,7 +636,7 @@ impl Database {
         crate::auth::validation::permissions::resolve_identity_permission(
             &actual_pubkey,
             key.identity(),
-            &auth_settings,
+            auth_settings,
             instance.as_ref(),
         )
         .await
@@ -1486,20 +1494,25 @@ impl Database {
     /// embedded observer never opportunistically verifies under an append.
     pub(crate) async fn local_account_snapshot(&self) -> Result<Snapshot> {
         let instance = self.instance()?;
-        if instance.backend().local_engine().is_none() {
+        let Some(engine) = instance.backend().local_engine() else {
             return self.snapshot().await;
-        }
+        };
         let key = self
             .key
             .as_ref()
             .ok_or(AuthError::InvalidAuthConfiguration {
                 reason: "Local Account state requires an acting key".to_owned(),
             })?;
-        Ok(crate::state::StateReader::new(&instance, key)
-            .capture(self.root_id(), crate::state::ReadScope::Verified)
-            .await?
-            .snapshot()
-            .clone())
+        // Pin the working rows, not Account membership. Unlike StateReader's
+        // snapshot reads, the service tree gate and embedded sessions must
+        // observe grants and revocations made after the local root's genesis.
+        let cut = engine.verified_snapshot(self.root_id()).await?;
+        if cut.is_empty() {
+            return Err(crate::state::StateError::Denied.into());
+        }
+        let settings = self.auth_settings_at(&cut).await?;
+        self.validate_key_with_settings(key, &settings).await?;
+        Ok(cut)
     }
 
     /// Keep every tip except `Failed` ones.
