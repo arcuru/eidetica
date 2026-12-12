@@ -89,8 +89,19 @@ impl Snapshot {
     /// namespace dimensions. Status is not identity. Old full-frontier keys
     /// simply miss; they are never relabelled as digests.
     pub fn cache_key_bytes(&self) -> Vec<u8> {
+        self.digest(b"eidetica-snapshot-v1\0")
+    }
+
+    /// Source key for Derived Store records built from complete history.
+    /// Earlier builders could publish a truncated fold under `cache_key_bytes`
+    /// for the very same tips. Never adopt those records, even on a warm hit.
+    pub fn store_cache_key_bytes(&self) -> Vec<u8> {
+        self.digest(b"eidetica-store-history-v2\0")
+    }
+
+    fn digest(&self, domain: &[u8]) -> Vec<u8> {
         let mut hash = blake3::Hasher::new();
-        hash.update(b"eidetica-snapshot-v1\0");
+        hash.update(domain);
         for tip in &self.tips {
             let s = tip.to_string();
             hash.update(&(s.len() as u64).to_le_bytes());

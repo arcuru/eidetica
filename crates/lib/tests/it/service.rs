@@ -509,7 +509,7 @@ async fn snapshot_first_service_signer_state_without_credentials() -> eidetica::
         .backend()
         .store_snapshot_at(&root, "data", &db.snapshot().await?)
         .await?
-        .cache_key_bytes();
+        .store_cache_key_bytes();
     let bytes = private.encode()?;
     publish_remote_state(
         &writer_conn,
@@ -755,6 +755,71 @@ async fn test_database_get_store_entries() {
             "entries must be ordered by subtree height"
         );
     }
+}
+
+#[tokio::test]
+async fn test_get_store_entries_retries_late_parent() -> eidetica::Result<()> {
+    use eidetica::{Error, backend::BackendError};
+
+    let (socket_path, _shutdown, server, _dir) = start_test_server().await;
+    let (alice, root, alice_identity) = setup_db(&server, &socket_path, "alice").await;
+    let parent = Entry::builder(root.clone())
+        .add_parent(root.clone())
+        .set_height(1)
+        .set_subtree_data("data", b"parent")
+        .build()?;
+    let parent_id = parent.id();
+    let child = Entry::builder(root.clone())
+        .add_parent(parent_id.clone())
+        .set_height(2)
+        .set_subtree_data("data", b"child")
+        .add_subtree_parent("data", parent_id.clone())
+        .build()?;
+    let child_id = child.id();
+    server.backend().put(child).await?;
+
+    // Same tree, Store, tips and scope, but a proven key without tree access.
+    create_user_via_admin(&server, "bob").await;
+    let bob = Instance::connect(format!("unix://{}", socket_path.display())).await?;
+    let bob_user = bob.login_account("bob", "").await?;
+    let denied = remote_conn(&bob)
+        .get_store_entries(
+            root.clone(),
+            SigKey::from_pubkey(&bob_user.get_default_key()?),
+            "data".into(),
+            vec![child_id.clone()],
+            ReadScope::AllowUnverified,
+        )
+        .await
+        .expect_err("AllowUnverified must not bypass the tree read gate");
+    assert!(
+        matches!(&denied, Error::Io(e) if e.to_string().starts_with("[auth::PermissionDenied]")),
+        "expected tree read denial, got {denied:?}"
+    );
+
+    let conn = remote_conn(&alice);
+    let read = || {
+        conn.get_store_entries(
+            root.clone(),
+            alice_identity.clone(),
+            "data".into(),
+            vec![child_id.clone()],
+            ReadScope::AllowUnverified,
+        )
+    };
+    let err = read()
+        .await
+        .expect_err("the RPC returned a partial history");
+    assert!(
+        matches!(&err, Error::Backend(error)
+            if matches!(error.as_ref(), BackendError::EntryNotFound { id } if id == &parent_id)),
+        "expected missing Store parent {parent_id}, got {err:?}"
+    );
+
+    server.backend().put(parent).await?;
+    let ids: Vec<_> = read().await?.iter().map(Entry::id).collect();
+    assert_eq!(ids, vec![parent_id, child_id]);
+    Ok(())
 }
 
 /// Exercise `DatabaseOp::SubmitSignedEntry`.

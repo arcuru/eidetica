@@ -802,7 +802,8 @@ pub trait BackendImpl: Send + Sync + Any {
     /// first write has a store parent in common — has two roots and no shared
     /// ancestor. Those histories merge from the empty base, the same way the
     /// main tree already merges two disjoint roots into a diamond. Callers
-    /// materialize from a default state and fold the full ancestry.
+    /// materialize from a default state and fold the full ancestry. A missing
+    /// Entry encountered while finding a base is an error, not disjointness.
     async fn find_merge_base(&self, tree: &ID, store: &str, entry_ids: &[ID])
     -> Result<Option<ID>>;
 
@@ -1006,7 +1007,10 @@ pub trait BackendImpl: Send + Sync + Any {
 
     /// Retrieves all entries belonging to a specific store at the given snapshot, sorted topologically.
     ///
-    /// Returns entries that are ancestors of the provided store snapshot's tips.
+    /// Follow explicit Store parents, including the tips themselves. Ignore
+    /// known tips outside this tree or Store. A missing tip or reached parent
+    /// must return `BackendError::EntryNotFound`, never a partial result:
+    /// callers may publish the result under the immutable Snapshot key.
     ///
     /// # Arguments
     /// * `tree` - The root ID of the parent tree.

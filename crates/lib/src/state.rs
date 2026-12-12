@@ -7,11 +7,11 @@
 #[cfg(all(unix, feature = "service"))]
 use crate::auth::validation::permissions::resolve_identity_permission;
 use crate::{
-    Database, ID, Instance, Registered, Result, Snapshot,
+    Database, Error, ID, Instance, Registered, Result, Snapshot,
     auth::{
         SigKey, crypto::PublicKey, validation::permissions::resolve_snapshot_identity_permission,
     },
-    backend::{BackendImpl, Reachability},
+    backend::{BackendError, BackendImpl, Reachability},
     constants::{INDEX, SETTINGS},
     crdt::{CRDT, Codec, Doc, doc::Value},
     database::DatabaseKey,
@@ -381,20 +381,20 @@ impl<'a> IndexedCut<'a> {
         backend: &dyn BackendImpl,
         database: &ID,
         store: &str,
-    ) -> Result<Option<(Snapshot, Vec<crate::Entry>)>> {
+    ) -> Result<Option<Vec<crate::Entry>>> {
         if self.changed_stores.contains(store) {
             return Ok(None);
         }
         let Some(tips) = backend.try_verified_store_snapshot(database, store).await? else {
             return Ok(None);
         };
-        let entries = backend.store_at(database, store, &tips).await?;
+        let entries = checked_history(backend, database, store, &tips, None).await?;
         // The raw frontier is append-only history expressed as tips. Fencing
         // the indexed read and Store walk to the same raw frontier prevents
         // borrowing a later index or following a Store link to a new entry.
         // Raw equals Verified here, so every same-database entry was in the
         // anchor, and none outside the cut contributed to this Store.
-        Ok((backend.snapshot(database).await? == *self.anchor).then_some((tips, entries)))
+        Ok((backend.snapshot(database).await? == *self.anchor).then_some(entries))
     }
 }
 
@@ -427,6 +427,19 @@ async fn compute_doc(
     })
 }
 
+fn history_error(error: Error) -> Error {
+    match error {
+        Error::Backend(e) => match *e {
+            BackendError::EntryNotFound { .. } => StateError::UnavailableHistory.into(),
+            BackendError::EntryNotInTree { .. } | BackendError::EntryNotInSubtree { .. } => {
+                StateError::InvalidBoundary.into()
+            }
+            _ => Error::Backend(e),
+        },
+        other => other,
+    }
+}
+
 /// Fold signed deltas from just this Store. Do not consult owner-scoped
 /// uploaded projections or decode ciphertext under a caller-provided codec.
 async fn fold_doc(
@@ -437,23 +450,48 @@ async fn fold_doc(
 ) -> Result<Doc> {
     let database = context.database();
     let indexed_history = match indexed {
-        Some(cut) => {
-            cut.unchanged_store_history(backend, database, store)
-                .await?
-        }
+        Some(cut) => match cut
+            .unchanged_store_history(backend, database, store)
+            .await
+            .map_err(history_error)
+        {
+            // The index is optional. Only the pinned walk can establish a gap.
+            Err(Error::State(StateError::UnavailableHistory | StateError::InvalidBoundary)) => None,
+            result => result?,
+        },
         None => None,
     };
-    let check_reachability = indexed_history.is_none();
-    let (tips, entries) = match indexed_history {
+    let entries = match indexed_history {
         Some(history) => history,
         None => {
             let tips = backend
                 .store_snapshot_at(database, store, context.snapshot())
-                .await?;
-            let entries = backend.store_at(database, store, &tips).await?;
-            (tips, entries)
+                .await
+                .map_err(history_error)?;
+            checked_history(backend, database, store, &tips, Some(context.snapshot()))
+                .await
+                .map_err(history_error)?
         }
     };
+    let mut value = Doc::new();
+    for entry in entries {
+        if let Ok(data) = entry.data(store) {
+            value = value.merge(&Doc::decode(data)?)?;
+        }
+    }
+    Ok(value)
+}
+
+/// Check closure before decoding any deltas. Indexed reads prove main
+/// reachability with the frontier fence; pinned walks check it explicitly.
+async fn checked_history(
+    backend: &dyn BackendImpl,
+    database: &ID,
+    store: &str,
+    tips: &Snapshot,
+    main_cut: Option<&Snapshot>,
+) -> Result<Vec<crate::Entry>> {
+    let entries = backend.store_at(database, store, tips).await?;
     let mut ids: Vec<_> = entries.iter().map(crate::Entry::id).collect();
     ids.sort_unstable();
     // Store links are not the main DAG: do not fold a missing link as empty or
@@ -461,11 +499,10 @@ async fn fold_doc(
     if !tips.tips().iter().all(|id| ids.binary_search(id).is_ok()) {
         return Err(StateError::UnavailableHistory.into());
     }
-    if check_reachability {
-        require_reachable(backend, database, context.snapshot(), &ids).await?;
+    if let Some(cut) = main_cut {
+        require_reachable(backend, database, cut, &ids).await?;
     }
-    let mut value = Doc::new();
-    for entry in entries {
+    for entry in &entries {
         if !entry.in_tree(database) || !entry.in_subtree(store) {
             return Err(StateError::InvalidBoundary.into());
         }
@@ -476,9 +513,6 @@ async fn fold_doc(
         {
             return Err(StateError::UnavailableHistory.into());
         }
-        if let Ok(data) = entry.data(store) {
-            value = value.merge(&Doc::decode(data)?)?;
-        }
     }
-    Ok(value)
+    Ok(entries)
 }

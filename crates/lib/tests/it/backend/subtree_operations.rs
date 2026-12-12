@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
-use eidetica::Snapshot;
-use eidetica::entry::{Entry, ID};
+use eidetica::{
+    Error, Snapshot,
+    backend::BackendError,
+    entry::{Entry, ID},
+};
 
 use super::helpers::test_backend;
 
@@ -158,18 +161,29 @@ async fn test_backend_store_at() {
         "Getting subtree with non-existent store name should return empty vector"
     );
 
-    // --- Test with non-existent tip ---
-    let subtree_bad_tip = backend
-        .store_at(
-            &root_entry_id,
-            subtree_name,
-            &Snapshot::from([ID::from_bytes("bad_tip_id")]),
-        )
+    // A known nonmember contributes nothing. An unknown tip might have
+    // contributed, so even a mixed batch must not return the known prefix.
+    let mixed = |tip| Snapshot::from([e2a_id.clone(), tip]);
+    assert_eq!(
+        backend
+            .store_at(&root_entry_id, subtree_name, &mixed(e1_id.clone()))
+            .await
+            .unwrap(),
+        subtree_e2a
+    );
+    let missing = ID::from_bytes("bad_tip_id");
+    let error = backend
+        .store_at(&root_entry_id, subtree_name, &mixed(missing.clone()))
         .await
-        .expect("Failed to get subtree with non-existent tip");
+        .unwrap_err();
+    assert!(matches!(error, Error::Backend(e)
+        if matches!(&*e, BackendError::EntryNotFound { id } if id == &missing)));
     assert!(
-        subtree_bad_tip.is_empty(),
-        "Getting subtree from non-existent tip should return empty list"
+        backend
+            .find_merge_base(&root_entry_id, subtree_name, &[missing])
+            .await
+            .unwrap_err()
+            .is_not_found()
     );
 
     // --- Test with non-existent tree root ---
@@ -205,6 +219,51 @@ async fn test_backend_store_at() {
     assert!(!full_subtree_ids.contains(&e1_id)); // e1 doesn't have the subtree
     assert!(full_subtree_ids.contains(&e2a_id));
     assert!(full_subtree_ids.contains(&e2b_id));
+}
+
+#[tokio::test]
+async fn store_walk_does_not_follow_a_foreign_parent() -> eidetica::Result<()> {
+    let backend = test_backend().await;
+    let root = Entry::root_builder()
+        .set_subtree_data("data", b"local")
+        .build()?;
+    let foreign = Entry::root_builder()
+        .set_subtree_data("data", b"foreign")
+        .build()?;
+    let tree = root.id();
+    let other = foreign.id();
+    backend.put(root).await?;
+    backend.put(foreign).await?;
+    assert!(
+        backend
+            .store_at(&tree, "data", &Snapshot::from([other.clone()]))
+            .await?
+            .is_empty()
+    );
+
+    // Raw ingest is allowed, but a named edge cannot pull another tree's
+    // history into the caller's Store or merge slice.
+    let child = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .set_subtree_data("data", b"child")
+        .add_subtree_parent("data", other)
+        .build()?;
+    let tips = Snapshot::from([tree.clone(), child.id()]);
+    backend.put(child).await?;
+    assert!(backend.store_at(&tree, "data", &tips).await.is_err());
+    assert!(
+        backend
+            .find_merge_base(&tree, "data", tips.tips())
+            .await
+            .is_err()
+    );
+    assert!(
+        backend
+            .get_path_from_to(&tree, "data", None, tips.tips())
+            .await
+            .is_err()
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1165,4 +1224,95 @@ async fn historical_store_snapshot_rejects_missing_or_foreign_ancestry() {
         .await
         .expect_err("foreign main-tree ancestor must invalidate the historical boundary");
     assert!(!mixed_error.is_not_found(), "{mixed_error}");
+}
+
+#[tokio::test]
+async fn test_backend_store_traversal_boundaries() {
+    let backend = test_backend().await;
+    let store = "target";
+    let root = Entry::root_builder()
+        .set_subtree_data(store, b"root")
+        .build()
+        .unwrap();
+    let root_id = root.id();
+    backend.put(root).await.unwrap();
+
+    let nonmember = Entry::builder(root_id.clone())
+        .add_parent(root_id.clone())
+        .set_subtree_data("other", b"child")
+        .build()
+        .unwrap();
+    let nonmember_id = nonmember.id();
+    backend.put(nonmember).await.unwrap();
+    assert!(
+        backend
+            .get_sorted_store_parents(&root_id, &nonmember_id, store)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        backend
+            .find_merge_base(&root_id, store, std::slice::from_ref(&nonmember_id))
+            .await,
+        Err(Error::Backend(err))
+            if matches!(err.as_ref(), BackendError::EntryNotInSubtree { entry_id, .. }
+                if entry_id == &nonmember_id)
+    ));
+
+    let store_child = |parent: &ID| {
+        Entry::builder(root_id.clone())
+            .add_parent(parent.clone())
+            .set_subtree_data(store, b"child")
+            .add_subtree_parent(store, parent.clone())
+            .set_subtree_height(store, Some(1))
+            .build()
+            .unwrap()
+    };
+    let child = store_child(&root_id);
+    let child_id = child.id();
+    backend.put(child).await.unwrap();
+    let missing = ID::from_bytes("missing Store boundary");
+    assert_eq!(
+        backend
+            .get_path_from_to(
+                &root_id,
+                store,
+                Some(&missing),
+                std::slice::from_ref(&child_id)
+            )
+            .await
+            .unwrap(),
+        [root_id.clone(), child_id.clone()]
+    );
+    assert!(
+        backend
+            .store_at(&child_id, store, &Snapshot::from([child_id.clone()]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let child = store_child(&missing);
+    let tip = child.id();
+    backend.put(child).await.unwrap();
+    assert!(matches!(
+        backend
+            .get_path_from_to(&root_id, store, Some(&missing), &[tip])
+            .await,
+        Err(Error::Backend(err))
+            if matches!(err.as_ref(), BackendError::EntryNotFound { id } if id == &missing)
+    ));
+
+    let child = store_child(&nonmember_id);
+    let tip = child.id();
+    backend.put(child).await.unwrap();
+    assert!(matches!(
+        backend
+            .get_path_from_to(&root_id, store, None, &[tip])
+            .await,
+        Err(Error::Backend(err))
+            if matches!(err.as_ref(), BackendError::EntryNotInSubtree { entry_id, .. }
+                if entry_id == &nonmember_id)
+    ));
 }

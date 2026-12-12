@@ -285,12 +285,10 @@ pub async fn find_merge_base(
     }
 
     if entry_ids.len() == 1 {
+        // A singleton is its own base, but must still name a Store entry.
+        collect_ancestors_from_frontier(backend, tree, store, entry_ids, 0, false).await?;
         return Ok(Some(entry_ids[0].clone()));
     }
-
-    // An unknown or foreign tip must error like the in-memory backend does,
-    // not fall out of the frontier JOINs as a silent partial merge.
-    validate_tips_in_tree(backend, tree, entry_ids).await?;
 
     // Track all known ancestors per tip and their frontiers for continuation
     let mut ancestor_sets: Vec<HashSet<ID>> = vec![HashSet::new(); entry_ids.len()];
@@ -329,6 +327,7 @@ pub async fn find_merge_base(
 
             let (ancestors, new_frontier, roots) = collect_ancestors_from_frontier(
                 backend,
+                tree,
                 store,
                 frontier,
                 MERGE_BASE_DEPTH_LIMIT,
@@ -376,7 +375,7 @@ pub async fn find_merge_base(
         for (candidate, _height) in candidates {
             let mut all_paths_pass = true;
             for entry_id in entry_ids {
-                if !is_dominator_cte(backend, store, entry_id, &candidate).await? {
+                if !is_dominator_cte(backend, tree, store, entry_id, &candidate).await? {
                     all_paths_pass = false;
                     break;
                 }
@@ -398,6 +397,7 @@ pub async fn find_merge_base(
 /// Root detection is part of this query and is evaluated only when tracing is enabled.
 async fn collect_ancestors_from_frontier(
     backend: &SqlxBackend,
+    tree: &ID,
     store: &str,
     frontier: &[ID],
     depth_limit: usize,
@@ -411,7 +411,12 @@ async fn collect_ancestors_from_frontier(
 
     // Build UNION ALL clause for starting entries
     let start_selects: Vec<String> = (1..=frontier.len())
-        .map(|i| format!("SELECT ${} AS id, 0 AS depth", i + 1)) // +1 because $1 is store_name
+        .map(|i| {
+            format!(
+                "SELECT CAST(${} AS TEXT) AS id, CAST(0 AS BIGINT) AS depth",
+                i + 2
+            )
+        })
         .collect();
     let starts_union = start_selects.join(" UNION ALL ");
 
@@ -423,31 +428,37 @@ async fn collect_ancestors_from_frontier(
             UNION
             SELECT sp.parent_id AS id, a.depth + 1
             FROM ancestors a
+            JOIN entries child ON child.id = a.id AND child.tree_id = $2
+            JOIN subtrees cs ON cs.entry_id = a.id AND cs.store_name = $1 AND cs.tree_id = $2
             JOIN store_parents sp ON sp.child_id = a.id AND sp.store_name = $1
             WHERE a.depth < ${depth_param}
         )
-        SELECT a.id, s.height, a.depth,
+        SELECT a.id, CASE WHEN e.tree_id = $2 THEN 1 WHEN e.id IS NOT NULL THEN 0 END,
+               s.height, a.depth,
                CASE WHEN ${trace_param} = 1 AND NOT EXISTS (
                    SELECT 1 FROM store_parents sp
                    WHERE sp.child_id = a.id AND sp.store_name = $1
                ) THEN 1 ELSE 0 END AS is_root
         FROM ancestors a
-        JOIN subtrees s ON s.entry_id = a.id AND s.store_name = $1
+        LEFT JOIN entries e ON e.id = a.id
+        LEFT JOIN subtrees s ON s.entry_id = a.id AND s.store_name = $1 AND s.tree_id = $2
         ORDER BY s.height DESC",
-        depth_param = frontier.len() + 2, // +1 for store_name, +1 for 1-indexed
-        trace_param = frontier.len() + 3
+        depth_param = frontier.len() + 3,
+        trace_param = frontier.len() + 4
     );
 
     // SAFETY: generated fragments contain only numbered bind placeholders whose
     // positions derive from slice lengths; no values are interpolated.
     let mut query =
-        sqlx::query_as::<_, (String, i64, i64, i64)>(sqlx::AssertSqlSafe(sql)).bind(store);
+        sqlx::query_as::<_, (String, Option<i32>, Option<i64>, i64, i32)>(sqlx::AssertSqlSafe(sql))
+            .bind(store)
+            .bind(tree.to_string());
     for id in frontier {
         query = query.bind(id.to_string());
     }
     query = query
         .bind(depth_limit as i64)
-        .bind(i64::from(trace_topology));
+        .bind(i32::from(trace_topology));
 
     let rows = query
         .fetch_all(pool)
@@ -459,8 +470,9 @@ async fn collect_ancestors_from_frontier(
     let mut at_boundary: HashSet<ID> = HashSet::new();
     let mut roots: HashSet<ID> = HashSet::new();
 
-    for (id_str, height, depth, is_root) in rows {
+    for (id_str, in_tree, height, depth, is_root) in rows {
         let id = ID::parse(&id_str)?;
+        let height = validate_store_height(&id, tree, store, in_tree, height)?;
         if is_root != 0 {
             roots.insert(id.clone());
         }
@@ -486,6 +498,7 @@ async fn collect_ancestors_from_frontier(
 /// This works by trying to reach a root while avoiding the candidate using a CTE.
 async fn is_dominator_cte(
     backend: &SqlxBackend,
+    tree: &ID,
     store: &str,
     entry: &ID,
     candidate: &ID,
@@ -497,43 +510,72 @@ async fn is_dominator_cte(
 
     let pool = backend.pool();
 
-    // Recursive CTE that tries to reach a root while avoiding the candidate.
-    // If we can reach any root (entry with no parents), there's a bypass path.
-    // Use CASE to return integer (1/0) for cross-database compatibility
-    // (SQLite returns int for EXISTS, PostgreSQL returns boolean).
-    let row: (i64,) = sqlx::query_as(
+    // Return roots reached without crossing the candidate, and report any
+    // incomplete edges rather than mistaking them for roots or dead ends.
+    let rows: Vec<(String, Option<i32>, Option<i64>)> = sqlx::query_as(
         "WITH RECURSIVE bypass AS (
-            -- Start from entry, but only if it's not the candidate
-            SELECT $1 AS id
-            WHERE $1 != $2
+            SELECT CAST($1 AS TEXT) AS id
 
             UNION
 
             -- Follow parents, blocking the candidate
             SELECT sp.parent_id AS id
             FROM bypass b
+            JOIN entries child ON child.id = b.id AND child.tree_id = $4
+            JOIN subtrees cs ON cs.entry_id = b.id AND cs.store_name = $3 AND cs.tree_id = $4
             JOIN store_parents sp ON sp.child_id = b.id AND sp.store_name = $3
             WHERE sp.parent_id != $2
         )
-        -- Check if any node in bypass has no parents (is a root)
-        -- Use CASE to normalize boolean/int difference between SQLite and PostgreSQL
-        SELECT CASE WHEN EXISTS(
-            SELECT 1 FROM bypass b
-            WHERE NOT EXISTS (
-                SELECT 1 FROM store_parents sp
-                WHERE sp.child_id = b.id AND sp.store_name = $3
-            )
-        ) THEN 1 ELSE 0 END AS has_bypass",
+        SELECT b.id, CASE WHEN e.tree_id = $4 THEN 1 WHEN e.id IS NOT NULL THEN 0 END, s.height
+        FROM bypass b
+        LEFT JOIN entries e ON e.id = b.id
+        LEFT JOIN subtrees s ON s.entry_id = b.id AND s.store_name = $3 AND s.tree_id = $4
+        WHERE e.id IS NULL OR e.tree_id <> $4 OR s.height IS NULL OR NOT EXISTS (
+            SELECT 1 FROM store_parents sp
+            WHERE sp.child_id = b.id AND sp.store_name = $3
+        )",
     )
     .bind(entry.to_string())
     .bind(candidate.to_string())
     .bind(store)
-    .fetch_one(pool)
+    .bind(tree.to_string())
+    .fetch_all(pool)
     .await
     .sql_context("Failed to check dominator")?;
 
-    // If there's a bypass path (1), candidate is NOT a dominator
-    Ok(row.0 == 0)
+    for (id, in_tree, height) in &rows {
+        validate_store_height(&ID::parse(id)?, tree, store, *in_tree, *height)?;
+    }
+    Ok(rows.is_empty())
+}
+
+/// Validate a Store traversal row: `in_tree` is NULL for a missing entry and
+/// the height is NULL when there is no matching Store membership.
+fn validate_store_height(
+    id: &ID,
+    tree: &ID,
+    store: &str,
+    in_tree: Option<i32>,
+    height: Option<i64>,
+) -> Result<i64> {
+    let Some(in_tree) = in_tree else {
+        return Err(BackendError::EntryNotFound { id: id.clone() }.into());
+    };
+    if in_tree == 0 {
+        return Err(BackendError::EntryNotInTree {
+            entry_id: id.clone(),
+            tree_id: tree.clone(),
+        }
+        .into());
+    }
+    height.ok_or_else(|| {
+        BackendError::EntryNotInSubtree {
+            entry_id: id.clone(),
+            tree_id: tree.clone(),
+            subtree: store.to_string(),
+        }
+        .into()
+    })
 }
 
 /// Validate that every ID exists and belongs to `tree`, in one batch query.
@@ -688,7 +730,7 @@ pub async fn get_tree_from_tips(
 /// Get entries in a store reachable from the given tips.
 ///
 /// Only includes entries that belong to the specified tree and store. Tips that don't
-/// belong to the tree or store are ignored.
+/// belong to the tree or store are ignored, but missing tips and invalid parents error.
 pub async fn store_at(
     backend: &SqlxBackend,
     tree: &ID,
@@ -703,41 +745,43 @@ pub async fn store_at(
 
     // Build UNION ALL clause for starting entries (works in both SQLite and PostgreSQL)
     let start_selects: Vec<String> = (1..=tips.len())
-        .map(|i| format!("SELECT ${} AS id", i + 2)) // +2 because $1 is tree_id, $2 is store_name
+        .map(|i| format!("SELECT CAST(${} AS TEXT) AS id", i + 2)) // $1 tree, $2 store
         .collect();
     let starts_union = start_selects.join(" UNION ALL ");
 
-    // Single query using recursive CTE to:
-    // 1. Collect all ancestors from tips
-    // 2. Join with entries to get full entry CBOR
-    // 3. Join with subtrees to get height for sorting
-    // 4. Filter by tree_id
+    // Keep missing tips and malformed parents in the result for validation,
+    // but only expand parents of entries that belong to this Store and tree.
     let sql = format!(
         "WITH RECURSIVE ancestors AS (
-            -- Start from tips that are in this tree and store
             SELECT s.id
             FROM ({starts_union}) AS s
-            JOIN entries e ON e.id = s.id AND e.tree_id = $1
-            JOIN subtrees st ON st.entry_id = s.id AND st.store_name = $2
+            LEFT JOIN entries e ON e.id = s.id
+            LEFT JOIN subtrees st ON st.entry_id = s.id AND st.store_name = $2 AND st.tree_id = $1
+            WHERE e.id IS NULL OR (e.tree_id = $1 AND st.entry_id IS NOT NULL)
 
             UNION
 
             -- Follow store parents
             SELECT sp.parent_id AS id
             FROM ancestors a
+            JOIN entries child ON child.id = a.id AND child.tree_id = $1
+            JOIN subtrees cs ON cs.entry_id = a.id AND cs.store_name = $2 AND cs.tree_id = $1
             JOIN store_parents sp ON sp.child_id = a.id AND sp.store_name = $2
         )
-        SELECT e.entry_cbor, st.height
+        SELECT a.id, CASE WHEN e.tree_id = $1 THEN 1 WHEN e.id IS NOT NULL THEN 0 END,
+               st.height, CASE WHEN e.tree_id = $1 AND st.entry_id IS NOT NULL THEN e.entry_cbor END
         FROM ancestors a
-        JOIN entries e ON e.id = a.id
-        JOIN subtrees st ON st.entry_id = a.id AND st.store_name = $2"
+        LEFT JOIN entries e ON e.id = a.id
+        LEFT JOIN subtrees st ON st.entry_id = a.id AND st.store_name = $2 AND st.tree_id = $1"
     );
 
     // SAFETY: `starts_union` contains only numbered bind placeholders generated
     // from `tips.len()`; tree, store, and tip values remain bind parameters.
-    let mut query = sqlx::query_as::<_, (Vec<u8>, i64)>(sqlx::AssertSqlSafe(sql))
-        .bind(tree.to_string())
-        .bind(store);
+    let mut query = sqlx::query_as::<_, (String, Option<i32>, Option<i64>, Option<Vec<u8>>)>(
+        sqlx::AssertSqlSafe(sql),
+    )
+    .bind(tree.to_string())
+    .bind(store);
 
     for tip in tips {
         query = query.bind(tip.to_string());
@@ -749,7 +793,10 @@ pub async fn store_at(
         .sql_context("Failed to get store entries from tips")?;
 
     let mut entries = Vec::with_capacity(rows.len());
-    for (bytes, _height) in rows {
+    for (id, in_tree, height, bytes) in rows {
+        let id = ID::parse(&id)?;
+        validate_store_height(&id, tree, store, in_tree, height)?;
+        let bytes = bytes.ok_or(BackendError::EntryNotFound { id })?;
         let entry: Entry =
             serde_ipld_dagcbor::from_slice(&bytes).map_err(|e| BackendError::SqlxError {
                 reason: format!("CBOR deserialization failed: {e}"),
@@ -768,29 +815,46 @@ pub async fn store_at(
 /// Uses a single query joining store_parents with subtrees to get heights efficiently.
 pub async fn get_sorted_store_parents(
     backend: &SqlxBackend,
-    _tree_id: &ID,
+    tree: &ID,
     entry_id: &ID,
     store: &str,
 ) -> Result<Vec<ID>> {
     let pool = backend.pool();
 
-    // Single query that joins store_parents with subtrees to get parents with heights
-    let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT sp.parent_id, s.height
-         FROM store_parents sp
-         JOIN subtrees s ON s.entry_id = sp.parent_id AND s.store_name = sp.store_name
-         WHERE sp.child_id = $1 AND sp.store_name = $2",
+    // Only a missing child yields no rows. A known nonmember or Store root
+    // has a row with no parent; a dangling edge still has its parent ID.
+    let rows = sqlx::query_as::<_, (Option<String>, Option<i32>, Option<i64>)>(
+        "SELECT sp.parent_id,
+                CASE WHEN p.tree_id = $3 THEN 1 WHEN p.id IS NOT NULL THEN 0 END, s.height
+         FROM entries e
+         LEFT JOIN subtrees cs ON cs.entry_id = e.id AND cs.store_name = $2 AND cs.tree_id = $3
+         LEFT JOIN store_parents sp ON sp.child_id = cs.entry_id AND sp.store_name = $2
+                                   AND e.tree_id = $3
+         LEFT JOIN entries p ON p.id = sp.parent_id
+         LEFT JOIN subtrees s ON s.entry_id = sp.parent_id AND s.store_name = $2 AND s.tree_id = $3
+         WHERE e.id = $1",
     )
     .bind(entry_id.to_string())
     .bind(store)
+    .bind(tree.to_string())
     .fetch_all(pool)
     .await
     .sql_context("Failed to get sorted store parents")?;
 
-    let mut parents: Vec<(ID, i64)> = rows
-        .into_iter()
-        .map(|(id, height)| ID::parse(&id).map(|id| (id, height)))
-        .collect::<Result<_>>()?;
+    if rows.is_empty() {
+        return Err(BackendError::EntryNotFound {
+            id: entry_id.clone(),
+        }
+        .into());
+    }
+    let mut parents = Vec::with_capacity(rows.len());
+    for (parent, in_tree, height) in rows {
+        if let Some(id) = parent {
+            let id = ID::parse(&id)?;
+            let height = validate_store_height(&id, tree, store, in_tree, height)?;
+            parents.push((id, height));
+        }
+    }
 
     sorting::sort_ids_by_height(&mut parents);
 
@@ -805,7 +869,7 @@ pub async fn get_sorted_store_parents(
 /// Uses a recursive CTE for efficient single-query traversal.
 pub async fn get_path_from_to(
     backend: &SqlxBackend,
-    _tree_id: &ID,
+    tree: &ID,
     store: &str,
     from_id: Option<&ID>,
     to_ids: &[ID],
@@ -816,52 +880,41 @@ pub async fn get_path_from_to(
 
     let pool = backend.pool();
 
-    // $1 is store; $2 is from_id when there is one, so the to_ids start one
-    // slot later in that case.
-    let to_id_base = if from_id.is_some() { 2 } else { 1 };
-
     // Build UNION ALL clause for starting entries (works in both SQLite and PostgreSQL)
     let start_selects: Vec<String> = (1..=to_ids.len())
-        .map(|i| format!("SELECT ${} AS id", i + to_id_base))
+        .map(|i| format!("SELECT CAST(${} AS TEXT) AS id", i + 3)) // $1 tree, $2 store, $3 from_id
         .collect();
     let starts_union = start_selects.join(" UNION ALL ");
 
-    // Without a base the traversal runs to the store roots, collecting the
-    // full ancestry of the tips — the empty-base merge.
-    let (start_filter, walk_filter) = if from_id.is_some() {
-        ("WHERE id != $2", "WHERE sp.parent_id != $2")
-    } else {
-        ("", "")
-    };
-
-    // Recursive CTE that traverses from to_ids back to from_id,
-    // then joins with subtrees to get heights for sorting
+    // Stop expanding at the exclusive boundary, but validate it if reached.
+    // Without a base the traversal runs to the Store roots.
     let sql = format!(
         "WITH RECURSIVE path_entries AS (
-            -- Start from to_ids (excluding from_id)
-            SELECT id FROM ({starts_union}) AS starts
-            {start_filter}
+            {starts_union}
 
             UNION
 
             -- Follow parents back, stopping at from_id
             SELECT sp.parent_id AS id
             FROM path_entries p
-            JOIN store_parents sp ON sp.child_id = p.id AND sp.store_name = $1
-            {walk_filter}
+            JOIN entries child ON child.id = p.id AND child.tree_id = $1
+            JOIN subtrees cs ON cs.entry_id = p.id AND cs.store_name = $2 AND cs.tree_id = $1
+            JOIN store_parents sp ON sp.child_id = p.id AND sp.store_name = $2
+            WHERE CAST($3 AS TEXT) IS NULL OR p.id <> $3
         )
-        SELECT p.id, s.height
+        SELECT p.id, CASE WHEN e.tree_id = $1 THEN 1 WHEN e.id IS NOT NULL THEN 0 END, s.height
         FROM path_entries p
-        JOIN subtrees s ON s.entry_id = p.id AND s.store_name = $1"
+        LEFT JOIN entries e ON e.id = p.id
+        LEFT JOIN subtrees s ON s.entry_id = p.id AND s.store_name = $2 AND s.tree_id = $1"
     );
 
-    // SAFETY: generated fragments are fixed optional predicates plus numbered
-    // bind placeholders derived from `to_ids.len()`; all values remain bound.
-    let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql)).bind(store);
-
-    if let Some(from_id) = from_id {
-        query = query.bind(from_id.to_string());
-    }
+    // SAFETY: `starts_union` contains only numbered bind placeholders generated
+    // from `to_ids.len()`; all values remain bound.
+    let mut query =
+        sqlx::query_as::<_, (String, Option<i32>, Option<i64>)>(sqlx::AssertSqlSafe(sql))
+            .bind(tree.to_string())
+            .bind(store)
+            .bind(from_id.map(ToString::to_string));
 
     for to_id in to_ids {
         query = query.bind(to_id.to_string());
@@ -872,10 +925,14 @@ pub async fn get_path_from_to(
         .await
         .sql_context("Failed to get path from to")?;
 
-    let mut path: Vec<(ID, i64)> = rows
-        .into_iter()
-        .map(|(id, height)| ID::parse(&id).map(|id| (id, height)))
-        .collect::<Result<_>>()?;
+    let mut path = Vec::with_capacity(rows.len());
+    for (id, in_tree, height) in rows {
+        let id = ID::parse(&id)?;
+        let height = validate_store_height(&id, tree, store, in_tree, height)?;
+        if Some(&id) != from_id {
+            path.push((id, height));
+        }
+    }
 
     sorting::sort_ids_by_height(&mut path);
 

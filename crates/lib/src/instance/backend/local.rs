@@ -119,11 +119,9 @@ impl Backend for LocalBackend {
         entry_ids: &[ID],
     ) -> Result<MergeSlice> {
         let merge_base = self.0.find_merge_base(tree, store, entry_ids).await?;
-        // Entries are immutable and parents precede children, so for a local
-        // engine the path is a pure function of (base, tips) — the two
-        // engine calls cannot disagree the way two remote RPCs can. With no
-        // base the caller batch-fetches the full ancestry instead of
-        // walking a path, so none is computed.
+        // Parents can arrive after children. A successful walk has resolved
+        // every edge it used, and those Entries are immutable. With no base
+        // the caller batch-fetches the full history instead.
         let path = match &merge_base {
             Some(base) => {
                 self.0

@@ -114,8 +114,58 @@ async fn test_store_tips_out_of_order_arrival() {
         .into_tips();
     assert!(tips.contains(&id_c), "C should be a store tip");
 
-    // Now store B
+    // C is visible, but no history walk may mistake it for a Store root.
+    let pair = [id_a.clone(), id_c.clone()];
+    let tips = eidetica::Snapshot::from(pair.clone());
+    for error in [
+        backend
+            .store_at(&id_a, store_name, &tips)
+            .await
+            .unwrap_err(),
+        backend
+            .find_merge_base(&id_a, store_name, &pair)
+            .await
+            .unwrap_err(),
+        backend
+            .get_path_from_to(&id_a, store_name, Some(&id_a), &pair)
+            .await
+            .unwrap_err(),
+        backend
+            .get_sorted_store_parents(&id_a, &id_c, store_name)
+            .await
+            .unwrap_err(),
+        backend
+            .get_sorted_store_parents(&id_a, &id_b, store_name)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, eidetica::Error::Backend(e)
+            if matches!(&*e, eidetica::backend::BackendError::EntryNotFound { id } if id == &id_b)));
+    }
+
     backend.put(entry_b).await.unwrap();
+    assert_eq!(
+        backend
+            .store_at(&id_a, store_name, &tips)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        backend
+            .find_merge_base(&id_a, store_name, &pair)
+            .await
+            .unwrap(),
+        Some(id_a.clone())
+    );
+    assert_eq!(
+        backend
+            .get_sorted_store_parents(&id_a, &id_c, store_name)
+            .await
+            .unwrap(),
+        vec![id_b]
+    );
 
     // After storing B, only C should be a store tip
     let tips = backend

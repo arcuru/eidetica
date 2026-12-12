@@ -1793,10 +1793,8 @@ impl Database {
             expected.into_tips()
         };
 
-        // Completeness: every pinned tip and its full `_settings` ancestor
-        // closure must be present locally. `store_at` silently
-        // skips absent ancestors, so an explicit walk is required — a missing
-        // ancestor would otherwise yield a wrong (partial) auth config.
+        // Classify a missing pinned `_settings` tip or ancestor as incomplete
+        // before computing the auth config, not as a failed verification.
         let mut stack: Vec<ID> = effective_tips.clone();
         let mut seen: std::collections::HashSet<ID> = std::collections::HashSet::new();
         while let Some(id) = stack.pop() {
