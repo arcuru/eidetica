@@ -6,7 +6,7 @@ For contributing to Eidetica itself, see the [Contributing guide](../internal/co
 
 ## Installation
 
-Use a current Rust/Cargo toolchain (the example was tested with Rust 1.97.1), Git access to GitHub and access to crates.io for dependencies. The build also needs a native C toolchain for bundled dependencies, including SQLite. Start a new application:
+Use a current Rust/Cargo toolchain (the example was tested with Rust 1.100.1), Git access to GitHub and access to crates.io for dependencies. The build also needs a native C toolchain for bundled dependencies, including SQLite. Start a new application:
 
 ```sh
 cargo new eidetica-first-use --edition 2024
@@ -17,7 +17,7 @@ Replace the `[dependencies]` section of your `Cargo.toml` with:
 
 ```toml
 [dependencies]
-eidetica = { git = "https://github.com/arcuru/eidetica.git", rev = "257a3202389ec9a552c959cf41914da28bd4fc7a", default-features = false, features = ["sqlite"] }
+eidetica = { git = "https://github.com/arcuru/eidetica.git", rev = "e0b383e867e0deb1acd7c253f9f4231f0f8c72cf", default-features = false, features = ["sqlite"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -72,7 +72,7 @@ The URL passed to [`Instance::connect_or_create`](../rustdoc/eidetica/instance/s
 
 - `memory://` — ephemeral in-process backend (above).
 - `memory:///abs/path/snap.json` — in-process backend with a JSON snapshot file (load-on-start, writes via [`Instance::flush`](../rustdoc/eidetica/instance/struct.Instance.html#method.flush)).
-- `sqlite://./my_data.db?mode=rwc` — embedded SQLite database, persisted automatically. The URL is passed through to `sqlx`, so any sqlx-accepted form works (`?journal_mode=WAL`, `?busy_timeout=5000`, etc.).
+- `sqlite://./my_data.db?mode=rwc` — embedded SQLite database, persisted automatically. Use `?mode=rwc` to allow file creation.
 - `postgres://user:pwd@host/db` — embedded PostgreSQL backend.
 - `unix:///run/eidetica/service.sock` — connect to a running [daemon](service.md).
 
@@ -91,20 +91,32 @@ All database and key operations happen through an AccountSession after login. Th
 - **Strong isolation**: Each user has separate keys and preferences
 - **Uniform credential storage**: Every password string, including empty, uses the same authenticated encrypted bundle
 
+Both examples below assume a fresh `memory://` instance initialized with `NewAccount::passwordless("admin")`. They illustrate additional local logins, not enrollment on another device. For that, see [Linked Accounts](linked_accounts.md).
+
 **Passwordless Users** (embedded/single-user apps):
 
-```rust,ignore
+```rust
+# #[tokio::main]
+# async fn main() -> eidetica::Result<()> {
+# let (instance, _) = eidetica::Instance::connect_or_create("memory://", eidetica::NewAccount::passwordless("admin")).await?;
 let admin = instance.login_account("admin", "").await?;
 admin.admin().await?.create_account(eidetica::NewAccount::passwordless("alice")).await?;
 let user = instance.login_account("alice", "").await?;
+# Ok(())
+# }
 ```
 
 **Password-Protected Users** (multi-user apps):
 
-```rust,ignore
+```rust
+# #[tokio::main]
+# async fn main() -> eidetica::Result<()> {
+# let (instance, _) = eidetica::Instance::connect_or_create("memory://", eidetica::NewAccount::passwordless("admin")).await?;
 let admin = instance.login_account("admin", "").await?;
 admin.admin().await?.create_account(eidetica::NewAccount::with_password("bob", "password123")).await?;
 let user = instance.login_account("bob", "password123").await?;
+# Ok(())
+# }
 ```
 
 Every login, including an empty-password login, derives the wrapping key with Argon2id and decrypts the credential bundle. Signing uses the already unlocked keys, without repeating password entry or derivation.
@@ -224,8 +236,7 @@ For complete working examples, see:
 After getting familiar with the basics, you might want to explore:
 
 - [Core Concepts](core_concepts.md) to understand Eidetica's unique features
-- [Synchronization Guide](synchronization_guide.md) to set up peer-to-peer data sync
+- [Two-peer walkthrough](synchronization_guide.md#two-peer-walkthrough) to share the reopened database with a different account
 - [Authentication Guide](authentication_guide.md) for secure multi-user applications
 - [Service (Daemon) Mode](service.md) to share an Instance across multiple processes
-- Advanced operations like querying and filtering
-- Using different store types for various data patterns
+- [Linked Accounts](linked_accounts.md) to access the same Account on another installation

@@ -219,17 +219,9 @@ for the shared sync boundary and its limits.
 
 ### Auto-Approval via Global Permissions
 
-Bootstrap requests are auto-approved when the database has a global permission that covers the requested permission level:
+On a shared database, a global `Write(10)` grant can satisfy an ordinary request for `Read` without a new per-key grant. The server still checks sharing policy and requires a named requester to prove possession of the key. A prior rejection for the same request remains terminal. Identity membership still requires an active direct key.
 
-1. **Global Permissions**: A database with global permission set to `Write(10)` auto-approves any request for `Write(10)` or lower (including `Read`)
-2. **Manual Approval**: Requests exceeding global permissions require explicit approval by a user with Admin permission
-
-**Rationale:**
-
-- Simple model: global permissions define open access boundaries
-- Clear security: requests beyond global permissions need explicit approval
-- No per-request policy evaluation needed
-- Bootstrap combines both open and controlled access patterns
+If existing authority is insufficient, an administrator must approve the request within their own authority. The requester then [retries the join](../user_guide/synchronization_guide.md#two-peer-walkthrough).
 
 ## API Design
 
@@ -326,7 +318,7 @@ impl AccountSession {
 
 ### Global Permissions
 
-1. **Public Exposure**: Global permissions make databases publicly accessible
+1. **Public Exposure**: Global permissions apply to everyone but do not make a peer serve an unshared database
 2. **Write Risk**: Global write allows anyone to modify data
 3. **Audit Trail**: All modifications still signed by individual keys
 4. **Revocation**: Admins can remove global permission at any time

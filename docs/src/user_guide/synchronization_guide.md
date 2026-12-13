@@ -27,6 +27,9 @@ The same calls apply when each peer is a separate process or host.
 
 This example is compiled and executed by the book tests.
 The owner listens on an ephemeral loopback HTTP port; the joiner uses HTTP without opening a listener.
+Use the [Getting Started dependencies](getting_started.md#installation). Expand the hidden lines for the imports, error checks, Tokio entry point and listener shutdown.
+
+To share the [SQLite database you reopened](getting_started.md#working-with-data) instead of creating an in-memory room, continue before `Ok(())` in that program. Drop `people` and `txn`, use `instance` as `owner_instance`, `session` as `owner` and `database` as `room`. Keep the transport setup and `owner_key` lookup but skip both owner creation calls. The peer receives the database history, not just the `messages` Store. Use only disposable example data and passwordless demo accounts here.
 
 ```rust
 # extern crate eidetica;
@@ -193,8 +196,7 @@ assert!(!other_instance.has_database(room.root_id()).await);
     Retrying while pending reuses the same request.
   - **`SyncError::BootstrapRejected`**: an administrator rejected the request; nothing is recorded.
   - A network or sync error when no ticket address answered.
-- **Approval** is performed by a key with Admin permission on the database and adds the requested
-  key to the database's auth settings. It does not finish the joiner's local join:
+- **Approval** requires Admin permission on the database. In this example it adds a new grant within the approver's authority. If existing access already suffices, approval can record the decision without changing Auth. It does not finish the joiner's local join:
   nothing resumes a join automatically, so the joiner calls `join` again.
 - **A granted user key is not device authority.** The joiner's background engine signs requests
   with the instance's device key, which the approval did not add.
@@ -418,7 +420,7 @@ Known peers can be reached by endpoint ID even when their ticket's direct addres
 This address lookup does not discover databases or grant access to them.
 Reachability across NATs and firewalls depends on iroh's relays and hole punching in the actual network; Eidetica's tests do not exercise cross-network traversal.
 
-For same-host or same-LAN sync without public lookup or relay services:
+For same-host or same-LAN sync without public lookup or relay services, the example also imports `iroh` directly. Match the workspace's `iroh` dependency. See `test_iroh_sync_end_to_end_no_relays` in `crates/lib/tests/it/sync/dag_sync_tests.rs` for a local exchange.
 
 <!-- Code block ignored: transport setup shown in isolation; behavior covered by the Iroh transport tests -->
 

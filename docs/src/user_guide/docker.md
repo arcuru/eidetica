@@ -1,7 +1,7 @@
 # Docker
 
 The Nix-built image runs as UID/GID **1000:1000** and includes no curl, wget or
-interactive shell tools. Its entrypoint initializes an administrator on first
+interactive shell tools. Its default command initializes an administrator on first
 start, then runs the server. Later starts retain the existing instance and login.
 
 Images are available from `ghcr.io/arcuru/eidetica` and `arcuru/eidetica`.
@@ -38,11 +38,11 @@ plain HTTP: keep it on a trusted interface or put HTTPS in front of it.
 
 The bootstrap script above is the image's default command, and the image sets no
 separate entrypoint. Any arguments after the image name replace that script
-entirely and are passed to the `eidetica` binary: no credential bootstrap runs.
+entirely: name the executable as well as its arguments. No credential bootstrap runs.
 To run the socket-only `daemon` (or another subcommand) in this image, initialize
 `/data` first — e.g. start once with a credential as shown above, stop the
-container, then run `docker run ... image daemon --socket /config/eidetica.sock`
-against the same volumes. The image's built-in health check calls
+container, then run `docker run --no-healthcheck ... image /bin/eidetica daemon --socket /config/eidetica.sock`
+against the same volumes with a private, writable socket directory. The image's built-in health check calls
 `eidetica health`, an HTTP probe of `serve`/dashboard listeners; a socket-only
 daemon has no HTTP listener, so that check does not apply to it.
 
@@ -197,8 +197,7 @@ When using PostgreSQL, supply `EIDETICA_BACKEND=postgres`, the connection URL an
 the same explicit first-start credential source. Back up the PostgreSQL database,
 not a SQLite file. See [CLI reference](cli.md) for cache bounds and other options.
 
-The image's built-in health check calls `eidetica health`. It can also be invoked
-manually without opening the backend:
+The built-in `eidetica health` probe targets `127.0.0.1:5942` inside the container. Changing the host port mapping doesn't change that address. If you change the **internal** port, replace the check with one using the actual listener URL. To probe the default manually without opening the backend:
 
 ```bash
 docker exec eidetica eidetica health

@@ -6,7 +6,7 @@ The `eidetica` binary provides a server and management commands for inspecting a
 
 ### `serve` (default)
 
-Starts the Eidetica server with HTTP and sync endpoints.
+Starts the Eidetica server with HTTP and sync endpoints. On fresh storage, run [daemon init](#daemon-init) first with the same backend and data directory. For unattended initialization, supply `EIDETICA_ADMIN_PASSWORD`; the interactive prompt needs a terminal, not redirected stdin.
 
 Running `eidetica` with no subcommand is equivalent to `eidetica serve`. This default is likely to change in the future. Do not run `serve` alongside `daemon` on the same SQLite backend.
 
@@ -73,7 +73,7 @@ eidetica daemon [BACKEND OPTIONS] init --username <NAME> [--password <PASS> | --
 | Option           | Default | Env Var                   | Description                                                        |
 | ---------------- | ------- | ------------------------- | ------------------------------------------------------------------ |
 | `--username`     | —       | —                         | **Required.** Initial admin username. No default.                  |
-| `--password`     | —       | `EIDETICA_ADMIN_PASSWORD` | Optional. Prompted twice on stdin if not provided.                 |
+| `--password`     | —       | `EIDETICA_ADMIN_PASSWORD` | Optional. Prompts twice on a terminal unless passwordless.         |
 | `--passwordless` | off     | —                         | Use an empty password (same encrypted storage as `--password ""`). |
 
 `--username` has no default: operators must spell it out so no static credential ships by accident. `--passwordless` is shorthand for `--password ""`, not a different storage mode or a required insecure-use acknowledgement. The explicit flag, password environment variable and interactive prompt all accept an empty string; leaving the option unset prompts rather than silently choosing a password. Empty and nonempty strings use the same encrypted bundle and KDF, but empty-string wrapping provides no meaningful confidentiality against a bundle holder.
@@ -254,16 +254,17 @@ Command-line flags take precedence over environment variables.
 ## Examples
 
 ```bash
-# Start server with defaults (sqlite backend, port 5942)
+# Choose one server on an initialized backend. Defaults: SQLite, port 5942.
 eidetica
 
 # Start with PostgreSQL backend on a custom port
 eidetica serve --port 8080 --backend postgres \
   --postgres-url "postgresql://user:pass@host/db"
 
-# Check health of a running server
-eidetica health
+# In a second terminal, check the default server (use the actual listener port)
+eidetica health http://127.0.0.1:5942
 
+# Stop the server before opening its SQLite backend directly.
 # Show instance info as JSON
 eidetica info --json
 

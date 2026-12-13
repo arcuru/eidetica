@@ -1,42 +1,24 @@
 # Design Documents
 
-This section contains formal design documents that capture the architectural thinking, decision-making process, and implementation details for complex features in Eidetica. These documents serve as a historical record of our technical decisions and provide context for future development.
-
-## Purpose
-
-Design documents in this section:
-
-- Document the rationale behind major technical decisions
-- Capture alternative approaches that were considered
-- Outline implementation strategies and tradeoffs
-- Serve as a reference for future developers
-- Help maintain consistency in architectural decisions
-
-## Document Structure
-
-Each design document typically includes:
-
-- Problem statement and context
-- Goals and non-goals
-- Proposed solution
-- Alternative approaches considered
-- Implementation details and tradeoffs
-- Future considerations and potential improvements
+These chapters explain implementation choices and tradeoffs. For runnable examples, start with the [User Guide](../user_guide/index.md). An implemented design can also discuss proposed extensions.
 
 ## Available Design Documents
 
 ### Implemented
 
-- [Authentication](authentication.md) - Mandatory cryptographic authentication for all entries
-- [Verification Model](verification.md) - Entry verification status, pinned-settings validation, and the disclosure model (with the unbuilt authority-reduction gap)
-- [Settings Storage](settings_storage.md) - How settings are stored and tracked in databases
-- [Subtree Index](subtree_index.md) - Registry system for subtree metadata and type discovery
-- [Height Strategy](height_strategy.md) - Configurable height calculation for entry ordering
-- [Database Ticket](database_ticket.md) - URL-based shareable database links with transport hints
+- [Authentication](authentication.md) — signed public Transaction commits, direct grants, snapshot-pinned delegation and the limits of unsigned low-level history
+- [Synchronization](synchronization.md) — exchanging whole Entries over HTTP or Iroh; selective sync is proposed
+- [Verification Model](verification.md) — local verification, pinned settings and disclosure limits
+- [Settings Storage](settings_storage.md) — how `_settings` writes pin the causal pre-write frontier
+- [Subtree Index](subtree_index.md) — Store registration, configuration and type discovery
+- [How a Table reads a snapshot](historical_table_reads.md) — row projections and fallback to history
+- [Height Strategy](height_strategy.md) — calculating and validating heights
+- [Database Ticket](database_ticket.md) — a database locator with address hints, not an access grant; the `tips` parameter is proposed
+- [Accounts](accounts.md) — private Account roots, local logins and application references
+- [Key Management](key_management.md) — credential bundles and signers
+- [Bootstrap & Access Control](bootstrap.md) — existing grants, manual decisions and explicit retry
+- [Error Handling](error_handling.md) — module errors and lossy conversion across the service boundary
 
 ### Proposed
 
-- [A Frozen Origin for a Named Store](store_inheritance.md) - Application overlays and the verification requirements for native inheritance
-- [Accounts](accounts.md) - Multi-user system with password-based authentication, user isolation, and per-user key management
-- [Key Management](key_management.md) - Technical details for key encryption, storage, and discovery in the Account system
-- [Error Handling](error_handling.md) - Modular error architecture for improved debugging and user experience
+- [A Frozen Origin for a Named Store](store_inheritance.md) — application overlays and the verification requirements for native inheritance
