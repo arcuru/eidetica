@@ -19,13 +19,15 @@ This Todo CLI application demonstrates how Eidetica can be used to build a simpl
 - Set and update user preferences
 - View all user preferences
 
-All data is persisted to a local file using Eidetica's InMemory backend with file serialization.
-To specify which file it persists into, pass the option `--database-path /path/to/file.json`.
+The app uses an embedded SQLite backend. The default database file is `todo.db` in the current directory.
+Pass `--database-path` to use a different file, and reuse that path on later invocations.
 
 ## Usage
 
-```
-cargo run -- <COMMAND>
+From the repository root:
+
+```bash
+cargo run -p example-todo -- --database-path /path/to/todo.db <COMMAND>
 ```
 
 Available commands:
@@ -43,45 +45,25 @@ Available commands:
 - `set-pref <KEY> <VALUE>` - Set a user preference
 - `show-prefs` - Display all user preferences
 
-## Example Usage Script
+## Example Session
 
-You can try the following commands to test the application:
+From the repository root, choose a new file for the first run:
 
 ```bash
-# Set user information
-eidetica-todo set-user --name "Alice Johnson" --email "alice@example.com" --bio "Software developer"
-eidetica-todo show-user
-
-# Set user preferences
-eidetica-todo set-pref theme "dark"
-eidetica-todo set-pref notifications "enabled"
-eidetica-todo show-prefs
-
-# Create todos
-eidetica-todo add "Buy groceries"
-eidetica-todo add "Finish project report"
-eidetica-todo add "Call mom"
-
-# List all todos
-eidetica-todo list
-
-# Complete a task (replace ABC123 with an actual ID from your list)
-eidetica-todo complete ABC123
-
-# List all todos again to see the completed task
-eidetica-todo list
-
-# Update user preferences
-eidetica-todo set-pref theme "light"
-eidetica-todo show-prefs
+cargo run -p example-todo -- --database-path my-todos.db add "Buy groceries"
+cargo run -p example-todo -- --database-path my-todos.db list
 ```
+
+The first command creates the embedded instance, bootstraps the passwordless `todo-user` Account as admin, and creates the todo database.
+The second command reopens the same SQLite file, logs in as `todo-user`, and lists the saved task.
+Use the ID printed by `add` or `list` with `complete <ID>`.
 
 ## How It Works
 
 This app demonstrates several Eidetica features and store types:
 
 - **Instance**: The main database interface
-- **InMemory**: Memory storage with JSON file persistence
+- **SQLite**: Embedded storage that persists committed transactions to a local file
 - **Database**: A hierarchical data structure containing multiple stores
 - **Table**: A store type for storing record-like data (used for todos)
 - **YDoc**: A Y-CRDT based store for collaborative data structures (used for user info and preferences)
@@ -113,48 +95,27 @@ The unique ID for each task is provided by the Eidetica Table, which automatical
 
 User information is stored in Y-CRDT Maps within the YDoc store:
 
-- **account_info**: Contains name, email, bio fields
+- **user_info**: Contains name, email, bio fields
 - **preferences**: Contains user preference key-value pairs
 
 The Y-CRDT structure allows for eventual consistency and conflict-free merging in collaborative scenarios.
 
-## Automated Test Script
+## Smoke Test
 
-A comprehensive automated test script is included that demonstrates:
-
-### User Information Testing
-
-- Setting partial user information
-- Updating user information with additional fields
-- Setting and updating user preferences
-- Displaying user information and preferences
-
-### Todo Functionality Testing
-
-- Creating multiple tasks
-- Listing all tasks
-- Automatically extracting and completing a task
-- Showing updated task status
-
-### Persistence and Coexistence Testing
-
-- Verifying data persistence across operations
-- Demonstrating multiple store types working together
-- Simulating collaborative updates
-
-You can run the comprehensive test with:
+From the repository root, run:
 
 ```bash
-chmod +x test.sh
-./test.sh
+nix develop -c just test todo
 ```
 
-The test script provides a complete demonstration of both Table and YDoc functionality, showing how different CRDT types can be used together in a single application.
+The script uses a disposable SQLite file in a temporary directory.
+It completes a task by its exact ID and checks that both the completed task and the changed preference are present after reopening the file in separate CLI processes.
 
 ## Account root reference
 
 The app stores its todo database ID as the `todo`/`list` reference in its Account only on first embedded-instance creation.
 Returning sessions open that ID directly: display-name changes do not affect discovery and unrelated databases are not scanned.
-Missing or invalid metadata, missing keys, unavailable targets and permission failures are errors, not permission to create another database.
+If the reference is absent after login, the command exits with an error containing `todo list reference is missing; this data file needs explicit repair`.
+An invalid reference, unavailable target or permission failure also results in an error.
 Setup uses the embedded backend's exclusive ownership; this is not a distributed uniqueness protocol.
-Old example files without the reference require explicit setup/repair; this example does not migrate or overwrite them.
+The app does not scan for a replacement database, repair missing references, or migrate older example files.
