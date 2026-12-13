@@ -27,7 +27,8 @@ eidetica daemon init --username ops
 eidetica daemon
 
 # Specify a custom socket path
-eidetica daemon --socket /tmp/my-eidetica.sock
+mkdir -p -m 700 "$HOME/eidetica-run"
+eidetica daemon --socket "$HOME/eidetica-run/my-eidetica.sock"
 
 # Use a specific backend
 eidetica daemon --backend postgres --postgres-url "postgresql://user:pass@host/db"
@@ -143,6 +144,8 @@ dashboard**: other local users, other hosts if the bind allows it, and web
 pages open in a local browser through DNS rebinding. Use passwords for any
 account a dashboard can reach. The separately launched `serve` command remains
 available for legacy HTTP sync and web deployments.
+
+The Home Manager module creates the data directory but does not initialize the backend. Before first start, run [daemon init](cli.md#daemon-init) with the same backend and data directory.
 
 NixOS and Home Manager modules preserve their `serve` default. Set
 `services.eidetica.daemon = true;` to switch to the socket daemon and
@@ -301,7 +304,7 @@ The `EIDETICA_SOCKET` environment variable can also set the socket path.
 
 ### Programmatic
 
-To start a daemon from Rust code:
+To start a daemon from Rust code, use an already initialized SQLite file with no other owner. Enable `sqlite` and `service` on Eidetica and `sync` on Tokio. For executable server and client examples see `two_service_clients_share_one_sqlite_daemon` in `crates/lib/tests/it/service.rs`.
 
 <!-- Code block ignored: Requires async runtime and Unix socket -->
 
@@ -324,7 +327,7 @@ server.run(shutdown_rx).await?;
 
 ## Connecting Clients
 
-Clients reach the daemon by passing a `unix://` URL to `Instance::connect`:
+Clients reach the daemon by passing a `unix://` URL to `Instance::connect`. With the [Getting Started manifest](getting_started.md#installation), add `service` alongside `sqlite`. Run this inside your async application with the default socket and pass the password you chose for `ops` at `daemon init` as `ops_password: &str`. The empty password below is only for the disposable `alice` account. Create it once, then log in directly on later runs.
 
 <!-- Code block ignored: Requires a running daemon -->
 
@@ -334,11 +337,7 @@ use eidetica::Instance;
 // Connect to a running daemon
 let instance = Instance::connect(eidetica::service::default_socket_url()).await?;
 
-// Use it exactly like a local Instance. The daemon was initialised with
-// an initial admin user via `eidetica daemon init --username ops`
-// (see the CLI reference); log in as that user, then create application
-// users via the admin path.
-let admin = instance.login_account("ops", "").await?;
+let admin = instance.login_account("ops", ops_password).await?;
 admin.admin().await?.create_account(eidetica::NewAccount::passwordless("alice")).await?;
 let mut user = instance.login_account("alice", "").await?;
 
@@ -346,7 +345,7 @@ let default_key = user.get_default_key()?;
 let db = user.create_database(eidetica::crdt::Doc::new(), &default_key).await?;
 ```
 
-The returned Instance is fully transparent -- all downstream code (Database, Transaction, Store, AccountSession) works identically whether the Instance is local or connected to a daemon.
+Use the same Transaction and Store calls as in the [SQLite walkthrough](getting_started.md#working-with-data). The daemon owns verification and [sync](synchronization_guide.md#embedded-sync-and-daemon-owned-sync); the client has no local `Sync` handle.
 
 ## Security Model
 
@@ -395,9 +394,10 @@ Multiple clients can connect to the same daemon simultaneously. Each client main
 <!-- Code block ignored: Requires a running daemon -->
 
 ```rust,ignore
-// Client 1: an admin session creates the new user via the InstanceAdmin path.
+// Alternative to the single-client example above, starting before Alice exists.
+use eidetica::Instance;
 let instance1 = Instance::connect(eidetica::service::default_socket_url()).await?;
-let admin = instance1.login_account("ops", "").await?;
+let admin = instance1.login_account("ops", ops_password).await?;
 admin.admin().await?.create_account(eidetica::NewAccount::passwordless("alice")).await?;
 
 // Client 2 (separate process or task): log in as the user that was just created.

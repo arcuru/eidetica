@@ -1,39 +1,20 @@
 # Eidetica Documentation
 
-Welcome to the official documentation for Eidetica - a decentralized database built on Merkle-CRDT principles with built-in peer-to-peer synchronization.
+Eidetica is an experimental Rust database. An application can store data locally and exchange history with other peers without a central server. APIs and storage formats can change before 1.0; don't assume a migration path.
 
-## Key Features
+## What you can do today
 
-- **Decentralized Architecture**: No central server required - peers connect directly
-- **Conflict-Free Replication**: Automatic merge resolution using CRDT principles
-- **Content-Addressable Storage**: Immutable, hash-identified data entries
-- **Real-time Synchronization**: Background sync with configurable batching and timing
-- **Multiple Transport Protocols**: HTTP and Iroh P2P with NAT traversal
-- **Local Daemon Mode**: Share an Instance across processes via Unix socket RPC
-- **Async-First API**: Built on Tokio for efficient, non-blocking operations
-- **Authentication & Security**: Ed25519 signatures for all operations
-- **Flexible Data Models**: Support for documents, key-value, and structured data
+1. [Build a SQLite application](user_guide/getting_started.md). Insert, read, update and delete rows in a `Table`, then reopen the file and check the result. A commit records an immutable, content-addressed Entry; deleting a row doesn't erase its history.
+2. [Share a database with another peer](user_guide/synchronization_guide.md#two-peer-walkthrough). Request access, approve the new key, retry the join and exchange signed writes over loopback HTTP. A ticket locates the database; it doesn't grant access.
+3. [Run a local daemon](user_guide/service.md). Let one process own storage and connect clients over a Unix socket. See the [CLI](user_guide/cli.md) and [container setup](user_guide/docker.md) for first start.
 
-## Project Structure
+To use the **same Account** on another installation, follow [Linked Accounts and app login](user_guide/linked_accounts.md) instead. [Identity membership](user_guide/identity_guide.md) and permission to write an application's data are separate decisions.
 
-Eidetica is organized as a Cargo workspace:
+Sync exchanges whole Entries. [Background replication](user_guide/synchronization_guide.md#ongoing-replication) needs configuration and authority; neither delivery time nor connectivity across networks is guaranteed. Selective sync is a [design goal](design/synchronization.md), not a Store filter you can enable.
 
-- **Library** (`crates/lib/`): The core Eidetica library crate
-- **CLI Binary** (`crates/bin/`): Command-line interface using the library
-- **Examples** (`examples/`): Standalone applications demonstrating usage
+## Where to look next
 
-## Quick Links
-
-### Documentation Sections
-
-- [User Guide](user_guide/index.md): Learn how to use the Eidetica library
-- [Getting Started](user_guide/getting_started.md): Set up your first Eidetica database
-- [Synchronization Guide](user_guide/synchronization_guide.md): Enable peer-to-peer sync
-- [Database Sharing](user_guide/database_management.md): Manage user intent and create point-in-time locators
-- [Internal Documentation](internal/index.md): Understand the internal design and contribute
-- [Design Documents](design/index.md): Architectural documents used for development
-
-### Examples
-
-- **[Chat Application](https://github.com/arcuru/eidetica/blob/main/examples/chat/README.md)** - Complete multi-user chat with P2P sync
-- **[Todo Application](https://github.com/arcuru/eidetica/blob/main/examples/todo/README.md)** - Task management example
+- [User Guide](user_guide/index.md): application concepts, a [Todo tutorial](user_guide/tutorial_todo_app.md) and [code examples](user_guide/examples_snippets.md).
+- [Development API](rustdoc/eidetica/index.html): rustdoc built alongside this book. For a released dependency, select its version on [docs.rs](https://docs.rs/eidetica); examples for development may use different APIs.
+- [Internals](internal/index.md): how the library works and how to contribute.
+- [Design documents](design/index.md): implementation decisions and proposals.

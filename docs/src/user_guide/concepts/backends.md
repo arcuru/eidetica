@@ -32,7 +32,7 @@ Backends whose Cargo feature isn't compiled in return `InstanceError::BackendUna
 
 For a standalone SQLite dependency recipe and a commit/reopen example, see [Getting Started](../getting_started.md#installation). Use `?mode=rwc` to allow SQLite file creation and `?mode=rw` for an existing file only.
 
-For escape-hatch construction (custom sqlx pool config, custom clock, etc.) the per-backend constructors below remain `pub`; see [`Instance::open_backend`](https://docs.rs/eidetica/latest/eidetica/struct.Instance.html#method.open_backend), [`connect_or_create_backend`](https://docs.rs/eidetica/latest/eidetica/struct.Instance.html#method.connect_or_create_backend), and [`create_backend`](https://docs.rs/eidetica/latest/eidetica/struct.Instance.html#method.create_backend) for the URL-less entry points.
+For escape-hatch construction (custom sqlx pool config, custom clock, etc.) the per-backend constructors below remain `pub`; see [`Instance::open_backend`](../../rustdoc/eidetica/instance/struct.Instance.html#method.open_backend), [`connect_or_create_backend`](../../rustdoc/eidetica/instance/struct.Instance.html#method.connect_or_create_backend), and [`create_backend`](../../rustdoc/eidetica/instance/struct.Instance.html#method.create_backend) for the URL-less entry points.
 
 ## Available Backend Implementations
 

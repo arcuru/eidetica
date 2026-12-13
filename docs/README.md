@@ -1,24 +1,21 @@
 # Eidetica Documentation
 
-This directory contains the mdbook-based documentation for Eidetica. Documentation is built and hosted by GitHub Pages on every commit to the main branch.
+The [development site](https://docs.eidetica.dev) pairs this mdBook with [development rustdoc](https://docs.eidetica.dev/rustdoc/eidetica/). Deployment follows successful main CI and can lag the checkout. For a stable release, choose the matching published version on [docs.rs](https://docs.rs/eidetica) rather than assuming its API matches main.
 
-View the documentation online: https://docs.eidetica.dev
+Start with the [book contents](src/SUMMARY.md), [SQLite walkthrough](src/user_guide/getting_started.md) or [peer sync example](src/user_guide/synchronization_guide.md). [Internals](src/internal/index.md) explains the implementation; [design documents](src/design/index.md) also include proposals.
 
 ## Building and Testing
 
-- **Build docs**: `just doc book` or `mdbook build docs`
+- **Build book and API**: `just doc book` (`mdbook build docs` alone doesn't generate rustdoc)
 - **Serve docs**: `just doc serve` or `mdbook serve docs --open`
-- **Test code examples**: `just doc test`
+- **Check local links and run book doctests**: `just doc test`
+- **Reproduce the Nix checks**: `nix build -L .#doc.test .#doc.links`
 
 ## Code Examples in Documentation
 
 ### Compilable Examples
 
-The documentation includes compilable examples using the actual Eidetica API. This provides:
-
-- Examples that stay current with API changes
-- Full Rust compiler validation
-- Accurate usage patterns for library consumers
+List reader-facing chapters in [SUMMARY.md](src/SUMMARY.md). Doctest discovery is independent of navigation: a passing example can still be missing from the published book.
 
 ### How It Works
 
@@ -42,16 +39,7 @@ just doc test
 - Code blocks marked with ` ```rust ` are compiled and validated
 - Code blocks marked with ` ```rust,ignore ` are shown but not tested
 
-This allows testing critical examples while showing complex scenarios for illustration.
-
-### Integration Points
-
-Documentation examples are validated in:
-
-- Local development via `just test`
-- GitHub Actions CI for all pull requests
-- Nix flake checks
-- Documentation deployment
+Lines prefixed with `#` are compiled but hidden by default. State required imports, features and setup in the visible instructions or tell readers to expand the hidden lines. Test standalone manifests separately: the book crate supplies its own dependencies. In particular, run the SQLite program in a fresh application directory and check its output after reopening. The offline link check doesn't verify external URLs.
 
 ## Writing Documentation Examples
 
@@ -108,7 +96,7 @@ Prefer a runnable loopback version (bind `127.0.0.1:0`) when the behavior does n
 4. **Add explanations for ignored blocks** - Always use `<!-- Code block ignored: reason -->` comments before ` ```rust,ignore ` blocks
 5. **Keep tested examples simple** - One concept per example, minimal external dependencies
 6. **Use proper error handling** - Return `eidetica::Result<()>` and handle errors appropriately
-7. **Follow CLAUDE.md guidelines** - See ../CLAUDE.md for detailed documentation standards
+7. **Check navigation** - Preview the chapter from the book contents and follow its links
 
 ## Writing Style
 
@@ -141,7 +129,7 @@ Document the current architecture, APIs, and behavior patterns without historica
 ### Testing Changes
 
 - Test all examples: `just doc test`
-- Test during development: `just test` (includes book tests)
+- Run workspace doctests: `just test doc`
 - Local preview: `just doc serve`
 - CI validation: Examples tested automatically in pull requests
 

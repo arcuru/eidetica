@@ -4,7 +4,7 @@ How to use Eidetica's authentication system for securing your data.
 
 ## Quick Start
 
-The ordinary database API creates signed histories. Here is how to create a database and start a signed transaction:
+The ordinary database API creates signed histories. The example uses the [SQLite setup](getting_started.md#installation) with an in-memory database and a passwordless `admin` login. Expand the hidden lines for initialization. The [key lookup example](#adding-users) also needs `serde_json = "1"` to inspect the Auth document.
 
 ```rust
 # extern crate eidetica;
@@ -171,8 +171,8 @@ Low-level verification also recognizes [unauthenticated histories](../internal/a
 
 **First Account Becomes Admin**: Whoever is named in the [`NewAccount`] passed to `Instance::connect_or_create` (URL-based) or [`Instance::create_backend`] (pre-built backend) is the instance's first user **and** is automatically granted `Admin(0)` on the system databases (`_users`, `_databases`). There is no hidden default account: production deployments run `eidetica daemon init --username <NAME> [--password PASS | --passwordless]` with explicit credentials. Subsequent users are created by an existing admin via `admin.admin().await?.create_account(NewAccount::…)` and land as non-admins until promoted.
 
-[`Instance::create_backend`]: https://docs.rs/eidetica/latest/eidetica/struct.Instance.html#method.create_backend
-[`NewAccount`]: https://docs.rs/eidetica/latest/eidetica/instance/struct.NewAccount.html
+[`Instance::create_backend`]: ../rustdoc/eidetica/instance/struct.Instance.html#method.create_backend
+[`NewAccount`]: ../rustdoc/eidetica/instance/new_account/struct.NewAccount.html
 
 **Permission Levels**:
 
