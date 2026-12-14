@@ -6,7 +6,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Eidetica CLI and standalone dashboard"
+description = "Eidetica CLI and daemon"
 default-run = "eidetica"
 publish = false
 
@@ -15,26 +15,18 @@ name = "eidetica"
 path = "src/main.rs"
 # doc = false
 
-[[bin]]
-name = "eidetica-dashboard"
-path = "src/dashboard_main.rs"
-
 [dependencies]
 eidetica = { path = "../lib" }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tokio = { workspace = true }
-axum = { workspace = true, features = ["form", "query"] }
-tower-cookies = { workspace = true }
-uuid = { workspace = true }
+axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-base64ct = { workspace = true }
 url = { workspace = true }
 reqwest = { workspace = true }
 rpassword = "7"
-zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
