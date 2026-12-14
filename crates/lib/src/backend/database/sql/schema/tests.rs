@@ -1923,6 +1923,36 @@ async fn raw_tips_only_consider_children_in_the_owning_tree() {
 }
 
 #[tokio::test]
+async fn sql_v6_adds_empty_scoped_storage_without_rebuilding_tips() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    db.close_backend(backend).await;
+    for statement in [
+        "DROP TABLE scoped_generation",
+        "DROP TABLE scoped_decisions",
+        "DROP TABLE scoped_shared_tips",
+        "DROP TABLE scoped_required_tips",
+        "UPDATE schema_version SET version = 6",
+        // A missing row makes an unintended second raw-tip rebuild observable.
+        "DELETE FROM tips",
+    ] {
+        db.pool.execute(statement).await.unwrap();
+    }
+    let before = db.content().await;
+    for _ in 0..2 {
+        let backend = db.open().await.unwrap();
+        assert_eq!(backend.scoped_generation().await.unwrap(), 0);
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+        assert_eq!(db.content().await, before);
+        db.close_backend(backend).await;
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn sql_v5_rebuilds_raw_tips_without_changing_trust_or_content() {
     use crate::{ID, Snapshot, backend::VerificationStatus};
 
