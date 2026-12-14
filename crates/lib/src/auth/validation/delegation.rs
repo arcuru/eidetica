@@ -3,7 +3,7 @@
 //! This module handles the complex logic of resolving delegation paths,
 //! including multi-tree traversal and permission clamping.
 
-use super::floors::DerivedFloors;
+use super::{floors::DerivedFloors, indexed::IndexedAuthority};
 use crate::{
     Error, Instance, Result, Snapshot,
     auth::{
@@ -13,7 +13,6 @@ use crate::{
         types::{DelegationStep, KeyHint, PermissionBounds, ResolvedAuth},
     },
     backend::{BackendError, BackendImpl, Reachability},
-    database::store_tips::StoreTipObservation,
 };
 
 /// Maximum number of steps in a single delegation path.
@@ -61,7 +60,7 @@ enum AuthorityState<'a, 'b> {
     ClaimedSnapshot(Option<&'a mut DerivedFloors>),
     CommittedPointers,
     CurrentAccepted,
-    CurrentIndexed(&'a mut StoreTipObservation<'b>),
+    CurrentIndexed(&'a mut IndexedAuthority<'b>),
 }
 
 /// Delegation resolver for handling complex delegation paths
@@ -141,14 +140,14 @@ impl DelegationResolver {
         steps: &[DelegationStep],
         final_hint: &KeyHint,
         auth_settings: &AuthSettings,
-        observation: &mut StoreTipObservation<'_>,
+        indexed: &mut IndexedAuthority<'_>,
     ) -> Result<Vec<ResolvedAuth>> {
         self.resolve_delegation_path_inner(
             steps,
             final_hint,
             auth_settings,
-            observation.instance(),
-            AuthorityState::CurrentIndexed(observation),
+            indexed.instance(),
+            AuthorityState::CurrentIndexed(indexed),
         )
         .await
     }
@@ -264,8 +263,8 @@ impl DelegationResolver {
                 },
                 None => bounds,
             });
-            if let AuthorityState::CurrentIndexed(observation) = &mut authority {
-                current_auth_settings = observation.current_auth(&root_id, Some(&floor)).await?;
+            if let AuthorityState::CurrentIndexed(indexed) = &mut authority {
+                current_auth_settings = indexed.current_auth(&root_id, Some(&floor)).await?;
                 continue;
             }
 

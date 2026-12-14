@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use super::{delegation::DelegationResolver, indexed::IndexedAuthority};
 use crate::{
     Error, Result,
     auth::{
@@ -12,10 +13,8 @@ use crate::{
         errors::AuthError,
         settings::AuthSettings,
         types::{AuthKey, DelegatedTreeRef, Operation, Permission, ResolvedAuth, SigKey},
-        validation::delegation::DelegationResolver,
     },
     crdt::{CRDT, Codec, Doc, doc::Value},
-    database::store_tips::StoreTipObservation,
 };
 
 /// Resolve live access for a pubkey + identity against current accepted auth settings.
@@ -71,21 +70,15 @@ pub(crate) async fn resolve_indexed_identity_permission(
     pubkey: &PublicKey,
     identity: &SigKey,
     auth_settings: &AuthSettings,
-    observation: &mut StoreTipObservation<'_>,
+    indexed: &mut IndexedAuthority<'_>,
 ) -> Result<Permission> {
-    resolve_permission(
-        pubkey,
-        identity,
-        auth_settings,
-        Authority::Indexed(observation),
-    )
-    .await
+    resolve_permission(pubkey, identity, auth_settings, Authority::Indexed(indexed)).await
 }
 
 enum Authority<'a, 'b> {
     Current(Option<&'a crate::Instance>),
     Committed(&'a crate::Instance),
-    Indexed(&'a mut StoreTipObservation<'b>),
+    Indexed(&'a mut IndexedAuthority<'b>),
 }
 
 async fn resolve_permission(
@@ -173,9 +166,9 @@ async fn resolve_permission(
                     )
                     .await
                     .map_err(legacy_error)?,
-                Authority::Indexed(observation) => {
+                Authority::Indexed(indexed) => {
                     resolver
-                        .resolve_indexed_delegation_path(path, hint, auth_settings, observation)
+                        .resolve_indexed_delegation_path(path, hint, auth_settings, indexed)
                         .await?
                 }
             };

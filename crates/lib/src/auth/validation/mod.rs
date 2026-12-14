@@ -6,6 +6,7 @@
 pub mod delegation;
 pub mod entry;
 pub(crate) mod floors;
+pub(crate) mod indexed;
 pub mod permissions;
 pub mod resolver;
 
