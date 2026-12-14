@@ -17,6 +17,9 @@ use crate::{
     database::DatabaseKey,
     store::{DocStore, Table},
 };
+#[cfg(test)]
+pub(crate) mod bounded;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -85,6 +88,10 @@ pub enum StateError {
     /// This engine declined the work. No authorization or existence is implied.
     #[error("State computation refused")]
     Refused,
+    /// The bounded computation exhausted its work budget.
+    #[cfg(test)]
+    #[error("State computation limit exceeded")]
+    Limit,
     #[error("State read permission denied")]
     Denied,
     #[error("Invalid State read boundary")]
