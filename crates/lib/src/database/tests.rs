@@ -917,7 +917,10 @@ async fn test_local_historical_commit_rejects_unverified_parent_without_storage(
         .commit()
         .await
         .expect_err("a cached floor is not a Verified parent");
-    assert!(matches!(error, Error::Auth(e) if e.is_delegated_tree_unsynced()));
+    assert!(
+        matches!(&error, Error::Auth(e) if e.is_delegated_tree_unsynced()),
+        "expected an Auth refusal for an Unverified parent, got {error:?}"
+    );
     assert_eq!(
         engine.get_verification_status(&parent).await.unwrap(),
         VerificationStatus::Unverified

@@ -1679,7 +1679,6 @@ impl Transaction {
         };
 
         if structured {
-            Box::pin(self.finalize_structured(&builder)).await?;
             builder.remove_empty_subtrees_mut()?;
         }
 
@@ -1850,6 +1849,19 @@ impl Transaction {
         entry.validate()?;
         if !self.db.validate_entry_parents(&entry).await? {
             return Err(TransactionError::EntryValidationFailed.into());
+        }
+
+        if structured {
+            // Let the parent gate report incomplete local ancestry first.
+            // Attribution still checks the same frozen plaintext and declaration
+            // used to build this Entry, including staged empty data pruned above.
+            let staged = self
+                .entry_builder
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or(TransactionError::TransactionAlreadyCommitted)?;
+            Box::pin(self.finalize_structured(&staged)).await?;
         }
 
         // Sign the entry if we have a signing key
