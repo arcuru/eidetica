@@ -355,10 +355,15 @@ impl Registry {
         type_id: &str,
         config: Doc,
     ) -> Result<()> {
+        self.patch_literal(name, Self::declaration_row(type_id, config), None)
+            .await
+    }
+
+    pub(crate) fn declaration_row(type_id: &str, config: Doc) -> Doc {
         let mut row = Doc::new();
         row.set("type", doc::Value::Text(type_id.to_string()));
         row.set("config", doc::Value::Doc(config));
-        self.patch_literal(name, row, None).await
+        row
     }
 
     async fn patch_literal(
@@ -469,7 +474,7 @@ impl Registry {
         let name = name.as_ref();
 
         if self.inner.name() == INDEX {
-            Box::pin(self.inner.transaction().check_registry_copy(name)).await?;
+            Box::pin(self.inner.transaction().check_settings_type(name)).await?;
         }
 
         let (literal, _) = self.resolve_entry(name).await?;

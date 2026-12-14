@@ -4,7 +4,6 @@ use async_trait::async_trait;
 
 use super::{
     Registered, Store, StoreError, StoreStateModel,
-    password_store::PASSWORD_TYPE,
     schema::{StructuredState, StructuredType},
 };
 use crate::{Result, Transaction, crdt::CRDT};
@@ -137,8 +136,7 @@ impl<T: StructuredType> StructuredStore<T> {
         let store = Self::load(txn, name).await?;
         let index = txn.get_index().await?;
         index.check_registration_alias(&store.name, true).await?;
-        index
-            .set_literal_entry(&store.name, T::TYPE_ID, config)
+        txn.stage_plain_declaration(&store.name, T::TYPE_ID, config)
             .await?;
         Ok(store)
     }
@@ -155,18 +153,6 @@ impl<T: StructuredType> StructuredStore<T> {
         config: crate::crdt::Doc,
     ) -> Result<Self> {
         let name = name.into();
-        // A plaintext declaration must not silently end a Store's encryption.
-        if txn.structured_is_encrypted(&name)
-            || matches!(txn.get_index().await?.entry(&name, true).await,
-                Ok(row) if row.type_id == PASSWORD_TYPE)
-        {
-            return Err(StoreError::InvalidOperation {
-                store: name,
-                operation: "declare".into(),
-                reason: "change a wrapped Type through the unlocked PasswordStore".into(),
-            }
-            .into());
-        }
         // The whole config, not a patch over the previous Type's config.
         let complete = crate::crdt::Doc::atomic().merge(&config)?;
         Self::stage_declaration(txn, name, complete).await

@@ -152,6 +152,7 @@ pub use registry::RegistryEntry;
 pub use registry::SubtreeSettings;
 
 mod password_store;
+pub(crate) use password_store::PASSWORD_TYPE;
 pub use password_store::{
     DEFAULT_ARGON2_M_COST, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, EncryptedFragment,
     EncryptionInfo, PasswordStore, PasswordStoreConfig,
