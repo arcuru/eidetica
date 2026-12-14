@@ -50,7 +50,7 @@ fn request<T: StructuredType>(
         db.root_id(),
         store,
         tx.encrypted_projection_descriptor(store, S::<T>::state_model().descriptor()),
-        boundary.cache_key_bytes(),
+        boundary.store_cache_key_bytes(),
         CacheScope::Shared,
     )
 }
@@ -98,12 +98,117 @@ async fn structured_replaced_staging_loses_its_encoder() {
 }
 
 #[tokio::test]
+async fn structured_commit_freezes_before_the_first_await() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Path {
+        Ordinary,
+        Mixed,
+        Wrapped,
+    }
+    for path in [Path::Ordinary, Path::Mixed, Path::Wrapped] {
+        let (_instance, db) = database().await;
+        let tx = db.new_transaction().await.unwrap();
+        let ordinary = tx
+            .get_store::<crate::store::DocStore>("ordinary")
+            .await
+            .unwrap();
+        ordinary.set("key", "original").await.unwrap();
+        let mixed = if path == Path::Mixed {
+            let existing = tx.get_store::<S>("existing").await.unwrap();
+            existing.apply(Lww::Set(1)).await.unwrap();
+            Some(existing)
+        } else {
+            None
+        };
+        let mut secret = if path == Path::Wrapped {
+            let mut secret = tx.get_store::<PasswordStore<S>>("secret").await.unwrap();
+            secret.initialize("password", Doc::new()).await.unwrap();
+            secret
+                .inner()
+                .await
+                .unwrap()
+                .apply(Lww::Set(1))
+                .await
+                .unwrap();
+            Some(secret)
+        } else {
+            None
+        };
+        let writer = tx.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *tx.snapshot_pause.lock().unwrap() = Some((entered_tx, resume_rx));
+        let commit = tokio::spawn(async move { tx.commit().await });
+        entered_rx.await.unwrap();
+        let late = async {
+            writer
+                .get_store::<S>("subject")
+                .await?
+                .apply(Lww::Set(7))
+                .await?;
+            S::<B>::declare(&writer, "subject", Doc::new()).await
+        }
+        .await;
+        assert!(late.is_err());
+        assert!(ordinary.set("key", "late").await.is_err());
+        if let Some(existing) = mixed {
+            assert!(existing.apply(Lww::Set(2)).await.is_err());
+            assert!(
+                S::<B>::declare(&writer, "existing", Doc::new())
+                    .await
+                    .is_err()
+            );
+        }
+        if let Some(secret) = secret.take() {
+            assert!(secret.declare_inner::<S<B>>(Doc::new()).await.is_err());
+        }
+        resume_tx.send(()).unwrap();
+        let id = commit.await.unwrap().unwrap();
+        let entry = db.get_entry(&id).await.unwrap();
+        assert!(entry.data("subject").is_err());
+        assert_eq!(entry.data("existing").is_ok(), path == Path::Mixed);
+        assert_eq!(entry.data("secret").is_ok(), path == Path::Wrapped);
+        assert_eq!(
+            Doc::decode(entry.data("ordinary").unwrap())
+                .unwrap()
+                .get("key")
+                .unwrap()
+                .as_text(),
+            Some("original")
+        );
+        if path == Path::Mixed {
+            let check = db.new_transaction().await.unwrap();
+            assert_eq!(
+                check
+                    .inspect_contribution("existing", &id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .type_id,
+                A::TYPE_ID
+            );
+            assert_eq!(
+                check
+                    .get_store::<S>("existing")
+                    .await
+                    .unwrap()
+                    .read()
+                    .await
+                    .unwrap()
+                    .into_value(),
+                Lww::Set(1)
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn structured_clones_cannot_change_a_transaction_that_is_committing() {
     let (_instance, db) = database().await;
     let mut tx = db.new_transaction().await.unwrap();
     let s = tx.get_store::<S>("subject").await.unwrap();
     s.apply(Lww::Set(1)).await.unwrap();
-    assert!(tx.freeze_structured().unwrap());
+    assert!(tx.freeze_staging().unwrap());
     assert!(s.apply(Lww::Set(2)).await.is_err());
     assert!(
         S::<B>::declare(s.transaction(), "subject", Doc::new())
@@ -150,6 +255,8 @@ async fn structured_warm_cache_cannot_replace_verified_history() {
         );
     };
     unavailable(store.read().await.err().unwrap());
+    unavailable(S::<A>::open(&captured, "subject").await.err().unwrap());
+    unavailable(captured.get_store::<S>("absent").await.err().unwrap());
     // Incomplete proof is not reported as a Store that never had a Type.
     unavailable(
         captured

@@ -11,7 +11,7 @@ use crate::{
     Entry, Error, Result, Snapshot,
     backend::{CacheScope, VerificationStatus},
     constants::INDEX,
-    crdt::{CRDT, Codec, Doc, doc::Value},
+    crdt::{CRDT, Codec, Doc},
     entry::{EntryBuilder, ID},
     store::{
         Store, StoreError, StructuredStore,
@@ -228,6 +228,7 @@ struct Registrations<'a> {
 struct Registration {
     type_id: String,
     declared_by: Vec<usize>,
+    configured_by: Vec<usize>,
     configs: Vec<ConfigState>,
 }
 
@@ -361,6 +362,7 @@ impl<'a> Registrations<'a> {
                 .ok_or_else(|| unresolved(store, "no Type was declared"))?
                 .clone(),
             declared_by: frontier.types.iter().copied().collect(),
+            configured_by: frontier.configs.iter().copied().collect(),
             configs: self.config_states(&frontier.configs),
         })
     }
@@ -398,13 +400,10 @@ pub(crate) struct StructuredHistory<T: StructuredType> {
 impl Transaction {
     /// Detach staged state from cloned handles, so nothing can change between the
     /// final Type check and signing.
-    pub(super) fn freeze_structured(&mut self) -> Result<bool> {
+    pub(super) fn freeze_staging(&mut self) -> Result<bool> {
         let (builder, literals, staged, config_writers, encryptors, record_deltas) = {
             let mut builder = self.entry_builder.lock().unwrap();
             let literals = self.literal_registrations.lock().unwrap();
-            if literals.is_empty() {
-                return Ok(false); // Preserve the legacy transaction path.
-            }
             let builder = builder
                 .take()
                 .ok_or(TransactionError::TransactionAlreadyCommitted)?;
@@ -417,13 +416,16 @@ impl Transaction {
                 self.logical_record_mutations.lock().unwrap().clone(),
             )
         };
+        // Even an ordinary transaction could otherwise acquire its first
+        // structured write through a clone during the first await.
+        let structured = !literals.is_empty();
         self.entry_builder = Arc::new(Mutex::new(Some(builder)));
         self.literal_registrations = Arc::new(Mutex::new(literals));
         self.structured_staging = Arc::new(Mutex::new(staged));
         self.structured_config_writers = Arc::new(Mutex::new(config_writers));
         self.encryptors = Arc::new(Mutex::new(encryptors));
         self.logical_record_mutations = Arc::new(Mutex::new(record_deltas));
-        Ok(true)
+        Ok(structured)
     }
 
     pub(crate) fn mark_literal_registration(&self, name: &str) -> Result<()> {
@@ -435,21 +437,6 @@ impl Transaction {
             .lock()
             .unwrap()
             .insert(name.into());
-        Ok(())
-    }
-
-    /// A config edit is valid only under the Type whose handle made it.
-    pub(crate) fn stage_config_writer(&self, name: &str, type_id: &'static str) -> Result<()> {
-        let builder = self.entry_builder.lock().unwrap();
-        if builder.is_none() {
-            return Err(TransactionError::TransactionAlreadyCommitted.into());
-        }
-        self.structured_config_writers
-            .lock()
-            .unwrap()
-            .entry(name.into())
-            .or_default()
-            .insert(type_id);
         Ok(())
     }
 
@@ -522,27 +509,30 @@ impl Transaction {
     pub(crate) async fn stage_registry_patch(
         &self,
         index: &str,
-        store: &str,
         patch: Doc,
+        writer: Option<(&str, &'static str)>,
     ) -> Result<()> {
         self.init_subtree_parents(index).await?;
-        self.mark_literal_registration(store)?;
         let mut guard = self.entry_builder.lock().unwrap();
         let builder = guard
             .as_mut()
             .ok_or(TransactionError::TransactionAlreadyCommitted)?;
-        let mut rows = builder
+        let rows = builder
             .data(index)
             .ok()
             .map(|bytes| Doc::decode(bytes))
             .transpose()?
             .unwrap_or_default();
-        let row = match rows.get_literal(store) {
-            Some(Value::Doc(row)) => row.merge(&patch)?,
-            _ => patch,
-        };
-        rows.set_literal(store, Value::Doc(row));
-        builder.set_subtree_data_mut(index.to_string(), rows.encode()?);
+        builder.set_subtree_data_mut(index.to_string(), rows.merge(&patch)?.encode()?);
+        // Publish the edit and its writer under the same lock as freeze_staging.
+        if let Some((store, type_id)) = writer {
+            self.structured_config_writers
+                .lock()
+                .unwrap()
+                .entry(store.into())
+                .or_default()
+                .insert(type_id);
+        }
         Ok(())
     }
 
@@ -682,9 +672,15 @@ impl Transaction {
                 return Ok(None);
             };
             let (type_id, _) = self.interpret(store, &registration)?;
+            // PasswordStore replaces its encrypted config atomically. The
+            // public wrapper's Type may have been registered much earlier.
             Ok(Some(ContributionType {
                 type_id,
-                ..history.contribution(registration)
+                declared_by: registration
+                    .configured_by
+                    .into_iter()
+                    .map(|n| history.entries[n].id())
+                    .collect(),
             }))
         }
         .await
@@ -703,6 +699,26 @@ impl Transaction {
         }
         let registration = Registrations::new(&history).at(n)?;
         Ok(Some((history, registration)))
+    }
+
+    /// Only a complete cut without a declaration can authorize creation.
+    /// A tombstone is history too: require an explicit fresh declaration.
+    pub(super) async fn structured_registration(&self, store: &str) -> Result<Option<String>> {
+        let (parents, index) = {
+            let guard = self.entry_builder.lock().unwrap();
+            let builder = guard
+                .as_ref()
+                .ok_or(TransactionError::TransactionAlreadyCommitted)?;
+            (builder.parents()?, builder.data(INDEX).ok().cloned())
+        };
+        let history = MainHistory::load(self, store, &parents).await?;
+        let positions = history.positions(&parents)?;
+        let mut registrations = Registrations::new(&history);
+        let frontier = registrations.step(&positions, history.entries.len(), index.as_deref());
+        if frontier.types.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(registrations.resolve(&frontier)?.type_id))
     }
 
     /// Refuse to copy the displayed registry row over concurrent declarations
@@ -829,7 +845,7 @@ impl Transaction {
                 store,
                 StructuredStore::<T>::state_model().descriptor(),
             ),
-            boundary.cache_key_bytes(),
+            boundary.store_cache_key_bytes(),
             CacheScope::Shared,
         );
         if let Some(bytes) = state::load_cached(self.db.ops(), &request).await? {

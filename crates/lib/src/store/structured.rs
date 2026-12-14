@@ -66,7 +66,7 @@ impl<T: StructuredType> Store for StructuredStore<T> {
         StoreStateModel::opaque("eidetica/structured-opaque", 3)
     }
 
-    fn uses_literal_registration() -> bool {
+    fn uses_structured_history() -> bool {
         true
     }
 
@@ -87,9 +87,8 @@ impl<T: StructuredType> Store for StructuredStore<T> {
         self.transaction
             .get_index()
             .await?
-            .set_literal_config(&self.name, config)
-            .await?;
-        self.transaction.stage_config_writer(&self.name, T::TYPE_ID)
+            .set_literal_config(&self.name, config, Some(T::TYPE_ID))
+            .await
     }
 
     async fn load(txn: &Transaction, name: String) -> Result<Self> {

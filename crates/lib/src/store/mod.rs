@@ -182,11 +182,16 @@ pub trait Store: Sized + Registered + Send + Sync {
     /// This is the type stored within each individual Entry.
     type Data: CRDT + Codec + Default + 'static;
 
-    /// Whether the `_index` row is the literal Store name and is edited by
-    /// patches that do not redeclare its Type.
+    /// Opt into historical Type checks on ordinary open. Structured Stores
+    /// also use literal keys, but key syntax alone never grants this policy.
+    #[doc(hidden)]
+    fn uses_structured_history() -> bool {
+        false
+    }
+
     #[doc(hidden)]
     fn uses_literal_registration() -> bool {
-        false
+        Self::uses_structured_history()
     }
 
     /// Representation of this store's cached current state.
@@ -312,7 +317,7 @@ pub trait Store: Sized + Registered + Send + Sync {
     async fn set_config(&self, config: Doc) -> Result<()> {
         let index = self.transaction().get_index().await?;
         if Self::uses_literal_registration() {
-            index.set_literal_config(self.name(), config).await
+            index.set_literal_config(self.name(), config, None).await
         } else {
             index.set_entry(self.name(), Self::type_id(), config).await
         }

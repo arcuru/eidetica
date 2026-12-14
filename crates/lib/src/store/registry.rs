@@ -160,6 +160,14 @@ impl Registry {
         self.entry(name.as_ref(), false).await
     }
 
+    fn is_entry_not_found(&self, error: &crate::Error) -> bool {
+        matches!(
+            error,
+            crate::Error::Store(e)
+                if matches!(e.as_ref(), StoreError::KeyNotFound { store, .. } if store == self.inner.name())
+        )
+    }
+
     pub(crate) async fn check_registration_alias(&self, name: &str, literal: bool) -> Result<()> {
         if name.contains('.') {
             match self.entry(name, !literal).await {
@@ -172,19 +180,52 @@ impl Registry {
                     }
                     .into());
                 }
-                Err(crate::Error::Store(e)) if matches!(e.as_ref(), StoreError::KeyNotFound { store, .. } if store == self.inner.name()) =>
-                    {}
+                Err(e) if self.is_entry_not_found(&e) => {}
                 Err(e) => return Err(e),
             }
         }
         Ok(())
     }
 
+    /// Resolve a registration by either literal key or legacy dotted path.
+    ///
+    /// Returns `(is_literal, entry)`. For dotted names, refuses when both forms
+    /// exist so settings updates never silently choose one.
+    async fn resolve_entry(&self, name: &str) -> Result<(bool, RegistryEntry)> {
+        if !name.contains('.') {
+            return self.entry(name, true).await.map(|entry| (true, entry));
+        }
+
+        let literal = self.entry(name, true).await;
+        let legacy = self.entry(name, false).await;
+
+        match (literal, legacy) {
+            (Ok(_), Ok(_)) => Err(StoreError::InvalidOperation {
+                store: name.into(),
+                operation: "settings".into(),
+                reason: "both literal and path registrations occupy this Store name".into(),
+            }
+            .into()),
+            (Ok(entry), Err(e)) if self.is_entry_not_found(&e) => Ok((true, entry)),
+            (Err(e), Ok(entry)) if self.is_entry_not_found(&e) => Ok((false, entry)),
+            (Err(e), Err(legacy_err)) if self.is_entry_not_found(&e) => Err(legacy_err),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
     pub(crate) async fn entry(&self, name: &str, literal: bool) -> Result<RegistryEntry> {
         let value = if literal {
             self.inner.get_literal(name).await?
         } else {
-            self.inner.get(name).await?
+            // Merge staged partial patches (such as settings-only updates) with history.
+            self.inner
+                .try_get(name)
+                .await?
+                .ok_or_else(|| StoreError::KeyNotFound {
+                    store: self.inner.name().to_string(),
+                    key: name.to_string(),
+                })?
         };
 
         // The value should be a Doc (nested map) with "type" and "config" keys
@@ -317,20 +358,49 @@ impl Registry {
         let mut row = Doc::new();
         row.set("type", doc::Value::Text(type_id.to_string()));
         row.set("config", doc::Value::Doc(config));
+        self.patch_literal(name, row, None).await
+    }
+
+    async fn patch_literal(
+        &self,
+        name: &str,
+        row: Doc,
+        writer: Option<&'static str>,
+    ) -> Result<()> {
+        let mut patch = Doc::new();
+        patch.set_literal(name, doc::Value::Doc(row));
         self.inner
             .transaction()
-            .stage_registry_patch(self.inner.name(), name, row)
+            .stage_registry_patch(self.inner.name(), patch, writer.map(|id| (name, id)))
             .await
     }
 
-    pub(crate) async fn set_literal_config(&self, name: &str, config: Doc) -> Result<()> {
+    pub(crate) async fn set_literal_config(
+        &self,
+        name: &str,
+        config: Doc,
+        writer: Option<&'static str>,
+    ) -> Result<()> {
         self.entry(name, true).await?;
         let mut row = Doc::new();
         row.set("config", doc::Value::Doc(config));
-        self.inner
-            .transaction()
-            .stage_registry_patch(self.inner.name(), name, row)
-            .await
+        self.patch_literal(name, row, writer).await
+    }
+
+    fn settings_row(&self, settings: SubtreeSettings) -> Result<Doc> {
+        let mut settings_doc = Doc::atomic();
+        if let Some(strategy) = settings.height_strategy {
+            // Serialize the strategy as a JSON string for storage
+            let strategy_json =
+                serde_json::to_string(&strategy).map_err(|e| StoreError::SerializationFailed {
+                    store: self.inner.name().to_string(),
+                    reason: format!("Failed to serialize height_strategy: {e}"),
+                })?;
+            settings_doc.set("height_strategy", doc::Value::Text(strategy_json));
+        }
+        let mut row = Doc::new();
+        row.set("settings", doc::Value::Doc(settings_doc));
+        Ok(row)
     }
 
     pub(crate) async fn set_literal_settings(
@@ -339,19 +409,8 @@ impl Registry {
         settings: SubtreeSettings,
     ) -> Result<()> {
         self.entry(name, true).await?;
-        let mut row = Doc::new();
-        let mut settings_doc = Doc::atomic();
-        if let Some(strategy) = settings.height_strategy {
-            settings_doc.set(
-                "height_strategy",
-                doc::Value::Text(serde_json::to_string(&strategy)?),
-            );
-        }
-        row.set("settings", doc::Value::Doc(settings_doc));
-        self.inner
-            .transaction()
-            .stage_registry_patch(self.inner.name(), name, row)
-            .await
+        let row = self.settings_row(settings)?;
+        self.patch_literal(name, row, None).await
     }
 
     /// List all registered entries
@@ -381,17 +440,18 @@ impl Registry {
     /// # Returns
     /// The subtree settings (default if not found or not registered)
     pub async fn get_subtree_settings(&self, name: impl AsRef<str>) -> Result<SubtreeSettings> {
-        match self.get_entry(name).await {
-            Ok(entry) => Ok(entry.settings),
-            Err(e) if e.is_not_found() => Ok(SubtreeSettings::default()),
+        match self.resolve_entry(name.as_ref()).await {
+            Ok((_, entry)) => Ok(entry.settings),
+            Err(e) if self.is_entry_not_found(&e) => Ok(SubtreeSettings::default()),
             Err(e) => Err(e),
         }
     }
 
     /// Update the settings for a registered subtree.
     ///
-    /// The subtree must already be registered (via `set_entry`). This method
-    /// only updates the settings portion, preserving the type_id and config.
+    /// The subtree must already be registered. This method stages only a
+    /// `settings` Doc patch without copying `type` or `config`, supporting both
+    /// literal and legacy path names.
     ///
     /// # Arguments
     /// * `name` - The name of the subtree
@@ -399,8 +459,8 @@ impl Registry {
     ///
     /// # Returns
     /// Result indicating success or failure. Returns an error if the subtree
-    /// is not registered, or if concurrent registrations disagree: writing the
-    /// displayed row would silently choose one of them.
+    /// is not registered, if both literal and path registrations occupy a dotted
+    /// name, or if concurrent registrations disagree.
     pub async fn set_subtree_settings(
         &self,
         name: impl AsRef<str>,
@@ -412,33 +472,18 @@ impl Registry {
             Box::pin(self.inner.transaction().check_registry_copy(name)).await?;
         }
 
-        // Get existing entry to preserve type_id and config
-        let entry = self.get_entry(name).await?;
-
-        // Create the nested structure with updated settings
-        let mut metadata_doc = Doc::new();
-        metadata_doc.set("type", doc::Value::Text(entry.type_id));
-        metadata_doc.set("config", doc::Value::Doc(entry.config));
-
-        // Only add settings if non-default
-        if !settings.is_default() {
-            let mut settings_doc = Doc::new();
-            if let Some(strategy) = settings.height_strategy {
-                // Serialize the strategy as a JSON string for storage
-                let strategy_json = serde_json::to_string(&strategy).map_err(|e| {
-                    StoreError::SerializationFailed {
-                        store: self.inner.name().to_string(),
-                        reason: format!("Failed to serialize height_strategy: {e}"),
-                    }
-                })?;
-                settings_doc.set("height_strategy", doc::Value::Text(strategy_json));
-            }
-            metadata_doc.set("settings", doc::Value::Doc(settings_doc));
+        let (literal, _) = self.resolve_entry(name).await?;
+        let row = self.settings_row(settings)?;
+        let mut patch = Doc::new();
+        if literal {
+            patch.set_literal(name, doc::Value::Doc(row));
+        } else {
+            patch.set(name, doc::Value::Doc(row));
         }
 
-        // Set the updated metadata
-        self.inner.set(name, doc::Value::Doc(metadata_doc)).await?;
-
-        Ok(())
+        self.inner
+            .transaction()
+            .stage_registry_patch(self.inner.name(), patch, None)
+            .await
     }
 }

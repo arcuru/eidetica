@@ -587,10 +587,69 @@ async fn test_structured_removal_replacement_and_malformed_rows_do_not_resurrect
                 .unwrap(),
             reason,
         );
-        // A removal racing a declaration is ambiguous in either order.
-        let kept = declare::<B>(&db, "subject", &[&origin]).await;
-        for join in [[&gone, &kept], [&kept, &gone]] {
-            assert!(write::<B>(&db, "subject", &join, "x").await.is_err());
+        // Pure removal/replacement/malformed row is not true absence: ordinary
+        // open refuses without staging `_index`, while explicit `declare` starts fresh.
+        let tx = tx_at(&db, &[&gone]).await;
+        assert_unresolved(S::<B>::open(&tx, "subject").await.err().unwrap(), reason);
+        assert_unresolved(tx.get_store::<S<B>>("subject").await.err().unwrap(), reason);
+        let noop = tx.commit().await.unwrap();
+        assert!(db.get_entry(&noop).await.unwrap().data("_index").is_err());
+
+        // A removal racing a declaration is ambiguous regardless of which
+        // displayed row wins LWW height tie-breaking.
+        let kept_low = declare::<B>(&db, "subject", &[&origin]).await;
+        let right = declare::<C>(&db, "subject", &[&origin]).await;
+        let right_entry = db.get_entry(&right).await.unwrap();
+        let gone_high = signed_entry(
+            &fixture,
+            &db,
+            &[&right_entry],
+            &[&right_entry],
+            None,
+            Some(index),
+        );
+        let gone_high = receive(&fixture, &db, gone_high).await;
+
+        let step = declare::<C>(&db, "subject", &[&origin]).await;
+        let kept_high = declare::<B>(&db, "subject", &[&step]).await;
+
+        for (gone_id, kept_id, kept_wins_displayed) in
+            [(&gone_high, &kept_low, false), (&gone, &kept_high, true)]
+        {
+            for join in [[gone_id, kept_id], [kept_id, gone_id]] {
+                let tx = tx_at(&db, &join).await;
+                let displayed = tx.get_index().await.unwrap().get_entry("subject").await;
+                if kept_wins_displayed {
+                    assert_eq!(displayed.unwrap().type_id, B::TYPE_ID);
+                } else {
+                    assert!(displayed.is_err());
+                }
+                assert!(write::<B>(&db, "subject", &join, "x").await.is_err());
+                assert_unresolved(S::<B>::open(&tx, "subject").await.err().unwrap(), reason);
+                assert_unresolved(tx.get_store::<S<B>>("subject").await.err().unwrap(), reason);
+                // Refusal must leave no staged `_index` registration behind.
+                let untouched = tx.commit().await.unwrap();
+                assert!(
+                    db.get_entry(&untouched)
+                        .await
+                        .unwrap()
+                        .data("_index")
+                        .is_err()
+                );
+
+                // Explicit declaration settles the conflict for this Entry onward.
+                let tx = tx_at(&db, &join).await;
+                let resolved = S::<B>::declare(&tx, "subject", Doc::new()).await.unwrap();
+                resolved.apply(events("resolved")).await.unwrap();
+                let id = tx.commit().await.unwrap();
+                assert_eq!(
+                    type_at(&db, "subject", &[&id], &id)
+                        .await
+                        .unwrap()
+                        .declared_by,
+                    vec![id]
+                );
+            }
         }
         // An explicit descendant declaration is a fresh start.
         let fresh = declare::<B>(&db, "subject", &[&gone]).await;
@@ -908,6 +967,460 @@ async fn test_structured_config_belongs_to_the_type() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn test_structured_offline_settings_are_not_declarations() {
+    use eidetica::{HeightStrategy, store::SubtreeSettings};
+
+    let wanted = SubtreeSettings {
+        height_strategy: Some(HeightStrategy::Incremental),
+    };
+
+    // Offline Registry::set_subtree_settings writes only a settings patch for both
+    // single-segment and dotted literal Store names: no type/config copy, no false
+    // Type conflict on join, and settings/type/config preservation across updates.
+    for name in ["subject", "team.notes"] {
+        let (_fixture, db) = setup_tree().await;
+        let mut cfg_a = Doc::new();
+        cfg_a.set("mode", "v1");
+        let tx = tx_at(&db, &[db.root_id()]).await;
+        S::<A>::declare(&tx, name, cfg_a).await.unwrap();
+        let a = tx.commit().await.unwrap();
+
+        let mut cfg_b = Doc::new();
+        cfg_b.set("mode", "v2");
+        let tx = tx_at(&db, &[&a]).await;
+        S::<B>::declare(&tx, name, cfg_b).await.unwrap();
+        let b = tx.commit().await.unwrap();
+
+        let tx = tx_at(&db, &[&a]).await;
+        let index = tx.get_index().await.unwrap();
+        index
+            .set_subtree_settings(name, wanted.clone())
+            .await
+            .unwrap();
+        assert_eq!(index.get_subtree_settings(name).await.unwrap(), wanted);
+        let settings = tx.commit().await.unwrap();
+
+        let settings_entry = db.get_entry(&settings).await.unwrap();
+        let index_delta = Doc::decode(settings_entry.data("_index").unwrap()).unwrap();
+        let Some(Value::Doc(row)) = index_delta.get_literal(name) else {
+            panic!("expected literal row patch for {name}, got {index_delta}");
+        };
+        assert!(!row.is_atomic());
+        assert!(row.get_literal("type").is_none(), "copied type: {row}");
+        assert!(row.get_literal("config").is_none(), "copied config: {row}");
+        assert!(row.get_literal("settings").is_some());
+        if name.contains('.') {
+            assert!(
+                index_delta.get_literal("team").is_none(),
+                "literal dotted Store created nested path: {index_delta}"
+            );
+        }
+
+        let tx = tx_at(&db, &[&settings, &b]).await;
+        assert_eq!(
+            tx.get_index()
+                .await
+                .unwrap()
+                .get_subtree_settings(name)
+                .await
+                .unwrap(),
+            wanted
+        );
+        let store = tx.get_store::<S<B>>(name).await.unwrap();
+        assert_eq!(
+            store.get_height_strategy().await.unwrap(),
+            Some(HeightStrategy::Incremental)
+        );
+        assert_eq!(
+            store.get_config().await.unwrap().get_as::<&str>("mode"),
+            Some("v2")
+        );
+        store.apply(events("B")).await.unwrap();
+        let written = tx
+            .commit()
+            .await
+            .expect("settings-only edit must not create a Type conflict");
+
+        let found = type_at(&db, name, &[&written], &written).await.unwrap();
+        assert_eq!(
+            (found.type_id.as_str(), found.declared_by),
+            (B::TYPE_ID, vec![b.clone()])
+        );
+        assert_eq!(
+            read_at::<B>(&db, name, &[&written])
+                .await
+                .unwrap()
+                .into_value(),
+            events("B")
+        );
+
+        // Resetting settings to default clears the override durably without
+        // copying type/config or creating a new Type declaration.
+        let tx = tx_at(&db, &[&written]).await;
+        let index = tx.get_index().await.unwrap();
+        index
+            .set_subtree_settings(name, SubtreeSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            index.get_subtree_settings(name).await.unwrap(),
+            SubtreeSettings::default()
+        );
+        let cleared = tx.commit().await.unwrap();
+        let cleared_delta = Doc::decode(
+            db.get_entry(&cleared)
+                .await
+                .unwrap()
+                .data("_index")
+                .unwrap(),
+        )
+        .unwrap();
+        let Some(Value::Doc(cleared_row)) = cleared_delta.get_literal(name) else {
+            panic!("expected literal settings clear patch for {name}, got {cleared_delta}");
+        };
+        assert!(!cleared_row.is_atomic());
+        assert!(cleared_row.get_literal("type").is_none());
+        assert!(cleared_row.get_literal("config").is_none());
+        assert!(cleared_row.get_literal("settings").is_some());
+
+        let tx = tx_at(&db, &[&cleared]).await;
+        assert_eq!(
+            tx.get_index()
+                .await
+                .unwrap()
+                .get_subtree_settings(name)
+                .await
+                .unwrap(),
+            SubtreeSettings::default()
+        );
+        let store = tx.get_store::<S<B>>(name).await.unwrap();
+        assert_eq!(store.get_height_strategy().await.unwrap(), None);
+        assert_eq!(
+            store.get_config().await.unwrap().get_as::<&str>("mode"),
+            Some("v2")
+        );
+        let after_clear = write::<B>(&db, name, &[&cleared], "after-clear")
+            .await
+            .unwrap();
+        assert_eq!(
+            type_at(&db, name, &[&after_clear], &after_clear)
+                .await
+                .unwrap()
+                .declared_by,
+            vec![b]
+        );
+
+        // Settings edits never resolve a Type conflict, whether attempted at
+        // the conflict cut or authored on one branch before the join.
+        let (_fixture, conflict_db) = setup_tree().await;
+        let origin = declare::<A>(&conflict_db, name, &[conflict_db.root_id()]).await;
+        let left = declare::<B>(&conflict_db, name, &[&origin]).await;
+        let right = declare::<C>(&conflict_db, name, &[&origin]).await;
+
+        let tx = tx_at(&conflict_db, &[&left, &right]).await;
+        assert_unresolved(
+            tx.get_index()
+                .await
+                .unwrap()
+                .set_subtree_settings(name, wanted.clone())
+                .await
+                .unwrap_err(),
+            "concurrent declarations disagree",
+        );
+        let untouched = tx.commit().await.unwrap();
+        assert!(
+            conflict_db
+                .get_entry(&untouched)
+                .await
+                .unwrap()
+                .data("_index")
+                .is_err()
+        );
+
+        let tx = tx_at(&conflict_db, &[&left]).await;
+        tx.get_index()
+            .await
+            .unwrap()
+            .set_subtree_settings(name, wanted.clone())
+            .await
+            .unwrap();
+        let left_settings = tx.commit().await.unwrap();
+        for join in [[&left_settings, &right], [&right, &left_settings]] {
+            assert_unresolved(
+                write::<B>(&conflict_db, name, &join, "b")
+                    .await
+                    .unwrap_err(),
+                "concurrent declarations disagree",
+            );
+            assert_unresolved(
+                write::<C>(&conflict_db, name, &join, "c")
+                    .await
+                    .unwrap_err(),
+                "concurrent declarations disagree",
+            );
+            let tx = tx_at(&conflict_db, &join).await;
+            assert_unresolved(
+                tx.get_index()
+                    .await
+                    .unwrap()
+                    .set_subtree_settings(name, SubtreeSettings::default())
+                    .await
+                    .unwrap_err(),
+                "concurrent declarations disagree",
+            );
+        }
+        let tx = tx_at(&conflict_db, &[&left_settings, &right]).await;
+        let settled = S::<B>::declare(&tx, name, Doc::new()).await.unwrap();
+        settled.apply(events("settled")).await.unwrap();
+        let settled_id = tx.commit().await.unwrap();
+        let tx = tx_at(&conflict_db, &[&settled_id]).await;
+        assert_eq!(
+            tx.get_index()
+                .await
+                .unwrap()
+                .get_subtree_settings(name)
+                .await
+                .unwrap(),
+            wanted
+        );
+    }
+
+    // Offline settings edits must not copy config and cause a config conflict.
+    let (_fixture, db) = setup_tree().await;
+    let mut mode_x = Doc::new();
+    mode_x.set("mode", "x");
+    let mut mode_y = Doc::new();
+    mode_y.set("mode", "y");
+    let tx = tx_at(&db, &[db.root_id()]).await;
+    S::<Tuned>::declare(&tx, "subject", mode_x).await.unwrap();
+    let origin = tx.commit().await.unwrap();
+
+    let tx = tx_at(&db, &[&origin]).await;
+    tx.get_store::<S<Tuned>>("subject")
+        .await
+        .unwrap()
+        .set_config(mode_y)
+        .await
+        .unwrap();
+    let reconfigured = tx.commit().await.unwrap();
+
+    let tx = tx_at(&db, &[&origin]).await;
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_subtree_settings("subject", wanted)
+        .await
+        .unwrap();
+    let settings = tx.commit().await.unwrap();
+
+    let written = write::<Tuned>(&db, "subject", &[&settings, &reconfigured], "y-value")
+        .await
+        .expect("settings-only edit must not create a config conflict");
+    assert_eq!(
+        read_at::<Tuned>(&db, "subject", &[&written])
+            .await
+            .unwrap()
+            .into_value(),
+        events("y-value")
+    );
+    let tx = tx_at(&db, &[&written]).await;
+    let store = tx.get_store::<S<Tuned>>("subject").await.unwrap();
+    assert_eq!(
+        store.get_config().await.unwrap().get_as::<&str>("mode"),
+        Some("y")
+    );
+    assert_eq!(
+        store.get_height_strategy().await.unwrap(),
+        Some(HeightStrategy::Incremental)
+    );
+}
+
+#[tokio::test]
+async fn test_registry_set_subtree_settings_legacy_paths_and_boundaries() {
+    use eidetica::{HeightStrategy, Registered, store::SubtreeSettings};
+
+    let wanted = SubtreeSettings {
+        height_strategy: Some(HeightStrategy::Incremental),
+    };
+
+    // Legacy dotted path names patch only settings at the nested path without
+    // copying type/config, disturbing sibling entries, or creating a literal key.
+    let (_fixture, db) = setup_tree().await;
+    let mut cfg_v1 = Doc::new();
+    cfg_v1.set("k", "v1");
+    let tx = db.new_transaction().await.unwrap();
+    let index = tx.get_index().await.unwrap();
+    index
+        .set_entry("legacy.notes", DocStore::type_id(), cfg_v1.clone())
+        .await
+        .unwrap();
+    index
+        .set_entry("legacy.other", DocStore::type_id(), Doc::new())
+        .await
+        .unwrap();
+    let origin = tx.commit().await.unwrap();
+
+    let tx = tx_at(&db, &[&origin]).await;
+    let index = tx.get_index().await.unwrap();
+    index
+        .set_subtree_settings("legacy.notes", wanted.clone())
+        .await
+        .unwrap();
+    let staged = index.get_entry("legacy.notes").await.unwrap();
+    assert_eq!(staged.type_id, DocStore::type_id());
+    assert_eq!(staged.config, cfg_v1);
+    assert_eq!(staged.settings, wanted);
+    assert_eq!(
+        index.get_subtree_settings("legacy.notes").await.unwrap(),
+        wanted
+    );
+    let settings_id = tx.commit().await.unwrap();
+
+    let delta = Doc::decode(
+        db.get_entry(&settings_id)
+            .await
+            .unwrap()
+            .data("_index")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        delta.get_literal("legacy.notes").is_none(),
+        "legacy path must not create a literal key: {delta}"
+    );
+    assert!(delta.get("legacy.other").is_none());
+    let Some(Value::Doc(row)) = delta.get("legacy.notes") else {
+        panic!("expected nested settings patch for legacy.notes, got {delta}");
+    };
+    assert!(!row.is_atomic());
+    assert!(row.get_literal("type").is_none(), "copied type: {row}");
+    assert!(row.get_literal("config").is_none(), "copied config: {row}");
+    assert!(row.get_literal("settings").is_some());
+
+    // Offline legacy settings patch does not clobber a concurrent type/config update.
+    let mut cfg_v2 = Doc::new();
+    cfg_v2.set("k", "v2");
+    let tx = tx_at(&db, &[&origin]).await;
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_entry("legacy.notes", "custom:v2", cfg_v2.clone())
+        .await
+        .unwrap();
+    let upgraded = tx.commit().await.unwrap();
+
+    let tx = tx_at(&db, &[&settings_id, &upgraded]).await;
+    let index = tx.get_index().await.unwrap();
+    let merged = index.get_entry("legacy.notes").await.unwrap();
+    assert_eq!(merged.type_id, "custom:v2");
+    assert_eq!(merged.config, cfg_v2);
+    assert_eq!(merged.settings, wanted);
+    assert_eq!(
+        index.get_subtree_settings("legacy.notes").await.unwrap(),
+        wanted
+    );
+    assert_eq!(
+        index.get_entry("legacy.other").await.unwrap().type_id,
+        DocStore::type_id()
+    );
+
+    // Clearing settings resets the override durably on legacy paths too.
+    index
+        .set_subtree_settings("legacy.notes", SubtreeSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        index.get_subtree_settings("legacy.notes").await.unwrap(),
+        SubtreeSettings::default()
+    );
+    let cleared = tx.commit().await.unwrap();
+    let tx = tx_at(&db, &[&cleared]).await;
+    let after_clear = tx
+        .get_index()
+        .await
+        .unwrap()
+        .get_entry("legacy.notes")
+        .await
+        .unwrap();
+    assert_eq!(after_clear.type_id, "custom:v2");
+    assert_eq!(after_clear.config, cfg_v2);
+    assert_eq!(after_clear.settings, SubtreeSettings::default());
+
+    // Same-transaction registration followed by set_subtree_settings preserves
+    // the staged type/config alongside the settings patch.
+    for name in ["fresh", "ns.path"] {
+        let mut cfg = Doc::new();
+        cfg.set("k", "v");
+        let tx = db.new_transaction().await.unwrap();
+        let index = tx.get_index().await.unwrap();
+        index
+            .set_entry(name, DocStore::type_id(), cfg.clone())
+            .await
+            .unwrap();
+        index
+            .set_subtree_settings(name, wanted.clone())
+            .await
+            .unwrap();
+        let staged = index.get_entry(name).await.unwrap();
+        assert_eq!(staged.type_id, DocStore::type_id());
+        assert_eq!(staged.config, cfg);
+        assert_eq!(staged.settings, wanted);
+        let id = tx.commit().await.unwrap();
+
+        let tx = tx_at(&db, &[&id]).await;
+        let committed = tx.get_index().await.unwrap().get_entry(name).await.unwrap();
+        assert_eq!(committed.type_id, DocStore::type_id());
+        assert_eq!(committed.config, cfg);
+        assert_eq!(committed.settings, wanted);
+    }
+
+    // Unregistered names fail with not-found and read back default settings.
+    let tx = db.new_transaction().await.unwrap();
+    let index = tx.get_index().await.unwrap();
+    for missing in ["missing", "missing.dotted"] {
+        let err = index
+            .set_subtree_settings(missing, wanted.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.is_not_found(),
+            "expected not-found for {missing}: {err}"
+        );
+        assert_eq!(
+            index.get_subtree_settings(missing).await.unwrap(),
+            SubtreeSettings::default()
+        );
+    }
+
+    // When both literal and legacy path forms exist for a dotted name, refuse
+    // to guess which row to patch or read.
+    let (_fixture, alias_db) = setup_tree().await;
+    let literal = declare::<A>(&alias_db, "dup.name", &[alias_db.root_id()]).await;
+    let tx = tx_at(&alias_db, &[&literal]).await;
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_entry("dup.name", B::TYPE_ID, Doc::new())
+        .await
+        .unwrap();
+    let both = tx.commit().await.unwrap();
+    let tx = tx_at(&alias_db, &[&both]).await;
+    let index = tx.get_index().await.unwrap();
+    let err = index
+        .set_subtree_settings("dup.name", wanted)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Store(ref e) if matches!(e.as_ref(), StoreError::InvalidOperation { .. })
+        ),
+        "{err}"
+    );
+    assert!(index.get_subtree_settings("dup.name").await.is_err());
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Numbers {
     lo: i64,
@@ -1030,7 +1543,7 @@ async fn request(db: &Database, name: &str, main: &Snapshot, encrypted: bool) ->
         store: name.into(),
         lifecycle: StoreStateLifecycle::Derived,
         scope: CacheScope::Shared,
-        source_key: source.cache_key_bytes(),
+        source_key: source.store_cache_key_bytes(),
         projection: ProjectionDescriptor {
             name: if encrypted {
                 "eidetica/password/eidetica/structured-opaque"
@@ -1299,6 +1812,488 @@ async fn public_config(db: &Database, id: &ID) -> eidetica::store::PasswordStore
 }
 
 #[tokio::test]
+async fn test_structured_wrapped_declarations_across_padding_boundary() {
+    let (_fixture, db) = setup_tree().await;
+    let mut config = Doc::new();
+    config.set("label", "x".repeat(425));
+    let size = |name: &str| {
+        serde_json::to_vec(&serde_json::json!({"type":name,"config":config}))
+            .unwrap()
+            .len()
+    };
+    assert!(size(Pa::TYPE_ID) <= 512 && size(Pb::TYPE_ID) > 512);
+    let tx = db.new_transaction().await.unwrap();
+    let mut wrapped = tx.get_store::<E<Pa>>("secret").await.unwrap();
+    wrapped
+        .initialize("test-password", config.clone())
+        .await
+        .unwrap();
+    let first = tx.commit().await.unwrap();
+    let initial = public_config(&db, &first)
+        .await
+        .wrapped_config
+        .ciphertext
+        .len();
+    let mut forks = Vec::new();
+    for value in [19, 20] {
+        let tx = tx_at(&db, &[&first]).await;
+        let b = unlocked::<Pa>(&tx)
+            .await
+            .declare_inner::<StructuredStore<Pb>>(config.clone())
+            .await
+            .unwrap();
+        b.inner()
+            .await
+            .unwrap()
+            .apply(Lww::Set(value))
+            .await
+            .unwrap();
+        let id = tx.commit().await.unwrap();
+        assert_eq!(
+            initial,
+            public_config(&db, &id)
+                .await
+                .wrapped_config
+                .ciphertext
+                .len()
+        );
+        forks.push(id);
+    }
+    let tx = tx_at(&db, &[&forks[0], &forks[1]]).await;
+    let b = unlocked::<Pb>(&tx).await;
+    b.inner().await.unwrap().apply(Lww::Set(21)).await.unwrap();
+    let joined = tx.commit().await.unwrap();
+    let tx = tx_at(&db, &[&joined]).await;
+    let mut b = tx.get_store::<E<Pb>>("secret").await.unwrap();
+    let wrong_pw = b.open("wrong").err().unwrap();
+    let locked_inspect = b.inspect_contribution(&joined).await.err().unwrap();
+    for err in [wrong_pw, locked_inspect] {
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains("private:"), "{text}");
+    }
+    b.open("test-password").unwrap();
+    assert!(b.inspect_contribution(&first).await.unwrap().is_none());
+    for id in &forks {
+        let found = b.inspect_contribution(id).await.unwrap().unwrap();
+        assert_eq!(found.type_id, Pb::TYPE_ID);
+        assert_eq!(found.declared_by, vec![id.clone()]);
+    }
+    let mut origins = b
+        .inspect_contribution(&joined)
+        .await
+        .unwrap()
+        .unwrap()
+        .declared_by;
+    origins.sort();
+    forks.sort();
+    assert_eq!(origins, forks);
+    assert_eq!(
+        tx.inspect_contribution("secret", &joined)
+            .await
+            .unwrap()
+            .unwrap()
+            .declared_by,
+        vec![first]
+    );
+}
+
+#[tokio::test]
+async fn test_structured_wrapped_type_budget_boundary_and_compatibility() {
+    use aes_gcm::{
+        Aes256Gcm, KeyInit,
+        aead::{Aead, AeadCore, OsRng},
+    };
+    use argon2::{Argon2, Params, password_hash::SaltString};
+    use eidetica::store::{
+        DEFAULT_ARGON2_M_COST, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, EncryptedFragment,
+        EncryptionInfo, PasswordStoreConfig,
+    };
+
+    const fn escaped_exact_4096() -> [u8; 4086] {
+        let mut bytes = [b'e'; 4086];
+        bytes[0] = b'"';
+        bytes[1] = b'\\';
+        bytes[2] = b'\n';
+        bytes[3] = 0;
+        bytes
+    }
+    const fn escaped_over_4096() -> [u8; 4094] {
+        let mut bytes = [b'r'; 4094];
+        // Raw length is 4094, but `"` escapes to `\"` -> 4097 JSON bytes.
+        bytes[4093] = b'"';
+        bytes
+    }
+    const MAX_PLAIN_BYTES: [u8; 4094] = [b'p'; 4094];
+    const MAX_ESCAPED_BYTES: [u8; 4086] = escaped_exact_4096();
+    const OVER_PLAIN_BYTES: [u8; 4095] = [b'q'; 4095];
+    const OVER_ESCAPED_BYTES: [u8; 4094] = escaped_over_4096();
+
+    macro_rules! budget_type {
+        ($name:ident, $id:expr) => {
+            struct $name;
+            impl StructuredType for $name {
+                const TYPE_ID: &'static str = $id;
+                type Data = Lww<u64>;
+                fn grammar(_: &[Doc]) -> Result<Doc> {
+                    Ok(Doc::new())
+                }
+            }
+        };
+    }
+
+    budget_type!(Short, "a");
+    budget_type!(
+        MaxPlain,
+        match std::str::from_utf8(&MAX_PLAIN_BYTES) {
+            Ok(s) => s,
+            Err(_) => unreachable!(),
+        }
+    );
+    budget_type!(
+        MaxEscaped,
+        match std::str::from_utf8(&MAX_ESCAPED_BYTES) {
+            Ok(s) => s,
+            Err(_) => unreachable!(),
+        }
+    );
+    budget_type!(
+        OverPlain,
+        match std::str::from_utf8(&OVER_PLAIN_BYTES) {
+            Ok(s) => s,
+            Err(_) => unreachable!(),
+        }
+    );
+    budget_type!(
+        OverEscaped,
+        match std::str::from_utf8(&OVER_ESCAPED_BYTES) {
+            Ok(s) => s,
+            Err(_) => unreachable!(),
+        }
+    );
+
+    assert_eq!(serde_json::to_vec(MaxPlain::TYPE_ID).unwrap().len(), 4096);
+    assert_eq!(serde_json::to_vec(MaxEscaped::TYPE_ID).unwrap().len(), 4096);
+    assert_eq!(serde_json::to_vec(OverPlain::TYPE_ID).unwrap().len(), 4097);
+    assert_eq!(
+        serde_json::to_vec(OverEscaped::TYPE_ID).unwrap().len(),
+        4097
+    );
+
+    let (fixture, db) = setup_tree().await;
+
+    // Pick a config whose exact-4096 JSON sits right on a 512-byte padded boundary,
+    // plus one byte past it: all valid Types up to 4096 JSON bytes (short, normal,
+    // plain 4096, escaped 4096) produce identical ciphertext lengths.
+    let mut probe = Doc::new();
+    probe.set("label", "");
+    let probe_len = serde_json::to_vec(&serde_json::json!({
+        "type": MaxPlain::TYPE_ID,
+        "config": probe,
+    }))
+    .unwrap()
+    .len();
+    let edge_fill = probe_len.next_multiple_of(512) - probe_len;
+
+    for fill in [edge_fill, edge_fill + 1] {
+        let mut config = Doc::new();
+        config.set("label", "x".repeat(fill));
+        let store = format!("edge-{fill}");
+
+        let tx = db.new_transaction().await.unwrap();
+        let mut w = tx.get_store::<E<Short>>(&store).await.unwrap();
+        w.initialize("test-password", config.clone()).await.unwrap();
+        w.inner().await.unwrap().apply(Lww::Set(1)).await.unwrap();
+        let id_short = tx.commit().await.unwrap();
+        let ct_len = {
+            let index = Doc::decode(
+                db.get_entry(&id_short)
+                    .await
+                    .unwrap()
+                    .data("_index")
+                    .unwrap(),
+            )
+            .unwrap();
+            let row = index.get_literal(&store).unwrap().as_doc().unwrap();
+            PasswordStoreConfig::try_from(row.get_literal("config").unwrap().as_doc().unwrap())
+                .unwrap()
+                .wrapped_config
+                .ciphertext
+                .len()
+        };
+
+        let tx = tx_at(&db, &[&id_short]).await;
+        let mut w = tx.get_store::<E<Short>>(&store).await.unwrap();
+        w.open("test-password").unwrap();
+        let w = w
+            .declare_inner::<StructuredStore<MaxPlain>>(config.clone())
+            .await
+            .unwrap();
+        let id_plain = tx.commit().await.unwrap();
+        assert!(w.is_open());
+
+        let tx = tx_at(&db, &[&id_plain]).await;
+        let mut w = tx.get_store::<E<MaxPlain>>(&store).await.unwrap();
+        w.open("test-password").unwrap();
+        let w = w
+            .declare_inner::<StructuredStore<MaxEscaped>>(config.clone())
+            .await
+            .unwrap();
+        let id_escaped = tx.commit().await.unwrap();
+        assert!(w.is_open());
+
+        for id in [&id_plain, &id_escaped] {
+            let index =
+                Doc::decode(db.get_entry(id).await.unwrap().data("_index").unwrap()).unwrap();
+            let row = index.get_literal(&store).unwrap().as_doc().unwrap();
+            let len =
+                PasswordStoreConfig::try_from(row.get_literal("config").unwrap().as_doc().unwrap())
+                    .unwrap()
+                    .wrapped_config
+                    .ciphertext
+                    .len();
+            assert_eq!(len, ct_len, "fill={fill}");
+        }
+
+        // Exact-4096 escaped Type opens and inspects cleanly.
+        let tx = tx_at(&db, &[&id_escaped]).await;
+        let mut w = tx.get_store::<E<MaxEscaped>>(&store).await.unwrap();
+        w.open("test-password").unwrap();
+        assert_eq!(
+            w.inspect_contribution(&id_short)
+                .await
+                .unwrap()
+                .unwrap()
+                .type_id,
+            Short::TYPE_ID
+        );
+    }
+
+    // Over-4096 encoded Types (plain and escaped) refuse without effects on
+    // register (`get_store`), `initialize`, and `declare_inner`, without leaking Type text.
+    let assert_redacted = |err: Error, needle: &str| {
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains(needle), "{text}");
+    };
+
+    // 1. Refusal without effects on brand-new Store registration (`get_store`).
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("kept")
+        .await
+        .unwrap()
+        .set("k", "v")
+        .await
+        .unwrap();
+    assert_redacted(
+        tx.get_store::<E<OverPlain>>("over_plain")
+            .await
+            .err()
+            .unwrap(),
+        "qqqq",
+    );
+    assert_redacted(
+        tx.get_store::<E<OverEscaped>>("over_escaped")
+            .await
+            .err()
+            .unwrap(),
+        "rrrr",
+    );
+    let kept_id = tx.commit().await.unwrap();
+    let kept_index = Doc::decode(
+        db.get_entry(&kept_id)
+            .await
+            .unwrap()
+            .data("_index")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(kept_index.get_literal("over_plain").is_none());
+    assert!(kept_index.get_literal("over_escaped").is_none());
+
+    // 2. Refusal without effects on `initialize` for an existing uninitialized PasswordStore.
+    let tx = db.new_transaction().await.unwrap();
+    let uninit = tx.get_store::<E<Pa>>("uninit").await.unwrap();
+    assert!(!uninit.is_initialized());
+    let uninit_id = tx.commit().await.unwrap();
+
+    let tx = tx_at(&db, &[&uninit_id]).await;
+    let mut over = tx.get_store::<E<OverEscaped>>("uninit").await.unwrap();
+    assert_redacted(
+        over.initialize("test-password", Doc::new())
+            .await
+            .err()
+            .unwrap(),
+        "rrrr",
+    );
+    assert!(!over.is_initialized());
+    assert!(!over.is_open());
+    assert!(over.inner().await.is_err());
+    let untouched = tx.commit().await.unwrap();
+    assert!(
+        db.get_entry(&untouched)
+            .await
+            .unwrap()
+            .data("_index")
+            .is_err()
+    );
+
+    // 3. Refusal without effects on `declare_inner` for an unlocked PasswordStore.
+    let tx = db.new_transaction().await.unwrap();
+    let mut base = tx.get_store::<E<Pa>>("secret").await.unwrap();
+    base.initialize("test-password", Doc::new()).await.unwrap();
+    base.inner()
+        .await
+        .unwrap()
+        .apply(Lww::Set(7))
+        .await
+        .unwrap();
+    let base_id = tx.commit().await.unwrap();
+
+    for escaped in [false, true] {
+        let tx = tx_at(&db, &[&base_id]).await;
+        let w = unlocked::<Pa>(&tx).await;
+        if escaped {
+            assert_redacted(
+                w.declare_inner::<StructuredStore<OverEscaped>>(Doc::new())
+                    .await
+                    .err()
+                    .unwrap(),
+                "rrrr",
+            );
+        } else {
+            assert_redacted(
+                w.declare_inner::<StructuredStore<OverPlain>>(Doc::new())
+                    .await
+                    .err()
+                    .unwrap(),
+                "qqqq",
+            );
+        }
+        let untouched = tx.commit().await.unwrap();
+        assert!(
+            db.get_entry(&untouched)
+                .await
+                .unwrap()
+                .data("_index")
+                .is_err()
+        );
+    }
+    let tx = tx_at(&db, &[&base_id]).await;
+    let still_pa = unlocked::<Pa>(&tx).await;
+    assert_eq!(
+        still_pa
+            .inner()
+            .await
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .into_value(),
+        Lww::Set(7)
+    );
+
+    // 4. Historical compatibility: unpadded legacy metadata and historical >4096-byte
+    // encrypted metadata both remain openable, inspectable, and readable.
+    for (store, type_id, value) in [
+        ("hist_unpadded", Pa::TYPE_ID, 41u64),
+        ("hist_over", OverEscaped::TYPE_ID, 42u64),
+    ] {
+        let salt = SaltString::generate(&mut OsRng);
+        let params = Params::new(
+            DEFAULT_ARGON2_M_COST,
+            DEFAULT_ARGON2_T_COST,
+            DEFAULT_ARGON2_P_COST,
+            Some(32),
+        )
+        .unwrap();
+        let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let mut key = [0u8; 32];
+        argon2
+            .hash_password_into(b"test-password", salt.as_str().as_bytes(), &mut key)
+            .unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+
+        let meta_nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let raw_meta = serde_json::to_vec(&serde_json::json!({
+            "type": type_id,
+            "config": Doc::new(),
+        }))
+        .unwrap();
+        let meta_ct = cipher.encrypt(&meta_nonce, raw_meta.as_slice()).unwrap();
+
+        let data_nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let raw_data = dag_cbor::encode(&Lww::Set(value)).unwrap();
+        let mut data_wire = data_nonce.to_vec();
+        data_wire.extend(cipher.encrypt(&data_nonce, raw_data.as_slice()).unwrap());
+
+        let pwd_cfg = PasswordStoreConfig {
+            encryption: EncryptionInfo {
+                algorithm: "aes-256-gcm".into(),
+                kdf: "argon2id".into(),
+                salt: salt.as_str().into(),
+                version: "v0".into(),
+                argon2_m_cost: Some(DEFAULT_ARGON2_M_COST),
+                argon2_t_cost: Some(DEFAULT_ARGON2_T_COST),
+                argon2_p_cost: Some(DEFAULT_ARGON2_P_COST),
+            },
+            wrapped_config: EncryptedFragment {
+                ciphertext: meta_ct,
+                nonce: meta_nonce.to_vec(),
+            },
+        };
+        let mut row = Doc::new();
+        row.set("type", "encrypted:password:v0");
+        row.set("config", Value::Doc(pwd_cfg.into()));
+        let mut index = Doc::new();
+        index.set_literal(store, Value::Doc(row));
+
+        let parent = db.get_entry(&kept_id).await.unwrap();
+        let entry = Entry::builder(db.root_id().clone())
+            .set_parents(vec![parent.id()])
+            .set_height(parent.height() + 1)
+            .set_subtree_parents("_index", vec![parent.id()])
+            .set_subtree_data("_index", index.encode().unwrap())
+            .set_subtree_parents(store, vec![])
+            .set_subtree_data(store, data_wire)
+            .set_metadata(parent.metadata().unwrap().clone())
+            .set_auth(eidetica::auth::types::AuthInfo::from_pubkey(
+                &fixture.key.public_key(),
+            ))
+            .build()
+            .unwrap()
+            .sign(&fixture.key)
+            .unwrap();
+        let hist_id = receive(&fixture, &db, entry).await;
+
+        let tx = tx_at(&db, &[&hist_id]).await;
+        if store == "hist_unpadded" {
+            let mut w = tx.get_store::<E<Pa>>(store).await.unwrap();
+            w.open("test-password").unwrap();
+            let found = w.inspect_contribution(&hist_id).await.unwrap().unwrap();
+            assert_eq!(
+                (found.type_id.as_str(), found.declared_by),
+                (Pa::TYPE_ID, vec![hist_id])
+            );
+            assert_eq!(
+                w.inner().await.unwrap().read().await.unwrap().into_value(),
+                Lww::Set(41)
+            );
+        } else {
+            let mut w = tx.get_store::<E<OverEscaped>>(store).await.unwrap();
+            w.open("test-password").unwrap();
+            let found = w.inspect_contribution(&hist_id).await.unwrap().unwrap();
+            assert_eq!(
+                (found.type_id.as_str(), found.declared_by),
+                (OverEscaped::TYPE_ID, vec![hist_id])
+            );
+            assert_eq!(
+                w.inner().await.unwrap().read().await.unwrap().into_value(),
+                Lww::Set(42)
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_structured_encrypted_inner_type_is_historical_and_private() {
     let (_fixture, db) = setup_tree().await;
     let tx = db.new_transaction().await.unwrap();
@@ -1383,14 +2378,10 @@ async fn test_structured_encrypted_inner_type_is_historical_and_private() {
     // Separately encrypted equal metadata is not a conflict.
     let tx = tx_at(&db, &[left, right]).await;
     let wrapped = unlocked::<Pb>(&tx).await;
+    let first_found = wrapped.inspect_contribution(&first).await.unwrap().unwrap();
     assert_eq!(
-        wrapped
-            .inspect_contribution(&first)
-            .await
-            .unwrap()
-            .unwrap()
-            .type_id,
-        Pa::TYPE_ID,
+        (first_found.type_id.as_str(), first_found.declared_by),
+        (Pa::TYPE_ID, vec![first.clone()]),
         "today's inner Type must not relabel it"
     );
     assert!(wrapped.inner().await.unwrap().read().await.is_err());
