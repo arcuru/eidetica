@@ -17,7 +17,7 @@ use crate::{
     database::DatabaseKey,
     store::{DocStore, Table},
 };
-#[cfg(test)]
+#[cfg(any(test, all(unix, feature = "service")))]
 pub(crate) mod bounded;
 
 use serde::{Deserialize, Serialize};
@@ -89,7 +89,7 @@ pub enum StateError {
     #[error("State computation refused")]
     Refused,
     /// The bounded computation exhausted its work budget.
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "service")))]
     #[error("State computation limit exceeded")]
     Limit,
     #[error("State read permission denied")]

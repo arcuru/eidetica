@@ -1,4 +1,4 @@
-//! Authority-only Capture. Kept test-private until there is a bounded transport caller.
+//! Verified Capture with one input budget across the target and adopted identities.
 
 use std::collections::{HashMap, HashSet};
 
