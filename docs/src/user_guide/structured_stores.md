@@ -52,7 +52,7 @@ Use it to change a Type, or to settle conflicting declarations. Values staged un
 
 If concurrent declarations disagree, or a removal races a declaration, there is no Type. Nothing picks a winner by height, ID, or arrival.
 A new contribution there needs an explicit declaration in the same Entry or an earlier one that descends from the conflict. That choice does not repair a contribution already made at the conflict.
-`Registry::set_subtree_settings` also refuses such a row, because saving the displayed row would choose one.
+Ordinary open checks the verified history before creating a registration. A removal requires an explicit declaration. `Registry::set_subtree_settings` refuses conflicting rows and writes only settings, so an offline settings change does not redeclare an older Type.
 
 ## Inspecting and reading
 
@@ -91,7 +91,7 @@ For `PasswordStore<StructuredStore<T>>`, initialize or unlock as usual and use `
 Public history shows only the wrapper's Type. `PasswordStore::inspect_contribution` on an unlocked Store reports the inner Type from the protected metadata in that contribution's own history, and `declare_inner` changes the inner Type and config.
 If the historical metadata cannot be opened with the unlocked key, it is unavailable. The current inner Type is not used instead. This path does not rotate keys.
 
-Encrypted metadata is padded, so its size does not reveal the length of an inner Type name. This does not conceal whether an Entry has a Store value or a metadata update, the size of the application value, larger configs, or the existing public Store name and DAG shape.
+New encrypted structured metadata reserves 4096 bytes for the JSON-encoded Type string (including quotes and escapes) before padding the config, so changing the name alone cannot change the ciphertext length. Larger names are refused on write; historical metadata remains readable. This does not conceal whether an Entry has a Store value or a metadata update, the size of the application value, larger configs, or the existing public Store name and DAG shape.
 
 Reads check the captured, verified history before using a cached value. The cache can skip the application fold but not that check; this is a whole-state API, not a bounded row lookup.
 The service relays Entries and stores opaque cache bytes under its existing login boundary; it does not decrypt or execute application code.

@@ -1055,10 +1055,20 @@ impl Transaction {
 
         // Check _index to determine if this is a new or existing subtree
         let index_store = self.get_index().await?;
-        match index_store
+        let row = index_store
             .entry(&subtree_name, T::uses_literal_registration())
-            .await
-        {
+            .await;
+        if T::uses_structured_history() {
+            let declared = Box::pin(self.structured_registration(&subtree_name)).await?;
+            if declared.as_ref() != row.as_ref().ok().map(|info| &info.type_id) {
+                return Err(StoreError::UnresolvedType {
+                    store: subtree_name,
+                    reason: "displayed registration disagrees with verified history".into(),
+                }
+                .into());
+            }
+        }
+        match row {
             Ok(subtree_info) => {
                 if !T::supports_type_id(&subtree_info.type_id) {
                     return Err(StoreError::TypeMismatch {
@@ -1506,7 +1516,7 @@ impl Transaction {
     }
 
     async fn commit_inner(mut self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
-        let structured = self.freeze_structured()?;
+        let structured = self.freeze_staging()?;
         {
             let staged = self.logical_record_mutations.lock().unwrap().clone();
             for (store, mutations) in staged {

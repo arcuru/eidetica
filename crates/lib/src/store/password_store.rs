@@ -53,8 +53,9 @@ use crate::{
 
 pub(crate) const PASSWORD_TYPE: &str = "encrypted:password:v0";
 
-/// Wrapped metadata of a structured Store is padded to a multiple of this many
-/// bytes, so a Type change does not show its length.
+/// Reserve a fixed budget for the JSON-escaped Type, independently of
+/// config padding. Never spill a longer identifier into another block.
+const WRAPPED_TYPE_BYTES: usize = 4096;
 const WRAPPED_INFO_BLOCK: usize = 512;
 
 /// Encrypted data fragment containing ciphertext and nonce.
@@ -264,13 +265,22 @@ struct WrappedStoreInfo {
     config: Doc,
 }
 
+fn wrapped_type_spare<S: Store>() -> serde_json::Result<usize> {
+    let mut encoded = ByteCounter(0);
+    serde_json::to_writer(&mut encoded, S::type_id())?;
+    WRAPPED_TYPE_BYTES
+        .checked_sub(encoded.0)
+        .ok_or_else(|| <serde_json::Error as serde::ser::Error>::custom("invalid protected Type"))
+}
+
 fn wrapped_info<S: Store>(config: &Doc) -> serde_json::Result<SecretBytes> {
     let info = WrappedStoreInfoRef {
         type_id: S::type_id(),
         config,
     };
-    if S::uses_literal_registration() {
-        SecretBytes::json_padded(&info, WRAPPED_INFO_BLOCK)
+    if S::uses_structured_history() {
+        let spare = wrapped_type_spare::<S>()?;
+        SecretBytes::json_padded(&info, spare, WRAPPED_INFO_BLOCK)
     } else {
         SecretBytes::json(&info)
     }
@@ -329,14 +339,18 @@ impl SecretBytes {
     /// The guard exists before any plaintext is written, so a failed serialization wipes
     /// whatever partial output it produced.
     fn json<T: Serialize>(value: &T) -> serde_json::Result<Self> {
-        Self::json_padded(value, 1)
+        Self::json_padded(value, 0, 1)
     }
 
     /// Like [`Self::json`], with trailing whitespace up to a multiple of `block`.
-    fn json_padded<T: Serialize>(value: &T, block: usize) -> serde_json::Result<Self> {
+    fn json_padded<T: Serialize>(
+        value: &T,
+        extra: usize,
+        block: usize,
+    ) -> serde_json::Result<Self> {
         let mut counter = ByteCounter(0);
         serde_json::to_writer(&mut counter, value)?;
-        let len = counter.0.next_multiple_of(block);
+        let len = (counter.0 + extra).next_multiple_of(block);
         let mut output = Self::from_vec(Vec::with_capacity(len));
         serde_json::to_writer(&mut *output.0, value)?;
         output.0.resize(len, b' ');
@@ -874,8 +888,8 @@ impl<S: Store> Registered for PasswordStore<S> {
 impl<S: Store> Store for PasswordStore<S> {
     type Data = S::Data;
 
-    fn uses_literal_registration() -> bool {
-        S::uses_literal_registration()
+    fn uses_structured_history() -> bool {
+        S::uses_structured_history()
     }
 
     fn state_model() -> StoreStateModel<Self::Data> {
@@ -890,11 +904,12 @@ impl<S: Store> Store for PasswordStore<S> {
     async fn load(txn: &Transaction, subtree_name: String) -> Result<Self> {
         // Try to load config from _index to determine state
         let index_store = txn.get_index().await?;
-        let literal = Self::uses_literal_registration();
-        if literal {
+        if Self::uses_structured_history() {
             txn.mark_literal_registration(&subtree_name)?;
         }
-        let info = index_store.entry(&subtree_name, literal).await?;
+        let info = index_store
+            .entry(&subtree_name, Self::uses_literal_registration())
+            .await?;
 
         // Type validation
         if !Self::supports_type_id(&info.type_id) {
@@ -959,6 +974,14 @@ impl<S: Store> Store for PasswordStore<S> {
     async fn register(txn: &Transaction, subtree_name: String) -> Result<Self> {
         // Register in _index with empty config (marks as uninitialized)
         let index_store = txn.get_index().await?;
+        if Self::uses_structured_history() {
+            wrapped_type_spare::<S>().map_err(|_| StoreError::InvalidOperation {
+                store: subtree_name.clone(),
+                operation: "register".to_string(),
+                reason: "invalid protected Type".to_string(),
+            })?;
+            txn.mark_literal_registration(&subtree_name)?;
+        }
         if Self::uses_literal_registration() {
             index_store
                 .set_literal_entry(&subtree_name, Self::type_id(), Self::default_config())
@@ -1329,7 +1352,7 @@ impl<S: Store> PasswordStore<S> {
             operation: "declare_inner".to_string(),
             reason: reason.to_string(),
         };
-        if !S::uses_literal_registration() || !T::uses_literal_registration() {
+        if !S::uses_structured_history() || !T::uses_structured_history() {
             return Err(invalid("not a structured Store").into());
         }
         let (Some(config), Some(password)) = (&self.config, &self.cached_password) else {
@@ -1539,5 +1562,188 @@ mod tests {
                 .decrypt_record(&physical_key, &ciphertext)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn wrapped_info_reserves_fixed_json_budget_and_refuses_overflow() {
+        use crate::{
+            crdt::Lww,
+            store::{DocStore, StructuredStore, schema::StructuredType},
+        };
+
+        const fn escaped_exact_4096() -> [u8; 4086] {
+            let mut bytes = [b'e'; 4086];
+            // `"`, `\`, `\n` expand to 2 bytes each; `\0` expands to 6 (`\u0000`).
+            // 2 quotes + 12 escaped bytes + 4082 ASCII bytes = 4096 JSON bytes.
+            bytes[0] = b'"';
+            bytes[1] = b'\\';
+            bytes[2] = b'\n';
+            bytes[3] = 0;
+            bytes
+        }
+        const fn escaped_over_4096() -> [u8; 4094] {
+            let mut bytes = [b'r'; 4094];
+            // Raw length is 4094, but `"` expands to `\"` -> 4097 JSON bytes.
+            bytes[4093] = b'"';
+            bytes
+        }
+        const PLAIN_4096_BYTES: [u8; 4094] = [b'p'; 4094];
+        const ESCAPED_4096_BYTES: [u8; 4086] = escaped_exact_4096();
+        const PLAIN_4097_BYTES: [u8; 4095] = [b'q'; 4095];
+        const ESCAPED_4097_BYTES: [u8; 4094] = escaped_over_4096();
+        const CTRL_4100_BYTES: [u8; 683] = [0; 683];
+
+        macro_rules! budget_type {
+            ($name:ident, $id:expr) => {
+                struct $name;
+                impl StructuredType for $name {
+                    const TYPE_ID: &'static str = $id;
+                    type Data = Lww<u64>;
+                    fn grammar(_: &[Doc]) -> Result<Doc> {
+                        Ok(Doc::new())
+                    }
+                }
+            };
+        }
+
+        budget_type!(Short, "a");
+        budget_type!(Medium, "private:a-much-longer-application-name:v0.2");
+        budget_type!(
+            MaxPlain,
+            match std::str::from_utf8(&PLAIN_4096_BYTES) {
+                Ok(s) => s,
+                Err(_) => unreachable!(),
+            }
+        );
+        budget_type!(
+            MaxEscaped,
+            match std::str::from_utf8(&ESCAPED_4096_BYTES) {
+                Ok(s) => s,
+                Err(_) => unreachable!(),
+            }
+        );
+        budget_type!(
+            OverPlain,
+            match std::str::from_utf8(&PLAIN_4097_BYTES) {
+                Ok(s) => s,
+                Err(_) => unreachable!(),
+            }
+        );
+        budget_type!(
+            OverEscaped,
+            match std::str::from_utf8(&ESCAPED_4097_BYTES) {
+                Ok(s) => s,
+                Err(_) => unreachable!(),
+            }
+        );
+        budget_type!(
+            OverControl,
+            match std::str::from_utf8(&CTRL_4100_BYTES) {
+                Ok(s) => s,
+                Err(_) => unreachable!(),
+            }
+        );
+
+        assert_eq!(serde_json::to_vec(MaxPlain::TYPE_ID).unwrap().len(), 4096);
+        assert_eq!(serde_json::to_vec(MaxEscaped::TYPE_ID).unwrap().len(), 4096);
+        assert_eq!(serde_json::to_vec(OverPlain::TYPE_ID).unwrap().len(), 4097);
+        assert_eq!(
+            serde_json::to_vec(OverEscaped::TYPE_ID).unwrap().len(),
+            4097
+        );
+        assert_eq!(
+            serde_json::to_vec(OverControl::TYPE_ID).unwrap().len(),
+            4100
+        );
+
+        // Compute exact config sizes that hit a 512-byte padded boundary (4608)
+        // and one byte past it (4609), plus an empty config and an unpadded-512 edge.
+        let mut probe = Doc::new();
+        probe.set("label", "");
+        let probe_len = serde_json::to_vec(&WrappedStoreInfoRef {
+            type_id: MaxPlain::TYPE_ID,
+            config: &probe,
+        })
+        .unwrap()
+        .len();
+        let exact_block_fill = probe_len.next_multiple_of(WRAPPED_INFO_BLOCK) - probe_len;
+
+        let mut configs = vec![Doc::new()];
+        for fill in [425, exact_block_fill, exact_block_fill + 1] {
+            let mut cfg = Doc::new();
+            cfg.set("label", "x".repeat(fill));
+            configs.push(cfg);
+        }
+
+        for cfg in &configs {
+            let encoded = [
+                (
+                    Short::TYPE_ID,
+                    wrapped_info::<StructuredStore<Short>>(cfg).unwrap(),
+                ),
+                (
+                    Medium::TYPE_ID,
+                    wrapped_info::<StructuredStore<Medium>>(cfg).unwrap(),
+                ),
+                (
+                    MaxPlain::TYPE_ID,
+                    wrapped_info::<StructuredStore<MaxPlain>>(cfg).unwrap(),
+                ),
+                (
+                    MaxEscaped::TYPE_ID,
+                    wrapped_info::<StructuredStore<MaxEscaped>>(cfg).unwrap(),
+                ),
+            ];
+            let expected_len = encoded[0].1.as_bytes().len();
+            assert_eq!(expected_len % WRAPPED_INFO_BLOCK, 0);
+            for (expected_type, bytes) in &encoded {
+                assert_eq!(bytes.as_bytes().len(), expected_len);
+                let parsed: WrappedStoreInfo = serde_json::from_slice(bytes.as_bytes()).unwrap();
+                assert_eq!(parsed.type_id, *expected_type);
+                assert_eq!(parsed.config, *cfg);
+            }
+        }
+
+        // Exact block boundary check: exact_block_fill stays in the lower block,
+        // +1 advances to the next block uniformly across all valid Types.
+        let at_edge = wrapped_info::<StructuredStore<MaxEscaped>>(&configs[2])
+            .unwrap()
+            .as_bytes()
+            .len();
+        let past_edge = wrapped_info::<StructuredStore<Short>>(&configs[3])
+            .unwrap()
+            .as_bytes()
+            .len();
+        assert_eq!(past_edge, at_edge + WRAPPED_INFO_BLOCK);
+
+        // Over-4096 encoded Types (plain, escaped, and control-char) are refused
+        // without echoing the Type identifier.
+        for (error, needle) in [
+            (
+                wrapped_info::<StructuredStore<OverPlain>>(&configs[0])
+                    .err()
+                    .unwrap(),
+                "qqqq",
+            ),
+            (
+                wrapped_info::<StructuredStore<OverEscaped>>(&configs[0])
+                    .err()
+                    .unwrap(),
+                "rrrr",
+            ),
+            (
+                wrapped_info::<StructuredStore<OverControl>>(&configs[0])
+                    .err()
+                    .unwrap(),
+                "\\u0000",
+            ),
+        ] {
+            let text = format!("{error} {error:?}");
+            assert!(!text.contains(needle), "{text}");
+        }
+
+        // Non-structured PasswordStore metadata remains unpadded for compatibility.
+        let legacy = wrapped_info::<DocStore>(&Doc::new()).unwrap();
+        assert!(legacy.as_bytes().len() < WRAPPED_INFO_BLOCK);
     }
 }
