@@ -1,0 +1,291 @@
+use std::{pin::Pin, time::Duration};
+
+use futures_util::Stream;
+use tokio::{
+    net::UnixListener,
+    sync::{mpsc, oneshot, watch},
+    time::timeout,
+};
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
+use tonic::{
+    Request, Response, Status, Streaming,
+    transport::{Endpoint, Server},
+};
+
+use crate::{
+    Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
+    backend::database::InMemory, crdt::Doc,
+};
+
+use super::{ReadClient, ReadError, ReadServer, wire::*};
+
+const FIXTURE_DB: &str = "bafyr4iac6a3ogzhcoaxeyretr36jxbzuulsmniwbgqh34livdmfphskawq";
+const PRODUCER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+// OpenSSL signature over the canonical Capture transcript, not protobuf encoding.
+const CAPTURE_PROOF: &str = concat!(
+    "5c8d4aaf883ee67b327b40e16364fc3af8e5374b636ac564fb1f7a32f6b2f04d34",
+    "5563bef807de2cd5e78c85a9390ff5254dccaa6cc88518765bde143c164e01",
+);
+
+fn key() -> DatabaseKey {
+    DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x53; 32]).unwrap())
+}
+
+fn query(key: &DatabaseKey, database: &ID) -> Query {
+    let public = key.public_key();
+    Query {
+        revision: REVISION,
+        database: database.to_string(),
+        public_key: public.to_prefixed_string(),
+        identity: Some(identity(key.identity(), &public).unwrap()),
+        require: Vec::new(),
+        operation: Some(query::Operation::Capture(Capture {})),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Script {
+    Complete,
+    ChangedProducer,
+    EarlyLimit,
+    EarlyLimitLostTrailers,
+    MissingTerminal,
+    LostTrailers,
+}
+
+#[tonic::async_trait]
+impl reads_server::Reads for Script {
+    type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
+
+    async fn get_capabilities(
+        &self,
+        _: Request<CapabilityRequest>,
+    ) -> Result<Response<Capabilities>, Status> {
+        Ok(Response::new(Capabilities {
+            revision: REVISION,
+            producer: PRODUCER.to_vec(),
+        }))
+    }
+
+    async fn read(
+        &self,
+        request: Request<Streaming<ReadInput>>,
+    ) -> Result<Response<Self::ReadStream>, Status> {
+        use read_frame::Frame;
+        let script = *self;
+        let mut input = request.into_inner();
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            let Some(read_input::Frame::Query(query)) = input.message().await?.and_then(|m| m.frame) else {
+                Err(Status::invalid_argument("expected query"))?;
+                return;
+            };
+            let plan = Plan::parse(query).unwrap();
+            let frame = |frame| ReadFrame { frame: Some(frame) };
+            if matches!(script, Script::EarlyLimit | Script::EarlyLimitLostTrailers) {
+                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+                let tail = input.message().await?;
+                assert!(tail.is_none());
+                if matches!(script, Script::EarlyLimitLostTrailers) {
+                    Err(Status::unavailable("injected loss after Limit"))?;
+                }
+                return;
+            }
+            let mut challenge = Challenge { producer: PRODUCER.to_vec(), nonce: (16..48).collect() };
+            if matches!(script, Script::ChangedProducer) {
+                challenge.producer[0] ^= 1;
+            }
+            yield frame(Frame::Challenge(challenge.clone()));
+            let Some(read_input::Frame::Signature(proof)) = input.message().await?.and_then(|m| m.frame) else {
+                Err(Status::invalid_argument("expected proof"))?;
+                return;
+            };
+            assert_eq!(hex::encode(proof), CAPTURE_PROOF);
+            let tail = input.message().await?;
+            assert!(tail.is_none());
+            let context = plan.wire_context(PRODUCER, &Cut::from([plan.database.clone()]));
+            yield frame(Frame::Start(context.clone()));
+            if matches!(script, Script::MissingTerminal) {
+                return;
+            }
+            yield frame(Frame::End(End { outcome: Outcome::Complete.into(), context: Some(context) }));
+            if matches!(script, Script::LostTrailers) {
+                // Make the terminal available before injecting non-OK trailers.
+                tokio::task::yield_now().await;
+                Err(Status::unavailable("injected loss after Complete"))?;
+            }
+        })))
+    }
+}
+
+async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(reads_server::ReadsServer::new(script))
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = shutdown.await;
+            }),
+    );
+    let client = ReadClient::connect(path).await.unwrap();
+    let db = ID::parse(FIXTURE_DB).unwrap();
+    let result = timeout(Duration::from_secs(5), client.capture(&key(), &db))
+        .await
+        .unwrap();
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    result
+}
+
+#[tokio::test]
+async fn capture_requires_terminal_and_clean_trailers() {
+    let source = scripted_capture(Script::Complete).await.unwrap();
+    assert_eq!(source.database().to_string(), FIXTURE_DB);
+    assert_eq!(source.producer, PRODUCER);
+    assert!(matches!(
+        scripted_capture(Script::ChangedProducer).await,
+        Err(ReadError::InvalidData(_))
+    ));
+    assert!(matches!(
+        scripted_capture(Script::EarlyLimit).await,
+        Err(ReadError::Limit)
+    ));
+    for script in [
+        Script::EarlyLimitLostTrailers,
+        Script::MissingTerminal,
+        Script::LostTrailers,
+    ] {
+        let result = scripted_capture(script).await;
+        assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn capture_denies_replayed_proof_before_admission() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    let query = query(&key, db.root_id());
+    let plan = Plan::parse(query.clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let count = admitted.clone();
+    let server = ReadServer::bind(instance, &path)
+        .await
+        .unwrap()
+        .with_state_admission(Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    // Send actual unshipped operation tags, not a missing operation synthesized
+    // by a client built from the Capture-only schema.
+    #[derive(Clone, prost::Message)]
+    struct RawInput {
+        #[prost(bytes, tag = "1")]
+        query: Vec<u8>,
+    }
+    for tag in [7, 8, 9] {
+        let mut unsupported = query.clone();
+        unsupported.operation = None;
+        let mut bytes = prost::Message::encode_to_vec(&unsupported);
+        bytes.extend([(tag << 3) | 2, 0]);
+        let mut rpc = tonic::client::Grpc::new(channel.clone());
+        rpc.ready().await.unwrap();
+        let mut request = Request::new(tokio_stream::iter([RawInput { query: bytes }]));
+        request.set_timeout(Duration::from_secs(5));
+        let mut response: Streaming<ReadFrame> = rpc
+            .streaming(
+                request,
+                tonic::codegen::http::uri::PathAndQuery::from_static(
+                    "/eidetica.service.v1.Reads/Read",
+                ),
+                tonic_prost::ProstCodec::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(read_frame::Frame::End(end)) = response.message().await.unwrap().unwrap().frame
+        else {
+            panic!("unsupported operation made progress");
+        };
+        assert_eq!(end.outcome, i32::from(Outcome::Unsupported));
+        assert!(end.context.is_none());
+        assert!(response.message().await.unwrap().is_none());
+    }
+    let mut client = reads_client::ReadsClient::new(channel);
+    let mut proof = None;
+    for replay in [false, true] {
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(ReadInput {
+            frame: Some(read_input::Frame::Query(query.clone())),
+        })
+        .unwrap();
+        let mut request = Request::new(ReceiverStream::new(recv));
+        request.set_timeout(Duration::from_secs(5));
+        let mut response = client.read(request).await.unwrap().into_inner();
+        let Some(read_frame::Frame::Challenge(challenge)) =
+            response.message().await.unwrap().unwrap().frame
+        else {
+            panic!("expected proof challenge");
+        };
+        let signature =
+            proof.get_or_insert_with(|| key.signing_key().sign(&plan.transcript(&challenge)));
+        send.send(ReadInput {
+            frame: Some(read_input::Frame::Signature(signature.clone())),
+        })
+        .await
+        .unwrap();
+        drop(send);
+        let reply = response.message().await.unwrap().unwrap().frame.unwrap();
+        let expected = if replay {
+            Outcome::Denied
+        } else {
+            assert!(matches!(reply, read_frame::Frame::Start(_)));
+            Outcome::Complete
+        };
+        let terminal = if replay {
+            reply
+        } else {
+            response.message().await.unwrap().unwrap().frame.unwrap()
+        };
+        let read_frame::Frame::End(end) = terminal else {
+            panic!("expected {expected:?} terminal");
+        };
+        assert_eq!(end.outcome, i32::from(expected));
+        assert_eq!(end.context.is_some(), !replay);
+        assert!(response.message().await.unwrap().is_none());
+    }
+    assert_eq!(admitted.load(Ordering::Relaxed), 1);
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
