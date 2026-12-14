@@ -11,11 +11,11 @@ use std::{
 
 use chrono::{TimeZone, Utc};
 use eidetica::{
-    AccountSession, Database, Error, ID, Instance, NewAccount, Result,
+    AccountSession, Database, Entry, Error, ID, Instance, NewAccount, Result,
     account::SyncSettings,
-    auth::{AuthKey, Permission},
+    auth::{AuthKey, Permission, types::AuthInfo},
     backend::database::{InMemory, Sqlite},
-    crdt::Doc,
+    crdt::{Codec, Doc, doc::Value},
     service::ServiceServer,
     store::Table,
     sync::{DatabaseTicket, SyncError, transports::http::HttpTransport},
@@ -1588,31 +1588,41 @@ async fn remembered(session: &AccountSession) -> Result<Option<ID>> {
         .await
 }
 
-/// Raw Account writes simulate older or damaged installations; Shistory itself
-/// reaches its reference only through session operations.
-async fn write_raw_reference(session: &AccountSession, value: Option<eidetica::crdt::doc::Value>) {
-    let tx = session
-        .account()
-        .database()
-        .new_transaction()
-        .await
-        .unwrap();
-    // Load past the store-type check, as raw corruption would.
-    let store = <eidetica::store::DocStore as eidetica::Store>::load(
-        &tx,
-        format!("refs:{}", shistory::REFERENCE_NAMESPACE),
-    )
-    .await
-    .unwrap();
-    match value {
-        Some(value) => {
-            store.set(shistory::REFERENCE_NAME, value).await.unwrap();
-        }
-        None => {
-            store.delete(shistory::REFERENCE_NAME).await.unwrap();
-        }
-    }
-    tx.commit().await.unwrap();
+/// Submit an authenticated legacy Table delta with a malformed row value.
+async fn write_malformed_reference(
+    client: &Instance,
+    session: &AccountSession,
+    value: Value,
+) -> Result<()> {
+    let db = session.account().database();
+    let snapshot = db.snapshot().await?;
+    let [parent_id] = snapshot.as_ref() else {
+        panic!("expected one account tip: {snapshot:?}");
+    };
+    let parent = db.get_entry(parent_id).await?;
+    let store = format!("refs:{}", shistory::REFERENCE_NAMESPACE);
+    assert!(parent.in_subtree(&store));
+    let key = session.get_signing_key(&session.get_default_key()?)?;
+    let auth = AuthInfo::from_pubkey(&key.public_key());
+    let mut delta = Doc::new();
+    delta.set_literal(shistory::REFERENCE_NAME, value);
+    let entry = Entry::builder(db.root_id().clone())
+        .set_parents(vec![parent_id.clone()])
+        .set_height(parent.height() + 1)
+        .set_subtree_parents(&store, vec![parent_id.clone()])
+        .set_subtree_data(&store, delta.encode()?)
+        .set_metadata(parent.metadata().unwrap().clone())
+        .set_auth(auth.clone())
+        .build()?
+        .sign(&key)?;
+    let id = entry.id();
+    client
+        .remote_connection()
+        .unwrap()
+        .submit_signed_entry(db.root_id().clone(), auth.key, entry)
+        .await?;
+    assert_eq!(db.snapshot().await?.as_ref(), &[id]);
+    Ok(())
 }
 
 /// A history database as created by Shistory releases before Account references.
@@ -1784,7 +1794,11 @@ async fn legacy_capture_migrates_but_read_only_commands_do_not() -> Result<()> {
     assert_eq!(remembered(&alice).await?.as_ref(), Some(database.root_id()));
 
     // Upgrading between start and finish also migrates.
-    write_raw_reference(&alice, None).await;
+    assert!(
+        alice
+            .remove_reference(shistory::REFERENCE_NAMESPACE, shistory::REFERENCE_NAME)
+            .await?
+    );
     assert_eq!(remembered(&alice).await?, None);
     let id = String::from_utf8(output.stdout).unwrap();
     let output = run_cli(
@@ -1843,7 +1857,7 @@ async fn legacy_ambiguous_or_missing_selection_does_not_migrate_or_create() -> R
 #[tokio::test]
 async fn bad_reference_fails_closed_without_capture_name_scan_or_replacement() -> Result<()> {
     let daemon = Daemon::start("alice").await;
-    let (_client, mut alice) = connect_to(&daemon.socket_url, "alice").await?;
+    let (client, mut alice) = connect_to(&daemon.socket_url, "alice").await?;
     let local = setup(&mut alice, None, "local").await?;
     let history = open_database(&alice).await?;
     let history_before = history.snapshot().await?;
@@ -1904,11 +1918,8 @@ async fn bad_reference_fails_closed_without_capture_name_scan_or_replacement() -
     capture_fails("stale").await;
 
     // Malformed reference data is an error, never absence.
-    for value in [
-        eidetica::crdt::doc::Value::Text("not a database id".to_owned()),
-        eidetica::crdt::doc::Value::Int(42),
-    ] {
-        write_raw_reference(&alice, Some(value)).await;
+    for value in [Value::Text("not a database id".to_owned()), Value::Int(42)] {
+        write_malformed_reference(&client, &alice, value).await?;
         assert!(remembered(&alice).await.is_err());
         assert!(open_database(&alice).await.is_err());
         assert!(shistory::ticket(&alice).await.is_err());
@@ -2022,7 +2033,10 @@ async fn ticket_join_retry_repairs_missing_reference_without_new_root() -> Resul
     let (_client, mut bob) = connect_to(&second.socket_url, "bob").await?;
     setup(&mut bob, Some(&ticket), "server").await?;
     // Simulate a join whose reference write was lost.
-    write_raw_reference(&bob, None).await;
+    assert!(
+        bob.remove_reference(shistory::REFERENCE_NAMESPACE, shistory::REFERENCE_NAME)
+            .await?
+    );
     let retry = setup(&mut bob, Some(&ticket), "server").await?;
     assert_eq!(remembered(&bob).await?.as_ref(), Some(ticket.database_id()));
     let database = open_database(&bob).await?;
