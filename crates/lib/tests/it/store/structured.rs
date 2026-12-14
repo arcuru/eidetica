@@ -1237,6 +1237,39 @@ async fn test_structured_offline_settings_are_not_declarations() {
 }
 
 #[tokio::test]
+async fn test_registry_settings_leave_concurrent_docstore_configs_alone() {
+    let (_fixture, db) = setup_tree().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("ordinary").await.unwrap();
+    let origin = tx.commit().await.unwrap();
+    let mut branches = Vec::new();
+    for mode in ["left", "right"] {
+        let tx = tx_at(&db, &[&origin]).await;
+        let mut config = Doc::new();
+        config.set("mode", mode);
+        tx.get_store::<DocStore>("ordinary")
+            .await
+            .unwrap()
+            .set_config(config)
+            .await
+            .unwrap();
+        branches.push(tx.commit().await.unwrap());
+    }
+    let tx = tx_at(&db, &[&branches[0], &branches[1]]).await;
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_subtree_settings("ordinary", Default::default())
+        .await
+        .unwrap();
+    let id = tx.commit().await.unwrap();
+    let patch = Doc::decode(db.get_entry(&id).await.unwrap().data("_index").unwrap()).unwrap();
+    let row = patch.get_literal("ordinary").unwrap().as_doc().unwrap();
+    assert!(row.get_literal("settings").is_some());
+    assert!(row.get_literal("type").is_none() && row.get_literal("config").is_none());
+}
+
+#[tokio::test]
 async fn test_registry_set_subtree_settings_legacy_paths_and_boundaries() {
     use eidetica::{HeightStrategy, Registered, store::SubtreeSettings};
 
@@ -2648,4 +2681,58 @@ async fn test_structured_encrypted_inner_cache_and_redaction() {
     for text in [error.to_string(), format!("{error:?}")] {
         assert!(!text.contains(Fa::TYPE_ID), "{text}");
     }
+}
+
+#[tokio::test]
+async fn test_structured_declare_refuses_concurrent_password_registration() {
+    use eidetica::Registered;
+
+    let (_fixture, db) = setup_tree().await;
+    let root = db.root_id();
+    // A prior `_index` write makes either registration win by height, not by
+    // the ordering of Entry IDs. The registrations at each cut are concurrent.
+    let step = declare::<A>(&db, "unrelated", &[root]).await;
+    let plain_low = declare::<A>(&db, "subject", &[root]).await;
+    let plain_high = declare::<A>(&db, "subject", &[&step]).await;
+    let tx = tx_at(&db, &[root]).await;
+    tx.get_store::<E<A>>("subject")
+        .await
+        .unwrap()
+        .initialize("test-password", Doc::new())
+        .await
+        .unwrap();
+    let password_low = tx.commit().await.unwrap();
+    let tx = tx_at(&db, &[&step]).await;
+    tx.get_store::<E<A>>("subject")
+        .await
+        .unwrap()
+        .initialize("test-password", Doc::new())
+        .await
+        .unwrap();
+    let password_high = tx.commit().await.unwrap();
+
+    for (join, displayed) in [
+        ([&plain_low, &password_high], E::<A>::type_id()),
+        ([&plain_high, &password_low], A::TYPE_ID),
+    ] {
+        let tx = tx_at(&db, &join).await;
+        let index = tx.get_index().await.unwrap();
+        let before = index.get_entry("subject").await.unwrap();
+        assert_eq!(before.type_id, displayed);
+        assert!(S::<B>::declare(&tx, "subject", Doc::new()).await.is_err());
+        assert_eq!(index.get_entry("subject").await.unwrap(), before);
+
+        let untouched = tx.commit().await.unwrap();
+        let entry = db.get_entry(&untouched).await.unwrap();
+        assert!(!entry.in_subtree("_index"));
+        assert!(!entry.in_subtree("subject"));
+    }
+
+    // Even an uninitialized wrapper staged in this transaction is protected.
+    let tx = tx_at(&db, &[root]).await;
+    tx.get_store::<E<A>>("subject").await.unwrap();
+    assert!(S::<B>::declare(&tx, "subject", Doc::new()).await.is_err());
+    let id = tx.commit().await.unwrap();
+    let tx = tx_at(&db, &[&id]).await;
+    tx.get_store::<E<A>>("subject").await.unwrap();
 }

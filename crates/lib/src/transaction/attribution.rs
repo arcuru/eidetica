@@ -14,7 +14,7 @@ use crate::{
     crdt::{CRDT, Codec, Doc},
     entry::{EntryBuilder, ID},
     store::{
-        Store, StoreError, StructuredStore,
+        PASSWORD_TYPE, Registry, Store, StoreError, StructuredStore,
         attribution::{self, ConfigState, RowDelta, TypeEvent},
         schema::{ContributionType, StructuredState, StructuredType},
         state,
@@ -506,6 +506,63 @@ impl Transaction {
         Ok(result)
     }
 
+    /// An explicit choice can settle conflicting plaintext Types, but must not
+    /// silently end encryption, even when the displayed row is plaintext.
+    pub(crate) async fn stage_plain_declaration(
+        &self,
+        store: &str,
+        type_id: &str,
+        config: Doc,
+    ) -> Result<()> {
+        self.init_subtree_parents(INDEX).await?;
+        let history = self.main_history(store).await?;
+        let mut registrations = Registrations::new(&history);
+        let mut guard = self.entry_builder.lock().unwrap();
+        let builder = guard
+            .as_mut()
+            .ok_or(TransactionError::TransactionAlreadyCommitted)?;
+        let parents = history.positions(&builder.parents()?)?;
+        let inherited = registrations.inherited(&parents);
+        let staged = builder
+            .data(INDEX)
+            .ok()
+            .and_then(|bytes| attribution::project(bytes, store).type_event);
+        // Check the staged row under the same lock as its replacement. A staged
+        // edit cannot mask a password declaration on a concurrent branch.
+        if self.structured_is_encrypted(store)
+            || inherited
+                .types
+                .iter()
+                .map(|n| &registrations.types[n])
+                .chain(staged.iter())
+                .any(|event| matches!(event, TypeEvent::Declared(id) if id == PASSWORD_TYPE))
+        {
+            return Err(StoreError::InvalidOperation {
+                store: store.into(),
+                operation: "declare".into(),
+                reason: "change a wrapped Type through the unlocked PasswordStore".into(),
+            }
+            .into());
+        }
+        let mut patch = Doc::new();
+        patch.set_literal(
+            store,
+            crate::crdt::doc::Value::Doc(Registry::declaration_row(type_id, config)),
+        );
+        Self::merge_registry_patch(builder, INDEX, patch)
+    }
+
+    fn merge_registry_patch(builder: &mut EntryBuilder, index: &str, patch: Doc) -> Result<()> {
+        let rows = builder
+            .data(index)
+            .ok()
+            .map(|bytes| Doc::decode(bytes))
+            .transpose()?
+            .unwrap_or_default();
+        builder.set_subtree_data_mut(index.to_string(), rows.merge(&patch)?.encode()?);
+        Ok(())
+    }
+
     pub(crate) async fn stage_registry_patch(
         &self,
         index: &str,
@@ -517,13 +574,7 @@ impl Transaction {
         let builder = guard
             .as_mut()
             .ok_or(TransactionError::TransactionAlreadyCommitted)?;
-        let rows = builder
-            .data(index)
-            .ok()
-            .map(|bytes| Doc::decode(bytes))
-            .transpose()?
-            .unwrap_or_default();
-        builder.set_subtree_data_mut(index.to_string(), rows.merge(&patch)?.encode()?);
+        Self::merge_registry_patch(builder, index, patch)?;
         // Publish the edit and its writer under the same lock as freeze_staging.
         if let Some((store, type_id)) = writer {
             self.structured_config_writers
@@ -721,10 +772,9 @@ impl Transaction {
         Ok(Some(registrations.resolve(&frontier)?.type_id))
     }
 
-    /// Refuse to copy the displayed registry row over concurrent declarations
-    /// that disagree. Without a complete verified history there is nothing to
-    /// compare, and the legacy registry path keeps its existing behavior.
-    pub(crate) async fn check_registry_copy(&self, store: &str) -> Result<()> {
+    /// A settings patch need not resolve ordinary config divergence. Password
+    /// configs, however, can hide different inner Type declarations.
+    pub(crate) async fn check_settings_type(&self, store: &str) -> Result<()> {
         let Ok(history) = self.main_history(store).await else {
             return Ok(());
         };
@@ -739,8 +789,10 @@ impl Transaction {
         let mut registrations = Registrations::new(&history);
         let n = history.entries.len();
         let frontier = registrations.step(&positions, n, index.as_deref());
-        if distinct(frontier.types.iter().map(|n| &registrations.types[n])).len() > 1
-            || registrations.config_states(&frontier.configs).len() > 1
+        let types = distinct(frontier.types.iter().map(|n| &registrations.types[n]));
+        if types.len() > 1
+            || (matches!(types.as_slice(), [TypeEvent::Declared(id)] if id == PASSWORD_TYPE)
+                && registrations.config_states(&frontier.configs).len() > 1)
         {
             return Err(unresolved(store, "concurrent declarations disagree"));
         }
