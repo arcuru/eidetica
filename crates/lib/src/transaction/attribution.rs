@@ -628,7 +628,7 @@ impl Transaction {
     }
 
     /// Check every staged structured value against the final declaration of the
-    /// Entry that will carry it, before anything is encrypted or signed.
+    /// Entry that will carry it, using the frozen plaintext before signing.
     pub(super) async fn finalize_structured(&self, builder: &EntryBuilder) -> Result<()> {
         let docs = self.doc_writers.lock().unwrap().clone();
         for (store, checks) in docs {
