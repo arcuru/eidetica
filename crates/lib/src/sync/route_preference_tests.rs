@@ -53,6 +53,11 @@ impl SyncTransport for Fixture {
             SyncRequest::Handshake(_) => "handshake",
             SyncRequest::SyncTree(_) => "tree",
             SyncRequest::SendEntries(_) => "push",
+            SyncRequest::PassiveRead { .. } => {
+                return Ok(SyncResponse::Error(
+                    "passive read not supported by fixture".into(),
+                ));
+            }
         };
         self.log.0.lock().unwrap().push((self.kind, kind));
         if matches!(request, SyncRequest::Handshake(_)) {

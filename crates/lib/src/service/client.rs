@@ -788,6 +788,53 @@ impl RemoteConnection {
         }
     }
 
+    pub(crate) async fn passive_read(
+        &self,
+        ticket: &crate::sync::DatabaseTicket,
+        peer: &PublicKey,
+        agent: &ID,
+        key: &PrivateKey,
+        instance: &crate::Instance,
+    ) -> crate::Result<crate::Snapshot> {
+        use crate::{service::protocol::PassiveReadRequest, sync::protocol::SyncRequestAuth};
+
+        self.register_session_key(key).await?;
+        let response = self
+            .request_ok(ServiceRequest::PassiveReadPrepare {
+                ticket: ticket.clone(),
+                peer: peer.clone(),
+                agent: agent.clone(),
+                key: key.public_key(),
+            })
+            .await?;
+        let ServiceResponse::PassiveReadRoute { address, tips } = response else {
+            return Err(unexpected_response("PassiveReadRoute", &response));
+        };
+        let auth = SyncRequestAuth::try_sign_passive(
+            key,
+            peer,
+            ticket.database_id(),
+            agent,
+            &tips,
+            instance.clock().now_millis(),
+        )?;
+        let request = PassiveReadRequest {
+            database_id: ticket.database_id().clone(),
+            agent: agent.clone(),
+            peer: peer.clone(),
+            address,
+            tips,
+            auth,
+        };
+        match self
+            .request_ok(ServiceRequest::PassiveRead(Box::new(request)))
+            .await?
+        {
+            ServiceResponse::PassiveReadSnapshot(snapshot) if !snapshot.is_empty() => Ok(snapshot),
+            other => Err(unexpected_response("PassiveReadSnapshot", &other)),
+        }
+    }
+
     /// Join a database from `ticket` through the daemon's sync engine.
     ///
     /// The daemon picks the route and sends the request; `signing_key` stays

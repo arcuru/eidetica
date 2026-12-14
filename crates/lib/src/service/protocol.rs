@@ -294,6 +294,17 @@ pub struct AuthenticatedDbRequest {
     pub op: DatabaseOp,
 }
 
+/// One pull under an existing delegation, never a membership request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PassiveReadRequest {
+    pub database_id: ID,
+    pub agent: ID,
+    pub address: Address,
+    pub peer: PublicKey,
+    pub tips: Snapshot,
+    pub auth: SyncRequestAuth,
+}
+
 /// Payload of a [`ServiceRequest::TicketBootstrap`] request.
 ///
 /// `address`, `peer`, and `tips` are the values the daemon returned from
@@ -405,6 +416,15 @@ pub enum ServiceRequest {
         value: Vec<u8>,
     },
 
+    /// Select a route and disclose only a readable Verified frontier.
+    PassiveReadPrepare {
+        ticket: DatabaseTicket,
+        peer: PublicKey,
+        agent: ID,
+        key: PublicKey,
+    },
+    /// Forward a client-signed, pull-only request.
+    PassiveRead(Box<PassiveReadRequest>),
     // === Post-auth: ticket bootstrap through the daemon's sync engine ===
     /// Step 1 of joining a database from a ticket. The daemon races the
     /// ticket's address hints with its own transports and returns the route,
@@ -551,6 +571,12 @@ pub enum ServiceResponse {
     SessionKeyChallenge {
         challenge: Vec<u8>,
     },
+    PassiveReadRoute {
+        address: Address,
+        tips: Snapshot,
+    },
+    /// The exact serving frontier verified by the daemon.
+    PassiveReadSnapshot(Snapshot),
     /// Route selected for a ticket bootstrap (response to
     /// `TicketBootstrapPrepare`).
     TicketBootstrapRoute {
@@ -583,6 +609,8 @@ const REQUEST_VARIANTS: &[&str] = &[
     "GetInstanceMetadata",
     "SessionKeyChallenge",
     "SessionKeyRegister",
+    "PassiveReadPrepare",
+    "PassiveRead",
     "TicketBootstrapPrepare",
     "TicketBootstrap",
     "AccessRequests",
@@ -638,6 +666,8 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "TrustedLoginChallenge",
     "TrustedLoginOk",
     "SessionKeyChallenge",
+    "PassiveReadRoute",
+    "PassiveReadSnapshot",
     "TicketBootstrapRoute",
     "TicketBootstrapOutcome",
     "AccessRequests",

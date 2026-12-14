@@ -74,9 +74,9 @@
 //!   rather than building a client-side sync module that would race the
 //!   daemon's own sync. The daemon runs its persisted sync lifecycle, but
 //!   clients cannot administer transports or peers over the current wire
-//!   surface. [`AccountSession::join`](crate::account::AccountSession::join) is the one sync entry
-//!   point: the daemon bootstraps a ticket with a request proof the client
-//!   signs locally.
+//!   surface. [`AccountSession::join`](crate::account::AccountSession::join) requests access;
+//!   [`AccountSession::passive_read`](crate::account::AccountSession::passive_read) pulls
+//!   through an existing delegation. Clients sign both kinds of request locally.
 
 pub mod client;
 pub mod error;
