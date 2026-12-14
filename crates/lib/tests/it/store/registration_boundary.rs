@@ -7,7 +7,7 @@ use eidetica::{
     Error, Registered, Result, Snapshot, Store, Transaction,
     constants::INDEX,
     crdt::{Doc, doc::Value},
-    store::{DocStore, StoreError},
+    store::{DocStore, DocStoreDelegate, StoreError},
 };
 
 use crate::helpers::setup_tree;
@@ -46,13 +46,22 @@ impl Registered for ProbeStore {
     }
 }
 
+impl DocStoreDelegate for ProbeStore {
+    fn accepts_doc_writes(type_id: &str) -> bool {
+        matches!(
+            type_id,
+            "registration-probe:current" | "registration-probe:old"
+        )
+    }
+}
+
 #[async_trait]
 impl Store for ProbeStore {
     type Data = Doc;
 
     async fn load(txn: &Transaction, name: String) -> Result<Self> {
         LOADS.fetch_add(1, Ordering::SeqCst);
-        let inner = DocStore::load(txn, name).await?;
+        let inner = DocStore::load_for::<ProbeStore>(txn, name).await?;
         // Eagerly read/decode the payload: a zero load count proves this path
         // was not reached, unlike a lazy Store that only constructs a handle.
         let data = inner.get_all().await?;
@@ -244,7 +253,7 @@ async fn test_get_store_registration_boundary() {
     ] {
         let (_instance, database) = setup_tree().await;
         let tx = database.new_transaction().await.unwrap();
-        DocStore::load(&tx, "subject".into())
+        DocStore::load_for::<ProbeStore>(&tx, "subject".into())
             .await
             .unwrap()
             .set("sentinel", "original")
@@ -317,4 +326,46 @@ async fn test_get_store_registration_boundary() {
             .type_id,
         ProbeStore::type_id()
     );
+}
+
+#[tokio::test]
+async fn test_docstore_delegate_cannot_vouch_for_an_earlier_raw_write() {
+    let (_instance, database) = setup_tree().await;
+    let tx = database.new_transaction().await.unwrap();
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_entry("subject", ProbeStore::type_id(), Doc::new())
+        .await
+        .unwrap();
+    DocStore::load_for::<ProbeStore>(&tx, "subject".into())
+        .await
+        .unwrap()
+        .set("qualified", "original")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let before = database.snapshot().await.unwrap();
+
+    let tx = database.new_transaction().await.unwrap();
+    DocStore::load(&tx, "subject".into())
+        .await
+        .unwrap()
+        .set("raw", "must not commit")
+        .await
+        .unwrap();
+    // A valid writer adds a different key to the same staged Doc patch.
+    DocStore::load_for::<ProbeStore>(&tx, "subject".into())
+        .await
+        .unwrap()
+        .set("qualified", "must not commit either")
+        .await
+        .unwrap();
+    let error = tx.commit().await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Store(e) if matches!(e.as_ref(),
+            StoreError::UnresolvedType { reason, .. } if reason.contains("no encoder Type"))),
+        "{error}"
+    );
+    assert_eq!(database.snapshot().await.unwrap(), before);
 }

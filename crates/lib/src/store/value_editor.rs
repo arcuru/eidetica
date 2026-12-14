@@ -245,7 +245,7 @@ impl DocStore {
             // The value must be a node.
             if let Value::Doc(node) = value {
                 let serialized_data = node.encode()?;
-                return self.txn.update_subtree(&self.name, serialized_data).await;
+                return self.stage_doc(serialized_data).await;
             } else {
                 return Err(StoreError::TypeMismatch {
                     store: self.name.clone(),
@@ -272,6 +272,6 @@ impl DocStore {
         subtree_data.set(&path_str, value);
 
         let serialized_data = subtree_data.encode()?;
-        self.txn.update_subtree(&self.name, serialized_data).await
+        self.stage_doc(serialized_data).await
     }
 }

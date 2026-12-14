@@ -324,15 +324,15 @@ where
             return Ok(false);
         }
 
-        self.txn.stage_record(
-            &self.name,
-            &TableProjection,
-            key_str.as_bytes().to_vec(),
-            None,
-        )?;
-
-        // Return true since we confirmed the record existed
+        self.stage_delete(key_str)?;
         Ok(true)
+    }
+
+    /// The caller already established existence, possibly from a raw Doc
+    /// because a malformed row is invisible to the typed projection.
+    pub(crate) fn stage_delete(&self, key: &str) -> Result<()> {
+        self.txn
+            .stage_record(&self.name, &TableProjection, key.as_bytes().to_vec(), None)
     }
 
     /// Searches for rows matching a predicate function.

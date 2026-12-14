@@ -105,12 +105,63 @@ fn project_row(index: &[u8], name: &str) -> Result<RowDelta> {
             RowDelta::default()
         });
     };
-    let row = match value(raw)? {
+    project_value(value(raw)?, index.atomic)
+}
+
+/// Ordinary DocStore registrations use paths. Never treat a literal row
+/// or an owning row's config as evidence for a nested writer.
+pub(crate) fn project_doc(index: &[u8], name: &str) -> RowDelta {
+    if !name.contains('.') {
+        return project(index, name);
+    }
+    project_path(index, name).unwrap_or(RowDelta {
+        type_event: Some(TypeEvent::Malformed),
+        config: Some(ConfigEvent::Malformed),
+    })
+}
+
+fn project_path(index: &[u8], name: &str) -> Result<RowDelta> {
+    let index: Index<'_> = serde_json::from_slice(index)?;
+    if index.version != 0 || index.children.0.contains_key(name) {
+        return Err(malformed());
+    }
+    let mut segments = name.split('.').filter(|s| !s.is_empty());
+    let first = segments.next().ok_or_else(malformed)?;
+    let mut replaced = index.atomic;
+    let mut current = index
+        .children
+        .0
+        .get(first)
+        .map(|raw| value(raw))
+        .transpose()?;
+    for segment in segments {
+        let Some(parent) = current else { break };
+        let Value::Doc(doc) = parent else {
+            return Ok(RowDelta::removed());
+        };
+        replaced |= doc.is_atomic();
+        current = doc
+            .iter_all()
+            .find(|(key, _)| *key == segment)
+            .map(|(_, v)| v.clone());
+        if segment == "config" && current.is_some() {
+            return Err(malformed());
+        }
+    }
+    match current {
+        Some(row) => project_value(row, replaced),
+        None if replaced => Ok(RowDelta::removed()),
+        None => Ok(RowDelta::default()),
+    }
+}
+
+fn project_value(value: Value, replaced: bool) -> Result<RowDelta> {
+    let row = match value {
         Value::Deleted => return Ok(RowDelta::removed()),
         Value::Doc(row) => row,
         _ => return Err(malformed()),
     };
-    let replaced = index.atomic || row.is_atomic();
+    let replaced = replaced || row.is_atomic();
     let mut delta = if replaced {
         RowDelta::removed()
     } else {

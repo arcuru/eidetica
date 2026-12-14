@@ -48,6 +48,7 @@ impl SettingsStore {
         let inner = DocStore {
             name: "_settings".to_string(),
             txn: transaction.clone(),
+            writer: <DocStore as crate::store::Registered>::supports_type_id,
         };
         Ok(Self { inner })
     }

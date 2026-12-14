@@ -206,12 +206,15 @@ pub struct Transaction {
     record_views: Arc<Mutex<HashMap<String, RecordView>>>,
     /// Captured Store boundaries which declined optional retention.
     record_bypass: Arc<Mutex<HashSet<String>>>,
+    doc_writers: Arc<Mutex<DocWriters>>,
     structured_staging: Arc<Mutex<HashMap<String, attribution::StagedContribution>>>,
     structured_config_writers: Arc<Mutex<HashMap<String, BTreeSet<&'static str>>>>,
     literal_registrations: Arc<Mutex<HashSet<String>>>,
     #[cfg(test)]
     snapshot_pause: Arc<Mutex<Option<SnapshotPause>>>,
 }
+
+type DocWriters = HashMap<String, Vec<fn(&str) -> bool>>;
 
 /// RAII guard returned by [`Transaction::lock_system_subtrees`]. Releases the
 /// lock on drop, covering early-return-via-`?` and panic-unwind alike.
@@ -281,6 +284,7 @@ impl Transaction {
             logical_record_mutations: Arc::new(Mutex::new(HashMap::new())),
             record_views: Arc::new(Mutex::new(HashMap::new())),
             record_bypass: Arc::new(Mutex::new(HashSet::new())),
+            doc_writers: Arc::default(),
             structured_staging: Arc::new(Mutex::new(HashMap::new())),
             structured_config_writers: Arc::new(Mutex::new(HashMap::new())),
             literal_registrations: Arc::new(Mutex::new(HashSet::new())),
@@ -564,9 +568,16 @@ impl Transaction {
         subtree: impl AsRef<str>,
         data: impl Into<Vec<u8>>,
     ) -> Result<()> {
-        let subtree = subtree.as_ref();
-        let data = data.into();
+        self.stage_subtree(subtree.as_ref(), data.into(), None)
+            .await
+    }
 
+    pub(crate) async fn stage_subtree(
+        &self,
+        subtree: &str,
+        data: Vec<u8>,
+        doc_writer: Option<fn(&str) -> bool>,
+    ) -> Result<()> {
         // Use the transaction's immutable parent boundary, never the current tips.
         self.init_subtree_parents(subtree).await?;
 
@@ -577,6 +588,20 @@ impl Transaction {
             .ok_or(TransactionError::TransactionAlreadyCommitted)?;
 
         builder.set_subtree_data_mut(subtree.to_string(), data);
+        // A Doc patch can include edits from several handles. Never let a
+        // later delegate vouch for an earlier, unqualified edit.
+        if let Some(writer) = doc_writer
+            && !matches!(subtree, INDEX | SETTINGS | ROOT)
+        {
+            let mut writers = self.doc_writers.lock().unwrap();
+            let checks = writers.entry(subtree.to_owned()).or_default();
+            if !checks
+                .iter()
+                .any(|check| std::ptr::fn_addr_eq(*check, writer))
+            {
+                checks.push(writer);
+            }
+        }
         Ok(())
     }
 

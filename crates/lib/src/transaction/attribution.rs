@@ -218,6 +218,7 @@ struct Frontier {
 
 struct Registrations<'a> {
     history: &'a MainHistory,
+    project: fn(&[u8], &str) -> RowDelta,
     types: HashMap<usize, TypeEvent>,
     configs: HashMap<usize, Vec<ConfigState>>,
     frontiers: Vec<Frontier>,
@@ -234,8 +235,13 @@ struct Registration {
 
 impl<'a> Registrations<'a> {
     fn new(history: &'a MainHistory) -> Self {
+        Self::with_projection(history, attribution::project)
+    }
+
+    fn with_projection(history: &'a MainHistory, project: fn(&[u8], &str) -> RowDelta) -> Self {
         let mut registrations = Self {
             history,
+            project,
             types: HashMap::new(),
             configs: HashMap::new(),
             frontiers: Vec::with_capacity(history.entries.len()),
@@ -264,7 +270,7 @@ impl<'a> Registrations<'a> {
     fn step(&mut self, parents: &[usize], n: usize, index: Option<&[u8]>) -> Frontier {
         let mut frontier = self.inherited(parents);
         let delta = index.map_or_else(RowDelta::default, |bytes| {
-            attribution::project(bytes, &self.history.store)
+            (self.project)(bytes, &self.history.store)
         });
         if let Some(event) = delta.type_event {
             self.types.insert(n, event);
@@ -401,7 +407,7 @@ impl Transaction {
     /// Detach staged state from cloned handles, so nothing can change between the
     /// final Type check and signing.
     pub(super) fn freeze_staging(&mut self) -> Result<bool> {
-        let (builder, literals, staged, config_writers, encryptors, record_deltas) = {
+        let (builder, literals, staged, config_writers, encryptors, record_deltas, doc_writers) = {
             let mut builder = self.entry_builder.lock().unwrap();
             let literals = self.literal_registrations.lock().unwrap();
             let builder = builder
@@ -414,11 +420,13 @@ impl Transaction {
                 self.structured_config_writers.lock().unwrap().clone(),
                 self.encryptors.lock().unwrap().clone(),
                 self.logical_record_mutations.lock().unwrap().clone(),
+                self.doc_writers.lock().unwrap().clone(),
             )
         };
         // Even an ordinary transaction could otherwise acquire its first
         // structured write through a clone during the first await.
-        let structured = !literals.is_empty();
+        let structured = !literals.is_empty() || !doc_writers.is_empty();
+        self.doc_writers = Arc::new(Mutex::new(doc_writers));
         self.entry_builder = Arc::new(Mutex::new(Some(builder)));
         self.literal_registrations = Arc::new(Mutex::new(literals));
         self.structured_staging = Arc::new(Mutex::new(staged));
@@ -622,6 +630,12 @@ impl Transaction {
     /// Check every staged structured value against the final declaration of the
     /// Entry that will carry it, before anything is encrypted or signed.
     pub(super) async fn finalize_structured(&self, builder: &EntryBuilder) -> Result<()> {
+        let docs = self.doc_writers.lock().unwrap().clone();
+        for (store, checks) in docs {
+            self.check_doc_writers(builder, &store, &checks)
+                .await
+                .map_err(|e| self.structured_error(&store, "commit", e))?;
+        }
         let names = self.literal_registrations.lock().unwrap().clone();
         for store in names {
             let writers = self
@@ -638,6 +652,54 @@ impl Transaction {
             self.check_declaration(builder, &store, data, &writers)
                 .await
                 .map_err(|e| self.structured_error(&store, "commit", e))?;
+        }
+        Ok(())
+    }
+
+    async fn check_doc_writers(
+        &self,
+        builder: &EntryBuilder,
+        store: &str,
+        checks: &[fn(&str) -> bool],
+    ) -> Result<()> {
+        let parents = builder.parents()?;
+        let history = MainHistory::load(self, store, &parents).await?;
+        let positions = history.positions(&parents)?;
+        let mut registrations = Registrations::with_projection(&history, attribution::project_doc);
+        let frontier = registrations.step(
+            &positions,
+            history.entries.len(),
+            builder.data(INDEX).ok().map(Vec::as_slice),
+        );
+        // A later path declaration cannot overwrite a separate literal
+        // registration. Never let it hide evidence of an alias in history.
+        if store.contains('.')
+            && registrations
+                .types
+                .values()
+                .any(|event| matches!(event, TypeEvent::Malformed))
+        {
+            return Err(unresolved(
+                store,
+                "ambiguous or malformed Doc registration path",
+            ));
+        }
+        if frontier.types.is_empty() && !self.structured_is_encrypted(store) {
+            return Ok(()); // Raw writes to genuinely unregistered Docs.
+        }
+        let registration = registrations.resolve(&frontier)?;
+        // Ordinary Doc delegates do not interpret config. Only a wrapper
+        // needs its config decoded to establish the actual inner Type.
+        let id = if self.structured_is_encrypted(store) {
+            self.interpret(store, &registration)?.0
+        } else {
+            registration.type_id
+        };
+        if id == PASSWORD_TYPE || !checks.iter().all(|accepts| accepts(&id)) {
+            return Err(unresolved(
+                store,
+                "staged Doc bytes have no encoder Type compatible with the declaration",
+            ));
         }
         Ok(())
     }
