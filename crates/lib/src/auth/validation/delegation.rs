@@ -61,6 +61,8 @@ enum AuthorityState<'a, 'b> {
     CommittedPointers,
     CurrentAccepted,
     CurrentIndexed(&'a mut IndexedAuthority<'b>),
+    #[cfg(test)]
+    BoundedCommitted(&'a mut crate::state::bounded::CaptureBudget),
 }
 
 /// Delegation resolver for handling complex delegation paths
@@ -148,6 +150,25 @@ impl DelegationResolver {
             auth_settings,
             indexed.instance(),
             AuthorityState::CurrentIndexed(indexed),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn resolve_bounded_committed_path(
+        &mut self,
+        steps: &[DelegationStep],
+        final_hint: &KeyHint,
+        auth_settings: &AuthSettings,
+        instance: &Instance,
+        budget: &mut crate::state::bounded::CaptureBudget,
+    ) -> Result<Vec<ResolvedAuth>> {
+        self.resolve_delegation_path_inner(
+            steps,
+            final_hint,
+            auth_settings,
+            instance,
+            AuthorityState::BoundedCommitted(budget),
         )
         .await
     }
@@ -268,6 +289,19 @@ impl DelegationResolver {
                 continue;
             }
 
+            #[cfg(test)]
+            if let AuthorityState::BoundedCommitted(budget) = &mut authority {
+                // The selected cut equals the floor. Prove its entire Verified
+                // closure once, charging every hop to the same request.
+                if floor.len() > MAX_DELEGATION_TIPS {
+                    return Err(crate::state::StateError::Limit.into());
+                }
+                current_auth_settings = budget
+                    .delegated_settings(current_backend.as_ref(), &root_id, &floor)
+                    .await?;
+                continue;
+            }
+
             // For live access, read the retained frontier directly so we never
             // start cross-tree verification or expose raw tips.
             let snapshot = match &authority {
@@ -277,6 +311,8 @@ impl DelegationResolver {
                     current_backend.verified_snapshot(&root_id).await?
                 }
                 AuthorityState::CurrentIndexed(_) => unreachable!(),
+                #[cfg(test)]
+                AuthorityState::BoundedCommitted(_) => unreachable!(),
             };
             if snapshot.len() > MAX_DELEGATION_TIPS {
                 return Err(AuthError::DelegationTipsTooMany {
