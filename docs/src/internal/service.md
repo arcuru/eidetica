@@ -328,6 +328,16 @@ A database that grants only the joining user key, with no global grant, therefor
 `join` does not enroll a device or promise ongoing private background authority.
 The wildcard-authorized replication test covers global access, not private device enrollment.
 
+## Passive delegated reads
+
+`AccountSession::passive_read(ticket, expected_peer, agent, key_id)` pulls once through an existing one-hop delegation. Validate the ticket root against the application reference first. The ticket supplies addresses, not authority. Use the expected Eidetica peer public key, not a display label. Both machines need the delegation history already Verified.
+
+1. `PassiveReadPrepare` requires a proven session key and selects a route that answers as the expected peer. The daemon returns empty tips for an absent database. For a held database it first resolves live delegated Read, then returns the authorized Verified frontier. Orphan history is not an invitation to bootstrap.
+2. The client signs the peer, target root, delegation root, tips, timestamp and nonce under `eidetica/sync/passive-read/v1`. `PassiveRead` checks the session key and proof, rechecks the route and local frontier, then sends only the passive peer request. As with Join, use an encrypted transport for confidentiality; the request signature does not secure plaintext HTTP.
+3. The peer checks the proof, freshness, single use and sync enablement. It resolves the named delegation against its current Verified history, not the requester's view or an old approval. It returns the missing entries and serving frontier. The daemon verifies the transfer within the target tree, checks the serving history and live access, and returns that snapshot. Read it with `database.new_transaction_at(&snapshot)` on the returned scoped handle. Do not substitute a cached result on failure.
+
+These are additive operations. The client, daemon and serving peer must all support them. An unsupported operation, stale proof, unreadable replica or incomplete history fails the call. No branch falls back to Join, a public or device-key fetch, dependency acquisition or reverse sync. No membership, request record, Account mapping or background replication preference is created. Verified bytes can remain locally after failure; each refresh needs a new call.
+
 ## Session Keyset
 
 A connection's cryptographic identity is **a set of pubkeys, not a single pubkey**. The set is seeded at login with the pubkey that proved `TrustedLoginProve` (the user's _root_ pubkey, called `login_pubkey`) and grows as the client proves possession of additional keys via the registration handshake.

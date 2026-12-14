@@ -1298,6 +1298,42 @@ impl AccountSession {
         .await
     }
 
+    /// Pull a database through an existing one-hop delegation to `agent`.
+    ///
+    /// Requires a connected service, a known peer identity and Verified agent
+    /// history on both machines. The ticket selects the database; validate its
+    /// root against the application reference before calling. No access request,
+    /// Account mapping or sync preference is created. Repeat for every refresh.
+    ///
+    /// Read the returned handle with [`Database::new_transaction_at`] using the
+    /// returned serving snapshot, not an arbitrary local frontier. The handle
+    /// carries a scoped read identity but no transaction signing key.
+    #[cfg(all(unix, feature = "service"))]
+    pub async fn passive_read(
+        &self,
+        ticket: &DatabaseTicket,
+        expected_peer: &PublicKey,
+        agent: &ID,
+        key_id: &PublicKey,
+    ) -> Result<(Database, crate::Snapshot)> {
+        let connection = self
+            .instance
+            .remote_connection()
+            .ok_or(SyncError::SyncNotEnabled)?;
+        let key = self.get_signing_key(key_id)?;
+        let snapshot = connection
+            .passive_read(ticket, expected_peer, agent, &key, &self.instance)
+            .await?;
+        let database = Database::open_remote(
+            &self.instance,
+            connection.with_signer(key),
+            ticket.database_id(),
+            crate::sync::passive::identity(agent, key_id),
+        )
+        .await?;
+        Ok((database, snapshot))
+    }
+
     /// Join a database from a ticket and open it.
     ///
     /// An embedded instance bootstraps through its own [`Sync`], which must

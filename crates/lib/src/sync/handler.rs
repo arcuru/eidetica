@@ -219,6 +219,32 @@ impl SyncHandlerImpl {
         Err(SyncError::PermissionDenied("not authorized for the selected history".into()).into())
     }
 
+    async fn handle_passive_read(
+        &self,
+        tree_id: &ID,
+        agent: &ID,
+        tips: &Snapshot,
+        auth: &SyncRequestAuth,
+    ) -> Result<IncrementalResponse> {
+        let instance = self.instance()?;
+        auth.verify_passive(&instance.id(), tree_id, agent, tips)?;
+        instance.spent_request_nonces().consume(&instance, auth)?;
+        if !self.is_database_sync_enabled(tree_id).await {
+            return Err(SyncError::PermissionDenied("database sync is not enabled".into()).into());
+        }
+
+        let snapshot =
+            super::passive::authorized_snapshot(&instance, tree_id, agent, &auth.key).await?;
+        let missing_entries = self
+            .find_missing_entries_for_peer(snapshot.tips(), tips.tips())
+            .await?;
+        Ok(IncrementalResponse {
+            tree_id: tree_id.clone(),
+            their_tips: snapshot.into_tips(),
+            missing_entries,
+        })
+    }
+
     async fn handle_bounded_sync(&self, request: &SyncTreeRequest) -> Result<SyncResponse> {
         use crate::{Snapshot, backend::Reachability};
         let path = &request.dependency_path;
@@ -543,6 +569,15 @@ impl SyncHandler for SyncHandlerImpl {
                 debug!(tree_id = %sync_req.tree_id, tips_count = sync_req.our_tips.len(), "Received sync tree request");
                 self.handle_sync_tree(sync_req, context).await
             }
+            SyncRequest::PassiveRead {
+                tree_id,
+                agent,
+                tips,
+                auth,
+            } => match self.handle_passive_read(tree_id, agent, tips, auth).await {
+                Ok(response) => SyncResponse::PassiveRead(response),
+                Err(_) => SyncResponse::Error("Passive read denied".into()),
+            },
             SyncRequest::SendEntries(entries) => {
                 // Process and store the received entries
                 let count = entries.len();

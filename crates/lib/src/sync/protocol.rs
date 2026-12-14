@@ -121,10 +121,11 @@ pub struct SyncBounds {
 
 /// A caller's proof of key possession for one sync request.
 ///
-/// The signature covers the responding server, the tree, the claimed tips, the
-/// delegated dependency path, selected snapshot bounds, and a timestamp/nonce pair, so a captured request
-/// cannot be replayed to the same server, redirected to a different one, or
-/// rewritten to claim another tree or trust path.
+/// The signature covers the responding server, tree, claimed tips, and a
+/// timestamp/nonce pair. It also binds the delegated path and snapshot bounds
+/// for ordinary sync, or the claimed agent for passive reads. With freshness
+/// and single-use checks, a captured request cannot be replayed to the same
+/// server, redirected to another, or rewritten to claim different authority.
 ///
 /// # What this does not defend against
 ///
@@ -141,7 +142,7 @@ pub struct SyncRequestAuth {
     pub timestamp_ms: u64,
     /// Random per-request value; makes each signature single-use.
     pub nonce: Vec<u8>,
-    /// Signature over [`SyncRequestAuth::signing_bytes`].
+    /// Signature over the domain-separated request fields.
     pub signature: Vec<u8>,
     /// Membership proofs use a separate domain and bind the requested permission.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -153,6 +154,80 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl SyncRequestAuth {
+    /// Sign a passive read for this peer, tree, agent, and set of known tips.
+    pub fn try_sign_passive(
+        key: &PrivateKey,
+        peer: &PublicKey,
+        tree_id: &ID,
+        agent: &ID,
+        tips: &Snapshot,
+        timestamp_ms: u64,
+    ) -> Result<Self, AuthError> {
+        let mut nonce = vec![0; CHALLENGE_SIZE];
+        getrandom::fill(&mut nonce).map_err(|_| AuthError::SigningFailed)?;
+        let signature = key.try_sign(&Self::passive_signing_bytes(
+            peer,
+            tree_id,
+            agent,
+            tips,
+            timestamp_ms,
+            &nonce,
+        ))?;
+        Ok(Self {
+            key: key.public_key(),
+            timestamp_ms,
+            nonce,
+            signature,
+            membership: false,
+        })
+    }
+
+    /// Verify a passive read proof. The caller must enforce freshness and single use.
+    pub fn verify_passive(
+        &self,
+        peer: &PublicKey,
+        tree_id: &ID,
+        agent: &ID,
+        tips: &Snapshot,
+    ) -> Result<(), AuthError> {
+        if self.membership {
+            return Err(AuthError::InvalidAuthConfiguration {
+                reason: "passive read cannot carry a membership proof".into(),
+            });
+        }
+        verify_challenge_response(
+            Self::passive_signing_bytes(peer, tree_id, agent, tips, self.timestamp_ms, &self.nonce),
+            &self.signature,
+            &self.key,
+        )
+    }
+
+    fn passive_signing_bytes(
+        peer: &PublicKey,
+        tree_id: &ID,
+        agent: &ID,
+        tips: &Snapshot,
+        timestamp_ms: u64,
+        nonce: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut push = |field: &[u8]| {
+            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(field);
+        };
+        push(b"eidetica/sync/passive-read/v1");
+        push(peer.to_string().as_bytes());
+        push(tree_id.to_string().as_bytes());
+        push(agent.to_string().as_bytes());
+        push(&(tips.len() as u64).to_be_bytes());
+        for tip in tips {
+            push(tip.to_string().as_bytes());
+        }
+        push(&timestamp_ms.to_be_bytes());
+        push(nonce);
+        bytes
+    }
+
     /// Sign a request to `server_pubkey` for `tree_id` at `tips`.
     ///
     /// # Panics
@@ -436,6 +511,70 @@ mod request_auth_tests {
     use super::*;
 
     #[test]
+    fn passive_proof_binds_request_and_is_domain_separated() {
+        let key = PrivateKey::generate();
+        let peer = PrivateKey::generate().public_key();
+        let tree = ID::from_bytes("tree");
+        let agent = ID::from_bytes("agent");
+        let tips = Snapshot::from(vec![ID::from_bytes("tip")]);
+        let proof = SyncRequestAuth::try_sign_passive(&key, &peer, &tree, &agent, &tips, 100)
+            .expect("sign passive read proof");
+        assert!(proof.verify_passive(&peer, &tree, &agent, &tips).is_ok());
+        for (peer, tree, agent, tips) in [
+            (&key.public_key(), &tree, &agent, &tips),
+            (&peer, &agent, &agent, &tips),
+            (&peer, &tree, &tree, &tips),
+            (&peer, &tree, &agent, &Snapshot::EMPTY),
+        ] {
+            assert!(proof.verify_passive(peer, tree, agent, tips).is_err());
+        }
+        let mut tampered = proof.clone();
+        tampered.timestamp_ms += 1;
+        assert!(
+            tampered
+                .verify_passive(&peer, &tree, &agent, &tips)
+                .is_err()
+        );
+        let mut tampered = proof.clone();
+        tampered.nonce.push(0);
+        assert!(
+            tampered
+                .verify_passive(&peer, &tree, &agent, &tips)
+                .is_err()
+        );
+
+        assert!(proof.verify(&peer, &tree, &tips, &[]).is_err());
+        let mut membership_projection = proof;
+        membership_projection.membership = true;
+        assert!(
+            membership_projection
+                .verify_request(&peer, &tree, &tips, &[], None, Some(Permission::Read))
+                .is_err()
+        );
+        let ordinary = SyncRequestAuth::sign(&key, &peer, &tree, &tips, &[], 100);
+        assert!(
+            ordinary
+                .verify_passive(&peer, &tree, &agent, &tips)
+                .is_err()
+        );
+        let mut membership = SyncRequestAuth::try_sign_access(
+            &key,
+            &peer,
+            &tree,
+            &tips,
+            100,
+            Some(Permission::Read),
+        )
+        .expect("sign membership proof");
+        membership.membership = false;
+        assert!(
+            membership
+                .verify_passive(&peer, &tree, &agent, &tips)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn membership_proof_binds_mode_and_permission() {
         let key = PrivateKey::generate();
         let peer = PrivateKey::generate().public_key();
@@ -516,6 +655,17 @@ pub enum SyncRequest {
     SyncTree(SyncTreeRequest),
     /// Send entries for synchronization (backward compatibility)
     SendEntries(Vec<Entry>),
+    /// Read an authorized snapshot without joining the tree or setting up a return route.
+    PassiveRead {
+        /// Database to read.
+        tree_id: ID,
+        /// Agent whose authority the signer is claiming.
+        agent: ID,
+        /// Known tips; empty requests the full authorized history.
+        tips: Snapshot,
+        /// Proof of key possession bound to the passive request.
+        auth: SyncRequestAuth,
+    },
 }
 
 /// Response messages returned from a sync peer.
@@ -548,6 +698,8 @@ pub enum SyncResponse {
     Count(usize),
     /// Error response
     Error(String),
+    /// Missing entries and frontier from a passive read's authorized snapshot.
+    PassiveRead(IncrementalResponse),
 }
 
 /// Current protocol version - 0 indicates unstable.

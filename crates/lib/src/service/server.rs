@@ -883,6 +883,25 @@ async fn dispatch_inner(
             handle_session_key_register(state, pubkey, &signature)
         }
 
+        ServiceRequest::PassiveReadPrepare {
+            ticket,
+            peer,
+            agent,
+            key,
+        } => {
+            proven_acting_key(state, &SigKey::from_pubkey(&key))?;
+            let sync = instance.sync().ok_or(SyncError::SyncNotEnabled)?;
+            let (address, tips) = sync
+                .prepare_passive_read(&ticket, &peer, &agent, &key)
+                .await?;
+            Ok(ServiceResponse::PassiveReadRoute { address, tips })
+        }
+        ServiceRequest::PassiveRead(request) => {
+            proven_acting_key(state, &SigKey::from_pubkey(&request.auth.key))?;
+            let sync = instance.sync().ok_or(SyncError::SyncNotEnabled)?;
+            let snapshot = sync.passive_read(*request).await?;
+            Ok(ServiceResponse::PassiveReadSnapshot(snapshot))
+        }
         // === Post-auth: ticket bootstrap ===
         ServiceRequest::TicketBootstrapPrepare { ticket } => {
             require_authenticated(state, "TicketBootstrapPrepare")?;
