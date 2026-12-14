@@ -2736,3 +2736,77 @@ async fn test_structured_declare_refuses_concurrent_password_registration() {
     let tx = tx_at(&db, &[&id]).await;
     tx.get_store::<E<A>>("subject").await.unwrap();
 }
+
+#[tokio::test]
+async fn test_structured_doc_writer_cannot_shadow_literal_with_legacy_path() {
+    let (_fixture, db) = setup_tree().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("legacy.notes")
+        .await
+        .unwrap()
+        .set_literal("key", "kept")
+        .await
+        .unwrap();
+    S::<A>::declare(&tx, "literal.notes", Doc::new())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let before = db.snapshot().await.unwrap();
+
+    let tx = db.new_transaction().await.unwrap();
+    DocStore::load(&tx, "literal.notes".into())
+        .await
+        .unwrap()
+        .get_value_mut("key")
+        .set(Value::Int(1))
+        .await
+        .unwrap();
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_entry("literal.notes", "docstore:v0", Doc::new())
+        .await
+        .unwrap();
+    assert_unresolved(tx.commit().await.unwrap_err(), "ambiguous");
+    assert_eq!(db.snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn test_structured_refuses_docstore_bytes_without_a_matching_handle() {
+    let (_fixture, db) = setup_tree().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<S>("subject")
+        .await
+        .unwrap()
+        .apply(events("kept"))
+        .await
+        .unwrap();
+    tx.get_store::<S>("unrelated").await.unwrap();
+    tx.commit().await.unwrap();
+    let before = db.snapshot().await.unwrap();
+
+    for open_unrelated in [true, false] {
+        let tx = db.new_transaction().await.unwrap();
+        if open_unrelated {
+            tx.get_store::<S>("unrelated").await.unwrap();
+        }
+        DocStore::load(&tx, "subject".into())
+            .await
+            .unwrap()
+            .set("k", "not committed")
+            .await
+            .unwrap();
+        assert_unresolved(tx.commit().await.err().unwrap(), "no encoder Type");
+        assert_eq!(db.snapshot().await.unwrap(), before);
+    }
+    assert_eq!(
+        db.get_store_viewer::<S>("subject")
+            .await
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .into_value(),
+        events("kept")
+    );
+}

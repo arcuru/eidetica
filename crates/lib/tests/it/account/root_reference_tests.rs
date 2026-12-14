@@ -1,12 +1,13 @@
 //! Application references are stored and opened through the AccountSession,
 //! not through a mandatory account catalog or raw Account stores.
 use eidetica::{
-    AccountSession, Database, Error, ID, Instance, NewAccount, Store,
+    AccountSession, Database, Error, ID, Instance, NewAccount,
     account::AccountError,
-    auth::SigKey,
+    auth::{SigKey, types::AuthInfo},
     backend::database::InMemory,
-    crdt::{Doc, doc::Value},
-    store::{DocStore, StoreError, Table},
+    crdt::{Codec, Doc, doc::Value},
+    entry::Entry,
+    store::{StoreError, Table},
 };
 
 use super::helpers::setup_instance_with_user;
@@ -177,6 +178,47 @@ async fn test_account_root_reference_rejects_path_names_without_mutation() {
     }
 }
 
+async fn write_raw_reference(_instance: &Instance, session: &AccountSession, value: Value) {
+    let db = session.account().database();
+    let tips = db.snapshot().await.unwrap();
+    let [parent_id] = tips.as_ref() else {
+        panic!("expected one account tip: {tips:?}");
+    };
+    let parent = db.get_entry(parent_id).await.unwrap();
+    assert!(parent.in_subtree("refs:app"));
+    let key = session
+        .get_signing_key(&session.get_default_key().unwrap())
+        .unwrap();
+    let auth = AuthInfo::from_pubkey(&key.public_key());
+    let mut delta = Doc::new();
+    delta.set_literal("root", value);
+    // Table rows normally wrap JSON in Value::Text. Write the same Doc delta
+    // format directly to preserve the non-text values exactly under table:v0.
+    let entry = Entry::builder(db.root_id().clone())
+        .set_parents(vec![parent_id.clone()])
+        .set_height(parent.height() + 1)
+        .set_subtree_parents("refs:app", vec![parent_id.clone()])
+        .set_subtree_data("refs:app", delta.encode().unwrap())
+        .set_metadata(parent.metadata().unwrap().clone())
+        .set_auth(auth.clone())
+        .build()
+        .unwrap()
+        .sign(&key)
+        .unwrap();
+    let id = entry.id();
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(conn) = _instance.remote_connection() {
+        conn.submit_signed_entry(db.root_id().clone(), auth.key, entry)
+            .await
+            .unwrap();
+        assert_eq!(db.snapshot().await.unwrap().as_ref(), &[id]);
+        return;
+    }
+    db.insert_raw(entry).await.unwrap();
+    db.verify().await.unwrap();
+    assert_eq!(db.snapshot().await.unwrap().as_ref(), &[id]);
+}
+
 #[tokio::test]
 async fn test_account_root_reference_rejects_nontext_metadata() {
     let (instance, _) = setup_instance_with_user("application", "").await;
@@ -189,19 +231,7 @@ async fn test_account_root_reference_rejects_nontext_metadata() {
             session.reference(APP, "root").await.unwrap(),
             Some(target.clone())
         );
-        let tx = session
-            .account()
-            .database()
-            .new_transaction()
-            .await
-            .unwrap();
-        DocStore::load(&tx, "refs:app".into())
-            .await
-            .unwrap()
-            .set("root", value)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
+        write_raw_reference(&instance, &session, value).await;
         assert!(
             matches!(session.reference(APP, "root").await, Err(Error::Store(e)) if matches!(e.as_ref(), StoreError::TypeMismatch { .. }))
         );
@@ -209,19 +239,8 @@ async fn test_account_root_reference_rejects_nontext_metadata() {
             matches!(session.open_reference(APP, "root").await, Err(Error::Store(e)) if matches!(e.as_ref(), StoreError::TypeMismatch { .. }))
         );
     }
-    let tx = session
-        .account()
-        .database()
-        .new_transaction()
-        .await
-        .unwrap();
-    DocStore::load(&tx, "refs:app".into())
-        .await
-        .unwrap()
-        .delete("root")
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
+    assert!(session.remove_reference(APP, "root").await.unwrap());
+    assert!(!session.remove_reference(APP, "root").await.unwrap());
     assert_eq!(session.reference(APP, "root").await.unwrap(), None);
 }
 

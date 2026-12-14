@@ -893,13 +893,16 @@ impl AccountSession {
         let tx = self.account.database().new_transaction().await?;
         // As in reference(), use the underlying Doc, not the typed Table
         // projection. An explicit unlink can remove a malformed value too.
-        if !DocStore::load(&tx, store)
+        if DocStore::load(&tx, store.clone())
             .await?
-            .delete_literal(name)
+            .get_all()
             .await?
+            .get_literal(name)
+            .is_none()
         {
             return Ok(false);
         }
+        tx.get_store::<Table<ID>>(store).await?.stage_delete(name)?;
         tx.commit().await?;
         Ok(true)
     }

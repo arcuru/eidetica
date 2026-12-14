@@ -10,6 +10,16 @@ use crate::{
 };
 use async_trait::async_trait;
 
+/// A Store whose persisted grammar permits DocStore mutations.
+///
+/// This is a write contract, not just the ability to read old Docs. Only
+/// accept IDs owned by this Store for which DocStore edits are valid under
+/// every supported config. Use [`DocStore::load_for`] inside the delegate.
+pub trait DocStoreDelegate: Store<Data = Doc> {
+    /// Whether this Store can emit DocStore edits under this exact Type.
+    fn accepts_doc_writes(type_id: &str) -> bool;
+}
+
 /// A document-oriented Store providing ergonomic access to Doc CRDT data.
 ///
 /// DocStore wraps the [`Doc`](crate::crdt::Doc) CRDT to provide path-based access to nested
@@ -31,6 +41,7 @@ use async_trait::async_trait;
 pub struct DocStore {
     pub(crate) name: String,
     pub(crate) txn: Transaction,
+    pub(crate) writer: fn(&str) -> bool,
 }
 
 impl Registered for DocStore {
@@ -47,6 +58,7 @@ impl Store for DocStore {
         Ok(Self {
             name: subtree_name,
             txn: txn.clone(),
+            writer: Self::supports_type_id,
         })
     }
 
@@ -60,6 +72,22 @@ impl Store for DocStore {
 }
 
 impl DocStore {
+    /// Load this Doc on behalf of its owning Store. Commit checks every
+    /// writer against the final declaration, including edits made before
+    /// this handle was created. Ordinary `load` only writes DocStore Types
+    /// or unregistered Docs; neither constructor restricts raw reads.
+    pub async fn load_for<S: DocStoreDelegate>(txn: &Transaction, name: String) -> Result<Self> {
+        let mut handle = Self::load(txn, name).await?;
+        handle.writer = |id| S::supports_type_id(id) && S::accepts_doc_writes(id);
+        Ok(handle)
+    }
+
+    pub(super) async fn stage_doc(&self, bytes: Vec<u8>) -> Result<()> {
+        self.txn
+            .stage_subtree(&self.name, bytes, Some(self.writer))
+            .await
+    }
+
     /// Gets one literal top-level key, without parsing dots or normalizing text.
     ///
     /// Reads the merged transaction view, including staged tombstones. Returns
@@ -88,7 +116,7 @@ impl DocStore {
     pub async fn set_literal(&self, key: impl Into<String>, value: impl Into<Value>) -> Result<()> {
         let mut data = self.local_data()?.unwrap_or_default();
         data.set_literal(key, value);
-        self.txn.update_subtree(&self.name, data.encode()?).await
+        self.stage_doc(data.encode()?).await
     }
 
     /// Stages deletion of one literal top-level key via a tombstone.
@@ -267,7 +295,7 @@ impl DocStore {
 
         // Serialize and update the transaction
         let serialized = data.encode()?;
-        self.txn.update_subtree(&self.name, serialized).await?;
+        self.stage_doc(serialized).await?;
 
         Ok(previous)
     }
@@ -826,7 +854,7 @@ impl DocStore {
 
         // Serialize and update the transaction
         let serialized = data.encode()?;
-        self.txn.update_subtree(&self.name, serialized).await
+        self.stage_doc(serialized).await
     }
 
     /// Sets a value at the given path with string paths for runtime normalization
@@ -953,7 +981,7 @@ impl DocStore {
 
         // Serialize and update the transaction
         let serialized = data.encode()?;
-        self.txn.update_subtree(&self.name, serialized).await?;
+        self.stage_doc(serialized).await?;
         Ok(true)
     }
 

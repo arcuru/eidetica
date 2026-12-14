@@ -133,7 +133,7 @@ mod structured;
 pub use structured::StructuredStore;
 
 mod docstore;
-pub use docstore::{DocStore, DocStoreInit};
+pub use docstore::{DocStore, DocStoreDelegate, DocStoreInit};
 
 mod value_editor;
 pub use value_editor::ValueEditor;

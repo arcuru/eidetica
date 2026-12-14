@@ -1,7 +1,7 @@
 # Structured Stores
 
 `StructuredStore<T>` is an opt-in whole-state Store for applications that supply a Serde value, its CRDT merge, and one exact persisted Type through `StructuredType`.
-Existing `DocStore`, `Table`, and their persisted formats are unchanged.
+The persisted formats of `DocStore` and `Table` are unchanged.
 
 ```rust,no_run
 use eidetica::{Database, Result, Store, crdt::{Doc, Lww}};
@@ -53,6 +53,12 @@ Use it to change a Type, or to settle conflicting declarations. Values staged un
 If concurrent declarations disagree, or a removal races a declaration, there is no Type. Nothing picks a winner by height, ID, or arrival.
 A new contribution there needs an explicit declaration in the same Entry or an earlier one that descends from the conflict. That choice does not repair a contribution already made at the conflict.
 Ordinary open checks the verified history before creating a registration. A removal requires an explicit declaration. `Registry::set_subtree_settings` refuses conflicting rows and writes only settings, so an offline settings change does not redeclare an older Type.
+
+## Delegating writes to DocStore
+
+`DocStore::load` still allows raw reads. Its writes require an unregistered Doc or a DocStore declaration at commit, even if no structured handle was opened.
+If your Store uses DocStore internally, implement `DocStoreDelegate` and use `DocStore::load_for::<Self>(txn, name)` instead. Explicitly accept only the Type IDs for which Doc edits are valid; read compatibility alone is insufficient.
+Commit checks every writer of a patch, not just the last handle. It resolves the declaration from verified main history for each changed Doc, including legacy dotted paths and unlocked password metadata. This adds a history walk per changed Doc, not per key. System subtrees have no Store registration.
 
 ## Inspecting and reading
 

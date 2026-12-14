@@ -49,13 +49,9 @@ async fn test_index_store_register_subtree() {
     store.set("key", "value").await.unwrap();
     tx.commit().await.unwrap();
 
-    // Update the registration to custom values
+    // Changing the Type is a declaration, not a DocStore write under that Type.
     let tx = database.new_transaction().await.unwrap();
     let index = tx.get_index().await.unwrap();
-    let store = tx.get_store::<DocStore>("my_subtree").await.unwrap();
-    store.set("key2", "value2").await.unwrap();
-
-    // Now update the index with custom type and config
     index
         .set_entry(
             "my_subtree",
@@ -422,7 +418,11 @@ async fn test_manual_index_update_with_subtree_modification() {
 
     // Update index metadata
     index
-        .set_entry("my_subtree", "docstore:v2", doc_config(&[("version", "2")]))
+        .set_entry(
+            "my_subtree",
+            DocStore::type_id(),
+            doc_config(&[("version", "2")]),
+        )
         .await
         .unwrap();
 
@@ -437,7 +437,8 @@ async fn test_manual_index_update_with_subtree_modification() {
     let tx = database.new_transaction().await.unwrap();
     let index = tx.get_index().await.unwrap();
     let info = index.get_entry("my_subtree").await.unwrap();
-    assert_eq!(info.type_id, "docstore:v2");
+    assert_eq!(info.type_id, DocStore::type_id());
+    assert_eq!(info.config, doc_config(&[("version", "2")]));
 }
 
 // ============================================================================
