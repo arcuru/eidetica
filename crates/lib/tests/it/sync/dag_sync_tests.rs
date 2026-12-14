@@ -1,9 +1,8 @@
-//! Tests for DAG traversal sync functionality.
+//! Tests for DAG storage fixtures and sync transports.
 //!
-//! This module tests the new BackgroundSync DAG traversal methods that ensure
-//! proper parent-child ordering during synchronization.
+//! The manual-copy fixtures exercise storage, not protocol exchange.
 
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 
 use eidetica::{
     Database,
@@ -21,7 +20,7 @@ use super::helpers;
 use iroh::endpoint::PortmapperConfig;
 
 /// Helper to create a test entry with specific parents
-fn create_entry_with_parents(tree_id: &ID, parents: Vec<ID>) -> Entry {
+fn create_entry_with_parents(tree_id: &ID, parents: Vec<ID>, data: &str) -> Entry {
     let mut builder = Entry::builder(tree_id.clone());
 
     if !parents.is_empty() {
@@ -29,7 +28,7 @@ fn create_entry_with_parents(tree_id: &ID, parents: Vec<ID>) -> Entry {
     }
 
     builder
-        .set_subtree_data("data", r#"{"test": true}"#)
+        .set_subtree_data("data", data)
         .build()
         .expect("Test entry should build successfully")
 }
@@ -48,7 +47,7 @@ fn create_linear_chain(count: usize) -> Vec<Entry> {
         } else {
             // Create child entry with parent
             let parents = vec![entries[i - 1].id().clone()];
-            create_entry_with_parents(&entries[0].id(), parents)
+            create_entry_with_parents(&entries[0].id(), parents, r#"{"test": true}"#)
         };
 
         entries.push(entry);
@@ -69,14 +68,21 @@ fn create_dag_structure() -> Vec<Entry> {
     entries.push(root.clone());
 
     // Two branches from root
-    let branch1 = create_entry_with_parents(&root.id(), vec![root.id().clone()]);
-    let branch2 = create_entry_with_parents(&root.id(), vec![root.id().clone()]);
+    let branch1 = create_entry_with_parents(&root.id(), vec![root.id()], r#"{"branch": 1}"#);
+    let branch2 = create_entry_with_parents(&root.id(), vec![root.id()], r#"{"branch": 2}"#);
+    assert_ne!(
+        branch1.id(),
+        branch2.id(),
+        "DAG siblings must have distinct IDs"
+    );
     entries.push(branch1.clone());
     entries.push(branch2.clone());
 
     // Merge entry with both branches as parents
-    let merge =
-        create_entry_with_parents(&root.id(), vec![branch1.id().clone(), branch2.id().clone()]);
+    let mut parents = vec![branch1.id(), branch2.id()];
+    parents.sort();
+    let merge = create_entry_with_parents(&root.id(), parents.clone(), r#"{"test": true}"#);
+    assert_eq!(merge.parents().unwrap(), parents);
     entries.push(merge);
 
     entries
@@ -182,7 +188,6 @@ async fn test_dag_sync_branching_structure() {
     let root = &dag_entries[0];
     let branch1 = &dag_entries[1];
     let branch2 = &dag_entries[2];
-    let merge = &dag_entries[3];
 
     // Root has no parents
     assert_eq!(root.parents().unwrap().len(), 0);
@@ -190,13 +195,6 @@ async fn test_dag_sync_branching_structure() {
     // Branches have root as parent
     assert_eq!(branch1.parents().unwrap(), vec![root.id().clone()]);
     assert_eq!(branch2.parents().unwrap(), vec![root.id().clone()]);
-
-    // Merge has both branches as parents
-    let merge_parents: HashSet<_> = merge.parents().unwrap().into_iter().collect();
-    let expected_parents: HashSet<_> = vec![branch1.id().clone(), branch2.id().clone()]
-        .into_iter()
-        .collect();
-    assert_eq!(merge_parents, expected_parents);
 }
 
 #[tokio::test]
@@ -294,7 +292,7 @@ async fn test_dag_sync_empty_sets() {
 }
 
 #[tokio::test]
-async fn test_sync_flow_integration() {
+async fn test_manual_dag_copy_into_empty_backend() {
     let (base_db1, _sync1) = helpers::setup().await;
     let (base_db2, _sync2) = helpers::setup().await;
 
@@ -310,16 +308,7 @@ async fn test_sync_flow_integration() {
             .unwrap();
     }
 
-    // Simulate what would happen during sync:
-
-    // 1. Simulate tips (since set_tips is not available)
-    let tips1 = [dag_entries.last().unwrap().id().clone()];
-    let tips2: Vec<ID> = vec![]; // Backend2 starts with no entries
-
-    assert_eq!(tips1.len(), 1, "Backend1 should have 1 tip");
-    assert_eq!(tips2.len(), 0, "Backend2 should have 0 tips initially");
-
-    // 2. Identify missing entries (backend2 is missing everything)
+    // Identify missing entries for manual copying (no Sync API calls).
     let mut missing_entries = Vec::new();
     for entry in &dag_entries {
         if !base_db2.has_entry(&entry.id()).await {
@@ -333,8 +322,7 @@ async fn test_sync_flow_integration() {
         "Backend2 should be missing all 4 entries"
     );
 
-    // 3. Store entries in dependency order (root first, then children)
-    // For this test, we'll store them in the order they were created
+    // Store entries in dependency order (root first, then children).
     for entry in missing_entries {
         base_db2.backend().put_verified(entry).await.unwrap();
     }
@@ -353,12 +341,9 @@ async fn test_sync_flow_integration() {
 }
 
 #[tokio::test]
-async fn test_bidirectional_sync_flow() {
+async fn test_manual_copy_of_distinct_branches_between_backends() {
     let (base_db1, _sync1) = helpers::setup().await;
     let (base_db2, _sync2) = helpers::setup().await;
-
-    let tree_id = "bidirectional_tree";
-    let _tree_id_val: ID = ID::from_bytes(tree_id);
 
     // Create different chains in each database
     let chain1 = create_linear_chain(3);
@@ -370,11 +355,16 @@ async fn test_bidirectional_sync_flow() {
         // Add different entries building from the same root
         for i in 1..3 {
             let parent_id = branch[i - 1].id().clone();
-            let entry = create_entry_with_parents(&root.id(), vec![parent_id]);
+            let entry = create_entry_with_parents(&root.id(), vec![parent_id], r#"{"branch": 2}"#);
             branch.push(entry);
         }
         branch
     };
+    assert_ne!(
+        chain1[1].id(),
+        chain2[1].id(),
+        "Branch siblings must have distinct IDs"
+    );
 
     // Store chain1 in backend1
     for entry in &chain1 {
@@ -394,9 +384,7 @@ async fn test_bidirectional_sync_flow() {
             .unwrap();
     }
 
-    // Simulate bidirectional sync
-
-    // Find what backend2 needs from backend1 (entries 1,2 from chain1)
+    // Find entries to copy manually from backend1 to backend2.
     let mut missing_in_2 = Vec::new();
     for entry in &chain1[1..] {
         // Skip root which backend2 already has
@@ -404,13 +392,7 @@ async fn test_bidirectional_sync_flow() {
             missing_in_2.push(entry.clone());
         }
     }
-
-    // Store missing entries in backend2
-    for entry in missing_in_2 {
-        base_db2.backend().put_verified(entry).await.unwrap();
-    }
-
-    // Backend2 -> Backend1 sync
+    // Find entries to copy manually from backend2 to backend1.
     let mut missing_in_1 = Vec::new();
     for entry in &chain2[1..] {
         // Skip root which backend1 already has
@@ -418,8 +400,21 @@ async fn test_bidirectional_sync_flow() {
             missing_in_1.push(entry.clone());
         }
     }
+    assert_eq!(
+        missing_in_2.len(),
+        2,
+        "Backend2 should lack both entries on branch 1"
+    );
+    assert_eq!(
+        missing_in_1.len(),
+        2,
+        "Backend1 should lack both entries on branch 2"
+    );
 
-    // Store missing entries in backend1
+    // Store the missing entries directly, without protocol exchange.
+    for entry in missing_in_2 {
+        base_db2.backend().put_verified(entry).await.unwrap();
+    }
     for entry in missing_in_1 {
         base_db1.backend().put_verified(entry).await.unwrap();
     }
