@@ -1,0 +1,90 @@
+syntax = "proto3";
+package eidetica.service.v1;
+
+// Local UDS Capture adapter. No credential release or server-side signing.
+service Reads {
+  rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
+  // Client: Query, then signature over the RPC-local Challenge, then half-close.
+  // Server: Challenge, then Start, then End and clean OK trailers.
+  // A typed failure can End without Challenge or Start.
+  rpc Read(stream ReadInput) returns (stream ReadFrame);
+}
+
+message CapabilityRequest {}
+message Capabilities {
+  uint32 revision = 1;
+  bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
+  reserved 3 to 6;
+}
+
+message ReadInput {
+  oneof frame {
+    Query query = 1;
+    bytes signature = 2; // 64 raw Ed25519 signature bytes.
+  }
+}
+
+// IDs are nonempty canonical base32lower DAG-CBOR CIDv1 strings.
+// Snapshot is a root cut; tip sets normalize to sorted (CID tuple) unique IDs.
+message Snapshot { repeated string tips = 1; }
+message Capture {}
+message Query {
+  uint32 revision = 1;
+  string database = 2;
+  string public_key = 3; // ed25519:<standard padded base64>.
+  SignerIdentity identity = 4;
+  repeated string require = 5; // Baseline supports no required extensions.
+  oneof operation {
+    Capture capture = 6;
+  }
+  reserved 7, 8; // Unshipped operations.
+}
+
+message SignerIdentity {
+  oneof hint {
+    string key = 1; // Must equal public_key.
+    string name = 2;
+    bool global = 3; // Must be true and delegation must be empty.
+  }
+  // Ordered delegation roots. Caller-selected authority tips are not an input.
+  repeated string delegation = 4;
+}
+
+message Challenge {
+  bytes producer = 1;
+  bytes nonce = 2; // 32 random bytes, valid on this RPC only.
+}
+message Context {
+  bytes producer = 1;
+  string database = 2;
+  Snapshot at = 3;
+  Format format = 4;
+  reserved 5, 6;
+}
+enum Format {
+  FORMAT_UNSPECIFIED = 0;
+  SNAPSHOT = 1;
+  reserved 2, 3;
+}
+message ReadFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    Context start = 2;
+    End end = 4;
+  }
+  reserved 3; // Capture has no body.
+}
+message End {
+  Outcome outcome = 1;
+  Context context = 2; // Required and identical to Start for COMPLETE only.
+}
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  COMPLETE = 1;
+  REFUSED = 2;
+  DENIED = 3;
+  INVALID_BOUNDARY = 4;
+  UNAVAILABLE_HISTORY = 5;
+  UNSUPPORTED = 6;
+  LIMIT = 7;
+}
