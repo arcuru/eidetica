@@ -12,6 +12,29 @@ use crate::{Result, Snapshot};
 use super::{SqlxBackend, SqlxResultExt};
 use crate::backend::database::sorting;
 
+/// Recursive step that follows Store parent edges from each row `a` of `cte`.
+///
+/// Only entries in `tree` with membership in `store` are expanded. Missing and
+/// foreign entries stay in the CTE so the caller can report them.
+///
+/// The joins are `CROSS JOIN`s with their conditions in `WHERE` because SQLite
+/// never reorders a `CROSS JOIN`. Each step therefore starts from the entry it
+/// reached and probes the other tables by key. Without `ANALYZE` statistics,
+/// SQLite otherwise drives from an index keyed only by Store name and visits
+/// every same-name edge in every tree for each ancestor. PostgreSQL plans this
+/// form like an ordinary inner join.
+fn store_parent_step(cte: &str, tree: &str, store: &str) -> String {
+    format!(
+        "FROM {cte} a
+            CROSS JOIN entries child
+            CROSS JOIN subtrees cs
+            CROSS JOIN store_parents sp
+            WHERE child.id = a.id AND child.tree_id = {tree}
+              AND cs.entry_id = a.id AND cs.store_name = {store} AND cs.tree_id = {tree}
+              AND sp.child_id = a.id AND sp.store_name = {store}"
+    )
+}
+
 #[cfg(test)]
 type SnapshotPause = (
     tokio::sync::oneshot::Sender<()>,
@@ -113,6 +136,59 @@ pub async fn try_verified_store_boundary(
     )))
 }
 
+fn store_snapshot_at_sql(start_count: usize) -> String {
+    let start_selects: Vec<String> = (1..=start_count)
+        .map(|i| format!("SELECT ${} AS id", i + 2)) // $1 store, $2 tree
+        .collect();
+    let starts_union = start_selects.join(" UNION ALL ");
+
+    // CTE query that:
+    // 1. Recursively traverses ancestors via tree_parents
+    // 2. Joins with subtrees to find entries in the store
+    // 3. Finds tips by excluding entries that are parents of other reachable entries
+    format!(
+        "WITH RECURSIVE reachable AS (
+            -- Start from main_entries
+            {starts_union}
+
+            UNION
+
+            -- Follow tree parents
+            SELECT tp.parent_id AS id
+            FROM reachable r
+            JOIN tree_parents tp ON tp.child_id = r.id
+        ),
+        -- Filter to entries that are in the store, probing each reached entry
+        -- (see store_parent_step for why this is a CROSS JOIN)
+        store_entries AS (
+            SELECT DISTINCT r.id
+            FROM reachable r
+            CROSS JOIN subtrees s
+            WHERE s.entry_id = r.id AND s.store_name = $1
+        ),
+        -- Find entries that are parents of other store entries
+        non_tips AS (
+            SELECT DISTINCT sp.parent_id AS id
+            FROM store_entries se
+            JOIN store_parents sp ON sp.child_id = se.id AND sp.store_name = $1
+            WHERE sp.parent_id IN (SELECT id FROM store_entries)
+        )
+        -- Return both tips and any incomplete or foreign ancestry. A single
+        -- statement snapshot makes the completeness check and tip result agree.
+        SELECT se.id, CAST(NULL AS TEXT), CAST(NULL AS INTEGER)
+        FROM store_entries se
+        WHERE se.id NOT IN (SELECT id FROM non_tips)
+
+        UNION ALL
+
+        SELECT CAST(NULL AS TEXT), r.id,
+               CASE WHEN e.id IS NULL THEN 0 ELSE 1 END
+        FROM reachable r
+        LEFT JOIN entries e ON e.id = r.id
+        WHERE e.id IS NULL OR e.tree_id <> $2"
+    )
+}
+
 /// Get store tips that are reachable from the given main tree entries.
 pub async fn store_snapshot_at(
     backend: &SqlxBackend,
@@ -170,54 +246,7 @@ pub async fn store_snapshot_at(
 
     // Historical boundaries traverse immutable ancestry. Report a missing or
     // foreign ancestor instead of silently materializing partial settings.
-    let start_selects: Vec<String> = (1..=main_entries.len())
-        .map(|i| format!("SELECT ${} AS id", i + 2)) // $1 store, $2 tree
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
-
-    // CTE query that:
-    // 1. Recursively traverses ancestors via tree_parents
-    // 2. Joins with subtrees to find entries in the store
-    // 3. Finds tips by excluding entries that are parents of other reachable entries
-    let sql = format!(
-        "WITH RECURSIVE reachable AS (
-            -- Start from main_entries
-            {starts_union}
-
-            UNION
-
-            -- Follow tree parents
-            SELECT tp.parent_id AS id
-            FROM reachable r
-            JOIN tree_parents tp ON tp.child_id = r.id
-        ),
-        -- Filter to entries that are in the store
-        store_entries AS (
-            SELECT DISTINCT r.id
-            FROM reachable r
-            JOIN subtrees s ON s.entry_id = r.id AND s.store_name = $1
-        ),
-        -- Find entries that are parents of other store entries
-        non_tips AS (
-            SELECT DISTINCT sp.parent_id AS id
-            FROM store_entries se
-            JOIN store_parents sp ON sp.child_id = se.id AND sp.store_name = $1
-            WHERE sp.parent_id IN (SELECT id FROM store_entries)
-        )
-        -- Return both tips and any incomplete or foreign ancestry. A single
-        -- statement snapshot makes the completeness check and tip result agree.
-        SELECT se.id, CAST(NULL AS TEXT), CAST(NULL AS INTEGER)
-        FROM store_entries se
-        WHERE se.id NOT IN (SELECT id FROM non_tips)
-
-        UNION ALL
-
-        SELECT CAST(NULL AS TEXT), r.id,
-               CASE WHEN e.id IS NULL THEN 0 ELSE 1 END
-        FROM reachable r
-        LEFT JOIN entries e ON e.id = r.id
-        WHERE e.id IS NULL OR e.tree_id <> $2"
-    );
+    let sql = store_snapshot_at_sql(main_entries.len());
 
     // SAFETY: the only generated fragment is a sequence of numbered bind
     // placeholders derived from `main_entries.len()`; all values remain bound.
@@ -388,6 +417,43 @@ pub async fn find_merge_base(
     }
 }
 
+fn collect_ancestors_sql(frontier_len: usize) -> String {
+    let start_selects: Vec<String> = (1..=frontier_len)
+        .map(|i| {
+            format!(
+                "SELECT CAST(${} AS TEXT) AS id, CAST(0 AS BIGINT) AS depth",
+                i + 2
+            )
+        })
+        .collect();
+    let starts_union = start_selects.join(" UNION ALL ");
+    let step = store_parent_step("ancestors", "$2", "$1");
+
+    // Recursive CTE that tracks depth and collects ancestors
+    // We return both the ancestors and which entries are at max depth (new frontier)
+    format!(
+        "WITH RECURSIVE ancestors AS (
+            {starts_union}
+            UNION
+            SELECT sp.parent_id AS id, a.depth + 1
+            {step}
+              AND a.depth < ${depth_param}
+        )
+        SELECT a.id, CASE WHEN e.tree_id = $2 THEN 1 WHEN e.id IS NOT NULL THEN 0 END,
+               s.height, a.depth,
+               CASE WHEN ${trace_param} = 1 AND NOT EXISTS (
+                   SELECT 1 FROM store_parents sp
+                   WHERE sp.child_id = a.id AND sp.store_name = $1
+               ) THEN 1 ELSE 0 END AS is_root
+        FROM ancestors a
+        LEFT JOIN entries e ON e.id = a.id
+        LEFT JOIN subtrees s ON s.entry_id = a.id AND s.store_name = $1 AND s.tree_id = $2
+        ORDER BY s.height DESC",
+        depth_param = frontier_len + 3,
+        trace_param = frontier_len + 4
+    )
+}
+
 /// Collect ancestors starting from a frontier of entries, up to a depth limit.
 ///
 /// Returns (ancestors with heights, new frontier entries, walked store roots).
@@ -407,44 +473,7 @@ async fn collect_ancestors_from_frontier(
     }
 
     let pool = backend.pool();
-
-    // Build UNION ALL clause for starting entries
-    let start_selects: Vec<String> = (1..=frontier.len())
-        .map(|i| {
-            format!(
-                "SELECT CAST(${} AS TEXT) AS id, CAST(0 AS BIGINT) AS depth",
-                i + 2
-            )
-        })
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
-
-    // Recursive CTE that tracks depth and collects ancestors
-    // We return both the ancestors and which entries are at max depth (new frontier)
-    let sql = format!(
-        "WITH RECURSIVE ancestors AS (
-            {starts_union}
-            UNION
-            SELECT sp.parent_id AS id, a.depth + 1
-            FROM ancestors a
-            JOIN entries child ON child.id = a.id AND child.tree_id = $2
-            JOIN subtrees cs ON cs.entry_id = a.id AND cs.store_name = $1 AND cs.tree_id = $2
-            JOIN store_parents sp ON sp.child_id = a.id AND sp.store_name = $1
-            WHERE a.depth < ${depth_param}
-        )
-        SELECT a.id, CASE WHEN e.tree_id = $2 THEN 1 WHEN e.id IS NOT NULL THEN 0 END,
-               s.height, a.depth,
-               CASE WHEN ${trace_param} = 1 AND NOT EXISTS (
-                   SELECT 1 FROM store_parents sp
-                   WHERE sp.child_id = a.id AND sp.store_name = $1
-               ) THEN 1 ELSE 0 END AS is_root
-        FROM ancestors a
-        LEFT JOIN entries e ON e.id = a.id
-        LEFT JOIN subtrees s ON s.entry_id = a.id AND s.store_name = $1 AND s.tree_id = $2
-        ORDER BY s.height DESC",
-        depth_param = frontier.len() + 3,
-        trace_param = frontier.len() + 4
-    );
+    let sql = collect_ancestors_sql(frontier.len());
 
     // SAFETY: generated fragments contain only numbered bind placeholders whose
     // positions derive from slice lengths; no values are interpolated.
@@ -491,6 +520,30 @@ async fn collect_ancestors_from_frontier(
     Ok((ancestors, new_frontier, roots))
 }
 
+fn is_dominator_sql() -> String {
+    let step = store_parent_step("bypass", "$4", "$3");
+    format!(
+        "WITH RECURSIVE bypass AS (
+            SELECT CAST($1 AS TEXT) AS id
+
+            UNION
+
+            -- Follow parents, blocking the candidate
+            SELECT sp.parent_id AS id
+            {step}
+              AND sp.parent_id != $2
+        )
+        SELECT b.id, CASE WHEN e.tree_id = $4 THEN 1 WHEN e.id IS NOT NULL THEN 0 END, s.height
+        FROM bypass b
+        LEFT JOIN entries e ON e.id = b.id
+        LEFT JOIN subtrees s ON s.entry_id = b.id AND s.store_name = $3 AND s.tree_id = $4
+        WHERE e.id IS NULL OR e.tree_id <> $4 OR s.height IS NULL OR NOT EXISTS (
+            SELECT 1 FROM store_parents sp
+            WHERE sp.child_id = b.id AND sp.store_name = $3
+        )"
+    )
+}
+
 /// Check if candidate is a dominator (all paths pass through it) using recursive CTE.
 ///
 /// Returns true if ALL paths from entry to root pass through candidate.
@@ -511,36 +564,17 @@ async fn is_dominator_cte(
 
     // Return roots reached without crossing the candidate, and report any
     // incomplete edges rather than mistaking them for roots or dead ends.
-    let rows: Vec<(String, Option<i32>, Option<i64>)> = sqlx::query_as(
-        "WITH RECURSIVE bypass AS (
-            SELECT CAST($1 AS TEXT) AS id
-
-            UNION
-
-            -- Follow parents, blocking the candidate
-            SELECT sp.parent_id AS id
-            FROM bypass b
-            JOIN entries child ON child.id = b.id AND child.tree_id = $4
-            JOIN subtrees cs ON cs.entry_id = b.id AND cs.store_name = $3 AND cs.tree_id = $4
-            JOIN store_parents sp ON sp.child_id = b.id AND sp.store_name = $3
-            WHERE sp.parent_id != $2
-        )
-        SELECT b.id, CASE WHEN e.tree_id = $4 THEN 1 WHEN e.id IS NOT NULL THEN 0 END, s.height
-        FROM bypass b
-        LEFT JOIN entries e ON e.id = b.id
-        LEFT JOIN subtrees s ON s.entry_id = b.id AND s.store_name = $3 AND s.tree_id = $4
-        WHERE e.id IS NULL OR e.tree_id <> $4 OR s.height IS NULL OR NOT EXISTS (
-            SELECT 1 FROM store_parents sp
-            WHERE sp.child_id = b.id AND sp.store_name = $3
-        )",
-    )
-    .bind(entry.to_string())
-    .bind(candidate.to_string())
-    .bind(store)
-    .bind(tree.to_string())
-    .fetch_all(pool)
-    .await
-    .sql_context("Failed to check dominator")?;
+    let sql = is_dominator_sql();
+    // SAFETY: the only generated fragment is the fixed Store parent step with
+    // numbered placeholders; all values remain bound.
+    let rows: Vec<(String, Option<i32>, Option<i64>)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(entry.to_string())
+        .bind(candidate.to_string())
+        .bind(store)
+        .bind(tree.to_string())
+        .fetch_all(pool)
+        .await
+        .sql_context("Failed to check dominator")?;
 
     for (id, in_tree, height) in &rows {
         validate_store_height(&ID::parse(id)?, tree, store, *in_tree, *height)?;
@@ -726,6 +760,38 @@ pub async fn get_tree_from_tips(
     Ok(entries)
 }
 
+fn store_at_sql(tip_count: usize) -> String {
+    // Build UNION ALL clause for starting entries (works in both SQLite and PostgreSQL)
+    let start_selects: Vec<String> = (1..=tip_count)
+        .map(|i| format!("SELECT CAST(${} AS TEXT) AS id", i + 2)) // $1 tree, $2 store
+        .collect();
+    let starts_union = start_selects.join(" UNION ALL ");
+    let step = store_parent_step("ancestors", "$1", "$2");
+
+    // Keep missing tips and malformed parents in the result for validation,
+    // but only expand parents of entries that belong to this Store and tree.
+    format!(
+        "WITH RECURSIVE ancestors AS (
+            SELECT s.id
+            FROM ({starts_union}) AS s
+            LEFT JOIN entries e ON e.id = s.id
+            LEFT JOIN subtrees st ON st.entry_id = s.id AND st.store_name = $2 AND st.tree_id = $1
+            WHERE e.id IS NULL OR (e.tree_id = $1 AND st.entry_id IS NOT NULL)
+
+            UNION
+
+            -- Follow store parents
+            SELECT sp.parent_id AS id
+            {step}
+        )
+        SELECT a.id, CASE WHEN e.tree_id = $1 THEN 1 WHEN e.id IS NOT NULL THEN 0 END,
+               st.height, CASE WHEN e.tree_id = $1 AND st.entry_id IS NOT NULL THEN e.entry_cbor END
+        FROM ancestors a
+        LEFT JOIN entries e ON e.id = a.id
+        LEFT JOIN subtrees st ON st.entry_id = a.id AND st.store_name = $2 AND st.tree_id = $1"
+    )
+}
+
 /// Get entries in a store reachable from the given tips.
 ///
 /// Only includes entries that belong to the specified tree and store. Tips that don't
@@ -741,41 +807,10 @@ pub async fn store_at(
     }
 
     let pool = backend.pool();
+    let sql = store_at_sql(tips.len());
 
-    // Build UNION ALL clause for starting entries (works in both SQLite and PostgreSQL)
-    let start_selects: Vec<String> = (1..=tips.len())
-        .map(|i| format!("SELECT CAST(${} AS TEXT) AS id", i + 2)) // $1 tree, $2 store
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
-
-    // Keep missing tips and malformed parents in the result for validation,
-    // but only expand parents of entries that belong to this Store and tree.
-    let sql = format!(
-        "WITH RECURSIVE ancestors AS (
-            SELECT s.id
-            FROM ({starts_union}) AS s
-            LEFT JOIN entries e ON e.id = s.id
-            LEFT JOIN subtrees st ON st.entry_id = s.id AND st.store_name = $2 AND st.tree_id = $1
-            WHERE e.id IS NULL OR (e.tree_id = $1 AND st.entry_id IS NOT NULL)
-
-            UNION
-
-            -- Follow store parents
-            SELECT sp.parent_id AS id
-            FROM ancestors a
-            JOIN entries child ON child.id = a.id AND child.tree_id = $1
-            JOIN subtrees cs ON cs.entry_id = a.id AND cs.store_name = $2 AND cs.tree_id = $1
-            JOIN store_parents sp ON sp.child_id = a.id AND sp.store_name = $2
-        )
-        SELECT a.id, CASE WHEN e.tree_id = $1 THEN 1 WHEN e.id IS NOT NULL THEN 0 END,
-               st.height, CASE WHEN e.tree_id = $1 AND st.entry_id IS NOT NULL THEN e.entry_cbor END
-        FROM ancestors a
-        LEFT JOIN entries e ON e.id = a.id
-        LEFT JOIN subtrees st ON st.entry_id = a.id AND st.store_name = $2 AND st.tree_id = $1"
-    );
-
-    // SAFETY: `starts_union` contains only numbered bind placeholders generated
-    // from `tips.len()`; tree, store, and tip values remain bind parameters.
+    // SAFETY: only numbered placeholders and the fixed Store parent step are
+    // generated; tree, store, and tip values remain bind parameters.
     let mut query = sqlx::query_as::<_, (String, Option<i32>, Option<i64>, Option<Vec<u8>>)>(
         sqlx::AssertSqlSafe(sql),
     )
@@ -860,6 +895,34 @@ pub async fn get_sorted_store_parents(
     Ok(parents.into_iter().map(|(id, _)| id).collect())
 }
 
+fn get_path_sql(to_count: usize) -> String {
+    // Build UNION ALL clause for starting entries (works in both SQLite and PostgreSQL)
+    let start_selects: Vec<String> = (1..=to_count)
+        .map(|i| format!("SELECT CAST(${} AS TEXT) AS id", i + 3)) // $1 tree, $2 store, $3 from_id
+        .collect();
+    let starts_union = start_selects.join(" UNION ALL ");
+    let step = store_parent_step("path_entries", "$1", "$2");
+
+    // Stop expanding at the exclusive boundary, but validate it if reached.
+    // Without a base the traversal runs to the Store roots.
+    format!(
+        "WITH RECURSIVE path_entries AS (
+            {starts_union}
+
+            UNION
+
+            -- Follow parents back, stopping at from_id
+            SELECT sp.parent_id AS id
+            {step}
+              AND (CAST($3 AS TEXT) IS NULL OR a.id <> $3)
+        )
+        SELECT p.id, CASE WHEN e.tree_id = $1 THEN 1 WHEN e.id IS NOT NULL THEN 0 END, s.height
+        FROM path_entries p
+        LEFT JOIN entries e ON e.id = p.id
+        LEFT JOIN subtrees s ON s.entry_id = p.id AND s.store_name = $2 AND s.tree_id = $1"
+    )
+}
+
 /// Get all entries between from_id and to_ids in a store.
 ///
 /// This correctly handles diamond patterns by finding ALL entries reachable
@@ -878,37 +941,10 @@ pub async fn get_path_from_to(
     }
 
     let pool = backend.pool();
+    let sql = get_path_sql(to_ids.len());
 
-    // Build UNION ALL clause for starting entries (works in both SQLite and PostgreSQL)
-    let start_selects: Vec<String> = (1..=to_ids.len())
-        .map(|i| format!("SELECT CAST(${} AS TEXT) AS id", i + 3)) // $1 tree, $2 store, $3 from_id
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
-
-    // Stop expanding at the exclusive boundary, but validate it if reached.
-    // Without a base the traversal runs to the Store roots.
-    let sql = format!(
-        "WITH RECURSIVE path_entries AS (
-            {starts_union}
-
-            UNION
-
-            -- Follow parents back, stopping at from_id
-            SELECT sp.parent_id AS id
-            FROM path_entries p
-            JOIN entries child ON child.id = p.id AND child.tree_id = $1
-            JOIN subtrees cs ON cs.entry_id = p.id AND cs.store_name = $2 AND cs.tree_id = $1
-            JOIN store_parents sp ON sp.child_id = p.id AND sp.store_name = $2
-            WHERE CAST($3 AS TEXT) IS NULL OR p.id <> $3
-        )
-        SELECT p.id, CASE WHEN e.tree_id = $1 THEN 1 WHEN e.id IS NOT NULL THEN 0 END, s.height
-        FROM path_entries p
-        LEFT JOIN entries e ON e.id = p.id
-        LEFT JOIN subtrees s ON s.entry_id = p.id AND s.store_name = $2 AND s.tree_id = $1"
-    );
-
-    // SAFETY: `starts_union` contains only numbered bind placeholders generated
-    // from `to_ids.len()`; all values remain bound.
+    // SAFETY: only numbered placeholders and the fixed Store parent step are
+    // generated; all values remain bound.
     let mut query =
         sqlx::query_as::<_, (String, Option<i32>, Option<i64>)>(sqlx::AssertSqlSafe(sql))
             .bind(tree.to_string())
@@ -1063,5 +1099,56 @@ mod atomic_tips_tests {
             store_snapshot(&backend, &root_id, store).await.unwrap(),
             vec![child_id]
         );
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    /// SQLite query plan rows as `(id, parent, detail)`.
+    async fn sqlite_plan(sql: String, params: usize) -> Vec<(i64, i64, String)> {
+        let backend = SqlxBackend::sqlite_in_memory().await.unwrap();
+        // SAFETY: a fixed EXPLAIN prefix over production SQL with numbered binds.
+        let sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(sql));
+        for _ in 0..params {
+            query = query.bind(Option::<String>::None);
+        }
+        let rows = query.fetch_all(backend.pool()).await.unwrap();
+        rows.into_iter()
+            .map(|(id, parent, _, d)| (id, parent, d))
+            .collect()
+    }
+
+    /// The fresh databases SQLite traversals run on have no `ANALYZE`
+    /// statistics. Every traversal must start each step from the entries it
+    /// reached and must never search an index by Store name alone, which would
+    /// visit the matching rows of every tree.
+    #[tokio::test]
+    async fn sqlite_traversals_probe_by_entry_without_statistics() {
+        let queries = [
+            ("store_snapshot_at", store_snapshot_at_sql(2), 4),
+            ("collect_ancestors", collect_ancestors_sql(2), 6),
+            ("is_dominator", is_dominator_sql(), 4),
+            ("store_at", store_at_sql(2), 4),
+            ("get_path", get_path_sql(2), 5),
+        ];
+        for (name, sql, params) in queries {
+            let plan = sqlite_plan(sql, params).await;
+            for (_, _, detail) in &plan {
+                assert!(
+                    !detail.contains("(store_name=?)"),
+                    "{name} searches by Store name alone: {plan:#?}"
+                );
+            }
+            for (step, _, _) in plan.iter().filter(|(_, _, d)| d == "RECURSIVE STEP") {
+                let first = plan.iter().find(|(_, parent, _)| parent == step);
+                assert!(
+                    first.is_some_and(|(_, _, d)| d.starts_with("SCAN ")),
+                    "{name} recursive step does not start from reached entries: {plan:#?}"
+                );
+            }
+        }
     }
 }
