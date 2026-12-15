@@ -1,6 +1,7 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use eidetica::{
     Instance, NewAccount,
+    backend::VerificationStatus,
     entry::Entry,
     sync::{Sync, peer_types::Address, transports::iroh::IrohTransport},
 };
@@ -90,6 +91,7 @@ fn bench_iroh_sync_throughput(c: &mut Criterion) {
     // Setup connection once for all benchmarks
     let (base_db1, sync1, _base_db2, sync2, addr2) =
         rt.block_on(async { setup_iroh_sync_pair().await });
+    let engine = base_db1.backend().local_engine().unwrap();
 
     let mut group = c.benchmark_group("iroh_sync_throughput");
     // Reduce sample size and measurement time for network benchmarks
@@ -110,8 +112,17 @@ fn bench_iroh_sync_throughput(c: &mut Criterion) {
                         rt.block_on(async {
                             let entries: Vec<Entry> =
                                 (0..entry_count).map(|_| create_root_entry()).collect();
+                            // Seed Verified custody for these synthetic roots: this
+                            // benchmark measures transport, not entry validation.
                             for entry in &entries {
-                                base_db1.backend().put(entry.clone()).await.unwrap();
+                                engine.put(entry.clone()).await.unwrap();
+                                engine
+                                    .update_verification_status(
+                                        &entry.id(),
+                                        VerificationStatus::Verified,
+                                    )
+                                    .await
+                                    .unwrap();
                             }
                             entries
                         })
