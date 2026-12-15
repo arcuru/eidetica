@@ -89,6 +89,60 @@ impl Identity {
         self.open_database(root_id).await.map(Account::new)
     }
 
+    /// Fetch an already-delegating Account from an ordinary ticket and open it
+    /// using this locally Verified Identity membership and its exact path.
+    ///
+    /// This is a foreground, read-authorized pull, not a membership request,
+    /// Account login, key grant, or enrollment for background sync. The peer
+    /// must support delegated pull v1 and allow serving the entire accepted
+    /// cut. Missing proof, oversized history and moved authority or policy
+    /// refuse the pull; no legacy join or alternate signer is attempted.
+    /// The caller retains the signing key in both embedded and connected use.
+    ///
+    /// Use an encrypted, authenticated transport (e.g. Iroh) for private data
+    /// over an untrusted network. The request signature does not encrypt it.
+    /// A failed local verification or open can leave received entries in storage;
+    /// it does not return an Account or imply that missing Identity proof was fetched.
+    pub async fn fetch_account(&self, ticket: &DatabaseTicket) -> Result<Account> {
+        let instance = self.database.instance()?;
+        let proof = self.database.snapshot().await?;
+        let root = ticket.database_id();
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(connection) = instance.remote_connection() {
+            connection
+                .pull_delegated(
+                    ticket,
+                    self.signing_key(),
+                    self.root_id(),
+                    &proof,
+                    instance.clock().now_millis(),
+                )
+                .await?;
+        } else {
+            self.fetch_local(&instance, ticket, &proof).await?;
+        }
+        #[cfg(not(all(unix, feature = "service")))]
+        self.fetch_local(&instance, ticket, &proof).await?;
+        self.signer
+            .with_identity(self.delegation_key_at(proof.into_tips()))
+            .open_database(&instance, root)
+            .await
+            .map(Account::new)
+    }
+
+    async fn fetch_local(
+        &self,
+        instance: &crate::Instance,
+        ticket: &DatabaseTicket,
+        proof: &crate::Snapshot,
+    ) -> Result<()> {
+        let sync = instance
+            .sync()
+            .ok_or(crate::sync::SyncError::SyncNotEnabled)?;
+        sync.pull_delegated(ticket, self.signing_key(), self.root_id(), proof)
+            .await
+    }
+
     /// Add or update a member key.
     pub async fn add_key(&self, pubkey: &PublicKey, auth_key: AuthKey) -> Result<()> {
         let tx = self.database.new_transaction().await?;

@@ -15,7 +15,7 @@ use super::{
     protocol::{self, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
 };
 use crate::{
-    Database, Entry, Result,
+    Database, Entry, Instance, Result,
     auth::Permission,
     auth::crypto::{PrivateKey, PublicKey},
     crdt::Doc,
@@ -953,26 +953,7 @@ impl Sync {
             .is_some_and(SyncRequestAuth::requires_direct_key);
         let request = SyncRequest::SyncTree(request);
 
-        // Send request via background sync command
-        let (tx, rx) = oneshot::channel();
-        self.background_tx
-            .get()
-            .ok_or(SyncError::NoTransportEnabled)?
-            .send(SyncCommand::SendRequest {
-                span: tracing::Span::current(),
-                address: address.clone(),
-                request: Box::new(request),
-                response: tx,
-            })
-            .await
-            .map_err(|_| {
-                SyncError::CommandSendError("Background sync command channel closed".to_string())
-            })?;
-
-        // Wait for response
-        let response = rx.await.map_err(|_| {
-            SyncError::CommandSendError("Background sync response channel closed".to_string())
-        })??;
+        let response = self.send_request_at(address, request).await?;
 
         // Handle the response (same logic as existing sync_tree_with_peer)
         match response {
@@ -1100,9 +1081,34 @@ impl Sync {
         Ok(())
     }
 
-    /// Require the finite supplied closure to be locally verified. Verification
-    /// is prefix-closed, so a Verified supplied entry also proves its ancestry;
-    /// an omitted remote branch is not something this exchange can detect.
+    pub(super) async fn send_request_at(
+        &self,
+        address: &Address,
+        request: SyncRequest,
+    ) -> Result<SyncResponse> {
+        // Send request via background sync command
+        let (tx, rx) = oneshot::channel();
+        self.background_tx
+            .get()
+            .ok_or(SyncError::NoTransportEnabled)?
+            .send(SyncCommand::SendRequest {
+                span: tracing::Span::current(),
+                address: address.clone(),
+                request: Box::new(request),
+                response: tx,
+            })
+            .await
+            .map_err(|_| {
+                SyncError::CommandSendError("Background sync command channel closed".to_string())
+            })?;
+
+        // Wait for response
+        rx.await.map_err(|_| {
+            SyncError::CommandSendError("Background sync response channel closed".to_string())
+        })?
+    }
+
+    /// Import ordinary sync history and acquire any required dependency proof.
     async fn store_verified_response_entries(
         &self,
         tree_id: &ID,
@@ -1163,6 +1169,15 @@ impl Sync {
             },
         )
         .await?;
+        Self::require_verified_response_entries(&instance, ids).await
+    }
+
+    /// Require the supplied entries to be locally Verified. Verification is
+    /// prefix-closed, so a Verified entry also proves its ancestry.
+    pub(super) async fn require_verified_response_entries(
+        instance: &Instance,
+        ids: Vec<ID>,
+    ) -> Result<()> {
         let backend = instance.require_local_engine()?;
         for id in ids {
             let status = backend.get_verification_status(&id).await?;

@@ -53,6 +53,8 @@ impl SyncTransport for Fixture {
             SyncRequest::Handshake(_) => "handshake",
             SyncRequest::SyncTree(_) => "tree",
             SyncRequest::SendEntries(_) => "push",
+            SyncRequest::DelegatedPullProbeV1(_) => "delegated probe",
+            SyncRequest::DelegatedPullV1(_) => "delegated pull",
         };
         self.log.0.lock().unwrap().push((self.kind, kind));
         if matches!(request, SyncRequest::Handshake(_)) {
@@ -168,6 +170,11 @@ async fn route_preference_ticket_and_known_peer_pull() -> Result<()> {
     let iroh = Address::new("iroh", "peer");
     let tree = tree.root_id();
     let ticket = DatabaseTicket::with_addresses(tree.clone(), vec![http.clone(), iroh.clone()]);
+    let route = sync.prepare_delegated_pull(&ticket).await?;
+    assert_eq!(route, (iroh.clone(), peer.clone()));
+    assert_eq!(log.take(), [("iroh", "delegated probe")]);
+    assert!(sync.list_peers().await?.is_empty());
+
     sync.sync_with_ticket(&ticket).await?;
     assert!(client.has_entry(tree).await);
     assert_eq!(log.take(), [("iroh", "handshake"), ("iroh", "tree")]);

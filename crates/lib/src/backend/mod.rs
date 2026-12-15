@@ -628,6 +628,12 @@ pub trait BackendImpl: Send + Sync + Any {
         Err(BackendError::BoundedVerifiedFrontierUnsupported.into())
     }
 
+    /// Read the target, Identity and serving-policy frontiers from one coherent
+    /// retained verification view. Sequential per-tree reads are not sufficient.
+    async fn verified_pull_frontiers(&self, _trees: [&ID; 3]) -> Result<[Snapshot; 3]> {
+        Err(BackendError::CoherentFrontiersUnsupported.into())
+    }
+
     /// Returns the retained verified [`Snapshot`] of `tree` — the tips of the
     /// maximal ancestor-closed, all-`Verified` prefix of the DAG — without
     /// scanning history.
