@@ -418,7 +418,7 @@ pub enum ServiceRequest {
 
     /// Select a route and disclose only a readable Verified frontier.
     PassiveReadPrepare {
-        ticket: DatabaseTicket,
+        ticket: Box<DatabaseTicket>,
         peer: PublicKey,
         agent: ID,
         key: PublicKey,
@@ -897,6 +897,31 @@ mod tests {
             // Comparing lists (not sets) also rejects stale extras and duplicates.
             assert_eq!(classifier, derived);
         }
+    }
+
+    #[test]
+    fn passive_read_prepare_wire_round_trip() {
+        use crate::auth::crypto::generate_keypair;
+
+        let ticket = DatabaseTicket::new(test_id());
+        let (_, peer) = generate_keypair();
+        let (_, key) = generate_keypair();
+        let agent = test_id();
+        let fixture = serde_json::json!({"PassiveReadPrepare": {
+            "ticket": ticket.to_string(), "peer": peer, "agent": agent, "key": key,
+        }});
+        let request = ServiceRequest::PassiveReadPrepare {
+            ticket: Box::new(ticket),
+            peer,
+            agent,
+            key,
+        };
+        assert_eq!(serde_json::to_value(request).unwrap(), fixture);
+        let IncomingRequest::Known(decoded) = serde_json::from_value(fixture.clone()).unwrap()
+        else {
+            panic!("passive read prepare fixture was not recognized");
+        };
+        assert_eq!(serde_json::to_value(decoded).unwrap(), fixture);
     }
 
     #[test]

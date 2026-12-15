@@ -801,7 +801,7 @@ impl RemoteConnection {
         self.register_session_key(key).await?;
         let response = self
             .request_ok(ServiceRequest::PassiveReadPrepare {
-                ticket: ticket.clone(),
+                ticket: Box::new(ticket.clone()),
                 peer: peer.clone(),
                 agent: agent.clone(),
                 key: key.public_key(),
