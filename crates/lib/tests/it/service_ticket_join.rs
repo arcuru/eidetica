@@ -1,19 +1,24 @@
-//! `AccountSession::join`: joining a database from a ticket, embedded and through a
-//! service daemon, against a real HTTP peer.
+//! Ticket joins and passive reads through a service daemon against a real HTTP peer.
 
 #![cfg(all(unix, feature = "service"))]
 
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use eidetica::{
-    AccountSession, Error, Instance, NewAccount,
+    AccountSession, Database, Entry, Error, Instance, NewAccount, Snapshot, WriteSource,
     account::{AccountError, Identity, IdentityRegistration, IdentityStatus, types::SyncSettings},
     auth::{
-        AuthKey, Permission, SigKey,
-        crypto::{PublicKey, create_challenge_response, generate_keypair},
+        AuthKey, DelegatedTreeRef, Permission, PermissionBounds, SigKey, TreeReference,
+        crypto::{PrivateKey, PublicKey, create_challenge_response, generate_keypair},
     },
-    backend::database::InMemory,
+    backend::{BackendImpl, VerificationStatus, database::InMemory},
     crdt::Doc,
+    entry::ID,
     service::{
         ServiceServer,
         protocol::{
@@ -24,15 +29,19 @@ use eidetica::{
     },
     store::DocStore,
     sync::{
-        DatabaseTicket, SyncError, peer_types::Address, protocol::SyncRequestAuth,
+        BootstrapRequest, DatabaseTicket, RequestStatus, SyncError,
+        handler::{SyncHandler, SyncHandlerImpl},
+        peer_types::Address,
+        protocol::{RequestContext, SyncRequest, SyncRequestAuth, SyncResponse},
         transports::http::HttpTransport,
     },
 };
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::UnixStream,
+    net::{TcpListener, UnixStream},
     sync::watch,
+    task::JoinHandle,
 };
 
 use crate::sync::helpers::{
@@ -53,6 +62,13 @@ struct Peer {
 impl Peer {
     /// `open` grants every key Write; otherwise requests need approval.
     async fn start(open: bool) -> Self {
+        let mut peer = Self::prepare(open).await;
+        let address = start_sync_server(&peer.sync).await;
+        peer.ticket = DatabaseTicket::with_addresses(peer.tree(), vec![address]);
+        peer
+    }
+
+    async fn prepare(open: bool) -> Self {
         let (instance, mut user) =
             Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
                 .await
@@ -85,8 +101,7 @@ impl Peer {
             .await
             .unwrap();
         let sync = instance.sync().unwrap();
-        let address = start_sync_server(&sync).await;
-        let ticket = DatabaseTicket::with_addresses(tree, vec![address]);
+        let ticket = DatabaseTicket::new(tree);
         Self {
             instance,
             user,
@@ -102,7 +117,7 @@ impl Peer {
     }
 }
 
-/// A daemon serving an in-memory instance whose only user is `alice`.
+/// A daemon whose only user is `alice`.
 struct Daemon {
     instance: Instance,
     socket: PathBuf,
@@ -112,13 +127,23 @@ struct Daemon {
 
 impl Daemon {
     async fn start() -> Self {
+        Self::start_with(|_| async { Box::new(InMemory::new()) as Box<dyn BackendImpl> }).await
+    }
+
+    async fn start_with<F, Fut>(backend: F) -> Self
+    where
+        F: FnOnce(PathBuf) -> Fut,
+        Fut: Future<Output = Box<dyn BackendImpl>>,
+    {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.path().join("daemon.sock");
-        let (instance, _alice) =
-            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("alice"))
-                .await
-                .unwrap();
+        let (instance, _alice) = Instance::create_backend(
+            backend(dir.path().join("daemon.sqlite")).await,
+            NewAccount::passwordless("alice"),
+        )
+        .await
+        .unwrap();
         instance.enable_sync().await.unwrap();
         instance
             .sync()
@@ -144,6 +169,584 @@ impl Daemon {
             .await
             .unwrap()
     }
+}
+
+/// Records real HTTP exchanges and allows a test to replace a single reply.
+struct ObservedPeer {
+    handler: SyncHandlerImpl,
+    exchanges: Mutex<Vec<(SyncRequest, SyncResponse)>>,
+    nonces: Mutex<BTreeSet<Vec<u8>>>,
+    next_reply: Mutex<Option<SyncResponse>>,
+}
+
+#[async_trait::async_trait]
+impl SyncHandler for ObservedPeer {
+    async fn handle_request(
+        &self,
+        request: &SyncRequest,
+        context: &RequestContext,
+    ) -> SyncResponse {
+        let mut response = self.handler.handle_request(request, context).await;
+        if !matches!(request, SyncRequest::Handshake(_)) {
+            if let Some(replacement) = self.next_reply.lock().unwrap().take() {
+                response = replacement;
+            }
+            self.exchanges
+                .lock()
+                .unwrap()
+                .push((request.clone(), response.clone()));
+        }
+        response
+    }
+}
+
+struct PassiveFixture {
+    peer: Peer,
+    daemon: Daemon,
+    user: AccountSession,
+    key: PublicKey,
+    peer_agent: Database,
+    local_agent: Database,
+    observer: Arc<ObservedPeer>,
+    http: JoinHandle<()>,
+}
+
+impl Drop for PassiveFixture {
+    fn drop(&mut self) {
+        self.http.abort();
+    }
+}
+
+impl PassiveFixture {
+    async fn start() -> eidetica::Result<Self> {
+        let mut peer = Peer::prepare(false).await;
+        #[cfg(feature = "sqlite")]
+        let daemon = Daemon::start_with(|file| async move {
+            Box::new(
+                eidetica::backend::database::Sqlite::open(&file)
+                    .await
+                    .unwrap(),
+            ) as Box<dyn BackendImpl>
+        })
+        .await;
+        #[cfg(not(feature = "sqlite"))]
+        let daemon = Daemon::start().await;
+        let service = daemon.connect().await;
+        assert!(service.sync().is_none());
+        let mut user = service.login_account("alice", "").await?;
+        let key = user.add_private_key(Some("Agent signing key")).await?;
+        let login = user.get_default_key()?;
+        let device = daemon.instance.id();
+        assert_ne!(key, login);
+        assert_ne!(key, device);
+
+        // Keep a fixture admin on both replicas so either side can independently
+        // append a real revocation without advancing the other side's frontier.
+        let agent_admin = PrivateKey::generate();
+        let peer_agent = Database::create(&peer.instance, agent_admin.clone(), Doc::new()).await?;
+        let tx = peer_agent.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(&key, AuthKey::active(None, Permission::Write(10)))
+            .await?;
+        tx.commit().await?;
+        let agent = peer_agent.root_id();
+        let agent_cut = peer_agent.snapshot().await?;
+        let entries = peer
+            .instance
+            .backend()
+            .local_engine()
+            .unwrap()
+            .get_tree(agent)
+            .await?;
+        for entry in entries {
+            daemon
+                .instance
+                .put_entry(
+                    agent,
+                    VerificationStatus::Unverified,
+                    entry,
+                    WriteSource::Remote,
+                )
+                .await?;
+        }
+        let local_agent = Database::open(&daemon.instance, agent)
+            .await?
+            .with_key(agent_admin);
+        assert_eq!(local_agent.verify().await?.still_unverified, 0);
+        assert_eq!(local_agent.snapshot().await?, agent_cut);
+
+        let tx = peer.db.new_transaction().await?;
+        tx.get_settings()?
+            .add_delegated_tree(DelegatedTreeRef {
+                permission_bounds: PermissionBounds {
+                    max: Permission::Read,
+                    min: None,
+                },
+                tree: TreeReference {
+                    root: agent.clone(),
+                    tips: agent_cut.into_tips(),
+                },
+            })
+            .await?;
+        tx.commit().await?;
+        let auth = peer.db.get_settings().await?.auth_snapshot().await?;
+        assert!(auth.get_global_key().is_err());
+        assert!(auth.get_key_by_pubkey(&key).is_err());
+        for other in [&login, &device] {
+            assert!(
+                !Database::can_access(&peer.instance, &peer.tree(), other, &Permission::Read)
+                    .await?
+            );
+        }
+        assert!(Database::can_access(&peer.instance, &peer.tree(), &key, &Permission::Read).await?);
+        assert!(!daemon.instance.has_entry(&peer.tree()).await);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        peer.ticket
+            .add_address(Address::http(listener.local_addr()?.to_string()));
+        let observer = Arc::new(ObservedPeer {
+            handler: SyncHandlerImpl::new(
+                peer.instance.clone(),
+                peer.sync.sync_tree_root_id().clone(),
+            ),
+            exchanges: Mutex::default(),
+            nonces: Mutex::default(),
+            next_reply: Mutex::default(),
+        });
+        let router = HttpTransport::create_router(observer.clone());
+        let http = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        Ok(Self {
+            peer,
+            daemon,
+            user,
+            key,
+            peer_agent,
+            local_agent,
+            observer,
+            http,
+        })
+    }
+
+    async fn read(&self, signer: &PublicKey) -> eidetica::Result<(Database, Snapshot)> {
+        self.user
+            .passive_read(
+                &self.peer.ticket,
+                &self.peer.instance.id(),
+                self.peer_agent.root_id(),
+                signer,
+            )
+            .await
+    }
+
+    /// Exactly one target exchange, with caller proof and no Join or push fallback.
+    fn take_pull(&self, expected_tips: &Snapshot) -> SyncResponse {
+        let mut exchanges = std::mem::take(&mut *self.observer.exchanges.lock().unwrap());
+        assert_eq!(exchanges.len(), 1, "expected one passive HTTP exchange");
+        let (request, response) = exchanges.pop().unwrap();
+        let SyncRequest::PassiveRead {
+            tree_id,
+            agent,
+            tips,
+            auth,
+        } = request
+        else {
+            panic!("expected a passive read request, got {request:?}");
+        };
+        assert_eq!(&tree_id, self.peer.ticket.database_id());
+        assert_eq!(&agent, self.peer_agent.root_id());
+        assert_eq!(&tips, expected_tips);
+        assert_eq!(auth.key, self.key);
+        auth.verify_passive(&self.peer.instance.id(), &tree_id, &agent, &tips)
+            .unwrap();
+        assert!(
+            self.observer.nonces.lock().unwrap().insert(auth.nonce),
+            "each pull needs a fresh proof"
+        );
+        response
+    }
+
+    async fn mark(&self, name: &str, detail: &str) -> eidetica::Result<ID> {
+        let tx = self.peer.db.new_transaction().await?;
+        tx.get_store::<DocStore>("messages")
+            .await?
+            .set_string(name, detail)
+            .await?;
+        let id = tx.commit().await?;
+        assert!(
+            !self.daemon.instance.has_entry(&id).await,
+            "marker arrived before pull"
+        );
+        Ok(id)
+    }
+
+    async fn assert_verified(&self, id: &ID) -> eidetica::Result<()> {
+        let backend = self.daemon.instance.backend().local_engine().unwrap();
+        assert_eq!(
+            backend.get_verification_status(id).await?,
+            VerificationStatus::Verified
+        );
+        Ok(())
+    }
+
+    async fn bookkeeping(&self) -> eidetica::Result<PassiveBookkeeping> {
+        let tree = self.peer.tree();
+        let sync = &self.peer.sync;
+        let requests = sync
+            .pending_bootstrap_requests()
+            .await?
+            .into_iter()
+            .chain(sync.approved_bootstrap_requests().await?)
+            .chain(sync.rejected_bootstrap_requests().await?)
+            .filter(|(_, request)| request.tree_id == tree)
+            .collect();
+        let backend = self.peer.instance.backend().local_engine().unwrap();
+        // This dedicated peer handles requests for only this target. Observe the
+        // native request sub-DAG, not the whole Sync DB (which also holds routes).
+        let request_history = backend
+            .get_store(sync.sync_tree_root_id(), "bootstrap_requests")
+            .await?
+            .iter()
+            .map(Entry::id)
+            .collect();
+        let grant_history = backend
+            .get_store(&tree, "_settings")
+            .await?
+            .iter()
+            .map(Entry::id)
+            .collect();
+        assert_eq!(self.user.tracked_database(&tree).await?, None);
+        assert_eq!(self.user.key_mapping(&self.key, &tree)?, None);
+        let account = self.user.account().database().snapshot().await?;
+        Ok(PassiveBookkeeping {
+            requests,
+            request_history,
+            grant_history,
+            account,
+        })
+    }
+
+    async fn cold_read(&self, marker: &ID) -> eidetica::Result<(Database, Snapshot)> {
+        assert!(!self.daemon.instance.has_entry(&self.peer.tree()).await);
+        let (db, cut) = self.read(&self.key).await?;
+        assert_eq!(db.root_id(), self.peer.ticket.database_id());
+        let SyncResponse::PassiveRead(response) = self.take_pull(&Snapshot::EMPTY) else {
+            panic!("expected the peer to serve the cold history");
+        };
+        let ids: BTreeSet<_> = response.missing_entries.iter().map(Entry::id).collect();
+        assert!(ids.contains(&self.peer.tree()));
+        assert!(ids.contains(marker));
+        assert_eq!(cut, Snapshot::from(response.their_tips));
+        assert_eq!(cut, self.peer.db.snapshot().await?);
+        self.assert_verified(marker).await?;
+        assert_eq!(
+            read_passive_marker(&db, &cut, "first").await?,
+            "first detail"
+        );
+        Ok((db, cut))
+    }
+
+    async fn warm_delta(&self, cold_cut: &Snapshot) -> eidetica::Result<Snapshot> {
+        let second = self.mark("second", "second detail").await?;
+        let (db, warm_cut) = self.read(&self.key).await?;
+        let SyncResponse::PassiveRead(delta) = self.take_pull(cold_cut) else {
+            panic!("expected the peer to serve a warm delta");
+        };
+        assert_eq!(delta.missing_entries.len(), 1);
+        assert_eq!(delta.missing_entries[0].id(), second);
+        assert_eq!(warm_cut, Snapshot::from(delta.their_tips));
+        assert_eq!(warm_cut, self.peer.db.snapshot().await?);
+        self.assert_verified(&second).await?;
+        assert_eq!(
+            read_passive_marker(&db, &warm_cut, "first").await?,
+            "first detail"
+        );
+        assert_eq!(
+            read_passive_marker(&db, &warm_cut, "second").await?,
+            "second detail"
+        );
+        Ok(warm_cut)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct PassiveBookkeeping {
+    requests: BTreeMap<String, BootstrapRequest>,
+    request_history: BTreeSet<ID>,
+    grant_history: BTreeSet<ID>,
+    account: Snapshot,
+}
+
+async fn read_passive_marker(
+    db: &Database,
+    cut: &Snapshot,
+    marker: &str,
+) -> eidetica::Result<String> {
+    db.new_transaction_at(cut)
+        .await?
+        .get_store::<DocStore>("messages")
+        .await?
+        .get_string(marker)
+        .await
+}
+
+async fn revoke_agent_key(agent: &Database, key: &PublicKey) -> eidetica::Result<ID> {
+    let tx = agent.new_transaction().await?;
+    tx.get_settings()?.revoke_auth_key(key).await?;
+    tx.commit().await
+}
+
+#[tokio::test]
+async fn connected_passive_read_cold_warm_delta_and_unchanged() -> eidetica::Result<()> {
+    let fixture = PassiveFixture::start().await?;
+    let first = fixture.mark("first", "first detail").await?;
+    let before = fixture.bookkeeping().await?;
+    assert!(before.requests.is_empty());
+    assert!(before.request_history.is_empty());
+    assert!(!before.grant_history.is_empty());
+    let (_, cold_cut) = fixture.cold_read(&first).await?;
+    assert_eq!(fixture.bookkeeping().await?, before);
+
+    let warm_cut = fixture.warm_delta(&cold_cut).await?;
+    assert_eq!(fixture.bookkeeping().await?, before);
+
+    let (db, unchanged) = fixture.read(&fixture.key).await?;
+    let SyncResponse::PassiveRead(delta) = fixture.take_pull(&warm_cut) else {
+        panic!("an unchanged read must succeed");
+    };
+    assert!(delta.missing_entries.is_empty());
+    assert_eq!(unchanged, warm_cut);
+    assert_eq!(
+        read_passive_marker(&db, &unchanged, "second").await?,
+        "second detail"
+    );
+    assert_eq!(fixture.bookkeeping().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn connected_passive_read_requires_peer_and_verified_response() -> eidetica::Result<()> {
+    use eidetica::sync::protocol::IncrementalResponse;
+
+    let fixture = PassiveFixture::start().await?;
+    let first = fixture.mark("first", "first detail").await?;
+    let (_, cut) = fixture.cold_read(&first).await?;
+    let before = fixture.bookkeeping().await?;
+    assert!(
+        fixture
+            .user
+            .passive_read(
+                &fixture.peer.ticket,
+                &fixture.daemon.instance.id(),
+                fixture.peer_agent.root_id(),
+                &fixture.key,
+            )
+            .await
+            .is_err()
+    );
+    assert!(fixture.observer.exchanges.lock().unwrap().is_empty());
+
+    let second = fixture.mark("second", "not yet confirmed").await?;
+    let missing = IncrementalResponse {
+        tree_id: fixture.peer.tree(),
+        their_tips: vec![second.clone()],
+        missing_entries: vec![],
+    };
+    let foreign = fixture
+        .peer
+        .instance
+        .backend()
+        .local_engine()
+        .unwrap()
+        .get(fixture.peer.user.account().database().root_id())
+        .await?;
+    for reply in [
+        SyncResponse::Error("unsupported".into()),
+        SyncResponse::Incremental(missing.clone()),
+        SyncResponse::PassiveRead(missing.clone()),
+        SyncResponse::PassiveRead(IncrementalResponse {
+            their_tips: cut.tips().to_vec(),
+            missing_entries: vec![foreign.clone()],
+            ..missing
+        }),
+    ] {
+        *fixture.observer.next_reply.lock().unwrap() = Some(reply);
+        assert!(fixture.read(&fixture.key).await.is_err());
+        fixture.take_pull(&cut);
+        assert!(!fixture.daemon.instance.has_entry(&second).await);
+        assert!(!fixture.daemon.instance.has_entry(&foreign.id()).await);
+        assert_eq!(fixture.bookkeeping().await?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn connected_passive_read_cold_peer_revocation() -> eidetica::Result<()> {
+    assert_peer_agent_revocation(false).await
+}
+
+#[tokio::test]
+async fn connected_passive_read_warm_peer_revocation() -> eidetica::Result<()> {
+    assert_peer_agent_revocation(true).await
+}
+
+async fn assert_peer_agent_revocation(warm: bool) -> eidetica::Result<()> {
+    let fixture = PassiveFixture::start().await?;
+    let first = fixture.mark("first", "first detail").await?;
+    let held_cut = if warm {
+        let (_, cut) = fixture.cold_read(&first).await?;
+        fixture.warm_delta(&cut).await?
+    } else {
+        Snapshot::EMPTY
+    };
+    let stale_agent = fixture.local_agent.snapshot().await?;
+    let revoked = revoke_agent_key(&fixture.peer_agent, &fixture.key).await?;
+    assert_eq!(
+        fixture.peer_agent.snapshot().await?,
+        Snapshot::from([revoked])
+    );
+    assert_ne!(fixture.peer_agent.snapshot().await?, stale_agent);
+    let fresh = fixture.mark("after_revoke", "must not transfer").await?;
+    let before = fixture.bookkeeping().await?;
+    for _ in 0..3 {
+        let error = fixture.read(&fixture.key).await.unwrap_err();
+        assert!(!is_pending(&error));
+        assert!(matches!(
+            fixture.take_pull(&held_cut),
+            SyncResponse::Error(_)
+        ));
+        assert_eq!(fixture.local_agent.snapshot().await?, stale_agent);
+        assert!(!fixture.daemon.instance.has_entry(&fresh).await);
+        assert_eq!(
+            fixture
+                .daemon
+                .instance
+                .has_entry(&fixture.peer.tree())
+                .await,
+            warm
+        );
+        if warm {
+            fixture.assert_verified(&first).await?;
+            let unchanged = Database::open(&fixture.daemon.instance, &fixture.peer.tree()).await?;
+            assert_eq!(unchanged.snapshot().await?, held_cut);
+        }
+        assert_eq!(fixture.bookkeeping().await?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn connected_passive_read_local_revocation_and_wrong_signer_never_advertise_held_tips()
+-> eidetica::Result<()> {
+    let fixture = PassiveFixture::start().await?;
+    let first = fixture.mark("first", "first detail").await?;
+    let (held, cut) = fixture.cold_read(&first).await?;
+    let before = fixture.bookkeeping().await?;
+
+    let login = fixture.user.get_default_key()?;
+    assert!(fixture.read(&login).await.is_err());
+    assert!(fixture.observer.exchanges.lock().unwrap().is_empty());
+    assert_eq!(fixture.bookkeeping().await?, before);
+
+    let agent_cut = fixture.peer_agent.snapshot().await?;
+    let revoked = revoke_agent_key(&fixture.local_agent, &fixture.key).await?;
+    fixture.assert_verified(&revoked).await?;
+    assert_eq!(
+        fixture.local_agent.snapshot().await?,
+        Snapshot::from([revoked])
+    );
+    assert_ne!(fixture.local_agent.snapshot().await?, agent_cut);
+    assert_eq!(fixture.peer_agent.snapshot().await?, agent_cut);
+    assert!(
+        Database::can_access(
+            &fixture.peer.instance,
+            &fixture.peer.tree(),
+            &fixture.key,
+            &Permission::Read
+        )
+        .await?
+    );
+    let fresh = fixture
+        .mark("after_local_revoke", "must not transfer")
+        .await?;
+    for _ in 0..3 {
+        assert!(fixture.read(&fixture.key).await.is_err());
+        assert!(
+            fixture.observer.exchanges.lock().unwrap().is_empty(),
+            "local denial must not send held tips"
+        );
+        assert!(
+            read_passive_marker(&held, &cut, "first").await.is_err(),
+            "the old scoped handle must not expose its historical cut after local revocation"
+        );
+        assert!(!fixture.daemon.instance.has_entry(&fresh).await);
+        fixture.assert_verified(&first).await?;
+        assert_eq!(fixture.bookkeeping().await?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn connected_explicit_join_changes_passive_request_observers() -> eidetica::Result<()> {
+    let mut fixture = PassiveFixture::start().await?;
+    fixture.mark("first", "first detail").await?;
+    // An actual outsider, not a former member at a committed Agent cut:
+    // explicit Join can recognize historical authority at that cut.
+    fixture.key = fixture.user.add_private_key(Some("unadmitted")).await?;
+    let before = fixture.bookkeeping().await?;
+    let error = fixture
+        .user
+        .join(
+            &fixture.peer.ticket,
+            &fixture.key,
+            Permission::Read,
+            SyncSettings::disabled(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        is_pending(&error),
+        "expected explicit Join to create Pending: {error:?}"
+    );
+    let pending = fixture.bookkeeping().await?;
+    assert_eq!(pending.requests.len(), before.requests.len() + 1);
+    let (id, request) = pending.requests.first_key_value().unwrap();
+    assert!(!before.requests.contains_key(id));
+    assert_eq!(request.requesting_pubkey, fixture.key);
+    assert_eq!(request.status, RequestStatus::Pending);
+    assert_eq!(
+        pending.request_history.len(),
+        before.request_history.len() + 1
+    );
+    assert_eq!(pending.grant_history, before.grant_history);
+    assert_eq!(pending.account, before.account);
+    fixture.observer.exchanges.lock().unwrap().clear();
+
+    assert!(fixture.read(&fixture.key).await.is_err());
+    assert!(matches!(
+        fixture.take_pull(&Snapshot::EMPTY),
+        SyncResponse::Error(_)
+    ));
+    assert!(
+        !fixture
+            .daemon
+            .instance
+            .has_entry(&fixture.peer.tree())
+            .await
+    );
+    assert_eq!(
+        fixture.bookkeeping().await?,
+        pending,
+        "passive denial must leave existing Pending untouched"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -902,6 +1505,42 @@ async fn daemon_refuses_unproven_keys_and_mismatched_proofs() {
 
     // A key this connection never proved.
     let (unproven, _) = generate_keypair();
+    let agent = ID::from_bytes("agent");
+    let passive = |auth| {
+        ServiceRequest::PassiveRead(Box::new(eidetica::service::protocol::PassiveReadRequest {
+            database_id: tree.clone(),
+            agent: agent.clone(),
+            peer: route_peer.clone(),
+            address: address.clone(),
+            tips: tips.clone(),
+            auth,
+        }))
+    };
+    for invalid in [
+        ServiceRequest::PassiveReadPrepare {
+            ticket: ticket.clone(),
+            peer: route_peer.clone(),
+            agent: agent.clone(),
+            key: unproven.public_key(),
+        },
+        passive(
+            SyncRequestAuth::try_sign_passive(&unproven, &route_peer, &tree, &agent, &tips, now)
+                .expect("sign passive read proof"),
+        ),
+        passive(SyncRequestAuth::sign(
+            &login_key,
+            &route_peer,
+            &tree,
+            &tips,
+            &[],
+            now,
+        )),
+    ] {
+        assert!(matches!(
+            request(&mut reader, &mut writer, invalid).await,
+            ServiceResponse::Error(_)
+        ));
+    }
     let response = request(
         &mut reader,
         &mut writer,
