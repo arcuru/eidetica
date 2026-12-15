@@ -410,10 +410,10 @@ The current supported matrix is:
 | SQL `3`                                                   | Add empty native account storage, build the non-Failed frontier and rebuild raw tips without cache backfill.              |
 | Mainline SQL `4`                                          | Build the non-Failed frontier and rebuild raw tips; preserve local accounts, cache accounting and trust state.            |
 | SQL `5`                                                   | Rebuild raw main and Store tips, then backfill verified index ancestry.                                                   |
-| SQL `6`                                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
-| SQL `7` with the required ancestry layout                  | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
-| SQL `7` missing the required ancestry layout               | Refuse before schema initialization, including earlier managed Account candidates.                                       |
-| SQL `8`                                                   | Same layout as native `7`, with managed local Account state; never produced by migration.                                  |
+| Mainline native SQL `6`                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
+| SQL `7` with the required ancestry layout                 | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
+| SQL `7` missing the required ancestry layout              | Refuse before schema initialization, including earlier managed Account candidates.                                       |
+| SQL `8`                                                   | Same layout as native `7`, with managed local Account state; never produced by migration.                                |
 | SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
 | SQL above `8`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
 | InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `4`.                  |
@@ -443,8 +443,14 @@ storage: no Entries, Instance metadata or secrets, or local account records.
 Any populated store is refused and keeps its native format; no migration or
 save promotes a native store, and a managed store never saves as native.
 Preparing a [separate managed JSON restore image](../internal/account_credentials.md#native-compatibility-and-offline-boundary) does not change the source image.
-The mainline SQL `7` constructor and InMemory `4` decoder reject managed stores.
+The mainline SQL `7` constructor rejects managed SQL `8`, and the InMemory `4`
+decoder rejects managed JSON `5`.
 Do not use earlier managed Account candidate binaries on mainline SQL `7`: they use the same marker for a different format.
+An earlier experimental build also used SQL `6` for managed local Account state.
+That candidate is unsupported: the version marker cannot distinguish it from
+mainline native SQL `6`, so it is not automatically refused as a managed store.
+Do not reopen, relabel or try to convert either candidate. Keep an untouched offline
+backup and follow the [older candidate recovery guidance](../user_guide/cli.md#storage-compatibility-and-older-candidate-data).
 Some older CLIs treat an InMemory load error as an empty database; do not use them to open or test a managed image.
 Roll back only with a compatible backup restored to a separate location.
 On managed storage, native per-login `account-state:` records are neither read

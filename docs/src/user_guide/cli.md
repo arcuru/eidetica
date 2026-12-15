@@ -369,6 +369,13 @@ version `1` and any SQL layout containing `verified_prefix` are refused before
 schema initialization. InMemory version `1` is also refused. A trust reset does
 not convert unsupported formats.
 
+An earlier experimental build used SQL `6` for managed local Account state. That
+candidate is **unsupported**. Unlike current managed SQL `7`, it shares its
+version marker with mainline native SQL `6`, so the marker alone cannot tell them
+apart and the candidate is not automatically refused. If you used that
+experimental build, do not reopen, relabel or try to convert its managed store.
+Follow the backup and recovery steps below instead.
+
 For an old candidate instance, keep it stopped and retain an untouched offline
 backup (including SQLite WAL/SHM files when present, or a consistent PostgreSQL
 backup). Do not edit its version marker, drop tables, or overwrite the original.
