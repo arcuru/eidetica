@@ -1518,7 +1518,7 @@ async fn daemon_refuses_unproven_keys_and_mismatched_proofs() {
     };
     for invalid in [
         ServiceRequest::PassiveReadPrepare {
-            ticket: ticket.clone(),
+            ticket: Box::new(ticket.clone()),
             peer: route_peer.clone(),
             agent: agent.clone(),
             key: unproven.public_key(),
