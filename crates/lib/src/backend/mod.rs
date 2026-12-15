@@ -262,7 +262,7 @@ pub struct InstanceSecrets {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalAccountStateFormat {
-    /// Per-login records (InMemory `_v` 0–4, SQL schema 0–5).
+    /// Per-login records (InMemory `_v` 0–4, native SQL schema through 6).
     Native,
     /// Instance-local Account state databases (InMemory `_v` 5, SQL schema 7).
     Managed,
