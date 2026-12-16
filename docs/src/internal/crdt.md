@@ -274,6 +274,17 @@ Uses a recursive merge-base approach for computing CRDT states:
 - **Path Merging**: Merges all entries from merge base to parents with proper ordering
 - **Local Integration**: Applies current entry's data to final state
 
+For multiple Store tips, SQL searches for a merge base in batches of up to 100
+parent edges per frontier, not with a 100-edge total limit. It can stop at a
+dominator without reaching older ancestors that are only reachable through it.
+InMemory collects the full ancestor closure before choosing a base, so it may
+report a gap that SQL does not reach during base selection.
+
+A base identifies where to split the fold, not whether the fold is complete.
+On a cold read, the base's own state still needs a complete ancestry walk; the
+path above the base cannot fill an older gap. An incomplete fold must not publish
+a derived result under the Store tips. See [Historical Store-state cache](cache.md).
+
 ## Doc Merge Semantics
 
 The `Doc` type supports two merge modes controlled by an `atomic` flag:
