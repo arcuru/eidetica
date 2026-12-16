@@ -145,6 +145,20 @@ impl CredentialBundle {
         })
     }
 
+    /// Structural check only. Authenticating the contents requires client unlock.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) fn valid_enrollment_envelope(&self) -> bool {
+        use argon2::password_hash::SaltString;
+        let mut salt = [0; 16];
+        self.version == VERSION
+            && self.nonce.len() == crypto::NONCE_LENGTH
+            && self.salt.len() == crypto::SALT_LENGTH
+            && SaltString::from_b64(&self.salt)
+                .is_ok_and(|text| text.decode_b64(&mut salt).is_ok_and(|bytes| bytes.len() == 16))
+            // One CID, one encoded private seed and the GCM tag.
+            && (128..=512).contains(&self.ciphertext.len())
+    }
+
     /// Unlock on the client. The Account locator and every private key are
     /// authenticated by the same envelope. Unknown formats, tampering and wrong
     /// passwords fail closed without echoing decrypted bytes in diagnostics.

@@ -64,6 +64,14 @@ The client sends the negotiated revision and producer with the canonical signing
 
 The service admits at most four concurrent listing calls across connections, limits each encoded input frame to 4 KiB, and allows three seconds each for proof and native work. It rejects a result exceeding 1,024 names or 64 KiB of encoded result frame rather than returning a truncated list. The native directory still builds the full names vector before these output checks; the limits are not a bounded backend scan.
 
+### Opt-in service v1 local login enrollment
+
+`ReadServer::with_register_local_account` enables `Enrollment/RegisterLocalAccount` independently of listing, off by default. `ReadClient::register_local_account` seals one installation key for an existing Account locally. Neither password nor private key goes on the wire. The daemon accepts only an active direct installation key and a direct active `_users` `Admin(0)` caller. It checks live Auth after both proofs, not atomically with the native name insert. No Account, grant, session, credential release or legacy fallback is created.
+
+Each signer signs `eidetica.service.v1/Enrollment/RegisterLocalAccount` followed by NUL, one role byte (0 admin, 1 installation), the 16-byte producer, fresh 32-byte challenge nonce and the prost encoding of the claim (including the canonical native encrypted bundle JSON). The client half-closes after the two signatures. The daemon validates envelope structure, not ciphertext contents: only client unlock authenticates the enclosed locator and key. Trust the socket and enrolling admin accordingly. Empty passwords give bundle holders no meaningful confidentiality. Existing legacy release behavior is unchanged.
+
+Four calls share admission. Inputs are at most 8 KiB per frame, names 1–255 UTF-8 bytes without NUL, with three seconds each for proof and native work. Only a new name is inserted, with a daemon-issued UUID and Active status. The SDK accepts the ID only with clean completion. A lost acknowledgment or timeout may follow a committed insert. Inspect local state before further action; the SDK never retries.
+
 ### Opt-in service v1 pending access requests
 
 `ReadServer::with_list_pending_access_requests` enables `AccessRequests/ListPending` on that Unix socket only. It is off by default and independent of State, local login administration, and hosted credentials. `ReadClient::list_pending_access_requests` takes a database root and a caller-held key (Ed25519 or ML-DSA-44). After proof, the daemon uses the same current target-Admin check and pending-record lookup as native Sync. It does not start Sync if absent, accept a login or alternate acting identity, grant access, make a decision, or expose a peer operation.

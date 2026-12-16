@@ -37,6 +37,7 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 pub struct ReadClient {
     rpc: ReadsClient<Channel>,
     admin: wire::local_admin_client::LocalAdminClient<Channel>,
+    enrollment: Option<wire::enrollment_client::EnrollmentClient<Channel>>,
     access: wire::access_requests_client::AccessRequestsClient<Channel>,
     locators: wire::ticket_locators_client::TicketLocatorsClient<Channel>,
     joins: wire::ticket_joins_client::TicketJoinsClient<Channel>,
@@ -71,6 +72,9 @@ impl ReadClient {
             }))
             .await?;
         let admin = super::local_admin::client(channel.clone());
+        let enrollment = wire::enrollment_client::EnrollmentClient::new(channel.clone())
+            .max_encoding_message_size(super::enrollment::INPUT_BYTES)
+            .max_decoding_message_size(super::enrollment::OUTPUT_BYTES);
         let access = super::access_requests::client(channel.clone());
         let locators = super::ticket_locator::client(channel.clone());
         let joins = super::ticket_join::client(channel.clone());
@@ -101,6 +105,7 @@ impl ReadClient {
             producer,
             instance_metadata: capabilities.instance_metadata,
             list_local_accounts: capabilities.list_local_accounts,
+            enrollment: capabilities.register_local_account.then_some(enrollment),
             list_pending_access_requests: capabilities.list_pending_access_requests,
             decide_access_requests: capabilities.decide_access_requests,
             create_ticket: capabilities.create_ticket,
@@ -136,6 +141,20 @@ impl ReadClient {
             return Err(ReadError::Unsupported);
         }
         super::ticket_locator::create(self.locators.clone(), self.producer, target, key).await
+    }
+
+    /// Seal one active direct Account key locally and register a new login name.
+    /// Returns only the daemon-issued login UUID. An incomplete result may mean
+    /// the insert committed; do not retry automatically. No session is created.
+    pub async fn register_local_account(
+        &self,
+        admin: &PrivateKey,
+        account: &ID,
+        installation: &PrivateKey,
+        login: crate::NewAccount,
+    ) -> Result<String, ReadError> {
+        let rpc = self.enrollment.clone().ok_or(ReadError::Unsupported)?;
+        super::enrollment::register(rpc, self.producer, admin, account, installation, login).await
     }
 
     /// List installation-local login names using a caller-held `_users` Admin key.
