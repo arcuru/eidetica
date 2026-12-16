@@ -58,6 +58,7 @@ pub(super) struct SubmitService {
     instance: Instance,
     producer: [u8; 16],
     active: Arc<Semaphore>,
+    admission_timeout: Duration,
 }
 
 impl SubmitService {
@@ -66,6 +67,7 @@ impl SubmitService {
             instance,
             producer,
             active: Arc::new(Semaphore::new(ACTIVE_SUBMITS)),
+            admission_timeout: ADMISSION_TIMEOUT,
         }
     }
 
@@ -87,6 +89,7 @@ impl writes_server::Writes for SubmitService {
         let permit = self.active.clone().try_acquire_owned();
         let instance = self.instance.clone();
         let producer = self.producer;
+        let admission_timeout = self.admission_timeout;
         let mut input = request.into_inner();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
             let Ok(permit) = permit else {
@@ -117,16 +120,17 @@ impl writes_server::Writes for SubmitService {
             };
             drop(input);
 
-            // Before this point a reset drops staging. Once the complete
-            // upload is admitted, a reset must not skip verification or write
-            // hooks. The task retains the slot, even if nobody awaits its reply.
-            let verified = tokio::spawn(async move {
+            // Before this point a reset drops staging. After a complete upload,
+            // dropping the join handle (on reset or timeout) leaves admission
+            // running with its slot through verification and write hooks.
+            let admission = tokio::spawn(async move {
                 let _permit = permit;
-                timeout(ADMISSION_TIMEOUT, admit_signed_entry(&instance, &database, entry)).await
-            })
+                admit_signed_entry(&instance, &database, entry).await
+            });
+            let verified = timeout(admission_timeout, admission)
                 .await
+                .map_err(|_| Status::deadline_exceeded("Timed out waiting for Entry admission"))?
                 .map_err(|_| Status::internal("Entry admission task failed"))?
-                .map_err(|_| Status::deadline_exceeded("Entry admission timed out"))?
                 .map_err(|err| {
                     tracing::debug!(error = %err.module(), "v1 Entry admission failed");
                     Status::internal("Entry admission did not complete")

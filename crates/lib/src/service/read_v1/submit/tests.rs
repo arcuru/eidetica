@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use tokio::{
     io::copy_bidirectional,
     net::{UnixListener, UnixStream},
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
 };
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::{Endpoint, Server};
@@ -13,6 +13,7 @@ use crate::{
     Database, DatabaseKey, NewAccount,
     backend::{VerificationStatus, database::InMemory},
     crdt::Doc,
+    instance::WriteSource,
     service::read_v1::ReadClient,
     store::DocStore,
 };
@@ -141,6 +142,75 @@ async fn test_v1_submit_lost_ack_is_uncertain_and_not_replayed() {
         VerificationStatus::Verified
     );
     assert_eq!(db.get_entry(&id).await.unwrap(), entry);
+    drop(client);
+    drop(stop);
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_v1_submit_admission_timeout_detaches_without_releasing_slot() {
+    let (instance, db, key, entry) = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("submit.sock");
+    let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+    let mut service = SubmitService::new(instance.clone(), PRODUCER);
+    service.admission_timeout = Duration::from_millis(50);
+    let permits = service.active.clone();
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(reads_server::ReadsServer::new(Capability))
+            .add_service(service.rpc())
+            .serve_with_incoming_shutdown(listener, async {
+                let _ = shutdown.await;
+            }),
+    );
+    let (hook, mut hooks) = mpsc::unbounded_channel();
+    let finish_hook = Arc::new(Notify::new());
+    let hook_gate = finish_hook.clone();
+    instance.register_global_write_callback(move |source, db| {
+        let (hook, db, hook_gate) = (hook.clone(), db.clone(), hook_gate.clone());
+        async move {
+            hook.send((source, db.verified_frontier().await?)).unwrap();
+            hook_gate.notified().await;
+            Ok(())
+        }
+    });
+
+    let client = ReadClient::connect(&socket).await.unwrap();
+    let id = entry.id();
+    // Hold the real write lock until the SDK receives the admission timeout.
+    let guard = instance.tree_lock(db.root_id()).lock_owned().await;
+    let result = timeout(
+        TEST_TIMEOUT,
+        client.submit_signed_entry(&key, db.root_id(), &entry),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(CommitError::Uncertain { entry }) if entry == id));
+    assert_eq!(permits.available_permits(), ACTIVE_SUBMITS - 1);
+    assert!(db.get_entry(&id).await.unwrap_err().is_not_found());
+    drop(guard);
+
+    let event = timeout(TEST_TIMEOUT, hooks.recv()).await.unwrap().unwrap();
+    assert_eq!(event, (WriteSource::Local, vec![id.clone()]));
+    assert_eq!(permits.available_permits(), ACTIVE_SUBMITS - 1);
+    finish_hook.notify_one();
+    let _all = timeout(TEST_TIMEOUT, permits.acquire_many(ACTIVE_SUBMITS as u32))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        instance
+            .require_local_engine()
+            .unwrap()
+            .get_verification_status(&id)
+            .await
+            .unwrap(),
+        VerificationStatus::Verified
+    );
+    assert_eq!(db.get_entry(&id).await.unwrap(), entry);
+
     drop(client);
     drop(stop);
     timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
