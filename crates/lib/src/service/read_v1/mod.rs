@@ -12,7 +12,64 @@ mod wire;
 pub use client::ReadClient;
 pub use server::ReadServer;
 
-use crate::{ID, state::ReadContext};
+use crate::{
+    ID,
+    crdt::{Doc, doc::Value},
+    state::ReadContext,
+};
+
+/// Complete daemon-computed plaintext projection. For a DocStore, use
+/// `value` directly (including literal keys). No History is transferred.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct DeliveredDoc {
+    pub source: Source,
+    pub store: String,
+    pub value: Doc,
+}
+
+impl DeliveredDoc {
+    /// Decode a known plaintext Table's live JSON rows in persisted key order.
+    /// The caller selects the schema; a malformed row fails the entire result.
+    pub fn table_rows<T: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<Vec<(String, T)>, ReadError> {
+        // A folded Table has no conflicting paths. Flatten once rather than
+        // replaying record mutations. Bound expansion of shared key prefixes.
+        fn visit<T: serde::de::DeserializeOwned>(
+            doc: &Doc,
+            prefix: &str,
+            remaining: &mut usize,
+            rows: &mut Vec<(String, T)>,
+        ) -> Result<(), ReadError> {
+            for (key, value) in doc.iter() {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                *remaining = remaining
+                    .checked_sub(path.len())
+                    .ok_or(ReadError::LocalLimit)?;
+                match value {
+                    Value::Doc(child) => visit(child, &path, remaining, rows)?,
+                    Value::Text(json) => rows.push((
+                        path,
+                        serde_json::from_str(json)
+                            .map_err(|_| ReadError::InvalidData("invalid Table row"))?,
+                    )),
+                    _ => return Err(ReadError::InvalidData("not a Table row")),
+                }
+            }
+            Ok(())
+        }
+        let mut rows = Vec::new();
+        let mut remaining = wire::OBJECT_BYTES;
+        visit(&self.value, "", &mut remaining, &mut rows)?;
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows)
+    }
+}
 
 /// Source and exact root cut of a read. Producer identity is local to this
 /// socket peer and server incarnation; it is not a portable trust credential.
@@ -27,7 +84,7 @@ pub struct Source {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReadError {
-    #[error("daemon refused bounded Capture")]
+    #[error("daemon refused bounded read")]
     Refused,
     #[error("read permission or signer proof denied")]
     Denied,
@@ -37,9 +94,11 @@ pub enum ReadError {
     UnavailableHistory,
     #[error("unsupported read request or service revision")]
     Unsupported,
+    #[error("Store not registered at the authorized cut")]
+    StoreNotFound,
     #[error("local read limit exceeded")]
     LocalLimit,
-    #[error("read resource limit exceeded")]
+    #[error("server read resource limit exceeded")]
     Limit,
     #[error("invalid service read data: {0}")]
     InvalidData(&'static str),
