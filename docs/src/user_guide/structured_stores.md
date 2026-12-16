@@ -57,9 +57,16 @@ Ordinary open checks the verified history before creating a registration. A remo
 ## Writes through other Store handles
 
 `DocStore::load` still allows raw reads. Its writes require an unregistered Doc or a DocStore declaration at commit, even if no structured handle was opened.
-If your Store uses DocStore internally, implement `DocStoreDelegate` and use `DocStore::load_for::<Self>(txn, name)` instead. Explicitly accept only the Type IDs for which Doc edits are valid; read compatibility alone is insufficient.
 `Table::load` and `YDoc::load` also allow raw reads. Their writes require either no registration or the corresponding native Type, even when another Store in the transaction uses structured data.
-Commit checks every writer of a patch, not just the last handle. It resolves the declaration from verified main history for each changed Store, including legacy dotted paths and unlocked password metadata. This adds a history walk per changed Store at commit, not per key. Table lookups are unchanged. System subtrees have no Store registration.
+Commit checks every writer of a patch, not just the last handle. It resolves the declaration from verified main history for each changed Store, including legacy dotted paths and unlocked password metadata. The first native write or settings update for a Store walks its main history. On the same Database handle, later writes can reuse the verified parent state and process only new Entries along a linear branch. Joins, offline snapshots and cache misses can require another full walk. Table lookups are unchanged. System subtrees have no Store registration.
+
+### Migrating existing writers
+
+If your Store uses `DocStore::load` internally, implement `DocStoreDelegate` and switch to `DocStore::load_for::<Self>(txn, name)`. Accept only Type IDs your Store owns and can safely edit as Docs; read compatibility alone is not enough.
+
+In a legacy dotted Store name, `config` is reserved after the first path segment: `team.config.notes` would traverse another row's configuration. Migrate such data to a non-overlapping name rather than treating config as a registration.
+
+A failed commit consumes the transaction, including its clones and Store handles. Start a fresh transaction and restage the intended changes.
 
 ## Inspecting and reading
 

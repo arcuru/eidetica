@@ -1130,6 +1130,15 @@ async fn test_structured_offline_settings_are_not_declarations() {
                 .unwrap_err(),
             "concurrent declarations disagree",
         );
+        // Low-level load bypasses the open-time Type check, not the settings check.
+        let store = S::<B>::load(&tx, name.into()).await.unwrap();
+        assert_unresolved(
+            store
+                .set_height_strategy(Some(HeightStrategy::Incremental))
+                .await
+                .unwrap_err(),
+            "concurrent declarations disagree",
+        );
         let untouched = tx.commit().await.unwrap();
         assert!(
             conflict_db
@@ -1269,6 +1278,47 @@ async fn test_registry_settings_leave_concurrent_docstore_configs_alone() {
     let row = patch.get_literal("ordinary").unwrap().as_doc().unwrap();
     assert!(row.get_literal("settings").is_some());
     assert!(row.get_literal("type").is_none() && row.get_literal("config").is_none());
+}
+
+#[tokio::test]
+async fn test_registry_settings_refuse_conflicting_legacy_dotted_types() {
+    let (_fixture, db) = setup_tree().await;
+    let name = "legacy.notes";
+    let mut branches = Vec::new();
+    for type_id in [A::TYPE_ID, B::TYPE_ID] {
+        let tx = tx_at(&db, &[db.root_id()]).await;
+        tx.get_index()
+            .await
+            .unwrap()
+            .set_entry(name, type_id, Doc::new())
+            .await
+            .unwrap();
+        branches.push(tx.commit().await.unwrap());
+    }
+
+    // A later tombstone hides the row in the merged view, but still races B.
+    let tx = tx_at(&db, &[&branches[0]]).await;
+    let raw_index = DocStore::load(&tx, "_index".into()).await.unwrap();
+    assert!(raw_index.delete(name).await.unwrap());
+    let deleted = tx.commit().await.unwrap();
+
+    for (left, visible) in [(&branches[0], true), (&deleted, false)] {
+        let tx = tx_at(&db, &[left, &branches[1]]).await;
+        let index = tx.get_index().await.unwrap();
+        let displayed = index.get_entry(name).await;
+        if visible {
+            assert!(displayed.is_ok());
+        } else {
+            assert!(displayed.unwrap_err().is_not_found());
+        }
+        assert_unresolved(
+            index
+                .set_subtree_settings(name, Default::default())
+                .await
+                .unwrap_err(),
+            "concurrent declarations disagree",
+        );
+    }
 }
 
 #[tokio::test]

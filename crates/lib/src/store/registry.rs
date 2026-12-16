@@ -413,6 +413,9 @@ impl Registry {
         name: &str,
         settings: SubtreeSettings,
     ) -> Result<()> {
+        if self.inner.name() == INDEX {
+            Box::pin(self.inner.transaction().check_settings_type(name, true)).await?;
+        }
         self.entry(name, true).await?;
         let row = self.settings_row(settings)?;
         self.patch_literal(name, row, None).await
@@ -473,11 +476,24 @@ impl Registry {
     ) -> Result<()> {
         let name = name.as_ref();
 
+        let entry = self.resolve_entry(name).await;
         if self.inner.name() == INDEX {
-            Box::pin(self.inner.transaction().check_settings_type(name)).await?;
+            let tx = self.inner.transaction();
+            match &entry {
+                Ok((literal, _)) => Box::pin(tx.check_settings_type(name, *literal)).await?,
+                Err(e) if self.is_entry_not_found(e) => {
+                    // A tombstone can win the merged view while racing a declaration.
+                    // With no visible row, check both possible forms of a dotted name.
+                    Box::pin(tx.check_settings_type(name, true)).await?;
+                    if name.contains('.') {
+                        Box::pin(tx.check_settings_type(name, false)).await?;
+                    }
+                }
+                Err(_) => {} // Preserve ambiguity and other registry errors.
+            }
         }
 
-        let (literal, _) = self.resolve_entry(name).await?;
+        let (literal, _) = entry?;
         let row = self.settings_row(settings)?;
         let mut patch = Doc::new();
         if literal {
