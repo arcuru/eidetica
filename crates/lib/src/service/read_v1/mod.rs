@@ -1,12 +1,14 @@
-//! Opt-in read-only service v1 over a Unix domain socket.
+//! Opt-in service v1 over a Unix domain socket.
 //!
 //! This adapter does not replace `Instance::connect` or expose login, writes,
 //! watches or peer operations. Database reads prove a caller-held signer;
 //! opt-in public instance metadata needs only access to the protected socket.
+//! Local account-name listing is a separate opt-in admin operation.
 //! Results identify the serving incarnation within the locally trusted socket,
 //! not an independently authenticated remote or independently verified replica.
 
 mod client;
+mod local_admin;
 mod server;
 mod wire;
 

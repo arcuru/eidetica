@@ -813,6 +813,14 @@ async fn gate_local_login_admin(instance: &Instance, state: &ConnectionState) ->
         ConnectionState::Authenticated { login_pubkey, .. } => login_pubkey,
         _ => return Err(crate::account::AccountError::InsufficientPermissions.into()),
     };
+    gate_local_login_admin_key(instance, pubkey).await
+}
+
+/// Check the actual proven key against the daemon's current `_users` authority.
+pub(super) async fn gate_local_login_admin_key(
+    instance: &Instance,
+    pubkey: &PublicKey,
+) -> crate::Result<()> {
     gate_tree_permission(
         instance,
         pubkey,

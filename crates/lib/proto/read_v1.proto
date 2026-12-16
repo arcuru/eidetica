@@ -11,13 +11,41 @@ service Reads {
   rpc Read(stream ReadInput) returns (stream ReadFrame);
 }
 
+// Local installation administration, independent of database State.
+service LocalAdmin {
+  // Client: request, signature, then half-close. Server: challenge, then one
+  // complete names vector and OK trailers. Errors terminate with non-OK status.
+  rpc ListLocalAccounts(stream ListLocalAccountsInput) returns (stream ListLocalAccountsFrame);
+}
+
 message CapabilityRequest {}
 message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
   bool instance_metadata = 7;
+  bool list_local_accounts = 8;
 }
+
+message ListLocalAccountsRequest {
+  uint32 revision = 1;
+  bytes producer = 2;
+  // ed25519: or ml-dsa-44: followed by standard padded base64; no identity hint.
+  string public_key = 3;
+}
+message ListLocalAccountsInput {
+  oneof frame {
+    ListLocalAccountsRequest request = 1;
+    bytes signature = 2; // Raw signature for the requested key's algorithm.
+  }
+}
+message ListLocalAccountsFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    LocalAccountNames complete = 2;
+  }
+}
+message LocalAccountNames { repeated string names = 1; }
 
 message InstanceMetadataRequest {
   uint32 revision = 1;

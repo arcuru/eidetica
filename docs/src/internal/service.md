@@ -56,6 +56,14 @@ The `service-read-v1` feature provides a separate local gRPC Unix socket. `ReadS
 
 This operation returns only the canonical device public key and system database IDs, including the sync root if present. It establishes no session, grants no database Read or Capture admission, and exposes no credentials. A clean successful reply explicitly distinguishes metadata from native absence; an unsupported, invalid, limited, or interrupted call is an error. Calls have message, concurrency, and time bounds and do not retry or fall back to the legacy socket.
 
+### Opt-in service v1 local account listing
+
+`ReadServer::with_list_local_accounts` enables `LocalAdmin/ListLocalAccounts` on that Unix socket only. It is off by default, independent of legacy hosted credentials, public metadata and State admission. `ReadClient::list_local_accounts` takes a caller-held key, not a login session. The daemon checks current Admin on its own `_users` database for the actual signing key. Read or Admin on an application database is not enough. This operation does not enable registration, login or credential access.
+
+The client sends the negotiated revision and producer with the canonical signing public key (Ed25519 or ML-DSA-44). It signs the concatenation of `eidetica.service.v1/LocalAdmin/ListLocalAccounts` plus a NUL byte, the 16-byte producer, the fresh 32-byte RPC nonce and the UTF-8 canonical public key, then half-closes. The challenge cannot be used on another call. The client returns names only after receiving a single explicit Complete frame and clean OK trailers. It does not retry or fall back.
+
+The service admits at most four concurrent listing calls across connections, limits each encoded input frame to 4 KiB, and allows three seconds each for proof and native work. It rejects a result exceeding 1,024 names or 64 KiB of encoded result frame rather than returning a truncated list. The native directory still builds the full names vector before these output checks; the limits are not a bounded backend scan.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
