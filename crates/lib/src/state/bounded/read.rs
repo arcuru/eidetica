@@ -24,6 +24,9 @@ impl StateReader<'_> {
             .instance
             .require_local_engine()
             .map_err(|_| StateError::Refused)?;
+        // After current Read is denied, all remaining work is cut-dependent.
+        // Keep this outside the timed future so cancellation cannot reveal it.
+        let mut hide_cut_errors = false;
         let result = timeout_at(limits.deadline, async {
             let tree = context.database();
             let anchor = backend
@@ -42,6 +45,7 @@ impl StateReader<'_> {
             };
             let settings = read.fold(&anchor, SETTINGS, true).await.map_err(mask)?;
             let current = self.allowed(&settings, read.budget).await?;
+            hide_cut_errors = !current;
             if context.scope() != ReadScope::Verified {
                 return Err(if current {
                     StateError::UnsupportedProjection
@@ -52,10 +56,7 @@ impl StateReader<'_> {
             }
             let cut = context.snapshot();
             charge(read.budget.tips(), cut.len())?;
-            let changed = read
-                .suffix(cut)
-                .await
-                .map_err(|e| if current { e } else { mask(e) })?;
+            let changed = read.suffix(cut).await?;
             let unchanged =
                 |name: &str| changed.as_ref().is_some_and(|names| !names.contains(name));
             let settings = if unchanged(SETTINGS) {
@@ -64,10 +65,12 @@ impl StateReader<'_> {
                 }
                 Some(settings)
             } else if !current {
-                let historical = read.fold(cut, SETTINGS, false).await.map_err(mask)?;
+                let historical = read.fold(cut, SETTINGS, false).await?;
                 if !self.allowed(&historical, read.budget).await? {
                     return Err(StateError::Denied.into());
                 }
+                read.budget.checkpoint()?;
+                hide_cut_errors = false;
                 Some(historical)
             } else {
                 None
@@ -90,8 +93,16 @@ impl StateReader<'_> {
             })
         })
         .await;
-        budget.checkpoint()?;
-        result.map_err(|_| StateError::Limit)?
+        budget
+            .checkpoint()
+            .and_then(|()| result.map_err(|_| StateError::Limit)?)
+            .map_err(|error| {
+                if hide_cut_errors {
+                    StateError::Denied.into()
+                } else {
+                    error
+                }
+            })
     }
 
     async fn allowed(&self, settings: &Doc, budget: &mut CaptureBudget) -> Result<bool> {
@@ -116,13 +127,6 @@ impl StateReader<'_> {
     }
 }
 
-fn mask(error: Error) -> Error {
-    match error {
-        Error::State(StateError::Limit | StateError::Refused) => error,
-        _ => StateError::Denied.into(),
-    }
-}
-
 impl CaptureBudget {
     fn tips(&mut self) -> &mut usize {
         self.1.as_mut().expect("explicit reads budget frontier IDs")
@@ -144,10 +148,7 @@ impl Read<'_> {
             .backend
             .get_bounded(id, self.budget.0.max_bytes)
             .await
-            .map_err(|e| match backend_failure(e) {
-                StateError::Denied => StateError::UnavailableHistory,
-                other => other,
-            })?;
+            .map_err(history_failure)?;
         charge(&mut self.budget.0.max_bytes, bytes)?;
         if entry.id_ref() != id || !entry.in_tree(self.tree) {
             return Err(StateError::InvalidBoundary.into());
@@ -156,7 +157,7 @@ impl Read<'_> {
             .backend
             .get_verification_status(id)
             .await
-            .map_err(backend_failure)?
+            .map_err(history_failure)?
             != VerificationStatus::Verified
         {
             return Err(StateError::UnavailableHistory.into());
@@ -212,7 +213,7 @@ impl Read<'_> {
             .backend
             .try_verified_store_boundary_budgeted(self.tree, store, tips)
             .await
-            .map_err(backend_failure)?;
+            .map_err(history_failure)?;
         let Some((main, frontier)) = pair else {
             return Ok(None);
         };
@@ -237,25 +238,36 @@ impl Read<'_> {
             walk.extend(entry.subtree_parents(store)?, self.budget)?;
             entries.push(entry);
         }
-        Ok((self.boundary(store).await?.as_ref() == Some(&tips)).then_some(entries))
+        if self.boundary(store).await?.as_ref() != Some(&tips) {
+            return Ok(None);
+        }
+        Ok(Some(self.budget.store_order(entries, store)?))
     }
 
     async fn fold(&mut self, cut: &Snapshot, store: &str, unchanged: bool) -> Result<Doc> {
         let indexed = if unchanged {
-            self.indexed(store).await?
+            match self.indexed(store).await {
+                // Only the pinned closure can establish a history gap.
+                Err(Error::State(StateError::InvalidBoundary | StateError::UnavailableHistory)) => {
+                    None
+                }
+                result => result?,
+            }
         } else {
             None
         };
         let entries = match indexed {
             Some(entries) => entries,
             None => {
-                self.budget
+                let entries = self
+                    .budget
                     .verified_entries(self.backend, self.tree, cut)
-                    .await?
+                    .await?;
+                self.budget.store_order(entries, store)?
             }
         };
         let mut doc = Doc::new();
-        for entry in self.budget.store_order(entries, store)? {
+        for entry in entries {
             self.budget.checkpoint()?;
             if let Ok(data) = entry.data(store) {
                 doc = doc.merge(&Doc::decode(data)?)?;
@@ -295,6 +307,94 @@ async fn bounded_doc_discards_a_changed_fence_and_charges_the_miss() -> Result<(
     let old = read.fold(&anchor, "advance", true).await?;
     assert!(old.is_empty());
     assert_eq!(read.budget.0.max_entries, limits.max_entries - 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_doc_retries_an_index_gap_but_reports_a_pinned_gap() -> Result<()> {
+    use crate::{
+        Database, Instance, NewAccount, auth::crypto::generate_keypair,
+        backend::database::InMemory, database::DatabaseKey, store::DocStore,
+    };
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("payload")
+            .await?
+            .set("value", "pinned")
+            .await
+    })
+    .await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("advance")
+            .await?
+            .set("value", "new")
+            .await
+    })
+    .await?;
+    let anchor = db.snapshot().await?;
+    let backend = instance.require_local_engine()?;
+    let memory = backend
+        .as_any()
+        .downcast_ref::<InMemory>()
+        .expect("in-memory fixture");
+    let native = reader.read_doc(&cut, "payload").await?;
+    for bogus_tip in [
+        ID::from_dagcbor_bytes(b"lost index tip"),
+        anchor.tips()[0].clone(),
+    ] {
+        // Change only the optional Store index, leaving main/Verified and
+        // the pinned Entries intact. Cover missing and wrong-Store tips.
+        memory
+            .inner
+            .write()
+            .unwrap()
+            .tips
+            .get_mut(db.root_id())
+            .unwrap()
+            .subtree_tips
+            .insert("payload".into(), HashSet::from([bogus_tip]));
+        let got = reader
+            .read_doc_bounded(&cut, "payload", super::tests::limits())
+            .await?;
+        assert_eq!(got.value, native.value);
+
+        // Two Entries can load the pinned closure alone, but cannot also
+        // pay for the failed indexed load.
+        let mut limits = super::tests::limits();
+        limits.max_entries = 2;
+        let mut budget = CaptureBudget(limits, Some(limits.max_tips));
+        let mut read = Read {
+            backend: backend.as_ref(),
+            tree: db.root_id(),
+            anchor: &anchor,
+            budget: &mut budget,
+        };
+        assert_eq!(
+            read.fold(cut.snapshot(), "payload", false).await?,
+            native.value
+        );
+        let mut budget = CaptureBudget(limits, Some(limits.max_tips));
+        read.budget = &mut budget;
+        let result = read.fold(cut.snapshot(), "payload", true).await;
+        assert!(
+            matches!(result, Err(Error::State(StateError::Limit))),
+            "{result:?}"
+        );
+    }
+    memory
+        .inner
+        .write()
+        .unwrap()
+        .entries
+        .remove(&cut.snapshot().tips()[0]);
+    super::tests::compare_doc_error(&reader, &cut, "payload", StateError::UnavailableHistory).await;
     Ok(())
 }
 

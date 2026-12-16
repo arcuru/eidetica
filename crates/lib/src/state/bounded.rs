@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use tokio::time::{Instant, timeout_at};
 
-use super::{ReadContext, ReadScope, StateError, StateOperation, StateReader};
+use super::{ReadContext, ReadScope, StateError, StateOperation, StateReader, history_error};
 use crate::{
     Entry, Error, ID, Result, Snapshot,
     auth::{
@@ -91,16 +91,34 @@ impl StateReader<'_> {
 }
 
 fn backend_failure(err: Error) -> StateError {
+    bounded_backend_error(&err).unwrap_or(StateError::Denied)
+}
+
+fn bounded_backend_error(err: &Error) -> Option<StateError> {
     match err {
-        Error::Backend(err) => match *err {
+        Error::Backend(err) => match **err {
             BackendError::BoundedEntryReadUnsupported
-            | BackendError::BoundedVerifiedFrontierUnsupported => StateError::Refused,
+            | BackendError::BoundedVerifiedFrontierUnsupported => Some(StateError::Refused),
             BackendError::EntryTooLarge { .. } | BackendError::VerifiedFrontierTooLarge { .. } => {
-                StateError::Limit
+                Some(StateError::Limit)
             }
-            _ => StateError::Denied,
+            _ => None,
         },
-        _ => StateError::Denied,
+        _ => None,
+    }
+}
+
+fn history_failure(error: Error) -> Error {
+    match bounded_backend_error(&error) {
+        Some(refusal) => refusal.into(),
+        None => history_error(error),
+    }
+}
+
+fn mask(error: Error) -> Error {
+    match error {
+        Error::State(StateError::Limit | StateError::Refused) => error,
+        _ => StateError::Denied.into(),
     }
 }
 
@@ -125,7 +143,7 @@ impl CaptureBudget {
     ) -> Result<Vec<Entry>> {
         self.checkpoint()?;
         if snapshot.is_empty() {
-            return Err(StateError::Denied.into());
+            return Err(StateError::InvalidBoundary.into());
         }
         if snapshot.len() > self.0.max_tips {
             return Err(StateError::Limit.into());
@@ -141,24 +159,21 @@ impl CaptureBudget {
             let (entry, size) = backend
                 .get_bounded(&id, self.0.max_bytes)
                 .await
-                .map_err(backend_failure)?;
+                .map_err(history_failure)?;
             self.checkpoint()?;
             charge(&mut self.0.max_bytes, size)?;
-            let parents = entry.parents().map_err(|_| StateError::Denied)?;
-            if entry.id_ref() != &id
-                || !entry.in_tree(tree)
-                || (if &id == tree {
-                    !entry.is_root()
-                } else {
-                    parents.is_empty()
-                })
+            let parents = entry.parents()?;
+            if entry.id_ref() != &id || !entry.in_tree(tree) || (&id == tree && !entry.is_root()) {
+                return Err(StateError::InvalidBoundary.into());
+            }
+            if (&id != tree && parents.is_empty())
                 || backend
                     .get_verification_status(&id)
                     .await
-                    .map_err(backend_failure)?
+                    .map_err(history_failure)?
                     != VerificationStatus::Verified
             {
-                return Err(StateError::Denied.into());
+                return Err(StateError::UnavailableHistory.into());
             }
             charge(&mut self.0.max_edges, parents.len())?;
             for parent in parents {
@@ -173,19 +188,19 @@ impl CaptureBudget {
             entries.push(entry);
         }
         if !heights.contains_key(tree) {
-            return Err(StateError::Denied.into());
+            return Err(StateError::UnavailableHistory.into());
         }
         // Every route must end at this root: non-roots have a parent, every
         // main edge was followed, and strictly decreasing heights exclude cycles.
         for entry in &entries {
             self.checkpoint()?;
-            for parent in entry.parents().map_err(|_| StateError::Denied)? {
+            for parent in entry.parents()? {
                 self.checkpoint()?;
                 if !heights
                     .get(&parent)
                     .is_some_and(|height| *height < entry.height())
                 {
-                    return Err(StateError::Denied.into());
+                    return Err(StateError::UnavailableHistory.into());
                 }
             }
         }
@@ -198,8 +213,11 @@ impl CaptureBudget {
         tree: &ID,
         snapshot: &Snapshot,
     ) -> Result<AuthSettings> {
-        let entries = self.verified_entries(backend, tree, snapshot).await?;
-        let settings = self.store_order(entries, SETTINGS)?;
+        let entries = self
+            .verified_entries(backend, tree, snapshot)
+            .await
+            .map_err(mask)?;
+        let settings = self.store_order(entries, SETTINGS).map_err(mask)?;
         self.checkpoint()?;
         let auth = fold_settings_entries(&settings).map_err(|_| StateError::Denied)?;
         self.checkpoint()?;
@@ -214,9 +232,7 @@ impl CaptureBudget {
             if !entry.in_subtree(store) {
                 continue;
             }
-            let height = entry
-                .subtree_height(store)
-                .map_err(|_| StateError::Denied)?;
+            let height = entry.subtree_height(store)?;
             // SQL's merge-base and merge-path queries compare signed heights.
             // Refuse the unsupported range on every backend before folding.
             if height > i64::MAX as u64 {
@@ -227,9 +243,7 @@ impl CaptureBudget {
         }
         for entry in &settings {
             self.checkpoint()?;
-            let parents = entry
-                .subtree_parents(store)
-                .map_err(|_| StateError::Denied)?;
+            let parents = entry.subtree_parents(store)?;
             charge(&mut self.0.max_edges, parents.len())?;
             for parent in parents {
                 self.checkpoint()?;
@@ -237,7 +251,7 @@ impl CaptureBudget {
                     .get(&parent)
                     .is_some_and(|height| *height < heights[entry.id_ref()])
                 {
-                    return Err(StateError::Denied.into());
+                    return Err(StateError::UnavailableHistory.into());
                 }
             }
         }
@@ -260,7 +274,10 @@ impl CaptureBudget {
         if let Some(tips) = &mut self.1 {
             charge(tips, snapshot.len())?;
         }
-        let mut entries = self.verified_entries(backend, tree, snapshot).await?;
+        let mut entries = self
+            .verified_entries(backend, tree, snapshot)
+            .await
+            .map_err(mask)?;
         // Committed delegation uses the historical validation fold, NOT the
         // target Transaction's Store-height fold.
         sort_entries_by_height(&mut entries);
