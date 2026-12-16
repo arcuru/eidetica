@@ -34,7 +34,7 @@ const CAPTURE_DISCOVERED: usize = 8192;
 // Counts main and Settings edges, including across committed delegation hops.
 const CAPTURE_EDGES: usize = 8192;
 
-/// Owner of a distinct, read-only Unix socket. Uses the same path, locking and
+/// Owner of a distinct Unix socket, read-only by default. Uses the same path, locking and
 /// permission rules as the existing local service; does not open another backend.
 pub struct ReadServer {
     socket: BoundSocket,
@@ -52,6 +52,7 @@ impl ReadServer {
                 producer: *uuid::Uuid::new_v4().as_bytes(),
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
+                submissions: false,
             },
         })
     }
@@ -59,6 +60,13 @@ impl ReadServer {
     /// Supply the engine's independent, nonblocking Capture admission decision.
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
         self.service.admission = Some(admission);
+        self
+    }
+
+    /// Enable transport of signed Entries. The daemon verifies the Entry's
+    /// own authority independently of the transport signer and Capture policy.
+    pub fn with_signed_submission(mut self) -> Self {
+        self.service.submissions = true;
         self
     }
 
@@ -78,6 +86,13 @@ impl ReadServer {
             .max_connection_age_grace(PROOF_TIMEOUT)
             .layer(MapRequestLayer::new(|request: http::Request<Body>| {
                 request.map(checked_request_body)
+            }))
+            .add_optional_service(self.service.submissions.then(|| {
+                super::submit::SubmitService::new(
+                    self.service.instance.clone(),
+                    self.service.producer,
+                )
+                .rpc()
             }))
             .add_service(
                 reads_server::ReadsServer::new(self.service)
@@ -102,6 +117,7 @@ struct ReadService {
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
+    submissions: bool,
 }
 
 #[tonic::async_trait]
@@ -115,6 +131,12 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
+            chunk_bytes: CHUNK_BYTES as u32,
+            submit_entry_bytes: if self.submissions {
+                OBJECT_BYTES as u32
+            } else {
+                0
+            },
         }))
     }
 
