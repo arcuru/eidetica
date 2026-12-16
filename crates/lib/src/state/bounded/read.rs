@@ -1,0 +1,327 @@
+//! Explicit Verified reads. The index proves membership only between two
+//! observations of the same raw = Verified frontier, never Read permission.
+
+use super::*;
+use crate::{
+    constants::INDEX,
+    crdt::{CRDT, Codec, Doc, doc::Value},
+    state::{ComputedDoc, check_projection},
+};
+
+impl StateReader<'_> {
+    /// Plaintext [`Self::read_doc`] with one cumulative input budget. An index
+    /// miss may require walking the pinned main history under the same limits.
+    pub async fn read_doc_bounded(
+        &self,
+        context: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+    ) -> Result<ComputedDoc> {
+        self.admit(context.database(), StateOperation::ReadDoc { store })?;
+        let mut budget = CaptureBudget(limits, Some(limits.max_tips));
+        budget.checkpoint()?;
+        let backend = self
+            .instance
+            .require_local_engine()
+            .map_err(|_| StateError::Refused)?;
+        let result = timeout_at(limits.deadline, async {
+            let tree = context.database();
+            let anchor = backend
+                .verified_snapshot_bounded(tree, limits.max_tips)
+                .await
+                .map_err(backend_failure)?;
+            if anchor.is_empty() {
+                return Err(StateError::Denied.into());
+            }
+            charge(budget.tips(), anchor.len())?;
+            let mut read = Read {
+                backend: backend.as_ref(),
+                tree,
+                anchor: &anchor,
+                budget: &mut budget,
+            };
+            let settings = read.fold(&anchor, SETTINGS, true).await.map_err(mask)?;
+            let current = self.allowed(&settings, read.budget).await?;
+            if context.scope() != ReadScope::Verified {
+                return Err(if current {
+                    StateError::UnsupportedProjection
+                } else {
+                    StateError::Denied
+                }
+                .into());
+            }
+            let cut = context.snapshot();
+            charge(read.budget.tips(), cut.len())?;
+            let changed = read
+                .suffix(cut)
+                .await
+                .map_err(|e| if current { e } else { mask(e) })?;
+            let unchanged =
+                |name: &str| changed.as_ref().is_some_and(|names| !names.contains(name));
+            let settings = if unchanged(SETTINGS) {
+                if !current {
+                    return Err(StateError::Denied.into());
+                }
+                Some(settings)
+            } else if !current {
+                let historical = read.fold(cut, SETTINGS, false).await.map_err(mask)?;
+                if !self.allowed(&historical, read.budget).await? {
+                    return Err(StateError::Denied.into());
+                }
+                Some(historical)
+            } else {
+                None
+            };
+            if !matches!(store, INDEX | SETTINGS) {
+                if store.is_empty() {
+                    return Err(StateError::UnsupportedProjection.into());
+                }
+                let index = read.fold(cut, INDEX, unchanged(INDEX)).await?;
+                check_projection(&index, store)?;
+            }
+            let value = match settings {
+                Some(doc) if store == SETTINGS => doc,
+                _ => read.fold(cut, store, unchanged(store)).await?,
+            };
+            Ok(ComputedDoc {
+                context: context.clone(),
+                store: store.to_owned(),
+                value,
+            })
+        })
+        .await;
+        budget.checkpoint()?;
+        result.map_err(|_| StateError::Limit)?
+    }
+
+    async fn allowed(&self, settings: &Doc, budget: &mut CaptureBudget) -> Result<bool> {
+        let auth = settings
+            .get("auth")
+            .and_then(Value::as_doc)
+            .cloned()
+            .unwrap_or_default()
+            .into();
+        match resolve_permission(
+            &self.pubkey,
+            self.identity,
+            &auth,
+            Authority::Bounded(self.instance, budget),
+        )
+        .await
+        {
+            Ok(_) => Ok(true),
+            Err(e @ Error::State(StateError::Limit | StateError::Refused)) => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
+fn mask(error: Error) -> Error {
+    match error {
+        Error::State(StateError::Limit | StateError::Refused) => error,
+        _ => StateError::Denied.into(),
+    }
+}
+
+impl CaptureBudget {
+    fn tips(&mut self) -> &mut usize {
+        self.1.as_mut().expect("explicit reads budget frontier IDs")
+    }
+}
+
+struct Read<'a> {
+    backend: &'a dyn BackendImpl,
+    tree: &'a ID,
+    anchor: &'a Snapshot,
+    budget: &'a mut CaptureBudget,
+}
+
+impl Read<'_> {
+    async fn load(&mut self, id: &ID) -> Result<Entry> {
+        self.budget.checkpoint()?;
+        charge(&mut self.budget.0.max_entries, 1)?;
+        let (entry, bytes) = self
+            .backend
+            .get_bounded(id, self.budget.0.max_bytes)
+            .await
+            .map_err(|e| match backend_failure(e) {
+                StateError::Denied => StateError::UnavailableHistory,
+                other => other,
+            })?;
+        charge(&mut self.budget.0.max_bytes, bytes)?;
+        if entry.id_ref() != id || !entry.in_tree(self.tree) {
+            return Err(StateError::InvalidBoundary.into());
+        }
+        if self
+            .backend
+            .get_verification_status(id)
+            .await
+            .map_err(backend_failure)?
+            != VerificationStatus::Verified
+        {
+            return Err(StateError::UnavailableHistory.into());
+        }
+        Ok(entry)
+    }
+
+    // Stop at the requested tips. A redundant ancestor may be hidden behind
+    // another requested tip; in that case prove reachability on the cold path.
+    async fn suffix(&mut self, cut: &Snapshot) -> Result<Option<HashSet<String>>> {
+        if cut.is_empty() {
+            return Err(StateError::InvalidBoundary.into());
+        }
+        let mut changed = HashSet::new();
+        if cut == self.anchor {
+            return Ok(Some(changed));
+        }
+        let mut reached = 0;
+        let mut walk = Walk::new(self.anchor, self.budget)?;
+        while let Some(id) = walk.pending.pop() {
+            if cut.tips().binary_search(&id).is_ok() {
+                reached += 1;
+                continue;
+            }
+            let entry = self.load(&id).await?;
+            let parents = entry.parents()?;
+            if parents.is_empty() && &id != self.tree {
+                return Err(StateError::UnavailableHistory.into());
+            }
+            walk.extend(parents, self.budget)?;
+            changed.extend(entry.subtrees());
+        }
+        if reached != cut.len() {
+            if reached != 0 {
+                let all = self
+                    .budget
+                    .verified_entries(self.backend, self.tree, self.anchor)
+                    .await?;
+                let ids: HashSet<_> = all.iter().map(Entry::id_ref).collect();
+                if cut.iter().all(|id| ids.contains(id)) {
+                    return Ok(None);
+                }
+            }
+            return Err(StateError::InvalidBoundary.into());
+        }
+        Ok(Some(changed))
+    }
+
+    async fn boundary(&mut self, store: &str) -> Result<Option<Snapshot>> {
+        self.budget.checkpoint()?;
+        let tips = self.budget.tips();
+        let pair = self
+            .backend
+            .try_verified_store_boundary_budgeted(self.tree, store, tips)
+            .await
+            .map_err(backend_failure)?;
+        let Some((main, frontier)) = pair else {
+            return Ok(None);
+        };
+        Ok((main == *self.anchor).then_some(frontier))
+    }
+
+    async fn indexed(&mut self, store: &str) -> Result<Option<Vec<Entry>>> {
+        let Some(tips) = self.boundary(store).await? else {
+            return Ok(None);
+        };
+        self.indexed_at(store, tips).await
+    }
+
+    async fn indexed_at(&mut self, store: &str, tips: Snapshot) -> Result<Option<Vec<Entry>>> {
+        let mut walk = Walk::new(&tips, self.budget)?;
+        let mut entries = Vec::new();
+        while let Some(id) = walk.pending.pop() {
+            let entry = self.load(&id).await?;
+            if !entry.in_subtree(store) {
+                return Err(StateError::InvalidBoundary.into());
+            }
+            walk.extend(entry.subtree_parents(store)?, self.budget)?;
+            entries.push(entry);
+        }
+        Ok((self.boundary(store).await?.as_ref() == Some(&tips)).then_some(entries))
+    }
+
+    async fn fold(&mut self, cut: &Snapshot, store: &str, unchanged: bool) -> Result<Doc> {
+        let indexed = if unchanged {
+            self.indexed(store).await?
+        } else {
+            None
+        };
+        let entries = match indexed {
+            Some(entries) => entries,
+            None => {
+                self.budget
+                    .verified_entries(self.backend, self.tree, cut)
+                    .await?
+            }
+        };
+        let mut doc = Doc::new();
+        for entry in self.budget.store_order(entries, store)? {
+            self.budget.checkpoint()?;
+            if let Ok(data) = entry.data(store) {
+                doc = doc.merge(&Doc::decode(data)?)?;
+            }
+        }
+        Ok(doc)
+    }
+}
+
+#[tokio::test]
+async fn bounded_doc_discards_a_changed_fence_and_charges_the_miss() -> Result<()> {
+    use crate::{Database, auth::crypto::generate_keypair, store::DocStore};
+    let instance = super::tests::instance().await?;
+    let db = Database::create(&instance, generate_keypair().0, Doc::new()).await?;
+    let backend = instance.require_local_engine()?;
+    let anchor = db.snapshot().await?;
+    let limits = super::tests::limits();
+    let mut budget = CaptureBudget(limits, Some(limits.max_tips));
+    let mut read = Read {
+        backend: backend.as_ref(),
+        tree: db.root_id(),
+        anchor: &anchor,
+        budget: &mut budget,
+    };
+    let tips = read.boundary(SETTINGS).await?.expect("indexed Settings");
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("advance")
+            .await?
+            .set("value", "new")
+            .await
+    })
+    .await?;
+    // Settings tips did not change, but raw main did.
+    assert!(read.indexed_at(SETTINGS, tips).await?.is_none());
+    assert_eq!(read.budget.0.max_entries, limits.max_entries - 1);
+    assert_eq!(*read.budget.tips(), limits.max_tips - 6);
+    let old = read.fold(&anchor, "advance", true).await?;
+    assert!(old.is_empty());
+    assert_eq!(read.budget.0.max_entries, limits.max_entries - 2);
+    Ok(())
+}
+
+struct Walk {
+    pending: Vec<ID>,
+    seen: HashSet<ID>,
+}
+
+impl Walk {
+    fn new(tips: &Snapshot, budget: &mut CaptureBudget) -> Result<Self> {
+        charge(&mut budget.0.max_discovered, tips.len())?;
+        Ok(Self {
+            pending: tips.tips().to_vec(),
+            seen: tips.iter().cloned().collect(),
+        })
+    }
+
+    fn extend(&mut self, parents: Vec<ID>, budget: &mut CaptureBudget) -> Result<()> {
+        charge(&mut budget.0.max_edges, parents.len())?;
+        for parent in parents {
+            budget.checkpoint()?;
+            if !self.seen.contains(&parent) {
+                charge(&mut budget.0.max_discovered, 1)?;
+                self.seen.insert(parent.clone());
+                self.pending.push(parent);
+            }
+        }
+        Ok(())
+    }
+}

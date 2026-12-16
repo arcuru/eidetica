@@ -19,19 +19,30 @@ use crate::{
     database::fold_settings_entries,
 };
 
-#[derive(Clone, Copy)]
-pub(crate) struct CaptureLimits {
-    pub(crate) max_tips: usize,
-    pub(crate) max_entries: usize,
-    pub(crate) max_bytes: usize,
-    pub(crate) max_discovered: usize,
-    pub(crate) max_edges: usize,
-    pub(crate) deadline: Instant,
+mod read;
+
+/// Input allowances shared by all stages of one explicit State read.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadLimits {
+    /// Total frontier IDs, including repeated observations.
+    pub max_tips: usize,
+    /// Entry loads, counting revisits.
+    pub max_entries: usize,
+    /// Canonical Entry bytes across all loads.
+    pub max_bytes: usize,
+    /// IDs enqueued across all walks.
+    pub max_discovered: usize,
+    /// Main and Store parent edges followed or checked.
+    pub max_edges: usize,
+    /// Absolute deadline, including authority resolution.
+    pub deadline: Instant,
 }
+
+pub(crate) type CaptureLimits = ReadLimits;
 
 // Decrement the same budget across the target and every committed delegation
 // step. Re-visiting history in another step consumes work again.
-pub(crate) struct CaptureBudget(CaptureLimits);
+pub(crate) struct CaptureBudget(CaptureLimits, Option<usize>);
 
 impl StateReader<'_> {
     pub(crate) async fn capture_bounded(
@@ -40,7 +51,7 @@ impl StateReader<'_> {
         limits: CaptureLimits,
     ) -> Result<ReadContext> {
         self.admit(database, StateOperation::Capture)?;
-        let mut budget = CaptureBudget(limits);
+        let mut budget = CaptureBudget(limits, None);
         budget.checkpoint()?;
         let result = timeout_at(limits.deadline, async {
             let backend = self
@@ -58,7 +69,7 @@ impl StateReader<'_> {
                 &self.pubkey,
                 self.identity,
                 &auth,
-                Authority::Bounded(self.instance, budget),
+                Authority::Bounded(self.instance, &mut budget),
             )
             .await
             .map_err(|err| match err {
@@ -74,7 +85,7 @@ impl StateReader<'_> {
         .await;
         // A synchronous fold or a ready I/O result can complete in the same
         // poll that passed the deadline; never return a late authority result.
-        CaptureBudget(limits).checkpoint()?;
+        budget.checkpoint()?;
         result.map_err(|_| StateError::Limit)?
     }
 }
@@ -188,15 +199,23 @@ impl CaptureBudget {
         snapshot: &Snapshot,
     ) -> Result<AuthSettings> {
         let entries = self.verified_entries(backend, tree, snapshot).await?;
+        let settings = self.store_order(entries, SETTINGS)?;
+        self.checkpoint()?;
+        let auth = fold_settings_entries(&settings).map_err(|_| StateError::Denied)?;
+        self.checkpoint()?;
+        Ok(auth)
+    }
+
+    fn store_order(&mut self, entries: Vec<Entry>, store: &str) -> Result<Vec<Entry>> {
         let mut settings = Vec::new();
         let mut heights = HashMap::new();
         for entry in entries {
             self.checkpoint()?;
-            if !entry.in_subtree(SETTINGS) {
+            if !entry.in_subtree(store) {
                 continue;
             }
             let height = entry
-                .subtree_height(SETTINGS)
+                .subtree_height(store)
                 .map_err(|_| StateError::Denied)?;
             // SQL's merge-base and merge-path queries compare signed heights.
             // Refuse the unsupported range on every backend before folding.
@@ -209,7 +228,7 @@ impl CaptureBudget {
         for entry in &settings {
             self.checkpoint()?;
             let parents = entry
-                .subtree_parents(SETTINGS)
+                .subtree_parents(store)
                 .map_err(|_| StateError::Denied)?;
             charge(&mut self.0.max_edges, parents.len())?;
             for parent in parents {
@@ -228,12 +247,8 @@ impl CaptureBudget {
         // node outside its closure is above it, so that closure is exactly a
         // sorted prefix. The remainder is the sorted native merge path; no
         // base (or one tip) already means a single full sort.
-        sort_entries_by_store_height(SETTINGS, &mut settings);
-        // Use the same Settings fold as native Store-tip observation.
-        self.checkpoint()?;
-        let auth = fold_settings_entries(&settings).map_err(|_| StateError::Denied)?;
-        self.checkpoint()?;
-        Ok(auth)
+        sort_entries_by_store_height(store, &mut settings);
+        Ok(settings)
     }
 
     pub(crate) async fn delegated_settings(
@@ -242,6 +257,9 @@ impl CaptureBudget {
         tree: &ID,
         snapshot: &Snapshot,
     ) -> Result<AuthSettings> {
+        if let Some(tips) = &mut self.1 {
+            charge(tips, snapshot.len())?;
+        }
         let mut entries = self.verified_entries(backend, tree, snapshot).await?;
         // Committed delegation uses the historical validation fold, NOT the
         // target Transaction's Store-height fold.
