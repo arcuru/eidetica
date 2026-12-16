@@ -77,6 +77,7 @@ impl reads_server::Reads for Script {
             instance_metadata: matches!(self, Self::Metadata(_)),
             list_local_accounts: false,
             list_pending_access_requests: false,
+            decide_access_requests: false,
         }))
     }
 

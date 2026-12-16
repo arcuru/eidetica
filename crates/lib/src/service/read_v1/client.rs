@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    ReadError, Source,
+    AccessDecisionError, ReadError, Source,
     wire::{
         self, Challenge, End, Outcome, Plan, ReadFrame, ReadInput, read_frame, read_input,
         reads_client::ReadsClient,
@@ -31,8 +31,8 @@ use super::{
 const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 
-/// Client of a read-only v1 Unix endpoint. No login, credential bundle or
-/// signer is stored in the connection. Capture proves its supplied key.
+/// Client of the opt-in v1 Unix endpoint. No login, credential bundle or
+/// signer is stored in the connection. Protected calls prove their supplied key.
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<Channel>,
@@ -42,6 +42,7 @@ pub struct ReadClient {
     instance_metadata: bool,
     list_local_accounts: bool,
     list_pending_access_requests: bool,
+    decide_access_requests: bool,
 }
 
 impl ReadClient {
@@ -93,6 +94,7 @@ impl ReadClient {
             instance_metadata: capabilities.instance_metadata,
             list_local_accounts: capabilities.list_local_accounts,
             list_pending_access_requests: capabilities.list_pending_access_requests,
+            decide_access_requests: capabilities.decide_access_requests,
         })
     }
 
@@ -118,6 +120,54 @@ impl ReadClient {
             return Err(ReadError::Unsupported);
         }
         super::access_requests::list(self.access.clone(), self.producer, target, key).await
+    }
+
+    /// Record approval with a caller-held current target Admin key. Requires
+    /// sufficient existing access (a direct grant for direct membership).
+    /// Does not grant access. A repeat acknowledges history, not live membership.
+    /// On uncertain completion inspect request status before taking further action.
+    pub async fn complete_access_request(
+        &self,
+        target: &ID,
+        request_id: &str,
+        key: &PrivateKey,
+    ) -> Result<(), AccessDecisionError> {
+        self.decide_access_request(target, request_id, key, wire::AccessDecision::Complete)
+            .await
+    }
+
+    /// Record a terminal rejection with a caller-held current target Admin key.
+    /// Does not alter target Auth. No login, retries or legacy fallback.
+    /// On uncertain completion inspect request status before taking further action.
+    pub async fn reject_access_request(
+        &self,
+        target: &ID,
+        request_id: &str,
+        key: &PrivateKey,
+    ) -> Result<(), AccessDecisionError> {
+        self.decide_access_request(target, request_id, key, wire::AccessDecision::Reject)
+            .await
+    }
+
+    async fn decide_access_request(
+        &self,
+        target: &ID,
+        request_id: &str,
+        key: &PrivateKey,
+        decision: wire::AccessDecision,
+    ) -> Result<(), AccessDecisionError> {
+        if !self.decide_access_requests {
+            return Err(AccessDecisionError::Unsupported);
+        }
+        super::access_requests::decisions::decide(
+            self.access.clone(),
+            self.producer,
+            target,
+            request_id,
+            key,
+            decision,
+        )
+        .await
     }
 
     /// Read public metadata from the pinned serving incarnation without login.

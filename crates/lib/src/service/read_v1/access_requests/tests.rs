@@ -36,11 +36,18 @@ struct Socket {
 
 impl Socket {
     async fn start(instance: &Instance, enabled: bool) -> Self {
+        Self::with_options(instance, enabled, false).await
+    }
+
+    async fn with_options(instance: &Instance, list: bool, decide: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("service.sock");
         let mut server = ReadServer::bind(instance.clone(), &path).await.unwrap();
-        if enabled {
+        if list {
             server = server.with_list_pending_access_requests();
+        }
+        if decide {
+            server = server.with_access_request_decisions();
         }
         let (stop, rx) = watch::channel(());
         let task = tokio::spawn(server.run(rx));
@@ -50,7 +57,8 @@ impl Socket {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(caps.list_pending_access_requests, enabled);
+        assert_eq!(caps.list_pending_access_requests, list);
+        assert_eq!(caps.decide_access_requests, decide);
         assert!(!caps.instance_metadata && !caps.list_local_accounts);
         Self {
             sdk: ReadClient::connect(&path).await.unwrap(),
@@ -100,6 +108,8 @@ impl Socket {
             .unwrap();
     }
 }
+
+mod decision_tests;
 
 fn input(frame: Input) -> ListPendingInput {
     ListPendingInput { frame: Some(frame) }
@@ -385,6 +395,14 @@ enum BadCompletion {
 #[tonic::async_trait]
 impl access_requests_server::AccessRequests for BadCompletion {
     type ListPendingStream = Frames;
+    type DecideStream = decisions::Frames;
+
+    async fn decide(
+        &self,
+        _: Request<Streaming<DecideAccessInput>>,
+    ) -> Result<Response<Self::DecideStream>, Status> {
+        Err(Status::unimplemented("list test service"))
+    }
 
     async fn list_pending(
         &self,

@@ -72,6 +72,14 @@ The proof signs the concatenation of `eidetica.service.v1/AccessRequests/ListPen
 
 The service admits four concurrent calls across connections, caps input frames at 4 KiB, and allows three seconds each for proof and native work. It rejects lists above 1,024 records or a 64 KiB encoded result frame without returning a partial list. The native lookup still materializes its results before output checks; these limits are not a bounded backend scan.
 
+### Opt-in service v1 access decisions
+
+`ReadServer::with_access_request_decisions` enables `AccessRequests/Decide` only on that Unix socket, independently of listing, login, and State. Both SDK methods (`complete_access_request` and `reject_access_request`) take a caller-held current target Admin key and require daemon-side Sync. They use native Sync decision bookkeeping: rejection adds no grant; completion requires sufficient existing access, direct for a direct membership request. `AccessDecisionError::GrantRequired` leaves the request pending. Repeating the matching decision acknowledges history, not current membership; a conflicting terminal decision fails. Neither method changes target Auth.
+
+The proof signs `eidetica.service.v1/AccessRequests/Decide` plus NUL, the four-byte big-endian revision, the 16-byte producer, the fresh 32-byte RPC nonce, then canonical public key, target ID, and request ID text (each with a four-byte big-endian byte length), and the four-byte big-endian explicit decision enum value. Zero and unknown decisions are invalid. The client half-closes after proof; it needs one explicit outcome and clean OK trailers. Losing that reply after proof submission is `AccessDecisionError::Uncertain`, not refusal or rollback. Inspect request status before taking further action; the SDK neither retries nor falls back.
+
+Decision calls have their own four slots across connections, share the 4 KiB input and 64 KiB output frame caps, and allow three seconds each for proof and native work. The SDK bounds the whole call to seven seconds. Timeout or cancellation does not guarantee that bookkeeping was not committed. No login, credential, peer, or general write surface is enabled.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.

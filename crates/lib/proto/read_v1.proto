@@ -22,6 +22,8 @@ service LocalAdmin {
 service AccessRequests {
   // Client: request, signature, half-close. Server: challenge, complete, OK.
   rpc ListPending(stream ListPendingInput) returns (stream ListPendingFrame);
+  // Separate opt-in. A decision changes request bookkeeping, never target Auth.
+  rpc Decide(stream DecideAccessInput) returns (stream DecideAccessFrame);
 }
 
 message CapabilityRequest {}
@@ -32,6 +34,42 @@ message Capabilities {
   bool instance_metadata = 7;
   bool list_local_accounts = 8;
   bool list_pending_access_requests = 9;
+  bool decide_access_requests = 10;
+}
+
+enum AccessDecision {
+  ACCESS_DECISION_UNSPECIFIED = 0;
+  ACCESS_DECISION_COMPLETE = 1;
+  ACCESS_DECISION_REJECT = 2;
+}
+message DecideAccessRequest {
+  uint32 revision = 1;
+  bytes producer = 2;
+  string public_key = 3;
+  string target = 4;
+  string request_id = 5;
+  AccessDecision decision = 6;
+}
+message DecideAccessInput {
+  oneof frame {
+    DecideAccessRequest request = 1;
+    bytes signature = 2;
+  }
+}
+enum AccessDecisionOutcome {
+  ACCESS_DECISION_OUTCOME_UNSPECIFIED = 0;
+  ACCESS_DECISION_OUTCOME_RECORDED = 1;
+  ACCESS_DECISION_OUTCOME_DENIED = 2;
+  ACCESS_DECISION_OUTCOME_SYNC_UNAVAILABLE = 3;
+  ACCESS_DECISION_OUTCOME_GRANT_REQUIRED = 4;
+  ACCESS_DECISION_OUTCOME_NOT_FOUND = 5;
+  ACCESS_DECISION_OUTCOME_CONFLICT = 6;
+}
+message DecideAccessFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    AccessDecisionOutcome outcome = 2;
+  }
 }
 
 message ListPendingRequest {
