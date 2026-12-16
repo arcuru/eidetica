@@ -385,7 +385,12 @@ impl Registry {
         patch.set_literal(name, doc::Value::Doc(row));
         self.inner
             .transaction()
-            .stage_registry_patch(self.inner.name(), patch, writer.map(|id| (name, id)), None)
+            .stage_registry_patch(
+                self.inner.name(),
+                patch,
+                writer.map(|id| (name, id)),
+                Some(name),
+            )
             .await
     }
 

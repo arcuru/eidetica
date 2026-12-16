@@ -955,10 +955,6 @@ impl<S: Store> Store for PasswordStore<S> {
             Some(config)
         };
 
-        // A failed probe must not change how clones interpret the registry row.
-        if Self::uses_structured_history() {
-            txn.mark_literal_registration(&subtree_name)?;
-        }
         Ok(Self {
             name: subtree_name,
             transaction: txn.clone(),
