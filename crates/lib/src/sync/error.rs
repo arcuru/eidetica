@@ -201,6 +201,10 @@ pub enum SyncError {
     #[error("Authentication required to read database '{0}'")]
     AuthenticationRequired(String),
 
+    /// The transport does not support proving the recipient on the send channel.
+    #[error("Transport cannot prove the recipient key")]
+    RecipientProofUnsupported,
+
     /// The proof of key possession did not hold up.
     #[error("Authentication failed: {0}")]
     AuthenticationFailed(String),
