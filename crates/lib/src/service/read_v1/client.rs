@@ -17,6 +17,7 @@ use crate::{
     backend::InstanceMetadata,
     database::DatabaseKey,
     state::{ReadContext, ReadScope},
+    sync::BootstrapRequest,
 };
 
 use super::{
@@ -36,9 +37,11 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 pub struct ReadClient {
     rpc: ReadsClient<Channel>,
     admin: wire::local_admin_client::LocalAdminClient<Channel>,
+    access: wire::access_requests_client::AccessRequestsClient<Channel>,
     producer: [u8; 16],
     instance_metadata: bool,
     list_local_accounts: bool,
+    list_pending_access_requests: bool,
 }
 
 impl ReadClient {
@@ -63,6 +66,7 @@ impl ReadClient {
             }))
             .await?;
         let admin = super::local_admin::client(channel.clone());
+        let access = super::access_requests::client(channel.clone());
         let mut rpc = ReadsClient::new(channel)
             .max_decoding_message_size(wire::MESSAGE_BYTES)
             .max_encoding_message_size(wire::MESSAGE_BYTES);
@@ -84,9 +88,11 @@ impl ReadClient {
         Ok(Self {
             rpc,
             admin,
+            access,
             producer,
             instance_metadata: capabilities.instance_metadata,
             list_local_accounts: capabilities.list_local_accounts,
+            list_pending_access_requests: capabilities.list_pending_access_requests,
         })
     }
 
@@ -98,6 +104,20 @@ impl ReadClient {
             return Err(ReadError::Unsupported);
         }
         super::local_admin::list(self.admin.clone(), self.producer, key).await
+    }
+
+    /// List one target's pending access requests with a caller-held current Admin key.
+    /// Requires daemon-side Sync. No login, grant, decision or legacy fallback.
+    /// Returns the full native result only after clean completion.
+    pub async fn list_pending_access_requests(
+        &self,
+        target: &ID,
+        key: &PrivateKey,
+    ) -> Result<Vec<(String, BootstrapRequest)>, ReadError> {
+        if !self.list_pending_access_requests {
+            return Err(ReadError::Unsupported);
+        }
+        super::access_requests::list(self.access.clone(), self.producer, target, key).await
     }
 
     /// Read public metadata from the pinned serving incarnation without login.

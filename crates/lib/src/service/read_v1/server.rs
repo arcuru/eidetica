@@ -16,6 +16,7 @@ use crate::{
 
 use super::{
     ReadError,
+    access_requests::{AccessRequests, INPUT_BYTES, OUTPUT_BYTES},
     local_admin::{LocalAdmin, REQUEST_BYTES, RESULT_BYTES},
     wire::*,
 };
@@ -49,6 +50,7 @@ impl ReadServer {
                 admission: None,
                 metadata_calls: None,
                 list_local_accounts: false,
+                list_pending_access_requests: false,
             },
         })
     }
@@ -73,6 +75,13 @@ impl ReadServer {
         self
     }
 
+    /// Let proven current target Admins list that target's pending access requests.
+    /// Disabled by default; does not start Sync or enable grants or decisions.
+    pub fn with_list_pending_access_requests(mut self) -> Self {
+        self.service.list_pending_access_requests = true;
+        self
+    }
+
     /// Serve until the shutdown watch changes or is dropped.
     pub async fn run(
         self,
@@ -88,6 +97,11 @@ impl ReadServer {
             self.service.producer,
             self.service.list_local_accounts,
         );
+        let access = AccessRequests::new(
+            self.service.instance.clone(),
+            self.service.producer,
+            self.service.list_pending_access_requests,
+        );
         Server::builder()
             .max_concurrent_streams(16)
             .max_connection_age(Duration::from_secs(300))
@@ -101,6 +115,11 @@ impl ReadServer {
                 local_admin_server::LocalAdminServer::new(admin)
                     .max_decoding_message_size(REQUEST_BYTES)
                     .max_encoding_message_size(RESULT_BYTES),
+            )
+            .add_service(
+                access_requests_server::AccessRequestsServer::new(access)
+                    .max_decoding_message_size(INPUT_BYTES)
+                    .max_encoding_message_size(OUTPUT_BYTES),
             )
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown.changed().await;
@@ -118,6 +137,7 @@ struct ReadService {
     admission: Option<Arc<StateAdmission>>,
     metadata_calls: Option<Semaphore>,
     list_local_accounts: bool,
+    list_pending_access_requests: bool,
 }
 
 #[tonic::async_trait]
@@ -133,6 +153,7 @@ impl reads_server::Reads for ReadService {
             producer: self.producer.to_vec(),
             instance_metadata: self.metadata_calls.is_some(),
             list_local_accounts: self.list_local_accounts,
+            list_pending_access_requests: self.list_pending_access_requests,
         }))
     }
 

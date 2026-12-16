@@ -4,9 +4,11 @@
 //! watches or peer operations. Database reads prove a caller-held signer;
 //! opt-in public instance metadata needs only access to the protected socket.
 //! Local account-name listing is a separate opt-in admin operation.
+//! Target Admins can list pending access requests when that operation is enabled.
 //! Results identify the serving incarnation within the locally trusted socket,
 //! not an independently authenticated remote or independently verified replica.
 
+mod access_requests;
 mod client;
 mod local_admin;
 mod server;
@@ -40,6 +42,8 @@ pub enum ReadError {
     UnavailableHistory,
     #[error("unsupported read request or service revision")]
     Unsupported,
+    #[error("Sync is not enabled on the serving instance")]
+    SyncUnavailable,
     #[error("read resource limit exceeded")]
     Limit,
     #[error("invalid service read data: {0}")]

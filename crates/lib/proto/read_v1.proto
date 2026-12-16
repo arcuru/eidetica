@@ -18,6 +18,12 @@ service LocalAdmin {
   rpc ListLocalAccounts(stream ListLocalAccountsInput) returns (stream ListLocalAccountsFrame);
 }
 
+// Local target administration. Neither State nor installation administration.
+service AccessRequests {
+  // Client: request, signature, half-close. Server: challenge, complete, OK.
+  rpc ListPending(stream ListPendingInput) returns (stream ListPendingFrame);
+}
+
 message CapabilityRequest {}
 message Capabilities {
   uint32 revision = 1;
@@ -25,6 +31,30 @@ message Capabilities {
   reserved 3 to 6;
   bool instance_metadata = 7;
   bool list_local_accounts = 8;
+  bool list_pending_access_requests = 9;
+}
+
+message ListPendingRequest {
+  uint32 revision = 1;
+  bytes producer = 2;
+  string public_key = 3; // Canonical Ed25519 or ML-DSA-44 public key text.
+  string target = 4; // Canonical database-root ID.
+}
+message ListPendingInput {
+  oneof frame {
+    ListPendingRequest request = 1;
+    bytes signature = 2;
+  }
+}
+message ListPendingFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    PendingAccessRequests complete = 2;
+  }
+}
+message PendingAccessRequests {
+  string target = 1;
+  bytes records_json = 2; // Native JSON array of [request ID, BootstrapRequest] pairs.
 }
 
 message ListLocalAccountsRequest {

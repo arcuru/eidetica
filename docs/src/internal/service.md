@@ -64,6 +64,14 @@ The client sends the negotiated revision and producer with the canonical signing
 
 The service admits at most four concurrent listing calls across connections, limits each encoded input frame to 4 KiB, and allows three seconds each for proof and native work. It rejects a result exceeding 1,024 names or 64 KiB of encoded result frame rather than returning a truncated list. The native directory still builds the full names vector before these output checks; the limits are not a bounded backend scan.
 
+### Opt-in service v1 pending access requests
+
+`ReadServer::with_list_pending_access_requests` enables `AccessRequests/ListPending` on that Unix socket only. It is off by default and independent of State, local login administration, and hosted credentials. `ReadClient::list_pending_access_requests` takes a database root and a caller-held key (Ed25519 or ML-DSA-44). After proof, the daemon uses the same current target-Admin check and pending-record lookup as native Sync. It does not start Sync if absent, accept a login or alternate acting identity, grant access, make a decision, or expose a peer operation.
+
+The proof signs the concatenation of `eidetica.service.v1/AccessRequests/ListPending` plus a NUL byte, the 16-byte producer, the fresh 32-byte RPC nonce, the four-byte big-endian public-key text length, the canonical public-key text, and the canonical target ID text. The client half-closes after the signature. The single Complete frame echoes the target and carries a UTF-8 JSON array of native `[request ID, BootstrapRequest]` pairs, with the same record fields as the existing service. The SDK accepts only pending records for that target and requires clean OK trailers, even for an empty list. It never retries or falls back.
+
+The service admits four concurrent calls across connections, caps input frames at 4 KiB, and allows three seconds each for proof and native work. It rejects lists above 1,024 records or a 64 KiB encoded result frame without returning a partial list. The native lookup still materializes its results before output checks; these limits are not a bounded backend scan.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
