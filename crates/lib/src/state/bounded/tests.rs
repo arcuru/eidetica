@@ -13,9 +13,9 @@ use crate::{
     store::DocStore,
 };
 
-fn limits() -> CaptureLimits {
+pub(super) fn limits() -> CaptureLimits {
     CaptureLimits {
-        max_tips: 8,
+        max_tips: 64,
         max_entries: 32,
         max_bytes: 64 * 1024,
         max_discovered: 32,
@@ -24,7 +24,7 @@ fn limits() -> CaptureLimits {
     }
 }
 
-async fn instance() -> Result<Instance> {
+pub(super) async fn instance() -> Result<Instance> {
     let backend: Box<dyn BackendImpl> = match std::env::var("TEST_BACKEND").as_deref() {
         #[cfg(feature = "sqlite")]
         Ok("sqlite") => Box::new(crate::backend::database::Sqlite::in_memory().await?),
@@ -61,6 +61,26 @@ async fn compare(reader: &StateReader<'_>, db: &Database, allowed: bool) -> Resu
         );
     }
     Ok(())
+}
+
+async fn compare_doc_error(
+    reader: &StateReader<'_>,
+    context: &ReadContext,
+    store: &str,
+    expected: StateError,
+) {
+    for (implementation, result) in [
+        ("native", reader.read_doc(context, store).await),
+        (
+            "bounded",
+            reader.read_doc_bounded(context, store, limits()).await,
+        ),
+    ] {
+        assert!(
+            matches!(result, Err(Error::State(error)) if error == expected),
+            "{implementation} read {store}: expected {expected:?}, got {result:?}"
+        );
+    }
 }
 
 async fn settings_sibling(
@@ -202,6 +222,7 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
     compare(&reader, &db, false).await?;
     point_at(&db, child.root_id(), grant.clone()).await?;
     compare(&reader, &db, true).await?;
+    let granted = reader.capture(db.root_id(), ReadScope::Verified).await?;
 
     let result = reader
         .capture_bounded(
@@ -229,7 +250,23 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
         .await?;
     compare(&reader, &db, true).await?;
     point_at(&db, child.root_id(), child.snapshot().await?).await?;
-    compare(&reader, &db, false).await
+    compare(&reader, &db, false).await?;
+
+    let latest = ReadContext::at(
+        db.root_id().clone(),
+        db.snapshot().await?,
+        ReadScope::Verified,
+    );
+    compare_doc_error(&reader, &latest, SETTINGS, StateError::Denied).await;
+    // Current Read is gone, but the pinned target still adopts the grant.
+    let native = reader.read_doc(&granted, SETTINGS).await?;
+    let bounded = reader
+        .read_doc_bounded(&granted, SETTINGS, limits())
+        .await?;
+    assert_eq!(bounded.context, granted);
+    assert_eq!(bounded.store, SETTINGS);
+    assert_eq!(bounded.value, native.value);
+    Ok(())
 }
 
 #[tokio::test]
@@ -368,6 +405,235 @@ async fn capture_caps_and_admission() -> Result<()> {
     ));
     assert!(matches!(
         reader.capture(db.root_id(), ReadScope::Verified).await,
+        Err(Error::State(StateError::Refused))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_doc_reads_a_b_a_at_a_pinned_cut_without_walking_the_prefix() -> Result<()> {
+    const PREFIX: usize = 64;
+    const MAX_ENTRIES: usize = 24;
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    for i in 0..PREFIX {
+        db.with_transaction(|tx| async move {
+            tx.get_store::<DocStore>("noise")
+                .await?
+                .set("counter", i.to_string())
+                .await
+        })
+        .await?;
+    }
+    for (store, value) in [("a", "first"), ("b", "other"), ("a", "last")] {
+        db.with_transaction(|tx| async move {
+            tx.get_store::<DocStore>(store)
+                .await?
+                .set("value", value)
+                .await
+        })
+        .await?;
+    }
+    // Setup uses native Capture: bounded Capture would have to walk the prefix.
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("noise")
+            .await?
+            .set("counter", "advanced")
+            .await
+    })
+    .await?;
+    let latest = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_ne!(latest, cut);
+
+    #[cfg(feature = "testing")]
+    let backend = instance.require_local_engine()?;
+    #[cfg(feature = "testing")]
+    let memory = backend.as_any().downcast_ref::<InMemory>();
+
+    let strict_limits = || CaptureLimits {
+        max_entries: MAX_ENTRIES,
+        ..limits()
+    };
+    for (store, expected) in [("a", "last"), ("b", "other"), ("a", "last")] {
+        let native = reader.read_doc(&cut, store).await?;
+        #[cfg(feature = "testing")]
+        let before = memory.map(InMemory::main_history_read_counts);
+        let bounded = reader
+            .read_doc_bounded(&cut, store, strict_limits())
+            .await?;
+        #[cfg(feature = "testing")]
+        if let (Some(memory), Some((loads, walks))) = (memory, before) {
+            let (after_loads, after_walks) = memory.main_history_read_counts();
+            assert_eq!(after_walks - walks, 0, "{store}: full main ancestry walk");
+            assert!(
+                (1..=MAX_ENTRIES).contains(&(after_loads - loads)),
+                "{store}: too many point loads"
+            );
+        }
+        assert_eq!(bounded.context, cut);
+        assert_eq!(bounded.store, store);
+        assert_eq!(bounded.value, native.value);
+        assert_eq!(
+            bounded.value.get("value").and_then(|v| v.as_text()),
+            Some(expected)
+        );
+    }
+    // The same budget cannot materialize the Store that owns the long prefix.
+    let result = reader
+        .read_doc_bounded(&latest, "noise", strict_limits())
+        .await;
+    assert!(
+        matches!(result, Err(Error::State(StateError::Limit))),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_doc_read_distinguishes_empty_and_missing_only_after_authorization() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let owner = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &owner);
+    let before_registration = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("empty").await?;
+        Ok(())
+    })
+    .await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    compare_doc_error(
+        &reader,
+        &before_registration,
+        "empty",
+        StateError::StoreNotFound,
+    )
+    .await;
+    let native = reader.read_doc(&cut, "empty").await?;
+    let bounded = reader.read_doc_bounded(&cut, "empty", limits()).await?;
+    assert_eq!(bounded.context, cut);
+    assert_eq!(bounded.store, "empty");
+    assert_eq!(bounded.value, native.value);
+    assert!(bounded.value.is_empty());
+
+    let invalid = ReadContext::at(db.root_id().clone(), Snapshot::EMPTY, ReadScope::Verified);
+    compare_doc_error(&reader, &invalid, "empty", StateError::InvalidBoundary).await;
+    let outsider = DatabaseKey::new(generate_keypair().0);
+    let outsider = StateReader::new(&instance, &outsider);
+    for (context, store) in [(&cut, "empty"), (&cut, "missing"), (&invalid, "empty")] {
+        compare_doc_error(&outsider, context, store, StateError::Denied).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_doc_read_caps_and_admission() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("payload").await?;
+        Ok(())
+    })
+    .await?;
+    // Put the large delta in its own entry so the Index can fit the byte cap.
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("payload")
+            .await?
+            .set("data", "x".repeat(16 * 1024))
+            .await
+    })
+    .await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    reader.read_doc_bounded(&cut, "payload", limits()).await?;
+    // The same Entry contributes to the index and payload. Both fit alone,
+    // but the second load cannot reuse the first load's byte allowance.
+    let backend = instance.require_local_engine()?;
+    let (_, root_size) = backend.get_bounded(db.root_id(), usize::MAX).await?;
+    let (_, delta_size) = backend
+        .get_bounded(&cut.snapshot().tips()[0], usize::MAX)
+        .await?;
+    for (name, cap) in [
+        (
+            "cumulative bytes",
+            CaptureLimits {
+                max_bytes: root_size + delta_size,
+                ..limits()
+            },
+        ),
+        (
+            "cumulative entries",
+            CaptureLimits {
+                max_entries: 2,
+                ..limits()
+            },
+        ),
+        (
+            "frontiers",
+            CaptureLimits {
+                max_tips: 8,
+                ..limits()
+            },
+        ),
+        (
+            "discovery",
+            CaptureLimits {
+                max_discovered: 2,
+                ..limits()
+            },
+        ),
+        (
+            "bytes",
+            CaptureLimits {
+                max_bytes: 8 * 1024,
+                ..limits()
+            },
+        ),
+        (
+            "deadline",
+            CaptureLimits {
+                deadline: Instant::now(),
+                ..limits()
+            },
+        ),
+    ] {
+        let result = reader.read_doc_bounded(&cut, "payload", cap).await;
+        assert!(
+            matches!(result, Err(Error::State(StateError::Limit))),
+            "{name}: {result:?}"
+        );
+    }
+
+    let root = db.root_id().clone();
+    let admit = move |database: &ID, operation: StateOperation<'_>| {
+        database != &root || !matches!(operation, StateOperation::ReadDoc { store: "payload" })
+    };
+    let reader = reader.with_admission(Some(&admit));
+    compare_doc_error(&reader, &cut, "payload", StateError::Refused).await;
+    assert!(
+        reader
+            .read_doc_bounded(&cut, SETTINGS, limits())
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        reader
+            .read_doc_bounded(
+                &cut,
+                "payload",
+                CaptureLimits {
+                    deadline: Instant::now(),
+                    ..limits()
+                }
+            )
+            .await,
         Err(Error::State(StateError::Refused))
     ));
     Ok(())

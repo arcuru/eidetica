@@ -19,6 +19,8 @@ use crate::{
 };
 #[cfg(all(unix, feature = "service-read-v1"))]
 pub(crate) mod bounded;
+#[cfg(all(unix, feature = "service-read-v1"))]
+pub use bounded::ReadLimits;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -416,15 +418,7 @@ async fn compute_doc(
             return Err(StateError::UnsupportedProjection.into());
         }
         let index = fold_doc(backend, context, INDEX, indexed).await?;
-        let metadata = index.get(store).ok_or(StateError::StoreNotFound)?;
-        let declared_type = metadata
-            .as_doc()
-            .and_then(|metadata| metadata.get("type"))
-            .and_then(Value::as_text);
-        if !matches!(declared_type, Some(t) if t == DocStore::type_id() || t == Table::<()>::type_id())
-        {
-            return Err(StateError::UnsupportedProjection.into());
-        }
+        check_projection(&index, store)?;
     }
     let value = fold_doc(backend, context, store, indexed).await?;
     Ok(ComputedDoc {
@@ -432,6 +426,19 @@ async fn compute_doc(
         store: store.to_owned(),
         value,
     })
+}
+
+fn check_projection(index: &Doc, store: &str) -> Result<()> {
+    let metadata = index.get(store).ok_or(StateError::StoreNotFound)?;
+    let declared_type = metadata
+        .as_doc()
+        .and_then(|metadata| metadata.get("type"))
+        .and_then(Value::as_text);
+    if !matches!(declared_type, Some(t) if t == DocStore::type_id() || t == Table::<()>::type_id())
+    {
+        return Err(StateError::UnsupportedProjection.into());
+    }
+    Ok(())
 }
 
 fn history_error(error: Error) -> Error {
