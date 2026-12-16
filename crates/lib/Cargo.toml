@@ -13,7 +13,7 @@ description.workspace = true
 default = ["full"]
 full = ["y-crdt", "sqlite", "postgres", "service"]
 service = []
-# Optional Unix gRPC adapter for authenticated Capture; not part of `full`.
+# Optional Unix gRPC adapter for authenticated Capture and watches; not part of `full`.
 service-read-v1 = ["service", "dep:async-stream", "dep:http-body", "dep:hyper-util", "dep:prost", "dep:tokio-stream", "dep:tonic", "dep:tonic-prost", "dep:tower", "dep:protox", "dep:tonic-prost-build"]
 y-crdt = ["dep:yrs"]
 sqlite = ["dep:sqlx"]

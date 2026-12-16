@@ -79,7 +79,7 @@ impl StateReader<'_> {
     }
 }
 
-fn backend_failure(err: Error) -> StateError {
+pub(crate) fn backend_failure(err: Error) -> StateError {
     match err {
         Error::Backend(err) => match *err {
             BackendError::BoundedEntryReadUnsupported

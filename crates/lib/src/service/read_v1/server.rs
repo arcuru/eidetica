@@ -15,10 +15,13 @@ use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, tra
 use tower::util::MapRequestLayer;
 
 use crate::{
-    Instance,
+    Database, Instance, Snapshot,
     auth::generate_challenge,
     service::server::BoundSocket,
-    state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
+    state::{
+        ReadScope, StateAdmission, StateError, StateReader,
+        bounded::{CaptureLimits, backend_failure},
+    },
 };
 
 use super::{ReadError, client::framing::CheckedBody, wire::*};
@@ -51,7 +54,10 @@ impl ReadServer {
                 instance,
                 producer: *uuid::Uuid::new_v4().as_bytes(),
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
+                watches: Arc::new(Semaphore::new(ACTIVE_WATCHES)),
                 admission: None,
+                #[cfg(test)]
+                capture_gate: None,
             },
         })
     }
@@ -59,6 +65,12 @@ impl ReadServer {
     /// Supply the engine's independent, nonblocking Capture admission decision.
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
         self.service.admission = Some(admission);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_capture_gate(mut self, gate: CaptureGate) -> Self {
+        self.service.capture_gate = Some(gate);
         self
     }
 
@@ -97,16 +109,24 @@ fn checked_request_body(body: Body) -> Body {
 
 type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
 
+#[cfg(test)]
+pub(super) type CaptureGate =
+    Arc<dyn Fn(&crate::ID) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
+
 struct ReadService {
     instance: Instance,
     producer: [u8; 16],
     reads: Arc<Semaphore>,
+    watches: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
+    #[cfg(test)]
+    capture_gate: Option<CaptureGate>,
 }
 
 #[tonic::async_trait]
 impl reads_server::Reads for ReadService {
     type ReadStream = ReadFrames;
+    type WatchSnapshotStream = ReadFrames;
 
     async fn get_capabilities(
         &self,
@@ -115,6 +135,7 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
+            snapshot_watches: true,
         }))
     }
 
@@ -122,19 +143,35 @@ impl reads_server::Reads for ReadService {
         &self,
         request: Request<Streaming<ReadInput>>,
     ) -> Result<Response<ReadFrames>, Status> {
-        // Acquire before waiting on an untrusted request stream. Capability
-        // reads bypass this pool and so can't queue behind bulk producers.
-        let Ok(permit) = self.reads.clone().try_acquire_owned() else {
+        Ok(self.open(request, false))
+    }
+
+    async fn watch_snapshot(
+        &self,
+        request: Request<Streaming<ReadInput>>,
+    ) -> Result<Response<ReadFrames>, Status> {
+        Ok(self.open(request, true))
+    }
+}
+
+impl ReadService {
+    fn open(&self, request: Request<Streaming<ReadInput>>, watch: bool) -> Response<ReadFrames> {
+        // Reserve before waiting on untrusted input, without letting quiet
+        // watches occupy slots for finite reads (or vice versa).
+        let slots = if watch { &self.watches } else { &self.reads };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
             // Domain outcomes require an End frame and OK trailers, even
             // when admission fails before we read or authenticate the query.
             let frames = futures_util::stream::iter([Ok(terminal(Outcome::Limit, None))]);
-            return Ok(Response::new(Box::pin(frames)));
+            return Response::new(Box::pin(frames));
         };
         let mut input = request.into_inner();
         let instance = self.instance.clone();
         let admission = self.admission.clone();
         let producer = self.producer;
         let query_lease = InputLease::new(permit);
+        #[cfg(test)]
+        let capture_gate = self.capture_gate.clone();
         let response = async_stream::try_stream! {
             let query = match query_lease.next_input(&mut input).await? {
                 Some(read_input::Frame::Query(q)) => q,
@@ -144,6 +181,10 @@ impl reads_server::Reads for ReadService {
                 Ok(plan) => plan,
                 Err(error) => { yield failure(error)?; return; }
             };
+            if watch != plan.watch.is_some() {
+                yield failure(ReadError::Unsupported)?;
+                return;
+            }
             let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
             let proof_lease = InputLease::new(query_lease.take()?);
             yield frame(read_frame::Frame::Challenge(challenge.clone()));
@@ -165,10 +206,32 @@ impl reads_server::Reads for ReadService {
             // backend future. Dropping it cancels work and releases the slot.
             let _permit = proof_lease.take()?;
             let deadline = Instant::now() + WORK_TIMEOUT;
-            let context = match capture(&instance, admission.as_deref(), producer, plan, deadline).await {
-                Ok(context) => context,
+            let verified = match capture(&instance, admission.as_deref(), &plan, deadline).await {
+                Ok(cut) => cut,
                 Err(error) => { yield failure(error)?; return; }
             };
+            if let Some(scope) = plan.watch {
+                let (registration, mut snapshots) = match register(&instance, &plan, scope, verified, deadline).await {
+                    Ok(watch) => watch,
+                    Err(error) => { yield failure(error)?; return; }
+                };
+                let initial = snapshots.next().await.ok_or(Status::internal("missing initial Snapshot"))?;
+                yield frame(read_frame::Frame::Start(plan.wire_context(producer, &initial)));
+                while let Some(latest) = snapshots.next().await {
+                    if let Err(error) = check_watch_cut(&latest) {
+                        drop(registration);
+                        yield failure(error)?;
+                        return;
+                    }
+                    yield frame(read_frame::Frame::Update(plan.wire_context(producer, &latest)));
+                }
+                return;
+            }
+            #[cfg(test)]
+            if let Some(gate) = capture_gate {
+                gate(&plan.database).await;
+            }
+            let context = plan.wire_context(producer, &verified);
             yield frame(read_frame::Frame::Start(context.clone()));
             if Instant::now() >= deadline {
                 yield failure(ReadError::Limit)?;
@@ -176,7 +239,7 @@ impl reads_server::Reads for ReadService {
             }
             yield terminal(Outcome::Complete, Some(context));
         };
-        Ok(Response::new(Box::pin(response)))
+        Response::new(Box::pin(response))
     }
 }
 
@@ -290,10 +353,9 @@ fn engine_error(error: crate::Error) -> ReadError {
 async fn capture(
     instance: &Instance,
     admission: Option<&StateAdmission>,
-    producer: [u8; 16],
-    plan: Plan,
+    plan: &Plan,
     deadline: Instant,
-) -> Result<Context, ReadError> {
+) -> Result<Snapshot, ReadError> {
     // Native credential records cannot be reached through this endpoint.
     if &plan.database == instance.users_db_id() {
         return Err(ReadError::Denied);
@@ -313,5 +375,64 @@ async fn capture(
         )
         .await
         .map_err(engine_error)?;
-    Ok(plan.wire_context(producer, cut.snapshot()))
+    Ok(cut.snapshot().clone())
+}
+
+async fn register(
+    instance: &Instance,
+    plan: &Plan,
+    scope: ReadScope,
+    verified: Snapshot,
+    deadline: Instant,
+) -> Result<
+    (
+        crate::instance::WriteCallback,
+        crate::instance::SnapshotReceiver,
+    ),
+    ReadError,
+> {
+    timeout_at(deadline, async {
+        let backend = instance.require_local_engine().map_err(engine_error)?;
+        let lock = instance.tree_lock(&plan.database);
+        let _guard = lock.lock().await;
+        // Authorize outside the lock; never install against a different cut
+        // or replenish the work budget by repeating authorization.
+        let current = backend
+            .verified_snapshot_bounded(&plan.database, MAX_TIPS)
+            .await
+            .map_err(|error| engine_error(backend_failure(error).into()))?;
+        if current != verified {
+            return Err(ReadError::Limit);
+        }
+        let db = Database::from_parts(
+            plan.database.clone(),
+            instance.downgrade(),
+            instance.backend().clone(),
+        );
+        let (db, initial) = match scope {
+            ReadScope::Verified => (db, verified),
+            ReadScope::AllowUnverified => {
+                let db = db.allow_unverified();
+                let initial = db.selected_snapshot().await.map_err(engine_error)?;
+                (db, initial)
+            }
+        };
+        check_watch_cut(&initial)?;
+        if Instant::now() >= deadline {
+            return Err(ReadError::Limit);
+        }
+        Ok(instance.register_snapshot_watch(db, initial))
+    })
+    .await
+    .map_err(|_| ReadError::Limit)?
+}
+
+fn check_watch_cut(snapshot: &Snapshot) -> Result<(), ReadError> {
+    if snapshot.is_empty() {
+        return Err(ReadError::UnavailableHistory);
+    }
+    if snapshot.len() > MAX_TIPS {
+        return Err(ReadError::Limit);
+    }
+    Ok(())
 }
