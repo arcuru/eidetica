@@ -116,7 +116,7 @@ pub fn set_sweep_interval_for_test(d: std::time::Duration) {
 
 /// Per-connection session state, populated by `trusted_login` on success.
 ///
-/// Holds only the public key the daemon verified during challenge-response.
+/// Holds the verified public key and this authentication's writer checkpoints.
 /// The plaintext signing key is intentionally **not** stored here — it lives
 /// in the caller's `AccountSession` or independently keyed database handle. The
 /// daemon-side `ConnectionState::Authenticated` is what carries the
@@ -124,6 +124,7 @@ pub fn set_sweep_interval_for_test(d: std::time::Duration) {
 #[derive(Clone, Debug)]
 struct SessionState {
     session_pubkey: PublicKey,
+    writer_cache: Arc<crate::transaction::WriterCache>,
 }
 
 /// A distinct wire registration. Cancellation is lazily sent by the sweep;
@@ -587,6 +588,7 @@ impl RemoteConnection {
     async fn record_authenticated_key(&self, pubkey: PublicKey) {
         *self.inner.session_write() = Some(SessionState {
             session_pubkey: pubkey.clone(),
+            writer_cache: Arc::default(),
         });
         // Reauthentication replaces the server keyset. Mirror it exactly;
         // retaining this cache would skip required possession proofs on reopen.
@@ -914,6 +916,19 @@ impl RemoteConnection {
     }
 
     // === Instance-level operations ===
+
+    /// Reauthentication replaces the cache even when the login key is unchanged.
+    pub(crate) fn writer_cache(&self) -> Arc<crate::transaction::WriterCache> {
+        self.inner
+            .session_read()
+            .as_ref()
+            .map(|s| s.writer_cache.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn writer_signer(&self) -> Option<PublicKey> {
+        self.signer.as_ref().map(PrivateKey::public_key)
+    }
 
     /// Build a `SigKey` from the session pubkey, when logged in.
     pub fn session_identity(&self) -> Option<SigKey> {

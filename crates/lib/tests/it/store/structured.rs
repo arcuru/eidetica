@@ -3038,6 +3038,33 @@ async fn test_docstore_attribution_loads_are_incremental_across_sync_tree_opens(
 }
 
 #[tokio::test]
+async fn test_docstore_attribution_isolated_across_sessions() {
+    let (fixture, db) = setup_tree().await;
+    for value in 0..10 {
+        write_doc(&db, "subject", value).await;
+    }
+    let ((), warm) = count_attribution_entry_loads(write_doc(&db, "subject", 10)).await;
+    assert!(warm <= 2, "expected just tip and checkpoint, got {warm}");
+
+    // Reauthentication replaces the service cache even for a retained handle.
+    // Locally the original account session keeps its own warm checkpoint.
+    let user = fixture._client.login_account("admin", "").await.unwrap();
+    let ((), retained) = count_attribution_entry_loads(write_doc(&db, "subject", 11)).await;
+    if std::env::var("TEST_BACKEND").as_deref() == Ok("service") {
+        assert!(retained >= 11, "reused pre-login checkpoint: {retained}");
+    } else {
+        assert!(retained <= 2, "lost original checkpoint: {retained}");
+    }
+
+    // Same backend, root, signer and Type, but a new AccountSession.
+    let reopened = user.open_database(db.root_id()).await.unwrap();
+    let ((), cold) = count_attribution_entry_loads(write_doc(&reopened, "subject", 12)).await;
+    assert!(cold >= 12, "cross-session checkpoint hit: {cold}");
+    let ((), warm) = count_attribution_entry_loads(write_doc(&reopened, "subject", 13)).await;
+    assert!(warm <= 2, "new session did not warm: {warm}");
+}
+
+#[tokio::test]
 async fn test_docstore_attribution_refuses_changed_foreign_declaration() {
     let (_fixture, db) = setup_tree().await;
     for value in 0..3 {
