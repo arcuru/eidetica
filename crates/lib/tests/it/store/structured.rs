@@ -108,7 +108,7 @@ use eidetica::{
     crdt::{CRDT, Codec, Doc, Lww, Map, dag_cbor, doc::Value},
     entry::Entry,
     store::{
-        DocStore, OPAQUE_STATE_KEY, PasswordStore, StoreError, StructuredStore,
+        DocStore, OPAQUE_STATE_KEY, PasswordStore, StoreError, StructuredStore, Table,
         schema::{ContributionType, KeyedPairs, StructuredState, StructuredType},
     },
 };
@@ -2771,9 +2771,8 @@ async fn test_structured_doc_writer_cannot_shadow_literal_with_legacy_path() {
     assert_eq!(db.snapshot().await.unwrap(), before);
 }
 
-#[tokio::test]
-async fn test_structured_refuses_docstore_bytes_without_a_matching_handle() {
-    let (_fixture, db) = setup_tree().await;
+async fn foreign_writer_fixture() -> (Fixture, Database) {
+    let (fixture, db) = setup_tree().await;
     let tx = db.new_transaction().await.unwrap();
     tx.get_store::<S>("subject")
         .await
@@ -2783,22 +2782,29 @@ async fn test_structured_refuses_docstore_bytes_without_a_matching_handle() {
         .unwrap();
     tx.get_store::<S>("unrelated").await.unwrap();
     tx.commit().await.unwrap();
-    let before = db.snapshot().await.unwrap();
+    (fixture, db)
+}
 
-    for open_unrelated in [true, false] {
-        let tx = db.new_transaction().await.unwrap();
-        if open_unrelated {
-            tx.get_store::<S>("unrelated").await.unwrap();
-        }
-        DocStore::load(&tx, "subject".into())
+async fn stage_unrelated_write(tx: &Transaction) {
+    tx.get_store::<S>("unrelated")
+        .await
+        .unwrap()
+        .apply(events("unrelated write"))
+        .await
+        .unwrap();
+}
+
+async fn assert_foreign_write_refused(db: &Database, tx: Transaction, before: &Snapshot) {
+    assert_unresolved(
+        tx.commit()
             .await
-            .unwrap()
-            .set("k", "not committed")
-            .await
-            .unwrap();
-        assert_unresolved(tx.commit().await.err().unwrap(), "no encoder Type");
-        assert_eq!(db.snapshot().await.unwrap(), before);
-    }
+            .expect_err("foreign write must not commit"),
+        "no encoder Type",
+    );
+    assert_eq!(&db.snapshot().await.unwrap(), before);
+}
+
+async fn assert_subject_kept(db: &Database) {
     assert_eq!(
         db.get_store_viewer::<S>("subject")
             .await
@@ -2809,4 +2815,158 @@ async fn test_structured_refuses_docstore_bytes_without_a_matching_handle() {
             .into_value(),
         events("kept")
     );
+}
+
+#[tokio::test]
+async fn test_structured_refuses_docstore_bytes_without_a_matching_handle() {
+    let (_fixture, db) = foreign_writer_fixture().await;
+    let before = db.snapshot().await.unwrap();
+
+    for mixed in [false, true] {
+        let tx = db.new_transaction().await.unwrap();
+        if mixed {
+            stage_unrelated_write(&tx).await;
+        }
+        DocStore::load(&tx, "subject".into())
+            .await
+            .unwrap()
+            .set("k", "not committed")
+            .await
+            .unwrap();
+        assert_foreign_write_refused(&db, tx, &before).await;
+        assert_subject_kept(&db).await;
+    }
+}
+
+#[tokio::test]
+async fn test_structured_refuses_table_insert_without_a_matching_handle() {
+    let (_fixture, db) = foreign_writer_fixture().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<Table<String>>("native").await.unwrap();
+    tx.commit().await.unwrap();
+    let before = db.snapshot().await.unwrap();
+
+    for mixed in [false, true] {
+        let tx = db.new_transaction().await.unwrap();
+        if mixed {
+            stage_unrelated_write(&tx).await;
+        }
+        Table::<String>::load(&tx, "subject".into())
+            .await
+            .unwrap()
+            .insert("row".into())
+            .await
+            .unwrap();
+        assert_foreign_write_refused(&db, tx, &before).await;
+        assert_subject_kept(&db).await;
+    }
+
+    let tx = db.new_transaction().await.unwrap();
+    stage_unrelated_write(&tx).await;
+    let key = Table::<String>::load(&tx, "native".into())
+        .await
+        .unwrap()
+        .insert("row".into())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let table = db
+        .get_store_viewer::<Table<String>>("native")
+        .await
+        .unwrap();
+    assert_eq!(table.get(&key).await.unwrap(), "row");
+}
+
+#[cfg(feature = "y-crdt")]
+#[tokio::test]
+async fn test_structured_refuses_ydoc_full_save_without_a_matching_handle() {
+    use eidetica::store::YDoc;
+    use yrs::{Text, Transact};
+
+    let (_fixture, db) = foreign_writer_fixture().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<YDoc>("native").await.unwrap();
+    tx.commit().await.unwrap();
+    let before = db.snapshot().await.unwrap();
+    let doc = yrs::Doc::new();
+    doc.get_or_insert_text("document")
+        .insert(&mut doc.transact_mut(), 0, "content");
+
+    for mixed in [false, true] {
+        let tx = db.new_transaction().await.unwrap();
+        if mixed {
+            stage_unrelated_write(&tx).await;
+        }
+        YDoc::load(&tx, "subject".into())
+            .await
+            .unwrap()
+            .save_doc_full(&doc)
+            .await
+            .unwrap();
+        assert_foreign_write_refused(&db, tx, &before).await;
+        assert_subject_kept(&db).await;
+    }
+
+    let tx = db.new_transaction().await.unwrap();
+    stage_unrelated_write(&tx).await;
+    YDoc::load(&tx, "native".into())
+        .await
+        .unwrap()
+        .save_doc_full(&doc)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    super::helpers::assert_ydoc_text_content(&db, "native", "content").await;
+}
+
+#[cfg(feature = "y-crdt")]
+#[tokio::test]
+async fn test_structured_refuses_ydoc_update_without_a_matching_handle() {
+    use eidetica::store::YDoc;
+    use yrs::{GetString, Transact};
+
+    let (_fixture, db) = foreign_writer_fixture().await;
+    let tx = db.new_transaction().await.unwrap();
+    // Applying an update reads the base state first. Commit A's declaration
+    // without A bytes so the test reaches commit instead of failing to decode.
+    tx.get_store::<S>("empty").await.unwrap();
+    tx.get_store::<YDoc>("native").await.unwrap();
+    tx.commit().await.unwrap();
+    let before = db.snapshot().await.unwrap();
+    let update = super::helpers::create_external_ydoc_update("content");
+
+    for mixed in [false, true] {
+        let tx = db.new_transaction().await.unwrap();
+        if mixed {
+            stage_unrelated_write(&tx).await;
+        }
+        YDoc::load(&tx, "empty".into())
+            .await
+            .unwrap()
+            .apply_update(&update)
+            .await
+            .unwrap();
+        assert_foreign_write_refused(&db, tx, &before).await;
+        let viewer = db.get_store_viewer::<S>("empty").await.unwrap();
+        assert!(!viewer.read().await.unwrap().has_source());
+    }
+
+    let tx = db.new_transaction().await.unwrap();
+    stage_unrelated_write(&tx).await;
+    YDoc::load(&tx, "native".into())
+        .await
+        .unwrap()
+        .apply_update(&update)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let viewer = db.get_store_viewer::<YDoc>("native").await.unwrap();
+    viewer
+        .with_doc(|doc| {
+            let text = doc.get_or_insert_text("shared_doc");
+            assert_eq!(text.get_string(&doc.transact()), "content");
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
