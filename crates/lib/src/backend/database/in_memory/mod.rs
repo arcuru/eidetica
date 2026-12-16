@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Result,
     backend::{
-        BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, MAX_OBSERVED_MAIN_TIPS,
-        MAX_OBSERVED_STORE_TIPS, RecordMutations, RecordPage, RecordRange, RecordView,
-        StagingToken, StoreStateLifecycle, StoreStateRequest, VerificationStatus,
+        BackendImpl, BoundaryLimit, DerivedCachePolicy, InstanceMetadata, InstanceSecrets,
+        MAX_OBSERVED_MAIN_TIPS, MAX_OBSERVED_STORE_TIPS, RecordMutations, RecordPage, RecordRange,
+        RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest, VerificationStatus,
         errors::BackendError, private_cache,
     },
     entry::{Entry, ID},
@@ -164,14 +164,24 @@ impl InMemory {
         &self,
         tree: &ID,
         store: &str,
-        bounded: bool,
-    ) -> Option<(Snapshot, Snapshot)> {
+        limit: BoundaryLimit<'_>,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
         #[cfg(test)]
         self.record_read(ReadEvent::Indexed(store.to_owned()));
         let inner = self.inner.read().unwrap();
-        let raw = inner.tips.get(tree)?;
-        let verified = &inner.verified.get(tree)?.frontier;
-        let tips = raw.subtree_tips.get(store)?;
+        let raw = inner.tips.get(tree);
+        let verified = inner.verified.get(tree).map(|state| &state.frontier);
+        let tips = raw.and_then(|cache| cache.subtree_tips.get(store));
+        let bounded = matches!(limit, BoundaryLimit::Observation);
+        limit.debit(
+            [raw.map(|cache| &cache.tree_tips), verified, tips]
+                .into_iter()
+                .flatten()
+                .map(|ids| ids.len()),
+        )?;
+        let (Some(raw), Some(verified), Some(tips)) = (raw, verified, tips) else {
+            return Ok(None);
+        };
 
         // Check all widths under the same guard, before comparing or copying IDs.
         if bounded
@@ -179,17 +189,17 @@ impl InMemory {
                 || verified.len() > MAX_OBSERVED_MAIN_TIPS
                 || tips.len() > MAX_OBSERVED_STORE_TIPS)
         {
-            return None;
+            return Ok(None);
         }
         if verified.is_empty() || tips.is_empty() || &raw.tree_tips != verified {
-            return None;
+            return Ok(None);
         }
 
         let main = verified.iter().cloned().collect::<Vec<_>>();
         let store = tips.iter().cloned().collect::<Vec<_>>();
         #[cfg(test)]
         self.record_read(ReadEvent::IndexedCopies(main.len() + store.len()));
-        Some((Snapshot::new(main), Snapshot::new(store)))
+        Ok(Some((Snapshot::new(main), Snapshot::new(store))))
     }
 
     #[cfg(test)]
@@ -917,6 +927,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn get_bounded(&self, id: &ID, max_bytes: usize) -> Result<(Entry, usize)> {
+        #[cfg(feature = "testing")]
+        self.entry_loads.fetch_add(1, Ordering::Relaxed);
         let inner = self.inner.read().unwrap();
         let entry = inner
             .entries
@@ -1090,7 +1102,7 @@ impl BackendImpl for InMemory {
         tree: &ID,
         store: &str,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        Ok(self.read_verified_store_boundary(tree, store, false))
+        self.read_verified_store_boundary(tree, store, BoundaryLimit::Unbounded)
     }
 
     async fn try_verified_store_boundary_bounded(
@@ -1098,7 +1110,16 @@ impl BackendImpl for InMemory {
         tree: &ID,
         store: &str,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        Ok(self.read_verified_store_boundary(tree, store, true))
+        self.read_verified_store_boundary(tree, store, BoundaryLimit::Observation)
+    }
+
+    async fn try_verified_store_boundary_budgeted(
+        &self,
+        tree: &ID,
+        store: &str,
+        remaining: &mut usize,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        self.read_verified_store_boundary(tree, store, BoundaryLimit::Budget(remaining))
     }
 
     /// Retrieves the IDs of all top-level root entries stored in the database.

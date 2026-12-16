@@ -65,9 +65,9 @@ use sqlx::{AnyPool, Executor};
 use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
-    BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
-    RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-    VerificationStatus,
+    BackendImpl, BoundaryLimit, DerivedCachePolicy, InstanceMetadata, InstanceSecrets,
+    RecordMutations, RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle,
+    StoreStateRequest, VerificationStatus,
 };
 use crate::entry::{Entry, ID};
 use crate::snapshot::Snapshot;
@@ -1433,7 +1433,7 @@ impl BackendImpl for SqlxBackend {
         tree: &ID,
         store: &str,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        traversal::try_verified_store_boundary(self, tree, store, false).await
+        traversal::try_verified_store_boundary(self, tree, store, BoundaryLimit::Unbounded).await
     }
 
     async fn try_verified_store_boundary_bounded(
@@ -1441,7 +1441,17 @@ impl BackendImpl for SqlxBackend {
         tree: &ID,
         store: &str,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        traversal::try_verified_store_boundary(self, tree, store, true).await
+        traversal::try_verified_store_boundary(self, tree, store, BoundaryLimit::Observation).await
+    }
+
+    async fn try_verified_store_boundary_budgeted(
+        &self,
+        tree: &ID,
+        store: &str,
+        remaining: &mut usize,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        traversal::try_verified_store_boundary(self, tree, store, BoundaryLimit::Budget(remaining))
+            .await
     }
 
     async fn store_snapshot_at(
