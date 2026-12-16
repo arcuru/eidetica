@@ -17,6 +17,7 @@ use tower::util::MapRequestLayer;
 use crate::{
     Database, Instance, Snapshot,
     auth::generate_challenge,
+    instance::{SnapshotReceiver, WriteCallback},
     service::server::BoundSocket,
     state::{
         ReadScope, StateAdmission, StateError, StateReader,
@@ -73,15 +74,13 @@ impl ReadServer {
     }
 
     /// Serve until the shutdown watch changes or is dropped.
-    pub async fn run(
-        self,
-        mut shutdown: watch::Receiver<()>,
-    ) -> Result<(), tonic::transport::Error> {
+    pub async fn run(self, shutdown: watch::Receiver<()>) -> Result<(), tonic::transport::Error> {
+        let watches = WatchOwner::new();
         let service = ReadService {
             instance: self.instance,
             producer: *uuid::Uuid::new_v4().as_bytes(),
             reads: Arc::new(Semaphore::new(ACTIVE_READS)),
-            watches: Arc::new(Semaphore::new(ACTIVE_WATCHES)),
+            watches: watches.0.clone(),
             shutdown: shutdown.clone(),
             admission: self.admission,
             #[cfg(test)]
@@ -104,9 +103,7 @@ impl ReadServer {
                     .max_decoding_message_size(MESSAGE_BYTES)
                     .max_encoding_message_size(MESSAGE_BYTES),
             )
-            .serve_with_incoming_shutdown(incoming, async move {
-                let _ = shutdown.changed().await;
-            })
+            .serve_with_incoming_shutdown(incoming, watches.until_shutdown(shutdown))
             .await
     }
 }
@@ -121,11 +118,113 @@ type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
 pub(super) type CaptureGate =
     Arc<dyn Fn(&crate::ID) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 
+// The server owns watch resources even when HTTP/2 stops polling a response.
+// The response's lease removes its slot on ordinary cancellation. Shutdown
+// closes the whole registry without driving any response or spawning workers.
+struct WatchOwner(Arc<WatchSlots>);
+
+struct WatchSlots {
+    permits: Arc<Semaphore>,
+    active: Mutex<Option<[Option<WatchResources>; ACTIVE_WATCHES]>>,
+}
+
+struct WatchResources {
+    registration: Option<WriteCallback>,
+    _permit: OwnedSemaphorePermit,
+}
+
+struct WatchLease {
+    slots: Arc<WatchSlots>,
+    index: usize,
+}
+
+impl WatchOwner {
+    fn new() -> Self {
+        Self(Arc::new(WatchSlots {
+            permits: Arc::new(Semaphore::new(ACTIVE_WATCHES)),
+            active: Mutex::new(Some(std::array::from_fn(|_| None))),
+        }))
+    }
+
+    async fn until_shutdown(self, mut shutdown: watch::Receiver<()>) {
+        let _ = shutdown.changed().await;
+        // Release resources before tonic starts draining connections.
+        drop(self);
+    }
+}
+
+impl Drop for WatchOwner {
+    fn drop(&mut self) {
+        let active = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        drop(active);
+    }
+}
+
+impl WatchSlots {
+    fn reserve(self: &Arc<Self>) -> Result<Option<WatchLease>, Status> {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let active = active.as_mut().ok_or_else(shutting_down)?;
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            return Ok(None);
+        };
+        let (index, slot) = active
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.is_none())
+            .expect("each occupied watch slot holds one permit");
+        *slot = Some(WatchResources {
+            registration: None,
+            _permit: permit,
+        });
+        Ok(Some(WatchLease {
+            slots: self.clone(),
+            index,
+        }))
+    }
+}
+
+impl WatchLease {
+    fn install(
+        &self,
+        instance: &Instance,
+        db: Database,
+        initial: Snapshot,
+    ) -> Option<SnapshotReceiver> {
+        let mut active = self.slots.active.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = active.as_mut()?[self.index]
+            .as_mut()
+            .expect("live watch slot");
+        // Serialize native installation with shutdown so no callback can be
+        // installed after the owner drains the registry.
+        let (registration, snapshots) = instance.register_snapshot_watch(db, initial);
+        slot.registration = Some(registration);
+        Some(snapshots)
+    }
+}
+
+impl Drop for WatchLease {
+    fn drop(&mut self) {
+        let mut active = self.slots.active.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = active.as_mut() {
+            active[self.index] = None;
+        }
+    }
+}
+
+fn shutting_down() -> Status {
+    Status::unavailable("read server shutting down")
+}
+
 struct ReadService {
     instance: Instance,
     producer: [u8; 16],
     reads: Arc<Semaphore>,
-    watches: Arc<Semaphore>,
+    watches: Arc<WatchSlots>,
     shutdown: watch::Receiver<()>,
     admission: Option<Arc<StateAdmission>>,
     #[cfg(test)]
@@ -152,27 +251,39 @@ impl reads_server::Reads for ReadService {
         &self,
         request: Request<Streaming<ReadInput>>,
     ) -> Result<Response<ReadFrames>, Status> {
-        Ok(self.open(request, false))
+        self.open(request, false)
     }
 
     async fn watch_snapshot(
         &self,
         request: Request<Streaming<ReadInput>>,
     ) -> Result<Response<ReadFrames>, Status> {
-        Ok(self.open(request, true))
+        self.open(request, true)
     }
 }
 
 impl ReadService {
-    fn open(&self, request: Request<Streaming<ReadInput>>, watch: bool) -> Response<ReadFrames> {
+    fn open(
+        &self,
+        request: Request<Streaming<ReadInput>>,
+        watch: bool,
+    ) -> Result<Response<ReadFrames>, Status> {
         // Reserve before waiting on untrusted input, without letting quiet
         // watches occupy slots for finite reads (or vice versa).
-        let slots = if watch { &self.watches } else { &self.reads };
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
+        let reservation = if watch {
+            self.watches.reserve()?.map(|lease| (None, Some(lease)))
+        } else {
+            self.reads
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .map(|permit| (Some(permit), None))
+        };
+        let Some(permit) = reservation else {
             // Domain outcomes require an End frame and OK trailers, even
             // when admission fails before we read or authenticate the query.
             let frames = futures_util::stream::iter([Ok(terminal(Outcome::Limit, None))]);
-            return Response::new(Box::pin(frames));
+            return Ok(Response::new(Box::pin(frames)));
         };
         let mut input = request.into_inner();
         let instance = self.instance.clone();
@@ -213,14 +324,14 @@ impl ReadService {
             drop(input);
             // Once admitted, only the response stream owns the permit and
             // backend future. Dropping it cancels work and releases the slot.
-            let _permit = proof_lease.take()?;
+            let (_permit, lease) = proof_lease.take()?;
             let deadline = Instant::now() + WORK_TIMEOUT;
             let verified = match capture(&instance, admission.as_deref(), &plan, deadline).await {
                 Ok(cut) => cut,
                 Err(error) => { yield failure(error)?; return; }
             };
-            if let Some(scope) = plan.watch {
-                let (registration, mut snapshots) = match register(&instance, &plan, scope, verified, deadline).await {
+            if let (Some(scope), Some(lease)) = (plan.watch, lease) {
+                let mut snapshots = match register(&instance, &plan, scope, verified, deadline, &lease).await {
                     Ok(watch) => watch,
                     Err(error) => { yield failure(error)?; return; }
                 };
@@ -228,7 +339,7 @@ impl ReadService {
                 yield frame(read_frame::Frame::Start(plan.wire_context(producer, &initial)));
                 while let Some(latest) = snapshots.next().await {
                     if let Err(error) = check_watch_cut(&latest) {
-                        drop(registration);
+                        drop(lease);
                         yield failure(error)?;
                         return;
                     }
@@ -251,7 +362,7 @@ impl ReadService {
         let response = Box::pin(response);
         if watch {
             let mut shutdown = self.shutdown.clone();
-            return Response::new(Box::pin(async_stream::stream! {
+            return Ok(Response::new(Box::pin(async_stream::stream! {
                 let mut response = response;
                 loop {
                     tokio::select! {
@@ -265,25 +376,26 @@ impl ReadService {
                         },
                     }
                 }
-                // Release the permit and any registration before reporting loss.
                 drop(response);
-                yield Err(Status::unavailable("read server shutting down"));
-            }));
+                yield Err(shutting_down());
+            })));
         }
-        Response::new(response)
+        Ok(Response::new(response))
     }
 }
+
+type Reservation = (Option<OwnedSemaphorePermit>, Option<WatchLease>);
 
 // Output flow control can stop polling the response while it owns a slot.
 // Only permit expiry runs separately; request and backend work stay in the stream.
 struct InputLease {
-    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    permit: Arc<Mutex<Option<Reservation>>>,
     deadline: Instant,
     timer: JoinHandle<()>,
 }
 
 impl InputLease {
-    fn new(permit: OwnedSemaphorePermit) -> Self {
+    fn new(permit: Reservation) -> Self {
         let permit = Arc::new(Mutex::new(Some(permit)));
         let deadline = Instant::now() + PROOF_TIMEOUT;
         let weak = Arc::downgrade(&permit);
@@ -323,7 +435,7 @@ impl InputLease {
             .transpose()
     }
 
-    fn take(self) -> Result<OwnedSemaphorePermit, Status> {
+    fn take(self) -> Result<Reservation, Status> {
         let mut permit = self.permit.lock().unwrap();
         self.check_deadline()?;
         permit.take().ok_or_else(proof_timed_out)
@@ -415,13 +527,8 @@ async fn register(
     scope: ReadScope,
     verified: Snapshot,
     deadline: Instant,
-) -> Result<
-    (
-        crate::instance::WriteCallback,
-        crate::instance::SnapshotReceiver,
-    ),
-    ReadError,
-> {
+    lease: &WatchLease,
+) -> Result<SnapshotReceiver, ReadError> {
     timeout_at(deadline, async {
         let backend = instance.require_local_engine().map_err(engine_error)?;
         let lock = instance.tree_lock(&plan.database);
@@ -455,7 +562,9 @@ async fn register(
         if Instant::now() >= deadline {
             return Err(ReadError::Limit);
         }
-        Ok(instance.register_snapshot_watch(db, initial))
+        lease
+            .install(instance, db, initial)
+            .ok_or(ReadError::Incomplete)
     })
     .await
     .map_err(|_| ReadError::Limit)?
@@ -469,4 +578,61 @@ fn check_watch_cut(snapshot: &Snapshot) -> Result<(), ReadError> {
         return Err(ReadError::Limit);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NewAccount, PrivateKey, backend::database::InMemory, crdt::Doc};
+
+    #[tokio::test]
+    async fn shutdown_releases_watch_resources_without_polling_consumer() {
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("watch"))
+                .await
+                .unwrap();
+        let db = Database::create(&instance, PrivateKey::generate(), Doc::new())
+            .await
+            .unwrap();
+        let initial = db.snapshot().await.unwrap();
+        for signal in [true, false] {
+            let owner = WatchOwner::new();
+            let slots = owner.0.clone();
+            let lease = slots.reserve().unwrap().unwrap();
+            let mut snapshots = lease
+                .install(&instance, db.clone(), initial.clone())
+                .unwrap();
+            let mut consumer = Box::pin(async_stream::stream! {
+                let _lease = lease;
+                while let Some(snapshot) = snapshots.next().await {
+                    yield snapshot;
+                }
+            });
+            assert_eq!(consumer.next().await.as_ref(), Some(&initial));
+            assert_eq!(instance.write_callback_count(db.root_id()), 1);
+            assert_eq!(slots.permits.available_permits(), ACTIVE_WATCHES - 1);
+
+            // Also hold a lease for a watch that has not yet installed a callback.
+            let pending = slots.reserve().unwrap().unwrap();
+            let (stop, shutdown) = watch::channel(());
+            let cleanup = owner.until_shutdown(shutdown);
+            if signal {
+                stop.send(()).unwrap();
+            } else {
+                drop(stop);
+            }
+            timeout(Duration::from_secs(5), cleanup).await.unwrap();
+
+            // The synthetic response is still suspended at its first yield.
+            assert_eq!(instance.write_callback_count(db.root_id()), 0);
+            assert_eq!(slots.permits.available_permits(), ACTIVE_WATCHES);
+            assert!(slots.reserve().is_err());
+            assert!(
+                pending
+                    .install(&instance, db.clone(), initial.clone())
+                    .is_none()
+            );
+            drop(consumer);
+        }
+    }
 }
