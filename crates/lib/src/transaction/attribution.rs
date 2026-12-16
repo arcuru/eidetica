@@ -45,7 +45,10 @@ impl MainHistory {
                 // Raw service GetEntry is not a verification verdict. Prove the
                 // captured tips are reachable from the service's verified
                 // frontier, without using that frontier as the replay boundary.
-                let mut pending = backend.snapshot(tx.db.root_id()).await?.into_tips();
+                let mut pending = match &tx.verified_frontier {
+                    Some(frontier) => frontier.tips().to_vec(),
+                    None => backend.snapshot(tx.db.root_id()).await?.into_tips(),
+                };
                 let mut required: HashSet<_> = tips.iter().cloned().collect();
                 while !required.is_empty() {
                     let id = pending
