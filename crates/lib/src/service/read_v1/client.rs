@@ -13,7 +13,7 @@ use tonic::{
 };
 
 use crate::{
-    ID,
+    ID, PrivateKey,
     backend::InstanceMetadata,
     database::DatabaseKey,
     state::{ReadContext, ReadScope},
@@ -35,8 +35,10 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<Channel>,
+    admin: wire::local_admin_client::LocalAdminClient<Channel>,
     producer: [u8; 16],
     instance_metadata: bool,
+    list_local_accounts: bool,
 }
 
 impl ReadClient {
@@ -60,6 +62,7 @@ impl ReadClient {
                 }
             }))
             .await?;
+        let admin = super::local_admin::client(channel.clone());
         let mut rpc = ReadsClient::new(channel)
             .max_decoding_message_size(wire::MESSAGE_BYTES)
             .max_encoding_message_size(wire::MESSAGE_BYTES);
@@ -80,9 +83,21 @@ impl ReadClient {
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
         Ok(Self {
             rpc,
+            admin,
             producer,
             instance_metadata: capabilities.instance_metadata,
+            list_local_accounts: capabilities.list_local_accounts,
         })
+    }
+
+    /// List installation-local login names using a caller-held `_users` Admin key.
+    /// Returns names only after explicit completion and clean trailers. Does not
+    /// log in, grant database access, or fall back to the legacy service.
+    pub async fn list_local_accounts(&self, key: &PrivateKey) -> Result<Vec<String>, ReadError> {
+        if !self.list_local_accounts {
+            return Err(ReadError::Unsupported);
+        }
+        super::local_admin::list(self.admin.clone(), self.producer, key).await
     }
 
     /// Read public metadata from the pinned serving incarnation without login.

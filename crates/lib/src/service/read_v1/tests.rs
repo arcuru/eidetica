@@ -31,7 +31,7 @@ fn key() -> DatabaseKey {
     DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x53; 32]).unwrap())
 }
 
-fn query(key: &DatabaseKey, database: &ID) -> Query {
+pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
     let public = key.public_key();
     Query {
         revision: REVISION,
@@ -75,6 +75,7 @@ impl reads_server::Reads for Script {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
             instance_metadata: matches!(self, Self::Metadata(_)),
+            list_local_accounts: false,
         }))
     }
 

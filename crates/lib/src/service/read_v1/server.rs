@@ -14,9 +14,13 @@ use crate::{
     state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
 };
 
-use super::{ReadError, wire::*};
+use super::{
+    ReadError,
+    local_admin::{LocalAdmin, REQUEST_BYTES, RESULT_BYTES},
+    wire::*,
+};
 
-const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVE_METADATA_CALLS: usize = 4;
 const CAPTURE_ENTRIES: usize = 2048;
@@ -25,7 +29,7 @@ const CAPTURE_DISCOVERED: usize = 8192;
 // Counts main and Settings edges, including across committed delegation hops.
 const CAPTURE_EDGES: usize = 8192;
 
-/// Owner of a distinct, read-only Unix socket. Uses the same path, locking and
+/// Owner of a distinct v1 Unix socket. Uses the same path, locking and
 /// permission rules as the existing local service; does not open another backend.
 pub struct ReadServer {
     socket: BoundSocket,
@@ -44,6 +48,7 @@ impl ReadServer {
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
                 metadata_calls: None,
+                list_local_accounts: false,
             },
         })
     }
@@ -61,6 +66,13 @@ impl ReadServer {
         self
     }
 
+    /// Allow callers with current `_users` Admin to list local login names.
+    /// Disabled by default; does not enable credentials or change State access.
+    pub fn with_list_local_accounts(mut self) -> Self {
+        self.service.list_local_accounts = true;
+        self
+    }
+
     /// Serve until the shutdown watch changes or is dropped.
     pub async fn run(
         self,
@@ -71,6 +83,11 @@ impl ReadServer {
                 yield self.socket.listener.accept().await.map(|(socket, _)| socket);
             }
         };
+        let admin = LocalAdmin::new(
+            self.service.instance.clone(),
+            self.service.producer,
+            self.service.list_local_accounts,
+        );
         Server::builder()
             .max_concurrent_streams(16)
             .max_connection_age(Duration::from_secs(300))
@@ -79,6 +96,11 @@ impl ReadServer {
                 reads_server::ReadsServer::new(self.service)
                     .max_decoding_message_size(MESSAGE_BYTES)
                     .max_encoding_message_size(MESSAGE_BYTES),
+            )
+            .add_service(
+                local_admin_server::LocalAdminServer::new(admin)
+                    .max_decoding_message_size(REQUEST_BYTES)
+                    .max_encoding_message_size(RESULT_BYTES),
             )
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown.changed().await;
@@ -95,6 +117,7 @@ struct ReadService {
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
     metadata_calls: Option<Semaphore>,
+    list_local_accounts: bool,
 }
 
 #[tonic::async_trait]
@@ -109,6 +132,7 @@ impl reads_server::Reads for ReadService {
             revision: REVISION,
             producer: self.producer.to_vec(),
             instance_metadata: self.metadata_calls.is_some(),
+            list_local_accounts: self.list_local_accounts,
         }))
     }
 
