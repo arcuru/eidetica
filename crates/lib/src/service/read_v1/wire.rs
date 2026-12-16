@@ -17,6 +17,8 @@ pub(super) const REVISION: u32 = 1;
 pub(super) const MESSAGE_BYTES: usize = 128 * 1024;
 pub(super) const MAX_TIPS: usize = 64;
 pub(super) const ACTIVE_READS: usize = 4;
+pub(super) const CHUNK_BYTES: usize = 64 * 1024;
+pub(super) const OBJECT_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) fn id(s: &str) -> Result<ID, ReadError> {
     let id = ID::parse(s).map_err(|_| ReadError::InvalidData("invalid CID"))?;

@@ -64,6 +64,7 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
+            ..Default::default()
         }))
     }
 
