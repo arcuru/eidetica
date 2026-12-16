@@ -1479,6 +1479,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-mergelab"
+version = "0.2.0"
+dependencies = [
+ "eidetica",
+ "tokio",
+]
+
+[[package]]
 name = "example-todo"
 version = "0.2.0"
 dependencies = [

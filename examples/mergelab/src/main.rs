@@ -1,6 +1,4 @@
 //! Demonstrate concurrent offline writes and manual signed-entry exchange, not transport sync.
-//!
-//! Run with `cargo run -p eidetica --all-features --example mergelab`.
 
 use eidetica::{
     Database, Entry, ID, Instance, NewAccount, Result, WriteSource,
