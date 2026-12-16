@@ -83,10 +83,11 @@ pub(crate) fn backend_failure(err: Error) -> StateError {
     match err {
         Error::Backend(err) => match *err {
             BackendError::BoundedEntryReadUnsupported
-            | BackendError::BoundedVerifiedFrontierUnsupported => StateError::Refused,
-            BackendError::EntryTooLarge { .. } | BackendError::VerifiedFrontierTooLarge { .. } => {
-                StateError::Limit
-            }
+            | BackendError::BoundedVerifiedFrontierUnsupported
+            | BackendError::BoundedNonFailedFrontierUnsupported => StateError::Refused,
+            BackendError::EntryTooLarge { .. }
+            | BackendError::VerifiedFrontierTooLarge { .. }
+            | BackendError::NonFailedFrontierTooLarge { .. } => StateError::Limit,
             _ => StateError::Denied,
         },
         _ => StateError::Denied,

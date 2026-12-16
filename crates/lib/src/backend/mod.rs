@@ -618,6 +618,14 @@ pub trait BackendImpl: Send + Sync + Any {
     /// frontier atomically; reads must not scan history.
     async fn non_failed_snapshot(&self, tree: &ID) -> Result<Snapshot>;
 
+    /// Read the retained non-Failed frontier, up to and including `max_tips`.
+    /// Returns [`BackendError::NonFailedFrontierTooLarge`] on overflow without
+    /// collecting more than `max_tips` plus one sentinel tip. Backends must not
+    /// fall back to an unbounded read; the default refuses the operation.
+    async fn non_failed_snapshot_bounded(&self, _tree: &ID, _max_tips: usize) -> Result<Snapshot> {
+        Err(BackendError::BoundedNonFailedFrontierUnsupported.into())
+    }
+
     /// Read the retained verified frontier, up to and including `max_tips`.
     ///
     /// An oversized frontier returns [`BackendError::VerifiedFrontierTooLarge`]

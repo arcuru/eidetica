@@ -7,18 +7,35 @@
 use super::{SqlxBackend, SqlxResultExt};
 use crate::{
     Result,
-    backend::VerificationStatus,
+    backend::{BackendError, VerificationStatus},
     entry::{Entry, ID},
     snapshot::Snapshot,
 };
 
-pub(super) async fn snapshot(backend: &SqlxBackend, tree: &ID) -> Result<Snapshot> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT entry_id FROM non_failed_tips WHERE tree_id = $1")
-            .bind(tree.to_string())
-            .fetch_all(backend.pool())
-            .await
-            .sql_context("Failed to read non-Failed frontier")?;
+pub(super) async fn snapshot(
+    backend: &SqlxBackend,
+    tree: &ID,
+    max_tips: Option<usize>,
+) -> Result<Snapshot> {
+    let tree_id = tree.to_string();
+    let query = match max_tips {
+        Some(max_tips) => {
+            let limit = i64::try_from(max_tips.saturating_add(1)).unwrap_or(i64::MAX);
+            sqlx::query_as("SELECT entry_id FROM non_failed_tips WHERE tree_id = $1 LIMIT $2")
+                .bind(tree_id)
+                .bind(limit)
+        }
+        None => {
+            sqlx::query_as("SELECT entry_id FROM non_failed_tips WHERE tree_id = $1").bind(tree_id)
+        }
+    };
+    let rows: Vec<(String,)> = query
+        .fetch_all(backend.pool())
+        .await
+        .sql_context("Failed to read non-Failed frontier")?;
+    if let Some(max_tips) = max_tips.filter(|&max_tips| rows.len() > max_tips) {
+        return Err(BackendError::NonFailedFrontierTooLarge { max_tips }.into());
+    }
     Ok(Snapshot::new(
         rows.into_iter()
             .map(|(id,)| ID::parse(&id))

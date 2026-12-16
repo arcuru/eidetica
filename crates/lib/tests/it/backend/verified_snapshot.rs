@@ -150,7 +150,7 @@ async fn verified_snapshot_empty_until_root_verified() {
 }
 
 #[tokio::test]
-async fn bounded_verified_snapshot_counts_only_verified_tips() {
+async fn bounded_frontiers_count_only_selected_tips() {
     let primary = test_backend().await;
     let root = root_entry();
     let tree = root.id();
@@ -168,13 +168,20 @@ async fn bounded_verified_snapshot_counts_only_verified_tips() {
     let a = child_entry(&tree, parents, "a", 1);
     let b = child_entry(&tree, parents, "b", 1);
     let unverified = child_entry(&tree, parents, "unverified", 1);
+    let failed = child_entry(&tree, parents, "failed", 1);
     let expected = Snapshot::new(vec![a.id(), b.id()]);
-    let raw = Snapshot::new(vec![a.id(), b.id(), unverified.id()]);
+    let non_failed = Snapshot::new(vec![a.id(), b.id(), unverified.id()]);
+    let failed_id = failed.id();
     promote(&split, parents).await;
     split.primary().put_verified(a).await.unwrap();
     split.primary().put_verified(b).await.unwrap();
     split.put(unverified).await.unwrap();
-    assert_eq!(split.snapshot(&tree).await.unwrap(), raw);
+    split.put(failed).await.unwrap();
+    split
+        .update_verification_status(&failed_id, VerificationStatus::Failed)
+        .await
+        .unwrap();
+    assert_eq!(split.snapshot(&tree).await.unwrap().len(), 4);
 
     for backend in backends {
         for cap in [2, usize::MAX] {
@@ -188,6 +195,22 @@ async fn bounded_verified_snapshot_counts_only_verified_tips() {
                 backend.verified_snapshot_bounded(&tree, cap).await,
                 Err(Error::Backend(err))
                     if matches!(*err, BackendError::VerifiedFrontierTooLarge { max_tips } if max_tips == cap)
+            ));
+        }
+        for cap in [3, usize::MAX] {
+            assert_eq!(
+                backend
+                    .non_failed_snapshot_bounded(&tree, cap)
+                    .await
+                    .unwrap(),
+                non_failed
+            );
+        }
+        for cap in [0, 2] {
+            assert!(matches!(
+                backend.non_failed_snapshot_bounded(&tree, cap).await,
+                Err(Error::Backend(err))
+                    if matches!(*err, BackendError::NonFailedFrontierTooLarge { max_tips } if max_tips == cap)
             ));
         }
     }

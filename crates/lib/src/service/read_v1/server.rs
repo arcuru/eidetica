@@ -1,6 +1,6 @@
 use std::{path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use tokio::{
     sync::{Semaphore, watch},
     time::{Instant, timeout, timeout_at},
@@ -31,7 +31,10 @@ const CAPTURE_EDGES: usize = 8192;
 /// permission rules as the existing local service; does not open another backend.
 pub struct ReadServer {
     socket: BoundSocket,
-    service: ReadService,
+    instance: Instance,
+    admission: Option<Arc<StateAdmission>>,
+    #[cfg(test)]
+    capture_gate: Option<CaptureGate>,
 }
 
 impl ReadServer {
@@ -40,27 +43,22 @@ impl ReadServer {
         instance.require_local_engine()?;
         Ok(Self {
             socket: BoundSocket::bind(path.into()).await?,
-            service: ReadService {
-                instance,
-                producer: *uuid::Uuid::new_v4().as_bytes(),
-                reads: Arc::new(Semaphore::new(ACTIVE_READS)),
-                watches: Arc::new(Semaphore::new(ACTIVE_WATCHES)),
-                admission: None,
-                #[cfg(test)]
-                capture_gate: None,
-            },
+            instance,
+            admission: None,
+            #[cfg(test)]
+            capture_gate: None,
         })
     }
 
     /// Supply the engine's independent, nonblocking Capture admission decision.
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
-        self.service.admission = Some(admission);
+        self.admission = Some(admission);
         self
     }
 
     #[cfg(test)]
     pub(super) fn with_capture_gate(mut self, gate: CaptureGate) -> Self {
-        self.service.capture_gate = Some(gate);
+        self.capture_gate = Some(gate);
         self
     }
 
@@ -69,6 +67,16 @@ impl ReadServer {
         self,
         mut shutdown: watch::Receiver<()>,
     ) -> Result<(), tonic::transport::Error> {
+        let service = ReadService {
+            instance: self.instance,
+            producer: *uuid::Uuid::new_v4().as_bytes(),
+            reads: Arc::new(Semaphore::new(ACTIVE_READS)),
+            watches: Arc::new(Semaphore::new(ACTIVE_WATCHES)),
+            shutdown: shutdown.clone(),
+            admission: self.admission,
+            #[cfg(test)]
+            capture_gate: self.capture_gate,
+        };
         let incoming = async_stream::stream! {
             loop {
                 yield self.socket.listener.accept().await.map(|(socket, _)| socket);
@@ -79,7 +87,7 @@ impl ReadServer {
             .max_connection_age(Duration::from_secs(300))
             .max_connection_age_grace(PROOF_TIMEOUT)
             .add_service(
-                reads_server::ReadsServer::new(self.service)
+                reads_server::ReadsServer::new(service)
                     .max_decoding_message_size(MESSAGE_BYTES)
                     .max_encoding_message_size(MESSAGE_BYTES),
             )
@@ -101,6 +109,7 @@ struct ReadService {
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     watches: Arc<Semaphore>,
+    shutdown: watch::Receiver<()>,
     admission: Option<Arc<StateAdmission>>,
     #[cfg(test)]
     capture_gate: Option<CaptureGate>,
@@ -218,7 +227,29 @@ impl ReadService {
             }
             yield terminal(Outcome::Complete, Some(context));
         };
-        Response::new(Box::pin(response))
+        let response = Box::pin(response);
+        if watch {
+            let mut shutdown = self.shutdown.clone();
+            return Response::new(Box::pin(async_stream::stream! {
+                let mut response = response;
+                loop {
+                    tokio::select! {
+                        biased;
+                        // A signal or sender drop cancels proof, registration,
+                        // and delivery, including a mailbox with no updates.
+                        _ = shutdown.changed() => break,
+                        next = response.next() => match next {
+                            Some(frame) => yield frame,
+                            None => return,
+                        },
+                    }
+                }
+                // Release the permit and any registration before reporting loss.
+                drop(response);
+                yield Err(Status::unavailable("read server shutting down"));
+            }));
+        }
+        Response::new(response)
     }
 }
 
@@ -336,7 +367,10 @@ async fn register(
             ReadScope::Verified => (db, verified),
             ReadScope::AllowUnverified => {
                 let db = db.allow_unverified();
-                let initial = db.selected_snapshot().await.map_err(engine_error)?;
+                let initial = backend
+                    .non_failed_snapshot_bounded(&plan.database, MAX_TIPS)
+                    .await
+                    .map_err(|error| engine_error(backend_failure(error).into()))?;
                 (db, initial)
             }
         };

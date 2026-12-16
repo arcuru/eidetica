@@ -1367,7 +1367,11 @@ impl BackendImpl for SqlxBackend {
     }
 
     async fn non_failed_snapshot(&self, tree: &ID) -> Result<Snapshot> {
-        non_failed::snapshot(self, tree).await
+        non_failed::snapshot(self, tree, None).await
+    }
+
+    async fn non_failed_snapshot_bounded(&self, tree: &ID, max_tips: usize) -> Result<Snapshot> {
+        non_failed::snapshot(self, tree, Some(max_tips)).await
     }
 
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
