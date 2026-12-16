@@ -58,6 +58,16 @@ This operation returns only the canonical device public key and system database 
 
 Pre-release clients and daemons that used capability field 7 must be upgraded together: rebuild both from the corrected schema, restart the daemon, and reconnect the client. The metadata capability now uses field 15. Mixed draft peers see metadata as unsupported, not absent; neither field is an alias for the other. Capture negotiation is unchanged.
 
+### Opt-in service v1 local account listing
+
+`ReadServer::with_list_local_accounts` enables `LocalAdmin/ListLocalAccounts` on that Unix socket only. It is off by default, independent of legacy hosted credentials, public metadata and State admission. `ReadClient::list_local_accounts` takes a caller-held key, not a login session. The daemon checks current Admin on its own `_users` database for the actual signing key. Read or Admin on an application database is not enough. This operation does not enable registration, login or credential access.
+
+The client sends the negotiated revision and producer with the canonical signing public key. It signs the concatenation of `eidetica.service.v1/LocalAdmin/ListLocalAccounts` plus a NUL byte, the 16-byte producer, the fresh 32-byte RPC nonce and the UTF-8 canonical public key, then half-closes. The challenge cannot be used on another call. The client returns names only after receiving a single explicit Complete frame and clean OK trailers. It does not retry or fall back.
+
+The service admits at most four concurrent listing calls across connections, limits input frames to 512 bytes, and allows three seconds each for proof and native work. It rejects a result exceeding 1,024 names or 64 KiB of encoded result frame rather than returning a truncated list. The native directory still builds the full names vector before these output checks; the limits are not a bounded backend scan.
+
+Local account listing is advertised at capability field 16. Peers that only know the retired draft field 8 do not negotiate listing; rebuild both peers, restart the daemon, and reconnect the client to use it.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.

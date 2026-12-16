@@ -7,35 +7,77 @@ use http_body::{Body as HttpBody, Frame};
 use tonic::{
     Status,
     body::Body,
-    codegen::{Bytes, http::Response},
+    codegen::{
+        Bytes,
+        http::{HeaderMap, Response, StatusCode},
+    },
     transport::Channel,
 };
 use tower::util::MapResponse;
 
-pub(super) type CheckedChannel = MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
+pub(in crate::service::read_v1) type CheckedChannel =
+    MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
 
 pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
-    checked_response(response, Cardinality::Streaming)
+    checked_response(response, Cardinality::Streaming, false)
 }
 
 pub(super) fn checked_unary(response: Response<Body>) -> Response<CheckedBody> {
-    checked_response(response, Cardinality::Unary { seen: false })
+    checked_response(response, Cardinality::Unary { seen: false }, false)
 }
 
-fn checked_response(response: Response<Body>, cardinality: Cardinality) -> Response<CheckedBody> {
+pub(in crate::service::read_v1) fn checked_local_admin(
+    response: Response<Body>,
+) -> Response<CheckedBody> {
+    checked_response(response, Cardinality::Streaming, true)
+}
+
+fn checked_response(
+    response: Response<Body>,
+    cardinality: Cardinality,
+    allow_admin_errors: bool,
+) -> Response<CheckedBody> {
     // Tonic accepts OK trailers even on HTTP errors. All RPCs require a
     // successful HTTP response. An initial status makes Tonic skip trailer
     // validation, and 0.14.9 can panic decoding status details before polling
     // the body. Deliver a local error instead of forwarding those headers.
-    let response = if response.status() != tonic::codegen::http::StatusCode::OK
+    let response = if response.status() != StatusCode::OK
         || response.headers().contains_key(Status::GRPC_STATUS)
         || response.headers().contains_key(Status::GRPC_STATUS_DETAILS)
     {
-        Status::internal("invalid initial gRPC response").into_http()
+        let error = if allow_admin_errors && response.status() == StatusCode::OK {
+            local_admin_error(response.headers())
+        } else {
+            None
+        };
+        error
+            .unwrap_or_else(|| Status::internal("invalid initial gRPC response"))
+            .into_http()
     } else {
         response
     };
-    response.map(|inner| CheckedBody::new(inner, Direction::Response, cardinality))
+    response.map(|inner| {
+        let mut body = CheckedBody::new(inner, Direction::Response, cardinality);
+        body.allow_admin_errors = allow_admin_errors;
+        body
+    })
+}
+
+// Preserve the listing API's typed failures without parsing peer status details
+// or treating an initial status as evidence of successful completion.
+fn local_admin_error(headers: &HeaderMap) -> Option<Status> {
+    if headers.contains_key(Status::GRPC_STATUS_DETAILS) {
+        return None;
+    }
+    let mut statuses = headers.get_all(Status::GRPC_STATUS).iter();
+    let code = match (statuses.next()?.as_bytes(), statuses.next()) {
+        (b"7", None) => tonic::Code::PermissionDenied,
+        (b"8", None) => tonic::Code::ResourceExhausted,
+        (b"9", None) => tonic::Code::FailedPrecondition,
+        (b"12", None) => tonic::Code::Unimplemented,
+        _ => return None,
+    };
+    Some(Status::new(code, "local account listing failed"))
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +97,7 @@ pub(in crate::service::read_v1) struct CheckedBody {
     inner: Body,
     direction: Direction,
     cardinality: Cardinality,
+    allow_admin_errors: bool,
     header: [u8; 5],
     filled: usize,
     remaining: usize,
@@ -78,6 +121,7 @@ impl CheckedBody {
             inner,
             direction,
             cardinality,
+            allow_admin_errors: false,
             header: [0; 5],
             filled: 0,
             remaining: 0,
@@ -147,7 +191,14 @@ impl HttpBody for CheckedBody {
             if !trailers.get_all(Status::GRPC_STATUS).iter().eq(["0"])
                 || trailers.contains_key(Status::GRPC_STATUS_DETAILS)
             {
-                return Poll::Ready(Some(Err(Status::internal("invalid gRPC completion"))));
+                let error = if self.allow_admin_errors {
+                    local_admin_error(trailers)
+                } else {
+                    None
+                };
+                return Poll::Ready(Some(Err(
+                    error.unwrap_or_else(|| Status::internal("invalid gRPC completion"))
+                )));
             }
         }
         Poll::Ready(frame.map(Ok))
@@ -171,7 +222,7 @@ mod tests {
     use tonic_prost::ProstCodec;
 
     use super::super::{CALL_TIMEOUT, ReadError, ReadFrame, clean_end, read_frame};
-    use super::{Body, checked};
+    use super::{Body, CheckedBody, Response, checked, checked_local_admin};
 
     const START: &[u8] = &[0, 0, 0, 0, 2, 0x12, 0]; // Start with empty Context
     const END: &[u8] = &[0, 0, 0, 0, 4, 0x22, 2, 8, 2]; // End with REFUSED
@@ -218,6 +269,15 @@ mod tests {
         statuses: &[&'static str],
         details: bool,
     ) -> Result<(), ReadError> {
+        completion_with(checked, initial, statuses, details).await
+    }
+
+    async fn completion_with(
+        check: fn(Response<Body>) -> Response<CheckedBody>,
+        initial: bool,
+        statuses: &[&'static str],
+        details: bool,
+    ) -> Result<(), ReadError> {
         use super::super::ReadsClient;
 
         let mut metadata = http::HeaderMap::new();
@@ -239,13 +299,30 @@ mod tests {
             if initial {
                 *response.headers_mut() = metadata.clone();
             }
-            std::future::ready(Ok::<_, Status>(checked(response)))
+            std::future::ready(Ok::<_, Status>(check(response)))
         });
         let response = ReadsClient::new(service)
             .read(tokio_stream::empty())
             .await
             .map_err(|_| ReadError::Incomplete)?;
         finish(response.into_inner()).await
+    }
+
+    #[tokio::test]
+    async fn local_admin_status_policy_does_not_accept_ambiguous_completion() {
+        completion_with(checked_local_admin, false, &["0"], false)
+            .await
+            .unwrap();
+        for (initial, statuses, details) in [
+            (true, &["0"][..], false),
+            (true, &["7"][..], true),
+            (false, &["0", "7"][..], false),
+        ] {
+            assert!(matches!(
+                completion_with(checked_local_admin, initial, statuses, details).await,
+                Err(ReadError::Incomplete)
+            ));
+        }
     }
 
     #[tokio::test]

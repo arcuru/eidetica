@@ -10,7 +10,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Endpoint};
 
 use crate::{
-    ID,
+    ID, PrivateKey,
     backend::InstanceMetadata,
     database::DatabaseKey,
     state::{ReadContext, ReadScope},
@@ -29,14 +29,16 @@ pub(super) mod framing;
 const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 
-/// Client of a read-only v1 Unix endpoint. No login, credential bundle or
-/// signer is stored in the connection. Capture proves its supplied key.
+/// Client of a v1 Unix endpoint. No login, credential bundle or signer is
+/// stored in the connection. Capture and account listing prove their supplied keys.
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     unary_rpc: ReadsClient<framing::CheckedChannel>,
+    admin: wire::local_admin_client::LocalAdminClient<framing::CheckedChannel>,
     producer: [u8; 16],
     instance_metadata: bool,
+    list_local_accounts: bool,
 }
 
 impl ReadClient {
@@ -60,7 +62,7 @@ impl ReadClient {
                 }
             }))
             .await?;
-        // Both mappers use the same pinned transport, not a second connection.
+        // All mappers use the same pinned transport, not a second connection.
         let rpc_for = |check| {
             ReadsClient::new(framing::CheckedChannel::new(channel.clone(), check))
                 .max_decoding_message_size(wire::MESSAGE_BYTES)
@@ -85,9 +87,21 @@ impl ReadClient {
         Ok(Self {
             rpc: rpc_for(framing::checked),
             unary_rpc,
+            admin: super::local_admin::client(channel),
             producer,
             instance_metadata: capabilities.instance_metadata,
+            list_local_accounts: capabilities.list_local_accounts,
         })
+    }
+
+    /// List installation-local login names using a caller-held `_users` Admin key.
+    /// Returns names only after explicit completion and clean trailers. Does not
+    /// log in, grant database access, or fall back to the legacy service.
+    pub async fn list_local_accounts(&self, key: &PrivateKey) -> Result<Vec<String>, ReadError> {
+        if !self.list_local_accounts {
+            return Err(ReadError::Unsupported);
+        }
+        super::local_admin::list(self.admin.clone(), self.producer, key).await
     }
 
     /// Read public metadata from the pinned serving incarnation without login.
