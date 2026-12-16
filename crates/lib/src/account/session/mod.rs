@@ -75,6 +75,8 @@ pub use builder::DatabaseBuilder;
 /// The AccountSession struct provides access to key management, tracked databases, and
 /// bootstrap approval operations.
 pub struct AccountSession {
+    /// Separate even two caller-held sessions using the same key and Instance.
+    writer_scope: uuid::Uuid,
     /// Stable internal account UUID (Table primary key)
     login_id: String,
 
@@ -132,6 +134,7 @@ impl AccountSession {
         key_manager: AccountKeyManager,
     ) -> Self {
         Self {
+            writer_scope: uuid::Uuid::new_v4(),
             login_id,
             username: account_info.username.clone(),
             account: Account::new(account_database),
@@ -204,6 +207,7 @@ impl AccountSession {
         };
         let key_manager = AccountKeyManager::new(credentials, keys.into_values().collect())?;
         Ok(Self {
+            writer_scope: uuid::Uuid::new_v4(),
             login_id: String::new(),
             username: String::new(),
             account,
@@ -245,7 +249,8 @@ impl AccountSession {
         Ok(())
     }
 
-    fn with_local_account(&self, database: Database) -> Database {
+    fn with_local_account(&self, mut database: Database) -> Database {
+        database.writer_scope = Some(self.writer_scope);
         if self.caller_state.is_some() {
             database
         } else {

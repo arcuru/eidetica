@@ -219,8 +219,8 @@ pub struct Database {
     /// include `Unverified` entries. `Failed` entries are dropped regardless.
     /// Set via [`Database::allow_unverified`].
     allow_unverified: bool,
-    /// Shared only by clones using this root and authorized backend handle.
-    pub(crate) writer_cache: Arc<crate::transaction::WriterCache>,
+    /// Account-session partition within the backend's writer checkpoints.
+    pub(crate) writer_scope: Option<uuid::Uuid>,
 }
 
 impl Database {
@@ -232,7 +232,7 @@ impl Database {
             key: None,
             local_account: None,
             allow_unverified: false,
-            writer_cache: Arc::default(),
+            writer_scope: None,
         }
     }
 
@@ -375,7 +375,7 @@ impl Database {
             key: Some(key.clone()),
             local_account: None,
             allow_unverified: false,
-            writer_cache: Arc::default(),
+            writer_scope: None,
         };
 
         // Create the transaction - it will use the provided key automatically
@@ -426,7 +426,7 @@ impl Database {
                 key: Some(key),
                 local_account: None,
                 allow_unverified: false,
-                writer_cache: Arc::default(),
+                writer_scope: None,
             });
         }
 
@@ -437,7 +437,7 @@ impl Database {
             key: Some(key),
             local_account: None,
             allow_unverified: false,
-            writer_cache: Arc::default(),
+            writer_scope: None,
         })
     }
 
@@ -485,7 +485,7 @@ impl Database {
             key: None,
             local_account: None,
             allow_unverified: false,
-            writer_cache: Arc::default(),
+            writer_scope: None,
         })
     }
 
@@ -524,7 +524,7 @@ impl Database {
             key: None,
             local_account: None,
             allow_unverified: false,
-            writer_cache: Arc::default(),
+            writer_scope: None,
         })
     }
 

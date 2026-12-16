@@ -148,6 +148,7 @@ impl Drop for WriteCallback {
 /// This structure holds the actual implementation data for Instance.
 /// Instance itself is just a cheap-to-clone handle wrapping Arc<InstanceInternal>.
 pub(crate) struct InstanceInternal {
+    writer_cache: Arc<crate::transaction::WriterCache>,
     /// The database storage backend
     backend: Arc<dyn Backend>,
     /// Time provider for timestamps
@@ -727,6 +728,7 @@ impl Instance {
 
         // No local secrets — keys are held server-side after login.
         let inner = Arc::new(InstanceInternal {
+            writer_cache: Arc::default(),
             backend,
             clock,
             sync: std::sync::OnceLock::new(),
@@ -922,6 +924,7 @@ impl Instance {
             return Err(InstanceError::DeviceKeyMismatch.into());
         }
         let inner = Arc::new(InstanceInternal {
+            writer_cache: Arc::default(),
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
@@ -972,6 +975,7 @@ impl Instance {
         // 5. The real instance is constructed afterward with the correct database IDs
         let temp_instance = Self {
             inner: Arc::new(InstanceInternal {
+                writer_cache: Arc::default(),
                 backend: Arc::new(LocalBackend::new(Arc::clone(&backend))),
                 clock: Arc::clone(&clock),
                 sync: std::sync::OnceLock::new(),
@@ -1009,6 +1013,7 @@ impl Instance {
 
         // 4. Build real instance
         let inner = Arc::new(InstanceInternal {
+            writer_cache: Arc::default(),
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
@@ -1055,6 +1060,10 @@ impl Instance {
     /// Get a reference to the backend seam.
     pub fn backend(&self) -> &Arc<dyn Backend> {
         &self.inner.backend
+    }
+
+    pub(crate) fn writer_cache(&self) -> Arc<crate::transaction::WriterCache> {
+        self.inner.writer_cache.clone()
     }
 
     /// The concrete in-process storage engine, or [`OperationNotSupported`] on

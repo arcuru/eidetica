@@ -58,7 +58,11 @@ Ordinary open checks the verified history before creating a registration. A remo
 
 `DocStore::load` still allows raw reads. Its writes require an unregistered Doc or a DocStore declaration at commit, even if no structured handle was opened.
 `Table::load` and `YDoc::load` also allow raw reads. Their writes require either no registration or the corresponding native Type, even when another Store in the transaction uses structured data.
-Commit checks every writer of a patch, not just the last handle. It resolves the declaration from verified main history for each changed Store, including legacy dotted paths and unlocked password metadata. The first native write or settings update for a Store walks its main history. On the same Database handle, later writes can reuse the verified parent state and process only new Entries along a linear branch. Joins, offline snapshots and cache misses can require another full walk. Table lookups are unchanged. System subtrees have no Store registration.
+Commit checks every writer of a patch, not just the last handle. It resolves the declaration from verified main history for each changed Store, including legacy dotted paths and unlocked password metadata. System subtrees have no Store registration.
+
+The first native write or settings update for a Store walks its main history. Reopening the Database on the same Instance or authenticated service connection can reuse a checkpoint for the same account session, signer, read identity, root, Store and projection. On a verified linear branch this reads the checkpoint Entry and the suffix since then, including intervening writes to other Stores. The cache retains at most 128 checkpoints per local Instance or service authentication. Eviction, a new session, joins and historical snapshots can require another full walk.
+
+These checkpoints do not accelerate opt-in structured replay. Validating historical contributions can still read the full main history, even on a structured value cache hit. Table lookups are unchanged.
 
 ### Migrating existing writers
 
