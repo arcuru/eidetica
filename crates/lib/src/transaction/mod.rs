@@ -1565,6 +1565,36 @@ impl Transaction {
     }
 
     async fn commit_inner(mut self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
+        let entry = self.build_entry().await?;
+        let instance = self.db.instance()?;
+        let id = entry.id();
+        let status = VerificationStatus::Verified;
+        if let Some(guard) = guard {
+            instance
+                .put_entry_under_tree_lock(
+                    guard,
+                    self.db.root_id(),
+                    status,
+                    entry,
+                    WriteSource::Local,
+                )
+                .await?;
+        } else {
+            instance
+                .put_entry(self.db.root_id(), status, entry, WriteSource::Local)
+                .await?;
+        }
+        Ok(id)
+    }
+
+    /// Build and sign the Entry from this transaction's fixed parents and
+    /// staged changes without persisting it. When submitting it to another
+    /// replica, that replica decides admission independently.
+    pub async fn prepare_entry(mut self) -> Result<Entry> {
+        self.build_entry().await
+    }
+
+    async fn build_entry(&mut self) -> Result<Entry> {
         let structured = self.freeze_staging()?;
         {
             let staged = self.logical_record_mutations.lock().unwrap().clone();
@@ -1947,33 +1977,6 @@ impl Transaction {
             }
         }
 
-        let verification_status = VerificationStatus::Verified;
-
-        // Get the entry's ID
-        let id = entry.id();
-
-        // Write entry through Instance which handles backend storage and callback dispatch
-        if let Some(guard) = guard {
-            instance
-                .put_entry_under_tree_lock(
-                    guard,
-                    self.db.root_id(),
-                    verification_status,
-                    entry.clone(),
-                    WriteSource::Local,
-                )
-                .await?;
-        } else {
-            instance
-                .put_entry(
-                    self.db.root_id(),
-                    verification_status,
-                    entry.clone(),
-                    WriteSource::Local,
-                )
-                .await?;
-        }
-
-        Ok(id)
+        Ok(entry)
     }
 }
