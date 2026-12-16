@@ -79,7 +79,7 @@ pub(crate) enum Authority<'a, 'b> {
     Current(Option<&'a crate::Instance>),
     Committed(&'a crate::Instance),
     Indexed(&'a mut IndexedAuthority<'b>),
-    #[cfg(any(test, all(unix, feature = "service")))]
+    #[cfg(all(unix, feature = "service-read-v1"))]
     Bounded(&'a crate::Instance, crate::state::bounded::CaptureBudget),
 }
 
@@ -173,7 +173,7 @@ pub(crate) async fn resolve_permission(
                         .resolve_indexed_delegation_path(path, hint, auth_settings, indexed)
                         .await?
                 }
-                #[cfg(any(test, all(unix, feature = "service")))]
+                #[cfg(all(unix, feature = "service-read-v1"))]
                 Authority::Bounded(instance, mut budget) => resolver
                     .resolve_bounded_committed_path(
                         path,

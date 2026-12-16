@@ -81,6 +81,7 @@
 pub mod client;
 pub mod error;
 pub mod protocol;
+#[cfg(feature = "service-read-v1")]
 pub mod read_v1;
 pub mod server;
 
