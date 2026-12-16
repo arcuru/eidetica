@@ -51,6 +51,7 @@ impl ReadServer {
                 metadata_calls: None,
                 list_local_accounts: false,
                 list_pending_access_requests: false,
+                decide_access_requests: false,
             },
         })
     }
@@ -82,6 +83,13 @@ impl ReadServer {
         self
     }
 
+    /// Let proven current target Admins record explicit access decisions.
+    /// Disabled by default, independently of listing. Does not start Sync or grant access.
+    pub fn with_access_request_decisions(mut self) -> Self {
+        self.service.decide_access_requests = true;
+        self
+    }
+
     /// Serve until the shutdown watch changes or is dropped.
     pub async fn run(
         self,
@@ -101,6 +109,7 @@ impl ReadServer {
             self.service.instance.clone(),
             self.service.producer,
             self.service.list_pending_access_requests,
+            self.service.decide_access_requests,
         );
         Server::builder()
             .max_concurrent_streams(16)
@@ -138,6 +147,7 @@ struct ReadService {
     metadata_calls: Option<Semaphore>,
     list_local_accounts: bool,
     list_pending_access_requests: bool,
+    decide_access_requests: bool,
 }
 
 #[tonic::async_trait]
@@ -154,6 +164,7 @@ impl reads_server::Reads for ReadService {
             instance_metadata: self.metadata_calls.is_some(),
             list_local_accounts: self.list_local_accounts,
             list_pending_access_requests: self.list_pending_access_requests,
+            decide_access_requests: self.decide_access_requests,
         }))
     }
 

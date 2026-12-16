@@ -1,10 +1,11 @@
 //! Opt-in service v1 over a Unix domain socket.
 //!
-//! This adapter does not replace `Instance::connect` or expose login, writes,
+//! This adapter does not replace `Instance::connect` or expose login, database writes,
 //! watches or peer operations. Database reads prove a caller-held signer;
 //! opt-in public instance metadata needs only access to the protected socket.
 //! Local account-name listing is a separate opt-in admin operation.
 //! Target Admins can list pending access requests when that operation is enabled.
+//! Separately enabled access decisions update request bookkeeping, not target Auth.
 //! Results identify the serving incarnation within the locally trusted socket,
 //! not an independently authenticated remote or independently verified replica.
 
@@ -16,6 +17,34 @@ mod wire;
 
 pub use client::ReadClient;
 pub use server::ReadServer;
+
+/// Failures of the explicit access decision RPC. No variant triggers a retry.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AccessDecisionError {
+    #[error("access decisions are disabled or unsupported")]
+    Unsupported,
+    #[error("invalid access decision request or challenge")]
+    InvalidInput,
+    #[error("access decision call limit reached")]
+    Limit,
+    #[error("access decision proof or permission denied")]
+    Denied,
+    #[error("Sync is not enabled on the serving instance")]
+    SyncUnavailable,
+    #[error("the pending request requires a sufficient existing grant")]
+    GrantRequired,
+    #[error("request not found for the target")]
+    NotFound,
+    #[error("the request has a conflicting terminal decision")]
+    Conflict,
+    #[error("access decision call ended before proof submission")]
+    Incomplete,
+    /// Proof submission started, but no clean terminal result was received.
+    /// Inspect request status before deciding what to do next.
+    #[error("access decision outcome is uncertain")]
+    Uncertain,
+}
 
 use crate::{ID, state::ReadContext};
 

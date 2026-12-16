@@ -23,6 +23,8 @@ use super::{
 use list_pending_frame::Frame;
 use list_pending_input::Frame as Input;
 
+pub(super) mod decisions;
+
 // Includes room for the canonical ML-DSA-44 key and target or the raw signature.
 pub(super) const INPUT_BYTES: usize = 4 * 1024;
 pub(super) const OUTPUT_BYTES: usize = 64 * 1024;
@@ -37,14 +39,16 @@ pub(super) struct AccessRequests {
     instance: Instance,
     producer: [u8; 16],
     calls: Option<Arc<Semaphore>>,
+    decision_calls: Option<Arc<Semaphore>>,
 }
 
 impl AccessRequests {
-    pub(super) fn new(instance: Instance, producer: [u8; 16], enabled: bool) -> Self {
+    pub(super) fn new(instance: Instance, producer: [u8; 16], list: bool, decide: bool) -> Self {
         Self {
             instance,
             producer,
-            calls: enabled.then(|| Arc::new(Semaphore::new(ACTIVE_CALLS))),
+            calls: list.then(|| Arc::new(Semaphore::new(ACTIVE_CALLS))),
+            decision_calls: decide.then(|| Arc::new(Semaphore::new(ACTIVE_CALLS))),
         }
     }
 }
@@ -52,6 +56,15 @@ impl AccessRequests {
 #[tonic::async_trait]
 impl access_requests_server::AccessRequests for AccessRequests {
     type ListPendingStream = Frames;
+    type DecideStream = decisions::Frames;
+
+    async fn decide(
+        &self,
+        request: Request<Streaming<DecideAccessInput>>,
+    ) -> Result<Response<Self::DecideStream>, Status> {
+        self.decision_stream(request.into_inner())
+            .map(Response::new)
+    }
 
     async fn list_pending(
         &self,
