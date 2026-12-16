@@ -46,7 +46,7 @@ use crate::{
     entry::ID,
     store::{
         ProjectionDescriptor, Registered, Store, StoreError, StoreStateModel,
-        schema::ContributionType,
+        attribution::ConfigEvent, schema::ContributionType,
     },
     transaction::Encryptor,
 };
@@ -203,6 +203,23 @@ impl TryFrom<&Doc> for EncryptionInfo {
             argon2_t_cost: cost("argon2_t_cost")?,
             argon2_p_cost: cost("argon2_p_cost")?,
         })
+    }
+}
+
+/// A declaration supplies both authenticated fragment fields. Outer-only
+/// patches inherit the origin; a split fragment has no single provable origin.
+fn declares_inner(event: &ConfigEvent) -> Option<bool> {
+    let config = match event {
+        ConfigEvent::Patch(Value::Doc(doc)) | ConfigEvent::Reset(Some(Value::Doc(doc))) => doc,
+        _ => return None,
+    };
+    let Some(Value::Doc(fragment)) = config.get("wrapped_config") else {
+        return Some(false);
+    };
+    match (fragment.get("ciphertext"), fragment.get("nonce")) {
+        (Some(_), Some(_)) => Some(true),
+        (None, None) => Some(false),
+        _ => None,
     }
 }
 
@@ -1143,17 +1160,22 @@ impl<S: Store> PasswordStore<S> {
             },
         };
 
-        // Update _index with the encryption config. If this fails or the future is dropped
-        // here, the password owner is wiped.
-        self.set_config(config.clone().into()).await?;
-
-        // Register encryptor with transaction (store is now unlocked)
+        let index = self.transaction.get_index().await?;
+        let literal = Self::uses_literal_registration();
+        if literal {
+            index.entry(&self.name, true).await?;
+        }
         let encryptor = Box::new(PasswordEncryptor::new(
             password.clone(),
             self.name.clone(),
             self.transaction.database_id().to_string().as_bytes(),
         ));
-        self.transaction.register_encryptor(&self.name, encryptor)?;
+        self.transaction.initialize_encrypted_store(
+            &self.name,
+            literal,
+            config.clone().into(),
+            encryptor,
+        )?;
 
         // Update internal state
         self.config = Some(config);
@@ -1316,16 +1338,14 @@ impl<S: Store> PasswordStore<S> {
             .into());
         }
 
-        // Cache password (state is derived from this field)
-        self.cached_password = Some(password.clone());
-
-        // Register encryptor with the transaction for transparent encryption
+        // Registration can fail after commit freezes a transaction clone.
         let encryptor = Box::new(PasswordEncryptor::new(
-            password,
+            password.clone(),
             self.name.clone(),
             self.transaction.database_id().to_string().as_bytes(),
         ));
         self.transaction.register_encryptor(&self.name, encryptor)?;
+        self.cached_password = Some(password);
 
         Ok(())
     }
@@ -1396,7 +1416,9 @@ impl<S: Store> PasswordStore<S> {
             }
             .into());
         }
-        self.transaction.inspect_wrapped(&self.name, entry).await
+        self.transaction
+            .inspect_wrapped(&self.name, entry, declares_inner)
+            .await
     }
 
     /// Check if the store is currently unlocked (password cached)

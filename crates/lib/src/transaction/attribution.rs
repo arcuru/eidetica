@@ -237,7 +237,6 @@ struct Registrations<'a> {
 struct Registration {
     type_id: String,
     declared_by: Vec<usize>,
-    configured_by: Vec<usize>,
     configs: Vec<ConfigState>,
 }
 
@@ -351,6 +350,39 @@ impl<'a> Registrations<'a> {
             })
     }
 
+    /// Follow config edits backwards through unrelated patches. Reduce again
+    /// at the end: one branch may carry a declaration superseded on another.
+    fn inner_origins(
+        &mut self,
+        n: usize,
+        declares: fn(&attribution::ConfigEvent) -> Option<bool>,
+    ) -> Result<BTreeSet<usize>> {
+        let store = &self.history.store;
+        let mut pending = self.frontiers[n].configs.clone();
+        let mut seen = HashSet::new();
+        let mut origins = BTreeSet::new();
+        while let Some(i) = pending.pop_last() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let event = (self.project)(self.history.entries[i].data(INDEX)?, store);
+            match event.config.as_ref().and_then(declares) {
+                Some(true) => {
+                    origins.insert(i);
+                }
+                Some(false) => {
+                    let parents = &self.history.parents[i];
+                    pending.extend(self.inherited(parents).configs);
+                }
+                None => return Err(unresolved(store, "incomplete protected declaration")),
+            }
+        }
+        if origins.is_empty() {
+            return Err(unresolved(store, "missing protected declaration"));
+        }
+        Ok(self.latest(origins))
+    }
+
     fn at(&self, n: usize) -> Result<Registration> {
         self.resolve(&self.frontiers[n])
     }
@@ -362,7 +394,6 @@ impl<'a> Registrations<'a> {
                 frontier.types.iter().map(|origin| &self.types[origin]),
             )?,
             declared_by: frontier.types.iter().copied().collect(),
-            configured_by: frontier.configs.iter().copied().collect(),
             configs: self.config_states(&frontier.configs),
         })
     }
@@ -592,6 +623,43 @@ impl Transaction {
         Ok(())
     }
 
+    /// Publish initialization as one operation with respect to commit. Literal
+    /// Stores patch only config; legacy registrations replace the staged path.
+    pub(crate) fn initialize_encrypted_store(
+        &self,
+        store: &str,
+        literal: bool,
+        config: Doc,
+        encryptor: Box<dyn super::Encryptor>,
+    ) -> Result<()> {
+        let mut guard = self.entry_builder.lock().unwrap();
+        let builder = guard
+            .as_mut()
+            .ok_or(TransactionError::TransactionAlreadyCommitted)?;
+        let mut row = Doc::new();
+        row.set("config", config);
+        if literal {
+            let mut patch = Doc::new();
+            patch.set_literal(store, row);
+            self.merge_registry_patch(builder, INDEX, patch, Some(store))?;
+        } else {
+            row.set("type", PASSWORD_TYPE);
+            let mut rows = builder
+                .data(INDEX)
+                .ok()
+                .map(|bytes| Doc::decode(bytes))
+                .transpose()?
+                .unwrap_or_default();
+            rows.set(store, row);
+            builder.set_subtree_data_mut(INDEX.to_string(), rows.encode()?);
+        }
+        self.encryptors
+            .lock()
+            .unwrap()
+            .insert(store.into(), Arc::from(encryptor));
+        Ok(())
+    }
+
     pub(crate) async fn stage_registry_patch(
         &self,
         index: &str,
@@ -802,20 +870,20 @@ impl Transaction {
         &self,
         store: &str,
         entry: &ID,
+        declares: fn(&attribution::ConfigEvent) -> Option<bool>,
     ) -> Result<Option<ContributionType>> {
         async {
-            let Some((history, registration)) =
-                self.contribution_registration(store, entry).await?
-            else {
+            let history = self.main_history(store).await?;
+            let n = history.position(entry)?;
+            if history.entries[n].data(store).is_err() {
                 return Ok(None);
-            };
-            let (type_id, _) = self.interpret(store, &registration)?;
-            // PasswordStore replaces its encrypted config atomically. The
-            // public wrapper's Type may have been registered much earlier.
+            }
+            let mut registrations = Registrations::new(&history);
+            let (type_id, _) = self.interpret(store, &registrations.at(n)?)?;
             Ok(Some(ContributionType {
                 type_id,
-                declared_by: registration
-                    .configured_by
+                declared_by: registrations
+                    .inner_origins(n, declares)?
                     .into_iter()
                     .map(|n| history.entries[n].id())
                     .collect(),
@@ -859,9 +927,7 @@ impl Transaction {
         Ok(Some(registrations.resolve(&frontier)?.type_id))
     }
 
-    /// A settings patch need not resolve ordinary config divergence. Password
-    /// configs, however, can hide different inner Type declarations.
-    pub(crate) async fn check_settings_type(&self, store: &str, literal: bool) -> Result<()> {
+    async fn current_writer_cut(&self, store: &str, literal: bool) -> Result<writer::WriterCut> {
         let (parents, index) = {
             let guard = self.entry_builder.lock().unwrap();
             let builder = guard
@@ -869,9 +935,25 @@ impl Transaction {
                 .ok_or(TransactionError::TransactionAlreadyCommitted)?;
             (builder.parents()?, builder.data(INDEX).ok().cloned())
         };
-        let cut = self
-            .writer_cut(store, literal, &parents, index.as_deref())
-            .await?;
+        self.writer_cut(store, literal, &parents, index.as_deref())
+            .await
+    }
+
+    pub(super) async fn check_creation(&self, store: &str, literal: bool) -> Result<()> {
+        let cut = self.current_writer_cut(store, literal).await?;
+        if !cut.types.is_empty() {
+            return Err(unresolved(
+                store,
+                "registration history requires an explicit declaration",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A settings patch need not resolve ordinary config divergence. Password
+    /// configs, however, can hide different inner Type declarations.
+    pub(crate) async fn check_settings_type(&self, store: &str, literal: bool) -> Result<()> {
+        let cut = self.current_writer_cut(store, literal).await?;
         if cut.types.len() > 1
             || (matches!(cut.types.as_slice(), [TypeEvent::Declared(id)] if id == PASSWORD_TYPE)
                 && cut.configs.len() > 1)

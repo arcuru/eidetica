@@ -134,6 +134,10 @@ async fn structured_commit_freezes_before_the_first_await() {
         } else {
             None
         };
+        let mut pending = tx
+            .get_store::<PasswordStore<crate::store::DocStore>>("pending")
+            .await
+            .unwrap();
         let writer = tx.clone();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
@@ -150,6 +154,9 @@ async fn structured_commit_freezes_before_the_first_await() {
         }
         .await;
         assert!(late.is_err());
+        assert!(pending.initialize("password", Doc::new()).await.is_err());
+        assert!(!pending.is_initialized());
+        assert!(pending.inner().await.is_err());
         assert!(ordinary.set("key", "late").await.is_err());
         if let Some(existing) = mixed {
             assert!(existing.apply(Lww::Set(2)).await.is_err());
@@ -166,6 +173,10 @@ async fn structured_commit_freezes_before_the_first_await() {
         let id = commit.await.unwrap().unwrap();
         let entry = db.get_entry(&id).await.unwrap();
         assert!(entry.data("subject").is_err());
+        let index = Doc::decode(entry.data("_index").unwrap()).unwrap();
+        assert!(index.get_literal("subject").is_none());
+        let row = index.get_literal("pending").unwrap().as_doc().unwrap();
+        assert!(row.get("config").unwrap().as_doc().unwrap().is_empty());
         assert_eq!(entry.data("existing").is_ok(), path == Path::Mixed);
         assert_eq!(entry.data("secret").is_ok(), path == Path::Wrapped);
         assert_eq!(
