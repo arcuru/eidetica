@@ -238,6 +238,8 @@ async fn structured_warm_cache_cannot_replace_verified_history() {
     assert_eq!(store.read().await.unwrap().into_value(), Lww::Set(7));
     let req = request::<A>(&db, &captured, "subject", &boundary);
     assert!(state::load_cached(db.ops(), &req).await.unwrap().is_some());
+    // Warm the independent writer checkpoint at the very same tip.
+    captured.check_settings_type("subject", true).await.unwrap();
     db.ops()
         .local_engine()
         .unwrap()
@@ -254,6 +256,12 @@ async fn structured_warm_cache_cannot_replace_verified_history() {
             "{error}"
         );
     };
+    unavailable(
+        captured
+            .check_settings_type("subject", true)
+            .await
+            .unwrap_err(),
+    );
     unavailable(store.read().await.err().unwrap());
     unavailable(S::<A>::open(&captured, "subject").await.err().unwrap());
     unavailable(captured.get_store::<S>("absent").await.err().unwrap());

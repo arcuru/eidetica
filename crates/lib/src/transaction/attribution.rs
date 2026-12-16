@@ -21,6 +21,9 @@ use crate::{
     },
 };
 
+mod writer;
+pub(crate) use writer::WriterCache;
+
 struct MainHistory {
     store: String,
     entries: Vec<Entry>,
@@ -353,30 +356,36 @@ impl<'a> Registrations<'a> {
     }
 
     fn resolve(&self, frontier: &Frontier) -> Result<Registration> {
-        let store = &self.history.store;
-        let mut type_id: Option<&String> = None;
-        for origin in &frontier.types {
-            let declared = match &self.types[origin] {
-                TypeEvent::Declared(declared) => declared,
-                TypeEvent::Malformed => return Err(unresolved(store, "malformed registration")),
-                // Alone this is an unregistered Store. Beside a declaration it is
-                // a conflict. Neither has a Type.
-                TypeEvent::Removed => return Err(unresolved(store, "registration was removed")),
-            };
-            if type_id.is_some_and(|previous| previous != declared) {
-                return Err(unresolved(store, "concurrent declarations disagree"));
-            }
-            type_id = Some(declared);
-        }
         Ok(Registration {
-            type_id: type_id
-                .ok_or_else(|| unresolved(store, "no Type was declared"))?
-                .clone(),
+            type_id: resolve_type(
+                &self.history.store,
+                frontier.types.iter().map(|origin| &self.types[origin]),
+            )?,
             declared_by: frontier.types.iter().copied().collect(),
             configured_by: frontier.configs.iter().copied().collect(),
             configs: self.config_states(&frontier.configs),
         })
     }
+}
+
+fn resolve_type<'a>(store: &str, events: impl Iterator<Item = &'a TypeEvent>) -> Result<String> {
+    let mut type_id: Option<&String> = None;
+    for event in events {
+        let declared = match event {
+            TypeEvent::Declared(declared) => declared,
+            TypeEvent::Malformed => return Err(unresolved(store, "malformed registration")),
+            // Alone this is an unregistered Store. Beside a declaration it is
+            // a conflict. Neither has a Type.
+            TypeEvent::Removed => return Err(unresolved(store, "registration was removed")),
+        };
+        if type_id.is_some_and(|previous| previous != declared) {
+            return Err(unresolved(store, "concurrent declarations disagree"));
+        }
+        type_id = Some(declared);
+    }
+    type_id
+        .cloned()
+        .ok_or_else(|| unresolved(store, "no Type was declared"))
 }
 
 fn distinct<T: PartialEq>(values: impl Iterator<Item = T>) -> Vec<T> {
@@ -603,8 +612,16 @@ impl Transaction {
     /// Turn the public declaration into the Type that owns the bytes. Only an
     /// unlocked wrapper can open its protected metadata, at this same cut.
     fn interpret(&self, store: &str, outer: &Registration) -> Result<(String, Vec<Doc>)> {
-        let configs = outer
-            .configs
+        self.interpret_config(store, &outer.type_id, &outer.configs)
+    }
+
+    fn interpret_config(
+        &self,
+        store: &str,
+        outer_type: &str,
+        states: &[ConfigState],
+    ) -> Result<(String, Vec<Doc>)> {
+        let configs = states
             .iter()
             .map(|state| match state {
                 ConfigState::Present(doc) => Ok(doc.clone()),
@@ -614,12 +631,12 @@ impl Transaction {
             .collect::<Result<Vec<_>>>()?;
         let encryptors = self.encryptors.lock().unwrap();
         let Some(encryptor) = encryptors.get(store) else {
-            return Ok((outer.type_id.clone(), distinct(configs.into_iter())));
+            return Ok((outer_type.to_owned(), distinct(configs.into_iter())));
         };
         let mut type_id = None;
         let mut inner_configs = Vec::new();
         for config in configs {
-            let (inner, config) = encryptor.inner_registration(&outer.type_id, &config)?;
+            let (inner, config) = encryptor.inner_registration(outer_type, &config)?;
             if type_id.as_ref().is_some_and(|previous| previous != &inner) {
                 return Err(unresolved(store, "concurrent declarations disagree"));
             }
@@ -668,38 +685,32 @@ impl Transaction {
         checks: &[fn(&str) -> bool],
     ) -> Result<()> {
         let parents = builder.parents()?;
-        let history = MainHistory::load(self, store, &parents).await?;
-        let positions = history.positions(&parents)?;
-        let mut registrations =
-            Registrations::with_projection(&history, attribution::project_legacy);
-        let frontier = registrations.step(
-            &positions,
-            history.entries.len(),
-            builder.data(INDEX).ok().map(Vec::as_slice),
-        );
+        let cut = self
+            .writer_cut(
+                store,
+                false,
+                &parents,
+                builder.data(INDEX).ok().map(Vec::as_slice),
+            )
+            .await?;
         // A later path declaration cannot overwrite a separate literal
         // registration. Never let it hide evidence of an alias in history.
-        if store.contains('.')
-            && registrations
-                .types
-                .values()
-                .any(|event| matches!(event, TypeEvent::Malformed))
-        {
+        if store.contains('.') && cut.malformed_path {
             return Err(unresolved(
                 store,
                 "ambiguous or malformed Store registration path",
             ));
         }
-        if frontier.types.is_empty() && !self.structured_is_encrypted(store) {
+        if cut.types.is_empty() && !self.structured_is_encrypted(store) {
             return Ok(()); // Preserve raw writes to genuinely unregistered Stores.
         }
-        let registration = registrations.resolve(&frontier)?;
+        let outer_type = resolve_type(store, cut.types.iter())?;
         // Native writers do not interpret config. Only a wrapper
         // needs its config decoded to establish the actual inner Type.
         let id = if self.structured_is_encrypted(store) {
-            self.interpret(store, &registration)?.0
+            self.interpret_config(store, &outer_type, &cut.configs)?.0
         } else {
-            registration.type_id
+            outer_type
         };
         if id == PASSWORD_TYPE || !checks.iter().all(|accepts| accepts(&id)) {
             return Err(unresolved(
@@ -842,10 +853,7 @@ impl Transaction {
 
     /// A settings patch need not resolve ordinary config divergence. Password
     /// configs, however, can hide different inner Type declarations.
-    pub(crate) async fn check_settings_type(&self, store: &str) -> Result<()> {
-        let Ok(history) = self.main_history(store).await else {
-            return Ok(());
-        };
+    pub(crate) async fn check_settings_type(&self, store: &str, literal: bool) -> Result<()> {
         let (parents, index) = {
             let guard = self.entry_builder.lock().unwrap();
             let builder = guard
@@ -853,14 +861,12 @@ impl Transaction {
                 .ok_or(TransactionError::TransactionAlreadyCommitted)?;
             (builder.parents()?, builder.data(INDEX).ok().cloned())
         };
-        let positions = history.positions(&parents)?;
-        let mut registrations = Registrations::new(&history);
-        let n = history.entries.len();
-        let frontier = registrations.step(&positions, n, index.as_deref());
-        let types = distinct(frontier.types.iter().map(|n| &registrations.types[n]));
-        if types.len() > 1
-            || (matches!(types.as_slice(), [TypeEvent::Declared(id)] if id == PASSWORD_TYPE)
-                && registrations.config_states(&frontier.configs).len() > 1)
+        let cut = self
+            .writer_cut(store, literal, &parents, index.as_deref())
+            .await?;
+        if cut.types.len() > 1
+            || (matches!(cut.types.as_slice(), [TypeEvent::Declared(id)] if id == PASSWORD_TYPE)
+                && cut.configs.len() > 1)
         {
             return Err(unresolved(store, "concurrent declarations disagree"));
         }

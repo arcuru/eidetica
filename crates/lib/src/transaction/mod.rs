@@ -20,6 +20,7 @@
 //! writes and signed pins retain exact causal-frontier validation.
 
 mod attribution;
+pub(crate) use attribution::WriterCache;
 pub mod errors;
 
 #[cfg(test)]
