@@ -75,16 +75,14 @@ impl StateReader<'_> {
             } else {
                 None
             };
-            if !matches!(store, INDEX | SETTINGS) {
-                if store.is_empty() {
-                    return Err(StateError::UnsupportedProjection.into());
+            let value = match (store, settings) {
+                (SETTINGS, Some(doc)) => doc,
+                (INDEX | SETTINGS, _) => read.fold(cut, store, unchanged(store)).await?,
+                ("", _) => return Err(StateError::UnsupportedProjection.into()),
+                _ => {
+                    read.project(cut, store, unchanged(INDEX), unchanged(store))
+                        .await?
                 }
-                let index = read.fold(cut, INDEX, unchanged(INDEX)).await?;
-                check_projection(&index, store)?;
-            }
-            let value = match settings {
-                Some(doc) if store == SETTINGS => doc,
-                _ => read.fold(cut, store, unchanged(store)).await?,
             };
             Ok(ComputedDoc {
                 context: context.clone(),
@@ -220,11 +218,23 @@ impl Read<'_> {
         Ok((main == *self.anchor).then_some(frontier))
     }
 
-    async fn indexed(&mut self, store: &str) -> Result<Option<Vec<Entry>>> {
-        let Some(tips) = self.boundary(store).await? else {
+    async fn indexed(&mut self, store: &str, unchanged: bool) -> Result<Option<Vec<Entry>>> {
+        if !unchanged {
             return Ok(None);
+        }
+        let attempt = async {
+            let Some(tips) = self.boundary(store).await? else {
+                return Ok(None);
+            };
+            self.indexed_at(store, tips).await
         };
-        self.indexed_at(store, tips).await
+        match attempt.await {
+            // Only the pinned closure can establish a history gap.
+            Err(Error::State(StateError::InvalidBoundary | StateError::UnavailableHistory)) => {
+                Ok(None)
+            }
+            result => result,
+        }
     }
 
     async fn indexed_at(&mut self, store: &str, tips: Snapshot) -> Result<Option<Vec<Entry>>> {
@@ -241,31 +251,46 @@ impl Read<'_> {
         if self.boundary(store).await?.as_ref() != Some(&tips) {
             return Ok(None);
         }
-        Ok(Some(self.budget.store_order(entries, store)?))
+        self.budget.store_order(&mut entries, store)?;
+        Ok(Some(entries))
+    }
+
+    async fn project(
+        &mut self,
+        cut: &Snapshot,
+        store: &str,
+        index_unchanged: bool,
+        unchanged: bool,
+    ) -> Result<Doc> {
+        if let Some(entries) = self.indexed(INDEX, index_unchanged).await? {
+            check_projection(&self.fold_ordered(&entries, INDEX)?, store)?;
+            return self.fold(cut, store, unchanged).await;
+        }
+        // A registration changes the Index even when the requested Store
+        // hasn't moved. Its pinned main closure already covers both Stores.
+        let mut entries = self
+            .budget
+            .verified_entries(self.backend, self.tree, cut)
+            .await?;
+        let index = self.budget.store_order(&mut entries, INDEX)?;
+        check_projection(&self.fold_ordered(index, INDEX)?, store)?;
+        let ordered = self.budget.store_order(&mut entries, store)?;
+        self.fold_ordered(ordered, store)
     }
 
     async fn fold(&mut self, cut: &Snapshot, store: &str, unchanged: bool) -> Result<Doc> {
-        let indexed = if unchanged {
-            match self.indexed(store).await {
-                // Only the pinned closure can establish a history gap.
-                Err(Error::State(StateError::InvalidBoundary | StateError::UnavailableHistory)) => {
-                    None
-                }
-                result => result?,
-            }
-        } else {
-            None
-        };
-        let entries = match indexed {
-            Some(entries) => entries,
-            None => {
-                let entries = self
-                    .budget
-                    .verified_entries(self.backend, self.tree, cut)
-                    .await?;
-                self.budget.store_order(entries, store)?
-            }
-        };
+        if let Some(entries) = self.indexed(store, unchanged).await? {
+            return self.fold_ordered(&entries, store);
+        }
+        let mut entries = self
+            .budget
+            .verified_entries(self.backend, self.tree, cut)
+            .await?;
+        let ordered = self.budget.store_order(&mut entries, store)?;
+        self.fold_ordered(ordered, store)
+    }
+
+    fn fold_ordered(&self, entries: &[Entry], store: &str) -> Result<Doc> {
         let mut doc = Doc::new();
         for entry in entries {
             self.budget.checkpoint()?;

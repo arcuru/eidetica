@@ -213,22 +213,25 @@ impl CaptureBudget {
         tree: &ID,
         snapshot: &Snapshot,
     ) -> Result<AuthSettings> {
-        let entries = self
+        let mut entries = self
             .verified_entries(backend, tree, snapshot)
             .await
             .map_err(mask)?;
-        let settings = self.store_order(entries, SETTINGS).map_err(mask)?;
+        let settings = self.store_order(&mut entries, SETTINGS).map_err(mask)?;
         self.checkpoint()?;
-        let auth = fold_settings_entries(&settings).map_err(|_| StateError::Denied)?;
+        let auth = fold_settings_entries(settings).map_err(|_| StateError::Denied)?;
         self.checkpoint()?;
         Ok(auth)
     }
 
-    fn store_order(&mut self, entries: Vec<Entry>, store: &str) -> Result<Vec<Entry>> {
-        let mut settings = Vec::new();
+    // Partition in place so another Store can use the same verified closure
+    // without cloning payloads. Only the returned prefix is in Store order.
+    fn store_order<'a>(&mut self, entries: &'a mut [Entry], store: &str) -> Result<&'a [Entry]> {
+        let mut members = 0;
         let mut heights = HashMap::new();
-        for entry in entries {
+        for i in 0..entries.len() {
             self.checkpoint()?;
+            let entry = &entries[i];
             if !entry.in_subtree(store) {
                 continue;
             }
@@ -239,9 +242,11 @@ impl CaptureBudget {
                 return Err(StateError::Refused.into());
             }
             heights.insert(entry.id(), height);
-            settings.push(entry);
+            entries.swap(members, i);
+            members += 1;
         }
-        for entry in &settings {
+        let ordered = &mut entries[..members];
+        for entry in ordered.iter() {
             self.checkpoint()?;
             let parents = entry.subtree_parents(store)?;
             charge(&mut self.0.max_edges, parents.len())?;
@@ -261,8 +266,8 @@ impl CaptureBudget {
         // node outside its closure is above it, so that closure is exactly a
         // sorted prefix. The remainder is the sorted native merge path; no
         // base (or one tip) already means a single full sort.
-        sort_entries_by_store_height(store, &mut settings);
-        Ok(settings)
+        sort_entries_by_store_height(store, ordered);
+        Ok(ordered)
     }
 
     pub(crate) async fn delegated_settings(

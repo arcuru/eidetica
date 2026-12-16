@@ -494,6 +494,74 @@ async fn bounded_doc_reads_a_b_a_at_a_pinned_cut_without_walking_the_prefix() ->
 }
 
 #[tokio::test]
+async fn bounded_historical_doc_read_after_unrelated_store_registration() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("a").await?;
+        Ok(())
+    })
+    .await?;
+    let value = "x".repeat(64 * 1024);
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("a")
+            .await?
+            .set("value", value)
+            .await
+    })
+    .await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    // One pass over the 64 KiB Entry plus overhead fits; two do not.
+    let one_pass = || CaptureLimits {
+        max_bytes: 96 * 1024,
+        ..limits()
+    };
+    reader.read_doc_bounded(&cut, "a", one_pass()).await?;
+
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("b").await?;
+        Ok(())
+    })
+    .await?;
+    let latest = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_ne!(cut, latest);
+    reader.read_doc_bounded(&latest, "a", one_pass()).await?;
+    reader.read_doc_bounded(&latest, "b", one_pass()).await?;
+
+    let native = reader.read_doc(&cut, "a").await?;
+    let bounded = reader
+        .read_doc_bounded(&cut, "a", one_pass())
+        .await
+        .expect("historical Index and Store share one pinned traversal");
+    assert_eq!(bounded.context, cut);
+    assert_eq!(bounded.store, "a");
+    assert_eq!(bounded.value, native.value);
+    assert!(matches!(
+        reader.read_doc_bounded(&cut, "b", one_pass()).await,
+        Err(Error::State(StateError::StoreNotFound))
+    ));
+
+    let result = reader
+        .read_doc_bounded(
+            &cut,
+            "a",
+            CaptureLimits {
+                max_entries: 4, // Settings, suffix and only two of three pinned Entries
+                ..one_pass()
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::State(StateError::Limit))),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn bounded_doc_read_distinguishes_empty_and_missing_only_after_authorization() -> Result<()> {
     let instance = instance().await?;
     let (owner, _) = generate_keypair();
