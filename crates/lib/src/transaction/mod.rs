@@ -185,6 +185,8 @@ pub(crate) struct EntryMetadata {
 pub struct Transaction {
     /// The entry builder being modified, wrapped in Option to support consuming on commit
     entry_builder: Arc<Mutex<Option<EntryBuilder>>>,
+    #[cfg(all(unix, feature = "service"))]
+    verified_frontier: Option<Snapshot>,
     /// The database this transaction belongs to
     db: Database,
     /// Provided signing key paired with its auth identity
@@ -276,6 +278,8 @@ impl Transaction {
 
         Ok(Self {
             entry_builder: Arc::new(Mutex::new(Some(builder))),
+            #[cfg(all(unix, feature = "service"))]
+            verified_frontier: None,
             db: database.clone(),
             provided_signing_key: None,
             encryptors: Arc::new(Mutex::new(HashMap::new())),
@@ -291,6 +295,12 @@ impl Transaction {
             #[cfg(test)]
             snapshot_pause: Arc::new(Mutex::new(None)),
         })
+    }
+
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) fn with_verified_frontier(mut self, snapshot: Snapshot) -> Self {
+        self.verified_frontier = Some(snapshot);
+        self
     }
 
     /// Lock the system subtrees (`_settings`, `_root`, `_index`) for the
