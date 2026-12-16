@@ -2531,6 +2531,61 @@ async fn sqlite_blob_unlink_requires_durable_commit() {
     db.close_backend(backend).await;
     db.cleanup().await;
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_blob_put_commit_failure_leaves_no_visible_row() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    if !db.url.starts_with("sqlite:") {
+        db.cleanup().await;
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let blob_dir = dir.path().join("blobs");
+    let backend = db.open().await.unwrap().with_blob_dir(&blob_dir);
+    let bytes = vec![73u8; 40_000];
+    let cid = crate::ID::from_bytes(&bytes);
+
+    // Let the INSERT and file publication finish, then reject COMMIT.
+    db.pool
+        .execute(
+            "CREATE TABLE blob_put_parent (cid TEXT PRIMARY KEY);
+             CREATE TABLE blob_put_guard (
+                 cid TEXT REFERENCES blob_put_parent(cid) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER reject_blob_put AFTER INSERT ON blobs
+             BEGIN INSERT INTO blob_put_guard VALUES (NEW.cid); END;",
+        )
+        .await
+        .unwrap();
+    let error = backend.put_blob(&cid, bytes.clone()).await.unwrap_err();
+    assert!(
+        matches!(&error, crate::Error::Backend(e) if matches!(e.as_ref(),
+            BackendError::SqlxError { reason, source: Some(source) }
+            if reason.starts_with("Failed to commit blob put:")
+                && source.as_database_error().is_some_and(|e| e.is_foreign_key_violation()))),
+        "{error}"
+    );
+
+    db.close_backend(backend).await;
+    let reopened = db.open().await.unwrap().with_blob_dir(&blob_dir);
+    assert!(!reopened.has_blob(&cid).await.unwrap());
+    assert_eq!(reopened.get_blob(&cid).await.unwrap(), None);
+    // The blob writer must have reached disk: it alone creates this directory.
+    // The only permitted residue is the new, complete backing file without a row.
+    let mut files = std::fs::read_dir(&blob_dir).unwrap();
+    if let Some(file) = files.next() {
+        let file = file.unwrap();
+        assert!(uuid::Uuid::parse_str(file.file_name().to_str().unwrap()).is_ok());
+        assert_eq!(std::fs::read(file.path()).unwrap(), bytes);
+        assert!(files.next().is_none());
+    }
+    db.close_backend(reopened).await;
+    db.cleanup().await;
+}
+
 include!("mainline_v4.rs");
 
 /// Literal mainline SQL4 (not a renamed blob candidate) retains native opaque
