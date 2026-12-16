@@ -3,6 +3,7 @@ use crate::{
     auth::{
         DelegationStep, KeyHint, PublicKey, SigKey, validation::delegation::MAX_DELEGATION_STEPS,
     },
+    state::ReadScope,
 };
 
 use super::ReadError;
@@ -17,6 +18,14 @@ pub(super) const REVISION: u32 = 1;
 pub(super) const MESSAGE_BYTES: usize = 128 * 1024;
 pub(super) const MAX_TIPS: usize = 64;
 pub(super) const ACTIVE_READS: usize = 4;
+pub(super) const ACTIVE_WATCHES: usize = 4;
+
+pub(super) fn watch_scope(scope: ReadScope) -> WatchScope {
+    match scope {
+        ReadScope::Verified => WatchScope::Verified,
+        ReadScope::AllowUnverified => WatchScope::AllowUnverified,
+    }
+}
 
 pub(super) fn id(s: &str) -> Result<ID, ReadError> {
     let id = ID::parse(s).map_err(|_| ReadError::InvalidData("invalid CID"))?;
@@ -78,17 +87,24 @@ pub(super) struct Plan {
     pub database: ID,
     pub key: PublicKey,
     pub identity: SigKey,
+    pub watch: Option<ReadScope>,
 }
 
 impl Plan {
     pub fn parse(request: Query) -> Result<Self, ReadError> {
         // Unshipped and unknown operation tags decode to an absent operation.
-        if request.revision != REVISION
-            || !request.require.is_empty()
-            || !matches!(request.operation, Some(query::Operation::Capture(_)))
-        {
+        if request.revision != REVISION || !request.require.is_empty() {
             return Err(ReadError::Unsupported);
         }
+        let watch = match request.operation {
+            Some(query::Operation::Capture(_)) => None,
+            Some(query::Operation::Watch(w)) => Some(match WatchScope::try_from(w.scope) {
+                Ok(WatchScope::Verified) => ReadScope::Verified,
+                Ok(WatchScope::AllowUnverified) => ReadScope::AllowUnverified,
+                _ => return Err(ReadError::Unsupported),
+            }),
+            None => return Err(ReadError::Unsupported),
+        };
         let database = id(&request.database)?;
         let key =
             PublicKey::from_prefixed_string(&request.public_key).map_err(|_| ReadError::Denied)?;
@@ -127,6 +143,7 @@ impl Plan {
             database,
             key,
             identity,
+            watch,
         })
     }
 
@@ -136,7 +153,11 @@ impl Plan {
             dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
             dst.extend_from_slice(data);
         }
-        let mut dst = b"eidetica.service.v1/Reads/Read\0".to_vec();
+        let mut dst = if self.watch.is_some() {
+            b"eidetica.service.v1/Reads/WatchSnapshot\0".to_vec()
+        } else {
+            b"eidetica.service.v1/Reads/Read\0".to_vec()
+        };
         dst.extend_from_slice(&REVISION.to_be_bytes());
         field(&mut dst, &challenge.producer);
         field(&mut dst, &challenge.nonce);
@@ -159,7 +180,11 @@ impl Plan {
         for step in path {
             field(&mut dst, step.tree.to_string().as_bytes());
         }
-        dst.push(1); // Capture has no caller-supplied fields.
+        if let Some(scope) = self.watch {
+            dst.extend([4, watch_scope(scope) as u8]);
+        } else {
+            dst.push(1); // Capture has no caller-supplied fields.
+        }
         dst
     }
 
@@ -169,6 +194,10 @@ impl Plan {
             database: self.database.to_string(),
             at: Some(snapshot(at)),
             format: Format::Snapshot.into(),
+            watch_scope: self
+                .watch
+                .map_or(WatchScope::Unspecified, watch_scope)
+                .into(),
         }
     }
 }
