@@ -531,9 +531,15 @@ impl Sync {
             // Reuse signed history; uncertain/reduced/removed authority needs a
             // fresh explicit settings decision, not replay of this Pending row.
             let mut seen_authority = auth.get_key_by_pubkey(&request.requesting_pubkey).is_ok();
+            // Store history follows Store parents, so a Database tip that only
+            // writes another Store cannot seed this read. Project the same verified cut.
+            let settings_snapshot = instance
+                .backend()
+                .store_snapshot_at(database.root_id(), SETTINGS, &snapshot)
+                .await?;
             for entry in instance
                 .backend()
-                .store_at(database.root_id(), SETTINGS, &snapshot)
+                .store_at(database.root_id(), SETTINGS, &settings_snapshot)
                 .await?
             {
                 let delta: Doc = serde_json::from_slice(entry.data(SETTINGS)?)?;
