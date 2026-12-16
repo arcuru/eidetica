@@ -450,18 +450,6 @@ impl Transaction {
         Ok(structured)
     }
 
-    pub(crate) fn mark_literal_registration(&self, name: &str) -> Result<()> {
-        let builder = self.entry_builder.lock().unwrap();
-        if builder.is_none() {
-            return Err(TransactionError::TransactionAlreadyCommitted.into());
-        }
-        self.literal_registrations
-            .lock()
-            .unwrap()
-            .insert(name.into());
-        Ok(())
-    }
-
     pub(crate) fn structured_is_encrypted(&self, store: &str) -> bool {
         self.encryptors.lock().unwrap().contains_key(store)
     }
@@ -524,6 +512,12 @@ impl Transaction {
                     bytes,
                 },
             );
+            // Freeze must see the obligation and its encoded bytes together.
+            // Read-only handles and failed encoders never publish a mark.
+            self.literal_registrations
+                .lock()
+                .unwrap()
+                .insert(store.into());
         }
         Ok(result)
     }

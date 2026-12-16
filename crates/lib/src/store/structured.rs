@@ -91,9 +91,7 @@ impl<T: StructuredType> Store for StructuredStore<T> {
     }
 
     async fn load(txn: &Transaction, name: String) -> Result<Self> {
-        let store = Self::checked_handle(txn, name)?;
-        txn.mark_literal_registration(&store.name)?;
-        Ok(store)
+        Self::checked_handle(txn, name)
     }
 
     fn name(&self) -> &str {

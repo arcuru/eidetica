@@ -2794,25 +2794,32 @@ async fn test_failed_literal_open_preserves_legacy_dotted_write() {
     use eidetica::{Clock, SystemClock};
 
     let (_fixture, db) = setup_tree().await;
-    let name = "legacy.height";
+    let names = ["legacy.height", "simple"];
     let tx = db.new_transaction().await.unwrap();
-    tx.get_store::<DocStore>(name).await.unwrap();
-    tx.get_index()
-        .await
-        .unwrap()
-        .set_subtree_settings(
-            name,
-            SubtreeSettings {
-                height_strategy: Some(HeightStrategy::Timestamp),
-            },
-        )
-        .await
-        .unwrap();
+    for name in names {
+        tx.get_store::<DocStore>(name)
+            .await
+            .unwrap()
+            .set_literal("key", "native history")
+            .await
+            .unwrap();
+    }
+    let native = tx.commit().await.unwrap();
+    let tx = tx_at(&db, &[&native]).await;
+    for name in names {
+        tx.get_store::<DocStore>(name)
+            .await
+            .unwrap()
+            .set_height_strategy(Some(HeightStrategy::Timestamp))
+            .await
+            .unwrap();
+    }
     let base = tx.commit().await.unwrap();
     let tree_height = db.get_entry(&base).await.unwrap().height() + 1;
 
     enum Attempt {
         Control,
+        PlainLoad(&'static str),
         WrappedLoad,
         PlainDeclaration,
     }
@@ -2820,24 +2827,35 @@ async fn test_failed_literal_open_preserves_legacy_dotted_write() {
     // Each branch starts at the same snapshot and keeps the timestamp override.
     for attempt in [
         Attempt::Control,
+        Attempt::PlainLoad(names[0]),
+        Attempt::PlainLoad(names[1]),
         Attempt::WrappedLoad,
         Attempt::PlainDeclaration,
     ] {
         let tx = tx_at(&db, &[&base]).await;
-        let value = match attempt {
-            Attempt::Control => "control",
+        let (name, value) = match attempt {
+            Attempt::Control => (names[0], "control"),
+            Attempt::PlainLoad(name) => {
+                let probe = S::<A>::load(&tx.clone(), name.into()).await.unwrap();
+                assert!(probe.read().await.is_err());
+                assert!(probe.apply(events("wrong Type")).await.is_err());
+                assert!(probe.local_data().unwrap().is_none());
+                (name, "after plain probe")
+            }
             Attempt::WrappedLoad => {
+                let name = names[0];
                 let err = E::<A>::load(&tx.clone(), name.into()).await.err().unwrap();
                 assert!(err.is_not_found(), "unexpected load error: {err}");
-                "after load refusal"
+                (name, "after load refusal")
             }
             Attempt::PlainDeclaration => {
+                let name = names[0];
                 let err = S::<A>::declare(&tx.clone(), name, Doc::new())
                     .await
                     .err()
                     .unwrap();
                 assert!(err.to_string().contains("other registration form"), "{err}");
-                "after declaration refusal"
+                (name, "after declaration refusal")
             }
         };
         tx.get_store::<DocStore>(name)
@@ -2853,6 +2871,9 @@ async fn test_failed_literal_open_preserves_legacy_dotted_write() {
         assert_eq!(entry.height(), tree_height);
         assert!((before..=after).contains(&entry.subtree_height(name).unwrap()));
         assert!(!entry.in_subtree("_index"));
+        let mut expected = Doc::new();
+        expected.set_literal("key", value);
+        assert_eq!(entry.data(name).unwrap(), &expected.encode().unwrap());
         let view = tx_at(&db, &[&id]).await;
         let store = view.get_store::<DocStore>(name).await.unwrap();
         assert_eq!(store.get_literal("key").await.unwrap(), Value::from(value));
