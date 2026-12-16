@@ -63,7 +63,8 @@ and proof, binding the watch scope in the signature. Registration requires the
 same bounded current Verified Read as Capture. The engine checks that the
 Verified cut did not change before installing the watch; a race returns `Limit`
 rather than retrying with a fresh budget. `AllowUnverified` selects the
-diagnostic frontier only after Verified authorization. The stream does not
+diagnostic frontier only after Verified authorization and rejects an initial
+frontier over the tip cap before materializing it. The stream does not
 provide continuous reauthorization or authorize subsequent reads.
 
 The initial cut precedes updates, which can coalesce. Each update retains the
@@ -71,8 +72,11 @@ same database, producer, and scope. Use notifications to wake authorized reads,
 not as replay or a checkpoint. Advance an application checkpoint only after
 processing the read result. Watch slots are separate from Capture slots, and
 dropping a watch cancels that call without retiring the channel. Quiet watches
-have no event deadline; HTTP/2 keepalive detects a silent connection. On loss,
-connect and subscribe explicitly, then reconcile from the last processed cut.
+have no event deadline; HTTP/2 keepalive detects transport silence. Even a
+healthy connection rotates at the inherited five-minute connection-age limit,
+with a three-second grace period for active streams. Server shutdown also ends
+live watches as a loss. On loss, connect and subscribe explicitly, then
+reconcile from the last processed cut.
 
 ## Wire Protocol
 

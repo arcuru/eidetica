@@ -24,7 +24,10 @@ use tower::util::MapResponseLayer;
 use crate::{
     Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
     auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
-    backend::database::InMemory, crdt::Doc, state::ReadScope,
+    backend::database::{InMemory, ReadEvent},
+    crdt::Doc,
+    entry::Entry,
+    state::ReadScope,
 };
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
@@ -910,6 +913,131 @@ async fn drop_watch_releases_registration_and_slot_while_same_channel_capture_is
     drop((client, stop));
     timeout(budget, task).await.unwrap().unwrap().unwrap();
     assert_eq!(instance.write_callback_count(root), 0);
+}
+
+#[tokio::test]
+async fn diagnostic_watch_bounds_initial_frontier_before_materialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        server,
+        ..
+    } = gated_capture(&path).await;
+    let root = watched.root_id();
+    let backend = instance.require_local_engine().unwrap();
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let child = |i: usize| {
+        Entry::builder(root.clone())
+            .add_parent(root.clone())
+            .set_height(1)
+            .set_subtree_data("data", i.to_le_bytes())
+            .build()
+            .unwrap()
+    };
+    let mut tips = Vec::new();
+    for i in 0..MAX_TIPS {
+        let entry = child(i);
+        tips.push(entry.id());
+        backend.put(entry).await.unwrap();
+    }
+
+    memory.start_read_trace();
+    let exact = client
+        .watch_snapshot(&owner, root, ReadScope::AllowUnverified)
+        .await
+        .unwrap();
+    assert_eq!(exact.initial().at.snapshot(), &Cut::new(tips));
+    assert_eq!(instance.write_callback_count(root), 1);
+
+    backend.put(child(MAX_TIPS)).await.unwrap();
+    assert!(matches!(
+        client
+            .watch_snapshot(&owner, root, ReadScope::AllowUnverified)
+            .await,
+        Err(ReadError::Limit)
+    ));
+    assert_eq!(instance.write_callback_count(root), 1);
+    assert!(
+        !memory
+            .take_read_trace()
+            .contains(&ReadEvent::General("non_failed_snapshot"))
+    );
+
+    drop((exact, client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(instance.write_callback_count(root), 0);
+}
+
+#[tokio::test]
+async fn shutdown_releases_quiet_watch_and_cancels_pending_registration() {
+    for signal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("read.sock");
+        let GatedCapture {
+            instance,
+            owner,
+            watched,
+            server,
+            ..
+        } = gated_capture(&path).await;
+        let root = watched.root_id();
+        let admitted = Arc::new(tokio::sync::Notify::new());
+        let observed = admitted.clone();
+        let server = server.with_state_admission(Arc::new(move |_, _| {
+            observed.notify_one();
+            true
+        }));
+        let (stop, rx) = watch::channel(());
+        let task = tokio::spawn(server.run(rx));
+        let client = ReadClient::connect(&path).await.unwrap();
+        let budget = Duration::from_secs(5);
+        let mut quiet = client
+            .watch_snapshot(&owner, root, ReadScope::Verified)
+            .await
+            .unwrap();
+        timeout(budget, admitted.notified()).await.unwrap();
+        assert_eq!(instance.write_callback_count(root), 1);
+
+        // Keep registration unable to take the tree lock throughout shutdown.
+        let lock = instance.tree_lock(root);
+        let guard = lock.lock().await;
+        let mut pending = Box::pin(client.watch_snapshot(&owner, root, ReadScope::Verified));
+        tokio::select! {
+            _ = &mut pending => panic!("registration finished before shutdown"),
+            result = timeout(budget, admitted.notified()) => result.unwrap(),
+        }
+        if signal {
+            stop.send(()).unwrap();
+        } else {
+            drop(stop);
+        }
+        // Don't drive or drop the client or its watch to make server exit possible.
+        timeout(budget, task)
+            .await
+            .expect("server did not shut down")
+            .unwrap()
+            .unwrap();
+        assert_eq!(instance.write_callback_count(root), 0);
+        assert!(matches!(
+            timeout(budget, pending).await.unwrap(),
+            Err(ReadError::Incomplete)
+        ));
+        assert!(matches!(
+            timeout(budget, quiet.next_snapshot()).await.unwrap(),
+            Err(ReadError::Incomplete)
+        ));
+        drop(guard);
+    }
 }
 
 #[tokio::test]

@@ -1017,12 +1017,18 @@ impl BackendImpl for InMemory {
     async fn non_failed_snapshot(&self, tree: &ID) -> Result<Snapshot> {
         #[cfg(test)]
         self.record_read(ReadEvent::General("non_failed_snapshot"));
+        self.non_failed_snapshot_bounded(tree, usize::MAX).await
+    }
+
+    async fn non_failed_snapshot_bounded(&self, tree: &ID, max_tips: usize) -> Result<Snapshot> {
         let inner = self.inner.read().unwrap();
-        Ok(inner
-            .non_failed
-            .get(tree)
-            .map(|state| Snapshot::new(state.frontier.iter().cloned().collect()))
-            .unwrap_or(Snapshot::EMPTY))
+        let Some(state) = inner.non_failed.get(tree) else {
+            return Ok(Snapshot::EMPTY);
+        };
+        if state.frontier.len() > max_tips {
+            return Err(BackendError::NonFailedFrontierTooLarge { max_tips }.into());
+        }
+        Ok(Snapshot::new(state.frontier.iter().cloned().collect()))
     }
 
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
