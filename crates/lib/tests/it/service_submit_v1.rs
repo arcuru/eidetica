@@ -62,9 +62,10 @@ async fn test_v1_submit_acknowledges_the_exact_signed_entry_at_a_fixed_cut()
         .set("later", "yes")
         .await?;
     let advanced = later.commit().await?;
-    // Even a read-only transporter may deliver the owner's valid signature.
+    // This fresh key is neither enrolled on the server nor in the database's ACL.
+    let transporter = PrivateKey::generate();
     let ack = client
-        .submit_signed_entry(readonly.signing_key(), root, &prepared)
+        .submit_signed_entry(&transporter, root, &prepared)
         .await?;
     assert_eq!(ack, id);
     let committed = db.get_entry(&id).await?;
