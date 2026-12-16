@@ -247,7 +247,7 @@ Every storage operation rides a single `DatabaseOp` enum carried in `Authenticat
 | `SubmitSignedEntry { entry }`                   | Submit a finished, client-signed entry. Server stores it `Unverified` and runs its own verification pass. **Verification-gated, not session-gated** (see below).                 |
 | `GetSnapshot { scope }`                         | Database's selected-frontier tips. Read.                                                                                                                                         |
 | `GetStoreState { store }`                       | Server-materialized merged state of an **unencrypted** store, against the server's Verified frontier. Returns a `WireCrdtValue`. Read.                                           |
-| `GetStoreEntries { store, tips, scope }`        | Ordered (by subtree height), verified, opaque store entries reachable from `tips` in `scope` — the universal primitive, including encrypted stores. Read.                        |
+| `GetStoreEntries { store, tips, scope }`        | Replay opaque Entries from explicit Store tips. The legacy `scope` field does not select or verify them. Read.                                                                   |
 | `GetStoreTipsUpToEntries { store, .. }`         | Store tips reachable from given main-tree entry IDs. Read.                                                                                                                       |
 | `TryVerifiedStoreSnapshot { store }`            | Indexed tips of one named Store, with Read on an existing database. Returns `Ok` without IDs when the index cannot answer; never reconstructs Store tips from history.           |
 | `ComputeMergeState { store, .. }`               | Lowest common ancestor + path to tip entries in a store DAG, fused into one RPC. Read.                                                                                           |
@@ -523,7 +523,7 @@ Encrypted stores (wrapped in `PasswordStore`) are opaque to the daemon — the d
 
 - **`GetStoreState { store }`** — the **unencrypted fast path** (Doc/Table stores). The server loads the store's entries, CRDT-merges them locally, materializes the merged state, and returns a `WireCrdtValue` (`serde_json::Value`). No decryption; the server works with plaintext because the underlying data is unencrypted.
 
-- **`GetStoreEntries { store, tips, scope }`** — the **universal primitive** for encrypted stores. Returns opaque `Entry` objects reachable from `tips`, ordered by subtree height, already verified against the server's Verified frontier. The client receives encrypted entries it can decrypt and CRDT-merge locally. This works identically for encrypted and unencrypted stores — the server never touches content.
+- **`GetStoreEntries { store, tips, scope }`** — returns opaque Entries in ascending Store height, breaking ties by ID. The client decrypts if needed and merges locally. The same [replay contract](#read-scope) applies to plaintext Stores.
 
 - **Store-state resolve/stage/publish and record reads** provide a merge fast-path that avoids re-folding entries whose merged state is already materialized. For encrypted Stores, the client decrypts and materializes state, then publishes user-scoped ciphertext. A warm encrypted Table point read uses point-record gets for PasswordStore metadata and the requested row without scanning the row generation or reconstructing history. The daemon cannot validate the plaintext semantics of a client-built encrypted cache. See [Store state](#store-state) and [Encryption](encryption.md).
 
@@ -531,7 +531,7 @@ The encrypted-store-over-service tests cover both paths: `test_database_encrypte
 
 ### Read scope
 
-`ReadScope` controls the DAG snapshot exposed over the wire:
+`ReadScope` selects the main frontier for `GetSnapshot`:
 
 - **`Verified`** (default) — only the maximal all-`Verified` ancestor-closed prefix of the DAG (the "Verified frontier"). Tips that are still `Unverified` are replaced by their nearest `Verified` ancestors; `Failed` entries are always dropped.
 - **`AllowUnverified`** — select the retained non-Failed frontier, not a recursively sanitized accepted prefix. The caller must explicitly opt in via `Database::allow_unverified()`.
@@ -545,6 +545,26 @@ replace both. Submitted ordinary Store writes need not consume all observed
 tips, while `_settings` parents and signed pins must match the exact causal
 pre-write settings frontier. The daemon validates whole Entries, including named
 Store-parent membership and effective heights, not independent contributions.
+
+**Replay uses the supplied Store tips.** Neither `Database::get_store_entries`
+locally nor the legacy `GetStoreEntries` RPC selects a frontier, checks the
+caller’s tips against one, or filters by verification status. The RPC still
+requires Read. The remote backend always sends `Verified` in this field,
+even when the caller selected an `AllowUnverified` snapshot.
+
+- For a Verified read of X above, call `GetSnapshot { scope: Verified }`,
+  pass that main cut to `GetStoreTipsUpToEntries`, then replay both B and C
+  with `GetStoreEntries`. Passing only main tip C would miss B. Verification
+  comes from the ancestor-closed cut at selection time, not a fresh check.
+- For a preview, select `AllowUnverified` instead and derive X’s tips from
+  that cut. Replay can include unverified Entries. Changing only the replay
+  field cannot turn the preview into a Verified read.
+
+An empty tip list yields no Entries. Known tips outside the tree or Store
+contribute nothing. An unknown tip or missing Store parent fails the whole
+read with `BackendError::EntryNotFound`. A foreign Store parent is an error,
+not a branch to skip. These replay rules do not apply to main-cut selection:
+`GetStoreTipsUpToEntries` rejects foreign main tips.
 
 `BeginTransaction` carries the caller's `ReadScope`: selected parents come from the same snapshot as its reads. Selection is not permission to commit against unsettled ancestry: signed local commit validation requires Verified parents, and server-side verification defers a submitted Entry with Unverified parents. `GetSnapshot { scope }` and subscriptions carry the same scope as the handle's reads. The [verification contract](../design/verification.md#writes-inherit-the-selected-boundary-not-weaker-validation) defines the distinction.
 
