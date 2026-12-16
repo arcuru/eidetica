@@ -2,7 +2,7 @@
 
 `eidetica.service.v1.Writes/Submit` streams one already signed Entry over the opt-in Capture Unix socket (`service-read-v1` feature). The socket stays read-only unless the daemon calls `ReadServer::with_signed_submission()` before `run`. `ReadClient::submit_signed_entry` takes a caller-held transport key, the intended database ID and the signed Entry. `Transaction::prepare_entry` builds and signs from an existing transaction's fixed parents and staged changes without persisting it. The SDK does not rebase, re-sign or fall back to a legacy write. `Instance::connect` and ordinary `Transaction::commit` are unchanged.
 
-The caller proves possession of the transport key, not permission to write the database. A valid Entry can be transported by another signer, but the daemon uses the Entry's own signature and the database's existing verification rules. The native `_users` database is not supported on this endpoint. There is no login or credential exchange, server signing, decryption, or peer operation.
+The caller proves possession of the transport key, not permission to write the database. A valid Entry can be transported by another signer, but the daemon uses the Entry's own signature and the database's existing verification rules. Only existing databases with a locally Verified root are eligible. The daemon denies genesis Entries, unknown databases and the native `_users` database before storage. There is no login or credential exchange, server signing, decryption, or peer operation.
 
 ## Request
 
