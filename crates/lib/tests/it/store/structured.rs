@@ -103,14 +103,16 @@ async fn receive(fixture: &Fixture, db: &Database, entry: Entry) -> ID {
 
 use crate::helpers::LocalBackendTestExt;
 use eidetica::{
-    Database, Error, ID, Result, Snapshot, Store, Transaction,
+    Database, Error, HeightStrategy, ID, Result, Snapshot, Store, Transaction,
     backend::{CacheScope, ProjectionDescriptor, StoreStateLifecycle, StoreStateRequest},
     crdt::{CRDT, Codec, Doc, Lww, Map, dag_cbor, doc::Value},
     entry::Entry,
     store::{
-        DocStore, OPAQUE_STATE_KEY, PasswordStore, StoreError, StructuredStore, Table,
+        DocStore, OPAQUE_STATE_KEY, PasswordStore, StoreError, StructuredStore, SubtreeSettings,
+        Table,
         schema::{ContributionType, KeyedPairs, StructuredState, StructuredType},
     },
+    testing::count_attribution_entry_loads,
 };
 use ipld_core::ipld::Ipld;
 use serde::{Deserialize, Serialize};
@@ -2836,6 +2838,111 @@ async fn test_structured_refuses_docstore_bytes_without_a_matching_handle() {
         assert_foreign_write_refused(&db, tx, &before).await;
         assert_subject_kept(&db).await;
     }
+}
+
+async fn write_doc(db: &Database, name: &str, value: i64) {
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>(name)
+        .await
+        .unwrap()
+        .set("value", value)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn write_doc_settings(db: &Database, height_strategy: Option<HeightStrategy>) {
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_subtree_settings("subject", SubtreeSettings { height_strategy })
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_docstore_attribution_loads_are_incremental() {
+    let (_fixture, db) = setup_tree().await;
+    let mut writes = Vec::new();
+    let mut settings = Vec::new();
+    for round in 0..16 {
+        let strategy = (round % 2 == 1).then_some(HeightStrategy::Incremental);
+        write_doc(&db, "unrelated", round).await;
+        if round < 8 {
+            // Let both operations warm on this same handle before measuring.
+            write_doc(&db, "subject", round).await;
+            write_doc_settings(&db, strategy).await;
+        } else {
+            let ((), loads) = count_attribution_entry_loads(write_doc(&db, "subject", round)).await;
+            writes.push(loads);
+            let ((), loads) =
+                count_attribution_entry_loads(write_doc_settings(&db, strategy)).await;
+            settings.push(loads);
+        }
+    }
+
+    let subject = db.get_store_viewer::<DocStore>("subject").await.unwrap();
+    assert_eq!(subject.get("value").await.unwrap().as_int(), Some(15));
+    assert_eq!(
+        subject.get_height_strategy().await.unwrap(),
+        Some(HeightStrategy::Incremental)
+    );
+
+    // Allow a few recent entries per operation, not a scan of the warmed prefix.
+    const MAX_LOADS: usize = 8;
+    assert!(
+        writes
+            .iter()
+            .chain(&settings)
+            .all(|&loads| loads <= MAX_LOADS),
+        "expected at most {MAX_LOADS} history Entry loads per operation; writes={writes:?}, settings={settings:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_docstore_attribution_refuses_changed_foreign_declaration() {
+    let (_fixture, db) = setup_tree().await;
+    for value in 0..3 {
+        write_doc(&db, "subject", value).await;
+    }
+    let before = db.snapshot().await.unwrap();
+
+    // The staged declaration, not the warmed parent declaration, owns these bytes.
+    let tx = db.new_transaction().await.unwrap();
+    DocStore::load(&tx, "subject".into())
+        .await
+        .unwrap()
+        .set("value", 3i64)
+        .await
+        .unwrap();
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_entry("subject", A::TYPE_ID, Doc::new())
+        .await
+        .unwrap();
+    assert_foreign_write_refused(&db, tx, &before).await;
+
+    // A declaration committed by itself must also invalidate the old answer.
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_entry("subject", A::TYPE_ID, Doc::new())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let before = db.snapshot().await.unwrap();
+    let tx = db.new_transaction().await.unwrap();
+    DocStore::load(&tx, "subject".into())
+        .await
+        .unwrap()
+        .set("value", 3i64)
+        .await
+        .unwrap();
+    assert_foreign_write_refused(&db, tx, &before).await;
 }
 
 #[tokio::test]
