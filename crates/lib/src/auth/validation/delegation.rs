@@ -61,7 +61,7 @@ enum AuthorityState<'a, 'b> {
     CommittedPointers,
     CurrentAccepted,
     CurrentIndexed(&'a mut IndexedAuthority<'b>),
-    #[cfg(any(test, all(unix, feature = "service")))]
+    #[cfg(all(unix, feature = "service-read-v1"))]
     BoundedCommitted(&'a mut crate::state::bounded::CaptureBudget),
 }
 
@@ -154,7 +154,7 @@ impl DelegationResolver {
         .await
     }
 
-    #[cfg(any(test, all(unix, feature = "service")))]
+    #[cfg(all(unix, feature = "service-read-v1"))]
     pub(crate) async fn resolve_bounded_committed_path(
         &mut self,
         steps: &[DelegationStep],
@@ -289,7 +289,7 @@ impl DelegationResolver {
                 continue;
             }
 
-            #[cfg(any(test, all(unix, feature = "service")))]
+            #[cfg(all(unix, feature = "service-read-v1"))]
             if let AuthorityState::BoundedCommitted(budget) = &mut authority {
                 // The selected cut equals the floor. Prove its entire Verified
                 // closure once, charging every hop to the same request.
@@ -311,7 +311,7 @@ impl DelegationResolver {
                     current_backend.verified_snapshot(&root_id).await?
                 }
                 AuthorityState::CurrentIndexed(_) => unreachable!(),
-                #[cfg(any(test, all(unix, feature = "service")))]
+                #[cfg(all(unix, feature = "service-read-v1"))]
                 AuthorityState::BoundedCommitted(_) => unreachable!(),
             };
             if snapshot.len() > MAX_DELEGATION_TIPS {
