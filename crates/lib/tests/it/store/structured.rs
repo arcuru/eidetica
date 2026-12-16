@@ -2933,22 +2933,108 @@ async fn test_docstore_attribution_loads_are_incremental() {
         }
     }
 
+    assert_doc_attribution_values(&db).await;
+    assert_warm_attribution_loads(&[("writes", &writes), ("settings", &settings)]);
+}
+
+async fn assert_doc_attribution_values(db: &Database) {
     let subject = db.get_store_viewer::<DocStore>("subject").await.unwrap();
     assert_eq!(subject.get("value").await.unwrap().as_int(), Some(15));
     assert_eq!(
         subject.get_height_strategy().await.unwrap(),
         Some(HeightStrategy::Incremental)
     );
+}
 
+fn assert_warm_attribution_loads(samples: &[(&str, &[usize])]) {
     // Allow a few recent entries per operation, not a scan of the warmed prefix.
     const MAX_LOADS: usize = 8;
     assert!(
-        writes
+        samples
             .iter()
-            .chain(&settings)
-            .all(|&loads| loads <= MAX_LOADS),
-        "expected at most {MAX_LOADS} history Entry loads per operation; writes={writes:?}, settings={settings:?}"
+            .all(|(_, loads)| loads.iter().all(|&n| n <= MAX_LOADS)),
+        "expected at most {MAX_LOADS} history Entry loads per operation; {samples:?}"
     );
+}
+
+#[tokio::test]
+async fn test_docstore_attribution_loads_are_incremental_across_account_opens() {
+    // setup_tree runs the account operations through the daemon in service mode.
+    let (fixture, db) = setup_tree().await;
+    let root = db.root_id().clone();
+    drop(db);
+    let user = fixture._client.login_account("admin", "").await.unwrap();
+    let mut writes = Vec::new();
+    let mut settings = Vec::new();
+    for round in 0..16 {
+        let (db, write_loads) = count_attribution_entry_loads(async {
+            let db = user.open_database(&root).await.unwrap();
+            write_doc(&db, "subject", round).await;
+            db
+        })
+        .await;
+        write_doc(&db, "unrelated", round).await;
+        drop(db);
+
+        // Don't let the preceding write warm a per-handle cache for settings.
+        let strategy = (round % 2 == 1).then_some(HeightStrategy::Incremental);
+        let ((), settings_loads) = count_attribution_entry_loads(async {
+            let db = user.open_database(&root).await.unwrap();
+            write_doc_settings(&db, strategy).await;
+        })
+        .await;
+        if round >= 8 {
+            writes.push(write_loads);
+            settings.push(settings_loads);
+        }
+    }
+
+    assert_doc_attribution_values(&user.open_database(&root).await.unwrap()).await;
+    assert_warm_attribution_loads(&[("writes", &writes), ("settings", &settings)]);
+}
+
+#[tokio::test]
+async fn test_docstore_attribution_loads_are_incremental_across_sync_tree_opens() {
+    let instance = crate::helpers::test_local_instance().await;
+    let sync = eidetica::sync::Sync::new(instance.clone()).await.unwrap();
+    let root = sync.sync_tree_root_id();
+    let key = instance.signing_key().unwrap();
+    let mut previous = sync.sync_tree().snapshot().await.unwrap();
+    let mut writes = Vec::new();
+    for round in 0..16 {
+        // Like sync handlers, open with the device key and write at the current cut.
+        let (id, loads) = count_attribution_entry_loads(async {
+            let db = Database::open(&instance, root)
+                .await
+                .unwrap()
+                .with_key(key.clone());
+            let current = db.snapshot().await.unwrap();
+            assert_eq!(current, previous);
+            let tx = db.new_transaction_at(&current).await.unwrap();
+            tx.get_store::<DocStore>("settings_map")
+                .await
+                .unwrap()
+                .set("attribution_probe", round.to_string())
+                .await
+                .unwrap();
+            tx.commit().await.unwrap()
+        })
+        .await;
+        previous = Snapshot::from(vec![id]);
+        if round >= 8 {
+            writes.push(loads);
+        }
+    }
+
+    assert_eq!(sync.sync_tree().snapshot().await.unwrap(), previous);
+    assert_eq!(
+        sync.get_setting("attribution_probe")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("15")
+    );
+    assert_warm_attribution_loads(&[("sync writes", &writes)]);
 }
 
 #[tokio::test]
