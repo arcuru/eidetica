@@ -975,10 +975,7 @@ impl SyncTransport for IrohTransport {
         let binding = recipient_binding(&channel.conn)?;
         let proof = channel
             .exchange(RECIPIENT_PROBE, crate::auth::crypto::ED25519_SIGNATURE_SIZE)
-            .await
-            .map_err(|_| {
-                SyncError::AuthenticationFailed("recipient channel proof unavailable".into())
-            })?;
+            .await?;
         verify_sync_recipient(&binding, &proof, expected).map_err(|_| {
             SyncError::AuthenticationFailed(
                 "recipient did not prove its Instance key on this connection".into(),

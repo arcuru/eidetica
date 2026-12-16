@@ -55,9 +55,7 @@ pub(super) async fn connect_recipient(
     let channel = transport
         .connect_authenticated(address, recipient)
         .await?
-        .ok_or_else(|| {
-            SyncError::AuthenticationFailed("transport cannot prove the recipient key".into())
-        })?;
+        .ok_or(SyncError::RecipientProofUnsupported)?;
     Ok(RecipientConnection {
         key: recipient.clone(),
         channel,

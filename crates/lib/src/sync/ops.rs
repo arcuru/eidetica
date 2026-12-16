@@ -398,17 +398,17 @@ impl Sync {
 
         // A successful pull need not imply a reverse grant or a confidential
         // channel to a device. Suppressing that send does not undo the pull.
-        let response = match rx
+        let result = rx
             .await
-            .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
-        {
-            Err(Error::Sync(e))
-                if matches!(
-                    *e,
-                    SyncError::PermissionDenied(_) | SyncError::AuthenticationFailed(_)
-                ) =>
-            {
-                tracing::debug!(tree_id = %tree_id, "Skipping unauthorized incremental reverse send");
+            .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?;
+        let response = match result {
+            Err(Error::Sync(error)) => {
+                let reason = match error.as_ref() {
+                    SyncError::PermissionDenied(_) => "recipient_not_authorized",
+                    SyncError::RecipientProofUnsupported => "recipient_proof_unsupported",
+                    _ => return Err(Error::Sync(error)),
+                };
+                debug!(tree_id = %tree_id, reason, "Suppressing incremental reverse send");
                 return Ok(());
             }
             result => result?,
