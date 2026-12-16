@@ -88,7 +88,7 @@ impl ReadClient {
             .state_v1
             .then_some(StateLimits {
                 chunk: capabilities.chunk_bytes as usize,
-                object: (capabilities.object_bytes as usize).min(wire::OBJECT_BYTES),
+                object: capabilities.object_bytes as usize,
             })
             .filter(|l| (1..=wire::CHUNK_BYTES).contains(&l.chunk) && l.object > 0);
         Ok(Self {
@@ -124,9 +124,9 @@ impl ReadClient {
         if at.scope() != ReadScope::Verified {
             return Err(ReadError::Unsupported);
         }
-        let mut limits = self.state.ok_or(ReadError::Unsupported)?;
-        limits.object = limits.object.min(max_bytes);
-        if limits.object == 0 || at.snapshot().len() > wire::MAX_TIPS {
+        let limits = self.state.ok_or(ReadError::Unsupported)?;
+        let max_bytes = max_bytes.min(wire::OBJECT_BYTES);
+        if max_bytes == 0 || at.snapshot().len() > wire::MAX_TIPS {
             return Err(ReadError::LocalLimit);
         }
         let operation = wire::query::Operation::State(wire::State {
@@ -135,7 +135,7 @@ impl ReadClient {
             projection: ComputedDoc::PROJECTION.to_owned(),
         });
         let (source, data) = self
-            .read(key, at.database(), operation, Some(limits))
+            .read(key, at.database(), operation, Some((limits, max_bytes)))
             .await?;
         let value = Doc::decode(&data).map_err(|_| ReadError::InvalidData("invalid Doc body"))?;
         Ok(DeliveredDoc {
@@ -150,7 +150,7 @@ impl ReadClient {
         key: &DatabaseKey,
         database: &ID,
         operation: wire::query::Operation,
-        limits: Option<StateLimits>,
+        limits: Option<(StateLimits, usize)>,
     ) -> Result<(Source, Vec<u8>), ReadError> {
         let public = key.public_key();
         let query = wire::Query {
@@ -231,11 +231,17 @@ impl ReadClient {
         let end = loop {
             match receive(&mut body, deadline).await? {
                 Some(read_frame::Frame::Data(chunk)) => {
-                    let limits = limits.ok_or(ReadError::InvalidData("unexpected Capture data"))?;
+                    let (limits, max_bytes) =
+                        limits.ok_or(ReadError::InvalidData("unexpected Capture data"))?;
                     if chunk.is_empty() || chunk.len() > limits.chunk {
                         return Err(ReadError::InvalidData("invalid State chunk"));
                     }
                     if chunk.len() > limits.object - data.len() {
+                        return Err(ReadError::InvalidData(
+                            "State exceeds advertised object cap",
+                        ));
+                    }
+                    if chunk.len() > max_bytes - data.len() {
                         return Err(ReadError::LocalLimit);
                     }
                     data.extend_from_slice(&chunk);
