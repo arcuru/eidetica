@@ -91,20 +91,9 @@ impl<T: StructuredType> Store for StructuredStore<T> {
     }
 
     async fn load(txn: &Transaction, name: String) -> Result<Self> {
-        if T::TYPE_ID.is_empty() || name.is_empty() || name.starts_with('_') {
-            return Err(StoreError::InvalidOperation {
-                store: name,
-                operation: "load".into(),
-                reason: "invalid structured Store name or Type".into(),
-            }
-            .into());
-        }
-        txn.mark_literal_registration(&name)?;
-        Ok(Self {
-            transaction: txn.clone(),
-            name,
-            marker: PhantomData,
-        })
+        let store = Self::checked_handle(txn, name)?;
+        txn.mark_literal_registration(&store.name)?;
+        Ok(store)
     }
 
     fn name(&self) -> &str {
@@ -123,6 +112,22 @@ impl<T: StructuredType> Store for StructuredStore<T> {
 }
 
 impl<T: StructuredType> StructuredStore<T> {
+    fn checked_handle(txn: &Transaction, name: String) -> Result<Self> {
+        if T::TYPE_ID.is_empty() || name.is_empty() || name.starts_with('_') {
+            return Err(StoreError::InvalidOperation {
+                store: name,
+                operation: "load".into(),
+                reason: "invalid structured Store name or Type".into(),
+            }
+            .into());
+        }
+        Ok(Self {
+            transaction: txn.clone(),
+            name,
+            marker: PhantomData,
+        })
+    }
+
     fn redact(&self, operation: &str, error: crate::Error) -> crate::Error {
         self.transaction
             .structured_error(&self.name, operation, error)
@@ -133,7 +138,7 @@ impl<T: StructuredType> StructuredStore<T> {
         name: String,
         config: crate::crdt::Doc,
     ) -> Result<Self> {
-        let store = Self::load(txn, name).await?;
+        let store = Self::checked_handle(txn, name)?;
         let index = txn.get_index().await?;
         index.check_registration_alias(&store.name, true).await?;
         txn.stage_plain_declaration(&store.name, T::TYPE_ID, config)

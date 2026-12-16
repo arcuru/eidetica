@@ -904,9 +904,6 @@ impl<S: Store> Store for PasswordStore<S> {
     async fn load(txn: &Transaction, subtree_name: String) -> Result<Self> {
         // Try to load config from _index to determine state
         let index_store = txn.get_index().await?;
-        if Self::uses_structured_history() {
-            txn.mark_literal_registration(&subtree_name)?;
-        }
         let info = index_store
             .entry(&subtree_name, Self::uses_literal_registration())
             .await?;
@@ -923,14 +920,8 @@ impl<S: Store> Store for PasswordStore<S> {
 
         // Determine state based on config content
         // Empty Doc means uninitialized, non-empty means locked
-        if info.config.is_empty() {
-            Ok(Self {
-                name: subtree_name,
-                transaction: txn.clone(),
-                config: None,
-                cached_password: None,
-                _phantom: PhantomData,
-            })
+        let config = if info.config.is_empty() {
+            None
         } else {
             // Parse the config from the Doc
             let config: PasswordStoreConfig =
@@ -961,14 +952,20 @@ impl<S: Store> Store for PasswordStore<S> {
                 .into());
             }
 
-            Ok(Self {
-                name: subtree_name,
-                transaction: txn.clone(),
-                config: Some(config),
-                cached_password: None,
-                _phantom: PhantomData,
-            })
+            Some(config)
+        };
+
+        // A failed probe must not change how clones interpret the registry row.
+        if Self::uses_structured_history() {
+            txn.mark_literal_registration(&subtree_name)?;
         }
+        Ok(Self {
+            name: subtree_name,
+            transaction: txn.clone(),
+            config,
+            cached_password: None,
+            _phantom: PhantomData,
+        })
     }
 
     async fn register(txn: &Transaction, subtree_name: String) -> Result<Self> {
@@ -980,7 +977,6 @@ impl<S: Store> Store for PasswordStore<S> {
                 operation: "register".to_string(),
                 reason: "invalid protected Type".to_string(),
             })?;
-            txn.mark_literal_registration(&subtree_name)?;
         }
         if Self::uses_literal_registration() {
             index_store

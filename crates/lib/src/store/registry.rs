@@ -355,15 +355,24 @@ impl Registry {
         type_id: &str,
         config: Doc,
     ) -> Result<()> {
-        self.patch_literal(name, Self::declaration_row(type_id, config), None)
+        self.inner
+            .transaction()
+            .stage_registry_patch(
+                self.inner.name(),
+                Self::literal_declaration(name, type_id, config),
+                None,
+                Some(name),
+            )
             .await
     }
 
-    pub(crate) fn declaration_row(type_id: &str, config: Doc) -> Doc {
+    pub(crate) fn literal_declaration(name: &str, type_id: &str, config: Doc) -> Doc {
         let mut row = Doc::new();
         row.set("type", doc::Value::Text(type_id.to_string()));
         row.set("config", doc::Value::Doc(config));
-        row
+        let mut patch = Doc::new();
+        patch.set_literal(name, doc::Value::Doc(row));
+        patch
     }
 
     async fn patch_literal(
@@ -376,7 +385,7 @@ impl Registry {
         patch.set_literal(name, doc::Value::Doc(row));
         self.inner
             .transaction()
-            .stage_registry_patch(self.inner.name(), patch, writer.map(|id| (name, id)))
+            .stage_registry_patch(self.inner.name(), patch, writer.map(|id| (name, id)), None)
             .await
     }
 
@@ -504,7 +513,7 @@ impl Registry {
 
         self.inner
             .transaction()
-            .stage_registry_patch(self.inner.name(), patch, None)
+            .stage_registry_patch(self.inner.name(), patch, None, None)
             .await
     }
 }

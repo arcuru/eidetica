@@ -566,15 +566,22 @@ impl Transaction {
             }
             .into());
         }
-        let mut patch = Doc::new();
-        patch.set_literal(
-            store,
-            crate::crdt::doc::Value::Doc(Registry::declaration_row(type_id, config)),
-        );
-        Self::merge_registry_patch(builder, INDEX, patch)
+        self.merge_registry_patch(
+            builder,
+            INDEX,
+            Registry::literal_declaration(store, type_id, config),
+            Some(store),
+        )
     }
 
-    fn merge_registry_patch(builder: &mut EntryBuilder, index: &str, patch: Doc) -> Result<()> {
+    /// The caller holds the builder lock, so freeze sees the patch and mark together.
+    fn merge_registry_patch(
+        &self,
+        builder: &mut EntryBuilder,
+        index: &str,
+        patch: Doc,
+        literal_registration: Option<&str>,
+    ) -> Result<()> {
         let rows = builder
             .data(index)
             .ok()
@@ -582,6 +589,12 @@ impl Transaction {
             .transpose()?
             .unwrap_or_default();
         builder.set_subtree_data_mut(index.to_string(), rows.merge(&patch)?.encode()?);
+        if let Some(name) = literal_registration {
+            self.literal_registrations
+                .lock()
+                .unwrap()
+                .insert(name.into());
+        }
         Ok(())
     }
 
@@ -590,13 +603,14 @@ impl Transaction {
         index: &str,
         patch: Doc,
         writer: Option<(&str, &'static str)>,
+        literal_registration: Option<&str>,
     ) -> Result<()> {
         self.init_subtree_parents(index).await?;
         let mut guard = self.entry_builder.lock().unwrap();
         let builder = guard
             .as_mut()
             .ok_or(TransactionError::TransactionAlreadyCommitted)?;
-        Self::merge_registry_patch(builder, index, patch)?;
+        self.merge_registry_patch(builder, index, patch, literal_registration)?;
         // Publish the edit and its writer under the same lock as freeze_staging.
         if let Some((store, type_id)) = writer {
             self.structured_config_writers
