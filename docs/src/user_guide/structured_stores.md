@@ -54,11 +54,12 @@ If concurrent declarations disagree, or a removal races a declaration, there is 
 A new contribution there needs an explicit declaration in the same Entry or an earlier one that descends from the conflict. That choice does not repair a contribution already made at the conflict.
 Ordinary open checks the verified history before creating a registration. A removal requires an explicit declaration. `Registry::set_subtree_settings` refuses conflicting rows and writes only settings, so an offline settings change does not redeclare an older Type.
 
-## Delegating writes to DocStore
+## Writes through other Store handles
 
 `DocStore::load` still allows raw reads. Its writes require an unregistered Doc or a DocStore declaration at commit, even if no structured handle was opened.
 If your Store uses DocStore internally, implement `DocStoreDelegate` and use `DocStore::load_for::<Self>(txn, name)` instead. Explicitly accept only the Type IDs for which Doc edits are valid; read compatibility alone is insufficient.
-Commit checks every writer of a patch, not just the last handle. It resolves the declaration from verified main history for each changed Doc, including legacy dotted paths and unlocked password metadata. This adds a history walk per changed Doc, not per key. System subtrees have no Store registration.
+`Table::load` and `YDoc::load` also allow raw reads. Their writes require either no registration or the corresponding native Type, even when another Store in the transaction uses structured data.
+Commit checks every writer of a patch, not just the last handle. It resolves the declaration from verified main history for each changed Store, including legacy dotted paths and unlocked password metadata. This adds a history walk per changed Store at commit, not per key. Table lookups are unchanged. System subtrees have no Store registration.
 
 ## Inspecting and reading
 
