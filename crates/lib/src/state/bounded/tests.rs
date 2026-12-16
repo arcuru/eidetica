@@ -63,7 +63,7 @@ async fn compare(reader: &StateReader<'_>, db: &Database, allowed: bool) -> Resu
     Ok(())
 }
 
-async fn compare_doc_error(
+pub(super) async fn compare_doc_error(
     reader: &StateReader<'_>,
     context: &ReadContext,
     store: &str,
@@ -528,6 +528,28 @@ async fn bounded_doc_read_distinguishes_empty_and_missing_only_after_authorizati
     for (context, store) in [(&cut, "empty"), (&cut, "missing"), (&invalid, "empty")] {
         compare_doc_error(&outsider, context, store, StateError::Denied).await;
     }
+    // Settings fits, but proving an unrelated cut requires another Entry.
+    let unknown = ReadContext::at(
+        db.root_id().clone(),
+        Snapshot::from([ID::from_dagcbor_bytes(b"unknown cut")]),
+        ReadScope::Verified,
+    );
+    let tight = CaptureLimits {
+        max_entries: 1,
+        ..limits()
+    };
+    for context in [&cut, &unknown] {
+        let result = outsider.read_doc_bounded(context, SETTINGS, tight).await;
+        assert!(
+            matches!(result, Err(Error::State(StateError::Denied))),
+            "{result:?}"
+        );
+    }
+    let result = reader.read_doc_bounded(&unknown, SETTINGS, tight).await;
+    assert!(
+        matches!(result, Err(Error::State(StateError::Limit))),
+        "{result:?}"
+    );
     Ok(())
 }
 
@@ -543,6 +565,7 @@ async fn bounded_doc_read_caps_and_admission() -> Result<()> {
         Ok(())
     })
     .await?;
+    let before_payload = reader.capture(db.root_id(), ReadScope::Verified).await?;
     // Put the large delta in its own entry so the Index can fit the byte cap.
     db.with_transaction(|tx| async move {
         tx.get_store::<DocStore>("payload")
@@ -610,6 +633,21 @@ async fn bounded_doc_read_caps_and_admission() -> Result<()> {
             "{name}: {result:?}"
         );
     }
+    // Reaching this previous cut crosses the latest Entry's main parent edge.
+    let result = reader
+        .read_doc_bounded(
+            &before_payload,
+            SETTINGS,
+            CaptureLimits {
+                max_edges: 0,
+                ..limits()
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::State(StateError::Limit))),
+        "edges: {result:?}"
+    );
 
     let root = db.root_id().clone();
     let admit = move |database: &ID, operation: StateOperation<'_>| {
