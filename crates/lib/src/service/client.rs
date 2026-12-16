@@ -1129,10 +1129,10 @@ impl RemoteConnection {
         }
     }
 
-    /// Fetch ordered, verified, opaque store entries reachable from `tips`.
-    ///
-    /// Universal primitive — works for encrypted stores (client decrypts
-    /// locally) as well as unencrypted ones.
+    /// Fetch opaque Entries in replay order from explicit Store tips.
+    /// Derive `tips` with `store_snapshot_at` from the selected main snapshot.
+    /// The legacy `scope` field does not validate or filter the replay.
+    /// See [`Database::get_store_entries`](crate::Database::get_store_entries).
     pub async fn get_store_entries(
         &self,
         root_id: ID,

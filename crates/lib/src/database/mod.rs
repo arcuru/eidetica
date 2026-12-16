@@ -1235,22 +1235,19 @@ impl Database {
         Ok(serde_json::to_value(&state)?)
     }
 
-    /// Ordered (by subtree height), verifiable, opaque store entries
-    /// reachable from `tips` within `scope`.
+    /// Replay opaque Entries from explicit Store tips in ascending Store
+    /// height, breaking ties by ID. Follows Store parents, not main parents.
     ///
-    /// This is the **universal** primitive — works for encrypted and
-    /// unencrypted stores alike because it returns raw [`Entry`] records
-    /// with opaque [`RawData`](crate::entry::RawData); no deserialization
-    /// or merge runs server-side. The per-subtree-height ordering
-    /// (ascending, then by ID for tiebreaking) is exactly the canonical
-    /// CRDT replay order produced by
-    /// [`sort_entries_by_subtree_height`](crate::backend::database::in_memory::cache::sort_entries_by_subtree_height).
+    /// Locally and over the legacy service, `scope` neither selects tips nor
+    /// filters or verifies Entries. For a Verified read, use Store tips derived
+    /// from the Verified frontier, for example a `Some` snapshot from
+    /// [`Self::try_verified_store_snapshot`]. [`Self::snapshot`] returns main
+    /// tips instead. Passing `Verified` cannot upgrade an unverified selection.
     ///
-    /// When `scope` is [`ReadScope::Verified`] and `tips` are the
-    /// Verified-frontier tips from [`snapshot`](Self::snapshot),
-    /// every returned entry is guaranteed `Verified` (the frontier is
-    /// ancestor-closed). For [`ReadScope::AllowUnverified`], entries
-    /// reachable from unverified tips are included.
+    /// Known tips outside this tree or Store contribute nothing. A missing
+    /// tip or reached parent gives `BackendError::EntryNotFound`, never a
+    /// partial replay. A named Store parent outside this tree or Store is
+    /// an error even though the same ID would be ignored as a tip.
     #[cfg(all(unix, feature = "service"))]
     pub async fn get_store_entries(
         &self,

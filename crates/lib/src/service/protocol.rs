@@ -184,9 +184,9 @@ pub enum DatabaseOp {
     /// Server-materialized Doc projection of a supported plaintext Store,
     /// against the server's own Verified frontier. Gate Read; subject to refusal.
     GetStoreState { store: String },
-    /// Ordered (by subtree height), verified, opaque store entries reachable
-    /// from `tips` in `scope` — the universal primitive, incl. encrypted
-    /// stores (client decrypts+merges locally). Gate Read.
+    /// Replay opaque Entries from explicit Store tips in Store height order.
+    /// Unlike `GetSnapshot`, this legacy operation does not use `scope` to
+    /// select a frontier or check verification status. Gate Read.
     GetStoreEntries {
         store: String,
         tips: Vec<ID>,

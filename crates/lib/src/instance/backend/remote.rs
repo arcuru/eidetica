@@ -301,6 +301,8 @@ impl Backend for RemoteBackend {
     }
 
     async fn store_at(&self, tree: &ID, store: &str, snapshot: &Snapshot) -> Result<Vec<Entry>> {
+        // The Store snapshot already fixes the boundary. Verified fills the
+        // legacy wire field even when selection allowed unverified Entries.
         self.conn
             .get_store_entries(
                 tree.clone(),
