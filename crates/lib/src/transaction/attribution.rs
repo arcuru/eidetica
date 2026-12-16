@@ -204,6 +204,8 @@ fn unresolved(store: &str, reason: &str) -> Error {
 }
 
 async fn checked_entry(tx: &Transaction, store: &str, id: &ID) -> Result<Entry> {
+    #[cfg(any(test, feature = "testing"))]
+    crate::testing::record_attribution_entry_load();
     let entry = tx.db.ops().get(id).await?;
     if entry.id_ref() != id || !entry.in_tree(tx.db.root_id()) {
         return Err(unavailable(store, "wrong source Entry"));

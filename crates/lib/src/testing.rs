@@ -82,6 +82,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::{cell::Cell, future::Future};
 
 use async_trait::async_trait;
 
@@ -101,6 +102,25 @@ use crate::{
         transports::{SyncTransport, TransportBuilder, http::HttpTransport},
     },
 };
+
+tokio::task_local! {
+    static ATTRIBUTION_ENTRY_LOADS: Cell<usize>;
+}
+
+/// Run an operation and count the attribution history Entry loads it issues
+/// on this task, including requests made by a service client.
+pub async fn count_attribution_entry_loads<T>(operation: impl Future<Output = T>) -> (T, usize) {
+    ATTRIBUTION_ENTRY_LOADS
+        .scope(Cell::new(0), async {
+            let result = operation.await;
+            (result, ATTRIBUTION_ENTRY_LOADS.with(Cell::get))
+        })
+        .await
+}
+
+pub(crate) fn record_attribution_entry_load() {
+    let _ = ATTRIBUTION_ENTRY_LOADS.try_with(|count| count.set(count.get() + 1));
+}
 
 /// Display name given to every peer's signing key. Exposed per peer via
 /// [`Peer::key_name`] so a test can name it in a bootstrap request.
