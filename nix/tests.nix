@@ -255,8 +255,8 @@ in {
       name = "eidetica-mdns-sync";
 
       nodes.machine = _: {
-        # The workspace debug archive expands to about 5 GiB; use disk, not /tmp's tmpfs.
-        virtualisation.diskSize = 8192;
+        # The expanded workspace debug archive needs about 8 GiB, plus guest overhead.
+        virtualisation.diskSize = 12288;
         networking = {
           dhcpcd.enable = false;
           nameservers = ["127.0.0.1"];
@@ -279,9 +279,11 @@ in {
           timeout=300,
         )
         # Archive extraction is setup, not part of the sync behavior deadline.
+        machine.log(machine.succeed("df -B1 /var/lib/nextest"))
         machine.succeed(
           "tar --use-compress-program=${pkgs.zstd}/bin/zstd "
-          "-xf ${testPkgs.archive}/archive.tar.zst -C /var/lib/nextest",
+          "-xf ${testPkgs.archive}/archive.tar.zst -C /var/lib/nextest "
+          '|| { status=$?; df -B1 /var/lib/nextest >&2; exit "$status"; }',
           timeout=300,
         )
         result = machine.succeed(

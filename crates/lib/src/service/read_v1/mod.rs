@@ -14,6 +14,7 @@
 mod access_requests;
 mod client;
 mod drain;
+mod enrollment;
 mod local_admin;
 mod server;
 mod ticket_join;
@@ -83,7 +84,9 @@ pub enum ReadError {
     Limit,
     #[error("invalid service read data: {0}")]
     InvalidData(&'static str),
-    #[error("read did not reach clean completion")]
+    #[error("local login name already exists")]
+    LoginNameAlreadyExists,
+    #[error("operation did not reach clean completion")]
     Incomplete,
     #[error("cannot connect to the local read service: {0}")]
     Connect(#[from] tonic::transport::Error),

@@ -18,6 +18,36 @@ service LocalAdmin {
   rpc ListLocalAccounts(stream ListLocalAccountsInput) returns (stream ListLocalAccountsFrame);
 }
 
+// Separate service so the listing frame cap stays unchanged.
+service Enrollment {
+  rpc RegisterLocalAccount(stream EnrollmentInput) returns (stream EnrollmentFrame);
+}
+message EnrollmentClaim {
+  uint32 revision = 1;
+  bytes producer = 2;
+  string admin = 3;
+  string account = 4;
+  string installation = 5;
+  string username = 6;
+  bytes bundle = 7; // Native CredentialBundle JSON, sealed by the client.
+}
+message EnrollmentProof {
+  bytes admin = 1;
+  bytes installation = 2;
+}
+message EnrollmentInput {
+  oneof frame {
+    EnrollmentClaim claim = 1;
+    EnrollmentProof proof = 2;
+  }
+}
+message EnrollmentFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    string login_id = 2;
+  }
+}
+
 // Local target administration. Neither State nor installation administration.
 service AccessRequests {
   // Client: request, signature, half-close. Server: challenge, complete, OK.
@@ -50,6 +80,7 @@ message Capabilities {
   bool decide_access_requests = 10;
   bool create_ticket = 11;
   bool join_ticket = 12;
+  bool register_local_account = 13;
 }
 
 message JoinTicketClaim {

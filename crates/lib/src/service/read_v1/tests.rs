@@ -76,6 +76,7 @@ impl reads_server::Reads for Script {
             producer: PRODUCER.to_vec(),
             instance_metadata: matches!(self, Self::Metadata(_)),
             list_local_accounts: false,
+            register_local_account: false,
             list_pending_access_requests: false,
             decide_access_requests: false,
             create_ticket: false,

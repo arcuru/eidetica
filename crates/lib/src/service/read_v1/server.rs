@@ -18,6 +18,7 @@ use super::{
     ReadError,
     access_requests::{AccessRequests, INPUT_BYTES, OUTPUT_BYTES},
     drain::DrainIo,
+    enrollment::{self, Enrollment},
     local_admin::{LocalAdmin, REQUEST_BYTES, RESULT_BYTES},
     ticket_join::{self, TicketJoins},
     ticket_locator::{self, TicketLocators},
@@ -54,6 +55,7 @@ impl ReadServer {
                 admission: None,
                 metadata_calls: None,
                 list_local_accounts: false,
+                register_local_account: false,
                 list_pending_access_requests: false,
                 decide_access_requests: false,
                 create_ticket: false,
@@ -79,6 +81,13 @@ impl ReadServer {
     /// Disabled by default; does not enable credentials or change State access.
     pub fn with_list_local_accounts(mut self) -> Self {
         self.service.list_local_accounts = true;
+        self
+    }
+
+    /// Allow write-only enrollment of client-wrapped credentials by `_users`
+    /// Admin(0). Disabled by default, independently of login name listing.
+    pub fn with_register_local_account(mut self) -> Self {
+        self.service.register_local_account = true;
         self
     }
 
@@ -133,6 +142,11 @@ impl ReadServer {
             self.service.producer,
             self.service.list_local_accounts,
         );
+        let enrollment = Enrollment::new(
+            self.service.instance.clone(),
+            self.service.producer,
+            self.service.register_local_account,
+        );
         let access = AccessRequests::new(
             self.service.instance.clone(),
             self.service.producer,
@@ -166,6 +180,11 @@ impl ReadServer {
                 local_admin_server::LocalAdminServer::new(admin)
                     .max_decoding_message_size(REQUEST_BYTES)
                     .max_encoding_message_size(RESULT_BYTES),
+            )
+            .add_service(
+                enrollment_server::EnrollmentServer::new(enrollment)
+                    .max_decoding_message_size(enrollment::INPUT_BYTES)
+                    .max_encoding_message_size(enrollment::OUTPUT_BYTES),
             )
             .add_service(
                 access_requests_server::AccessRequestsServer::new(access)
@@ -215,6 +234,7 @@ struct ReadService {
     admission: Option<Arc<StateAdmission>>,
     metadata_calls: Option<Semaphore>,
     list_local_accounts: bool,
+    register_local_account: bool,
     list_pending_access_requests: bool,
     decide_access_requests: bool,
     create_ticket: bool,
@@ -234,6 +254,7 @@ impl reads_server::Reads for ReadService {
             producer: self.producer.to_vec(),
             instance_metadata: self.metadata_calls.is_some(),
             list_local_accounts: self.list_local_accounts,
+            register_local_account: self.register_local_account,
             list_pending_access_requests: self.list_pending_access_requests,
             decide_access_requests: self.decide_access_requests,
             create_ticket: self.create_ticket,
