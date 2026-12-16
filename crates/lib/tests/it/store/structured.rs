@@ -629,6 +629,13 @@ async fn test_structured_removal_replacement_and_malformed_rows_do_not_resurrect
                 assert!(write::<B>(&db, "subject", &join, "x").await.is_err());
                 assert_unresolved(S::<B>::open(&tx, "subject").await.err().unwrap(), reason);
                 assert_unresolved(tx.get_store::<S<B>>("subject").await.err().unwrap(), reason);
+                // Choosing a different handle cannot implicitly settle the conflict.
+                assert!(tx.get_store::<DocStore>("subject").await.is_err());
+                assert!(
+                    tx.get_store::<PasswordStore<DocStore>>("subject")
+                        .await
+                        .is_err()
+                );
                 // Refusal must leave no staged `_index` registration behind.
                 let untouched = tx.commit().await.unwrap();
                 assert!(
@@ -1946,6 +1953,10 @@ async fn test_structured_wrapped_declarations_across_padding_boundary() {
     }
     let tx = tx_at(&db, &[&forks[0], &forks[1]]).await;
     let b = unlocked::<Pb>(&tx).await;
+    // An unrelated patch after the fork inherits both protected origins.
+    let mut patch = Doc::new();
+    patch.set("note", "outer-only");
+    b.set_config(patch).await.unwrap();
     b.inner().await.unwrap().apply(Lww::Set(21)).await.unwrap();
     let joined = tx.commit().await.unwrap();
     let tx = tx_at(&db, &[&joined]).await;
@@ -3466,4 +3477,91 @@ async fn test_structured_refuses_ydoc_update_without_a_matching_handle() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_native_creation_requires_absent_history() {
+    use eidetica::Registered;
+    type Wrapped = PasswordStore<DocStore>;
+    let (fixture, db) = setup_tree().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("one").await.unwrap();
+    let wrapped = tx.get_store::<Wrapped>("two").await.unwrap();
+    assert!(!wrapped.is_initialized());
+    let origin = tx.commit().await.unwrap();
+    let parent = db.get_entry(&origin).await.unwrap();
+    let delta = Doc::decode(parent.data("_index").unwrap()).unwrap();
+    let mut deleted = Doc::new();
+    for (name, expected) in [("one", DocStore::type_id()), ("two", Wrapped::type_id())] {
+        let row = delta.get_literal(name).unwrap().as_doc().unwrap();
+        assert_eq!(row.get("type").unwrap().as_text(), Some(expected));
+        deleted.set_literal(name, Value::Deleted);
+    }
+    let gone = signed_entry(&fixture, &db, &[&parent], &[], None, Some(&deleted));
+    let gone = receive(&fixture, &db, gone).await;
+    let tx = tx_at(&db, &[&gone]).await;
+    assert!(tx.get_store::<DocStore>("one").await.is_err());
+    assert!(tx.get_store::<Wrapped>("two").await.is_err());
+    let id = tx.commit().await.unwrap();
+    assert!(db.get_entry(&id).await.unwrap().data("_index").is_err());
+}
+
+#[tokio::test]
+async fn test_outer_patch_is_not_an_inner_declaration() {
+    let (_fixture, db) = setup_tree().await;
+    let tx = db.new_transaction().await.unwrap();
+    let mut wrapper = tx.get_store::<E<Pa>>("secret").await.unwrap();
+    wrapper
+        .initialize("test-password", Doc::new())
+        .await
+        .unwrap();
+    let origin = tx.commit().await.unwrap();
+    let tx = tx_at(&db, &[&origin]).await;
+    let wrapper = unlocked::<Pa>(&tx).await;
+    let mut patch = Doc::new();
+    patch.set("note", "outer-only");
+    wrapper.set_config(patch).await.unwrap();
+    wrapper
+        .inner()
+        .await
+        .unwrap()
+        .apply(Lww::Set(3))
+        .await
+        .unwrap();
+    let id = tx.commit().await.unwrap();
+    let tx = tx_at(&db, &[&id]).await;
+    let wrapper = unlocked::<Pa>(&tx).await;
+    let config = wrapper.get_config().await.unwrap();
+    let actual = eidetica::store::PasswordStoreConfig::try_from(&config).unwrap();
+    assert_eq!(
+        actual.wrapped_config,
+        public_config(&db, &origin).await.wrapped_config
+    );
+    let found = wrapper.inspect_contribution(&id).await.unwrap().unwrap();
+    assert_eq!(found.type_id, Pa::TYPE_ID);
+    assert_eq!(found.declared_by, vec![origin]);
+}
+
+#[tokio::test]
+async fn test_refused_late_open_leaves_handle_locked() {
+    let (_fixture, db) = setup_tree().await;
+    let tx = db.new_transaction().await.unwrap();
+    let mut wrapper = tx.get_store::<E<Pa>>("secret").await.unwrap();
+    wrapper
+        .initialize("test-password", Doc::new())
+        .await
+        .unwrap();
+    let origin = tx.commit().await.unwrap();
+    let tx = tx_at(&db, &[&origin]).await;
+    let mut locked = tx.get_store::<E<Pa>>("secret").await.unwrap();
+    assert!(!locked.is_open());
+    let id = tx.commit().await.unwrap();
+    assert!(locked.open("test-password").is_err());
+    assert!(!locked.is_open());
+    assert!(locked.inner().await.is_err());
+    let entry = db.get_entry(&id).await.unwrap();
+    assert!(entry.data("_index").is_err());
+    assert!(entry.data("secret").is_err());
+    let tx = tx_at(&db, &[&id]).await;
+    assert!(unlocked::<Pa>(&tx).await.inner().await.is_ok());
 }

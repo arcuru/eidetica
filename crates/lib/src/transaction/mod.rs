@@ -1134,6 +1134,12 @@ impl Transaction {
                 index_store
                     .check_registration_alias(&subtree_name, T::uses_literal_registration())
                     .await?;
+                // Native reads keep their ordinary lookup path, but a displayed
+                // tombstone must never turn an implicit open into a declaration.
+                if !T::uses_structured_history() {
+                    Box::pin(self.check_creation(&subtree_name, T::uses_literal_registration()))
+                        .await?;
+                }
                 T::register(self, subtree_name).await
             }
             Err(error) => Err(error),
