@@ -1474,7 +1474,9 @@ impl Transaction {
     }
 
     async fn commit_inner(self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
-        let entry = self.build_entry().await?;
+        // Keep the nested signing and validation future off the stack of
+        // callers that already hold a full account or membership operation.
+        let entry = Box::pin(self.build_entry()).await?;
         let instance = self.db.instance()?;
         let id = entry.id();
         let status = VerificationStatus::Verified;
