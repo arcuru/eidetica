@@ -80,6 +80,14 @@ The proof signs `eidetica.service.v1/AccessRequests/Decide` plus NUL, the four-b
 
 Decision calls have their own four slots across connections, share the 4 KiB input and 64 KiB output frame caps, and allow three seconds each for proof and native work. The SDK bounds the whole call to seven seconds. Timeout or cancellation does not guarantee that bookkeeping was not committed. No login, credential, peer, or general write surface is enabled.
 
+### Opt-in service v1 ticket locator
+
+`ReadServer::with_create_ticket` enables `TicketLocators/CreateTicket` on that Unix socket only. It is off by default, independently of State, access request handling, and local login. `ReadClient::create_ticket` proves a caller-held key and requires current Read on a known database root. An absent root is denied, not treated as a create request. Sync must already be enabled. The locator contains only the root and the native running transport address hints. It does not join, grant access, change sharing, or enroll a peer. `Database::ticket` still checks the handle owner's sharing preference; the low-level locator does not.
+
+The proof signs `eidetica.service.v1/TicketLocators/CreateTicket` plus NUL, the four-byte big-endian revision, the 16-byte producer, a fresh 32-byte nonce, the four-byte big-endian public-key text length, canonical public-key text, and canonical root ID text. The client half-closes after proof and requires one Complete frame for the requested root and clean OK trailers. It does not retry or fall back.
+
+The listener admits four concurrent locator calls across connections, caps each input frame at 4 KiB, and allows three seconds each for proof and native work. A locator over 64 hints or 64 KiB encoded is rejected, not truncated. The native handler collects installed transport hints before these output checks. The SDK bounds the whole call to seven seconds.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.

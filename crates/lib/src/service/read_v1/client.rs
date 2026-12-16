@@ -17,7 +17,7 @@ use crate::{
     backend::InstanceMetadata,
     database::DatabaseKey,
     state::{ReadContext, ReadScope},
-    sync::BootstrapRequest,
+    sync::{BootstrapRequest, DatabaseTicket},
 };
 
 use super::{
@@ -38,11 +38,13 @@ pub struct ReadClient {
     rpc: ReadsClient<Channel>,
     admin: wire::local_admin_client::LocalAdminClient<Channel>,
     access: wire::access_requests_client::AccessRequestsClient<Channel>,
+    locators: wire::ticket_locators_client::TicketLocatorsClient<Channel>,
     producer: [u8; 16],
     instance_metadata: bool,
     list_local_accounts: bool,
     list_pending_access_requests: bool,
     decide_access_requests: bool,
+    create_ticket: bool,
 }
 
 impl ReadClient {
@@ -68,6 +70,7 @@ impl ReadClient {
             .await?;
         let admin = super::local_admin::client(channel.clone());
         let access = super::access_requests::client(channel.clone());
+        let locators = super::ticket_locator::client(channel.clone());
         let mut rpc = ReadsClient::new(channel)
             .max_decoding_message_size(wire::MESSAGE_BYTES)
             .max_encoding_message_size(wire::MESSAGE_BYTES);
@@ -90,12 +93,29 @@ impl ReadClient {
             rpc,
             admin,
             access,
+            locators,
             producer,
             instance_metadata: capabilities.instance_metadata,
             list_local_accounts: capabilities.list_local_accounts,
             list_pending_access_requests: capabilities.list_pending_access_requests,
             decide_access_requests: capabilities.decide_access_requests,
+            create_ticket: capabilities.create_ticket,
         })
+    }
+
+    /// Get a point-in-time locator for a known database root with a caller-held
+    /// key that currently has Read. Requires daemon-side Sync. No login, grant,
+    /// sharing change, peer enrollment, or legacy fallback.
+    /// Unlike [`crate::Database::ticket`], this is not an owner-sharing check.
+    pub async fn create_ticket(
+        &self,
+        target: &ID,
+        key: &PrivateKey,
+    ) -> Result<DatabaseTicket, ReadError> {
+        if !self.create_ticket {
+            return Err(ReadError::Unsupported);
+        }
+        super::ticket_locator::create(self.locators.clone(), self.producer, target, key).await
     }
 
     /// List installation-local login names using a caller-held `_users` Admin key.

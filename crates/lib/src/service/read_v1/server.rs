@@ -18,6 +18,7 @@ use super::{
     ReadError,
     access_requests::{AccessRequests, INPUT_BYTES, OUTPUT_BYTES},
     local_admin::{LocalAdmin, REQUEST_BYTES, RESULT_BYTES},
+    ticket_locator::{self, TicketLocators},
     wire::*,
 };
 
@@ -52,6 +53,7 @@ impl ReadServer {
                 list_local_accounts: false,
                 list_pending_access_requests: false,
                 decide_access_requests: false,
+                create_ticket: false,
             },
         })
     }
@@ -90,6 +92,13 @@ impl ReadServer {
         self
     }
 
+    /// Let proven current readers create a locator for a known database root.
+    /// Disabled by default; does not start Sync, enable sharing or grant access.
+    pub fn with_create_ticket(mut self) -> Self {
+        self.service.create_ticket = true;
+        self
+    }
+
     /// Serve until the shutdown watch changes or is dropped.
     pub async fn run(
         self,
@@ -111,6 +120,11 @@ impl ReadServer {
             self.service.list_pending_access_requests,
             self.service.decide_access_requests,
         );
+        let locators = TicketLocators::new(
+            self.service.instance.clone(),
+            self.service.producer,
+            self.service.create_ticket,
+        );
         Server::builder()
             .max_concurrent_streams(16)
             .max_connection_age(Duration::from_secs(300))
@@ -130,6 +144,11 @@ impl ReadServer {
                     .max_decoding_message_size(INPUT_BYTES)
                     .max_encoding_message_size(OUTPUT_BYTES),
             )
+            .add_service(
+                ticket_locators_server::TicketLocatorsServer::new(locators)
+                    .max_decoding_message_size(ticket_locator::INPUT_BYTES)
+                    .max_encoding_message_size(ticket_locator::OUTPUT_BYTES),
+            )
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown.changed().await;
             })
@@ -148,6 +167,7 @@ struct ReadService {
     list_local_accounts: bool,
     list_pending_access_requests: bool,
     decide_access_requests: bool,
+    create_ticket: bool,
 }
 
 #[tonic::async_trait]
@@ -165,6 +185,7 @@ impl reads_server::Reads for ReadService {
             list_local_accounts: self.list_local_accounts,
             list_pending_access_requests: self.list_pending_access_requests,
             decide_access_requests: self.decide_access_requests,
+            create_ticket: self.create_ticket,
         }))
     }
 
