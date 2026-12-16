@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    AccessDecisionError, ReadError, Source,
+    AccessDecisionError, JoinTicketError, JoinTicketOptions, ReadError, Source,
     wire::{
         self, Challenge, End, Outcome, Plan, ReadFrame, ReadInput, read_frame, read_input,
         reads_client::ReadsClient,
@@ -39,12 +39,14 @@ pub struct ReadClient {
     admin: wire::local_admin_client::LocalAdminClient<Channel>,
     access: wire::access_requests_client::AccessRequestsClient<Channel>,
     locators: wire::ticket_locators_client::TicketLocatorsClient<Channel>,
+    joins: wire::ticket_joins_client::TicketJoinsClient<Channel>,
     producer: [u8; 16],
     instance_metadata: bool,
     list_local_accounts: bool,
     list_pending_access_requests: bool,
     decide_access_requests: bool,
     create_ticket: bool,
+    join_ticket: bool,
 }
 
 impl ReadClient {
@@ -71,6 +73,7 @@ impl ReadClient {
         let admin = super::local_admin::client(channel.clone());
         let access = super::access_requests::client(channel.clone());
         let locators = super::ticket_locator::client(channel.clone());
+        let joins = super::ticket_join::client(channel.clone());
         let mut rpc = ReadsClient::new(channel)
             .max_decoding_message_size(wire::MESSAGE_BYTES)
             .max_encoding_message_size(wire::MESSAGE_BYTES);
@@ -94,13 +97,30 @@ impl ReadClient {
             admin,
             access,
             locators,
+            joins,
             producer,
             instance_metadata: capabilities.instance_metadata,
             list_local_accounts: capabilities.list_local_accounts,
             list_pending_access_requests: capabilities.list_pending_access_requests,
             decide_access_requests: capabilities.decide_access_requests,
             create_ticket: capabilities.create_ticket,
+            join_ticket: capabilities.join_ticket,
         })
+    }
+
+    /// Join through the opted-in local daemon. The requesting key stays here.
+    /// Preparation can register peers before the final exchange; a lost result
+    /// after final proof submission is uncertain, not a reason to retry.
+    pub async fn join_ticket(
+        &self,
+        ticket: &DatabaseTicket,
+        key: &PrivateKey,
+        options: JoinTicketOptions<'_>,
+    ) -> Result<(), JoinTicketError> {
+        if !self.join_ticket {
+            return Err(JoinTicketError::Unsupported);
+        }
+        super::ticket_join::join(self.joins.clone(), self.producer, ticket, key, options).await
     }
 
     /// Get a point-in-time locator for a known database root with a caller-held

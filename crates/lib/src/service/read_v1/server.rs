@@ -18,6 +18,7 @@ use super::{
     ReadError,
     access_requests::{AccessRequests, INPUT_BYTES, OUTPUT_BYTES},
     local_admin::{LocalAdmin, REQUEST_BYTES, RESULT_BYTES},
+    ticket_join::{self, TicketJoins},
     ticket_locator::{self, TicketLocators},
     wire::*,
 };
@@ -54,6 +55,7 @@ impl ReadServer {
                 list_pending_access_requests: false,
                 decide_access_requests: false,
                 create_ticket: false,
+                join_ticket: false,
             },
         })
     }
@@ -99,6 +101,14 @@ impl ReadServer {
         self
     }
 
+    /// Enable ticket join only on a local listener whose clients are trusted
+    /// to direct daemon Sync handshakes. Disabled by default, independent of
+    /// locator, login and credentials; does not start Sync.
+    pub fn with_ticket_join(mut self) -> Self {
+        self.service.join_ticket = true;
+        self
+    }
+
     /// Serve until the shutdown watch changes or is dropped.
     pub async fn run(
         self,
@@ -125,6 +135,11 @@ impl ReadServer {
             self.service.producer,
             self.service.create_ticket,
         );
+        let joins = TicketJoins::new(
+            self.service.instance.clone(),
+            self.service.producer,
+            self.service.join_ticket,
+        );
         Server::builder()
             .max_concurrent_streams(16)
             .max_connection_age(Duration::from_secs(300))
@@ -149,6 +164,11 @@ impl ReadServer {
                     .max_decoding_message_size(ticket_locator::INPUT_BYTES)
                     .max_encoding_message_size(ticket_locator::OUTPUT_BYTES),
             )
+            .add_service(
+                ticket_joins_server::TicketJoinsServer::new(joins)
+                    .max_decoding_message_size(ticket_join::INPUT_BYTES)
+                    .max_encoding_message_size(ticket_join::OUTPUT_BYTES),
+            )
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown.changed().await;
             })
@@ -168,6 +188,7 @@ struct ReadService {
     list_pending_access_requests: bool,
     decide_access_requests: bool,
     create_ticket: bool,
+    join_ticket: bool,
 }
 
 #[tonic::async_trait]
@@ -186,6 +207,7 @@ impl reads_server::Reads for ReadService {
             list_pending_access_requests: self.list_pending_access_requests,
             decide_access_requests: self.decide_access_requests,
             create_ticket: self.create_ticket,
+            join_ticket: self.join_ticket,
         }))
     }
 
