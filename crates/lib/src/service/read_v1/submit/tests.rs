@@ -264,7 +264,7 @@ async fn test_v1_submit_bounds_input_refuses_saturation_and_releases_cancelled_s
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("submit.sock");
         let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
-        let service = SubmitService::new(instance, PRODUCER);
+        let service = SubmitService::new(instance.clone(), PRODUCER);
         let permits = service.active.clone();
         let (stop, shutdown) = oneshot::channel::<()>();
         let task = tokio::spawn(
@@ -365,6 +365,17 @@ async fn test_v1_submit_bounds_input_refuses_saturation_and_releases_cancelled_s
         push(&send, Input::Finish(SubmitFinish {})).await;
         drop(send);
         expect_rejected(body, SubmitOutcome::InvalidEntry).await;
+
+        // Both Entries are valid on a different daemon. Neither a child of
+        // an unknown root nor the root itself may seed storage here.
+        let (_other, remote, signer, child) = fixture().await;
+        let root = remote.root_id();
+        let genesis = remote.get_entry(root).await.unwrap();
+        for candidate in [&child, &genesis] {
+            let result = client.submit_signed_entry(&signer, root, candidate).await;
+            assert!(matches!(result, Err(CommitError::Denied)), "{result:?}");
+            assert!(instance.backend().get(candidate.id_ref()).await.unwrap_err().is_not_found());
+        }
 
         let mut stalled = Vec::new();
         for slot in 0..ACTIVE_SUBMITS {
