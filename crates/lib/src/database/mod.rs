@@ -546,6 +546,13 @@ impl Database {
         }
     }
 
+    pub(crate) fn with_writer_scope(self, writer_scope: Option<uuid::Uuid>) -> Self {
+        Self {
+            writer_scope,
+            ..self
+        }
+    }
+
     pub(crate) fn with_local_account(self, login_id: &str, account_id: &ID) -> Self {
         Self {
             local_account: Some((login_id.to_owned(), account_id.clone())),

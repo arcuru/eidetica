@@ -133,11 +133,12 @@ impl AccountSession {
         instance: Instance,
         key_manager: AccountKeyManager,
     ) -> Self {
+        let writer_scope = uuid::Uuid::new_v4();
         Self {
-            writer_scope: uuid::Uuid::new_v4(),
+            writer_scope,
             login_id,
             username: account_info.username.clone(),
-            account: Account::new(account_database),
+            account: Account::new(account_database.with_writer_scope(Some(writer_scope))),
             instance,
             key_manager,
             account_info: Some(account_info),
@@ -180,6 +181,8 @@ impl AccountSession {
         signer: super::AccountSigner,
         credentials: super::UnlockedCredentials,
     ) -> Result<Self> {
+        let writer_scope = uuid::Uuid::new_v4();
+        let signer = signer.with_writer_scope(writer_scope);
         let account = signer.open_account(instance).await?;
         let keys: std::collections::BTreeMap<_, _> = credentials
             .key_ids()
@@ -207,7 +210,7 @@ impl AccountSession {
         };
         let key_manager = AccountKeyManager::new(credentials, keys.into_values().collect())?;
         Ok(Self {
-            writer_scope: uuid::Uuid::new_v4(),
+            writer_scope,
             login_id: String::new(),
             username: String::new(),
             account,
@@ -249,8 +252,8 @@ impl AccountSession {
         Ok(())
     }
 
-    fn with_local_account(&self, mut database: Database) -> Database {
-        database.writer_scope = Some(self.writer_scope);
+    fn with_local_account(&self, database: Database) -> Database {
+        let database = database.with_writer_scope(Some(self.writer_scope));
         if self.caller_state.is_some() {
             database
         } else {
@@ -277,7 +280,8 @@ impl AccountSession {
             Some(identity) => DatabaseKey::with_identity(signer, identity),
             None => DatabaseKey::new(signer),
         };
-        Ok(super::AccountSigner::new(self.account.id().clone(), key))
+        Ok(super::AccountSigner::new(self.account.id().clone(), key)
+            .with_writer_scope(self.writer_scope))
     }
 
     // === Basic Session Methods ===

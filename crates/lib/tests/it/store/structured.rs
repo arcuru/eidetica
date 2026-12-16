@@ -3065,6 +3065,125 @@ async fn test_docstore_attribution_isolated_across_sessions() {
 }
 
 #[tokio::test]
+async fn test_docstore_attribution_isolated_on_account_database() {
+    use eidetica::account::{AccountSession, AccountSigner};
+
+    let (fixture, _) = setup_tree().await;
+    let instance = &fixture._client;
+    let login = instance.login_account("admin", "").await.unwrap();
+    let root = login.account().id();
+    let login_db = login.account().database();
+    let signer = AccountSigner::new(root.clone(), fixture.key.clone());
+    let first = AccountSession::from_signer(instance, signer.clone())
+        .await
+        .unwrap();
+    let second = AccountSession::from_signer(instance, signer.clone())
+        .await
+        .unwrap();
+    let first_db = first.account().database();
+    let second_db = second.account().database();
+    let key = signer.key_id();
+    let standalone = signer.open_account(instance).await.unwrap();
+
+    for value in 0..10 {
+        write_doc(login_db, "subject", value).await;
+    }
+    let ((), login_warm) = count_attribution_entry_loads(write_doc(login_db, "subject", 10)).await;
+    let ((), first_cold) = count_attribution_entry_loads(write_doc(first_db, "subject", 11)).await;
+    let ((), first_warm) = count_attribution_entry_loads(write_doc(first_db, "subject", 12)).await;
+    let ((), second_cold) =
+        count_attribution_entry_loads(write_doc(second_db, "subject", 13)).await;
+    let reopened = second
+        .acting_as(&key, None)
+        .unwrap()
+        .open_account(instance)
+        .await
+        .unwrap();
+    let ((), reopened_warm) =
+        count_attribution_entry_loads(write_doc(reopened.database(), "subject", 14)).await;
+    let ((), plain_cold) =
+        count_attribution_entry_loads(write_doc(standalone.database(), "subject", 15)).await;
+    let plain = if std::env::var("TEST_BACKEND").as_deref() == Ok("service") {
+        signer.open_database(instance, root).await.unwrap()
+    } else {
+        Database::open(instance, root)
+            .await
+            .unwrap()
+            .with_key(fixture.key.clone())
+    };
+    let ((), plain_warm) = count_attribution_entry_loads(write_doc(&plain, "subject", 16)).await;
+
+    assert_eq!(
+        plain
+            .get_store_viewer::<DocStore>("subject")
+            .await
+            .unwrap()
+            .get("value")
+            .await
+            .unwrap()
+            .as_int(),
+        Some(16)
+    );
+    assert!(
+        first_cold >= 11 && second_cold >= 13 && plain_cold >= 15,
+        "checkpoint crossed scopes: first={first_cold}, second={second_cold}, standalone={plain_cold}"
+    );
+    assert_warm_attribution_loads(&[
+        ("login", &[login_warm]),
+        ("first", &[first_warm]),
+        ("acting signer reopen", &[reopened_warm]),
+        ("standalone reopen", &[plain_warm]),
+    ]);
+}
+
+#[tokio::test]
+async fn test_docstore_attribution_isolated_on_identity_opens() {
+    use eidetica::{
+        account::AccountSigner,
+        auth::{Permission, types::PermissionBounds},
+    };
+
+    let (fixture, db) = setup_tree().await;
+    let instance = &fixture._client;
+    let mut user = instance.login_account("admin", "").await.unwrap();
+    let key = user.get_default_key().unwrap();
+    let identity = user.create_identity("writer", &key).await.unwrap();
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .add_delegated_tree(
+            identity
+                .as_delegation(PermissionBounds {
+                    max: Permission::Write(10),
+                    min: None,
+                })
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let identity_db = identity.open_database(db.root_id()).await.unwrap();
+    for value in 0..10 {
+        write_doc(&identity_db, "subject", value).await;
+    }
+    let reopened = identity.open_database(db.root_id()).await.unwrap();
+    let ((), warm) = count_attribution_entry_loads(write_doc(&reopened, "subject", 10)).await;
+    let standalone = AccountSigner::new(user.account().id().clone(), fixture.key.clone())
+        .with_identity(identity.delegation_key().await.unwrap())
+        .open_database(instance, db.root_id())
+        .await
+        .unwrap();
+    let ((), cold) = count_attribution_entry_loads(write_doc(&standalone, "subject", 11)).await;
+    assert!(
+        cold >= 11,
+        "standalone signer reused Identity checkpoint: {cold}"
+    );
+    assert_warm_attribution_loads(&[("Identity reopen", &[warm])]);
+}
+
+#[tokio::test]
 async fn test_docstore_attribution_refuses_changed_foreign_declaration() {
     let (_fixture, db) = setup_tree().await;
     for value in 0..3 {
