@@ -17,6 +17,8 @@ use crate::{
 pub struct AccountSigner {
     account_id: ID,
     key: DatabaseKey,
+    // Standalone signers use the non-session checkpoint partition.
+    writer_scope: Option<uuid::Uuid>,
 }
 
 impl AccountSigner {
@@ -32,7 +34,13 @@ impl AccountSigner {
         Self {
             account_id,
             key: DatabaseKey::with_identity(signer, identity),
+            writer_scope: None,
         }
+    }
+
+    pub(crate) fn with_writer_scope(mut self, writer_scope: uuid::Uuid) -> Self {
+        self.writer_scope = Some(writer_scope);
+        self
     }
 
     pub(crate) fn signing_key(&self) -> &crate::auth::crypto::PrivateKey {
@@ -52,10 +60,13 @@ impl AccountSigner {
     /// Return a newly bound handle using this actual key and an explicit Auth
     /// identity. The old handle retains its original identity and signer.
     pub fn with_identity(&self, identity: SigKey) -> Self {
-        Self::new(
-            self.account_id.clone(),
-            DatabaseKey::with_identity(self.key.signing_key().clone(), identity),
-        )
+        Self {
+            writer_scope: self.writer_scope,
+            ..Self::new(
+                self.account_id.clone(),
+                DatabaseKey::with_identity(self.key.signing_key().clone(), identity),
+            )
+        }
     }
 
     /// Open an already-initialized instance and prove signer possession to a
@@ -96,7 +107,8 @@ impl AccountSigner {
                 self.key.identity().clone(),
             )
             .await?
-            .with_key(self.key.clone()));
+            .with_key(self.key.clone())
+            .with_writer_scope(self.writer_scope));
         }
         let database = Database::open(instance, root_id)
             .await?
@@ -104,7 +116,7 @@ impl AccountSigner {
         // Local opening alone is a handle construction. Check the selected Auth
         // path as the remote open gate does; do not return a fallback identity.
         database.current_permission().await?;
-        Ok(database)
+        Ok(database.with_writer_scope(self.writer_scope))
     }
 
     /// Observe the current verified tips of one named Store with this identity.
