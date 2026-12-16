@@ -2790,6 +2790,76 @@ async fn test_structured_declare_refuses_concurrent_password_registration() {
 }
 
 #[tokio::test]
+async fn test_failed_literal_open_preserves_legacy_dotted_write() {
+    use eidetica::{Clock, SystemClock};
+
+    let (_fixture, db) = setup_tree().await;
+    let name = "legacy.height";
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>(name).await.unwrap();
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_subtree_settings(
+            name,
+            SubtreeSettings {
+                height_strategy: Some(HeightStrategy::Timestamp),
+            },
+        )
+        .await
+        .unwrap();
+    let base = tx.commit().await.unwrap();
+    let tree_height = db.get_entry(&base).await.unwrap().height() + 1;
+
+    enum Attempt {
+        Control,
+        WrappedLoad,
+        PlainDeclaration,
+    }
+
+    // Each branch starts at the same snapshot and keeps the timestamp override.
+    for attempt in [
+        Attempt::Control,
+        Attempt::WrappedLoad,
+        Attempt::PlainDeclaration,
+    ] {
+        let tx = tx_at(&db, &[&base]).await;
+        let value = match attempt {
+            Attempt::Control => "control",
+            Attempt::WrappedLoad => {
+                let err = E::<A>::load(&tx.clone(), name.into()).await.err().unwrap();
+                assert!(err.is_not_found(), "unexpected load error: {err}");
+                "after load refusal"
+            }
+            Attempt::PlainDeclaration => {
+                let err = S::<A>::declare(&tx.clone(), name, Doc::new())
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(err.to_string().contains("other registration form"), "{err}");
+                "after declaration refusal"
+            }
+        };
+        tx.get_store::<DocStore>(name)
+            .await
+            .unwrap()
+            .set_literal("key", value)
+            .await
+            .unwrap();
+        let before = SystemClock.now_millis();
+        let id = tx.commit().await.unwrap();
+        let after = SystemClock.now_millis();
+        let entry = db.get_entry(&id).await.unwrap();
+        assert_eq!(entry.height(), tree_height);
+        assert!((before..=after).contains(&entry.subtree_height(name).unwrap()));
+        assert!(!entry.in_subtree("_index"));
+        let view = tx_at(&db, &[&id]).await;
+        let store = view.get_store::<DocStore>(name).await.unwrap();
+        assert_eq!(store.get_literal("key").await.unwrap(), Value::from(value));
+    }
+}
+
+#[tokio::test]
 async fn test_structured_doc_writer_cannot_shadow_literal_with_legacy_path() {
     let (_fixture, db) = setup_tree().await;
     let tx = db.new_transaction().await.unwrap();
