@@ -374,7 +374,14 @@ async fn test_v1_submit_bounds_input_refuses_saturation_and_releases_cancelled_s
         for candidate in [&child, &genesis] {
             let result = client.submit_signed_entry(&signer, root, candidate).await;
             assert!(matches!(result, Err(CommitError::Denied)), "{result:?}");
-            assert!(instance.backend().get(candidate.id_ref()).await.unwrap_err().is_not_found());
+            assert!(
+                instance
+                    .backend()
+                    .get(candidate.id_ref())
+                    .await
+                    .unwrap_err()
+                    .is_not_found()
+            );
         }
 
         let mut stalled = Vec::new();

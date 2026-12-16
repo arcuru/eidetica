@@ -14,6 +14,7 @@ use tonic::{Request, Response, Status, Streaming, transport::Channel};
 use crate::{
     Entry, ID, Instance,
     auth::{PrivateKey, PublicKey, generate_challenge},
+    backend::VerificationStatus,
     service::admit_signed_entry,
 };
 
@@ -120,6 +121,16 @@ impl writes_server::Writes for SubmitService {
             };
             drop(input);
 
+            // The shared admission path stores before opening the database.
+            // This endpoint is not a creation or bootstrap path.
+            if entry.root().is_none() || !matches!(
+                timeout(ADMISSION_TIMEOUT, existing_database(&instance, &database)).await,
+                Ok(Ok(true))
+            ) {
+                yield rejected(SubmitOutcome::SubmitDenied);
+                return;
+            }
+
             // Before this point a reset drops staging. After a complete upload,
             // dropping the join handle (on reset or timeout) leaves admission
             // running with its slot through verification and write hooks.
@@ -145,6 +156,14 @@ impl writes_server::Writes for SubmitService {
             }
         })))
     }
+}
+
+async fn existing_database(instance: &Instance, database: &ID) -> crate::Result<bool> {
+    let engine = instance.require_local_engine()?;
+    Ok(
+        engine.get_verification_status(database).await? == VerificationStatus::Verified
+            && engine.get(database).await?.is_root(),
+    )
 }
 
 fn parse(header: &SubmitHeader) -> Result<(ID, ID, PublicKey), SubmitOutcome> {
