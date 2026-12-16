@@ -2861,6 +2861,23 @@ async fn test_structured_refuses_table_insert_without_a_matching_handle() {
         assert_subject_kept(&db).await;
     }
 
+    // Neither handle marks a structured Store. The parent authorizes Table,
+    // but the declaration that would actually accompany the row does not.
+    let tx = db.new_transaction().await.unwrap();
+    Table::<String>::load(&tx, "native".into())
+        .await
+        .unwrap()
+        .set("k", "row".into())
+        .await
+        .unwrap();
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_entry("native", A::TYPE_ID, Doc::new())
+        .await
+        .unwrap();
+    assert_foreign_write_refused(&db, tx, &before).await;
+
     let tx = db.new_transaction().await.unwrap();
     stage_unrelated_write(&tx).await;
     let key = Table::<String>::load(&tx, "native".into())

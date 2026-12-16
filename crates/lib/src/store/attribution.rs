@@ -108,9 +108,9 @@ fn project_row(index: &[u8], name: &str) -> Result<RowDelta> {
     project_value(value(raw)?, index.atomic)
 }
 
-/// Ordinary DocStore registrations use paths. Never treat a literal row
+/// Legacy Store registrations use paths. Never treat a literal row
 /// or an owning row's config as evidence for a nested writer.
-pub(crate) fn project_doc(index: &[u8], name: &str) -> RowDelta {
+pub(crate) fn project_legacy(index: &[u8], name: &str) -> RowDelta {
     if !name.contains('.') {
         return project(index, name);
     }

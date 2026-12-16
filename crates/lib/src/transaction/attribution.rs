@@ -407,7 +407,7 @@ impl Transaction {
     /// Detach staged state from cloned handles, so nothing can change between the
     /// final Type check and signing.
     pub(super) fn freeze_staging(&mut self) -> Result<bool> {
-        let (builder, literals, staged, config_writers, encryptors, record_deltas, doc_writers) = {
+        let (builder, literals, staged, config_writers, encryptors, record_deltas, native_writers) = {
             let mut builder = self.entry_builder.lock().unwrap();
             let literals = self.literal_registrations.lock().unwrap();
             let builder = builder
@@ -420,13 +420,13 @@ impl Transaction {
                 self.structured_config_writers.lock().unwrap().clone(),
                 self.encryptors.lock().unwrap().clone(),
                 self.logical_record_mutations.lock().unwrap().clone(),
-                self.doc_writers.lock().unwrap().clone(),
+                self.native_writers.lock().unwrap().clone(),
             )
         };
         // Even an ordinary transaction could otherwise acquire its first
         // structured write through a clone during the first await.
-        let structured = !literals.is_empty() || !doc_writers.is_empty();
-        self.doc_writers = Arc::new(Mutex::new(doc_writers));
+        let structured = !literals.is_empty() || !native_writers.is_empty();
+        self.native_writers = Arc::new(Mutex::new(native_writers));
         self.entry_builder = Arc::new(Mutex::new(Some(builder)));
         self.literal_registrations = Arc::new(Mutex::new(literals));
         self.structured_staging = Arc::new(Mutex::new(staged));
@@ -630,9 +630,9 @@ impl Transaction {
     /// Check every staged structured value against the final declaration of the
     /// Entry that will carry it, using the frozen plaintext before signing.
     pub(super) async fn finalize_structured(&self, builder: &EntryBuilder) -> Result<()> {
-        let docs = self.doc_writers.lock().unwrap().clone();
-        for (store, checks) in docs {
-            self.check_doc_writers(builder, &store, &checks)
+        let native = self.native_writers.lock().unwrap().clone();
+        for (store, checks) in native {
+            self.check_native_writers(builder, &store, &checks)
                 .await
                 .map_err(|e| self.structured_error(&store, "commit", e))?;
         }
@@ -656,7 +656,7 @@ impl Transaction {
         Ok(())
     }
 
-    async fn check_doc_writers(
+    async fn check_native_writers(
         &self,
         builder: &EntryBuilder,
         store: &str,
@@ -665,7 +665,8 @@ impl Transaction {
         let parents = builder.parents()?;
         let history = MainHistory::load(self, store, &parents).await?;
         let positions = history.positions(&parents)?;
-        let mut registrations = Registrations::with_projection(&history, attribution::project_doc);
+        let mut registrations =
+            Registrations::with_projection(&history, attribution::project_legacy);
         let frontier = registrations.step(
             &positions,
             history.entries.len(),
@@ -681,14 +682,14 @@ impl Transaction {
         {
             return Err(unresolved(
                 store,
-                "ambiguous or malformed Doc registration path",
+                "ambiguous or malformed Store registration path",
             ));
         }
         if frontier.types.is_empty() && !self.structured_is_encrypted(store) {
-            return Ok(()); // Raw writes to genuinely unregistered Docs.
+            return Ok(()); // Preserve raw writes to genuinely unregistered Stores.
         }
         let registration = registrations.resolve(&frontier)?;
-        // Ordinary Doc delegates do not interpret config. Only a wrapper
+        // Native writers do not interpret config. Only a wrapper
         // needs its config decoded to establish the actual inner Type.
         let id = if self.structured_is_encrypted(store) {
             self.interpret(store, &registration)?.0
@@ -698,7 +699,7 @@ impl Transaction {
         if id == PASSWORD_TYPE || !checks.iter().all(|accepts| accepts(&id)) {
             return Err(unresolved(
                 store,
-                "staged Doc bytes have no encoder Type compatible with the declaration",
+                "staged bytes have no encoder Type compatible with the declaration",
             ));
         }
         Ok(())

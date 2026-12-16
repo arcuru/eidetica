@@ -253,12 +253,7 @@ where
                 store: self.name.clone(),
                 reason: format!("Failed to serialize record: {e}"),
             })?;
-        self.txn.stage_record(
-            &self.name,
-            &TableProjection,
-            primary_key.as_bytes().to_vec(),
-            Some(serialized_row),
-        )?;
+        self.stage_row(&primary_key, Some(serialized_row))?;
 
         // Return the primary key
         Ok(primary_key)
@@ -285,11 +280,16 @@ where
                 store: self.name.clone(),
                 reason: format!("Failed to serialize record for key '{key_str}': {e}"),
             })?;
+        self.stage_row(key_str, Some(serialized_row))
+    }
+
+    fn stage_row(&self, key: &str, value: Option<Vec<u8>>) -> Result<()> {
         self.txn.stage_record(
             &self.name,
+            |id| id == Self::type_id(),
             &TableProjection,
-            key_str.as_bytes().to_vec(),
-            Some(serialized_row),
+            key.as_bytes().to_vec(),
+            value,
         )
     }
 
@@ -331,8 +331,7 @@ where
     /// The caller already established existence, possibly from a raw Doc
     /// because a malformed row is invisible to the typed projection.
     pub(crate) fn stage_delete(&self, key: &str) -> Result<()> {
-        self.txn
-            .stage_record(&self.name, &TableProjection, key.as_bytes().to_vec(), None)
+        self.stage_row(key, None)
     }
 
     /// Searches for rows matching a predicate function.

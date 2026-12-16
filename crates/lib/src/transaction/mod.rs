@@ -206,7 +206,7 @@ pub struct Transaction {
     record_views: Arc<Mutex<HashMap<String, RecordView>>>,
     /// Captured Store boundaries which declined optional retention.
     record_bypass: Arc<Mutex<HashSet<String>>>,
-    doc_writers: Arc<Mutex<DocWriters>>,
+    native_writers: Arc<Mutex<NativeWriters>>,
     structured_staging: Arc<Mutex<HashMap<String, attribution::StagedContribution>>>,
     structured_config_writers: Arc<Mutex<HashMap<String, BTreeSet<&'static str>>>>,
     literal_registrations: Arc<Mutex<HashSet<String>>>,
@@ -214,7 +214,7 @@ pub struct Transaction {
     snapshot_pause: Arc<Mutex<Option<SnapshotPause>>>,
 }
 
-type DocWriters = HashMap<String, Vec<fn(&str) -> bool>>;
+type NativeWriters = HashMap<String, Vec<fn(&str) -> bool>>;
 
 /// RAII guard returned by [`Transaction::lock_system_subtrees`]. Releases the
 /// lock on drop, covering early-return-via-`?` and panic-unwind alike.
@@ -284,7 +284,7 @@ impl Transaction {
             logical_record_mutations: Arc::new(Mutex::new(HashMap::new())),
             record_views: Arc::new(Mutex::new(HashMap::new())),
             record_bypass: Arc::new(Mutex::new(HashSet::new())),
-            doc_writers: Arc::default(),
+            native_writers: Arc::default(),
             structured_staging: Arc::new(Mutex::new(HashMap::new())),
             structured_config_writers: Arc::new(Mutex::new(HashMap::new())),
             literal_registrations: Arc::new(Mutex::new(HashSet::new())),
@@ -576,7 +576,7 @@ impl Transaction {
         &self,
         subtree: &str,
         data: Vec<u8>,
-        doc_writer: Option<fn(&str) -> bool>,
+        writer: Option<fn(&str) -> bool>,
     ) -> Result<()> {
         // Use the transaction's immutable parent boundary, never the current tips.
         self.init_subtree_parents(subtree).await?;
@@ -588,26 +588,32 @@ impl Transaction {
             .ok_or(TransactionError::TransactionAlreadyCommitted)?;
 
         builder.set_subtree_data_mut(subtree.to_string(), data);
-        // A Doc patch can include edits from several handles. Never let a
-        // later delegate vouch for an earlier, unqualified edit.
-        if let Some(writer) = doc_writer
-            && !matches!(subtree, INDEX | SETTINGS | ROOT)
-        {
-            let mut writers = self.doc_writers.lock().unwrap();
-            let checks = writers.entry(subtree.to_owned()).or_default();
-            if !checks
-                .iter()
-                .any(|check| std::ptr::fn_addr_eq(*check, writer))
-            {
-                checks.push(writer);
-            }
+        if let Some(writer) = writer {
+            self.track_native_writer(subtree, writer);
         }
         Ok(())
+    }
+
+    // Called under the builder lock, alongside the mutation. A later handle
+    // must not vouch for edits from another writer in the same Entry.
+    fn track_native_writer(&self, store: &str, writer: fn(&str) -> bool) {
+        if matches!(store, INDEX | SETTINGS | ROOT) {
+            return;
+        }
+        let mut writers = self.native_writers.lock().unwrap();
+        let checks = writers.entry(store.to_owned()).or_default();
+        if !checks
+            .iter()
+            .any(|check| std::ptr::fn_addr_eq(*check, writer))
+        {
+            checks.push(writer);
+        }
     }
 
     pub(crate) fn stage_record(
         &self,
         store: &str,
+        writer: fn(&str) -> bool,
         projection: &dyn RecordProjection<Doc>,
         key: Vec<u8>,
         value: Option<Vec<u8>>,
@@ -619,6 +625,8 @@ impl Transaction {
         let Some(key) = projection.normalize_record_key(&key)? else {
             return Ok(());
         };
+        // The delta is encoded after freeze, but its writer must freeze now.
+        self.track_native_writer(store, writer);
         let conflicting_keys = {
             let mut staged = self.logical_record_mutations.lock().unwrap();
             let mutations = staged.entry(store.to_string()).or_default();

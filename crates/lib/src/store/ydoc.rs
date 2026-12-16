@@ -444,9 +444,14 @@ impl YDoc {
         let txn = doc.transact();
         let update = txn.encode_state_as_update_v1(&yrs::StateVector::default());
 
-        let yrs_binary = YrsBinary::new(update);
-        let serialized = yrs_binary.encode()?;
-        self.txn.update_subtree(&self.name, serialized).await
+        self.stage_update(update).await
+    }
+
+    async fn stage_update(&self, update: Vec<u8>) -> Result<()> {
+        let serialized = YrsBinary::new(update).encode()?;
+        self.txn
+            .stage_subtree(&self.name, serialized, Some(|id| id == Self::type_id()))
+            .await
     }
 
     /// Saves the document state using efficient differential encoding.
@@ -487,9 +492,7 @@ impl YDoc {
 
         // Only save if there are actual changes
         if !diff_update.is_empty() {
-            let yrs_binary = YrsBinary::new(diff_update);
-            let serialized = yrs_binary.encode()?;
-            self.txn.update_subtree(&self.name, serialized).await?;
+            self.stage_update(diff_update).await?;
         }
 
         Ok(())
