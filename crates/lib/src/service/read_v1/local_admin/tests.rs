@@ -7,7 +7,7 @@ use tonic::{
 
 use crate::{
     Database, DatabaseKey, NewAccount,
-    auth::{AuthKey, Permission},
+    auth::{AuthKey, Permission, SigningAlgorithm},
     backend::{BackendImpl, InstanceSecrets, database::InMemory},
     crdt::Doc,
 };
@@ -213,6 +213,33 @@ async fn local_admin_listing_is_opt_in_and_requires_current_users_admin() {
 }
 
 #[tokio::test]
+async fn local_admin_listing_accepts_ml_dsa_44_users_admin() {
+    let (instance, _) = fixture().await;
+    let admin = PrivateKey::generate_with_algorithm(SigningAlgorithm::MlDsa44).unwrap();
+    let unauthorized = PrivateKey::generate_with_algorithm(SigningAlgorithm::MlDsa44).unwrap();
+    let users = instance.users_db().await.unwrap();
+    crate::testing::add_auth_keys(
+        &users,
+        &[(
+            &admin.public_key(),
+            AuthKey::active(None, Permission::Admin(0)),
+        )],
+    )
+    .await
+    .unwrap();
+    let service = Socket::start(&instance, true).await;
+    assert_eq!(
+        service.sdk.list_local_accounts(&admin).await.unwrap(),
+        ["synthetic-admin"]
+    );
+    assert!(matches!(
+        service.sdk.list_local_accounts(&unauthorized).await,
+        Err(ReadError::Denied)
+    ));
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn local_admin_listing_fails_closed_when_users_database_is_missing() {
     let (instance, admin) = fixture().await;
     let metadata = instance
@@ -306,6 +333,18 @@ async fn local_admin_listing_limits_concurrency_and_proof_time() {
         ["synthetic-admin"]
     );
     drop((other, body, held));
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn local_admin_listing_rejects_oversized_proof_frame() {
+    let (instance, admin) = fixture().await;
+    let mut service = Socket::start(&instance, true).await;
+    let error = attempt(&mut service, &admin, |_| Some(vec![0; 4 * 1024]))
+        .await
+        .unwrap_err();
+    // The signature payload plus its protobuf envelope exceeds 4 KiB.
+    assert_eq!(error.code(), Code::OutOfRange);
     service.stop().await;
 }
 

@@ -18,7 +18,8 @@ use crate::{
 
 use super::{ReadError, server::PROOF_TIMEOUT, wire::*};
 
-pub(super) const REQUEST_BYTES: usize = 512;
+// Fits both the canonical ML-DSA-44 key request and its raw signature frame.
+pub(super) const REQUEST_BYTES: usize = 4 * 1024;
 pub(super) const RESULT_BYTES: usize = 64 * 1024;
 const MAX_NAMES: usize = 1024;
 const ACTIVE_CALLS: usize = 4;

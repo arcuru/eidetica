@@ -30,12 +30,13 @@ message Capabilities {
 message ListLocalAccountsRequest {
   uint32 revision = 1;
   bytes producer = 2;
-  string public_key = 3; // ed25519:<standard padded base64>; no identity hint.
+  // ed25519: or ml-dsa-44: followed by standard padded base64; no identity hint.
+  string public_key = 3;
 }
 message ListLocalAccountsInput {
   oneof frame {
     ListLocalAccountsRequest request = 1;
-    bytes signature = 2;
+    bytes signature = 2; // Raw signature for the requested key's algorithm.
   }
 }
 message ListLocalAccountsFrame {
