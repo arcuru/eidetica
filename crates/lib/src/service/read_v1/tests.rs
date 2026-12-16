@@ -53,6 +53,36 @@ pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
     }
 }
 
+#[test]
+fn state_proof_binds_store_and_normalized_cut() {
+    let challenge = Challenge {
+        producer: PRODUCER.to_vec(),
+        nonce: (16..48).collect(),
+    };
+    let proof = hex::decode(concat!(
+        "53323e0f09428c84f06767d1b825837f8a1928a85a834c80aefccac4ccf79bec0f",
+        "d475deb5867ddf5722431bb780b84edb26dea9224ef9b2fa28a39194193006",
+    ))
+    .unwrap();
+    let tip = "bafyr4ibjn2smxkt2elzmt77eyz7ghe2xularxakepduwve3rml5kgjc4nu";
+    let verify = |store: &str, tip: &str| {
+        let mut q = query(&key(), &ID::parse(FIXTURE_DB).unwrap());
+        q.require.push(STATE.into());
+        q.operation = Some(query::Operation::State(State {
+            at: Some(Snapshot {
+                tips: vec![tip.into(), tip.into()],
+            }),
+            store: store.into(),
+            projection: "eidetica/doc:v0".into(),
+        }));
+        let plan = Plan::parse(q).unwrap();
+        plan.key.verify(&plan.transcript(&challenge), &proof)
+    };
+    verify("data", tip).unwrap();
+    assert!(verify("other", tip).is_err());
+    assert!(verify("data", FIXTURE_DB).is_err());
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Script {
     Complete,
@@ -66,6 +96,11 @@ enum Script {
     LimitAfterStart,
     MissingTerminal,
     LostTrailers,
+    CaptureOnly,
+    WrongStore,
+    LateLimit,
+    LateRefusal,
+    LateAbsence,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +218,9 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
+            state_v1: !matches!(self, Script::CaptureOnly),
+            chunk_bytes: CHUNK_BYTES as u32,
+            object_bytes: OBJECT_BYTES as u32,
         }))
     }
 
@@ -218,7 +256,11 @@ impl reads_server::Reads for Script {
                 Err(Status::invalid_argument("expected proof"))?;
                 return;
             };
-            assert_eq!(hex::encode(proof), CAPTURE_PROOF);
+            if matches!(plan.operation, Operation::Capture) {
+                assert_eq!(hex::encode(proof), CAPTURE_PROOF);
+            } else {
+                plan.key.verify(&plan.transcript(&challenge), &proof).unwrap();
+            }
             let tail = input.message().await?;
             assert!(tail.is_none());
             if matches!(script, Script::DeniedAfterProof) {
@@ -232,9 +274,24 @@ impl reads_server::Reads for Script {
                 }
                 Script::EmptyStart => context.at.as_mut().unwrap().tips.clear(),
                 Script::MissingStartCut => context.at = None,
+                Script::WrongStore => context.store.push('x'),
                 _ => {}
             }
             yield frame(Frame::Start(context.clone()));
+            if matches!(plan.operation, Operation::State { .. }) {
+                // Even a complete, decodable body must remain provisional.
+                yield frame(Frame::Data(serde_json::to_vec(&Doc::new()).unwrap()));
+                let failure = match script {
+                    Script::LateLimit => Some(Outcome::Limit),
+                    Script::LateRefusal => Some(Outcome::Refused),
+                    Script::LateAbsence => Some(Outcome::StoreNotFound),
+                    _ => None,
+                };
+                if let Some(outcome) = failure {
+                    yield frame(Frame::End(End { outcome: outcome.into(), context: None }));
+                    return;
+                }
+            }
             if matches!(script, Script::MissingTerminal) {
                 return;
             }
@@ -280,6 +337,21 @@ async fn scripted_capture_response(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
+    scripted_read_with(script, key, None, initial, completion, framing).await
+}
+
+async fn scripted_read(script: Script, state: bool) -> Result<super::Source, ReadError> {
+    scripted_read_with(script, key(), state.then_some(1024), ResponseStatus::Original, ResponseStatus::Original, ResponseFraming::Original).await
+}
+
+async fn scripted_read_with(
+    script: Script,
+    key: DatabaseKey,
+    state_max_bytes: Option<usize>,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
+    framing: ResponseFraming,
+) -> Result<super::Source, ReadError> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -318,9 +390,23 @@ async fn scripted_capture_response(
     );
     let client = ReadClient::connect(path).await.unwrap();
     let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
-        .await
-        .unwrap();
+    let result = timeout(Duration::from_secs(5), async {
+        if let Some(max_bytes) = state_max_bytes {
+            let at = crate::state::ReadContext::at(
+                db.clone(),
+                Cut::from([db]),
+                crate::state::ReadScope::Verified,
+            );
+            client
+                .read_state(&key, &at, "table", max_bytes)
+                .await
+                .map(|doc| doc.source)
+        } else {
+            client.capture(&key, &db).await
+        }
+    })
+    .await
+    .unwrap();
     drop((client, stop));
     timeout(Duration::from_secs(5), task)
         .await
@@ -520,6 +606,37 @@ async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
 }
 
 #[tokio::test]
+async fn state_requires_negotiation_matching_context_and_clean_completion() {
+    use Script::*;
+    scripted_capture(CaptureOnly).await.unwrap();
+    scripted_read(Complete, true).await.unwrap();
+    assert!(matches!(
+        scripted_read(CaptureOnly, true).await,
+        Err(ReadError::Unsupported)
+    ));
+    assert!(matches!(
+        scripted_read(LateLimit, true).await,
+        Err(ReadError::Limit)
+    ));
+    assert!(matches!(
+        scripted_read(LateRefusal, true).await,
+        Err(ReadError::Refused)
+    ));
+    for script in [LateAbsence, WrongStore] {
+        assert!(matches!(
+            scripted_read(script, true).await,
+            Err(ReadError::InvalidData(_))
+        ));
+    }
+    for script in [MissingTerminal, LostTrailers] {
+        assert!(matches!(
+            scripted_read(script, true).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn capture_denies_replayed_proof_before_admission() {
     use std::sync::{
         Arc,
@@ -556,8 +673,7 @@ async fn capture_denies_replayed_proof_before_admission() {
         .connect()
         .await
         .unwrap();
-    // Send actual unshipped operation tags, not a missing operation synthesized
-    // by a client built from the Capture-only schema.
+    // Send State without negotiation, and actual unshipped operation tags.
     #[derive(Clone, prost::Message)]
     struct RawInput {
         #[prost(bytes, tag = "1")]

@@ -50,6 +50,14 @@ The engine folds only the requested supported plaintext Doc projection, looking 
 
 The legacy `GetStoreState` JSON operation still requires live Read, resolved at the current Verified frontier of each delegated database. It computes the projection at one captured Verified cut but omits context from the response. `BeginTransaction` remains a legacy write-preparation bundle. Neither defines a new State wire protocol.
 
+### Opt-in Unix read v1
+
+With `service-read-v1`, `ReadServer` serves Capture and State on the same protected Unix socket. `ReadClient::connect` pins that connection and producer. Capture works with a Capture-only peer. State requires `state_v1`, positive chunk and object limits, and exactly `state-v1` in the request's required extensions. Neither operation requires History.
+
+Call `client.read_state(&key, &source.at, store, max_bytes)` with a captured or otherwise known Verified root cut. The signer proof binds the Store, `eidetica/doc:v0` projection and normalized root tips. The engine charges one budget across authorization, boundary checks and folding: 64 frontier IDs, 2,048 Entry loads, 32 MiB of Entry bytes, 8,192 discoveries and 8,192 edges. Its 30-second deadline includes delivery. The server caps encoded output separately at 32 MiB, in chunks of at most 64 KiB.
+
+Only matching Start and Complete contexts followed by clean gRPC termination yield a `DeliveredDoc`. Use `value` for DocStore or `table_rows::<T>()` for ordered plaintext Table rows. An authorized missing registration yields `StoreNotFound`, not an empty Doc. `LocalLimit` stops local collection; `Limit` is a server outcome. Loss, refusal or denial never publishes provisional data or retries at another cut.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.

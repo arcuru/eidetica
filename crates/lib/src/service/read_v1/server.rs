@@ -1,11 +1,12 @@
 use std::{
+    io,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinHandle,
@@ -18,7 +19,7 @@ use crate::{
     Instance,
     auth::generate_challenge,
     service::server::BoundSocket,
-    state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
+    state::{ReadLimits, StateAdmission, StateError, StateOperation, StateReader},
 };
 
 use super::{ReadError, client::framing::CheckedBody, wire::*};
@@ -28,11 +29,11 @@ mod tests;
 
 const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
-const CAPTURE_ENTRIES: usize = 2048;
-const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
-const CAPTURE_DISCOVERED: usize = 8192;
+const READ_ENTRIES: usize = 2048;
+const READ_BYTES: usize = 32 * 1024 * 1024;
+const READ_DISCOVERED: usize = 8192;
 // Counts main and Settings edges, including across committed delegation hops.
-const CAPTURE_EDGES: usize = 8192;
+const READ_EDGES: usize = 8192;
 
 /// Owner of a distinct, read-only Unix socket. Uses the same path, locking and
 /// permission rules as the existing local service; does not open another backend.
@@ -56,7 +57,8 @@ impl ReadServer {
         })
     }
 
-    /// Supply the engine's independent, nonblocking Capture admission decision.
+    /// Supply the engine's independent, nonblocking admission decision.
+    /// State also checks it before each Data frame and successful completion.
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
         self.service.admission = Some(admission);
         self
@@ -115,6 +117,9 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
+            chunk_bytes: CHUNK_BYTES as u32,
+            object_bytes: OBJECT_BYTES as u32,
+            state_v1: true,
         }))
     }
 
@@ -164,17 +169,13 @@ impl reads_server::Reads for ReadService {
             // Once admitted, only the response stream owns the permit and
             // backend future. Dropping it cancels work and releases the slot.
             let _permit = proof_lease.take()?;
-            let deadline = Instant::now() + WORK_TIMEOUT;
-            let context = match capture(&instance, admission.as_deref(), producer, plan, deadline).await {
-                Ok(context) => context,
-                Err(error) => { yield failure(error)?; return; }
-            };
-            yield frame(read_frame::Frame::Start(context.clone()));
-            if Instant::now() >= deadline {
-                yield failure(ReadError::Limit)?;
-                return;
+            let mut body = std::pin::pin!(produce(&instance, admission.as_deref(), producer, plan));
+            while let Some(item) = body.next().await {
+                match item {
+                    Ok(frame) => yield frame,
+                    Err(error) => { yield failure(error)?; break; }
+                }
             }
-            yield terminal(Outcome::Complete, Some(context));
         };
         Ok(Response::new(Box::pin(response)))
     }
@@ -264,6 +265,7 @@ fn failure(error: ReadError) -> Result<ReadFrame, Status> {
         ReadError::Denied => Outcome::Denied,
         ReadError::InvalidBoundary => Outcome::InvalidBoundary,
         ReadError::UnavailableHistory => Outcome::UnavailableHistory,
+        ReadError::StoreNotFound => Outcome::StoreNotFound,
         ReadError::Unsupported => Outcome::Unsupported,
         ReadError::Limit => Outcome::Limit,
         ReadError::InvalidData(_) => return Err(Status::invalid_argument("invalid read data")),
@@ -278,6 +280,7 @@ fn engine_error(error: crate::Error) -> ReadError {
         crate::Error::State(StateError::Denied) => ReadError::Denied,
         crate::Error::State(StateError::InvalidBoundary) => ReadError::InvalidBoundary,
         crate::Error::State(StateError::UnavailableHistory) => ReadError::UnavailableHistory,
+        crate::Error::State(StateError::StoreNotFound) => ReadError::StoreNotFound,
         crate::Error::State(StateError::UnsupportedProjection) => ReadError::Unsupported,
         crate::Error::State(StateError::Limit) => ReadError::Limit,
         err => {
@@ -287,31 +290,98 @@ fn engine_error(error: crate::Error) -> ReadError {
     }
 }
 
-async fn capture(
-    instance: &Instance,
-    admission: Option<&StateAdmission>,
+fn produce<'a>(
+    instance: &'a Instance,
+    admission: Option<&'a StateAdmission>,
     producer: [u8; 16],
     plan: Plan,
-    deadline: Instant,
-) -> Result<Context, ReadError> {
-    // Native credential records cannot be reached through this endpoint.
-    if &plan.database == instance.users_db_id() {
-        return Err(ReadError::Denied);
+) -> impl Stream<Item = Result<ReadFrame, ReadError>> + 'a {
+    async_stream::try_stream! {
+        // Native credential records cannot be reached through this endpoint.
+        if &plan.database == instance.users_db_id() {
+            Err(ReadError::Denied)?;
+        }
+        let limits = ReadLimits {
+            max_tips: MAX_TIPS,
+            max_entries: READ_ENTRIES,
+            max_bytes: READ_BYTES,
+            max_discovered: READ_DISCOVERED,
+            max_edges: READ_EDGES,
+            deadline: Instant::now() + WORK_TIMEOUT,
+        };
+        let reader = StateReader::from_proven_signer(instance, plan.key.clone(), &plan.identity)
+            .with_admission(admission);
+        let context = match &plan.operation {
+            Operation::Capture => {
+                let cut = reader.capture_bounded(&plan.database, limits).await.map_err(engine_error)?;
+                let context = plan.wire_context(producer, cut.snapshot());
+                yield frame(read_frame::Frame::Start(context.clone()));
+                context
+            }
+            Operation::State { at, store } => {
+                let projection = reader.read_doc_bounded(&plan.context(at), store, limits)
+                    .await.map_err(engine_error)?;
+                let body = encode_doc(&projection.value);
+                drop(projection);
+                check_deadline(limits.deadline)?;
+                let body = body?;
+                let context = plan.wire_context(producer, at);
+                yield frame(read_frame::Frame::Start(context.clone()));
+                // The independent admission policy can stop delivery after Start.
+                let recheck = || {
+                    if admission.is_some_and(|admit| !admit(&plan.database, StateOperation::ReadDoc { store })) {
+                        return Err(ReadError::Refused);
+                    }
+                    check_deadline(limits.deadline)
+                };
+                for chunk in body.chunks(CHUNK_BYTES) {
+                    recheck()?;
+                    yield frame(read_frame::Frame::Data(chunk.to_vec()));
+                }
+                recheck()?;
+                context
+            }
+        };
+        check_deadline(limits.deadline)?;
+        yield terminal(Outcome::Complete, Some(context));
     }
-    let cut = StateReader::from_proven_signer(instance, plan.key.clone(), &plan.identity)
-        .with_admission(admission)
-        .capture_bounded(
-            &plan.database,
-            CaptureLimits {
-                max_tips: MAX_TIPS,
-                max_entries: CAPTURE_ENTRIES,
-                max_bytes: CAPTURE_BYTES,
-                max_discovered: CAPTURE_DISCOVERED,
-                max_edges: CAPTURE_EDGES,
-                deadline,
-            },
-        )
-        .await
-        .map_err(engine_error)?;
-    Ok(plan.wire_context(producer, cut.snapshot()))
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), ReadError> {
+    if Instant::now() >= deadline {
+        return Err(ReadError::Limit);
+    }
+    Ok(())
+}
+
+fn encode_doc(doc: &crate::crdt::Doc) -> Result<Vec<u8>, ReadError> {
+    // Bound encoded output independently of the engine's input budget.
+    #[derive(Default)]
+    struct Output {
+        bytes: Vec<u8>,
+        overflow: bool,
+    }
+    impl io::Write for Output {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > OBJECT_BYTES - self.bytes.len() {
+                self.overflow = true;
+                return Err(io::Error::other("projection too large"));
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = Output::default();
+    serde_json::to_writer(&mut writer, doc).map_err(|_| {
+        if writer.overflow {
+            ReadError::Limit
+        } else {
+            ReadError::Incomplete
+        }
+    })?;
+    Ok(writer.bytes)
 }
