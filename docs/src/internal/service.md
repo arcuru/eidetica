@@ -50,6 +50,12 @@ The engine folds only the requested supported plaintext Doc projection, looking 
 
 The legacy `GetStoreState` JSON operation still requires live Read, resolved at the current Verified frontier of each delegated database. It computes the projection at one captured Verified cut but omits context from the response. `BeginTransaction` remains a legacy write-preparation bundle. Neither defines a new State wire protocol.
 
+### Opt-in service v1 instance metadata
+
+The `service-read-v1` feature provides a separate local gRPC Unix socket. `ReadServer::with_instance_metadata` explicitly enables the pre-login `Reads/GetInstanceMetadata` RPC; by default it is disabled. The client checks the advertised capability and pins the request and reply to the negotiated revision and socket-serving incarnation. The server validates the request and opt-in before calling the native getter.
+
+This operation returns only the canonical device public key and system database IDs, including the sync root if present. It establishes no session, grants no database Read or Capture admission, and exposes no credentials. A clean successful reply explicitly distinguishes metadata from native absence; an unsupported, invalid, limited, or interrupted call is an error. Calls have message, concurrency, and time bounds and do not retry or fall back to the legacy socket.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.

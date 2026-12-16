@@ -14,6 +14,7 @@ use tonic::{
 
 use crate::{
     ID,
+    backend::InstanceMetadata,
     database::DatabaseKey,
     state::{ReadContext, ReadScope},
 };
@@ -30,11 +31,12 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 
 /// Client of a read-only v1 Unix endpoint. No login, credential bundle or
-/// signer is stored in the connection. Each RPC proves its supplied key.
+/// signer is stored in the connection. Capture proves its supplied key.
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<Channel>,
     producer: [u8; 16],
+    instance_metadata: bool,
 }
 
 impl ReadClient {
@@ -76,7 +78,53 @@ impl ReadClient {
             .producer
             .try_into()
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
-        Ok(Self { rpc, producer })
+        Ok(Self {
+            rpc,
+            producer,
+            instance_metadata: capabilities.instance_metadata,
+        })
+    }
+
+    /// Read public metadata from the pinned serving incarnation without login.
+    /// `None` means the native getter reported absence; disabled or failed calls
+    /// return an error and do not retry or fall back to the legacy service.
+    pub async fn get_instance_metadata(&self) -> Result<Option<InstanceMetadata>, ReadError> {
+        use wire::instance_metadata_reply::Result as MetadataResult;
+
+        if !self.instance_metadata {
+            return Err(ReadError::Unsupported);
+        }
+        let mut request = tonic::Request::new(wire::InstanceMetadataRequest {
+            revision: wire::REVISION,
+            producer: self.producer.to_vec(),
+        });
+        request.set_timeout(wire::METADATA_TIMEOUT);
+        let mut rpc = self.rpc.clone();
+        let reply = timeout_at(
+            Instant::now() + wire::METADATA_TIMEOUT,
+            rpc.get_instance_metadata(request),
+        )
+        .await
+        .map_err(|_| ReadError::Incomplete)?
+        .map_err(|status| match status.code() {
+            tonic::Code::Unimplemented => ReadError::Unsupported,
+            tonic::Code::FailedPrecondition => {
+                ReadError::InvalidData("unrecognized metadata producer")
+            }
+            tonic::Code::ResourceExhausted => ReadError::Limit,
+            _ => ReadError::Incomplete,
+        })?
+        .into_inner();
+        if reply.revision != wire::REVISION || reply.producer.as_slice() != self.producer {
+            return Err(ReadError::InvalidData(
+                "metadata reply does not match request",
+            ));
+        }
+        match reply.result {
+            Some(MetadataResult::Metadata(value)) => Ok(Some(value.try_into()?)),
+            Some(MetadataResult::Absent(_)) => Ok(None),
+            None => Err(ReadError::InvalidData("missing metadata result")),
+        }
     }
 
     /// Acquire one Verified database-root cut. Current Read is required.

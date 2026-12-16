@@ -1,8 +1,11 @@
+use std::time::Duration;
+
 use crate::{
     ID, Snapshot as Cut,
     auth::{
         DelegationStep, KeyHint, PublicKey, SigKey, validation::delegation::MAX_DELEGATION_STEPS,
     },
+    backend::InstanceMetadata,
 };
 
 use super::ReadError;
@@ -17,6 +20,43 @@ pub(super) const REVISION: u32 = 1;
 pub(super) const MESSAGE_BYTES: usize = 128 * 1024;
 pub(super) const MAX_TIPS: usize = 64;
 pub(super) const ACTIVE_READS: usize = 4;
+pub(super) const METADATA_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl TryFrom<PublicInstanceMetadata> for InstanceMetadata {
+    type Error = ReadError;
+
+    fn try_from(value: PublicInstanceMetadata) -> Result<Self, Self::Error> {
+        let key = PublicKey::from_prefixed_string(&value.public_key)
+            .map_err(|_| ReadError::InvalidData("invalid instance public key"))?;
+        if key.to_prefixed_string() != value.public_key {
+            return Err(ReadError::InvalidData("noncanonical instance public key"));
+        }
+        Ok(Self {
+            id: key,
+            users_db: id(&value.users_db)?,
+            databases_db: id(&value.databases_db)?,
+            sync_db: value.sync_db.as_deref().map(id).transpose()?,
+        })
+    }
+}
+
+impl TryFrom<InstanceMetadata> for PublicInstanceMetadata {
+    type Error = ReadError;
+
+    fn try_from(value: InstanceMetadata) -> Result<Self, Self::Error> {
+        fn encode_id(value: ID) -> Result<String, ReadError> {
+            let text = value.to_string();
+            id(&text)?;
+            Ok(text)
+        }
+        Ok(Self {
+            public_key: value.id.to_prefixed_string(),
+            users_db: encode_id(value.users_db)?,
+            databases_db: encode_id(value.databases_db)?,
+            sync_db: value.sync_db.map(encode_id).transpose()?,
+        })
+    }
+}
 
 pub(super) fn id(s: &str) -> Result<ID, ReadError> {
     let id = ID::parse(s).map_err(|_| ReadError::InvalidData("invalid CID"))?;
