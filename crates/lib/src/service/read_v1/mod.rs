@@ -1,11 +1,12 @@
 //! Opt-in service v1 over a Unix domain socket.
 //!
 //! This adapter does not replace `Instance::connect` or expose login, database writes,
-//! watches or peer operations. Database reads prove a caller-held signer;
+//! watches or peer exchange. Database reads prove a caller-held signer;
 //! opt-in public instance metadata needs only access to the protected socket.
 //! Local account-name listing is a separate opt-in admin operation.
 //! Target Admins can list pending access requests when that operation is enabled.
 //! Separately enabled access decisions update request bookkeeping, not target Auth.
+//! A separately enabled ticket locator provides only a root and transport hints.
 //! Results identify the serving incarnation within the locally trusted socket,
 //! not an independently authenticated remote or independently verified replica.
 
@@ -13,6 +14,7 @@ mod access_requests;
 mod client;
 mod local_admin;
 mod server;
+mod ticket_locator;
 mod wire;
 
 pub use client::ReadClient;

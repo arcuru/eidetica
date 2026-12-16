@@ -26,6 +26,12 @@ service AccessRequests {
   rpc Decide(stream DecideAccessInput) returns (stream DecideAccessFrame);
 }
 
+// Point-in-time local locator; this service neither joins nor enables sharing.
+service TicketLocators {
+  // Client: request, signature, half-close. Server: challenge, complete, OK.
+  rpc CreateTicket(stream CreateTicketInput) returns (stream CreateTicketFrame);
+}
+
 message CapabilityRequest {}
 message Capabilities {
   uint32 revision = 1;
@@ -35,6 +41,34 @@ message Capabilities {
   bool list_local_accounts = 8;
   bool list_pending_access_requests = 9;
   bool decide_access_requests = 10;
+  bool create_ticket = 11;
+}
+
+message CreateTicketRequest {
+  uint32 revision = 1;
+  bytes producer = 2;
+  string public_key = 3;
+  string target = 4;
+}
+message CreateTicketInput {
+  oneof frame {
+    CreateTicketRequest request = 1;
+    bytes signature = 2;
+  }
+}
+message CreateTicketFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    TicketLocator complete = 2;
+  }
+}
+message TicketLocator {
+  string target = 1;
+  repeated TicketAddress addresses = 2;
+}
+message TicketAddress {
+  string transport_type = 1;
+  string address = 2;
 }
 
 enum AccessDecision {
