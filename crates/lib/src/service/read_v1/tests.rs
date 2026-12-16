@@ -98,6 +98,7 @@ enum Script {
     LostTrailers,
     CaptureOnly,
     WrongStore,
+    OversizedObject,
     LateLimit,
     LateRefusal,
     LateAbsence,
@@ -220,7 +221,11 @@ impl reads_server::Reads for Script {
             producer: PRODUCER.to_vec(),
             state_v1: !matches!(self, Script::CaptureOnly),
             chunk_bytes: CHUNK_BYTES as u32,
-            object_bytes: OBJECT_BYTES as u32,
+            object_bytes: if matches!(self, Script::OversizedObject) {
+                1
+            } else {
+                OBJECT_BYTES as u32
+            },
         }))
     }
 
@@ -341,7 +346,15 @@ async fn scripted_capture_response(
 }
 
 async fn scripted_read(script: Script, state: bool) -> Result<super::Source, ReadError> {
-    scripted_read_with(script, key(), state.then_some(1024), ResponseStatus::Original, ResponseStatus::Original, ResponseFraming::Original).await
+    scripted_read_with(
+        script,
+        key(),
+        state.then_some(1024),
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+    )
+    .await
 }
 
 async fn scripted_read_with(
@@ -459,6 +472,35 @@ async fn missing_start_cut_is_invalid_data() {
         matches!(result, Err(ReadError::InvalidData(_))),
         "{result:?}"
     );
+}
+
+#[tokio::test]
+async fn advertised_object_cap_is_distinct_from_local_byte_cap() {
+    let result = scripted_read_with(
+        Script::Complete,
+        key(),
+        Some(1),
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+    )
+    .await;
+    assert!(matches!(result, Err(ReadError::LocalLimit)), "{result:?}");
+    for max_bytes in [1, 1024] {
+        let result = scripted_read_with(
+            Script::OversizedObject,
+            key(),
+            Some(max_bytes),
+            ResponseStatus::Original,
+            ResponseStatus::Original,
+            ResponseFraming::Original,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ReadError::InvalidData(_))),
+            "{result:?}"
+        );
+    }
 }
 
 #[tokio::test]
