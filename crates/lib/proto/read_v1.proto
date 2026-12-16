@@ -1,13 +1,16 @@
 syntax = "proto3";
 package eidetica.service.v1;
 
-// Local UDS Capture adapter. No credential release or server-side signing.
+// Local UDS Capture and Snapshot watch adapter. No credential release or server-side signing.
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
   // Server: Challenge, then Start, then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
+  // Same proof exchange, then Start (initial Snapshot) and latest-wins Updates.
+  // Never ends with COMPLETE. Drop/reset cancels only this call.
+  rpc WatchSnapshot(stream ReadInput) returns (stream ReadFrame);
 }
 
 message CapabilityRequest {}
@@ -15,6 +18,7 @@ message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
+  bool snapshot_watches = 12;
 }
 
 message ReadInput {
@@ -28,6 +32,12 @@ message ReadInput {
 // Snapshot is a root cut; tip sets normalize to sorted (CID tuple) unique IDs.
 message Snapshot { repeated string tips = 1; }
 message Capture {}
+enum WatchScope {
+  WATCH_SCOPE_UNSPECIFIED = 0;
+  VERIFIED = 1;
+  ALLOW_UNVERIFIED = 2;
+}
+message Watch { WatchScope scope = 1; }
 message Query {
   uint32 revision = 1;
   string database = 2;
@@ -36,6 +46,7 @@ message Query {
   repeated string require = 5; // Baseline supports no required extensions.
   oneof operation {
     Capture capture = 6;
+    Watch watch = 9;
   }
   reserved 7, 8; // Unshipped operations.
 }
@@ -60,6 +71,7 @@ message Context {
   Snapshot at = 3;
   Format format = 4;
   reserved 5, 6;
+  WatchScope watch_scope = 7; // Only on WatchSnapshot.
 }
 enum Format {
   FORMAT_UNSPECIFIED = 0;
@@ -71,6 +83,7 @@ message ReadFrame {
     Challenge challenge = 1;
     Context start = 2;
     End end = 4;
+    Context update = 5; // Only on WatchSnapshot, after Start.
   }
   reserved 3; // Capture has no body.
 }

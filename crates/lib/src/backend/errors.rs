@@ -90,6 +90,14 @@ pub enum BackendError {
     #[error("Bounded verified frontier reads are not supported by this backend")]
     BoundedVerifiedFrontierUnsupported,
 
+    /// The retained non-Failed frontier exceeds the caller's tip cap.
+    #[error("Non-Failed frontier exceeds the {max_tips}-tip read limit")]
+    NonFailedFrontierTooLarge { max_tips: usize },
+
+    /// The backend cannot read the non-Failed frontier with a tip cap.
+    #[error("Bounded non-Failed frontier reads are not supported by this backend")]
+    BoundedNonFailedFrontierUnsupported,
+
     /// Entry failed structural validation.
     #[error("Entry {entry_id} failed validation: {reason}")]
     EntryValidationFailed {

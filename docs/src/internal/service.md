@@ -50,6 +50,34 @@ The engine folds only the requested supported plaintext Doc projection, looking 
 
 The legacy `GetStoreState` JSON operation still requires live Read, resolved at the current Verified frontier of each delegated database. It computes the projection at one captured Verified cut but omits context from the response. `BeginTransaction` remains a legacy write-preparation bundle. Neither defines a new State wire protocol.
 
+### Opt-in local v1 socket
+
+The `service-read-v1` feature exposes a separate gRPC Unix socket through
+`service::read_v1::ReadServer`. It does not replace the default service. The
+SDK pins the socket generation and the advertised producer; this identifies a
+serving incarnation, not a portable credential. Capture proves the caller's
+signer and returns one bounded, Verified database-root cut.
+
+If the socket advertises `snapshot_watches`, `WatchSnapshot` uses its own call
+and proof, binding the watch scope in the signature. Registration requires the
+same bounded current Verified Read as Capture. The engine checks that the
+Verified cut did not change before installing the watch; a race returns `Limit`
+rather than retrying with a fresh budget. `AllowUnverified` selects the
+diagnostic frontier only after Verified authorization and rejects an initial
+frontier over the tip cap before materializing it. The stream does not
+provide continuous reauthorization or authorize subsequent reads.
+
+The initial cut precedes updates, which can coalesce. Each update retains the
+same database, producer, and scope. Use notifications to wake authorized reads,
+not as replay or a checkpoint. Advance an application checkpoint only after
+processing the read result. Watch slots are separate from Capture slots, and
+dropping a watch cancels that call without retiring the channel. Quiet watches
+have no event deadline; HTTP/2 keepalive detects transport silence. Even a
+healthy connection rotates at the inherited five-minute connection-age limit,
+with a three-second grace period for active streams. Server shutdown also ends
+live watches as a loss. On loss, connect and subscribe explicitly, then
+reconcile from the last processed cut.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
