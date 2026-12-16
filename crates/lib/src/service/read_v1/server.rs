@@ -9,7 +9,7 @@ use futures_util::Stream;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, transport::Server};
 use tower::util::MapRequestLayer;
@@ -28,6 +28,7 @@ mod tests;
 
 const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
+const ACTIVE_METADATA_CALLS: usize = 4;
 const CAPTURE_ENTRIES: usize = 2048;
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const CAPTURE_DISCOVERED: usize = 8192;
@@ -52,6 +53,7 @@ impl ReadServer {
                 producer: *uuid::Uuid::new_v4().as_bytes(),
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
+                metadata_calls: None,
             },
         })
     }
@@ -59,6 +61,13 @@ impl ReadServer {
     /// Supply the engine's independent, nonblocking Capture admission decision.
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
         self.service.admission = Some(admission);
+        self
+    }
+
+    /// Expose the native public instance metadata getter before login.
+    /// Disabled by default; does not change Capture admission or authorization.
+    pub fn with_instance_metadata(mut self) -> Self {
+        self.service.metadata_calls = Some(Semaphore::new(ACTIVE_METADATA_CALLS));
         self
     }
 
@@ -102,6 +111,7 @@ struct ReadService {
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
+    metadata_calls: Option<Semaphore>,
 }
 
 #[tonic::async_trait]
@@ -115,6 +125,49 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
+            instance_metadata: self.metadata_calls.is_some(),
+        }))
+    }
+
+    async fn get_instance_metadata(
+        &self,
+        request: Request<InstanceMetadataRequest>,
+    ) -> Result<Response<InstanceMetadataReply>, Status> {
+        use instance_metadata_reply::Result as MetadataResult;
+
+        let request = request.into_inner();
+        if request.revision != REVISION {
+            return Err(Status::unimplemented("unsupported service revision"));
+        }
+        if request.producer.as_slice() != self.producer {
+            return Err(Status::failed_precondition(
+                "unrecognized metadata producer",
+            ));
+        }
+        let calls = self
+            .metadata_calls
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("instance metadata is disabled"))?;
+        let _permit = calls
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("instance metadata call limit reached"))?;
+        let backend = self.instance.backend();
+        let metadata = timeout(METADATA_TIMEOUT, backend.get_instance_metadata())
+            .await
+            .map_err(|_| Status::deadline_exceeded("instance metadata timed out"))?
+            .map_err(|_| Status::internal("instance metadata lookup failed"))?;
+        let result = match metadata {
+            Some(value) => MetadataResult::Metadata(
+                value
+                    .try_into()
+                    .map_err(|_| Status::internal("invalid native instance metadata"))?,
+            ),
+            None => MetadataResult::Absent(MetadataAbsent {}),
+        };
+        Ok(Response::new(InstanceMetadataReply {
+            revision: REVISION,
+            producer: self.producer.to_vec(),
+            result: Some(result),
         }))
     }
 

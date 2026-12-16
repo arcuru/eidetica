@@ -1,9 +1,10 @@
 syntax = "proto3";
 package eidetica.service.v1;
 
-// Local UDS Capture adapter. No credential release or server-side signing.
+// Local UDS adapter. No credential release or server-side signing.
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
+  rpc GetInstanceMetadata(InstanceMetadataRequest) returns (InstanceMetadataReply);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
   // Server: Challenge, then Start, then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
@@ -15,7 +16,30 @@ message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
+  bool instance_metadata = 7;
 }
+
+message InstanceMetadataRequest {
+  uint32 revision = 1;
+  bytes producer = 2; // Must match GetCapabilities.
+}
+
+message InstanceMetadataReply {
+  uint32 revision = 1;
+  bytes producer = 2;
+  oneof result {
+    PublicInstanceMetadata metadata = 3;
+    MetadataAbsent absent = 4;
+  }
+}
+
+message PublicInstanceMetadata {
+  string public_key = 1; // Canonical algorithm-prefixed device public key.
+  string users_db = 2;
+  string databases_db = 3;
+  optional string sync_db = 4;
+}
+message MetadataAbsent {}
 
 message ReadInput {
   oneof frame {

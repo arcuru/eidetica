@@ -15,7 +15,7 @@ use tower::util::MapResponse;
 pub(super) type CheckedChannel = MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
 
 pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
-    // Tonic accepts OK trailers even on HTTP errors. Both RPCs require a
+    // Tonic accepts OK trailers even on HTTP errors. All RPCs require a
     // successful HTTP response. An initial status makes Tonic skip trailer
     // validation, and 0.14.9 can panic decoding status details before polling
     // the body. Deliver a local error instead of forwarding those headers.
