@@ -7,18 +7,22 @@
 //! Target Admins can list pending access requests when that operation is enabled.
 //! Separately enabled access decisions update request bookkeeping, not target Auth.
 //! A separately enabled ticket locator provides only a root and transport hints.
+//! Ticket join is a separate opt-in for local clients trusted to initiate Sync handshakes.
 //! Results identify the serving incarnation within the locally trusted socket,
 //! not an independently authenticated remote or independently verified replica.
 
 mod access_requests;
 mod client;
+mod drain;
 mod local_admin;
 mod server;
+mod ticket_join;
 mod ticket_locator;
 mod wire;
 
 pub use client::ReadClient;
 pub use server::ReadServer;
+pub use ticket_join::{JoinTicketError, JoinTicketOptions};
 
 /// Failures of the explicit access decision RPC. No variant triggers a retry.
 #[derive(Debug, thiserror::Error)]

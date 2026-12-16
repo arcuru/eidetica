@@ -32,6 +32,13 @@ service TicketLocators {
   rpc CreateTicket(stream CreateTicketInput) returns (stream CreateTicketFrame);
 }
 
+// Independent opt-in for local clients trusted to initiate daemon handshakes.
+service TicketJoins {
+  // Client: claim, claim signature, final proof, half-close.
+  // Server: challenge, selected route, terminal result, OK trailers.
+  rpc Join(stream JoinTicketInput) returns (stream JoinTicketFrame);
+}
+
 message CapabilityRequest {}
 message Capabilities {
   uint32 revision = 1;
@@ -42,6 +49,65 @@ message Capabilities {
   bool list_pending_access_requests = 9;
   bool decide_access_requests = 10;
   bool create_ticket = 11;
+  bool join_ticket = 12;
+}
+
+message JoinTicketClaim {
+  uint32 revision = 1;
+  bytes producer = 2;
+  string public_key = 3;
+  string target = 4;
+  repeated TicketAddress addresses = 5;
+  string name = 6;
+  oneof permission {
+    bool read = 7; // Must be true.
+    uint32 write_priority = 8;
+    uint32 admin_priority = 9;
+  }
+  bool direct_membership = 10;
+  optional bytes metadata_json = 11; // Exact signed bytes of a native Doc.
+}
+message JoinTicketInput {
+  oneof frame {
+    JoinTicketClaim claim = 1;
+    bytes signature = 2;
+    JoinTicketFinal proof = 3;
+  }
+}
+message JoinTicketFinal {
+  bytes auth_json = 1; // Native SyncRequestAuth.
+  bytes signature = 2; // RPC-local proof binding the exact auth_json bytes.
+}
+message JoinTicketFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    JoinTicketRoute route = 2;
+    JoinTicketResult terminal = 3;
+  }
+}
+message JoinTicketRoute {
+  TicketAddress address = 1;
+  string peer = 2;
+  Snapshot tips = 3; // Required, always empty.
+}
+message JoinTicketResult {
+  oneof outcome {
+    JoinTicketComplete complete = 1;
+    JoinTicketRequestStatus pending = 2;
+    JoinTicketRequestStatus rejected = 3;
+    JoinTicketFailure failure = 4;
+  }
+}
+message JoinTicketComplete {}
+message JoinTicketRequestStatus {
+  string request_id = 1;
+  string message = 2;
+}
+enum JoinTicketFailure {
+  JOIN_TICKET_FAILURE_UNSPECIFIED = 0;
+  JOIN_TICKET_FAILURE_DENIED = 1;
+  JOIN_TICKET_FAILURE_UNAVAILABLE = 2;
+  JOIN_TICKET_FAILURE_INVALID_INPUT = 3;
 }
 
 message CreateTicketRequest {

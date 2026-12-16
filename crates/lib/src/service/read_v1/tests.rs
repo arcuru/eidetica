@@ -79,6 +79,7 @@ impl reads_server::Reads for Script {
             list_pending_access_requests: false,
             decide_access_requests: false,
             create_ticket: false,
+            join_ticket: false,
         }))
     }
 

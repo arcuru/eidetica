@@ -1,6 +1,6 @@
 use std::{path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use tokio::{
     sync::{Semaphore, watch},
     time::{Instant, timeout},
@@ -17,12 +17,15 @@ use crate::{
 use super::{
     ReadError,
     access_requests::{AccessRequests, INPUT_BYTES, OUTPUT_BYTES},
+    drain::DrainIo,
     local_admin::{LocalAdmin, REQUEST_BYTES, RESULT_BYTES},
+    ticket_join::{self, TicketJoins},
     ticket_locator::{self, TicketLocators},
     wire::*,
 };
 
 pub(super) const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECTION_AGE: Duration = Duration::from_secs(300);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVE_METADATA_CALLS: usize = 4;
 const CAPTURE_ENTRIES: usize = 2048;
@@ -54,6 +57,7 @@ impl ReadServer {
                 list_pending_access_requests: false,
                 decide_access_requests: false,
                 create_ticket: false,
+                join_ticket: false,
             },
         })
     }
@@ -99,10 +103,25 @@ impl ReadServer {
         self
     }
 
+    /// Enable ticket join only on a local listener whose clients are trusted
+    /// to direct daemon Sync handshakes. Disabled by default, independent of
+    /// locator, login and credentials; does not start Sync.
+    pub fn with_ticket_join(mut self) -> Self {
+        self.service.join_ticket = true;
+        self
+    }
+
     /// Serve until the shutdown watch changes or is dropped.
-    pub async fn run(
+    pub async fn run(self, shutdown: watch::Receiver<()>) -> Result<(), tonic::transport::Error> {
+        self.run_with_connection_age(shutdown, CONNECTION_AGE, PROOF_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn run_with_connection_age(
         self,
         mut shutdown: watch::Receiver<()>,
+        connection_age: Duration,
+        drain_grace: Duration,
     ) -> Result<(), tonic::transport::Error> {
         let incoming = async_stream::stream! {
             loop {
@@ -125,10 +144,19 @@ impl ReadServer {
             self.service.producer,
             self.service.create_ticket,
         );
-        Server::builder()
+        let joins = TicketJoins::new(
+            self.service.instance.clone(),
+            self.service.producer,
+            self.service.join_ticket,
+        );
+        let join_enabled = self.service.join_ticket;
+        let mut server = Server::builder()
             .max_concurrent_streams(16)
-            .max_connection_age(Duration::from_secs(300))
-            .max_connection_age_grace(PROOF_TIMEOUT)
+            .max_connection_age(connection_age);
+        if !join_enabled {
+            server = server.max_connection_age_grace(drain_grace);
+        }
+        let router = server
             .add_service(
                 reads_server::ReadsServer::new(self.service)
                     .max_decoding_message_size(MESSAGE_BYTES)
@@ -149,10 +177,32 @@ impl ReadServer {
                     .max_decoding_message_size(ticket_locator::INPUT_BYTES)
                     .max_encoding_message_size(ticket_locator::OUTPUT_BYTES),
             )
-            .serve_with_incoming_shutdown(incoming, async move {
-                let _ = shutdown.changed().await;
-            })
-            .await
+            .add_service(
+                ticket_joins_server::TicketJoinsServer::new(joins)
+                    .max_decoding_message_size(ticket_join::INPUT_BYTES)
+                    .max_encoding_message_size(ticket_join::OUTPUT_BYTES),
+            );
+        let watchdog_shutdown = shutdown.clone();
+        let shutdown = async move {
+            let _ = shutdown.changed().await;
+        };
+        if join_enabled {
+            // Tonic 0.14.9 sends GOAWAY at age only without its force-close
+            // grace option. Supply our own connection-local force close.
+            let guarded = incoming.map(move |socket| {
+                DrainIo::new(
+                    socket?,
+                    connection_age,
+                    drain_grace,
+                    watchdog_shutdown.clone(),
+                )
+            });
+            router.serve_with_incoming_shutdown(guarded, shutdown).await
+        } else {
+            router
+                .serve_with_incoming_shutdown(incoming, shutdown)
+                .await
+        }
     }
 }
 
@@ -168,6 +218,7 @@ struct ReadService {
     list_pending_access_requests: bool,
     decide_access_requests: bool,
     create_ticket: bool,
+    join_ticket: bool,
 }
 
 #[tonic::async_trait]
@@ -186,6 +237,7 @@ impl reads_server::Reads for ReadService {
             list_pending_access_requests: self.list_pending_access_requests,
             decide_access_requests: self.decide_access_requests,
             create_ticket: self.create_ticket,
+            join_ticket: self.join_ticket,
         }))
     }
 
