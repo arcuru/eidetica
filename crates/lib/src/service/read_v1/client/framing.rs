@@ -71,13 +71,14 @@ fn local_admin_error(headers: &HeaderMap) -> Option<Status> {
     }
     let mut statuses = headers.get_all(Status::GRPC_STATUS).iter();
     let code = match (statuses.next()?.as_bytes(), statuses.next()) {
+        (b"3", None) => tonic::Code::InvalidArgument,
         (b"7", None) => tonic::Code::PermissionDenied,
         (b"8", None) => tonic::Code::ResourceExhausted,
         (b"9", None) => tonic::Code::FailedPrecondition,
         (b"12", None) => tonic::Code::Unimplemented,
         _ => return None,
     };
-    Some(Status::new(code, "local account listing failed"))
+    Some(Status::new(code, "local admin listing failed"))
 }
 
 #[derive(Clone, Copy)]

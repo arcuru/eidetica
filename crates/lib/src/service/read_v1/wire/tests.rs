@@ -48,6 +48,26 @@ fn local_account_listing_negotiates_only_tag_16() {
 }
 
 #[test]
+fn pending_access_listing_negotiates_only_tag_9() {
+    let encoded = Capabilities {
+        list_pending_access_requests: true,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert_eq!(encoded, [0x48, 1]); // tag 9, varint true
+    let current = Capabilities::decode(encoded.as_slice()).unwrap();
+    assert!(current.list_pending_access_requests);
+    assert!(!current.instance_metadata && !current.list_local_accounts);
+    for older in [&[][..], &[0x38, 1, 0x40, 1], &[0x78, 1, 0x80, 0x01, 1]] {
+        assert!(
+            !Capabilities::decode(older)
+                .unwrap()
+                .list_pending_access_requests
+        );
+    }
+}
+
+#[test]
 fn instance_metadata_capability_emits_only_tag_15() {
     #[derive(Clone, PartialEq, Message)]
     struct DraftMetadataCapability {
