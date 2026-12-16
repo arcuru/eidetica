@@ -1,0 +1,12 @@
+[package]
+name = "example-mergelab"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Offline write reconciliation example using Eidetica"
+publish = false
+
+[dependencies]
+eidetica = { path = "../../crates/lib", default-features = false }
+tokio = { workspace = true }
