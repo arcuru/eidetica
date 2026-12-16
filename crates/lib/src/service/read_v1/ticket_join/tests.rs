@@ -730,6 +730,53 @@ async fn ticket_join_direct_membership_is_not_a_wildcard_grant() {
 }
 
 #[tokio::test]
+async fn ticket_join_drains_past_connection_age() {
+    const AGE: Duration = Duration::from_secs(2);
+
+    let pair = Pair::new(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.sock");
+    let server = ReadServer::bind(pair.daemon.clone(), &path)
+        .await
+        .unwrap()
+        .with_ticket_join()
+        .with_instance_metadata();
+    let (stop, rx) = watch::channel(());
+    let server = tokio::spawn(server.run_with_connection_age(rx, AGE));
+    let sdk = ReadClient::connect(&path).await.unwrap();
+    assert!(sdk.get_instance_metadata().await.unwrap().is_some());
+
+    pair.traffic.block_tree.store(true, Ordering::Relaxed);
+    let key = PrivateKey::generate();
+    let join = sdk.join_ticket(&pair.ticket, &key, options(false));
+    tokio::pin!(join);
+    tokio::select! {
+        result = &mut join => panic!("join finished before native dispatch: {result:?}"),
+        started = timeout(WAIT, pair.traffic.tree_started.notified()) => started.unwrap(),
+    }
+
+    // Native work cannot finish until released. Wait past even the old forced
+    // close, and verify the pinned connection no longer accepts new calls.
+    tokio::time::sleep(AGE + PROOF_TIMEOUT).await;
+    timeout(WAIT, async {
+        while sdk.get_instance_metadata().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("aged connection still accepts new calls");
+    pair.traffic.resume_tree.notify_one();
+    let result = timeout(WAIT, &mut join).await.unwrap();
+    assert!(
+        matches!(result, Err(JoinTicketError::BootstrapPending { ref request_id, .. }) if !request_id.is_empty()),
+        "expected typed Pending after drain, got {result:?}"
+    );
+    pair.traffic.assert(&["handshake", "handshake", "tree"]);
+    drop(stop);
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn ticket_join_client_disconnect_after_dispatch_keeps_operation() {
     let pair = Pair::new(true).await;
     let socket = Socket::start(&pair.daemon, true).await;

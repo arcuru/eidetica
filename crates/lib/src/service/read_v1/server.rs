@@ -24,6 +24,7 @@ use super::{
 };
 
 pub(super) const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECTION_AGE: Duration = Duration::from_secs(300);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVE_METADATA_CALLS: usize = 4;
 const CAPTURE_ENTRIES: usize = 2048;
@@ -110,9 +111,14 @@ impl ReadServer {
     }
 
     /// Serve until the shutdown watch changes or is dropped.
-    pub async fn run(
+    pub async fn run(self, shutdown: watch::Receiver<()>) -> Result<(), tonic::transport::Error> {
+        self.run_with_connection_age(shutdown, CONNECTION_AGE).await
+    }
+
+    pub(super) async fn run_with_connection_age(
         self,
         mut shutdown: watch::Receiver<()>,
+        connection_age: Duration,
     ) -> Result<(), tonic::transport::Error> {
         let incoming = async_stream::stream! {
             loop {
@@ -140,10 +146,19 @@ impl ReadServer {
             self.service.producer,
             self.service.join_ticket,
         );
-        Server::builder()
+        let server = Server::builder()
             .max_concurrent_streams(16)
-            .max_connection_age(Duration::from_secs(300))
-            .max_connection_age_grace(PROOF_TIMEOUT)
+            .max_connection_age(connection_age);
+        // Tonic 0.14.9 with a grace value waits age + grace and then closes
+        // outright, without starting GOAWAY at age. On a join-enabled socket,
+        // use its graceful-only age cutoff so an accepted join can send trailers.
+        // Non-join handlers retain their own proof and work deadlines.
+        let mut server = if self.service.join_ticket {
+            server
+        } else {
+            server.max_connection_age_grace(PROOF_TIMEOUT)
+        };
+        server
             .add_service(
                 reads_server::ReadsServer::new(self.service)
                     .max_decoding_message_size(MESSAGE_BYTES)

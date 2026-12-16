@@ -100,6 +100,8 @@ Preparation selects one hint with native route preference and advertises empty t
 
 Each proof has a three-second input budget; each admission check has a separate three-second budget. The daemon bounds preparation to 135 seconds, including the native transport-tier deadlines. Inputs are capped at 24 KiB per frame, with at most 16 ordered hints, 4 KiB per hint, a 256-byte name, and 8 KiB of optional native `Doc` JSON. The SDK bounds the time before final submission to 145 seconds. Four calls can run concurrently across connections, and a dispatched operation holds its slot until the native exchange exits, even if the client disconnects. No short projection timeout cancels that exchange.
 
+On a join-enabled listener, connections begin HTTP/2 graceful shutdown at 300 seconds: GOAWAY stops new RPCs while admitted streams can finish, including the join's terminal reply and trailers. This does not change the proof and work deadlines for non-join RPCs. On listeners without ticket join, the connection still closes forcibly after 300 seconds plus the existing three-second grace.
+
 The SDK requires one typed terminal result (up to 16 KiB) and clean OK trailers. Pending and Rejected preserve the native request ID and message and do not publish a target relationship. A lost or malformed reply after final submission is `JoinTicketError::Uncertain`, not evidence of refusal or rollback. The SDK never reconnects, retries, chooses another route after selection, or falls back to legacy.
 
 ## Wire Protocol
