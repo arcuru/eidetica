@@ -13,6 +13,7 @@
 
 mod access_requests;
 mod client;
+mod drain;
 mod local_admin;
 mod server;
 mod ticket_join;

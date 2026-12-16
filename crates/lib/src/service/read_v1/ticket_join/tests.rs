@@ -73,18 +73,25 @@ impl Socket {
         &self,
         claim: JoinTicketClaim,
     ) -> (mpsc::Sender<JoinTicketInput>, Streaming<JoinTicketFrame>) {
-        let (send, recv) = mpsc::channel(1);
-        send.try_send(input(Input::Claim(claim))).unwrap();
-        let mut request = Request::new(ReceiverStream::new(recv));
-        request.set_timeout(WAIT);
-        let body = self.raw.clone().join(request).await.unwrap().into_inner();
-        (send, body)
+        begin_join(&self.raw, claim).await
     }
 
     async fn stop(self) {
         drop((self.sdk, self.raw, self.stop));
         timeout(WAIT, self.task).await.unwrap().unwrap().unwrap();
     }
+}
+
+async fn begin_join(
+    raw: &Client,
+    claim: JoinTicketClaim,
+) -> (mpsc::Sender<JoinTicketInput>, Streaming<JoinTicketFrame>) {
+    let (send, recv) = mpsc::channel(1);
+    send.try_send(input(Input::Claim(claim))).unwrap();
+    let mut request = Request::new(ReceiverStream::new(recv));
+    request.set_timeout(WAIT);
+    let body = raw.clone().join(request).await.unwrap().into_inner();
+    (send, body)
 }
 
 fn input(frame: Input) -> JoinTicketInput {
@@ -111,7 +118,19 @@ async fn prepare(
     Streaming<JoinTicketFrame>,
     Challenge,
 ) {
-    let (send, mut body) = socket.begin(claim.clone()).await;
+    prepare_on(&socket.raw, claim, key).await
+}
+
+async fn prepare_on(
+    raw: &Client,
+    claim: &JoinTicketClaim,
+    key: &PrivateKey,
+) -> (
+    mpsc::Sender<JoinTicketInput>,
+    Streaming<JoinTicketFrame>,
+    Challenge,
+) {
+    let (send, mut body) = begin_join(raw, claim.clone()).await;
     let challenge = challenge(&mut body).await;
     send.send(input(Input::Signature(
         key.sign(&claim_transcript(&challenge, claim)),
@@ -140,6 +159,7 @@ struct Traffic {
     events: Mutex<Vec<&'static str>>,
     alternate: AtomicBool,
     block_tree: AtomicBool,
+    large_pending: AtomicBool,
     tree_started: Notify,
     resume_tree: Notify,
 }
@@ -179,6 +199,12 @@ impl SyncTransport for Loopback {
         if event == "tree" && self.traffic.block_tree.load(Ordering::Relaxed) {
             self.traffic.tree_started.notify_one();
             self.traffic.resume_tree.notified().await;
+        }
+        if event == "tree" && self.traffic.large_pending.load(Ordering::Relaxed) {
+            return Ok(SyncResponse::BootstrapPending {
+                request_id: "synthetic".into(),
+                message: "p".repeat(8192),
+            });
         }
         let peer = if self.traffic.alternate.load(Ordering::Relaxed) {
             &self.alternate
@@ -742,7 +768,7 @@ async fn ticket_join_drains_past_connection_age() {
         .with_ticket_join()
         .with_instance_metadata();
     let (stop, rx) = watch::channel(());
-    let server = tokio::spawn(server.run_with_connection_age(rx, AGE));
+    let server = tokio::spawn(server.run_with_connection_age(rx, AGE, PROOF_TIMEOUT));
     let sdk = ReadClient::connect(&path).await.unwrap();
     assert!(sdk.get_instance_metadata().await.unwrap().is_some());
 
@@ -771,6 +797,184 @@ async fn ticket_join_drains_past_connection_age() {
         matches!(result, Err(JoinTicketError::BootstrapPending { ref request_id, .. }) if !request_id.is_empty()),
         "expected typed Pending after drain, got {result:?}"
     );
+    pair.traffic.assert(&["handshake", "handshake", "tree"]);
+    drop(stop);
+    timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn ticket_join_age_reclaims_stalled_unix_streams() {
+    assert_stalled_unix_cleanup(true, false).await;
+}
+
+#[tokio::test]
+async fn ticket_join_shutdown_reclaims_stalled_unix_streams() {
+    assert_stalled_unix_cleanup(true, true).await;
+}
+
+#[tokio::test]
+async fn ticket_join_disabled_listener_still_force_closes_at_age() {
+    assert_stalled_unix_cleanup(false, false).await;
+}
+
+async fn assert_stalled_unix_cleanup(enabled: bool, shutdown: bool) {
+    const AGE: Duration = Duration::from_millis(750);
+    const GRACE: Duration = Duration::from_millis(250);
+    // The transport must close before the handler's three-second proof timer.
+    const CLOSE_WAIT: Duration = Duration::from_millis(2500);
+
+    let instance = local_instance().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.sock");
+    let server = ReadServer::bind(instance, &path).await.unwrap();
+    let server = if enabled {
+        server.with_ticket_join()
+    } else {
+        server
+    };
+    let (stop, rx) = watch::channel(());
+    let age = if shutdown { WAIT * 2 } else { AGE };
+    let mut server = tokio::spawn(server.run_with_connection_age(rx, age, GRACE));
+    let endpoint = Endpoint::from_shared(format!("unix:{}", path.display())).unwrap();
+    let caps = reads_client::ReadsClient::new(endpoint.connect().await.unwrap())
+        .get_capabilities(CapabilityRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(caps.join_ticket, enabled);
+    // No DATA can leave this connection, but Tonic still receives headers.
+    let channel = endpoint
+        .clone()
+        .initial_stream_window_size(0)
+        .connect()
+        .await
+        .unwrap();
+    let mut reads = reads_client::ReadsClient::new(channel.clone());
+    let (_read_send, read_recv) = mpsc::channel(1);
+    let mut read_body = reads
+        .read(ReceiverStream::new(read_recv))
+        .await
+        .unwrap()
+        .into_inner();
+    let key = PrivateKey::generate();
+    let ticket = DatabaseTicket::with_addresses(
+        ID::from_dagcbor_bytes(b"synthetic stalled stream"),
+        vec![Address::new("synthetic", "peer")],
+    );
+    let producer = caps.producer.try_into().unwrap();
+    let claim = make_claim(producer, &ticket, &key, options(false)).unwrap();
+    let mut stalled = Vec::new();
+    if enabled {
+        for _ in 0..ACTIVE_CALLS {
+            let (send, recv) = mpsc::channel(1);
+            send.try_send(input(Input::Claim(claim.clone()))).unwrap();
+            let body = client(channel.clone())
+                .join(ReceiverStream::new(recv))
+                .await
+                .unwrap()
+                .into_inner();
+            stalled.push((send, body));
+        }
+    }
+
+    if shutdown {
+        stop.send(()).unwrap();
+        timeout(CLOSE_WAIT, &mut server)
+            .await
+            .expect("listener shutdown waited for a stalled client")
+            .unwrap()
+            .unwrap();
+    }
+    let error = timeout(CLOSE_WAIT, read_body.message())
+        .await
+        .expect("aged connection did not close")
+        .unwrap_err();
+    assert_ne!(
+        error.code(),
+        Code::DeadlineExceeded,
+        "handler timeout is not transport cleanup"
+    );
+    for (_, body) in &mut stalled {
+        let error = timeout(CLOSE_WAIT, body.message())
+            .await
+            .expect("stalled join did not close")
+            .unwrap_err();
+        assert_ne!(
+            error.code(),
+            Code::DeadlineExceeded,
+            "proof timeout is not transport cleanup"
+        );
+    }
+
+    if !shutdown {
+        if enabled {
+            // Keep all original client handles alive; only server-side cleanup
+            // can free a permit for a healthy client on a fresh connection.
+            let recovered = endpoint.connect().await.unwrap();
+            let (send, recv) = mpsc::channel(1);
+            send.try_send(input(Input::Claim(claim))).unwrap();
+            let mut body = client(recovered)
+                .join(ReceiverStream::new(recv))
+                .await
+                .unwrap()
+                .into_inner();
+            timeout(WAIT, challenge(&mut body)).await.unwrap();
+        }
+        stop.send(()).unwrap();
+        timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ticket_join_aged_delivery_closes_without_body_polling() {
+    const AGE: Duration = Duration::from_secs(2);
+    const GRACE: Duration = Duration::from_millis(250);
+
+    let pair = Pair::new(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.sock");
+    let server = ReadServer::bind(pair.daemon.clone(), &path)
+        .await
+        .unwrap()
+        .with_ticket_join();
+    let (stop, rx) = watch::channel(());
+    let server = tokio::spawn(server.run_with_connection_age(rx, AGE, GRACE));
+    let endpoint = Endpoint::from_shared(format!("unix:{}", path.display())).unwrap();
+    let channel = endpoint
+        .initial_stream_window_size(512)
+        .connect()
+        .await
+        .unwrap();
+    let caps = reads_client::ReadsClient::new(channel.clone())
+        .get_capabilities(CapabilityRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    pair.traffic.block_tree.store(true, Ordering::Relaxed);
+    pair.traffic.large_pending.store(true, Ordering::Relaxed);
+    let key = PrivateKey::generate();
+    let claim = make_claim(
+        caps.producer.try_into().unwrap(),
+        &pair.ticket,
+        &key,
+        options(false),
+    )
+    .unwrap();
+    let (send, mut body, ch) = prepare_on(&client(channel.clone()), &claim, &key).await;
+    let auth = native_proof(&key, &pair.source.id(), pair.target(), &Cut::EMPTY, None);
+    send.send(input(Input::Proof(sign_final(&key, &ch, &auth).unwrap())))
+        .await
+        .unwrap();
+    drop(send);
+    timeout(WAIT, pair.traffic.tree_started.notified())
+        .await
+        .unwrap();
+    // Cross the age cutoff with native work still running. After release the
+    // 8 KiB reply cannot fit in the window until we read the response body.
+    tokio::time::sleep(AGE + GRACE).await;
+    pair.traffic.resume_tree.notify_one();
+    tokio::time::sleep(GRACE * 4).await;
+    assert!(timeout(WAIT, body.message()).await.unwrap().is_err());
     pair.traffic.assert(&["handshake", "handshake", "tree"]);
     drop(stop);
     timeout(WAIT, server).await.unwrap().unwrap().unwrap();

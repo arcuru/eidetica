@@ -24,6 +24,7 @@ use crate::{
 
 use super::{
     ReadError,
+    drain::Drain,
     server::PROOF_TIMEOUT,
     wire::{self, *},
 };
@@ -111,6 +112,11 @@ impl ticket_joins_server::TicketJoins for TicketJoins {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("ticket join call limit reached"))?;
+        let drain = request
+            .extensions()
+            .get::<Drain>()
+            .cloned()
+            .ok_or_else(|| Status::internal("missing ticket join connection drain"))?;
         let instance = self.instance.clone();
         let producer = self.producer;
         let mut input = request.into_inner();
@@ -129,10 +135,14 @@ impl ticket_joins_server::TicketJoins for TicketJoins {
                 return;
             };
             key.verify(&claim_transcript(&challenge, &claim), &proof).map_err(|_| denied())?;
+            let prepare_until = Instant::now() + ADMISSION_TIMEOUT + PREPARE_TIMEOUT;
+            let preparation = drain.begin(Some(prepare_until))?;
             check_admission(&instance, target, &key).await?;
             let sync = instance.sync().ok_or_else(|| Status::failed_precondition("Sync is not enabled"))?;
-            let (address, peer, tips) = timeout(PREPARE_TIMEOUT, sync.prepare_ticket_bootstrap(&ticket))
+            let route_until = prepare_until.min(Instant::now() + PREPARE_TIMEOUT);
+            let (address, peer, tips) = timeout_at(route_until, sync.prepare_ticket_bootstrap(&ticket))
                 .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+            drop(preparation);
             let final_deadline = Instant::now() + PROOF_TIMEOUT;
             yield frame(Frame::Route(JoinTicketRoute {
                 address: Some(encode_address(&address)),
@@ -165,6 +175,7 @@ impl ticket_joins_server::TicketJoins for TicketJoins {
                 dependency_path: vec![],
                 bounds: None,
             };
+            let admission = drain.begin(Some(Instant::now() + ADMISSION_TIMEOUT))?;
             if let Err(error) = check_admission(&instance, target, &key).await {
                 let failure = if error.code() == tonic::Code::PermissionDenied {
                     JoinTicketFailure::Denied
@@ -176,11 +187,16 @@ impl ticket_joins_server::TicketJoins for TicketJoins {
             }
             // Once dispatched, a lost stream cannot cancel this native operation
             // or release its slot. Do not apply a read deadline to the transfer.
+            let delivery = drain.begin(None)?;
+            drop(admission);
+            let exchange = delivery.clone();
             let operation = tokio::spawn(async move {
                 let _permit = permit;
+                let _exchange = exchange;
                 sync.bootstrap_with_signed_request(&address, &peer, request).await
             });
             let result = operation.await.map_err(|_| Status::internal("ticket join interrupted"))?;
+            drop(delivery);
             yield terminal(native_outcome(result))?;
         };
         Ok(Response::new(Box::pin(frames)))

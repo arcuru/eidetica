@@ -1,6 +1,6 @@
 use std::{path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use tokio::{
     sync::{Semaphore, watch},
     time::{Instant, timeout},
@@ -17,6 +17,7 @@ use crate::{
 use super::{
     ReadError,
     access_requests::{AccessRequests, INPUT_BYTES, OUTPUT_BYTES},
+    drain::DrainIo,
     local_admin::{LocalAdmin, REQUEST_BYTES, RESULT_BYTES},
     ticket_join::{self, TicketJoins},
     ticket_locator::{self, TicketLocators},
@@ -112,13 +113,15 @@ impl ReadServer {
 
     /// Serve until the shutdown watch changes or is dropped.
     pub async fn run(self, shutdown: watch::Receiver<()>) -> Result<(), tonic::transport::Error> {
-        self.run_with_connection_age(shutdown, CONNECTION_AGE).await
+        self.run_with_connection_age(shutdown, CONNECTION_AGE, PROOF_TIMEOUT)
+            .await
     }
 
     pub(super) async fn run_with_connection_age(
         self,
         mut shutdown: watch::Receiver<()>,
         connection_age: Duration,
+        drain_grace: Duration,
     ) -> Result<(), tonic::transport::Error> {
         let incoming = async_stream::stream! {
             loop {
@@ -146,19 +149,14 @@ impl ReadServer {
             self.service.producer,
             self.service.join_ticket,
         );
-        let server = Server::builder()
+        let join_enabled = self.service.join_ticket;
+        let mut server = Server::builder()
             .max_concurrent_streams(16)
             .max_connection_age(connection_age);
-        // Tonic 0.14.9 with a grace value waits age + grace and then closes
-        // outright, without starting GOAWAY at age. On a join-enabled socket,
-        // use its graceful-only age cutoff so an accepted join can send trailers.
-        // Non-join handlers retain their own proof and work deadlines.
-        let mut server = if self.service.join_ticket {
-            server
-        } else {
-            server.max_connection_age_grace(PROOF_TIMEOUT)
-        };
-        server
+        if !join_enabled {
+            server = server.max_connection_age_grace(drain_grace);
+        }
+        let router = server
             .add_service(
                 reads_server::ReadsServer::new(self.service)
                     .max_decoding_message_size(MESSAGE_BYTES)
@@ -183,11 +181,28 @@ impl ReadServer {
                 ticket_joins_server::TicketJoinsServer::new(joins)
                     .max_decoding_message_size(ticket_join::INPUT_BYTES)
                     .max_encoding_message_size(ticket_join::OUTPUT_BYTES),
-            )
-            .serve_with_incoming_shutdown(incoming, async move {
-                let _ = shutdown.changed().await;
-            })
-            .await
+            );
+        let watchdog_shutdown = shutdown.clone();
+        let shutdown = async move {
+            let _ = shutdown.changed().await;
+        };
+        if join_enabled {
+            // Tonic 0.14.9 sends GOAWAY at age only without its force-close
+            // grace option. Supply our own connection-local force close.
+            let guarded = incoming.map(move |socket| {
+                DrainIo::new(
+                    socket?,
+                    connection_age,
+                    drain_grace,
+                    watchdog_shutdown.clone(),
+                )
+            });
+            router.serve_with_incoming_shutdown(guarded, shutdown).await
+        } else {
+            router
+                .serve_with_incoming_shutdown(incoming, shutdown)
+                .await
+        }
     }
 }
 
