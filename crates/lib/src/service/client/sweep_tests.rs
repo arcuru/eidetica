@@ -1,8 +1,9 @@
-//! The idle-watch sweep must distinguish local queueing from a silent peer.
+//! Idle-watch and lease cleanup must distinguish local queueing from a silent peer.
 
 use super::tests::connect_peer;
 use super::*;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// Stands in for `UNSUBSCRIBE_RTT_TIMEOUT` so tests need not wait five seconds.
@@ -32,13 +33,16 @@ fn read(conn: &RemoteConnection) -> impl Future<Output = crate::Result<Vec<Entry
     )
 }
 
-async fn next_op(peer: &mut UnixStream) -> DatabaseOp {
-    let request: ServiceRequest = tokio::time::timeout(TIMEOUT, read_frame(peer))
+async fn next_request(peer: &mut UnixStream) -> ServiceRequest {
+    tokio::time::timeout(TIMEOUT, read_frame(peer))
         .await
         .expect("peer received no request")
         .unwrap()
-        .expect("client closed the connection");
-    match request {
+        .expect("client closed the connection")
+}
+
+async fn next_op(peer: &mut UnixStream) -> DatabaseOp {
+    match next_request(peer).await {
         ServiceRequest::AuthenticatedDb(request) => request.op,
         other => panic!("expected an authenticated request, got {other:?}"),
     }
@@ -155,6 +159,91 @@ async fn lease_cleanup_times_only_the_admitted_request() {
         .unwrap()
         .unwrap();
     assert!(*loss.borrow());
+}
+
+async fn assert_lease_cleanup_waits_for_fifo(
+    conn: &RemoteConnection,
+    peer: &mut UnixStream,
+    head_response: ServiceResponse,
+) {
+    let grant = Uuid::new_v4();
+    conn.spawn_lease_cleanup(
+        ID::default(),
+        DatabaseOp::ReleaseLease {
+            name: "runtime".into(),
+            grant_id: grant,
+        },
+        BUDGET,
+    );
+
+    // Start observing only once cleanup has taken the auth lock. Neither FIFO
+    // head owns it, so the lock is a start barrier, not what delays cleanup.
+    tokio::time::timeout(TIMEOUT, async {
+        while conn.inner.authentication.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("lease cleanup did not acquire the auth lock");
+    // Read only one byte: either data or EOF is a failure while the head is held.
+    assert!(
+        tokio::time::timeout(BUDGET * 4, peer.read(&mut [0]))
+            .await
+            .is_err(),
+        "cleanup sent data or closed the socket before the FIFO drained"
+    );
+
+    respond(peer, head_response).await;
+    assert!(matches!(
+        next_op(peer).await,
+        DatabaseOp::ReleaseLease { grant_id, .. } if grant_id == grant
+    ));
+    respond(peer, ServiceResponse::Ok).await;
+
+    // This authenticated read can proceed only after cleanup handles its reply.
+    let (result, ()) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(read(conn), async {
+            assert!(matches!(
+                next_op(peer).await,
+                DatabaseOp::GetStoreEntries { .. }
+            ));
+            respond(peer, ServiceResponse::Entries(vec![])).await;
+        })
+    })
+    .await
+    .expect("lease cleanup stranded the next read");
+    result.expect("acknowledged cleanup retired the connection");
+}
+
+#[tokio::test]
+async fn lease_cleanup_waits_for_live_metadata_response() {
+    let (conn, mut peer) = connect_peer().await;
+    let mut held = Box::pin(conn.request(ServiceRequest::GetInstanceMetadata));
+    tokio::select! {
+        biased;
+        result = &mut held => panic!("metadata request completed without a reply: {result:?}"),
+        request = next_request(&mut peer) => assert!(matches!(request, ServiceRequest::GetInstanceMetadata)),
+    }
+    assert_lease_cleanup_waits_for_fifo(&conn, &mut peer, ServiceResponse::InstanceMetadata(None))
+        .await;
+    assert!(matches!(
+        tokio::time::timeout(TIMEOUT, held).await.unwrap().unwrap(),
+        ServiceResponse::InstanceMetadata(None)
+    ));
+}
+
+#[tokio::test]
+async fn lease_cleanup_waits_for_abandoned_authenticated_response() {
+    let (conn, mut peer) = connect_peer().await;
+    let mut held = Box::pin(read(&conn));
+    tokio::select! {
+        biased;
+        result = &mut held => panic!("read completed without a reply: {result:?}"),
+        op = next_op(&mut peer) => assert!(matches!(op, DatabaseOp::GetStoreEntries { .. })),
+    }
+    // The frame is on the wire, so dropping the future leaves its FIFO slot.
+    drop(held);
+    assert_lease_cleanup_waits_for_fifo(&conn, &mut peer, ServiceResponse::Entries(vec![])).await;
 }
 
 #[tokio::test]

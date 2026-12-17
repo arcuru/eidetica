@@ -141,6 +141,7 @@ struct PendingRequest {
     response: oneshot::Sender<ServiceResponse>,
     // A cancelled acquisition must not leave an unobservable grant behind.
     abandoned_grant: Option<Arc<PendingLeaseAcquire>>,
+    registering_watch: Option<(LeaseKey, Uuid)>,
 }
 
 // The request future and its pending FIFO slot each own this token. If the
@@ -173,6 +174,7 @@ impl Drop for PendingLeaseAcquire {
 }
 
 struct RemoteLeaseWatch {
+    registered: bool,
     key: LeaseKey,
     tx: watch::Sender<Option<LeaseStatus>>,
 }
@@ -196,8 +198,8 @@ struct RemoteConnectionInner {
     /// It closes both directions even while a frame write holds `writer`.
     shutdown_socket: std::os::unix::net::UnixStream,
     /// Owns the write half of the socket. `tokio::sync::Mutex` because
-    /// `write_frame` is async (held across awaits). Only ever held for the
-    /// duration of one frame's write plus the FIFO push into [`Self::pending`];
+    /// `write_frame` is async. Background cleanup also holds this while
+    /// draining earlier replies; ordinary callers hold it only for one frame;
     /// the await on the response itself happens *after* the lock is released
     /// so concurrent callers don't serialise on read-side latency.
     writer: Mutex<Option<OwnedWriteHalf>>,
@@ -207,6 +209,8 @@ struct RemoteConnectionInner {
     /// VecDeque is guarded by a plain `std::sync::Mutex` — never held
     /// across an await — so it can't deadlock with the writer lock.
     pending: std::sync::Mutex<VecDeque<PendingRequest>>,
+    drained: tokio::sync::Notify,
+    runtime: tokio::runtime::Handle,
     /// Set once by [`RemoteConnection::attach_instance`] right after
     /// `Instance::connect` has finished building the Instance. The reader
     /// task reads (cheap clone of the inner `Weak`) on each
@@ -314,6 +318,7 @@ impl RemoteConnectionInner {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         self.pending_lock().clear();
+        self.drained.notify_one();
         let subscriptions =
             std::mem::take(&mut *self.subscriptions.lock().unwrap_or_else(|p| p.into_inner()));
         let instance = self
@@ -465,6 +470,8 @@ impl RemoteConnection {
         }
 
         let inner = Arc::new(RemoteConnectionInner {
+            drained: tokio::sync::Notify::new(),
+            runtime: tokio::runtime::Handle::current(),
             shutdown_socket,
             writer: Mutex::new(Some(writer)),
             pending: std::sync::Mutex::new(VecDeque::new()),
@@ -580,6 +587,43 @@ impl RemoteConnection {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(connection_aborted());
         }
+        self.request_locked(req, self.inner.writer.lock().await)
+            .await
+    }
+
+    // The daemon dispatches serially. Even a cancelled caller leaves a FIFO
+    // slot until its response arrives. Reserve the next write while draining
+    // those slots, then bound both the cleanup frame write and its response.
+    async fn timed_cleanup(
+        &self,
+        req: ServiceRequest,
+        budget: std::time::Duration,
+    ) -> Result<crate::Result<ServiceResponse>, tokio::time::error::Elapsed> {
+        let writer = self.inner.writer.lock().await;
+        while !self.inner.pending_lock().is_empty() {
+            self.inner.drained.notified().await;
+        }
+        tokio::time::timeout(budget, self.request_locked(req, writer)).await
+    }
+
+    async fn request_locked(
+        &self,
+        req: ServiceRequest,
+        mut writer: tokio::sync::MutexGuard<'_, Option<OwnedWriteHalf>>,
+    ) -> crate::Result<ServiceResponse> {
+        let registering_watch = match &req {
+            ServiceRequest::AuthenticatedDb(request) => match &request.op {
+                DatabaseOp::WatchLease { name, watch_id } => Some((
+                    LeaseKey {
+                        root: request.root_id.clone(),
+                        name: name.clone(),
+                    },
+                    *watch_id,
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
         let abandoned_grant = match &req {
             ServiceRequest::AuthenticatedDb(request) => match &request.op {
                 DatabaseOp::TryAcquireLease { name } => Some(Arc::new(PendingLeaseAcquire {
@@ -597,7 +641,6 @@ impl RemoteConnection {
         };
         let (tx, rx) = oneshot::channel::<ServiceResponse>();
         {
-            let mut writer = self.inner.writer.lock().await;
             // Re-check under the writer lock to close the race where the
             // reader exits and clears `pending` between our pre-check and
             // this point. If we observe `closed` now, drop our oneshot on
@@ -615,6 +658,7 @@ impl RemoteConnection {
             self.inner.pending_lock().push_back(PendingRequest {
                 response: tx,
                 abandoned_grant: abandoned_grant.clone(),
+                registering_watch,
             });
             // Reader teardown publishes closed before draining pending. The
             // slot must exist before this last check or it can miss the drain.
@@ -624,6 +668,7 @@ impl RemoteConnection {
             write_frame(frame.writer.as_mut().ok_or_else(connection_aborted)?, &req).await?;
             frame.complete = true;
         }
+        drop(writer);
         let response = rx.await.map_err(|_| connection_aborted())?;
         if let Some(acquisition) = &abandoned_grant {
             acquisition.accepted.store(true, Ordering::Release);
@@ -754,6 +799,7 @@ impl RemoteConnection {
             .insert(
                 id,
                 RemoteLeaseWatch {
+                    registered: false,
                     key: key.clone(),
                     tx,
                 },
@@ -771,7 +817,7 @@ impl RemoteConnection {
             .inspect_err(|_| {
                 // A rejected registration needs no unwatch. In particular, do
                 // not accumulate deferred cleanups for unauthenticated reads.
-                // Cancellation skips this path and still runs Drop cleanup.
+                // On cancellation the reader handles a late success.
                 self.inner
                     .lease_watches
                     .lock()
@@ -828,7 +874,7 @@ impl RemoteConnection {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&id)
-                .is_none()
+                .is_none_or(|watch| !watch.registered)
             {
                 return;
             }
@@ -848,15 +894,12 @@ impl RemoteConnection {
     }
 
     fn spawn_lease_cleanup(&self, root: ID, op: DatabaseOp, budget: std::time::Duration) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let conn = Self {
             inner: self.inner.clone(),
             _live: None,
             signer: None,
         };
-        runtime.spawn(async move {
+        self.inner.runtime.spawn(async move {
             // Another authenticated round trip is local queueing, not peer delay.
             let mut deferred = conn.inner.authentication.lock().await;
             if conn.inner.closed.load(Ordering::Acquire) {
@@ -864,7 +907,7 @@ impl RemoteConnection {
             }
             let identity = conn.session_identity().unwrap_or_default();
             let request = Self::authenticated_db_request(root.clone(), identity, op.clone());
-            match tokio::time::timeout(budget, conn.request(request)).await {
+            match conn.timed_cleanup(request, budget).await {
                 Ok(Ok(ServiceResponse::Ok)) => {}
                 Ok(Ok(ServiceResponse::Error(e)))
                     if e.module == "auth" && e.kind == "InvalidAuthConfiguration" =>
@@ -1865,7 +1908,14 @@ async fn run_reader_task(mut reader: OwnedReadHalf, inner: Arc<RemoteConnectionI
 
         match frame {
             IncomingServerFrame::Response(resp) => {
-                let next = inner.pending_lock().pop_front();
+                let next = {
+                    let mut pending = inner.pending_lock();
+                    let next = pending.pop_front();
+                    if pending.is_empty() {
+                        inner.drained.notify_one();
+                    }
+                    next
+                };
                 match next {
                     Some(pending) => {
                         if let ServiceResponse::LeaseAcquired(LeaseAcquireResponse::Granted {
@@ -1875,6 +1925,34 @@ async fn run_reader_task(mut reader: OwnedReadHalf, inner: Arc<RemoteConnectionI
                         {
                             *acquisition.grant.lock().unwrap_or_else(|p| p.into_inner()) =
                                 Some(*grant_id);
+                        }
+                        if matches!(&*resp, ServiceResponse::LeaseStatus(_))
+                            && let Some((key, watch_id)) = pending.registering_watch
+                        {
+                            // Drop and response delivery race under the routing lock.
+                            // Only a confirmed registration needs an unwatch.
+                            let mut watches = inner
+                                .lease_watches
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            if let Some(watch) = watches.get_mut(&watch_id) {
+                                watch.registered = true;
+                            } else {
+                                drop(watches);
+                                RemoteConnection {
+                                    inner: inner.clone(),
+                                    _live: None,
+                                    signer: None,
+                                }
+                                .spawn_lease_cleanup(
+                                    key.root,
+                                    DatabaseOp::UnwatchLease {
+                                        name: key.name,
+                                        watch_id,
+                                    },
+                                    UNSUBSCRIBE_RTT_TIMEOUT,
+                                );
+                            }
                         }
                         let _ = pending.response.send(*resp);
                     }
@@ -2006,7 +2084,7 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
                 subscription_id: id.0,
             },
         );
-        match tokio::time::timeout(rtt_budget, conn.request_ok(request)).await {
+        match conn.timed_cleanup(request, rtt_budget).await {
             Ok(response) => {
                 if let Err(error) = response.and_then(RemoteConnection::expect_ok) {
                     tracing::debug!(%error, "Unsubscribe failed");
@@ -2088,6 +2166,8 @@ mod tests {
         let client_side = UnixStream::from_std(shutdown_socket.try_clone().unwrap()).unwrap();
         let (reader, writer) = client_side.into_split();
         let inner = Arc::new(RemoteConnectionInner {
+            drained: tokio::sync::Notify::new(),
+            runtime: tokio::runtime::Handle::current(),
             shutdown_socket,
             writer: Mutex::new(Some(writer)),
             pending: std::sync::Mutex::new(VecDeque::new()),
@@ -2113,7 +2193,7 @@ mod tests {
     }
     #[tokio::test]
     async fn test_lease_notifications_reconcile_before_initial_response_and_drop() {
-        let (conn, mut peer) = test_conn();
+        let (conn, mut peer) = connect_peer().await;
         let key = LeaseKey {
             root: ID::from_bytes("db"),
             name: "runtime".into(),
@@ -2141,16 +2221,15 @@ mod tests {
                 status: newer.clone(),
             },
         );
-        conn.inner
-            .pending_lock()
-            .pop_front()
-            .unwrap()
-            .response
-            .send(ServiceResponse::LeaseStatus(LeaseStatus {
+        write_frame(
+            &mut peer,
+            &ServerFrame::Response(Box::new(ServiceResponse::LeaseStatus(LeaseStatus {
                 holder: None,
                 generation: 0,
-            }))
-            .unwrap();
+            }))),
+        )
+        .await
+        .unwrap();
         watch_task.await.unwrap().unwrap();
         assert_eq!(*rx.borrow_and_update(), Some(newer.clone()));
         route_notification(
@@ -2173,20 +2252,93 @@ mod tests {
             session_pubkey: pubkey.clone(),
             writer_cache: Arc::default(),
         });
-        cleanup();
+        std::thread::spawn(cleanup).join().unwrap();
         assert!(conn.inner.lease_watches.lock().unwrap().is_empty());
-        let request: ServiceRequest = read_frame(&mut peer).await.unwrap().unwrap();
+        let request: ServiceRequest =
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut peer))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
         assert!(
             matches!(request, ServiceRequest::AuthenticatedDb(req) if req.identity == SigKey::from_pubkey(&pubkey) && matches!(req.op, DatabaseOp::UnwatchLease { watch_id, .. } if watch_id == id))
         );
-        conn.inner
-            .pending_lock()
-            .pop_front()
-            .unwrap()
-            .response
-            .send(ServiceResponse::Ok)
-            .unwrap();
+        write_frame(
+            &mut peer,
+            &ServerFrame::Response(Box::new(ServiceResponse::Ok)),
+        )
+        .await
+        .unwrap();
         assert!(rx.changed().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_lease_cancelled_watch_only_unwatches_confirmed_registration() {
+        for supported in [false, true] {
+            let (conn, mut peer) = connect_peer().await;
+            let key = LeaseKey {
+                root: ID::default(),
+                name: "runtime".into(),
+            };
+            let id = Uuid::new_v4();
+            let (tx, _rx) = watch::channel(None);
+            let mut registration = Box::pin(conn.lease_watch(&key, None, id, tx));
+            tokio::select! {
+                result = &mut registration => panic!("unexpected response: {result:?}"),
+                req = read_frame::<_, ServiceRequest>(&mut peer) => assert!(matches!(req.unwrap().unwrap(), ServiceRequest::AuthenticatedDb(req) if matches!(req.op, DatabaseOp::WatchLease { .. }))),
+            }
+            drop(registration);
+            conn.lease_cleanup(key, Some(id), None);
+            assert!(conn.inner.lease_watches.lock().unwrap().is_empty());
+            let response = if supported {
+                ServiceResponse::LeaseStatus(LeaseStatus {
+                    holder: None,
+                    generation: 0,
+                })
+            } else {
+                ServiceResponse::Unsupported
+            };
+            write_frame(&mut peer, &ServerFrame::Response(Box::new(response)))
+                .await
+                .unwrap();
+            if supported {
+                let request: ServiceRequest =
+                    tokio::time::timeout(Duration::from_secs(2), read_frame(&mut peer))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                assert!(
+                    matches!(request, ServiceRequest::AuthenticatedDb(req) if matches!(req.op, DatabaseOp::UnwatchLease { watch_id, .. } if watch_id == id))
+                );
+                write_frame(
+                    &mut peer,
+                    &ServerFrame::Response(Box::new(ServiceResponse::Ok)),
+                )
+                .await
+                .unwrap();
+            }
+            // Drain registration before checking for an unexpected unwatch.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !conn.inner.pending_lock().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                let (reply, ()) =
+                    tokio::join!(conn.request(ServiceRequest::GetInstanceMetadata), async {
+                        let req: ServiceRequest = read_frame(&mut peer).await.unwrap().unwrap();
+                        assert!(matches!(req, ServiceRequest::GetInstanceMetadata));
+                        write_frame(
+                            &mut peer,
+                            &ServerFrame::Response(Box::new(ServiceResponse::Ok)),
+                        )
+                        .await
+                        .unwrap();
+                    });
+                assert!(matches!(reply.unwrap(), ServiceResponse::Ok));
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2267,6 +2419,7 @@ mod tests {
         conn.inner.lease_watches.lock().unwrap().insert(
             Uuid::new_v4(),
             RemoteLeaseWatch {
+                registered: true,
                 key: LeaseKey {
                     root: ID::from_bytes("db"),
                     name: "runtime".into(),
