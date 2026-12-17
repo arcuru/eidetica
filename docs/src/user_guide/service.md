@@ -492,7 +492,7 @@ guard.release().await?;
 `try_acquire()` returns `LeaseAcquire::Granted`, `Held`, or `AlreadyHeld`.
 A client cannot obtain a second independently releasable grant for the same key.
 `wait_acquire()` watches and retries on the client; contenders race without FIFO guarantees.
-`status()` and `watch()` expose a holder and an observation generation.
+`status()` and `watch()` expose a holder and an observation generation that can reset between watches.
 Neither is an authorization token or a durable fencing term.
 A watch may coalesce transitions; dropping it unregisters it.
 
@@ -500,6 +500,8 @@ Remote status/watch require Read permission; acquisition requires Write.
 Release requires the active grant on the same connection, including after database
 permission revocation.
 Dropping a remote guard sends a best-effort release; `release().await` waits for acknowledgment.
+An immediate reacquire on the same connection may still see `AlreadyHeld` (`AlreadyExists` with `wait_acquire()`).
+Await `release()` instead of dropping the guard when reacquiring on the same connection.
 Server-observed disconnect and shutdown clean up that connection's grants and watches.
 `guard.lost()` signals transport loss; it never reconnects or reacquires.
 A still-connected stalled holder keeps its grant: there is no TTL or renewal.

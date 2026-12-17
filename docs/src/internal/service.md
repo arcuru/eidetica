@@ -620,12 +620,15 @@ Leases extend service v0.1 without changing its handshake. A v0.1 daemon without
 `Instance` owns one in-memory registry keyed by `(database root, opaque name)`.
 A synchronous registry mutex serializes acquire, release, status and watch
 registration; it is never held across an await.
-This registry is separate from CRDT storage and per-tree write locks.
+This registry is separate from CRDT storage and per-tree write locks. A key's
+state is discarded once it has neither a grant nor a watch, so its generation
+can reset between watches.
 
 `DatabaseOp::{LeaseStatus, WatchLease, TryAcquireLease}` use the authenticated
 wrapper and session-keyset identity resolution.
 Unlike creation flows, their permission gate requires an existing root.
 Status/watch require Read; acquisition requires Write.
+Read is checked when the watch is registered; a revoked watcher can still receive lease changes until it unregisters or disconnects.
 `ReleaseLease` checks the same connection's active random grant ID instead of
 current database permission.
 `UnwatchLease` likewise checks a connection-owned watch, so revocation cannot
