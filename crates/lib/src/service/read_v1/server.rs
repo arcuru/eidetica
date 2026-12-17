@@ -245,6 +245,9 @@ impl reads_server::Reads for ReadService {
             chunk_bytes: if state_v1 { CHUNK_BYTES as u32 } else { 0 },
             object_bytes: if state_v1 { OBJECT_BYTES as u32 } else { 0 },
             state_v1,
+            #[cfg(test)]
+            table_v1: self.table_delivery,
+            #[cfg(not(test))]
             table_v1: false,
         }))
     }

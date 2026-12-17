@@ -132,6 +132,18 @@ pub(super) struct TableCut {
 }
 
 impl TableCut {
+    pub(super) fn wire_selection(&self) -> TableSelection {
+        TableSelection {
+            mode: self.mode().into(),
+            projection: TABLE_PROJECTION.to_owned(),
+            projection_version: TABLE_PROJECTION_VERSION,
+            format: Format::Table.into(),
+            store: self.store.clone(),
+            target: Some(snapshot(&self.target)),
+            base: self.base.as_ref().map(snapshot),
+        }
+    }
+
     fn mode(&self) -> TableMode {
         if self.base.is_some() {
             TableMode::Delta
@@ -242,6 +254,21 @@ fn append_cut(dst: &mut Vec<u8>, at: &Cut) {
 }
 
 impl Plan {
+    pub(super) fn table_position(
+        &self,
+        selection: &TableCut,
+        key: Vec<u8>,
+    ) -> Result<TablePosition, ReadError> {
+        Ok(TablePosition {
+            version: TABLE_POSITION_VERSION,
+            database: self.database.to_string(),
+            public_key: self.key.to_prefixed_string(),
+            identity: Some(identity(&self.identity, &self.key)?),
+            selection: Some(selection.wire_selection()),
+            after_key: Some(key),
+        })
+    }
+
     pub fn parse(request: Query) -> Result<Self, ReadError> {
         Self::parse_with_object_cap(request, OBJECT_BYTES)
     }

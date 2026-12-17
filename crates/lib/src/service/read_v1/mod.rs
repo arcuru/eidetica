@@ -11,7 +11,9 @@ mod table_body;
 mod wire;
 
 pub use client::ReadClient;
+pub use client::{TableDisposition, TablePage, TablePosition, TableRow};
 pub use server::ReadServer;
+pub use table_body::Budget as TableBudget;
 
 use crate::{
     ID,
