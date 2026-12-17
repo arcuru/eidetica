@@ -1023,18 +1023,24 @@ impl SyncTransport for IrohTransport {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     use super::*;
     use crate::{
         Database, Error, Instance, NewAccount,
         auth::{
             Permission,
-            crypto::{PrivateKey, sign_sync_recipient},
+            crypto::{PrivateKey, create_challenge_response, sign_sync_recipient},
             types::AuthKey,
         },
         backend::database::InMemory,
-        sync::outbound,
+        sync::{
+            Sync,
+            background::SyncCommand,
+            outbound,
+            peer_types::PeerId,
+            protocol::{HandshakeResponse, PROTOCOL_VERSION},
+        },
     };
 
     #[tokio::test]
@@ -1093,6 +1099,7 @@ mod tests {
 
     struct RecordingRecipient {
         key: PrivateKey,
+        version: AtomicU32,
         delivered: AtomicUsize,
     }
 
@@ -1103,11 +1110,22 @@ mod tests {
         }
 
         async fn handle_request(&self, request: &SyncRequest, _: &RequestContext) -> SyncResponse {
-            let SyncRequest::SendEntries(entries) = request else {
-                panic!("expected only a protected push");
-            };
-            self.delivered.fetch_add(entries.len(), Ordering::Relaxed);
-            SyncResponse::Ack
+            match request {
+                SyncRequest::Handshake(request) => SyncResponse::Handshake(HandshakeResponse {
+                    device_id: self.key.public_key(),
+                    public_key: self.key.public_key(),
+                    display_name: None,
+                    protocol_version: self.version.load(Ordering::Relaxed),
+                    challenge_response: create_challenge_response(&request.challenge, &self.key),
+                    new_challenge: Vec::new(),
+                    available_trees: Vec::new(),
+                }),
+                SyncRequest::SendEntries(entries) => {
+                    self.delivered.fetch_add(entries.len(), Ordering::Relaxed);
+                    SyncResponse::Ack
+                }
+                _ => panic!("expected only a handshake or protected push"),
+            }
         }
     }
 
@@ -1122,6 +1140,7 @@ mod tests {
         let expected = PublicKey::random();
         let wrong = Arc::new(RecordingRecipient {
             key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION),
             delivered: AtomicUsize::new(0),
         });
         // Both keys have Read: the failure must come from the channel proof,
@@ -1172,6 +1191,99 @@ mod tests {
         .await?;
         assert!(matches!(result, SyncResponse::Ack));
         assert_eq!(wrong.delivered.load(Ordering::Relaxed), count);
+        receiver.stop_server().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn protected_iroh_send_requires_a_matching_version_for_queue_and_reverse() -> Result<()> {
+        let (sender, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let db = Database::create(&sender, sender.signing_key()?.clone(), Doc::new()).await?;
+        let recipient = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION - 1),
+            delivered: AtomicUsize::new(0),
+        });
+        let key = recipient.key.public_key();
+        let txn = db.new_transaction().await?;
+        txn.get_settings()?
+            .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+            .await?;
+        txn.commit().await?;
+        let entries = db.get_all_entries().await?;
+        assert!(!entries.is_empty());
+
+        let receiver = IrohTransport::builder().loopback_for_tests(0).build()?;
+        receiver.start_server(recipient.clone()).await?;
+        let address = Address::iroh(receiver.get_server_address()?);
+        let sync = Sync::new(sender.clone()).await?;
+        sync.add_transport(
+            "iroh",
+            Box::new(IrohTransport::builder().loopback_for_tests(0).build()?),
+        )
+        .await?;
+        sync.register_peer(&key, None).await?;
+        sync.add_peer_address(&key, address.clone()).await?;
+        let engine = sync.background_tx.get().expect("transport starts engine");
+
+        for (version, matches_version) in [(PROTOCOL_VERSION - 1, false), (PROTOCOL_VERSION, true)]
+        {
+            recipient.version.store(version, Ordering::Relaxed);
+            engine
+                .send(SyncCommand::SendEntries {
+                    peer: PeerId::new(key.clone()),
+                    entries: entries.clone(),
+                })
+                .await
+                .unwrap();
+            let flush = sync.flush().await;
+            assert_eq!(flush.is_ok(), matches_version, "{flush:?}");
+            assert_eq!(
+                recipient.delivered.load(Ordering::Relaxed),
+                if matches_version { entries.len() } else { 0 },
+                "queued send"
+            );
+
+            // Incremental send-back uses this command on the selected address.
+            let (response, result) = oneshot::channel();
+            engine
+                .send(SyncCommand::SendRequest {
+                    span: tracing::Span::none(),
+                    address: address.clone(),
+                    request: Box::new(SyncRequest::SendEntries(entries.clone())),
+                    recipient: Some(key.clone()),
+                    response,
+                })
+                .await
+                .unwrap();
+            let result = result.await.unwrap();
+            if matches_version {
+                assert!(matches!(result?, SyncResponse::Ack));
+            } else {
+                assert!(
+                    matches!(&result, Err(Error::Sync(error)) if matches!(
+                        error.as_ref(),
+                        SyncError::ProtocolMismatch { expected: PROTOCOL_VERSION, received }
+                        if *received == version
+                    )),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(
+                recipient.delivered.load(Ordering::Relaxed),
+                if matches_version {
+                    2 * entries.len()
+                } else {
+                    0
+                },
+                "reverse send"
+            );
+        }
+        sync.shutdown().await?;
         receiver.stop_server().await?;
         Ok(())
     }
