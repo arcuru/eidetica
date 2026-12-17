@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::AuthError;
 use crate::backend::BackendError;
 use crate::entry::ID;
 use crate::instance::InstanceError;
@@ -35,6 +36,31 @@ impl From<&crate::Error> for ServiceError {
             kind,
             message,
         }
+    }
+}
+
+/// Reconstruct typed auth denials for the Write preflight only.
+pub(super) fn write_check_error(err: ServiceError) -> crate::Error {
+    let reason = |prefix| {
+        err.message
+            .strip_prefix(prefix)
+            .unwrap_or(&err.message)
+            .to_owned()
+    };
+    match (err.module.as_str(), err.kind.as_str()) {
+        ("auth", "PermissionDenied") => AuthError::PermissionDenied {
+            reason: reason("Permission denied: "),
+        }
+        .into(),
+        ("auth", "SigningKeyMismatch") => AuthError::SigningKeyMismatch {
+            reason: reason("Signing key mismatch: "),
+        }
+        .into(),
+        ("auth", "InvalidAuthConfiguration") => AuthError::InvalidAuthConfiguration {
+            reason: reason("Invalid auth configuration: "),
+        }
+        .into(),
+        _ => service_error_to_eidetica_error(err),
     }
 }
 

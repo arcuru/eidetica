@@ -132,6 +132,8 @@ pub struct InMemory {
     store_history_reads: AtomicUsize,
     #[cfg(feature = "testing")]
     entry_loads: AtomicUsize,
+    #[cfg(feature = "testing")]
+    fail_verified_snapshot_for: RwLock<Option<ID>>,
     #[cfg(test)]
     read_trace: Mutex<Option<Vec<ReadEvent>>>,
     /// Bounds for the derived Store-state materialization cache (one policy
@@ -271,6 +273,8 @@ impl InMemory {
             store_history_reads: AtomicUsize::new(0),
             #[cfg(feature = "testing")]
             entry_loads: Default::default(),
+            #[cfg(feature = "testing")]
+            fail_verified_snapshot_for: Default::default(),
             #[cfg(test)]
             read_trace: Mutex::new(None),
             derived_cache_policy: RwLock::new(policy),
@@ -282,6 +286,12 @@ impl InMemory {
     #[cfg(feature = "testing")]
     pub fn testing_set_derived_cache_policy(&self, policy: DerivedCachePolicy) {
         *self.derived_cache_policy.write().unwrap() = policy;
+    }
+
+    /// Inject a Verified-frontier read failure for one tree, or clear it with `None`.
+    #[cfg(feature = "testing")]
+    pub fn testing_fail_verified_snapshot_for(&self, tree: Option<ID>) {
+        *self.fail_verified_snapshot_for.write().unwrap() = tree;
     }
 
     /// Record a derived-namespace hit in memory (exact LRU while open).
@@ -987,6 +997,10 @@ impl BackendImpl for InMemory {
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
         #[cfg(test)]
         self.record_read(ReadEvent::General("verified_snapshot"));
+        #[cfg(feature = "testing")]
+        if self.fail_verified_snapshot_for.read().unwrap().as_ref() == Some(tree) {
+            return Err(std::io::Error::other("injected Verified frontier read failure").into());
+        }
         let inner = self.inner.read().unwrap();
         Ok(storage::verified_snapshot(&inner, tree))
     }
