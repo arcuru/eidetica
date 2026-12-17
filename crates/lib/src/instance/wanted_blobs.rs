@@ -10,10 +10,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
-use super::Instance;
+use tokio::{
+    sync::{Notify, Semaphore},
+    task::JoinHandle,
+};
+
+use super::{Instance, WeakInstance};
 use crate::{
     Result,
     account::AccountError,
@@ -30,6 +35,35 @@ pub(crate) struct BlobFetchState {
     in_flight: HashSet<ID>,
     #[cfg(test)]
     planned: Option<tokio::sync::mpsc::UnboundedSender<Vec<ID>>>,
+}
+
+/// Owned by the Instance, but the worker only upgrades a weak reference for
+/// local reads and writes, never while waiting for a slot or a peer.
+pub(super) struct WantedBlobRunner {
+    dirty: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+impl WantedBlobRunner {
+    fn start(instance: WeakInstance) -> Self {
+        let dirty = Arc::new(Notify::new());
+        let wake = dirty.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                wake.notified().await;
+                if let Err(e) = Instance::reconcile_wanted_blobs(&instance).await {
+                    tracing::debug!(error = %e, "Wanted blob reconciliation failed");
+                }
+            }
+        });
+        Self { dirty, task }
+    }
+}
+
+impl Drop for WantedBlobRunner {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// Covers a whole fetch, including publication. Dropping a cancelled caller
@@ -97,6 +131,7 @@ impl BlobOwner {
 
 /// A registration: its owner and the Database it tracks.
 type Registration = (BlobOwner, ID);
+type WantedBlobPlan<'a> = BTreeMap<ID, Vec<&'a Registration>>;
 
 /// Validate and deduplicate a named blob set.
 pub(crate) fn normalize_wanted(cids: impl IntoIterator<Item = ID>) -> Result<BTreeSet<ID>> {
@@ -200,9 +235,7 @@ impl Instance {
             self.replace_wanted_blobs_locked(owner, database, &wanted)
                 .await?;
         }
-        if !wanted.is_empty() {
-            self.spawn_registration_fetch(owner, database);
-        }
+        self.request_blob_reconciliation();
         Ok(())
     }
 
@@ -266,55 +299,18 @@ impl Instance {
         Ok(())
     }
 
-    /// Start a fetch round for a registration without waiting for it.
-    ///
-    /// The durable wanted set is already recorded; this only shortens the wait
-    /// before the periodic reconciliation would fetch it.
-    pub(crate) fn spawn_registration_fetch(&self, owner: &BlobOwner, database: &ID) {
-        if self.sync().is_none() {
-            return;
-        }
-        let instance = self.clone();
-        let owner = owner.clone();
-        let database = database.clone();
-        tokio::spawn(async move {
-            if let Err(e) = instance.fetch_registration_blobs(&owner, &database).await {
-                tracing::debug!(?owner, %database, error = %e, "Wanted blob fetch round failed");
-            }
-        });
-    }
-
-    /// Start fetch rounds for every wanted set of one login without waiting.
-    ///
-    /// Called after that login's registrations change, so resuming sharing
-    /// resumes fetching without waiting for periodic reconciliation.
-    pub(crate) fn spawn_login_blob_fetch(&self, login_id: &str, account_id: &ID) {
+    /// Schedule reconciliation without waiting for work or retaining a plan.
+    /// One Notify permit represents all signals since the runner last woke;
+    /// a signal during a round is still available when the runner loops.
+    pub(crate) fn request_blob_reconciliation(&self) {
         if self.sync().is_none() || self.inner.backend.local_engine().is_none() {
             return;
         }
-        let Ok(owner) = BlobOwner::new(login_id, account_id) else {
-            return;
-        };
-        let instance = self.clone();
-        tokio::spawn(async move {
-            let result = async {
-                let databases: Vec<ID> = instance
-                    .wanted_registrations()
-                    .await?
-                    .into_keys()
-                    .filter(|(candidate, _)| *candidate == owner)
-                    .map(|(_, database)| database)
-                    .collect();
-                for database in databases {
-                    instance.fetch_registration_blobs(&owner, &database).await?;
-                }
-                Ok::<_, crate::Error>(())
-            }
-            .await;
-            if let Err(e) = result {
-                tracing::debug!(error = %e, "Wanted blob fetch after registration change failed");
-            }
-        });
+        self.inner
+            .blob_runner
+            .get_or_init(|| WantedBlobRunner::start(self.downgrade()))
+            .dirty
+            .notify_one();
     }
 
     /// The registration's current wanted set, sorted.
@@ -409,7 +405,21 @@ impl Instance {
     /// was interrupted before its release ran), then fetches missing blobs for
     /// registrations that are syncing. Paused registrations keep ownership and
     /// contribute no fetches.
-    pub(crate) async fn reconcile_wanted_blobs(&self) -> Result<()> {
+    async fn reconcile_wanted_blobs(instance: &WeakInstance) -> Result<()> {
+        let Some(local) = instance.upgrade() else {
+            return Ok(());
+        };
+        let active = local.active_wanted_registrations().await?;
+        if local.sync().is_none() {
+            return Ok(());
+        }
+        let plan = local.plan_wanted_blobs(&active).await?;
+        drop(local);
+        Self::fetch_wanted_plan(instance, plan).await;
+        Ok(())
+    }
+
+    async fn active_wanted_registrations(&self) -> Result<Vec<Registration>> {
         let mut active = Vec::new();
         let mut wanted = HashSet::new();
         for ((owner, database), cids) in self.wanted_registrations().await? {
@@ -434,7 +444,7 @@ impl Instance {
             .unwrap()
             .outcomes
             .retain(|cid, _| wanted.contains(cid));
-        self.fetch_wanted_blobs(&active).await
+        Ok(active)
     }
 
     /// Fetch one registration's missing blobs if it is syncing.
@@ -443,9 +453,12 @@ impl Instance {
         owner: &BlobOwner,
         database: &ID,
     ) -> Result<()> {
-        if self.registration_sync_enabled(owner, database).await? == Some(true) {
-            self.fetch_wanted_blobs(&[(owner.clone(), database.clone())])
-                .await?;
+        if self.registration_sync_enabled(owner, database).await? == Some(true)
+            && self.sync().is_some()
+        {
+            let registrations = [(owner.clone(), database.clone())];
+            let plan = self.plan_wanted_blobs(&registrations).await?;
+            Self::fetch_wanted_plan(&self.downgrade(), plan).await;
         }
         Ok(())
     }
@@ -504,20 +517,12 @@ impl Instance {
         Ok(Some(providers))
     }
 
-    /// Fetch missing wanted blobs for the given active registrations.
-    ///
-    /// Each missing CID is fetched once, from the deduplicated union of the
-    /// peers of every listed registration's Database that wants it. A CID
-    /// already being fetched is skipped. Fetched bytes are published through
-    /// the verified persist path; a fetch never records ownership, so a
-    /// completion that lands after its registration released the CID cannot
-    /// restore it.
-    async fn fetch_wanted_blobs(&self, registrations: &[Registration]) -> Result<()> {
-        let Some(sync) = self.sync() else {
-            return Ok(());
-        };
+    async fn plan_wanted_blobs<'a>(
+        &self,
+        registrations: &'a [Registration],
+    ) -> Result<WantedBlobPlan<'a>> {
         let all = self.wanted_registrations().await?;
-        let mut registrations_by_cid: BTreeMap<ID, Vec<&Registration>> = BTreeMap::new();
+        let mut registrations_by_cid = WantedBlobPlan::new();
         for registration in registrations {
             let Some(wanted) = all.get(registration) else {
                 continue;
@@ -538,21 +543,41 @@ impl Instance {
             let _ = planned.send(registrations_by_cid.keys().cloned().collect());
         }
 
+        Ok(registrations_by_cid)
+    }
+
+    /// Revalidate ownership and eligible peers after admission. A fetch never
+    /// records ownership, even when it finishes after a registration releases it.
+    async fn fetch_wanted_plan(instance: &WeakInstance, plan: WantedBlobPlan<'_>) {
+        let Some(local) = instance.upgrade() else {
+            return;
+        };
+        let Some(sync) = local.sync() else {
+            return;
+        };
+        let state = local.inner.blob_fetch.clone();
+        let slots = local.inner.blob_fetch_slots.clone();
+        drop(local);
+
         use futures_util::stream::StreamExt;
-        futures_util::stream::iter(registrations_by_cid)
+        futures_util::stream::iter(plan)
             .for_each_concurrent(MAX_CONCURRENT_BLOB_FETCHES, |(cid, registrations)| {
-                let sync = &sync;
+                let (sync, state, slots) = (&sync, &state, &slots);
                 async move {
-                    let Some(_claim) = BlobFetchGuard::claim(&self.inner.blob_fetch, &cid) else {
+                    let Some(_claim) = BlobFetchGuard::claim(state, &cid) else {
                         return;
                     };
-                    let Ok(_slot) = self.inner.blob_fetch_slots.acquire().await else {
+                    let Ok(_slot) = slots.acquire().await else {
                         return;
                     };
-                    let providers = match self
+                    let Some(local) = instance.upgrade() else {
+                        return;
+                    };
+                    let providers = local
                         .wanted_blob_providers(sync, &cid, &registrations)
-                        .await
-                    {
+                        .await;
+                    drop(local);
+                    let providers = match providers {
                         Ok(Some(providers)) => providers,
                         Ok(None) => return,
                         Err(e) => {
@@ -565,9 +590,12 @@ impl Instance {
                         .await;
                     let mut published = false;
                     if let Some(bytes) = bytes {
+                        let Some(local) = instance.upgrade() else {
+                            return;
+                        };
                         // The persist path re-verifies that the bytes hash to
                         // the CID, so only a whole verified blob is published.
-                        match self.persist_blob(&cid, bytes).await {
+                        match local.persist_blob(&cid, bytes).await {
                             Ok(()) => published = true,
                             Err(e) => {
                                 tracing::warn!(%cid, error = %e, "Fetched blob failed to publish");
@@ -575,7 +603,7 @@ impl Instance {
                             }
                         }
                     }
-                    let mut state = self.inner.blob_fetch.lock().unwrap();
+                    let mut state = state.lock().unwrap();
                     if published {
                         state.outcomes.remove(&cid);
                     } else {
@@ -584,7 +612,6 @@ impl Instance {
                 }
             })
             .await;
-        Ok(())
     }
 }
 
@@ -852,7 +879,7 @@ mod blob_ownership_tests {
             "the interrupted untrack left its records"
         );
 
-        instance.reconcile_wanted_blobs().await?;
+        Instance::reconcile_wanted_blobs(&instance.downgrade()).await?;
 
         assert!(
             instance
@@ -906,7 +933,7 @@ mod blob_ownership_tests {
 
         instance.release_if_unregistered(&owner, &root).await?;
         assert_eq!(database.wanted_blobs().await?, vec![blob.clone()]);
-        instance.reconcile_wanted_blobs().await?;
+        Instance::reconcile_wanted_blobs(&instance.downgrade()).await?;
         assert_eq!(database.wanted_blobs().await?, vec![blob.clone()]);
 
         // A full untrack releases it.

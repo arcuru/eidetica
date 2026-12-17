@@ -202,8 +202,9 @@ pub(crate) struct InstanceInternal {
     /// Shared by independently started sync engines on this Instance.
     outbound_blob_slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// What this running Instance observed while fetching wanted blobs.
-    blob_fetch: std::sync::Mutex<wanted_blobs::BlobFetchState>,
-    blob_fetch_slots: tokio::sync::Semaphore,
+    blob_fetch: Arc<std::sync::Mutex<wanted_blobs::BlobFetchState>>,
+    blob_fetch_slots: Arc<tokio::sync::Semaphore>,
+    blob_runner: std::sync::OnceLock<wanted_blobs::WantedBlobRunner>,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -294,6 +295,8 @@ impl InstanceInternal {
 /// explicit caller control).
 impl Drop for InstanceInternal {
     fn drop(&mut self) {
+        // Stop automatic work before a potentially blocking snapshot write.
+        drop(self.blob_runner.take());
         // Drop runs at Arc refcount 0, so no other handle can race here —
         // any in-flight `flush()` future holds `&self` and thus an Arc
         // clone, which would have prevented Drop from firing. We still
@@ -798,10 +801,11 @@ impl Instance {
             blob_lock: tokio::sync::Mutex::new(()),
             inbound_blob_slots: Default::default(),
             outbound_blob_slots: Default::default(),
-            blob_fetch: std::sync::Mutex::new(wanted_blobs::BlobFetchState::default()),
-            blob_fetch_slots: tokio::sync::Semaphore::new(
+            blob_fetch: Arc::default(),
+            blob_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
                 wanted_blobs::MAX_CONCURRENT_BLOB_FETCHES,
-            ),
+            )),
+            blob_runner: Default::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -1001,10 +1005,11 @@ impl Instance {
             blob_lock: tokio::sync::Mutex::new(()),
             inbound_blob_slots: Default::default(),
             outbound_blob_slots: Default::default(),
-            blob_fetch: std::sync::Mutex::new(wanted_blobs::BlobFetchState::default()),
-            blob_fetch_slots: tokio::sync::Semaphore::new(
+            blob_fetch: Arc::default(),
+            blob_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
                 wanted_blobs::MAX_CONCURRENT_BLOB_FETCHES,
-            ),
+            )),
+            blob_runner: Default::default(),
         });
         Ok(Self { inner })
     }
@@ -1064,10 +1069,11 @@ impl Instance {
                 blob_lock: tokio::sync::Mutex::new(()),
                 inbound_blob_slots: Default::default(),
                 outbound_blob_slots: Default::default(),
-                blob_fetch: std::sync::Mutex::new(wanted_blobs::BlobFetchState::default()),
-                blob_fetch_slots: tokio::sync::Semaphore::new(
+                blob_fetch: Arc::default(),
+                blob_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
                     wanted_blobs::MAX_CONCURRENT_BLOB_FETCHES,
-                ),
+                )),
+                blob_runner: Default::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1104,10 +1110,11 @@ impl Instance {
             blob_lock: tokio::sync::Mutex::new(()),
             inbound_blob_slots: Default::default(),
             outbound_blob_slots: Default::default(),
-            blob_fetch: std::sync::Mutex::new(wanted_blobs::BlobFetchState::default()),
-            blob_fetch_slots: tokio::sync::Semaphore::new(
+            blob_fetch: Arc::default(),
+            blob_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
                 wanted_blobs::MAX_CONCURRENT_BLOB_FETCHES,
-            ),
+            )),
+            blob_runner: Default::default(),
         });
 
         let instance = Self { inner };
