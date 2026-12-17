@@ -1606,6 +1606,10 @@ impl BackendImpl for SqlxBackend {
         storage::unpin_blob(self, user_id, database_id, blob_cid).await
     }
 
+    async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
+        storage::has_blob_pin(self, user_id, database_id, blob_cid).await
+    }
+
     async fn all_blob_pins(&self) -> Result<Vec<(String, String, ID)>> {
         storage::all_blob_pins(self).await
     }

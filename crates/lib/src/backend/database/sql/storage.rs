@@ -1816,6 +1816,25 @@ pub async fn unpin_blob(
     Ok(result.rows_affected() > 0)
 }
 
+/// Look up an exact pin by its primary key.
+pub async fn has_blob_pin(
+    backend: &SqlxBackend,
+    user_id: &str,
+    database_id: &str,
+    blob_cid: &ID,
+) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 FROM blob_pins WHERE user_id = $1 AND database_id = $2 AND blob_cid = $3",
+    )
+    .bind(user_id)
+    .bind(database_id)
+    .bind(blob_cid.to_string())
+    .fetch_optional(backend.pool())
+    .await
+    .sql_context("Failed to check blob pin")?;
+    Ok(row.is_some())
+}
+
 /// The GC root set: every distinct blob CID with at least one live pin.
 pub async fn pinned_cids(backend: &SqlxBackend) -> Result<HashSet<ID>> {
     let pool = backend.pool();
