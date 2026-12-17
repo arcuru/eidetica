@@ -1333,16 +1333,33 @@ async fn connected_join_uses_and_rechecks_delegated_write() -> eidetica::Result<
     );
 
     for (label, db) in [("joined", &joined), ("reopened", &reopened)] {
-        assert!(
-            write_message(db, "revoked").await.is_err(),
-            "the {label} handle must lose Write after the revocation is verified"
-        );
+        let error = write_message(db, "revoked")
+            .await
+            .expect_err("a retained handle must lose Write after revocation");
+        assert_revoked_denial(label, &error, root, &app_key);
     }
-    if let Ok(db) = app.open_database(root).await {
-        assert!(write_message(&db, "revoked mapping").await.is_err());
-    }
+    let error = match app.open_database(root).await {
+        Ok(db) => write_message(&db, "revoked mapping")
+            .await
+            .expect_err("a fresh handle must not restore Write after revocation"),
+        Err(error) => error,
+    };
+    assert_revoked_denial("fresh open or write", &error, root, &app_key);
     peer.sync.stop_server().await?;
     Ok(())
+}
+
+fn assert_revoked_denial(label: &str, error: &Error, root: &eidetica::ID, key: &PublicKey) {
+    // The service currently decodes this wire error as Io. Require the daemon's
+    // authorization code for this tree and signer, not an arbitrary I/O failure.
+    let denial = format!(
+        "[auth::PermissionDenied] Permission denied: tree {root}: pubkey {key} not permitted for "
+    );
+    assert!(
+        matches!(error, Error::Io(error)
+            if matches!(error.to_string().strip_prefix(denial.as_str()), Some("Read" | "Write"))),
+        "{label}: expected authorization denial after revocation, got {error:?}"
+    );
 }
 
 async fn write_message(db: &eidetica::Database, value: &str) -> eidetica::Result<eidetica::ID> {
