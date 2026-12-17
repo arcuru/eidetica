@@ -422,6 +422,34 @@ without consuming observed tips, but `_settings` pins and write parents retain
 exact causal validation. No per-Store status or sparse verification is added.
 See [Core Concepts](core_concepts.md) and [service read scope](../internal/service.md#read-scope).
 
+## Permission discovery and admission
+
+`Database::find_sigkeys` discovers candidate signing identities for a public key;
+`Database::can_access` compares those candidates with the requested permission.
+Embedded discovery includes one-hop delegation. Over the socket, the connection
+must be able to read the target's settings, and discovery currently returns only
+direct and global candidates. A negative result is not a daemon denial of an
+already known delegated identity.
+
+`Database::current_permission` checks the handle's configured identity in the SDK.
+On a connected handle, that check cannot resolve delegation using the client's
+backend, even when the daemon admits a Read using the same proven identity.
+Embedded permission queries pin the Verified frontier even on an
+`.allow_unverified()` handle. The connected SDK query instead selects the handle's
+read scope, so on an opt-in handle it can fail on incomplete diagnostic settings
+history. This does not change the daemon's Verified authority checks. Use the
+default read scope for permission queries.
+
+Sharing and ticket helpers on tracked Database handles and
+`AccountSession::set_sync_preferences` require the SDK's `current_permission`
+check. A connected delegated handle can therefore read the database but still
+fail these helpers before changing that login's preferences or requesting a
+ticket. A ticket locates a database; it does not grant access.
+
+`Database::verify_entry_signature` is a separate historical check. Over the
+socket, the daemon requires current Read on the target and on every database
+named in the Entry's delegation path, even if the Entry verifies in embedded mode.
+
 ## Retiring a failed connection
 
 Call `instance.remote_connection().unwrap().retire()` to permanently close a
