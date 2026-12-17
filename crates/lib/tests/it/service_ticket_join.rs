@@ -1215,7 +1215,7 @@ async fn connected_join_uses_and_rechecks_delegated_write() -> eidetica::Result<
     let client = daemon.connect().await;
     assert!(client.sync().is_none());
     let mut app = client.login_account("app", "").await?;
-    let app_key = app.add_private_key(Some("executor".into())).await?;
+    let app_key = app.add_private_key(Some("executor")).await?;
     let device = daemon.instance.id();
     assert_ne!(app_key, device);
 
