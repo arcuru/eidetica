@@ -241,7 +241,7 @@ impl CaptureBudget {
     // store_order already proved strict heights and complete Store closure.
     // A prefix ending at C must end with a member of C. Check equality once,
     // when the last offered tip appears, never just membership or max height.
-    fn prefix(
+    pub(super) fn prefix(
         &mut self,
         entries: &[Entry],
         store: &str,
