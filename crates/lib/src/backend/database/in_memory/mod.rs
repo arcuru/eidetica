@@ -1326,6 +1326,15 @@ impl BackendImpl for InMemory {
         ))
     }
 
+    async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
+        let inner = self.inner.read().unwrap();
+        Ok(inner.blob_pins.contains(&(
+            user_id.to_owned(),
+            database_id.to_owned(),
+            blob_cid.clone(),
+        )))
+    }
+
     async fn pinned_cids(&self) -> Result<HashSet<ID>> {
         let inner = self.inner.read().unwrap();
         Ok(storage::pinned_cids(&inner))

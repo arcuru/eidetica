@@ -1265,6 +1265,15 @@ pub trait BackendImpl: Send + Sync + Any {
     /// Remove a `(user_id, database_id, blob)` pin. Returns whether it existed.
     async fn unpin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool>;
 
+    /// Whether this exact `(user_id, database_id, blob_cid)` pin exists.
+    async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
+        Ok(self
+            .all_blob_pins()
+            .await?
+            .into_iter()
+            .any(|(user, db, cid)| user == user_id && db == database_id && cid == *blob_cid))
+    }
+
     /// The GC root set: every distinct blob CID with at least one live pin.
     async fn pinned_cids(&self) -> Result<HashSet<ID>>;
 

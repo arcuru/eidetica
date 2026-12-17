@@ -19,7 +19,7 @@ use crate::{
     account::AccountError,
     blob::{BlobFetchAttempt, MAX_WANTED_BLOBS, WantedBlobState, WantedBlobStatus},
     entry::ID,
-    sync::peer_types::PeerInfo,
+    sync::{Sync, peer_types::PeerInfo},
 };
 
 /// Fetch bookkeeping for requested blobs. Not durable: it describes what this
@@ -449,6 +449,60 @@ impl Instance {
         Ok(())
     }
 
+    /// Revalidate the snapshot after obtaining a slot. The lock covers the
+    /// local plan, not the network request or its publication.
+    async fn wanted_blob_providers(
+        &self,
+        sync: &Sync,
+        cid: &ID,
+        registrations: &[&Registration],
+    ) -> Result<Option<Vec<PeerInfo>>> {
+        let _guard = self.inner.blob_lock.lock().await;
+        if self.has_blob_local(cid).await? {
+            return Ok(None);
+        }
+        let engine = self.local_blob_engine()?;
+        let mut databases = BTreeSet::new();
+        for (owner, database) in registrations {
+            if databases.contains(database) {
+                continue;
+            }
+            let eligible = async {
+                Ok::<_, crate::Error>(
+                    self.registration_sync_enabled(owner, database).await? == Some(true)
+                        && engine
+                            .has_blob_pin(&owner.key(), &database.to_string(), cid)
+                            .await?,
+                )
+            };
+            match eligible.await {
+                Ok(true) => {
+                    databases.insert(database);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(%database, %cid, error = %e, "Skipping unreadable blob registration")
+                }
+            }
+        }
+        if databases.is_empty() {
+            return Ok(None);
+        }
+        let mut providers = Vec::new();
+        let mut peers = HashSet::new();
+        for database in databases {
+            match sync.blob_providers(database).await {
+                Ok(current) => {
+                    providers.extend(current.into_iter().filter(|p| peers.insert(p.id.clone())))
+                }
+                Err(e) => {
+                    tracing::debug!(%database, %cid, error = %e, "Skipping unreadable blob providers")
+                }
+            }
+        }
+        Ok(Some(providers))
+    }
+
     /// Fetch missing wanted blobs for the given active registrations.
     ///
     /// Each missing CID is fetched once, from the deduplicated union of the
@@ -463,16 +517,10 @@ impl Instance {
         };
         let all = self.wanted_registrations().await?;
         let mut registrations_by_cid: BTreeMap<ID, Vec<&Registration>> = BTreeMap::new();
-        let mut providers_by_database: HashMap<ID, Vec<PeerInfo>> = HashMap::new();
         for registration in registrations {
             let Some(wanted) = all.get(registration) else {
                 continue;
             };
-            let database = &registration.1;
-            if !providers_by_database.contains_key(database) {
-                let providers = sync.blob_providers(database).await?;
-                providers_by_database.insert(database.clone(), providers);
-            }
             for cid in wanted {
                 if self.has_blob_local(cid).await? {
                     continue;
@@ -488,7 +536,6 @@ impl Instance {
         futures_util::stream::iter(registrations_by_cid)
             .for_each_concurrent(MAX_CONCURRENT_BLOB_FETCHES, |(cid, registrations)| {
                 let sync = &sync;
-                let providers_by_database = &providers_by_database;
                 async move {
                     let Some(_claim) = BlobFetchGuard::claim(&self.inner.blob_fetch, &cid) else {
                         return;
@@ -496,32 +543,17 @@ impl Instance {
                     let Ok(_slot) = self.inner.blob_fetch_slots.acquire().await else {
                         return;
                     };
-                    if !matches!(self.has_blob_local(&cid).await, Ok(false)) {
-                        return;
-                    }
-                    // The earlier snapshot can outlive many network attempts.
-                    // Do not start another CID using a registration paused or
-                    // removed while this round was waiting for a slot.
-                    let mut active = false;
-                    let mut providers: Vec<PeerInfo> = Vec::new();
-                    for (owner, database) in registrations {
-                        match self.registration_sync_enabled(owner, database).await {
-                            Ok(Some(true)) => active = true,
-                            Ok(_) => continue,
-                            Err(e) => {
-                                tracing::debug!(%database, error = %e, "Skipping unreadable blob registration");
-                                continue;
-                            }
+                    let providers = match self
+                        .wanted_blob_providers(sync, &cid, &registrations)
+                        .await
+                    {
+                        Ok(Some(providers)) => providers,
+                        Ok(None) => return,
+                        Err(e) => {
+                            tracing::debug!(%cid, error = %e, "Could not plan wanted blob fetch");
+                            return;
                         }
-                        for provider in &providers_by_database[database] {
-                            if !providers.iter().any(|p| p.id == provider.id) {
-                                providers.push(provider.clone());
-                            }
-                        }
-                    }
-                    if !active {
-                        return;
-                    }
+                    };
                     let (bytes, mut attempt) = sync
                         .fetch_blob_from_providers(&providers, &cid, 0..u64::MAX)
                         .await;
@@ -564,6 +596,59 @@ mod blob_ownership_tests {
 
     fn owner_of(account: &AccountSession) -> BlobOwner {
         BlobOwner::new(account.login_id(), account.account().id()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn blob_wanted_shared_cid_keeps_only_current_owners_providers() -> Result<()> {
+        let (instance, mut first) = instance_with_account().await?;
+        first
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("other"))
+            .await?;
+        let mut second = instance.login_account("other", "").await?;
+        let first_key = first.get_default_key()?;
+        let second_key = second.get_default_key()?;
+        let cleared = first.create_database(Doc::new(), &first_key).await?;
+        let kept = second.create_database(Doc::new(), &second_key).await?;
+        let cid = ID::from_bytes(b"shared wanted blob, not present");
+        for db in [&cleared, &kept] {
+            db.share().await?;
+            db.set_wanted_blobs([cid.clone()]).await?;
+        }
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let stale = crate::auth::crypto::generate_keypair().1;
+        let valid = crate::auth::crypto::generate_keypair().1;
+        let stale_address = crate::sync::Address::http("127.0.0.1:1");
+        let valid_address = crate::sync::Address::http("127.0.0.1:2");
+        for (db, key, address) in [
+            (&cleared, &stale, &stale_address),
+            (&kept, &valid, &valid_address),
+        ] {
+            sync.register_peer(key, None).await?;
+            sync.add_peer_address(key, address.clone()).await?;
+            sync.add_tree_sync(key, db.root_id()).await?;
+        }
+        // Both registrations were in the round's original snapshot.
+        let first_registration = (owner_of(&first), cleared.root_id().clone());
+        let second_registration = (owner_of(&second), kept.root_id().clone());
+        let snapshot = [&first_registration, &second_registration];
+        let initial = instance
+            .wanted_blob_providers(&sync, &cid, &snapshot)
+            .await?
+            .unwrap();
+        assert_eq!(initial.len(), 2);
+
+        cleared.set_wanted_blobs([]).await?;
+        let current = instance
+            .wanted_blob_providers(&sync, &cid, &snapshot)
+            .await?
+            .unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].addresses, vec![valid_address]);
+        assert_eq!(kept.wanted_blobs().await?, vec![cid]);
+        Ok(())
     }
 
     #[tokio::test]

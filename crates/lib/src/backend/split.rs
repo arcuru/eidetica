@@ -308,6 +308,12 @@ impl BackendImpl for SplitBackend {
             .await
     }
 
+    async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
+        self.primary
+            .has_blob_pin(user_id, database_id, blob_cid)
+            .await
+    }
+
     async fn pinned_cids(&self) -> Result<HashSet<ID>> {
         self.primary.pinned_cids().await
     }
