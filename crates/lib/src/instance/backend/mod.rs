@@ -109,6 +109,11 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
     /// Retrieve an entry by ID.
     async fn get(&self, id: &ID) -> Result<Entry>;
 
+    /// Nearest main-tree ancestors touching `INDEX`, excluding `id` itself.
+    /// Returns `None` unless `id` is currently Verified in `tree`, or an empty
+    /// vector inside `Some` when a Verified entry has no such ancestors.
+    async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>>;
+
     /// Raw [`Snapshot`] of `tree` (no Verified-frontier filtering — that stays
     /// in `Database`).
     async fn snapshot(&self, tree: &ID) -> Result<Snapshot>;

@@ -1058,7 +1058,7 @@ async fn dispatch_inner(
             // Signed submits, computed State and tip observation have their own gates. Watch
             // cancellation drops a connection-, root- and identity-bound handle
             // without needing an active Read grant. Private cache staging and
-            // indexed Store reads require Read, not create-flow passthrough.
+            // indexed reads require Read, not create-flow passthrough.
             if is_set_metadata {
                 gate_tree_permission(
                     instance,
@@ -1080,6 +1080,7 @@ async fn dispatch_inner(
                         | DatabaseOp::PublishStoreState { .. }
                         | DatabaseOp::AbortStoreState { .. }
                         | DatabaseOp::TryVerifiedStoreSnapshot { .. }
+                        | DatabaseOp::VerifiedIndexParents { .. }
                 );
                 gate_tree_permission(
                     instance,
@@ -1373,6 +1374,17 @@ async fn dispatch_database_op(
             // could not cover the entry's real owning tree.
             gate_entry_read(instance, acting_pubkey, identity, &entry).await?;
             Ok(ServiceResponse::Entry(entry))
+        }
+
+        DatabaseOp::VerifiedIndexParents { id } => {
+            // The backend only returns IDs for a Verified entry in `root_id`.
+            // The pre-dispatch Read gate therefore covers the owning tree;
+            // unlike GetEntry, this query never returns a foreign entry.
+            let parents = instance
+                .backend()
+                .verified_index_parents(&root_id, &id)
+                .await?;
+            Ok(ServiceResponse::VerifiedIndexParents(parents))
         }
 
         DatabaseOp::VerifyEntrySignature { id } => {
@@ -2730,6 +2742,65 @@ mod tests {
             }
             other => panic!("Expected gate Error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_verified_index_parents_authorizes_exact_tree() {
+        use crate::instance::backend::{Backend, RemoteBackend};
+
+        let (socket_path, tx, task, instance) = start_test_server().await;
+        let admin = instance.login_account("admin", "").await.unwrap();
+        admin
+            .admin()
+            .await
+            .unwrap()
+            .create_account(crate::NewAccount::passwordless("reader"))
+            .await
+            .unwrap();
+
+        let client = RemoteConnection::connect(&socket_path).await.unwrap();
+        let backend = RemoteBackend::new(client.clone(), None);
+        let private_tree = instance.users_db_id();
+        let err = backend
+            .verified_index_parents(private_tree, private_tree)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("[auth::InvalidAuthConfiguration]"));
+
+        client.trusted_login("admin", "").await.unwrap();
+        let admin_identity = client.session_identity().unwrap();
+        assert_eq!(
+            backend
+                .verified_index_parents(private_tree, private_tree)
+                .await
+                .unwrap(),
+            Some(vec![])
+        );
+
+        let (_, reader, _) = client.trusted_login("reader", "").await.unwrap();
+        let err = backend
+            .verified_index_parents(private_tree, private_tree)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("[auth::PermissionDenied]"));
+        for id in [private_tree.clone(), ID::from_bytes("missing entry")] {
+            assert_eq!(
+                backend
+                    .verified_index_parents(&reader.account_id, &id)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        let err = RemoteBackend::new(client, Some(admin_identity))
+            .verified_index_parents(private_tree, private_tree)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("[auth::SigningKeyMismatch]"));
+
+        drop(backend);
+        drop(tx);
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

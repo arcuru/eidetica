@@ -249,6 +249,16 @@ impl TestDatabase {
         backend.publish_store_state(token).await.unwrap();
     }
 
+    async fn verified_index_rows(&self) -> Vec<(String, String, i64, Vec<u8>)> {
+        sqlx::query_as(
+            "SELECT tree_id, entry_id, has_index, nearest_parents
+             FROM verified_index_parents ORDER BY 1, 2",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
     async fn content(&self) -> Content {
         Content {
             entries: sqlx::query_as("SELECT id, tree_id, is_root, verification_status, height, entry_cbor FROM entries ORDER BY id")
@@ -802,6 +812,7 @@ async fn status_and_tip_failure_roll_back_together() {
         db.pool.execute("CREATE TRIGGER fail_tip BEFORE INSERT ON verified_tips FOR EACH ROW EXECUTE FUNCTION fail_tip()").await.unwrap();
     }
     let before = db.content().await;
+    let index_rows = db.verified_index_rows().await;
     let tips = backend.verified_snapshot(&root.id()).await.unwrap();
     assert!(
         backend
@@ -811,6 +822,7 @@ async fn status_and_tip_failure_roll_back_together() {
     );
     assert_eq!(db.content().await, before);
     assert_eq!(backend.verified_snapshot(&root.id()).await.unwrap(), tips);
+    assert_eq!(db.verified_index_rows().await, index_rows);
     assert!(
         backend
             .update_verification_status(&next.id(), VerificationStatus::Verified)
@@ -819,9 +831,238 @@ async fn status_and_tip_failure_roll_back_together() {
     );
     assert_eq!(db.content().await, before);
     assert_eq!(backend.verified_snapshot(&root.id()).await.unwrap(), tips);
+    assert_eq!(db.verified_index_rows().await, index_rows);
     assert!(backend.repair_verification(&root.id()).await.is_err());
     assert_eq!(db.content().await, before);
     assert_eq!(backend.verified_snapshot(&root.id()).await.unwrap(), tips);
+    assert_eq!(db.verified_index_rows().await, index_rows);
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn verified_index_parents_follow_main_edges_and_repair() {
+    use crate::{backend::VerificationStatus, constants::INDEX};
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    let root = Entry::root_builder()
+        .set_subtree_data(INDEX, b"root")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    let left = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .set_subtree_data(INDEX, b"left")
+        .build()
+        .unwrap();
+    let right = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        // Merely participating in the INDEX Store does not touch its data.
+        .add_subtree_parent(INDEX, tree.clone())
+        .build()
+        .unwrap();
+    assert!(right.in_subtree(INDEX) && right.data(INDEX).is_err());
+    let left_child = Entry::builder(tree.clone())
+        .add_parent(left.id())
+        .build()
+        .unwrap();
+    let merge = Entry::builder(tree.clone())
+        .add_parent(left.id())
+        .add_parent(left_child.id())
+        .add_parent(right.id())
+        .set_subtree_data(INDEX, b"merge")
+        .build()
+        .unwrap();
+    for entry in [&root, &left, &right, &left_child, &merge] {
+        backend.put(entry.clone()).await.unwrap();
+        assert_eq!(
+            backend
+                .verified_index_parents(&tree, &entry.id())
+                .await
+                .unwrap(),
+            None
+        );
+        backend
+            .update_verification_status(&entry.id(), VerificationStatus::Verified)
+            .await
+            .unwrap();
+    }
+    let mut nearest = vec![tree.clone(), left.id()];
+    nearest.sort();
+    for (id, expected) in [
+        (tree.clone(), vec![]),
+        (left.id(), vec![tree.clone()]),
+        (right.id(), vec![tree.clone()]),
+        (left_child.id(), vec![left.id()]),
+        (merge.id(), nearest.clone()),
+    ] {
+        assert_eq!(
+            backend.verified_index_parents(&tree, &id).await.unwrap(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        backend
+            .verified_index_parents(&left.id(), &merge.id())
+            .await
+            .unwrap(),
+        None
+    );
+    db.close_backend(backend).await;
+
+    // An absent row is not an empty set, and an ordinary reopen never fills it.
+    sqlx::query("DELETE FROM verified_index_parents WHERE entry_id = $1")
+        .bind(merge.id().to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let backend = db.open().await.unwrap();
+    assert_eq!(
+        backend
+            .verified_index_parents(&tree, &merge.id())
+            .await
+            .unwrap(),
+        None
+    );
+    let child = Entry::builder(tree.clone())
+        .add_parent(merge.id())
+        .build()
+        .unwrap();
+    backend.put(child.clone()).await.unwrap();
+    assert!(
+        backend
+            .update_verification_status(&child.id(), VerificationStatus::Verified)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        backend.get_verification_status(&child.id()).await.unwrap(),
+        VerificationStatus::Unverified
+    );
+    assert_eq!(backend.repair_verification(&tree).await.unwrap().demoted, 0);
+    assert_eq!(
+        backend
+            .verified_index_parents(&tree, &merge.id())
+            .await
+            .unwrap(),
+        Some(nearest)
+    );
+    backend
+        .update_verification_status(&child.id(), VerificationStatus::Verified)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .verified_index_parents(&tree, &child.id())
+            .await
+            .unwrap(),
+        Some(vec![merge.id()])
+    );
+    backend
+        .update_verification_status(&left.id(), VerificationStatus::Failed)
+        .await
+        .unwrap();
+    for id in [left.id(), left_child.id(), merge.id(), child.id()] {
+        assert_eq!(
+            backend.verified_index_parents(&tree, &id).await.unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        backend
+            .verified_index_parents(&tree, &right.id())
+            .await
+            .unwrap(),
+        Some(vec![tree.clone()])
+    );
+    backend.reset_local_verification().await.unwrap();
+    assert_eq!(
+        backend.verified_index_parents(&tree, &tree).await.unwrap(),
+        None
+    );
+    assert!(db.verified_index_rows().await.is_empty());
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn v6_backfills_verified_index_parents_without_inventing_closure() {
+    use crate::{backend::VerificationStatus, constants::INDEX, entry::ID};
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    let root = Entry::root_builder()
+        .set_subtree_data(INDEX, b"root")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    let child = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .build()
+        .unwrap();
+    let orphan = Entry::builder(tree.clone())
+        .add_parent(ID::from_bytes(b"absent main parent"))
+        .set_subtree_data(INDEX, b"orphan")
+        .build()
+        .unwrap();
+    let descendant = Entry::builder(tree.clone())
+        .add_parent(child.id())
+        .add_parent(orphan.id())
+        .build()
+        .unwrap();
+    for entry in [&root, &child, &orphan, &descendant] {
+        backend.put(entry.clone()).await.unwrap();
+    }
+    for id in [&tree, &child.id()] {
+        backend
+            .update_verification_status(id, VerificationStatus::Verified)
+            .await
+            .unwrap();
+    }
+    db.close_backend(backend).await;
+
+    db.pool
+        .execute("DROP TABLE verified_index_parents")
+        .await
+        .unwrap();
+    db.pool
+        .execute("UPDATE schema_version SET version = 6")
+        .await
+        .unwrap();
+    // Simulate an inconsistent legacy trust label: backfill cannot prove the
+    // orphan or its child, even though the orphan itself touches INDEX.
+    for id in [orphan.id(), descendant.id()] {
+        sqlx::query("UPDATE entries SET verification_status = $1 WHERE id = $2")
+            .bind(VerificationStatus::Verified.as_db_int())
+            .bind(id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let before = db.content().await;
+    let backend = db.open().await.unwrap();
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    assert_eq!(db.content().await, before);
+    assert_eq!(
+        backend.verified_index_parents(&tree, &tree).await.unwrap(),
+        Some(vec![])
+    );
+    assert_eq!(
+        backend
+            .verified_index_parents(&tree, &child.id())
+            .await
+            .unwrap(),
+        Some(vec![tree.clone()])
+    );
+    for id in [orphan.id(), descendant.id()] {
+        assert_eq!(
+            backend.verified_index_parents(&tree, &id).await.unwrap(),
+            None
+        );
+    }
     db.close_backend(backend).await;
     db.cleanup().await;
 }

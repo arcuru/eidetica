@@ -125,18 +125,7 @@ pub async fn update_verification_status(
             .sql_context("Failed to read promotion entry")?;
         let entry = decode_entry(id, &tree, &bytes)?;
         let parents = entry.parents()?;
-        for parent in &parents {
-            let (parent_tree, parent_status) = entry_tree_and_status(&mut tx, parent).await?;
-            if parent_tree.as_ref() != Some(&tree)
-                || parent_status != Some(VerificationStatus::Verified)
-            {
-                return Err(BackendError::EntryValidationFailed {
-                    entry_id: id.clone(),
-                    reason: format!("parent {parent} must exist in the same tree and be Verified"),
-                }
-                .into());
-            }
-        }
+        super::index_parents::promote(&mut tx, &tree, id, &entry, &parents).await?;
         set_status(&mut tx, id, status).await?;
         for parent in parents {
             sqlx::query("DELETE FROM verified_tips WHERE tree_id = $1 AND entry_id = $2")
@@ -200,6 +189,12 @@ pub(crate) async fn repair_in_tx(
     for id in &plan.demoted {
         set_status(tx, id, VerificationStatus::Unverified).await?;
     }
+    let retained = entries.iter().filter_map(|(entry, status)| {
+        (*status == VerificationStatus::Verified
+            && plan.demoted.binary_search(&entry.id()).is_err())
+        .then_some(entry)
+    });
+    super::index_parents::rebuild_in_tx(tx, tree, retained).await?;
     sqlx::query("DELETE FROM verified_tips WHERE tree_id = $1")
         .bind(tree.to_string())
         .execute(&mut **tx)
@@ -214,7 +209,7 @@ pub(crate) async fn repair_in_tx(
     })
 }
 
-fn decode_entry(id: &ID, tree: &ID, bytes: &[u8]) -> Result<Entry> {
+pub(super) fn decode_entry(id: &ID, tree: &ID, bytes: &[u8]) -> Result<Entry> {
     let entry: Entry =
         serde_ipld_dagcbor::from_slice(bytes).map_err(|error| BackendError::SqlxError {
             reason: format!("Invalid immutable entry during verification maintenance: {error}"),

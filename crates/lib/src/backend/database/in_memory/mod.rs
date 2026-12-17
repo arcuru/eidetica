@@ -87,6 +87,8 @@ pub(crate) struct InMemoryInner {
     pub(crate) tips: HashMap<ID, TreeTipsCache>,
     /// Retained verified frontier per tree, maintained under this same lock.
     pub(crate) verified: HashMap<ID, VerifiedState>,
+    /// Nearest INDEX ancestors (excluding self). Presence proves verified main closure.
+    verified_index_parents: HashMap<ID, Vec<ID>>,
     pub(crate) non_failed: HashMap<ID, NonFailedState>,
 }
 
@@ -263,6 +265,7 @@ impl InMemory {
                 local_accounts: BTreeMap::new(),
                 tips: HashMap::new(),
                 verified: HashMap::new(),
+                verified_index_parents: HashMap::new(),
                 non_failed: HashMap::new(),
             }),
             store_state_point_reads: AtomicUsize::new(0),
@@ -817,6 +820,7 @@ impl BackendImpl for InMemory {
         // in every tree. Clearing it under the same write lock publishes the
         // reset atomically, so no reader observes a stale retained frontier.
         inner.verified.clear();
+        inner.verified_index_parents.clear();
         inner.non_failed = non_failed;
         // The ordinary clear unlinks a generation for active readers. A reset
         // instead requires exclusive offline ownership and drops all disposable
@@ -1001,6 +1005,12 @@ impl BackendImpl for InMemory {
             return Err(BackendError::VerifiedFrontierTooLarge { max_tips }.into());
         }
         Ok(storage::verified_snapshot(&inner, tree))
+    }
+
+    async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {
+        let inner = self.inner.read().unwrap();
+        Ok(storage::verified_entry_in_tree(&inner, tree, id)
+            .and_then(|_| inner.verified_index_parents.get(id).cloned()))
     }
 
     async fn repair_verification(&self, tree: &ID) -> Result<crate::backend::VerificationRepair> {

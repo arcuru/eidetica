@@ -413,6 +413,10 @@ impl BackendImpl for SplitBackend {
         self.primary.snapshot(tree).await
     }
 
+    async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {
+        self.primary.verified_index_parents(tree, id).await
+    }
+
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
         self.primary.verified_snapshot(tree).await
     }

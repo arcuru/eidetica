@@ -1178,6 +1178,22 @@ impl RemoteConnection {
         }
     }
 
+    /// Query parent IDs without fetching entry bodies.
+    pub(crate) async fn verified_index_parents(
+        &self,
+        root_id: ID,
+        identity: SigKey,
+        id: ID,
+    ) -> crate::Result<Option<Vec<ID>>> {
+        let resp = self
+            .db_request(root_id, identity, DatabaseOp::VerifiedIndexParents { id })
+            .await?;
+        match resp {
+            ServiceResponse::VerifiedIndexParents(parents) => Ok(parents),
+            other => Err(unexpected_response("VerifiedIndexParents", &other)),
+        }
+    }
+
     /// Re-run historical authentication on the daemon, under the caller's
     /// per-database identity. No client-supplied status is accepted.
     pub async fn verify_entry_signature(

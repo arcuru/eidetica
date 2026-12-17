@@ -22,6 +22,7 @@
 //! See [`schema`] module documentation for details on adding migrations.
 
 mod cache;
+mod index_parents;
 #[cfg(feature = "sqlite")]
 mod maintenance;
 mod non_failed;
@@ -1376,6 +1377,10 @@ impl BackendImpl for SqlxBackend {
 
     async fn verified_snapshot_bounded(&self, tree: &ID, max_tips: usize) -> Result<Snapshot> {
         verified::verified_snapshot_bounded(self, tree, max_tips).await
+    }
+
+    async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {
+        index_parents::get(self, tree, id).await
     }
 
     async fn repair_verification(&self, tree: &ID) -> Result<crate::backend::VerificationRepair> {

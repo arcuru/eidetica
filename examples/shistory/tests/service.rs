@@ -2339,6 +2339,47 @@ async fn remembered_capture_opens_no_unrelated_databases_as_they_grow() -> Resul
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn populated_sql_capture_has_bounded_cold_requests() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let backend = eidetica::backend::database::Sqlite::open(dir.path().join("cold.sqlite")).await?;
+    let daemon = Daemon::start_backend("alice", Box::new(backend), dir).await;
+    let (_client, mut alice) = connect_to(&daemon.socket_url, "alice").await?;
+    let local = setup(&mut alice, None, "cold").await?;
+    let database = open_database(&alice).await?;
+    let host = local.id.to_string();
+    let bin = shistory_bin();
+    let capture = async || {
+        let args = capture_args("alice", &host, START);
+        #[cfg(feature = "testing")]
+        let args = [vec!["--test-capture-deadline-ms", TEST_DEADLINE_MS], args].concat();
+        let trace = traced_cli(&daemon, &bin, &args, b"true", database.root_id()).await;
+        assert!(
+            trace.output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&trace.output.stderr)
+        );
+        assert!(trace.pre_submit.is_some());
+        trace.roots.len()
+    };
+    // Each leg starts a new process and a new authenticated connection.
+    capture().await;
+    let short = capture().await;
+    for _ in 0..100 {
+        let id = start(&database, local.id, "seed", "/", "true", time(0))
+            .await?
+            .unwrap();
+        finish(&database, local.id, &id, 1, 0).await?;
+    }
+    let deep = capture().await;
+    assert!(
+        deep <= short + 8,
+        "cold pre-submit RPCs grew from {short} to {deep}"
+    );
+    daemon.stop().await;
+    Ok(())
+}
+
 /// Compare capture latency against a baseline binary on a populated SQLite daemon.
 ///
 /// Run explicitly with SHISTORY_BASELINE_BIN naming a binary built with the same

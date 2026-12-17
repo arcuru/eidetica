@@ -105,6 +105,7 @@ use crate::{
 
 tokio::task_local! {
     static ATTRIBUTION_ENTRY_LOADS: Cell<usize>;
+    static ATTRIBUTION_REBUILDS: Cell<usize>;
 }
 
 /// Run an operation and count the attribution history Entry loads it issues
@@ -116,6 +117,20 @@ pub async fn count_attribution_entry_loads<T>(operation: impl Future<Output = T>
             (result, ATTRIBUTION_ENTRY_LOADS.with(Cell::get))
         })
         .await
+}
+
+/// Count cold writer resolutions independently of the number of payloads fetched.
+pub async fn count_attribution_rebuilds<T>(operation: impl Future<Output = T>) -> (T, usize) {
+    ATTRIBUTION_REBUILDS
+        .scope(Cell::new(0), async {
+            let result = operation.await;
+            (result, ATTRIBUTION_REBUILDS.with(Cell::get))
+        })
+        .await
+}
+
+pub(crate) fn record_attribution_rebuild() {
+    let _ = ATTRIBUTION_REBUILDS.try_with(|count| count.set(count.get() + 1));
 }
 
 pub(crate) fn record_attribution_entry_load() {

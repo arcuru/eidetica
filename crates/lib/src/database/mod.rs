@@ -1109,14 +1109,7 @@ impl Database {
     /// A `Result<Transaction>` containing the new atomic transaction
     pub async fn new_transaction(&self) -> Result<Transaction> {
         let snapshot = self.snapshot().await?;
-        let txn = self.new_transaction_at(&snapshot).await?;
-        // Only this constructor knows the service selected these tips. A
-        // caller-supplied snapshot never establishes verification by itself.
-        #[cfg(all(unix, feature = "service"))]
-        if !self.allow_unverified && self.ops().remote_connection().is_some() {
-            return Ok(txn.with_verified_frontier(snapshot));
-        }
-        Ok(txn)
+        self.new_transaction_at(&snapshot).await
     }
 
     /// Create a new atomic transaction on this database anchored at a specific snapshot.

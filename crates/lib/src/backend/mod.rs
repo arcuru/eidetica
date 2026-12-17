@@ -628,6 +628,15 @@ pub trait BackendImpl: Send + Sync + Any {
         Err(BackendError::BoundedVerifiedFrontierUnsupported.into())
     }
 
+    /// Nearest strict main ancestors with `_index` payloads, stopping each
+    /// path at its first payload. Store-parent links do not establish causality.
+    /// `Some` certifies that `id` belongs to this exact tree and has complete,
+    /// currently Verified ancestry ending at its root. An empty vector means
+    /// no prior payloads; `None` means no such proof is available.
+    async fn verified_index_parents(&self, _tree: &ID, _id: &ID) -> Result<Option<Vec<ID>>> {
+        Ok(None)
+    }
+
     /// Returns the retained verified [`Snapshot`] of `tree` — the tips of the
     /// maximal ancestor-closed, all-`Verified` prefix of the DAG — without
     /// scanning history.
