@@ -1,8 +1,9 @@
-//! Advisory, in-memory leases shared by one live [`Instance`].
+//! Advisory, in-memory leases accessed through [`Database::local_lease`].
 //!
-//! Leases do not fence database writes or external effects. Separate Instances
-//! (even on the same storage) and separate daemons do not coordinate. There is
-//! no persistence, TTL, renewal, fairness or automatic reacquisition after loss.
+//! Only handles on the same live embedded [`Instance`] or clients of the same
+//! daemon share lease state. It is not replicated, even for the same database
+//! root. Leases do not fence database writes or external effects. There is no
+//! persistence, TTL, renewal, fairness or automatic reacquisition after loss.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -598,7 +599,7 @@ mod tests {
             .create_database(crate::crdt::Doc::new(), &key)
             .await
             .unwrap();
-        let lease = db.lease("runtime");
+        let lease = db.local_lease("runtime");
         let watcher = lease.watch().await.unwrap();
         assert_eq!(
             instance.lease_registry().lock()[&lease.key].watchers.len(),

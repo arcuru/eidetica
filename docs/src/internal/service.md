@@ -617,7 +617,9 @@ This is a **fully trusted local-client** v1. Filesystem access to the socket gra
 
 Leases extend service v0.1 without changing its handshake. A v0.1 daemon without leases returns `Unsupported` for the lease operation; other calls on that connection remain usable.
 
-`Instance` owns one in-memory registry keyed by `(database root, opaque name)`.
+`Database::local_lease` uses one live Instance's in-memory registry, keyed by
+`(database root, opaque name)`. Connections to the same daemon share its
+registry; separate Instances and daemons do not share or replicate lease state.
 A synchronous registry mutex serializes acquire, release, status and watch
 registration; it is never held across an await.
 This registry is separate from CRDT storage and per-tree write locks. A key's
@@ -646,9 +648,11 @@ The client registers its keyed watch before sending the request, then reconciles
 initial response and notifications by generation, keeping the newer observation.
 Lease notifications update coalescing watch channels directly in the reader;
 user callbacks do not block that reader.
-Dropped watches remove local routing synchronously and send bounded best-effort
-wire cleanup; a timed-out cleanup shuts down the socket even if client handles
-remain alive, so the daemon can run its disconnect cleanup.
+Dropped watches remove local routing synchronously. Background release and
+unwatch time only the round trip after authentication admission. If a failed
+login left the socket unauthenticated, the client retries the exact cleanup ID
+after the next successful proof on that socket. A timeout or unexpected reply
+retires the socket so the daemon can run disconnect cleanup.
 Cancelled acquisitions retain a cleanup token until their response is consumed,
 so an abandoned grant is released even if its response had already been delivered.
 

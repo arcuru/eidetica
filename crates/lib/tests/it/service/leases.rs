@@ -115,7 +115,10 @@ async fn test_lease_connected_race_and_independent_keys() {
         databases.push(Database::open(&client, local_db.root_id()).await.unwrap());
         clients.push(client);
     }
-    let leases: Vec<_> = databases.iter().map(|db| db.lease("runtime")).collect();
+    let leases: Vec<_> = databases
+        .iter()
+        .map(|db| db.local_lease("runtime"))
+        .collect();
     let results =
         futures_util::future::join_all(leases.iter().map(|lease| lease.try_acquire())).await;
     let mut winner = None;
@@ -137,12 +140,18 @@ async fn test_lease_connected_race_and_independent_keys() {
         LeaseAcquire::AlreadyHeld(_)
     ));
     let loser = (index + 1) % leases.len();
-    let _other_name = granted(databases[loser].lease("other").try_acquire().await.unwrap());
+    let _other_name = granted(
+        databases[loser]
+            .local_lease("other")
+            .try_acquire()
+            .await
+            .unwrap(),
+    );
     let other_local = admin_db(&server).await;
     let other_db = Database::open(&clients[loser], other_local.root_id())
         .await
         .unwrap();
-    let _other_db = granted(other_db.lease("runtime").try_acquire().await.unwrap());
+    let _other_db = granted(other_db.local_lease("runtime").try_acquire().await.unwrap());
     let before = local_db.snapshot().await.unwrap();
     // Holding a lease does not gate normal writes from another connection.
     let user = clients[loser].login_account("admin", "").await.unwrap();
@@ -332,8 +341,8 @@ async fn test_lease_disconnect_and_guard_drop_release() {
     let second = login_client(&path, "admin").await;
     let first_db = Database::open(&first, local.root_id()).await.unwrap();
     let second_db = Database::open(&second, local.root_id()).await.unwrap();
-    let guard = granted(first_db.lease("runtime").try_acquire().await.unwrap());
-    let lease = second_db.lease("runtime");
+    let guard = granted(first_db.local_lease("runtime").try_acquire().await.unwrap());
+    let lease = second_db.local_lease("runtime");
     let mut observer = lease.watch().await.unwrap();
     assert!(observer.status().holder.is_some());
     // SDK guards/watches do not keep the connection alive by themselves.
@@ -352,10 +361,13 @@ async fn test_lease_disconnect_and_guard_drop_release() {
     let mut raw = RawClient::login(&path, &server, "admin").await;
     let client = login_client(&path, "admin").await;
     let db = Database::open(&client, local.root_id()).await.unwrap();
-    let next = timeout(Duration::from_secs(3), db.lease("runtime").wait_acquire())
-        .await
-        .unwrap()
-        .unwrap();
+    let next = timeout(
+        Duration::from_secs(3),
+        db.local_lease("runtime").wait_acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     next.release().await.unwrap();
     raw.acquire(local.root_id()).await;
     // Abrupt raw socket disappearance releases through ConnectionGuard too.
@@ -375,8 +387,8 @@ async fn test_lease_wait_acquire_release_race_does_not_block_dispatch() {
     let db1 = Database::open(&first, local.root_id()).await.unwrap();
     let db2 = Database::open(&second, local.root_id()).await.unwrap();
     for _ in 0..16 {
-        let holder = granted(db1.lease("runtime").try_acquire().await.unwrap());
-        let lease = db2.lease("runtime");
+        let holder = granted(db1.local_lease("runtime").try_acquire().await.unwrap());
+        let lease = db2.local_lease("runtime");
         let waiting = tokio::spawn(async move { lease.wait_acquire().await });
         // Unrelated RPC on the same waiting connection must still complete.
         timeout(Duration::from_secs(3), db2.snapshot())
@@ -410,9 +422,15 @@ async fn test_lease_permissions_unknown_roots_and_name_limit() {
     tx.commit().await.unwrap();
     let client = login_client(&path, "reader").await;
     let reader_db = Database::open(&client, db.root_id()).await.unwrap();
-    reader_db.lease("runtime").status().await.unwrap();
-    let _watch = reader_db.lease("runtime").watch().await.unwrap();
-    assert!(reader_db.lease("runtime").try_acquire().await.is_err());
+    reader_db.local_lease("runtime").status().await.unwrap();
+    let _watch = reader_db.local_lease("runtime").watch().await.unwrap();
+    assert!(
+        reader_db
+            .local_lease("runtime")
+            .try_acquire()
+            .await
+            .is_err()
+    );
     let (r, w) = raw_handshake(&path).await;
     let mut unauth = RawClient {
         reader: r,
@@ -532,8 +550,14 @@ async fn test_lease_release_and_unwatch_after_permission_revocation() {
     tx.commit().await.unwrap();
     let client = login_client(&path, "writer").await;
     let writer_db = Database::open(&client, db.root_id()).await.unwrap();
-    let guard = granted(writer_db.lease("runtime").try_acquire().await.unwrap());
-    let watcher = writer_db.lease("runtime").watch().await.unwrap();
+    let guard = granted(
+        writer_db
+            .local_lease("runtime")
+            .try_acquire()
+            .await
+            .unwrap(),
+    );
+    let watcher = writer_db.local_lease("runtime").watch().await.unwrap();
     let tx = db.new_transaction().await.unwrap();
     tx.get_settings()
         .unwrap()
@@ -541,11 +565,14 @@ async fn test_lease_release_and_unwatch_after_permission_revocation() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(writer_db.lease("runtime").status().await.is_err());
+    assert!(writer_db.local_lease("runtime").status().await.is_err());
     assert!(!guard.is_lost()); // permission changes do not revoke advisory work
     drop(watcher);
     guard.release().await.unwrap();
-    assert_eq!(db.lease("runtime").status().await.unwrap().holder, None);
+    assert_eq!(
+        db.local_lease("runtime").status().await.unwrap().holder,
+        None
+    );
 }
 
 #[tokio::test]
@@ -555,11 +582,14 @@ async fn test_lease_owner_can_release_after_connection_relogin() {
     create_user_via_admin(&server, "other").await;
     let client = login_client(&path, "admin").await;
     let db = Database::open(&client, local.root_id()).await.unwrap();
-    let guard = granted(db.lease("runtime").try_acquire().await.unwrap());
+    let guard = granted(db.local_lease("runtime").try_acquire().await.unwrap());
     client.login_account("other", "").await.unwrap();
     assert!(!guard.is_lost()); // ownership belongs to the connection, not the login
     guard.release().await.unwrap();
-    assert_eq!(local.lease("runtime").status().await.unwrap().holder, None);
+    assert_eq!(
+        local.local_lease("runtime").status().await.unwrap().holder,
+        None
+    );
 }
 
 #[tokio::test]
@@ -577,8 +607,8 @@ async fn test_lease_keyed_handle_reregisters_after_relogin() {
     )
     .await
     .unwrap()
-    .lease("runtime");
-    let lease = db.lease("runtime");
+    .local_lease("runtime");
+    let lease = db.local_lease("runtime");
     drop(db);
 
     // Each re-login clears the registered database key. Exercise each lease
@@ -620,6 +650,40 @@ async fn test_lease_keyed_handle_reregisters_after_relogin() {
 }
 
 #[tokio::test]
+async fn test_lease_cleanup_after_failed_relogin() {
+    let (path, _shutdown, server, _dir) = start_test_server().await;
+    let local = admin_db(&server).await;
+    let client = login_client(&path, "admin").await;
+    let db = Database::open(&client, local.root_id()).await.unwrap();
+    let lease = db.local_lease("runtime");
+    let guard = granted(lease.try_acquire().await.unwrap());
+    assert!(client.login_account("missing", "").await.is_err());
+    assert!(guard.release().await.is_err());
+    // Give Drop's retry a turn, then round-trip on the still unauthenticated socket.
+    tokio::task::yield_now().await;
+    assert!(lease.status().await.is_err());
+    assert!(
+        local
+            .local_lease("runtime")
+            .status()
+            .await
+            .unwrap()
+            .holder
+            .is_some()
+    );
+    client.login_account("admin", "").await.unwrap();
+    let next = timeout(
+        Duration::from_secs(3),
+        local.local_lease("runtime").wait_acquire(),
+    )
+    .await
+    .expect("failed login stranded the consumed guard")
+    .unwrap();
+    assert!(lease.status().await.unwrap().holder.is_some());
+    next.release().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_lease_unbound_handle_follows_current_login() {
     let (path, _shutdown, server, _dir) = start_test_server().await;
     let local = admin_db(&server).await;
@@ -637,7 +701,7 @@ async fn test_lease_unbound_handle_follows_current_login() {
 
     let client = login_client(&path, "admin").await;
     let db = Database::open(&client, local.root_id()).await.unwrap();
-    let lease = db.lease("runtime");
+    let lease = db.local_lease("runtime");
     client.login_account("reader", "").await.unwrap();
     assert_eq!(lease.status().await.unwrap().holder, None);
     assert_eq!(lease.watch().await.unwrap().status().holder, None);
@@ -667,11 +731,16 @@ async fn test_lease_per_database_identity_and_shutdown_loss() {
     .await
     .unwrap();
     assert!(keyless.auth_identity().is_none());
-    let mut guard = granted(keyless.lease("runtime").try_acquire().await.unwrap());
-    let mut watch = keyless.lease("runtime").watch().await.unwrap();
+    let mut guard = granted(keyless.local_lease("runtime").try_acquire().await.unwrap());
+    let mut watch = keyless.local_lease("runtime").watch().await.unwrap();
     for _ in 0..8 {
         assert_eq!(
-            keyless.lease("runtime").status().await.unwrap().generation,
+            keyless
+                .local_lease("runtime")
+                .status()
+                .await
+                .unwrap()
+                .generation,
             1
         );
         assert!(!guard.is_lost()); // no TTL or automatic eviction
@@ -685,7 +754,7 @@ async fn test_lease_per_database_identity_and_shutdown_loss() {
             .unwrap()
             .is_err()
     );
-    assert!(keyless.lease("runtime").try_acquire().await.is_err());
+    assert!(keyless.local_lease("runtime").try_acquire().await.is_err());
     // Reconnect is explicit and cannot silently revive this guard.
 }
 
@@ -695,19 +764,22 @@ async fn test_lease_shutdown_reconnect_does_not_revive_old_guard() {
     let local = admin_db(&server).await;
     let client = login_client(&path, "admin").await;
     let db = Database::open(&client, local.root_id()).await.unwrap();
-    let lease = db.lease("runtime");
+    let lease = db.local_lease("runtime");
     let mut guard = granted(lease.try_acquire().await.unwrap());
     drop(shutdown);
     timeout(Duration::from_secs(3), guard.lost()).await.unwrap();
     assert!(guard.is_lost());
-    assert_eq!(local.lease("runtime").status().await.unwrap().holder, None);
+    assert_eq!(
+        local.local_lease("runtime").status().await.unwrap().holder,
+        None
+    );
     let new_path = dir.path().join("reconnected.sock");
     let (stop, rx) = watch::channel(());
     let restarted = ServiceServer::bind(server, &new_path).await.unwrap();
     let running = tokio::spawn(restarted.run(rx));
     let reconnected = login_client(&new_path, "admin").await;
     let new_db = Database::open(&reconnected, local.root_id()).await.unwrap();
-    let _new_guard = granted(new_db.lease("runtime").try_acquire().await.unwrap());
+    let _new_guard = granted(new_db.local_lease("runtime").try_acquire().await.unwrap());
     assert!(guard.is_lost());
     assert!(lease.try_acquire().await.is_err());
     drop(stop);
