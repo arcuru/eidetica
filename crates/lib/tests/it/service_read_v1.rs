@@ -1,5 +1,7 @@
 //! Exercise the opt-in socket even when the integration backend is local.
 
+mod table_reference;
+
 use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use eidetica::{
@@ -438,10 +440,7 @@ async fn read_state_delivers_pinned_table_rows() -> Result<(), Box<dyn std::erro
         assert!(delivered.value.encode()?.len() > 2 * CHUNK_BYTES);
 
         // Compare against a fresh native Table scan, not another Doc decoder.
-        engine.clear_derived_store_state().await?;
-        let tx = db.new_transaction_at(at.snapshot()).await?;
-        let native = tx
-            .get_store::<Table<Turn>>("transcript")
+        let native = table_reference::cold_table::<Turn>(&instance, &db, at, "transcript")
             .await?
             .search(|_| true)
             .await?;
