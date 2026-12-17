@@ -528,6 +528,15 @@ pub trait BackendImpl: Send + Sync + Any {
         Err(BackendError::BoundedEntryReadUnsupported.into())
     }
 
+    /// Probe the owning tree ID without materializing the Entry payload.
+    /// Genesis owns itself. Missing IDs return [`BackendError::EntryNotFound`].
+    /// This metadata can route an authorization check, but does not certify
+    /// payload identity, membership in any cut, or verification status.
+    #[doc(hidden)]
+    async fn entry_owner(&self, _id: &ID) -> Result<ID> {
+        Err(BackendError::EntryOwnerLookupUnsupported.into())
+    }
+
     /// Gets the verification status of an entry.
     ///
     /// # Arguments
@@ -788,10 +797,44 @@ pub trait BackendImpl: Send + Sync + Any {
     /// truncated sets. Backends without a bounded implementation return `None`.
     async fn try_verified_store_boundary_bounded(
         &self,
+        tree: &ID,
+        store: &str,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        match self
+            .try_verified_store_boundary_with_limits(
+                tree,
+                store,
+                MAX_OBSERVED_MAIN_TIPS,
+                MAX_OBSERVED_STORE_TIPS,
+            )
+            .await
+        {
+            Err(crate::Error::Backend(error))
+                if matches!(
+                    *error,
+                    BackendError::StoreBoundaryTooLarge { .. }
+                        | BackendError::BoundedStoreBoundaryUnsupported
+                ) =>
+            {
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    /// Read the same paired boundary as [`Self::try_verified_store_boundary`],
+    /// with separate inclusive caps on each main frontier and on the Store
+    /// frontier. Reject an oversized frontier before comparing frontiers or
+    /// materializing snapshots. No truncation or fallback is allowed.
+    #[doc(hidden)]
+    async fn try_verified_store_boundary_with_limits(
+        &self,
         _tree: &ID,
         _store: &str,
+        _max_main_tips: usize,
+        _max_store_tips: usize,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        Ok(None)
+        Err(BackendError::BoundedStoreBoundaryUnsupported.into())
     }
 
     /// Returns the store snapshot as of a specific main-tree snapshot.

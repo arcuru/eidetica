@@ -674,6 +674,16 @@ pub(super) async fn get_bounded(
     Ok((decode_entry(&bytes)?, bytes.len()))
 }
 
+pub(super) async fn entry_owner(backend: &SqlxBackend, id: &ID) -> Result<ID> {
+    let (tree,): (String,) = sqlx::query_as("SELECT tree_id FROM entries WHERE id = $1")
+        .bind(id.to_string())
+        .fetch_optional(backend.pool())
+        .await
+        .sql_context("Failed to look up Entry owner")?
+        .ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
+    ID::parse(&tree)
+}
+
 async fn fetch_bounded_entry_bytes(
     backend: &SqlxBackend,
     id: &ID,

@@ -1375,6 +1375,10 @@ impl BackendImpl for SqlxBackend {
         storage::get_bounded(self, id, max_bytes).await
     }
 
+    async fn entry_owner(&self, id: &ID) -> Result<ID> {
+        storage::entry_owner(self, id).await
+    }
+
     async fn get_verification_status(&self, id: &ID) -> Result<VerificationStatus> {
         storage::get_verification_status(self, id).await
     }
@@ -1433,15 +1437,23 @@ impl BackendImpl for SqlxBackend {
         tree: &ID,
         store: &str,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        traversal::try_verified_store_boundary(self, tree, store, false).await
+        traversal::try_verified_store_boundary(self, tree, store, None).await
     }
 
-    async fn try_verified_store_boundary_bounded(
+    async fn try_verified_store_boundary_with_limits(
         &self,
         tree: &ID,
         store: &str,
+        max_main_tips: usize,
+        max_store_tips: usize,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        traversal::try_verified_store_boundary(self, tree, store, true).await
+        traversal::try_verified_store_boundary(
+            self,
+            tree,
+            store,
+            Some((max_main_tips, max_store_tips)),
+        )
+        .await
     }
 
     async fn store_snapshot_at(
