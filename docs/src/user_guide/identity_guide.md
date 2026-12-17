@@ -106,6 +106,8 @@ async fn sync_selected(
 }
 ```
 
+If the second laptop already holds a private Team replica that its device key cannot read, `request_device_membership` fails locally before contacting a peer. An Account key that can read Team does not substitute for the requesting device key. The request path does not reconcile the held replica with a remote grant or revocation.
+
 Pending doesn't grant access. A successful membership request confirms that the second laptop has verified its explicit device grant on Team. That alone does not make a target readable: each target must adopt the grant in its Verified history, for example through an ordinary write using the existing `team.open_database(target_id)` signing context. No per-target Auth edit is needed. Once each target adopts the grant, the two pulls can bring their replicas up to date. If the owner has on-commit sync enabled, it can also send new entries to that device over Iroh.
 
 A target's delegation bounds still apply, including any minimum permission that promotes Read. After the sender's target cut adopts a removal, new protected sends stop; removal does not erase copies or invalidate otherwise authorized historical pulls. Enrollment neither opens an Account session nor changes its write signer. `request_device_membership` uses the same ordinary bootstrap when the selected root is an Account database; sharing that Account and configuring a login on another installation are separate steps in [linked Accounts](linked_accounts.md#reuse-the-root-on-another-installation).

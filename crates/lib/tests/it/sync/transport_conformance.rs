@@ -9,7 +9,7 @@ use eidetica::{
     Database, Instance, Result,
     account::{AccountSession, types::SyncSettings},
     auth::{AuthKey, Permission, crypto::PublicKey},
-    crdt::Doc,
+    crdt::{Codec, Doc},
     store::DocStore,
     sync::Sync,
     testing::set_global_auth_key,
@@ -264,44 +264,13 @@ where
     sync1.flush().await?;
     sync2.flush().await?;
 
-    // Verify DB1 has entry from DB2
-    let db2_entry_in_db1 = db1.backend().get(&entry_from_db2).await;
-    println!("DB2 entry in DB1: {:?}", db2_entry_in_db1.is_ok());
-
-    // Verify DB2 has entry from DB1
-    let db1_entry_in_db2 = db2.backend().get(&entry_from_db1).await;
-    println!("DB1 entry in DB2: {:?}", db1_entry_in_db2.is_ok());
-
-    // At least one direction should have synced
-    assert!(
-        db2_entry_in_db1.is_ok() || db1_entry_in_db2.is_ok(),
-        "Bidirectional sync should have worked in at least one direction"
-    );
-
-    // If both worked, verify data integrity
-    if let Ok(synced_entry) = db2_entry_in_db1
-        && let Some(data) = synced_entry
-            .data("data")
-            .ok()
-            .and_then(|d| std::str::from_utf8(d).ok())
-    {
-        assert!(
-            data.contains("db2"),
-            "Synced entry should contain 'db2' origin data"
-        );
-    }
-
-    if let Ok(synced_entry) = db1_entry_in_db2
-        && let Some(data) = synced_entry
-            .data("data")
-            .ok()
-            .and_then(|d| std::str::from_utf8(d).ok())
-    {
-        assert!(
-            data.contains("db1"),
-            "Synced entry should contain 'db1' origin data"
-        );
-    }
+    // Both trees are publicly readable, so both pushes must arrive and decode.
+    let db2_entry_in_db1 = db1.backend().get(&entry_from_db2).await?;
+    let db1_entry_in_db2 = db2.backend().get(&entry_from_db1).await?;
+    let db2_data = Doc::decode(db2_entry_in_db1.data("data")?)?;
+    let db1_data = Doc::decode(db1_entry_in_db2.data("data")?)?;
+    assert_eq!(db2_data.get_as::<&str>("origin"), Some("db2"));
+    assert_eq!(db1_data.get_as::<&str>("origin"), Some("db1"));
 
     println!(
         "✅ Successfully verified bidirectional sync via {} transport",
