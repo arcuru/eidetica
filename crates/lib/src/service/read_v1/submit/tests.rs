@@ -18,12 +18,16 @@ use tonic::{
 };
 
 use crate::{
-    Database, DatabaseKey, NewAccount,
+    Database, DatabaseKey, Error, NewAccount,
     backend::{BackendImpl, VerificationStatus, database::InMemory},
     crdt::Doc,
     instance::WriteSource,
-    service::read_v1::{ReadClient, ReadServer, server::ReadService},
+    service::{
+        ServiceServer,
+        read_v1::{ReadClient, ReadServer, server::ReadService},
+    },
     store::DocStore,
+    transaction::TransactionError,
 };
 
 use super::{
@@ -37,13 +41,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Rpc = writes_client::WritesClient<Channel>;
 
-async fn fixture() -> (Instance, Database, PrivateKey, Entry) {
-    fixture_with_backend(Box::new(InMemory::new())).await
-}
-
-async fn fixture_with_backend(
-    backend: Box<dyn BackendImpl>,
-) -> (Instance, Database, PrivateKey, Entry) {
+async fn database_fixture(backend: Box<dyn BackendImpl>) -> (Instance, Database, PrivateKey) {
     let (instance, _) = Instance::create_backend(backend, NewAccount::passwordless("test-admin"))
         .await
         .unwrap();
@@ -51,6 +49,17 @@ async fn fixture_with_backend(
     let db = Database::create(&instance, DatabaseKey::new(key.clone()), Doc::new())
         .await
         .unwrap();
+    (instance, db, key)
+}
+
+async fn fixture() -> (Instance, Database, PrivateKey, Entry) {
+    fixture_with_backend(Box::new(InMemory::new())).await
+}
+
+async fn fixture_with_backend(
+    backend: Box<dyn BackendImpl>,
+) -> (Instance, Database, PrivateKey, Entry) {
+    let (instance, db, key) = database_fixture(backend).await;
     let tx = db.new_transaction().await.unwrap();
     tx.get_store::<DocStore>("notes")
         .await
@@ -884,6 +893,80 @@ async fn test_v1_submit_connection_age_drains_inflight_admission() {
     drop(client);
     drop(stop);
     timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_connected_v1_transaction_lost_ack_keeps_exact_stored_id() {
+    let (instance, db, key) = database_fixture(Box::new(InMemory::new())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_path = dir.path().join("legacy.sock");
+    let legacy = ServiceServer::bind(instance.clone(), &legacy_path)
+        .await
+        .unwrap();
+    let (stop_legacy, legacy_shutdown) = watch::channel(());
+    let legacy_task = tokio::spawn(legacy.run(legacy_shutdown));
+    let connected = Instance::connect(format!("unix://{}", legacy_path.display()))
+        .await
+        .unwrap();
+    let conn = connected.remote_connection().unwrap();
+    conn.authenticate_signer(&key).await.unwrap();
+    let key = DatabaseKey::new(key);
+    let remote = Database::open_remote(&connected, conn, db.root_id(), key.identity().clone())
+        .await
+        .unwrap()
+        .with_key(key);
+
+    let path = dir.path().join("v1.sock");
+    let listener = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
+            .add_service(writes_server::WritesServer::new(Fault {
+                service: SubmitService::new(instance, PRODUCER),
+                attempts: attempts.clone(),
+                delay_receipt: None,
+            }))
+            .serve_with_incoming_shutdown(listener, async {
+                let _ = shutdown.await;
+            }),
+    );
+    let client = ReadClient::connect(&path).await.unwrap();
+    let tx = remote.new_transaction_v1(&client).await.unwrap();
+    tx.get_store::<DocStore>("notes")
+        .await
+        .unwrap()
+        .set("key", "value")
+        .await
+        .unwrap();
+
+    let err = tx.clone().commit().await.unwrap_err();
+    let Error::Transaction(ref tx_err) = err else {
+        panic!("expected transaction error, got {err:?}")
+    };
+    let TransactionError::V1Submit(CommitError::Uncertain { entry }) = tx_err.as_ref() else {
+        panic!("expected uncertain receipt, got {tx_err:?}");
+    };
+    assert_eq!(
+        db.snapshot().await.unwrap().tips(),
+        std::slice::from_ref(entry)
+    );
+    let stored = db.get_entry(entry).await.unwrap();
+    assert_eq!(&stored.id(), entry);
+    assert_eq!(stored.parents().unwrap(), vec![db.root_id().clone()]);
+    assert!(tx.commit().await.unwrap_err().is_already_committed());
+    assert_eq!(attempts.load(Relaxed), 1);
+
+    drop(client);
+    drop(stop);
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+    drop(stop_legacy);
+    timeout(TEST_TIMEOUT, legacy_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
