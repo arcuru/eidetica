@@ -16,8 +16,8 @@ message Capabilities {
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   uint32 chunk_bytes = 3;
   uint32 object_bytes = 4;
-  reserved 5, 6;
-  bool state_v1 = 7; // Supports state-v1 including authorized STORE_NOT_FOUND.
+  reserved 5, 6, 7, 8, 12;
+  bool state_v1 = 14; // Supports state-v1 including authorized STORE_NOT_FOUND.
 }
 
 message ReadInput {
