@@ -10,7 +10,7 @@ use super::{OBJECT_BYTES, ReadError, ReadExecution, check_deadline, engine_error
 
 impl ReadExecution<'_> {
     // `position` must come from the matching authenticated Table request.
-    async fn table_page(
+    pub(super) async fn table_page(
         &self,
         at: &Snapshot,
         store: &str,
@@ -51,7 +51,7 @@ impl ReadExecution<'_> {
     }
 
     // `position` must come from the matching authenticated Table request.
-    async fn table_delta(
+    pub(super) async fn table_delta(
         &self,
         before: &Snapshot,
         after: &Snapshot,
