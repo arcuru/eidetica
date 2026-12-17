@@ -269,6 +269,103 @@ async fn snapshot_watch_service_slow_callback_initial_order_and_same_tree_indepe
     }
 }
 
+#[cfg(feature = "service-read-v1")]
+#[tokio::test]
+async fn snapshot_watch_service_v1_rechecks_the_connected_member()
+-> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::{
+        auth::{AuthKey, Permission},
+        service::read_v1::{ReadClient, ReadError, ReadServer},
+        state::ReadScope,
+    };
+    use tokio::time::timeout;
+
+    let (socket, _shutdown, server, dir) = start_test_server().await;
+    let (owner, owner_key) = server_database(&server).await;
+    let root = owner.root_id();
+    let (instance, keyless) = client(&socket, root).await;
+    let mut user = instance.login_account("alice", "").await?;
+    let member = user.add_private_key(None).await?;
+    let grant = owner.new_transaction().await?;
+    grant
+        .get_settings()?
+        .set_auth_key(&member, AuthKey::active(None, Permission::Read))
+        .await?;
+    grant.commit().await?;
+    user.map_key(&member, root, SigKey::from_pubkey(&member))
+        .await?;
+    let db = user
+        .open_database_with_key(root, &member)
+        .await?
+        .allow_unverified();
+    let path = dir.path().join("read.sock");
+    let (stop, rx) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(ReadServer::bind(server.clone(), &path).await?.run(rx));
+    let reads = ReadClient::connect(&path).await?;
+    for unsupported in [keyless, db.clone().with_key(owner_key.clone())] {
+        assert!(matches!(
+            unsupported
+                .on_write_v1(&reads, |_| async { panic!("wrong signer") })
+                .await,
+            Err(ReadError::Denied)
+        ));
+    }
+
+    // Prepare the revocation before introducing a deliberately missing parent.
+    let revoke = owner.new_transaction().await?;
+    revoke.get_settings()?.revoke_auth_key(&member).await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut driver = std::pin::pin!(db.on_write_v1(&reads, |wake| {
+        tx.send(wake).unwrap();
+        async { Ok(()) }
+    }));
+    let budget = Duration::from_secs(5);
+    let check = async {
+        let initial = events.recv().await.unwrap();
+        assert_eq!(initial.source().at.scope(), ReadScope::AllowUnverified);
+        assert_eq!(initial.current().at.scope(), ReadScope::Verified);
+        assert_eq!(
+            initial.current().at.snapshot(),
+            initial.source().at.snapshot()
+        );
+        let (_, second) = source_chain(&server, &owner, owner_key).await;
+        server
+            .put_entry(
+                root,
+                VerificationStatus::Unverified,
+                second,
+                WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+        let raw = events.recv().await.unwrap();
+        assert_ne!(initial.source(), raw.source());
+        assert_eq!(
+            initial.current(),
+            raw.current(),
+            "equal Verified cuts still wake"
+        );
+    };
+    tokio::select! {
+        result = &mut driver => panic!("early watch termination: {result:?}"),
+        result = timeout(budget, check) => result?,
+    }
+    revoke.commit().await?;
+    assert!(matches!(
+        timeout(budget, &mut driver).await?,
+        Err(ReadError::Denied)
+    ));
+    assert!(events.try_recv().is_err());
+    assert!(matches!(
+        db.on_write_v1(&reads, |_| async { panic!("revoked") })
+            .await,
+        Err(ReadError::Denied)
+    ));
+    drop(stop);
+    timeout(budget, task).await???;
+    Ok(())
+}
+
 #[tokio::test]
 async fn snapshot_watch_service_keyless_remote_identity_and_revocation() {
     use eidetica::auth::{AuthKey, Permission};

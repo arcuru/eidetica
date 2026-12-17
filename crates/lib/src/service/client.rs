@@ -436,6 +436,11 @@ impl RemoteConnection {
         })
     }
 
+    #[cfg(feature = "service-read-v1")]
+    pub(crate) fn has_signer(&self, key: &PublicKey) -> bool {
+        self.signer.as_ref().is_some_and(|s| &s.public_key() == key)
+    }
+
     pub(crate) fn with_signer(mut self, signer: PrivateKey) -> Self {
         self.signer = Some(signer);
         self

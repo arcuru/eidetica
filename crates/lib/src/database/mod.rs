@@ -5,6 +5,11 @@
 //! the history and relationships between entries. Database holds a weak reference to its
 //! parent Instance, accessing storage and coordination services through that handle.
 
+#[cfg(all(unix, feature = "service-read-v1"))]
+mod callback_v1;
+#[cfg(all(unix, feature = "service-read-v1"))]
+pub use callback_v1::WriteWake;
+
 use std::{future::Future, sync::Arc};
 
 use rand::{Rng, RngCore, distributions::Alphanumeric};
