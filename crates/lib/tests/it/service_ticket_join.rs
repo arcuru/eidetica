@@ -531,6 +531,67 @@ async fn connected_passive_read_cold_warm_delta_and_unchanged() -> eidetica::Res
 }
 
 #[tokio::test]
+async fn connected_passive_read_accepts_newly_verified_identity_key_without_target_advance()
+-> eidetica::Result<()> {
+    let mut fixture = PassiveFixture::start().await?;
+    let first = fixture.mark("first", "first detail").await?;
+    let (_, target_cut) = fixture.cold_read(&first).await?;
+    fixture.key = fixture
+        .user
+        .add_private_key(Some("New Agent member"))
+        .await?;
+    let before = fixture.bookkeeping().await?;
+
+    // The held target must not divulge its tips before the new key is a member.
+    assert!(fixture.read(&fixture.key).await.is_err());
+    assert!(fixture.observer.exchanges.lock().unwrap().is_empty());
+
+    let agent = fixture.peer_agent.root_id();
+    let tx = fixture.peer_agent.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&fixture.key, AuthKey::active(None, Permission::Write(10)))
+        .await?;
+    let grant = tx.commit().await?;
+    let entry = fixture
+        .peer
+        .instance
+        .backend()
+        .local_engine()
+        .unwrap()
+        .get(&grant)
+        .await?;
+    fixture
+        .daemon
+        .instance
+        .put_entry(
+            agent,
+            VerificationStatus::Unverified,
+            entry,
+            WriteSource::Remote,
+        )
+        .await?;
+    assert_eq!(fixture.local_agent.verify().await?.still_unverified, 0);
+    fixture.assert_verified(&grant).await?;
+    let agent_cut = Snapshot::from([grant]);
+    assert_eq!(fixture.peer_agent.snapshot().await?, agent_cut);
+    assert_eq!(fixture.local_agent.snapshot().await?, agent_cut);
+    assert_eq!(fixture.peer.db.snapshot().await?, target_cut);
+
+    let (db, cut) = fixture.read(&fixture.key).await?;
+    let SyncResponse::PassiveRead(delta) = fixture.take_pull(&target_cut) else {
+        panic!("the newly Verified Identity member must have live read access");
+    };
+    assert!(delta.missing_entries.is_empty());
+    assert_eq!(cut, target_cut);
+    assert_eq!(
+        read_passive_marker(&db, &cut, "first").await?,
+        "first detail"
+    );
+    assert_eq!(fixture.bookkeeping().await?, before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn connected_passive_read_requires_peer_and_verified_response() -> eidetica::Result<()> {
     use eidetica::sync::protocol::IncrementalResponse;
 

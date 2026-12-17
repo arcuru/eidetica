@@ -545,9 +545,9 @@ async fn test_multiple_trees_tracked_with_same_peer() {
     assert!(peer_trees.contains(&tree_id2));
 }
 
-/// HTTP handshakes work without changing persistent routing state.
+/// Only v3 handshakes succeed, without changing persistent HTTP routing state.
 #[tokio::test]
-async fn test_http_handshake_does_not_register_a_route() {
+async fn test_http_handshake_rejects_v2_and_accepts_v3_without_registering_a_route() {
     let (_base_db, sync) = setup().await;
     let instance = sync.instance().expect("Failed to get instance");
     let sync_tree_id = sync.sync_tree_root_id().clone();
@@ -573,21 +573,36 @@ async fn test_http_handshake_does_not_register_a_route() {
         device_id: peer_verifying_key.clone(),
         public_key: peer_verifying_key.clone(),
         display_name: Some("HTTP Test Peer".to_string()),
-        protocol_version: PROTOCOL_VERSION,
+        protocol_version: 2,
         challenge: challenge.clone(),
         listen_addresses: vec![],
     };
 
     // Send handshake via HTTP transport
     let server_address = Address::http(&server_addr);
-    let request = SyncRequest::Handshake(handshake_request);
+    let request = SyncRequest::Handshake(handshake_request.clone());
     let response = transport
         .send_request(&server_address, &request)
         .await
         .unwrap();
 
-    // Verify handshake succeeded
-    assert!(matches!(response, SyncResponse::Handshake(_)));
+    assert_eq!(
+        response,
+        SyncResponse::Error("Protocol version mismatch: expected 3, got 2".into())
+    );
+
+    let request = SyncRequest::Handshake(HandshakeRequest {
+        protocol_version: 3,
+        ..handshake_request
+    });
+    let response = transport
+        .send_request(&server_address, &request)
+        .await
+        .unwrap();
+    let SyncResponse::Handshake(response) = response else {
+        panic!("expected a v3 handshake response, got {response:?}");
+    };
+    assert_eq!(response.protocol_version, 3);
 
     assert!(
         sync.get_peer_info(&peer_verifying_key)
