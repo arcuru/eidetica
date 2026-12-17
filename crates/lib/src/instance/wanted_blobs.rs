@@ -28,6 +28,8 @@ use crate::{
 pub(crate) struct BlobFetchState {
     outcomes: HashMap<ID, BlobFetchAttempt>,
     in_flight: HashSet<ID>,
+    #[cfg(test)]
+    planned: Option<tokio::sync::mpsc::UnboundedSender<Vec<ID>>>,
 }
 
 /// Covers a whole fetch, including publication. Dropping a cancelled caller
@@ -531,6 +533,11 @@ impl Instance {
             }
         }
 
+        #[cfg(test)]
+        if let Some(planned) = &self.inner.blob_fetch.lock().unwrap().planned {
+            let _ = planned.send(registrations_by_cid.keys().cloned().collect());
+        }
+
         use futures_util::stream::StreamExt;
         futures_util::stream::iter(registrations_by_cid)
             .for_each_concurrent(MAX_CONCURRENT_BLOB_FETCHES, |(cid, registrations)| {
@@ -595,6 +602,91 @@ mod blob_ownership_tests {
 
     fn owner_of(account: &AccountSession) -> BlobOwner {
         BlobOwner::new(account.login_id(), account.account().id()).unwrap()
+    }
+
+    /// Hold the fetch slots so planning can be observed without racing a peer or
+    /// relying on a transport deadline. The first plan is driven by the initial
+    /// retry tick, not by submitting a declaration while sync is running.
+    async fn blocked_automatic_round() -> Result<(
+        Instance,
+        crate::Database,
+        ID,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<ID>>,
+    )> {
+        let (instance, mut account) = instance_with_account().await?;
+        let key = account.get_default_key()?;
+        let db = account.create_database(Doc::new(), &key).await?;
+        db.share().await?;
+        let first = ID::from_bytes(b"first wanted");
+        db.set_wanted_blobs([first.clone()]).await?;
+        let (planned, plans) = tokio::sync::mpsc::unbounded_channel();
+        instance.inner.blob_fetch.lock().unwrap().planned = Some(planned);
+        instance
+            .inner
+            .blob_fetch_slots
+            .acquire_many(MAX_CONCURRENT_BLOB_FETCHES as u32)
+            .await
+            .unwrap()
+            .forget();
+        instance.enable_sync().await?;
+        Ok((instance, db, first, plans))
+    }
+
+    async fn next_automatic_plan(
+        plans: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<ID>>,
+    ) -> Vec<ID> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), plans.recv())
+            .await
+            .expect("automatic round did not plan")
+            .expect("automatic plan source closed")
+    }
+
+    #[tokio::test]
+    async fn blob_wanted_automatic_round_coalesces_latest_intent() -> Result<()> {
+        let (instance, db, first, mut plans) = blocked_automatic_round().await?;
+        assert_eq!(next_automatic_plan(&mut plans).await, vec![first]);
+
+        for n in 0..8u8 {
+            db.set_wanted_blobs([ID::from_bytes(&[n])]).await?;
+            db.stop_sharing().await?;
+            db.share().await?;
+            tokio::task::yield_now().await;
+        }
+        let latest = ID::from_bytes(b"latest wanted");
+        db.set_wanted_blobs([latest.clone()]).await?;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            plans.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        );
+
+        instance
+            .inner
+            .blob_fetch_slots
+            .add_permits(MAX_CONCURRENT_BLOB_FETCHES);
+        assert_eq!(next_automatic_plan(&mut plans).await, vec![latest.clone()]);
+        assert_eq!(db.wanted_blobs().await?, vec![latest]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blob_wanted_automatic_round_does_not_hold_instance_open() -> Result<()> {
+        let (instance, _db, first, mut plans) = blocked_automatic_round().await?;
+        assert_eq!(next_automatic_plan(&mut plans).await, vec![first]);
+        let weak = instance.downgrade();
+        drop(instance);
+        assert!(
+            weak.upgrade().is_none(),
+            "slot waiter retained the Instance"
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), plans.recv())
+                .await
+                .unwrap(),
+            None,
+            "the blocked automatic worker must stop on last drop"
+        );
+        Ok(())
     }
 
     #[tokio::test]
