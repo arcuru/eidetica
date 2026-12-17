@@ -132,7 +132,7 @@ These checks belong to `Sync`. Calling the raw `SyncTransport::send_entries` or 
 
 ### Capability differences between compatible peers
 
-The exact-version handshake still applies. Matching the peer protocol version does not guarantee that a peer supports either of these capabilities:
+For protected pushes, including incremental send-back, the exact-version handshake runs on the same connection after recipient proof and before submitting entries. Matching the peer protocol version does not guarantee that a peer supports either of these capabilities:
 
 - An Iroh receiver without the recipient-proof probe cannot receive protected pushes from a checked sender, even if its Instance key has Read. Upgrade the receiver or have an authorized, protocol-compatible peer pull; the sender does not fall back to an unbound push.
 - A server that still requires named-key bootstrap for private databases rejects a proof-only cold pull even when the signer already has Read. Upgrade the serving peer for proof-only cold pulls. A proof-only pull is not a named-key access request and does not start approval.

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use crate::{Entry, Instance, Result, auth::crypto::PublicKey};
 
 use super::{
-    Address, SyncError,
+    Address, SyncError, handshake,
     history::{self, ReadAccess},
     protocol::{SyncRequest, SyncResponse},
     transports::{AuthenticatedSyncConnection, SyncTransport},
@@ -51,6 +51,7 @@ pub(super) struct RecipientConnection {
 pub(super) async fn connect_recipient(
     transport: &dyn SyncTransport,
     address: &Address,
+    sender: PublicKey,
     recipient: &PublicKey,
 ) -> Result<RecipientConnection> {
     let channel = transport
@@ -59,6 +60,14 @@ pub(super) async fn connect_recipient(
         .ok_or_else(|| {
             SyncError::AuthenticationFailed("transport cannot prove the recipient key".into())
         })?;
+    // Transport proof binds the recipient key, not the application version.
+    // Check the version on this exact channel without registering a local peer.
+    let handshake_request = handshake::request(sender, Vec::new());
+    let challenge = handshake_request.challenge.clone();
+    let response = channel
+        .send_request(&SyncRequest::Handshake(handshake_request))
+        .await?;
+    handshake::verify_response(&challenge, response, Some(recipient))?;
     Ok(RecipientConnection {
         key: recipient.clone(),
         channel,
@@ -75,7 +84,7 @@ pub(super) async fn send_to_address(
 ) -> Result<SyncResponse> {
     let channel = match recipient {
         Some(key) if requires_recipient_proof(instance, cache, &entries, Some(key)).await? => {
-            Some(connect_recipient(transport, address, key).await?)
+            Some(connect_recipient(transport, address, instance.id(), key).await?)
         }
         _ => None,
     };

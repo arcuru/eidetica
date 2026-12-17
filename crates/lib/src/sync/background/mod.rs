@@ -617,9 +617,14 @@ impl BackgroundSync {
                 let transport = Arc::clone(&ctx.transport);
                 Some(async move {
                     let (peer, channel) = if prove_recipient {
-                        let channel =
-                            outbound::connect_recipient(transport.as_ref(), &address, expected)
-                                .await?;
+                        let instance = ctx.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
+                        let channel = outbound::connect_recipient(
+                            transport.as_ref(),
+                            &address,
+                            instance.id(),
+                            expected,
+                        )
+                        .await?;
                         (expected.clone(), Some(channel))
                     } else {
                         (conn::run_handshake(ctx, address).await?, None)
