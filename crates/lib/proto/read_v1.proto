@@ -8,8 +8,16 @@ service Reads {
   // Server: Challenge, then Start, then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
-  // Same proof exchange, then Start (initial Snapshot) and latest-wins Updates.
-  // Never ends with COMPLETE. Drop/reset cancels only this call.
+  // Four watch slots per server across connections, reserved before Query/proof,
+  // separate from Capture. Registration uses Capture admission and current Verified Read.
+  // No reauthorization: after revocation a live watch can still disclose frontier IDs
+  // until it ends (e.g. disconnect or connection age). It grants no subsequent Read.
+  // Start pins the initial Snapshot. Latest wins only in the server's pending-update
+  // mailbox, not for frames already buffered by the transport. Never ends with COMPLETE.
+  // Drop/reset cancels only this call. Silent losses can hold slots until detected
+  // or the connection is closed (configured forced lifetime: 303 seconds).
+  // Shutdown releases registrations and slots before transport drain, even if flow
+  // control has stopped response polling. This does not force immediate disconnect.
   rpc WatchSnapshot(stream ReadInput) returns (stream ReadFrame);
 }
 
@@ -35,6 +43,8 @@ message Capture {}
 enum WatchScope {
   WATCH_SCOPE_UNSPECIFIED = 0;
   VERIFIED = 1;
+  // Retained non-Failed frontier; a Failed child can expose surviving parent tips.
+  // Unlike State Capture's filtered raw tips, this can restore parents.
   ALLOW_UNVERIFIED = 2;
 }
 message Watch { WatchScope scope = 1; }
@@ -94,10 +104,14 @@ message End {
 enum Outcome {
   OUTCOME_UNSPECIFIED = 0;
   COMPLETE = 1;
-  REFUSED = 2;
+  REFUSED = 2; // Includes declined Capture admission or unsupported bounded backend reads.
+  // Also used when a registration frontier lookup fails for reasons other than
+  // unsupported bounded reads (REFUSED) or overflow (LIMIT).
   DENIED = 3;
   INVALID_BOUNDARY = 4;
   UNAVAILABLE_HISTORY = 5;
   UNSUPPORTED = 6;
+  // Slot contention, a registration cut race, or a deadline may be transient.
+  // Tip overflow or a fixed authorization work-budget limit can persist on retry.
   LIMIT = 7;
 }

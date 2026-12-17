@@ -2075,6 +2075,7 @@ impl Database {
         // handler, release their own lock before calling verify.)
         let guard = instance.tree_lock(self.root_id()).lock_owned().await;
 
+        let guard = instance.begin_publication(guard, self.root_id());
         // Suppress the access-time auto-verify hook for the whole pass:
         // validation reads the database (delegation → settings → tips) and
         // must not recurse back into verification.

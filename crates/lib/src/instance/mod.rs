@@ -71,7 +71,7 @@ pub(crate) struct CallbackId(pub(crate) u64);
 mod watch;
 use watch::PerDbCallbackEntry;
 #[cfg(all(unix, feature = "service-read-v1"))]
-pub(crate) use watch::SnapshotReceiver;
+pub(crate) use watch::{SnapshotReceiver, WatchFailure};
 type PerDbCallbackVec = Vec<Arc<PerDbCallbackEntry>>;
 
 // Internal write hooks are not application watches. Sync owns its checkpoints
@@ -1501,11 +1501,14 @@ impl Instance {
         &self,
         database: Database,
         initial: Snapshot,
+        max_tips: usize,
+        invalidate: watch::Invalidate,
     ) -> (WriteCallback, SnapshotReceiver) {
         let id = CallbackId(self.inner.next_callback_id.fetch_add(1, Ordering::Relaxed));
         let guard =
             WriteCallback::new_per_database(self.downgrade(), database.root_id().clone(), id);
-        let (entry, receiver) = PerDbCallbackEntry::for_stream(id, database, initial);
+        let (entry, receiver) =
+            PerDbCallbackEntry::for_stream(id, database, initial, max_tips, invalidate);
         self.install_watch(entry);
         (guard, receiver)
     }
@@ -1643,6 +1646,7 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
+        let guard = self.begin_publication(guard, tree_id);
         self.backend()
             .write_entry(verification, entry, source)
             .await?;
@@ -1704,6 +1708,7 @@ impl Instance {
         // `verify`, which acquires its own lock for verification and publication.
         {
             let guard = self.tree_lock(tree_id).lock_owned().await;
+            let guard = self.begin_publication(guard, tree_id);
             let mut count = 0;
             let mut ingestion = Ok(());
             for entry in entries {
@@ -1781,16 +1786,11 @@ impl Instance {
             .await
     }
 
-    /// Publish retained selected frontiers under the tree lock, then release
-    /// it before running internal hooks. Application workers cross the lock
-    /// boundary independently before invoking user callbacks.
-    pub(crate) async fn publish_write(
+    pub(crate) fn begin_publication(
         &self,
         guard: tokio::sync::OwnedMutexGuard<()>,
         tree_id: &ID,
-        source: WriteSource,
-        run_hooks: bool,
-    ) -> Result<()> {
+    ) -> watch::Publication {
         let entries = self
             .inner
             .write_callbacks
@@ -1799,27 +1799,24 @@ impl Instance {
             .get(tree_id)
             .cloned()
             .unwrap_or_default();
-        let backend = self.require_local_engine()?;
-        let watch_result = async {
-            let mut verified = None;
-            let mut non_failed = None;
-            for entry in entries {
-                let selected = if entry.database.includes_unverified() {
-                    if non_failed.is_none() {
-                        non_failed = Some(backend.non_failed_snapshot(tree_id).await?);
-                    }
-                    non_failed.as_ref().unwrap()
-                } else {
-                    if verified.is_none() {
-                        verified = Some(backend.verified_snapshot(tree_id).await?);
-                    }
-                    verified.as_ref().unwrap()
-                };
-                entry.offer(selected.clone());
-            }
-            Ok(())
+        watch::Publication {
+            _guard: guard,
+            entries,
         }
-        .await;
+    }
+
+    /// Publish retained selected frontiers under the tree lock, then release
+    /// it before running internal hooks. Application workers cross the lock
+    /// boundary independently before invoking user callbacks.
+    pub(crate) async fn publish_write(
+        &self,
+        mut guard: watch::Publication,
+        tree_id: &ID,
+        source: WriteSource,
+        run_hooks: bool,
+    ) -> Result<()> {
+        let backend = self.require_local_engine()?;
+        let watch_result = guard.publish(backend.as_ref(), tree_id).await;
         drop(guard);
         // Watch reads can fail after the write commits. Still notify sync of eligible writes.
         if run_hooks {

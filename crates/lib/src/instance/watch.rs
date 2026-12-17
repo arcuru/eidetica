@@ -9,13 +9,27 @@ use tokio::{
 };
 
 use super::{AsyncWriteCallbackFn, CallbackId};
-use crate::{Database, Snapshot};
+use crate::{
+    Database, Snapshot,
+    backend::{BackendError, BackendImpl},
+    entry::ID,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WatchFailure {
+    Limit,
+    Empty,
+    Interrupted,
+}
+
+pub(super) type Invalidate = Box<dyn Fn(WatchFailure) + Send + Sync>;
 
 pub(super) struct PerDbCallbackEntry {
     pub(super) id: CallbackId,
     pub(super) database: Database,
     state: Mutex<Mailbox>,
     task: Option<AbortHandle>,
+    stream: Option<(usize, Invalidate)>,
 }
 
 struct Mailbox {
@@ -75,6 +89,7 @@ impl PerDbCallbackEntry {
             database,
             state: Mutex::new(state),
             task: Some(task),
+            stream: None,
         })
     }
 
@@ -83,6 +98,8 @@ impl PerDbCallbackEntry {
         id: CallbackId,
         database: Database,
         initial: Snapshot,
+        max_tips: usize,
+        invalidate: Invalidate,
     ) -> (Arc<Self>, SnapshotReceiver) {
         let (state, receiver) = Mailbox::channel();
         let entry = Arc::new(Self {
@@ -90,6 +107,7 @@ impl PerDbCallbackEntry {
             database,
             state: Mutex::new(state),
             task: None,
+            stream: Some((max_tips, invalidate)),
         });
         entry.offer(initial);
         (entry, receiver)
@@ -115,6 +133,94 @@ impl PerDbCallbackEntry {
         } else {
             state.latest.send_replace(snapshot);
         }
+    }
+}
+
+/// Own the lock from before the first possible commit until publication.
+/// An error or cancelled future can leave durable changes behind, so a
+/// stream must not survive an abandoned publication as if it were current.
+pub(crate) struct Publication {
+    pub(super) _guard: tokio::sync::OwnedMutexGuard<()>,
+    pub(super) entries: super::PerDbCallbackVec,
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        for entry in &self.entries {
+            if let Some((_, invalidate)) = &entry.stream {
+                invalidate(WatchFailure::Interrupted);
+            }
+        }
+    }
+}
+
+impl Publication {
+    pub(super) async fn publish(
+        &mut self,
+        backend: &dyn BackendImpl,
+        tree: &ID,
+    ) -> crate::Result<()> {
+        let mut result = Ok(());
+        for diagnostic in [false, true] {
+            let limit = self
+                .entries
+                .iter()
+                .filter(|e| e.database.includes_unverified() == diagnostic)
+                .find_map(|e| e.stream.as_ref().map(|s| s.0));
+            if let Some(limit) = limit {
+                // Socket registrations share one cap. Never enlist the native
+                // unbounded read or clone its result into a socket mailbox.
+                let cut = if diagnostic {
+                    backend.non_failed_snapshot_bounded(tree, limit).await
+                } else {
+                    backend.verified_snapshot_bounded(tree, limit).await
+                };
+                for entry in self
+                    .entries
+                    .iter()
+                    .filter(|e| e.database.includes_unverified() == diagnostic)
+                {
+                    let Some((max, invalidate)) = &entry.stream else {
+                        continue;
+                    };
+                    match &cut {
+                        Ok(snapshot) if snapshot.is_empty() => invalidate(WatchFailure::Empty),
+                        Ok(snapshot) if snapshot.len() > *max => invalidate(WatchFailure::Limit),
+                        Ok(snapshot) => entry.offer(snapshot.clone()),
+                        Err(crate::Error::Backend(err))
+                            if matches!(
+                                **err,
+                                BackendError::VerifiedFrontierTooLarge { .. }
+                                    | BackendError::NonFailedFrontierTooLarge { .. }
+                            ) =>
+                        {
+                            invalidate(WatchFailure::Limit)
+                        }
+                        Err(_) => invalidate(WatchFailure::Interrupted),
+                    }
+                }
+            }
+            let native = |e: &Arc<PerDbCallbackEntry>| {
+                e.database.includes_unverified() == diagnostic && e.stream.is_none()
+            };
+            if self.entries.iter().any(native) {
+                let cut = if diagnostic {
+                    backend.non_failed_snapshot(tree).await
+                } else {
+                    backend.verified_snapshot(tree).await
+                };
+                match cut {
+                    Ok(snapshot) => self
+                        .entries
+                        .iter()
+                        .filter(|e| native(e))
+                        .for_each(|entry| entry.offer(snapshot.clone())),
+                    Err(error) => result = result.and(Err(error)),
+                }
+            }
+        }
+        self.entries.clear();
+        result
     }
 }
 

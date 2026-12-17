@@ -59,24 +59,63 @@ serving incarnation, not a portable credential. Capture proves the caller's
 signer and returns one bounded, Verified database-root cut.
 
 If the socket advertises `snapshot_watches`, `WatchSnapshot` uses its own call
-and proof, binding the watch scope in the signature. Registration requires the
-same bounded current Verified Read as Capture. The engine checks that the
-Verified cut did not change before installing the watch; a race returns `Limit`
-rather than retrying with a fresh budget. `AllowUnverified` selects the
-diagnostic frontier only after Verified authorization and rejects an initial
-frontier over the tip cap before materializing it. The stream does not
-provide continuous reauthorization or authorize subsequent reads.
+and proof, binding the watch scope in the signature. Each `ReadServer` has four
+watch slots shared across all connections, separate from Capture slots. A call
+reserves a slot before reading the query or verifying proof. After proof,
+registration runs bounded Capture, including the optional `StateAdmission`
+check for `StateOperation::Capture` (`Refused` if rejected) and current Verified
+Read. Under the tree lock, the server rechecks the Verified cut before installing
+the watch. If it changed, the call returns `Limit` rather than retrying with a
+fresh budget.
 
-The initial cut precedes updates, which can coalesce. Each update retains the
-same database, producer, and scope. Use notifications to wake authorized reads,
-not as replay or a checkpoint. Advance an application checkpoint only after
-processing the read result. Watch slots are separate from Capture slots, and
-dropping a watch cancels that call without retiring the channel. Quiet watches
-have no event deadline; HTTP/2 keepalive detects transport silence. Even a
-healthy connection rotates at the inherited five-minute connection-age limit,
-with a three-second grace period for active streams. Server shutdown also ends
-live watches as a loss. On loss, connect and subscribe explicitly, then
-reconcile from the last processed cut.
+Authorization is checked only at registration. A signer that subsequently
+loses Read can still receive new frontier IDs on the existing watch until it
+ends (for example, on disconnect or connection expiry). Notifications contain
+no Entry bodies and grant no authority for subsequent reads; those operations
+apply their own authorization rules.
+
+`AllowUnverified` selects the retained non-Failed frontier only after Verified
+authorization and caps the initial frontier before materializing it. A Failed
+child can expose its surviving parents as tips again. This differs from
+`StateReader::capture` with `AllowUnverified`, which only removes Failed tips
+from the raw frontier and does not restore parents. Neither diagnostic cut
+proves its ancestry is Verified.
+
+`Limit` does not say whether a retry will help. Slot contention, a changed
+Verified cut, or a deadline can be transient. An oversized frontier (including
+an update over 64 tips) or exhaustion of the fixed authorization work budget
+(including the 2,048-entry limit)
+across the target and adopted Identity cuts can persist on unchanged data.
+During registration, the bounded frontier lookups map unsupported operations to
+`Refused`, overflow to `Limit`, and other backend errors to `Denied`;
+`Denied` is not necessarily an Auth rejection. An empty selected watch cut
+returns `UnavailableHistory`.
+
+Each live scope selects at most 64 tips before copying snapshots into watch
+mailboxes. Overflow or selection failure releases that scope's registrations
+and slots without waiting for the reader or failing the write on its behalf.
+An interrupted mutation can leave durable changes (including an Unverified
+entry after failed promotion). If publication is abandoned, both scopes lose
+their streams rather than silently missing a change. Treat interruption as
+loss, not rollback; reconcile after subscribing again.
+
+The initial cut precedes updates. Only the server mailbox's pending update is
+latest-wins; frames already handed to the transport may still arrive. Each
+update retains the same database, producer, and scope. Use notifications to wake
+authorized reads, not as replay or a checkpoint. Advance an application
+checkpoint only after processing the read result.
+
+Dropping a watch cancels that call without retiring the channel. Quiet watches
+have no event deadline; the SDK uses HTTP/2 keepalive to detect transport
+silence. A silent loss can strand a slot until the server observes the reset or
+disconnect, shuts down, or forces the connection closed. On shutdown the server
+removes watch registrations and releases their slots before transport drain,
+even if Hyper has stopped polling a flow-control-stalled response. Buffered
+frames and connection drain can outlast that cleanup. Tonic force-closes a
+surviving connection at a configured lifetime of 303 seconds (300 seconds of
+age plus 3 seconds of grace), measured from connection start, not shutdown.
+On connection loss, reconnect and subscribe explicitly, then reconcile from
+the last processed cut.
 
 ## Wire Protocol
 

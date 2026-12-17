@@ -23,9 +23,12 @@ use tonic::{
 use tower::util::MapResponseLayer;
 
 use crate::{
-    Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
+    Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut, WriteSource,
     auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
-    backend::database::{InMemory, ReadEvent},
+    backend::{
+        VerificationStatus,
+        database::{InMemory, ReadEvent},
+    },
     crdt::Doc,
     entry::Entry,
     state::ReadScope,
@@ -931,7 +934,127 @@ async fn drop_watch_releases_registration_and_slot_while_same_channel_capture_is
 }
 
 #[tokio::test]
-async fn diagnostic_watch_bounds_initial_frontier_before_materialization() {
+async fn revoked_reader_keeps_frontier_notifications_but_cannot_capture_or_resubscribe() {
+    use crate::auth::{AuthKey, Permission};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        watched, server, ..
+    } = gated_capture(&path).await;
+    let reader = DatabaseKey::new(PrivateKey::generate());
+    let key = reader.public_key();
+    watched
+        .with_transaction(|tx| async move {
+            tx.get_settings()?
+                .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+                .await
+        })
+        .await
+        .unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let root = watched.root_id();
+    let mut stream = client
+        .watch_snapshot(&reader, root, ReadScope::Verified)
+        .await
+        .unwrap();
+    let key = reader.public_key();
+    watched
+        .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&key).await })
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.capture(&reader, root).await,
+        Err(ReadError::Denied)
+    ));
+    assert!(matches!(
+        client
+            .watch_snapshot(&reader, root, ReadScope::Verified)
+            .await,
+        Err(ReadError::Denied)
+    ));
+    let update = timeout(Duration::from_secs(5), stream.next_snapshot())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.at.snapshot(), &watched.snapshot().await.unwrap());
+    drop((stream, client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn watch_refuses_cut_drift_after_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        slow,
+        server,
+        entered,
+        release,
+        ..
+    } = gated_capture(&path).await;
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let root = slow.root_id();
+    timeout(Duration::from_secs(5), async {
+        let pending = client.watch_snapshot(&owner, root, ReadScope::Verified);
+        tokio::pin!(pending);
+        tokio::select! {
+            signal = entered => signal.unwrap(),
+            _ = &mut pending => panic!("registration bypassed gate"),
+        }
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Verified,
+                watch_child(root, 1),
+                WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(pending.await, Err(ReadError::Limit)));
+        assert_eq!(instance.write_callback_count(root), 0);
+    })
+    .await
+    .unwrap();
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+fn watch_child(root: &ID, i: usize) -> Entry {
+    Entry::builder(root.clone())
+        .add_parent(root.clone())
+        .set_height(1)
+        .set_subtree_data("data", i.to_le_bytes())
+        .build()
+        .unwrap()
+}
+
+fn assert_no_unbounded_frontier_reads(memory: &InMemory) {
+    let trace = memory.take_read_trace();
+    for selection in ["snapshot", "non_failed_snapshot", "verified_snapshot"] {
+        assert!(
+            !trace.contains(&ReadEvent::General(selection)),
+            "unbounded frontier selection: {selection}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn diagnostic_watch_bounds_initial_and_live_frontiers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let GatedCapture {
@@ -947,30 +1070,47 @@ async fn diagnostic_watch_bounds_initial_frontier_before_materialization() {
     let (stop, rx) = watch::channel(());
     let task = tokio::spawn(server.run(rx));
     let client = ReadClient::connect(&path).await.unwrap();
-    let child = |i: usize| {
-        Entry::builder(root.clone())
-            .add_parent(root.clone())
-            .set_height(1)
-            .set_subtree_data("data", i.to_le_bytes())
-            .build()
-            .unwrap()
-    };
+    let budget = Duration::from_secs(5);
     let mut tips = Vec::new();
     for i in 0..MAX_TIPS {
-        let entry = child(i);
+        let entry = watch_child(root, i);
         tips.push(entry.id());
         backend.put(entry).await.unwrap();
     }
 
     memory.start_read_trace();
-    let exact = client
+    let mut exact = client
         .watch_snapshot(&owner, root, ReadScope::AllowUnverified)
         .await
         .unwrap();
     assert_eq!(exact.initial().at.snapshot(), &Cut::new(tips));
-    assert_eq!(instance.write_callback_count(root), 1);
+    let mut verified = client
+        .watch_snapshot(&owner, root, ReadScope::Verified)
+        .await
+        .unwrap();
+    assert_eq!(verified.initial().at.snapshot(), &Cut::from([root.clone()]));
+    assert_eq!(instance.write_callback_count(root), 2);
 
-    backend.put(child(MAX_TIPS)).await.unwrap();
+    instance
+        .put_entry(
+            root,
+            VerificationStatus::Unverified,
+            watch_child(root, MAX_TIPS),
+            WriteSource::Remote,
+        )
+        .await
+        .expect("diagnostic overflow must not fail the write");
+    timeout(budget, async {
+        while instance.write_callback_count(root) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("overflow must release the callback before the SDK consumes Limit");
+    assert!(matches!(
+        timeout(budget, exact.next_snapshot()).await.unwrap(),
+        Err(ReadError::Limit)
+    ));
     assert!(matches!(
         client
             .watch_snapshot(&owner, root, ReadScope::AllowUnverified)
@@ -978,18 +1118,155 @@ async fn diagnostic_watch_bounds_initial_frontier_before_materialization() {
         Err(ReadError::Limit)
     ));
     assert_eq!(instance.write_callback_count(root), 1);
-    assert!(
-        !memory
-            .take_read_trace()
-            .contains(&ReadEvent::General("non_failed_snapshot"))
-    );
 
-    drop((exact, client, stop));
-    timeout(Duration::from_secs(5), task)
+    let next = watch_child(root, MAX_TIPS + 1);
+    let next_cut = Cut::from([next.id()]);
+    instance
+        .put_entry(
+            root,
+            VerificationStatus::Verified,
+            next,
+            WriteSource::Remote,
+        )
+        .await
+        .unwrap();
+    let update = timeout(budget, verified.next_snapshot())
         .await
         .unwrap()
+        .unwrap();
+    assert_eq!(update.at.snapshot(), &next_cut);
+    assert_no_unbounded_frontier_reads(memory);
+
+    drop((exact, verified, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(instance.write_callback_count(root), 0);
+}
+
+#[tokio::test]
+async fn verified_watch_bounds_live_frontier_without_failing_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        server,
+        ..
+    } = gated_capture(&path).await;
+    let root = watched.root_id();
+    let backend = instance.require_local_engine().unwrap();
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let budget = Duration::from_secs(5);
+    let mut tips = Vec::new();
+    for i in 0..MAX_TIPS {
+        let entry = watch_child(root, i);
+        tips.push(entry.id());
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Verified,
+                entry,
+                WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+    }
+
+    memory.start_read_trace();
+    let mut verified = client
+        .watch_snapshot(&owner, root, ReadScope::Verified)
+        .await
+        .unwrap();
+    assert_eq!(verified.initial().at.snapshot(), &Cut::new(tips));
+    assert_eq!(instance.write_callback_count(root), 1);
+    instance
+        .put_entry(
+            root,
+            VerificationStatus::Verified,
+            watch_child(root, MAX_TIPS),
+            WriteSource::Remote,
+        )
+        .await
+        .expect("verified overflow must not fail the write");
+    timeout(budget, async {
+        while instance.write_callback_count(root) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("overflow must release the callback before the SDK consumes Limit");
+    assert!(matches!(
+        timeout(budget, verified.next_snapshot()).await.unwrap(),
+        Err(ReadError::Limit)
+    ));
+    assert_no_unbounded_frontier_reads(memory);
+
+    drop((verified, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn diagnostic_watch_updates_on_unverified_child_and_restores_failed_children_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        server,
+        ..
+    } = gated_capture(&path).await;
+    let root = watched.root_id();
+    let backend = instance.require_local_engine().unwrap();
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let budget = Duration::from_secs(5);
+    memory.start_read_trace();
+    let mut diagnostic = client
+        .watch_snapshot(&owner, root, ReadScope::AllowUnverified)
+        .await
+        .unwrap();
+    let parent = diagnostic.initial().clone();
+    assert_eq!(parent.at.snapshot(), &Cut::from([root.clone()]));
+    let child = watch_child(root, 0);
+    let child_cut = Cut::from([child.id()]);
+    instance
+        .put_entry(
+            root,
+            VerificationStatus::Unverified,
+            child.clone(),
+            WriteSource::Remote,
+        )
+        .await
+        .unwrap();
+    let update = timeout(budget, diagnostic.next_snapshot())
+        .await
         .unwrap()
         .unwrap();
+    assert_eq!(update.at.snapshot(), &child_cut);
+    assert_eq!(update.at.scope(), ReadScope::AllowUnverified);
+
+    // Settle the same stored child to isolate frontier publication from auth validation.
+    instance
+        .put_entry(root, VerificationStatus::Failed, child, WriteSource::Remote)
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(budget, diagnostic.next_snapshot())
+            .await
+            .unwrap()
+            .unwrap(),
+        parent
+    );
+    assert_no_unbounded_frontier_reads(memory);
+
+    drop((diagnostic, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
     assert_eq!(instance.write_callback_count(root), 0);
 }
 

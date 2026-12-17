@@ -17,7 +17,7 @@ use tower::util::MapRequestLayer;
 use crate::{
     Database, Instance, Snapshot,
     auth::generate_challenge,
-    instance::{SnapshotReceiver, WriteCallback},
+    instance::{SnapshotReceiver, WatchFailure, WriteCallback},
     service::server::BoundSocket,
     state::{
         ReadScope, StateAdmission, StateError, StateReader,
@@ -136,6 +136,7 @@ struct WatchResources {
 struct WatchLease {
     slots: Arc<WatchSlots>,
     index: usize,
+    failure: Mutex<Option<WatchFailure>>,
 }
 
 impl WatchOwner {
@@ -166,7 +167,7 @@ impl Drop for WatchOwner {
 }
 
 impl WatchSlots {
-    fn reserve(self: &Arc<Self>) -> Result<Option<WatchLease>, Status> {
+    fn reserve(self: &Arc<Self>) -> Result<Option<Arc<WatchLease>>, Status> {
         let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
         let active = active.as_mut().ok_or_else(shutting_down)?;
         let Ok(permit) = self.permits.clone().try_acquire_owned() else {
@@ -181,16 +182,17 @@ impl WatchSlots {
             registration: None,
             _permit: permit,
         });
-        Ok(Some(WatchLease {
+        Ok(Some(Arc::new(WatchLease {
             slots: self.clone(),
             index,
-        }))
+            failure: Mutex::new(None),
+        })))
     }
 }
 
 impl WatchLease {
     fn install(
-        &self,
+        self: &Arc<Self>,
         instance: &Instance,
         db: Database,
         initial: Snapshot,
@@ -201,18 +203,43 @@ impl WatchLease {
             .expect("live watch slot");
         // Serialize native installation with shutdown so no callback can be
         // installed after the owner drains the registry.
-        let (registration, snapshots) = instance.register_snapshot_watch(db, initial);
+        let weak = Arc::downgrade(self);
+        let (registration, snapshots) = instance.register_snapshot_watch(
+            db,
+            initial,
+            MAX_TIPS,
+            Box::new(move |reason| {
+                if let Some(lease) = weak.upgrade() {
+                    lease.release(Some(reason));
+                }
+            }),
+        );
         slot.registration = Some(registration);
         Some(snapshots)
+    }
+
+    fn failure(&self) -> Option<WatchFailure> {
+        *self.failure.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn release(&self, reason: Option<WatchFailure>) {
+        // A stalled body can outlive its slot. Never clear a replacement
+        // registration when the old body eventually drops.
+        let mut failure = self.failure.lock().unwrap_or_else(|p| p.into_inner());
+        if failure.is_some() {
+            return;
+        }
+        *failure = reason;
+        let mut active = self.slots.active.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = active.as_mut() {
+            active[self.index] = None;
+        }
     }
 }
 
 impl Drop for WatchLease {
     fn drop(&mut self) {
-        let mut active = self.slots.active.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(active) = active.as_mut() {
-            active[self.index] = None;
-        }
+        self.release(None);
     }
 }
 
@@ -330,6 +357,10 @@ impl ReadService {
                 Ok(cut) => cut,
                 Err(error) => { yield failure(error)?; return; }
             };
+            #[cfg(test)]
+            if let Some(gate) = capture_gate {
+                gate(&plan.database).await;
+            }
             if let (Some(scope), Some(lease)) = (plan.watch, lease) {
                 let mut snapshots = match register(&instance, &plan, scope, verified, deadline, &lease).await {
                     Ok(watch) => watch,
@@ -337,19 +368,20 @@ impl ReadService {
                 };
                 let initial = snapshots.next().await.ok_or(Status::internal("missing initial Snapshot"))?;
                 yield frame(read_frame::Frame::Start(plan.wire_context(producer, &initial)));
-                while let Some(latest) = snapshots.next().await {
-                    if let Err(error) = check_watch_cut(&latest) {
-                        drop(lease);
+                loop {
+                    let next = snapshots.next().await;
+                    if let Some(reason) = lease.failure() {
+                        let error = match reason {
+                            WatchFailure::Limit => ReadError::Limit,
+                            WatchFailure::Empty => ReadError::UnavailableHistory,
+                            WatchFailure::Interrupted => ReadError::Incomplete,
+                        };
                         yield failure(error)?;
                         return;
                     }
+                    let latest = next.ok_or(Status::internal("watch closed"))?;
                     yield frame(read_frame::Frame::Update(plan.wire_context(producer, &latest)));
                 }
-                return;
-            }
-            #[cfg(test)]
-            if let Some(gate) = capture_gate {
-                gate(&plan.database).await;
             }
             let context = plan.wire_context(producer, &verified);
             yield frame(read_frame::Frame::Start(context.clone()));
@@ -527,7 +559,7 @@ async fn register(
     scope: ReadScope,
     verified: Snapshot,
     deadline: Instant,
-    lease: &WatchLease,
+    lease: &Arc<WatchLease>,
 ) -> Result<SnapshotReceiver, ReadError> {
     timeout_at(deadline, async {
         let backend = instance.require_local_engine().map_err(engine_error)?;
@@ -584,6 +616,102 @@ fn check_watch_cut(snapshot: &Snapshot) -> Result<(), ReadError> {
 mod tests {
     use super::*;
     use crate::{NewAccount, PrivateKey, backend::database::InMemory, crdt::Doc};
+
+    #[tokio::test]
+    async fn stalled_watch_releases_only_failed_scope_and_survives_slot_reuse() {
+        use crate::{Entry, ID, backend::VerificationStatus, instance::WriteSource};
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("watch"))
+                .await
+                .unwrap();
+        let db = Database::create(&instance, PrivateKey::generate(), Doc::new())
+            .await
+            .unwrap();
+        let root = db.root_id();
+        let initial = db.snapshot().await.unwrap();
+        let owner = WatchOwner::new();
+        let reserve = || owner.0.reserve().unwrap().unwrap();
+        let stalled = reserve();
+        let mut unread = stalled
+            .install(&instance, db.clone(), initial.clone())
+            .unwrap();
+        let diagnostic = reserve();
+        let mut updates = diagnostic
+            .install(&instance, db.clone().allow_unverified(), initial.clone())
+            .unwrap();
+        assert_eq!(updates.next().await, Some(initial.clone()));
+
+        let backend = instance.require_local_engine().unwrap();
+        backend
+            .as_any()
+            .downcast_ref::<InMemory>()
+            .unwrap()
+            .fail_verified_read
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let child = |parent: ID| {
+            Entry::builder(root.clone())
+                .add_parent(parent)
+                .set_height(1)
+                .set_subtree_data("data", [1])
+                .build()
+                .unwrap()
+        };
+        let entry = child(root.clone());
+        let id = entry.id();
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Verified,
+                entry,
+                WriteSource::Local,
+            )
+            .await
+            .unwrap();
+        assert_eq!(instance.write_callback_count(root), 1);
+        assert_eq!(owner.0.permits.available_permits(), ACTIVE_WATCHES - 1);
+        assert!(matches!(stalled.failure(), Some(WatchFailure::Interrupted)));
+        let cut = Snapshot::new(vec![id]);
+        assert_eq!(
+            timeout(Duration::from_secs(2), updates.next())
+                .await
+                .unwrap(),
+            Some(cut.clone())
+        );
+        let replacement = reserve();
+        let _live = replacement.install(&instance, db.clone(), cut).unwrap();
+        assert_eq!(unread.next().await, Some(initial));
+        assert!(unread.next().await.is_none());
+        drop(stalled);
+        assert_eq!(instance.write_callback_count(root), 2);
+
+        // put succeeds, but a missing parent prevents promotion. No stream
+        // may wait silently on a cut from before the partial commit.
+        let orphan = child(ID::from_bytes(b"missing"));
+        let id = orphan.id();
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Verified,
+                orphan,
+                WriteSource::Local,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            backend.get_verification_status(&id).await.unwrap(),
+            VerificationStatus::Unverified
+        );
+        assert_eq!(instance.write_callback_count(root), 0);
+        assert_eq!(owner.0.permits.available_permits(), ACTIVE_WATCHES);
+        assert!(matches!(
+            diagnostic.failure(),
+            Some(WatchFailure::Interrupted)
+        ));
+        assert!(matches!(
+            replacement.failure(),
+            Some(WatchFailure::Interrupted)
+        ));
+    }
 
     #[tokio::test]
     async fn shutdown_releases_watch_resources_without_polling_consumer() {
