@@ -101,6 +101,41 @@ impl TestDatabase {
         unreachable!();
     }
 
+    async fn try_open_existing(&self) -> Result<SqlxBackend> {
+        #[cfg(feature = "postgres")]
+        if let Some(schema) = &self.schema {
+            return SqlxBackend::connect_postgres_configured(
+                &self.url,
+                Some(schema.clone()),
+                Default::default(),
+                true,
+            )
+            .await;
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            let directory = self._directory.as_ref().unwrap();
+            let history = directory.path().join("schema.db");
+            let cache = tempfile::tempdir_in(directory.path()).unwrap();
+            let before = std::fs::read(&history).unwrap();
+            let result =
+                SqlxBackend::open_existing_sqlite(&history, Some(cache.path()), Default::default())
+                    .await;
+            assert!(
+                std::fs::read(history).unwrap() == before,
+                "preflight must not modify the SQLite history image"
+            );
+            assert_eq!(
+                std::fs::read_dir(cache.path()).unwrap().count(),
+                0,
+                "preflight must not create SQLite cache files"
+            );
+            return result;
+        }
+        #[cfg(not(feature = "sqlite"))]
+        unreachable!("only PostgreSQL fixtures are enabled");
+    }
+
     async fn close_backend(&self, mut backend: SqlxBackend) {
         // Wait for server-side pool locks to be released before reopening.
         #[cfg(feature = "postgres")]
@@ -517,6 +552,58 @@ async fn mainline_fixture(db: &TestDatabase) -> (Entry, Entry, Entry) {
         }
     }
     (root, parent, child)
+}
+
+#[tokio::test]
+async fn open_existing_rejects_malformed_metadata_before_mutation() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    mainline_fixture(&db).await;
+    // Syntactically valid JSON is not necessarily valid InstanceMetadata.
+    let malformed = "{}";
+    sqlx::query("INSERT INTO instance_metadata (singleton, data) VALUES (1, $1)")
+        .bind(malformed)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    #[cfg(feature = "postgres")]
+    if db.schema.is_some() {
+        db.pool
+            .execute("CREATE TABLE _eidetica_storage_owner (id SMALLINT PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL)")
+            .await
+            .unwrap();
+        db.pool
+            .execute("INSERT INTO _eidetica_storage_owner (id, token) VALUES (1, 'previous')")
+            .await
+            .unwrap();
+    }
+
+    let catalog = db.catalog().await;
+    let result = db.try_open_existing().await;
+    #[cfg(feature = "postgres")]
+    if db.schema.is_some() {
+        let (token,): (String,) =
+            sqlx::query_as("SELECT token FROM _eidetica_storage_owner WHERE id = 1")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(token, "previous", "preflight must not publish a claim");
+    }
+    assert_eq!(db.catalog().await, catalog);
+    assert_eq!(db.versions().await, vec![(0,)]);
+    let (data,): (String,) =
+        sqlx::query_as("SELECT data FROM instance_metadata WHERE singleton = 1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(data, malformed);
+    let error = result.err().expect("malformed metadata must be refused");
+    assert!(
+        matches!(error, crate::Error::Backend(ref inner) if matches!(**inner, BackendError::DeserializationFailed { .. })),
+        "expected metadata decoding error, got {error}"
+    );
+    db.cleanup().await;
 }
 
 #[tokio::test]

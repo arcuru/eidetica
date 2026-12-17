@@ -1241,13 +1241,7 @@ impl SqlxBackend {
         .fetch_one(&mut *owner)
         .await
         .sql_context("Failed to inspect PostgreSQL instance metadata")?;
-        if !has_table
-            || sqlx::query("SELECT 1 FROM instance_metadata WHERE singleton = 1")
-                .fetch_optional(owner)
-                .await
-                .sql_context("Failed to read PostgreSQL instance metadata")?
-                .is_none()
-        {
+        if !has_table || storage::get_instance_metadata(owner).await?.is_none() {
             return Err(crate::instance::InstanceError::NotInitialized.into());
         }
         Ok(())
@@ -1668,7 +1662,7 @@ impl BackendImpl for SqlxBackend {
     }
 
     async fn get_instance_metadata(&self) -> Result<Option<InstanceMetadata>> {
-        storage::get_instance_metadata(self).await
+        storage::get_instance_metadata(self.pool()).await
     }
 
     async fn set_instance_metadata(&self, metadata: &InstanceMetadata) -> Result<()> {
