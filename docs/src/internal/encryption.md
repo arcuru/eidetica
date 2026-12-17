@@ -64,7 +64,10 @@ Entry payloads and cached state. `open` checks the envelope version, encoding, a
 salt, key-wrap and metadata authentication, nonce/key lengths, and wrapped Store type before
 registering the data key with the transaction. It never updates `_index`.
 
-After authentication, `needs_rehash()` reports a v0 envelope or costs below current defaults.
+After authentication, `needs_rehash()` reports a v0 envelope or costs below current defaults in
+the handle's authenticated configuration snapshot. Before rewrapping, `upgrade_kdf()` compares
+that snapshot with the effective transaction configuration and refuses a stale handle. Load and
+open a fresh handle to retry, and serialize upgrade calls within a transaction.
 `upgrade_kdf().await` explicitly stages a v1 envelope with a fresh raw salt, costs at least as high
 as both the old values and current defaults, and the **same data key** wrapped under the new
 derived key. The wrapped metadata ciphertext, Entry history, row-key mapping, and existing cache

@@ -112,9 +112,12 @@ if encrypted.needs_rehash()? {
 
 Commit the owning transaction to persist the upgrade. The method uses the password already
 authenticated by `open`; it refuses locked or uninitialized Stores and returns `false` when
-already current. It keeps costs above current defaults rather than lowering them. Initialization
-defaults remain 19 MiB, two iterations and one lane. Opens reject costs above 256 MiB, ten iterations
-or sixteen lanes before running Argon2, including configurations received through the service.
+already current. `needs_rehash()` describes the handle's authenticated snapshot, not changes
+staged by another handle. If the configuration changed, `upgrade_kdf()` refuses to overwrite it;
+load a fresh handle and call `open()` before retrying. It keeps costs above current defaults rather
+than lowering them. Initialization defaults remain 19 MiB, two iterations and one lane. Opens
+reject costs above 256 MiB, ten iterations or sixteen lanes before running Argon2, including
+configurations received through the service.
 
 The upgrade rewraps the same data key, so existing encrypted history and caches remain readable.
 It is not password rotation: immutable old metadata and backups still allow an offline attacker

@@ -2479,6 +2479,8 @@ async fn receive_wrapped_data(
 
 #[tokio::test]
 async fn test_structured_kdf_upgrade_preserves_inner_type_attribution() {
+    use eidetica::{Clock, SystemClock};
+
     let (fixture, db) = setup_tree().await;
     let origin =
         legacy_wrapped_contribution(&fixture, &db, db.root_id(), "secret", Pa::TYPE_ID, 41).await;
@@ -2486,13 +2488,41 @@ async fn test_structured_kdf_upgrade_preserves_inner_type_attribution() {
 
     let tx = tx_at(&db, &[&origin]).await;
     let mut wrapped = unlocked::<Pa>(&tx).await;
+    let mut stale = unlocked::<Pa>(&tx).await;
+    let strategy = Some(HeightStrategy::Timestamp);
+    wrapped.set_height_strategy(strategy).await.unwrap();
+    assert_eq!(wrapped.get_height_strategy().await.unwrap(), strategy);
+    wrapped
+        .inner()
+        .await
+        .unwrap()
+        .apply(Lww::Set(41))
+        .await
+        .unwrap();
     assert!(wrapped.upgrade_kdf().await.unwrap());
+    let config_after = wrapped.get_config().await.unwrap();
+    assert!(!wrapped.upgrade_kdf().await.unwrap());
+    assert!(stale.needs_rehash().unwrap());
+    let error = stale.upgrade_kdf().await.unwrap_err();
+    assert!(error.to_string().contains("reopen"), "{error}");
+    assert_eq!(wrapped.get_config().await.unwrap(), config_after);
+    assert_eq!(wrapped.get_height_strategy().await.unwrap(), strategy);
+    let before = SystemClock.now_millis();
     let upgraded = tx.commit().await.unwrap();
+    let after = SystemClock.now_millis();
+    let entry = db.get_entry(&upgraded).await.unwrap();
+    assert_eq!(
+        entry.height(),
+        db.get_entry(&origin).await.unwrap().height() + 1
+    );
+    assert!((before..=after).contains(&entry.subtree_height("secret").unwrap()));
 
     let tx = tx_at(&db, &[&upgraded]).await;
     let wrapped = unlocked::<Pa>(&tx).await;
     assert!(!wrapped.needs_rehash().unwrap());
+    assert_eq!(wrapped.get_height_strategy().await.unwrap(), strategy);
     let config = wrapped.get_config().await.unwrap();
+    assert_eq!(config, config_after);
     let config = eidetica::store::PasswordStoreConfig::try_from(&config).unwrap();
     assert_eq!(config.wrapped_config, legacy.wrapped_config);
     let inner = wrapped.inner().await.unwrap();
@@ -2525,6 +2555,7 @@ async fn test_structured_kdf_upgrade_preserves_inner_type_attribution() {
     let reopened = unlocked::<Pb>(&tx).await;
     for (id, type_id, declaration) in [
         (&origin, Pa::TYPE_ID, &origin),
+        (&upgraded, Pa::TYPE_ID, &origin),
         (&a, Pa::TYPE_ID, &origin),
         (&b, Pb::TYPE_ID, &declared_b),
     ] {

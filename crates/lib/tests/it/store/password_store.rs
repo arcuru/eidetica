@@ -4,7 +4,7 @@
 //! encryption/decryption, DocStore integration, and Table integration.
 
 use eidetica::{
-    Registered, Snapshot, Store,
+    Clock, HeightStrategy, Registered, Snapshot, Store, SystemClock,
     crdt::{Doc, doc::Value},
     store::{DocStore, PasswordStore, Table},
 };
@@ -1211,6 +1211,14 @@ async fn test_password_store_kdf_upgrade_preserves_history() {
         Some("old history")
     );
     inner.set("staged", "before upgrade").await.unwrap();
+    let mut stale = tx
+        .get_store::<PasswordStore<DocStore>>("upgrade")
+        .await
+        .unwrap();
+    stale.open("legacy password").unwrap();
+    let strategy = Some(HeightStrategy::Timestamp);
+    store.set_height_strategy(strategy).await.unwrap();
+    assert_eq!(store.get_height_strategy().await.unwrap(), strategy);
     assert!(store.upgrade_kdf().await.unwrap());
     assert!(!store.needs_rehash().unwrap());
     let config_after = store.get_config().await.unwrap();
@@ -1222,8 +1230,18 @@ async fn test_password_store_kdf_upgrade_preserves_history() {
     assert_eq!(parsed.wrapped_config, old_config.wrapped_config);
     assert!(!store.upgrade_kdf().await.unwrap());
     assert_eq!(store.get_config().await.unwrap(), config_after);
+    assert!(stale.needs_rehash().unwrap());
+    let error = stale.upgrade_kdf().await.unwrap_err();
+    assert!(error.to_string().contains("reopen"), "{error}");
+    assert_eq!(store.get_config().await.unwrap(), config_after);
+    assert_eq!(store.get_height_strategy().await.unwrap(), strategy);
     inner.set("after", "new history").await.unwrap();
-    tx.commit().await.unwrap();
+    let before = SystemClock.now_millis();
+    let upgraded = tx.commit().await.unwrap();
+    let after = SystemClock.now_millis();
+    let entry = database.get_entry(&upgraded).await.unwrap();
+    assert_eq!(entry.height(), old_entry.height() + 1);
+    assert!((before..=after).contains(&entry.subtree_height("upgrade").unwrap()));
     assert_eq!(
         database
             .backend()
@@ -1259,6 +1277,8 @@ async fn test_password_store_kdf_upgrade_preserves_history() {
     assert!(store.open("wrong password").is_err());
     store.open("legacy password").unwrap();
     assert!(!store.needs_rehash().unwrap());
+    assert_eq!(store.get_config().await.unwrap(), config_after);
+    assert_eq!(store.get_height_strategy().await.unwrap(), strategy);
     assert_eq!(
         tx.get_index()
             .await

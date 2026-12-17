@@ -43,6 +43,7 @@ use base64ct::{Base64, Encoding};
 
 use crate::{
     Result, Transaction,
+    constants::INDEX,
     crdt::{CRDTError, Doc, doc::Value},
     entry::ID,
     store::{
@@ -94,7 +95,7 @@ pub const MAX_ARGON2_T_COST: u32 = 10;
 pub const MAX_ARGON2_P_COST: u32 = 16;
 
 /// Encryption metadata stored in _index config (plaintext)
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EncryptionInfo {
     /// Encryption algorithm ("aes-256-gcm").
     pub algorithm: String,
@@ -119,7 +120,7 @@ pub struct EncryptionInfo {
 }
 
 /// Configuration stored in _index for PasswordStore.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PasswordStoreConfig {
     /// Encryption parameters (stored in plaintext in _index).
     pub encryption: EncryptionInfo,
@@ -1347,7 +1348,9 @@ impl<S: Store> PasswordStore<S> {
 
     /// Whether an authenticated Store needs the current KDF envelope or higher costs.
     ///
-    /// This never changes metadata. Call after `open()` and explicitly opt into
+    /// This reports the handle's authenticated configuration snapshot, including
+    /// upgrades staged by this handle. It does not read changes from other handles
+    /// or change metadata. Call after `open()` and explicitly opt into
     /// [`Self::upgrade_kdf`] to stage an upgrade. Costs above current defaults
     /// are preserved, not downgraded.
     pub fn needs_rehash(&self) -> Result<bool> {
@@ -1374,18 +1377,43 @@ impl<S: Store> PasswordStore<S> {
     /// Explicitly stage a KDF upgrade using the password authenticated by `open()`.
     ///
     /// Returns `true` if an upgrade was staged, `false` if already current.
+    /// If the transaction's configuration no longer matches this handle, load a
+    /// fresh handle and call `open()` before retrying. Serialize upgrades within
+    /// the same transaction.
     /// The transaction must be committed to persist it. The data key, encrypted
     /// history and cached rows are unchanged; only its password wrapping changes.
     /// This is not password rotation: old history retains old KDF metadata.
     pub async fn upgrade_kdf(&mut self) -> Result<bool> {
-        if !self.needs_rehash()? {
-            return Ok(false);
-        }
-        let mut config = self
+        let needs_rehash = self.needs_rehash()?;
+        let snapshot = self
             .config
             .as_ref()
-            .expect("Unlocked state requires config")
-            .clone();
+            .expect("Unlocked state requires config");
+        let index = self.transaction.get_index().await?;
+        let entry = index
+            .entry(&self.name, Self::uses_literal_registration())
+            .await;
+        let matches_snapshot = match entry {
+            Ok(entry) => {
+                Self::supports_type_id(&entry.type_id)
+                    && PasswordStoreConfig::try_from(&entry.config).as_ref().ok() == Some(snapshot)
+            }
+            Err(e) if index.is_entry_not_found(&e) => false,
+            Err(e) => return Err(e),
+        };
+        if !matches_snapshot {
+            return Err(StoreError::InvalidOperation {
+                store: self.name.clone(),
+                operation: "upgrade_kdf".to_string(),
+                reason: "Store configuration changed - reload and reopen the Store before retrying"
+                    .to_string(),
+            }
+            .into());
+        }
+        if !needs_rehash {
+            return Ok(false);
+        }
+        let mut config = snapshot.clone();
         let (m, t, p) = config.encryption.costs();
         config.encryption = EncryptionInfo::current(
             m.max(DEFAULT_ARGON2_M_COST),
@@ -1412,14 +1440,22 @@ impl<S: Store> PasswordStore<S> {
         drop(wrapping_key);
         if Self::uses_literal_registration() {
             // Declare the new outer Type without redeclaring the protected Type.
-            let index = self.transaction.get_index().await?;
-            index.entry(&self.name, true).await?;
             let mut patch = Doc::new();
             patch.set("encryption", Value::Doc(config.encryption.clone().into()));
             patch.set("wrapped_key", Value::Doc(wrapped_key.into()));
-            index.set_literal_entry(&self.name, Self::type_id(), patch).await?;
+            index
+                .set_literal_entry(&self.name, Self::type_id(), patch)
+                .await?;
         } else {
-            self.set_config(config.clone().into()).await?;
+            // Patch the legacy path row without replacing staged settings.
+            let mut row = Doc::new();
+            row.set("type", Self::type_id());
+            row.set("config", Doc::from(config.clone()));
+            let mut patch = Doc::new();
+            patch.set(&self.name, row);
+            self.transaction
+                .stage_registry_patch(INDEX, patch, None, None)
+                .await?;
         }
         self.config = Some(config);
         Ok(true)
