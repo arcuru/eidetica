@@ -1,12 +1,16 @@
 //! A writer needs the surviving events, not their origin IDs. That reduction is
 //! sufficient along a linear suffix only: at a join we must compare origins
-//! again, so fall back to the complete main-DAG resolver.
+//! again, so fall back to the indexed main-DAG resolver.
 
-use std::{collections::VecDeque, fmt, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    fmt,
+    sync::{Arc, Mutex},
+};
 
 use super::{MainHistory, Registrations, checked_entry, distinct};
 use crate::{
-    Result, Transaction,
+    Result, Snapshot, Transaction,
     auth::{crypto::PublicKey, types::SigKey},
     constants::INDEX,
     entry::ID,
@@ -34,7 +38,7 @@ impl WriterCut {
 
 // The signing key need not be the service read identity (e.g. after with_key).
 #[derive(PartialEq, Eq)]
-struct WriterKey {
+pub(super) struct WriterKey {
     account: Option<uuid::Uuid>,
     signer: Option<(PublicKey, SigKey)>,
     #[cfg(all(unix, feature = "service"))]
@@ -49,11 +53,14 @@ struct WriterKey {
 // decrypted configs, encoder decisions or verification verdicts are cached.
 // SigKey has structural equality but no Hash; keep a small recency queue.
 #[derive(Default)]
-pub(crate) struct WriterCache(Mutex<VecDeque<(WriterKey, ID, WriterCut)>>);
+pub(crate) struct WriterCache {
+    writers: Mutex<VecDeque<(WriterKey, ID, WriterCut)>>,
+    samples: Mutex<VecDeque<(WriterKey, Snapshot, Vec<ID>)>>,
+}
 
 impl WriterCache {
     fn get(&self, key: &WriterKey) -> Option<(ID, WriterCut)> {
-        self.0
+        self.writers
             .lock()
             .unwrap()
             .iter()
@@ -63,13 +70,33 @@ impl WriterCache {
     }
 
     fn insert(&self, key: WriterKey, tip: ID, cut: WriterCut) {
-        let mut entries = self.0.lock().unwrap();
+        let mut entries = self.writers.lock().unwrap();
         if let Some(i) = entries.iter().rposition(|(k, ..)| k == &key) {
             entries.remove(i);
         } else if entries.len() >= 128 {
             entries.pop_front();
         }
         entries.push_back((key, tip, cut));
+    }
+
+    // One contribution per distinct registration frontier, not an assertion
+    // about Type compatibility. Re-read and interpret each on a warm hit.
+    pub(super) fn samples(&self, key: &WriterKey, tips: &Snapshot) -> Option<Vec<ID>> {
+        self.samples
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, t, _)| k == key && t == tips)
+            .map(|(_, _, ids)| ids.clone())
+    }
+
+    pub(super) fn remember(&self, key: WriterKey, tips: Snapshot, ids: Vec<ID>) {
+        let mut samples = self.samples.lock().unwrap();
+        samples.retain(|(k, _, _)| k != &key);
+        if samples.len() == 128 {
+            samples.pop_front();
+        }
+        samples.push_back((key, tips, ids));
     }
 }
 
@@ -80,15 +107,11 @@ impl fmt::Debug for WriterCache {
 }
 
 impl Transaction {
-    pub(super) async fn writer_cut(
+    pub(super) fn attribution_cache(
         &self,
         store: &str,
         literal: bool,
-        parents: &[ID],
-        staged: Option<&[u8]>,
-    ) -> Result<WriterCut> {
-        let literal = literal || !store.contains('.');
-        let project = if literal { project } else { project_legacy };
+    ) -> Result<(Arc<WriterCache>, WriterKey)> {
         // open_remote accepts an independent connection. Use the actual read
         // seam's session, never the supplied Instance's cache, for remote ops.
         #[cfg(all(unix, feature = "service"))]
@@ -113,16 +136,36 @@ impl Transaction {
             store: store.to_owned(),
             literal,
         };
+        Ok((cache, key))
+    }
+
+    pub(super) async fn writer_cut(
+        &self,
+        store: &str,
+        literal: bool,
+        parents: &[ID],
+        staged: Option<&[u8]>,
+    ) -> Result<WriterCut> {
+        let literal = literal || !store.contains('.');
+        let project = if literal { project } else { project_legacy };
+        let (cache, key) = self.attribution_cache(store, literal)?;
         let cached = cache.get(&key);
         let mut inherited = None;
         if let ([tip], Some((boundary, mut cut))) = (parents, cached)
-            && self.verified_writer_tip(tip).await?
+            && self
+                .db
+                .ops()
+                .verified_index_parents(self.db.root_id(), tip)
+                .await?
+                .is_some()
         {
             // Follow signed links back to the exact checkpoint. A root or join
             // before the checkpoint requires full reconstruction.
             let mut current = tip.clone();
             let mut suffix = Vec::new();
-            loop {
+            // A different branch may never reach the checkpoint. Bound the
+            // speculative walk before switching to indexed ancestry.
+            for _ in 0..8 {
                 // Even a zero-length suffix uses the authorized read seam.
                 let entry = checked_entry(self, store, &current).await?;
                 if current == boundary {
@@ -143,6 +186,8 @@ impl Transaction {
         let mut cut = match inherited {
             Some(cut) => cut,
             None => {
+                #[cfg(any(test, feature = "testing"))]
+                crate::testing::record_attribution_rebuild();
                 let history = MainHistory::load(self, store, parents).await?;
                 let mut registrations = Registrations::with_projection(&history, project);
                 let frontier = registrations.inherited(&history.positions(parents)?);
@@ -168,23 +213,5 @@ impl Transaction {
             cut.apply(project(index, store));
         }
         Ok(cut)
-    }
-
-    /// A CID proves content, not current verification. The retained frontier is
-    /// ancestor-closed, including after local status downgrades. Never trust a
-    /// caller-supplied snapshot as a service verification verdict.
-    async fn verified_writer_tip(&self, tip: &ID) -> Result<bool> {
-        if let Some(engine) = self.db.ops().local_engine() {
-            return Ok(engine
-                .verified_snapshot(self.db.root_id())
-                .await?
-                .tips()
-                .contains(tip));
-        }
-        #[cfg(all(unix, feature = "service"))]
-        if let Some(frontier) = &self.verified_frontier {
-            return Ok(frontier.tips().contains(tip));
-        }
-        Ok(false)
     }
 }

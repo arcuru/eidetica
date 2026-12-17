@@ -112,7 +112,7 @@ use eidetica::{
         Table,
         schema::{ContributionType, KeyedPairs, StructuredState, StructuredType},
     },
-    testing::count_attribution_entry_loads,
+    testing::{count_attribution_entry_loads, count_attribution_rebuilds},
 };
 use ipld_core::ipld::Ipld;
 use serde::{Deserialize, Serialize};
@@ -3014,6 +3014,133 @@ async fn write_doc_settings(db: &Database, height_strategy: Option<HeightStrateg
     tx.commit().await.unwrap();
 }
 
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_attribution_loads_are_bounded_after_sqlite_reopen() {
+    use eidetica::{Instance, NewAccount, backend::database::Sqlite};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let root = {
+        let (_instance, mut user) = Instance::create_backend(
+            Box::new(Sqlite::open(&path).await.unwrap()),
+            NewAccount::passwordless("writer"),
+        )
+        .await
+        .unwrap();
+        let key = user.get_default_key().unwrap();
+        let db = user.create_database(Doc::new(), &key).await.unwrap();
+        for value in 0..100 {
+            write_doc(&db, "subject", value).await;
+        }
+        db.root_id().clone()
+    };
+    let instance = Instance::open_backend(Box::new(Sqlite::open(&path).await.unwrap()))
+        .await
+        .unwrap();
+    let user = instance.login_account("writer", "").await.unwrap();
+    let db = user.open_database(&root).await.unwrap();
+    let ((), loads) = count_attribution_entry_loads(write_doc(&db, "subject", 100)).await;
+    assert!(loads <= 8, "cold SQLite write loaded {loads} Entries");
+    let store = db.get_store_viewer::<DocStore>("subject").await.unwrap();
+    assert_eq!(store.get("value").await.unwrap().as_int(), Some(100));
+}
+
+#[tokio::test]
+async fn test_attribution_loads_are_bounded_with_sparse_index_history() {
+    let (fixture, db) = setup_tree().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("unrelated").await.unwrap();
+    tx.get_store::<DocStore>("subject")
+        .await
+        .unwrap()
+        .set("value", -1i64)
+        .await
+        .unwrap();
+    tx.get_store::<S>("structured")
+        .await
+        .unwrap()
+        .apply(events("seed"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Grow the main history without changing any declarations or subject data.
+    for value in 0..1024 {
+        write_doc(&db, "unrelated", value).await;
+    }
+
+    let root = db.root_id().clone();
+    drop(db);
+    let user = fixture._client.login_account("admin", "").await.unwrap();
+    let db = user.open_database(&root).await.unwrap();
+    let ((), cold) = count_attribution_entry_loads(write_doc(&db, "subject", 1)).await;
+    let subject = db.get_store_viewer::<DocStore>("subject").await.unwrap();
+    assert_eq!(subject.get("value").await.unwrap().as_int(), Some(1));
+
+    let fork = db.snapshot().await.unwrap();
+    let mut tips = Vec::new();
+    for value in [1024i64, 1025] {
+        let tx = db.new_transaction_at(&fork).await.unwrap();
+        tx.get_store::<DocStore>("unrelated")
+            .await
+            .unwrap()
+            .set("value", value)
+            .await
+            .unwrap();
+        tips.push(tx.commit().await.unwrap());
+    }
+    let (joined, join) = count_attribution_entry_loads(async {
+        let tx = db.new_transaction().await.unwrap();
+        tx.get_store::<DocStore>("subject")
+            .await
+            .unwrap()
+            .set("value", 2i64)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap()
+    })
+    .await;
+    assert_eq!(
+        Snapshot::from(db.get_entry(&joined).await.unwrap().parents().unwrap()),
+        Snapshot::from(tips)
+    );
+
+    let ((), creation) = count_attribution_entry_loads(write_doc(&db, "created", 3)).await;
+    for (name, expected) in [("subject", 2), ("created", 3)] {
+        let store = db.get_store_viewer::<DocStore>(name).await.unwrap();
+        assert_eq!(store.get("value").await.unwrap().as_int(), Some(expected));
+    }
+
+    let read_structured = async || {
+        db.get_store_viewer::<S>("structured")
+            .await
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .into_value()
+    };
+    assert_eq!(read_structured().await, events("seed"));
+    let (state, warm_read) = count_attribution_entry_loads(read_structured()).await;
+    assert_eq!(state, events("seed"));
+
+    // Allow a few loads for the sparse declaration history and recent tips,
+    // not a walk through the unrelated data, even when there is no checkpoint.
+    const MAX_LOADS: usize = 16;
+    for (operation, loads) in [
+        ("cold DocStore write", cold),
+        ("multi-parent join", join),
+        ("new Store creation", creation),
+        ("warm StructuredStore read", warm_read),
+    ] {
+        assert!(
+            loads <= MAX_LOADS,
+            "{operation} loaded {loads} history Entries (limit: {MAX_LOADS})"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_docstore_attribution_loads_are_incremental() {
     let (_fixture, db) = setup_tree().await;
@@ -3151,17 +3278,18 @@ async fn test_docstore_attribution_isolated_across_sessions() {
     // Reauthentication replaces the service cache even for a retained handle.
     // Locally the original account session keeps its own warm checkpoint.
     let user = fixture._client.login_account("admin", "").await.unwrap();
-    let ((), retained) = count_attribution_entry_loads(write_doc(&db, "subject", 11)).await;
     if std::env::var("TEST_BACKEND").as_deref() == Ok("service") {
-        assert!(retained >= 11, "reused pre-login checkpoint: {retained}");
+        let ((), rebuilds) = count_attribution_rebuilds(write_doc(&db, "subject", 11)).await;
+        assert!(rebuilds > 0, "reused pre-login checkpoint");
     } else {
+        let ((), retained) = count_attribution_entry_loads(write_doc(&db, "subject", 11)).await;
         assert!(retained <= 2, "lost original checkpoint: {retained}");
     }
 
     // Same backend, root, signer and Type, but a new AccountSession.
     let reopened = user.open_database(db.root_id()).await.unwrap();
-    let ((), cold) = count_attribution_entry_loads(write_doc(&reopened, "subject", 12)).await;
-    assert!(cold >= 12, "cross-session checkpoint hit: {cold}");
+    let ((), rebuilds) = count_attribution_rebuilds(write_doc(&reopened, "subject", 12)).await;
+    assert!(rebuilds > 0, "cross-session checkpoint hit");
     let ((), warm) = count_attribution_entry_loads(write_doc(&reopened, "subject", 13)).await;
     assert!(warm <= 2, "new session did not warm: {warm}");
 }
@@ -3191,10 +3319,9 @@ async fn test_docstore_attribution_isolated_on_account_database() {
         write_doc(login_db, "subject", value).await;
     }
     let ((), login_warm) = count_attribution_entry_loads(write_doc(login_db, "subject", 10)).await;
-    let ((), first_cold) = count_attribution_entry_loads(write_doc(first_db, "subject", 11)).await;
+    let ((), first_cold) = count_attribution_rebuilds(write_doc(first_db, "subject", 11)).await;
     let ((), first_warm) = count_attribution_entry_loads(write_doc(first_db, "subject", 12)).await;
-    let ((), second_cold) =
-        count_attribution_entry_loads(write_doc(second_db, "subject", 13)).await;
+    let ((), second_cold) = count_attribution_rebuilds(write_doc(second_db, "subject", 13)).await;
     let reopened = second
         .acting_as(&key, None)
         .unwrap()
@@ -3204,7 +3331,7 @@ async fn test_docstore_attribution_isolated_on_account_database() {
     let ((), reopened_warm) =
         count_attribution_entry_loads(write_doc(reopened.database(), "subject", 14)).await;
     let ((), plain_cold) =
-        count_attribution_entry_loads(write_doc(standalone.database(), "subject", 15)).await;
+        count_attribution_rebuilds(write_doc(standalone.database(), "subject", 15)).await;
     let plain = if std::env::var("TEST_BACKEND").as_deref() == Ok("service") {
         signer.open_database(instance, root).await.unwrap()
     } else {
@@ -3227,8 +3354,8 @@ async fn test_docstore_attribution_isolated_on_account_database() {
         Some(16)
     );
     assert!(
-        first_cold >= 11 && second_cold >= 13 && plain_cold >= 15,
-        "checkpoint crossed scopes: first={first_cold}, second={second_cold}, standalone={plain_cold}"
+        first_cold > 0 && second_cold > 0 && plain_cold > 0,
+        "checkpoint crossed scopes (rebuilds): first={first_cold}, second={second_cold}, standalone={plain_cold}"
     );
     assert_warm_attribution_loads(&[
         ("login", &[login_warm]),
@@ -3277,11 +3404,8 @@ async fn test_docstore_attribution_isolated_on_identity_opens() {
         .open_database(instance, db.root_id())
         .await
         .unwrap();
-    let ((), cold) = count_attribution_entry_loads(write_doc(&standalone, "subject", 11)).await;
-    assert!(
-        cold >= 11,
-        "standalone signer reused Identity checkpoint: {cold}"
-    );
+    let ((), rebuilds) = count_attribution_rebuilds(write_doc(&standalone, "subject", 11)).await;
+    assert!(rebuilds > 0, "standalone signer reused Identity checkpoint");
     assert_warm_attribution_loads(&[("Identity reopen", &[warm])]);
 }
 

@@ -1,11 +1,12 @@
 //! Core storage operations for InMemory database
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::{InMemoryInner, NonFailedState, VerifiedState};
 use crate::{
     Result,
     backend::{VerificationStatus, errors::BackendError},
+    constants::INDEX,
     entry::{Entry, ID},
     snapshot::Snapshot,
 };
@@ -144,7 +145,99 @@ pub(crate) fn put(inner: &mut InMemoryInner, entry: Entry) -> Result<()> {
     Ok(())
 }
 
-/// Status and frontier publication share the caller's write lock.
+pub(super) fn verified_entry_in_tree<'a>(
+    inner: &'a InMemoryInner,
+    tree: &ID,
+    id: &ID,
+) -> Option<&'a Entry> {
+    if inner.verification_status.get(id) != Some(&VerificationStatus::Verified) {
+        return None;
+    }
+    // Entry::in_tree also accepts a non-root entry's own ID.
+    inner
+        .entries
+        .get(id)
+        .filter(|entry| entry.root().as_ref().unwrap_or(id) == tree)
+}
+
+fn nearest_index_parents(
+    inner: &InMemoryInner,
+    index: &HashMap<ID, Vec<ID>>,
+    tree: &ID,
+    parents: &[ID],
+) -> Option<Vec<ID>> {
+    let mut nearest = BTreeSet::new();
+    for parent in parents {
+        let entry = verified_entry_in_tree(inner, tree, parent)?;
+        // Even an INDEX-writing parent must have complete verified ancestry.
+        let inherited = index.get(parent)?;
+        if entry.data(INDEX).is_ok() {
+            nearest.insert(parent.clone());
+        } else {
+            nearest.extend(inherited.iter().cloned());
+        }
+    }
+    Some(nearest.into_iter().collect())
+}
+
+/// Reconstruct parent-first from stored edges, not claimed heights or tips.
+/// A gap (including an unverified root, missing/foreign parent, or cycle)
+/// leaves its dependent region without an index entry.
+pub(super) fn rebuild_index_parents<'a>(
+    inner: &InMemoryInner,
+    ids: impl IntoIterator<Item = &'a ID>,
+) -> HashMap<ID, Vec<ID>> {
+    let mut children: HashMap<ID, Vec<&ID>> = HashMap::new();
+    let mut pending = HashMap::new();
+    let mut ready = Vec::new();
+    for id in ids {
+        if inner.verification_status.get(id) != Some(&VerificationStatus::Verified) {
+            continue;
+        }
+        let Some(entry) = inner.entries.get(id) else {
+            continue;
+        };
+        if entry.id() != *id || entry.validate().is_err() {
+            continue;
+        }
+        let Ok(parents) = entry.parents() else {
+            continue;
+        };
+        if entry.is_root() {
+            ready.push(id);
+        } else {
+            pending.insert(id, parents.len());
+            for parent in parents {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+    }
+
+    let mut index = HashMap::new();
+    while let Some(id) = ready.pop() {
+        let entry = &inner.entries[id];
+        let tree = entry.root().unwrap_or_else(|| id.clone());
+        let Ok(parents) = entry.parents() else {
+            continue;
+        };
+        let Some(nearest) = nearest_index_parents(inner, &index, &tree, &parents) else {
+            continue;
+        };
+        index.insert(id.clone(), nearest);
+        if let Some(kids) = children.remove(id) {
+            for kid in kids {
+                let remaining = pending.get_mut(&kid).expect("child has pending parents");
+                *remaining -= 1;
+                if *remaining == 0 {
+                    ready.push(kid);
+                }
+            }
+        }
+    }
+    index
+}
+
+/// Status, frontier and INDEX ancestry publication share the caller's write lock.
 pub(crate) fn update_verification_status(
     inner: &mut InMemoryInner,
     id: &ID,
@@ -173,20 +266,17 @@ pub(crate) fn update_verification_status(
     let parents = entry.parents()?;
     if status == VerificationStatus::Verified {
         entry.validate()?;
-        for parent in &parents {
-            if !inner
-                .entries
-                .get(parent)
-                .is_some_and(|entry| entry.root().unwrap_or_else(|| parent.clone()) == tree)
-                || inner.verification_status.get(parent) != Some(&VerificationStatus::Verified)
-            {
-                return Err(BackendError::EntryValidationFailed {
-                    entry_id: id.clone(),
-                    reason: format!("parent {parent} must exist in the same tree and be Verified"),
-                }
-                .into());
+        let Some(nearest) =
+            nearest_index_parents(inner, &inner.verified_index_parents, &tree, &parents)
+        else {
+            return Err(BackendError::EntryValidationFailed {
+                entry_id: id.clone(),
+                reason: "parents must be Verified in the same tree with complete INDEX ancestry"
+                    .into(),
             }
-        }
+            .into());
+        };
+        inner.verified_index_parents.insert(id.clone(), nearest);
         inner.verification_status.insert(id.clone(), status);
         let state = inner.verified.entry(tree.clone()).or_default();
         for parent in &parents {
@@ -204,7 +294,7 @@ pub(crate) fn update_verification_status(
         }
         let plan = super::super::verification::repair_plan(&tree, &entries)?;
         inner.verification_status.insert(id.clone(), status);
-        apply_repair(inner, &tree, plan);
+        apply_repair(inner, &tree, &entries, plan);
     } else {
         inner.verification_status.insert(id.clone(), status);
     }
@@ -300,6 +390,7 @@ fn tree_entries(inner: &InMemoryInner, tree: &ID) -> Vec<(Entry, VerificationSta
 fn apply_repair(
     inner: &mut InMemoryInner,
     tree: &ID,
+    entries: &[(Entry, VerificationStatus)],
     plan: super::super::verification::RepairPlan,
 ) -> crate::backend::VerificationRepair {
     for id in &plan.demoted {
@@ -307,6 +398,12 @@ fn apply_repair(
             .verification_status
             .insert(id.clone(), VerificationStatus::Unverified);
     }
+    let ids: Vec<_> = entries.iter().map(|(entry, _)| entry.id()).collect();
+    for id in &ids {
+        inner.verified_index_parents.remove(id);
+    }
+    let rebuilt = rebuild_index_parents(inner, &ids);
+    inner.verified_index_parents.extend(rebuilt);
     inner.verified.insert(
         tree.clone(),
         VerifiedState {
@@ -335,7 +432,7 @@ pub(crate) fn repair_verification(
     let entries = tree_entries(inner, tree);
     let plan = super::super::verification::repair_plan(tree, &entries)?;
     let selected = non_failed_state(&entries)?;
-    let report = apply_repair(inner, tree, plan);
+    let report = apply_repair(inner, tree, &entries, plan);
     inner.non_failed.insert(tree.clone(), selected);
     Ok(report)
 }

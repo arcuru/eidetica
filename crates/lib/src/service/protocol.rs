@@ -211,6 +211,10 @@ pub enum DatabaseOp {
     /// Read.
     GetEntry { id: ID },
 
+    /// Nearest main-tree ancestors touching `INDEX`, excluding `id` itself.
+    /// Available only for Verified entries in the requested tree. Gate Read.
+    VerifiedIndexParents { id: ID },
+
     /// Re-run native historical authentication for an entry in this database.
     /// Read-gated; never accepts client-supplied verification status.
     VerifyEntrySignature { id: ID },
@@ -262,6 +266,7 @@ impl DatabaseOp {
             | DatabaseOp::TryVerifiedStoreTips { .. }
             | DatabaseOp::ComputeMergeState { .. }
             | DatabaseOp::GetEntry { .. }
+            | DatabaseOp::VerifiedIndexParents { .. }
             | DatabaseOp::VerifyEntrySignature { .. }
             | DatabaseOp::ResolveStoreState { .. }
             | DatabaseOp::BeginStoreStateStaging { .. }
@@ -511,6 +516,8 @@ pub enum ServiceResponse {
     Ids(Snapshot),
     /// Complete (bounded) metadata from one current verified Store frontier, if available.
     VerifiedStoreTips(Option<Vec<VerifiedStoreTip>>),
+    /// Parent IDs only; `None` when the entry is not Verified in the requested tree.
+    VerifiedIndexParents(Option<Vec<ID>>),
     /// Success with no data
     Ok,
     /// The requested operation is not supported; no operation was performed.
@@ -635,6 +642,7 @@ const DATABASE_OP_VARIANTS: &[&str] = &[
     "TryVerifiedStoreTips",
     "ComputeMergeState",
     "GetEntry",
+    "VerifiedIndexParents",
     "VerifyEntrySignature",
     "SetInstanceMetadata",
     "SubscribeWrites",
@@ -650,6 +658,7 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "Entries",
     "Ids",
     "VerifiedStoreTips",
+    "VerifiedIndexParents",
     "Ok",
     "Unsupported",
     "EntrySignatureValid",

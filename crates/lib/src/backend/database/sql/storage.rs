@@ -635,6 +635,10 @@ pub async fn reset_local_verification(backend: &SqlxBackend) -> Result<()> {
         .execute(&mut *tx)
         .await
         .sql_context("Failed to clear retained verified frontier")?;
+    sqlx::query("DELETE FROM verified_index_parents")
+        .execute(&mut *tx)
+        .await
+        .sql_context("Failed to clear retained verified INDEX ancestry")?;
     super::non_failed::rebuild_all_in_tx(&mut tx).await?;
     tx.commit()
         .await

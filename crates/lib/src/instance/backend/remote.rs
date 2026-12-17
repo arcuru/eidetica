@@ -225,6 +225,12 @@ impl Backend for RemoteBackend {
             .await
     }
 
+    async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {
+        self.conn
+            .verified_index_parents(tree.clone(), self.identity(), id.clone())
+            .await
+    }
+
     async fn snapshot(&self, tree: &ID) -> Result<Snapshot> {
         match self
             .conn

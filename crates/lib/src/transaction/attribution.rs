@@ -33,39 +33,21 @@ struct MainHistory {
 
 impl MainHistory {
     async fn load(tx: &Transaction, store: &str, tips: &[ID]) -> Result<Self> {
+        Self::walk(tx, store, tips, true, None).await
+    }
+
+    // For registration, contract paths through entries without an index payload:
+    // they add no events, and reachability among event origins is unchanged.
+    async fn walk(
+        tx: &Transaction,
+        store: &str,
+        tips: &[ID],
+        indexed: bool,
+        contributions: Option<&Snapshot>,
+    ) -> Result<Self> {
         let invalid = |reason: &str| unavailable(store, reason);
-        let mut entries: HashMap<ID, Entry> = HashMap::new();
         let backend = tx.db.ops();
         let local = backend.local_engine();
-        if local.is_none() && !tips.is_empty() {
-            #[cfg(not(all(unix, feature = "service")))]
-            return Err(invalid("verified attribution history unavailable"));
-            #[cfg(all(unix, feature = "service"))]
-            {
-                if backend.remote_connection().is_none() {
-                    return Err(invalid("verified attribution history unavailable"));
-                }
-                // Raw service GetEntry is not a verification verdict. Prove the
-                // captured tips are reachable from the service's verified
-                // frontier, without using that frontier as the replay boundary.
-                let mut pending = match &tx.verified_frontier {
-                    Some(frontier) => frontier.tips().to_vec(),
-                    None => backend.snapshot(tx.db.root_id()).await?.into_tips(),
-                };
-                let mut required: HashSet<_> = tips.iter().cloned().collect();
-                while !required.is_empty() {
-                    let id = pending
-                        .pop()
-                        .ok_or_else(|| invalid("captured attribution tips are not verified"))?;
-                    if !entries.contains_key(&id) {
-                        let entry = checked_entry(tx, store, &id).await?;
-                        pending.extend(entry.parents()?);
-                        entries.insert(id.clone(), entry);
-                    }
-                    required.remove(&id);
-                }
-            }
-        }
 
         // Iterative postorder: topological order, without depending on a
         // timestamp/height policy or recursion depth. Every dependency is
@@ -76,23 +58,28 @@ impl MainHistory {
             by_id: HashMap::new(),
             parents: Vec::new(),
         };
-        let mut pending: Vec<_> = tips.iter().cloned().map(|id| (id, false)).collect();
+        let root = tx.db.root_id();
+        let mut seeds = tips.to_vec();
+        if let Some(snapshot) = contributions {
+            seeds.extend_from_slice(snapshot.tips());
+        }
+        let mut pending = Vec::new();
         let mut visiting = HashSet::new();
-        while let Some((id, ready)) = pending.pop() {
+        while let Some((id, ready)) = pending
+            .pop()
+            .or_else(|| seeds.pop().map(|id| (id, None::<(Entry, Vec<ID>)>)))
+        {
             if history.by_id.contains_key(&id) {
                 continue;
             }
-            if ready {
-                let entry = entries
-                    .remove(&id)
-                    .ok_or_else(|| invalid("incomplete main history"))?;
-                let parents = entry
-                    .parents()?
-                    .iter()
-                    .map(|p| history.position(p))
-                    .collect::<Result<_>>()?;
+            if let Some((entry, links)) = ready {
+                let parents = history.positions(&links)?;
                 history.parents.push(parents);
                 history.by_id.insert(id.clone(), history.entries.len());
+                // Replay dependencies are additional seeds, never causal edges.
+                if contributions.is_some() && entry.in_subtree(store) {
+                    seeds.extend(entry.subtree_parents(store)?);
+                }
                 history.entries.push(entry);
                 visiting.remove(&id);
                 continue;
@@ -100,24 +87,31 @@ impl MainHistory {
             if !visiting.insert(id.clone()) {
                 return Err(invalid("cyclic main history"));
             }
-            if let Some(engine) = &local
-                && engine.get_verification_status(&id).await? != VerificationStatus::Verified
-            {
-                return Err(invalid("attribution history is not verified"));
-            }
-            let entry = match entries.get(&id) {
-                Some(entry) => entry,
-                None => {
-                    let entry = checked_entry(tx, store, &id).await?;
-                    entries.entry(id.clone()).or_insert(entry)
-                }
-            };
-            let parents = entry.parents()?;
-            if parents.is_empty() != (&id == tx.db.root_id()) {
+            let entry = checked_entry(tx, store, &id).await?;
+            let mut parents = entry.parents()?;
+            if parents.is_empty() != (&id == root) {
                 return Err(invalid("main attribution history does not end at its root"));
             }
-            pending.push((id, true));
-            pending.extend(parents.into_iter().map(|parent| (parent, false)));
+            let links = if indexed || local.is_none() {
+                backend.verified_index_parents(root, &id).await?
+            } else {
+                None
+            };
+            if let Some(links) = links {
+                if indexed {
+                    parents = links;
+                }
+            } else {
+                // Custom local engines may only support the full status walk.
+                let engine = local
+                    .as_ref()
+                    .ok_or_else(|| invalid("attribution history is not verified"))?;
+                if engine.get_verification_status(&id).await? != VerificationStatus::Verified {
+                    return Err(invalid("attribution history is not verified"));
+                }
+            }
+            pending.push((id, Some((entry, parents.clone()))));
+            pending.extend(parents.into_iter().map(|parent| (parent, None)));
         }
         Ok(history)
     }
@@ -170,10 +164,15 @@ impl MainHistory {
     }
 
     fn store_tips(&self) -> Result<Snapshot> {
-        let mut tips = BTreeSet::new();
+        // Compressed main order need not order Store edges.
+        let mut tips: BTreeSet<_> = self
+            .entries
+            .iter()
+            .filter(|e| e.in_subtree(&self.store))
+            .map(Entry::id)
+            .collect();
         for entry in &self.entries {
             if entry.in_subtree(&self.store) {
-                tips.insert(entry.id());
                 for p in entry.subtree_parents(&self.store)? {
                     // Never treat an omitted/missing dependency as a branch.
                     if !self.entries[self.position(&p)?].in_subtree(&self.store) {
@@ -218,7 +217,7 @@ async fn checked_entry(tx: &Transaction, store: &str, id: &ID) -> Result<Entry> 
 
 /// Surviving declarations of one Store at one cut. The two halves move
 /// independently: a config edit does not declare a Type.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 struct Frontier {
     types: BTreeSet<usize>,
     configs: BTreeSet<usize>,
@@ -562,7 +561,7 @@ impl Transaction {
         config: Doc,
     ) -> Result<()> {
         self.init_subtree_parents(INDEX).await?;
-        let history = self.main_history(store).await?;
+        let history = self.main_history(store, true).await?;
         let mut registrations = Registrations::new(&history);
         let mut guard = self.entry_builder.lock().unwrap();
         let builder = guard
@@ -881,7 +880,7 @@ impl Transaction {
         declares: fn(&attribution::ConfigEvent) -> Option<bool>,
     ) -> Result<Option<ContributionType>> {
         async {
-            let history = self.main_history(store).await?;
+            let history = self.main_history(store, false).await?;
             let n = history.position(entry)?;
             if history.entries[n].data(store).is_err() {
                 return Ok(None);
@@ -906,7 +905,7 @@ impl Transaction {
         store: &str,
         entry: &ID,
     ) -> Result<Option<(MainHistory, Registration)>> {
-        let history = self.main_history(store).await?;
+        let history = self.main_history(store, false).await?;
         let n = history.position(entry)?;
         if history.entries[n].data(store).is_err() {
             return Ok(None);
@@ -971,7 +970,7 @@ impl Transaction {
         Ok(())
     }
 
-    async fn main_history(&self, store: &str) -> Result<MainHistory> {
+    async fn main_history(&self, store: &str, indexed: bool) -> Result<MainHistory> {
         let parents = {
             let guard = self.entry_builder.lock().unwrap();
             guard
@@ -979,7 +978,7 @@ impl Transaction {
                 .ok_or(TransactionError::TransactionAlreadyCommitted)?
                 .parents()?
         };
-        MainHistory::load(self, store, &parents).await
+        MainHistory::walk(self, store, &parents, indexed, None).await
     }
 
     pub(crate) async fn read_structured<T: StructuredType>(
@@ -998,8 +997,52 @@ impl Transaction {
                 builder.data(INDEX).ok().cloned(),
             )
         };
-        let history = MainHistory::load(self, store, &parents).await?;
-        if history.store_tips()? != captured {
+        let backend = self.db.ops();
+        let root = self.db.root_id();
+        let (cache, key) = self.attribution_cache(store, true)?;
+        let request = state::opaque_request(
+            root,
+            store,
+            self.encrypted_projection_descriptor(
+                store,
+                StructuredStore::<T>::state_model().descriptor(),
+            ),
+            captured.store_cache_key_bytes(),
+            CacheScope::Shared,
+        );
+        let boundary = Snapshot::from(parents.clone());
+        // Store links can point outside a historical main cut. At the current
+        // verified frontier every verified contribution belongs to the cut;
+        // otherwise prove membership by walking the exact captured ancestry.
+        let current = async || match backend.local_engine() {
+            Some(engine) => engine.verified_snapshot(root).await,
+            None => backend.snapshot(root).await,
+        };
+        let mut indexed = !parents.is_empty() && current().await? == boundary;
+        let cached = if indexed && !captured.tips().is_empty() {
+            state::load_cached(backend, &request).await?
+        } else {
+            None
+        };
+        let mut samples = cached.as_ref().and_then(|_| cache.samples(&key, &captured));
+        let mut history = if let Some(ids) = &samples {
+            let mut seeds = parents.clone();
+            seeds.extend_from_slice(ids);
+            seeds.extend_from_slice(captured.tips());
+            MainHistory::load(self, store, &seeds).await?
+        } else {
+            MainHistory::walk(self, store, &parents, indexed, indexed.then_some(&captured)).await?
+        };
+        // A new branch may have become verified during the Store walk. Do
+        // not let it supply a dependency outside this transaction's cut.
+        if indexed && current().await? != boundary {
+            history = MainHistory::walk(self, store, &parents, false, None).await?;
+            samples = None;
+            indexed = false;
+        }
+        if (samples.is_none() && history.store_tips()? != captured)
+            || (indexed && backend.store_snapshot_at(root, store, &boundary).await? != captured)
+        {
             return Err(unavailable(
                 store,
                 "captured Store tips do not cover the verified main history",
@@ -1007,14 +1050,26 @@ impl Transaction {
         }
         let mut registrations = Registrations::new(&history);
 
-        // Gate every contribution before a warm cache hit, application
-        // deserialization or merge. The cache does not prove source history.
+        // Equal origin sets imply identical historical Type/config inputs.
+        // Cache only the IDs witnessing these sets, never decrypted grammar,
+        // acceptance decisions, or any state supplied by a cache client.
+        let order = match &samples {
+            Some(ids) => history.positions(ids)?,
+            None => history.store_order(captured.tips())?,
+        };
+        let mut seen = HashSet::new();
+        let mut witnesses = Vec::new();
         let mut contributions = Vec::new();
         let mut grammar: Option<Doc> = None;
-        for n in history.store_order(captured.tips())? {
+        for n in order {
             let Ok(data) = history.entries[n].data(store) else {
                 continue;
             };
+            contributions.push(data);
+            if !seen.insert(&registrations.frontiers[n]) {
+                continue;
+            }
+            witnesses.push(history.entries[n].id());
             let (type_id, configs) = self.interpret(store, &registrations.at(n)?)?;
             if type_id != T::TYPE_ID {
                 return Err(unresolved(
@@ -1030,7 +1085,6 @@ impl Transaction {
                 ));
             }
             grammar = Some(found);
-            contributions.push(data);
         }
 
         // A handle may encode before its Type is declared in this Entry. Commit
@@ -1045,44 +1099,32 @@ impl Transaction {
         };
         let state = if contributions.is_empty() {
             StructuredState::default()
+        } else if let Some(bytes) = if indexed {
+            cached
         } else {
-            self.fold_structured(store, &captured, contributions)
-                .await?
+            // Historical cuts cannot use witnesses, but can still reuse cached
+            // state after proving attribution against the exact main history.
+            state::load_cached(backend, &request).await?
+        } {
+            StructuredState::decode_cached(&self.decrypt_if_needed(store, &bytes)?)?
+        } else {
+            let mut state = StructuredState::default();
+            for bytes in contributions {
+                let bytes = self.decrypt_if_needed(store, bytes)?;
+                state = state.merge(&StructuredState::decode(&bytes)?)?;
+            }
+            state::store_cached(backend, request, state, |state| {
+                self.encrypt_if_needed(store, &state.encode_cached()?)
+            })
+            .await?
         };
+        if indexed && samples.is_none() {
+            cache.remember(key, captured, witnesses);
+        }
         Ok(StructuredHistory {
             state,
             grammar,
             writer_grammar,
         })
-    }
-
-    async fn fold_structured<T: StructuredType>(
-        &self,
-        store: &str,
-        boundary: &Snapshot,
-        contributions: Vec<&Vec<u8>>,
-    ) -> Result<StructuredState<T>> {
-        let request = state::opaque_request(
-            self.db.root_id(),
-            store,
-            self.encrypted_projection_descriptor(
-                store,
-                StructuredStore::<T>::state_model().descriptor(),
-            ),
-            boundary.store_cache_key_bytes(),
-            CacheScope::Shared,
-        );
-        if let Some(bytes) = state::load_cached(self.db.ops(), &request).await? {
-            return StructuredState::decode_cached(&self.decrypt_if_needed(store, &bytes)?);
-        }
-        let mut state = StructuredState::default();
-        for bytes in contributions {
-            let bytes = self.decrypt_if_needed(store, bytes)?;
-            state = state.merge(&StructuredState::decode(&bytes)?)?;
-        }
-        state::store_cached(self.db.ops(), request, state, |state| {
-            self.encrypt_if_needed(store, &state.encode_cached()?)
-        })
-        .await
     }
 }

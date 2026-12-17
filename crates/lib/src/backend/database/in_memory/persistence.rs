@@ -144,6 +144,7 @@ impl<'de> Deserialize<'de> for InMemory {
             local_accounts: serializable.local_accounts,
             tips: serializable.tips,
             verified: serializable.verified,
+            verified_index_parents: HashMap::new(),
             non_failed: serializable.non_failed.unwrap_or_default(),
         };
         // v0 files predate the retained verified state: rebuild every
@@ -161,6 +162,11 @@ impl<'de> Deserialize<'de> for InMemory {
                 super::storage::repair_verification(&mut inner, tree)
                     .map_err(serde::de::Error::custom)?;
             }
+        } else {
+            // Reconstruct the disposable INDEX index without changing persisted
+            // verification labels or the retained frontier.
+            inner.verified_index_parents =
+                super::storage::rebuild_index_parents(&inner, inner.entries.keys());
         }
 
         if serializable.version < PERSISTENCE_VERSION {
@@ -359,7 +365,87 @@ mod persistence_tests {
 #[cfg(test)]
 mod repair_tests {
     use super::*;
-    use crate::backend::BackendImpl;
+    use crate::{backend::BackendImpl, constants::INDEX};
+
+    #[tokio::test]
+    async fn verified_index_parents_follow_main_ancestry_and_fail_closed_on_reload() {
+        async fn indexed(backend: &InMemory, tree: &ID, id: &ID) -> Option<Vec<ID>> {
+            backend.verified_index_parents(tree, id).await.unwrap()
+        }
+
+        let backend = InMemory::new();
+        let root = Entry::root_builder()
+            .set_subtree_data(INDEX, b"")
+            .build()
+            .unwrap();
+        let tree = root.id();
+        let writer = Entry::builder(tree.clone())
+            .add_parent(tree.clone())
+            .set_subtree_data(INDEX, b"writer")
+            .build()
+            .unwrap();
+        let writer_id = writer.id();
+        let left = Entry::builder(tree.clone())
+            .add_parent(tree.clone())
+            .add_subtree_parent(INDEX, writer_id.clone())
+            .build()
+            .unwrap();
+        let left_id = left.id();
+        let right = Entry::builder(tree.clone())
+            .add_parent(tree.clone())
+            .build()
+            .unwrap();
+        let right_id = right.id();
+        let merge = Entry::builder(tree.clone())
+            .add_parent(writer_id.clone())
+            .add_parent(left_id.clone())
+            .add_parent(right_id.clone())
+            .set_subtree_data(INDEX, b"merge")
+            .build()
+            .unwrap();
+        let merge_id = merge.id();
+        for entry in [root, writer, left, right, merge] {
+            backend.put(entry).await.unwrap();
+        }
+        assert_eq!(indexed(&backend, &tree, &merge_id).await, None);
+        for id in [&tree, &writer_id, &left_id, &right_id, &merge_id] {
+            backend
+                .update_verification_status(id, VerificationStatus::Verified)
+                .await
+                .unwrap();
+        }
+        assert_eq!(indexed(&backend, &tree, &tree).await, Some(vec![]));
+        assert_eq!(indexed(&backend, &merge_id, &merge_id).await, None);
+        let mut expected = vec![tree.clone(), writer_id.clone()];
+        expected.sort();
+        assert_eq!(
+            indexed(&backend, &tree, &merge_id).await,
+            Some(expected.clone())
+        );
+
+        let mut value = serde_json::to_value(&backend).unwrap();
+        let loaded: InMemory = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(indexed(&loaded, &tree, &merge_id).await, Some(expected));
+        loaded
+            .update_verification_status(&writer_id, VerificationStatus::Failed)
+            .await
+            .unwrap();
+        assert_eq!(indexed(&loaded, &tree, &merge_id).await, None);
+        assert_eq!(
+            indexed(&loaded, &tree, &left_id).await,
+            Some(vec![tree.clone()])
+        );
+
+        // Keep the old persisted frontier, but introduce an ancestry gap
+        // behind an INDEX writer. It must not certify that writer or its users.
+        value["verification_status"][tree.to_string()] = serde_json::json!("Unverified");
+        let gapped: InMemory = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            gapped.get_verification_status(&merge_id).await.unwrap(),
+            VerificationStatus::Verified
+        );
+        assert_eq!(indexed(&gapped, &tree, &merge_id).await, None);
+    }
 
     #[tokio::test]
     async fn persisted_tips_scale_with_frontier_not_history_and_repair_is_conservative() {

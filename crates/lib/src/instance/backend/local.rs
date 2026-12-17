@@ -83,6 +83,10 @@ impl Backend for LocalBackend {
         self.0.get(id).await
     }
 
+    async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {
+        self.0.verified_index_parents(tree, id).await
+    }
+
     async fn snapshot(&self, tree: &ID) -> Result<Snapshot> {
         self.0.snapshot(tree).await
     }
