@@ -6,6 +6,7 @@
 
 use std::{
     any::Any,
+    collections::BTreeSet,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
@@ -810,6 +811,17 @@ impl BackendImpl for GatedBackend {
     async fn unpin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
         self.pass().await?;
         self.inner.unpin_blob(user_id, database_id, blob_cid).await
+    }
+    async fn replace_blob_pins(
+        &self,
+        user_id: &str,
+        database_id: &str,
+        wanted: &BTreeSet<ID>,
+    ) -> Result<()> {
+        self.pass().await?;
+        self.inner
+            .replace_blob_pins(user_id, database_id, wanted)
+            .await
     }
     async fn pinned_cids(&self) -> Result<std::collections::HashSet<ID>> {
         self.pass().await?;

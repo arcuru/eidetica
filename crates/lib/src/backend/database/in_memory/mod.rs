@@ -10,7 +10,7 @@ mod traversal;
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{
         Mutex, RwLock,
@@ -1324,6 +1324,22 @@ impl BackendImpl for InMemory {
             database_id,
             blob_cid,
         ))
+    }
+
+    async fn replace_blob_pins(
+        &self,
+        user_id: &str,
+        database_id: &str,
+        wanted: &BTreeSet<ID>,
+    ) -> Result<()> {
+        let mut inner = self.inner.write().unwrap();
+        inner
+            .blob_pins
+            .retain(|(user, db, cid)| user != user_id || db != database_id || wanted.contains(cid));
+        for cid in wanted {
+            storage::pin_blob(&mut inner, user_id, database_id, cid);
+        }
+        Ok(())
     }
 
     async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
