@@ -3,15 +3,15 @@ use std::collections::{BTreeMap, HashMap};
 
 // Own the daemon-side cache administrator as well as the client. Remote clear
 // is intentionally a no-op; testing a real clear must act on the owned server.
-struct Fixture {
+pub(super) struct Fixture {
     _client: eidetica::Instance,
-    source: eidetica::Instance,
+    pub(super) source: eidetica::Instance,
     key: eidetica::auth::crypto::PrivateKey,
     #[cfg(all(unix, feature = "service"))]
     _service: Option<(tokio::sync::watch::Sender<()>, tempfile::TempDir)>,
 }
 
-async fn setup_tree() -> (Fixture, Database) {
+pub(super) async fn setup_tree() -> (Fixture, Database) {
     let (source, _) = eidetica::Instance::create_backend(
         crate::helpers::test_backend().await,
         eidetica::NewAccount::passwordless("admin"),
