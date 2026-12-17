@@ -135,10 +135,11 @@ Both modules still default to `serve`. Set `services.eidetica.daemon = true;`
 for the socket daemon and `services.eidetica.dashboard = true;` for the
 companion unit (`eidetica-dashboard.service`). Its host and port are taken
 from `services.eidetica.host` and `.port`. Dashboard mode rejects non-loopback
-hosts at evaluation. Stopping the dashboard or failing to bind its port does
-not stop the daemon. NixOS `openFirewall` opens the `serve` port in serve mode
-or the configured `httpSyncBind` port in daemon mode, never the companion
-port. Home Manager leaves firewall management to the operator.
+hosts at evaluation. Starting the daemon also starts the configured dashboard,
+and stopping the daemon stops it. Stopping the dashboard or failing to bind
+its port does not stop the daemon. NixOS `openFirewall` opens the `serve` port
+in serve mode or the configured `httpSyncBind` port in daemon mode, never the
+companion port. Home Manager leaves firewall management to the operator.
 For example, on NixOS:
 
 ```nix
@@ -159,7 +160,12 @@ user with the same backend and storage settings as the unit.
 The NixOS daemon uses `dataDir/service.sock`; the Home Manager daemon uses
 `$XDG_RUNTIME_DIR/eidetica/service.sock`. If you set
 `services.eidetica.environment.EIDETICA_SOCKET`, both units use that same
-absolute socket path. Use a [daemon-owned socket directory](#security-model)
+absolute socket path. With the dashboard enabled, the modules reject relative
+paths and paths containing `?` or `#`. Replace a relative override with its
+absolute equivalent under `services.eidetica.dataDir`, and rename path components
+that contain either character. A leading systemd `%t/` is allowed and expands
+to an absolute runtime directory in both units.
+Use a [daemon-owned socket directory](#security-model)
 accessible to both units. On NixOS, keep it under `dataDir` so the daemon can
 write it under systemd's filesystem restrictions; private `/tmp` and protected
 home directories are not shared socket locations.

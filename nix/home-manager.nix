@@ -6,7 +6,7 @@
 }:
 with lib; let
   cfg = config.services.eidetica;
-  dashboard = import ./dashboard-service.nix lib cfg;
+  dashboard = import ./dashboard-service.nix lib cfg socket;
   socket = cfg.environment.EIDETICA_SOCKET or "%t/eidetica/service.sock";
   socketEnvironment = builtins.toJSON "EIDETICA_SOCKET=${socket}";
 in {
@@ -93,6 +93,7 @@ in {
       }
       dashboard.loopbackAssertion
       dashboard.distinctPortsAssertion
+      dashboard.socketAssertion
       {
         assertion = cfg.backend != "postgres" || cfg.postgresUrl != null;
         message = "services.eidetica.postgresUrl is required when backend is postgres";
@@ -109,7 +110,7 @@ in {
       Unit = {
         Description = "Eidetica Decentralized Database Server";
         After = ["network-online.target"];
-        Wants = ["network-online.target"];
+        Wants = ["network-online.target"] ++ optional cfg.dashboard "eidetica-dashboard.service";
       };
 
       Service = {

@@ -143,6 +143,14 @@
     lib.any (a: !a.assertion && lib.hasInfix "requires a numeric loopback" a.message) config.assertions;
   collisionRefused = config:
     lib.any (a: !a.assertion && lib.hasInfix "must use distinct ports" a.message) config.assertions;
+  socketRefused = config:
+    lib.any (a: !a.assertion && lib.hasInfix "EIDETICA_SOCKET must be an absolute path" a.message) config.assertions;
+  invalidSocketsRefused = variant: settings:
+    lib.all (socket: socketRefused (variant (settings // {environment.EIDETICA_SOCKET = socket;}))) [
+      "relative.sock"
+      "/tmp/query?.sock"
+      "/tmp/fragment#.sock"
+    ];
   pairedExec = host: port: "/bin/eidetica-dashboard --host ${host} --port ${toString port} --socket \${EIDETICA_SOCKET}";
   nixosGui = nixosPaired.systemd.services.eidetica-dashboard;
   hmGui = hmPaired.systemd.user.services.eidetica-dashboard;
@@ -181,6 +189,7 @@ in {
           && lib.elem 8080 nixosEvalEnabled.config.networking.firewall.allowedTCPPorts
           && lib.hasSuffix "/bin/eidetica daemon" nixosHeadless.systemd.services.eidetica.serviceConfig.ExecStart
           && !(nixosHeadless.systemd.services ? eidetica-dashboard)
+          && !(lib.elem "eidetica-dashboard.service" nixosHeadless.systemd.services.eidetica.wants)
           && nixosHeadless.networking.firewall.allowedTCPPorts == []
           && nixosSyncOnly.systemd.services.eidetica.environment.EIDETICA_HTTP_SYNC_BIND == "[::1]:8081"
           && nixosSyncOnly.networking.firewall.allowedTCPPorts == [8081]
@@ -193,7 +202,15 @@ in {
           && nixosGui.requires == ["eidetica.service"]
           && nixosGui.partOf == ["eidetica.service"]
           && lib.elem "eidetica.service" nixosGui.after
+          && lib.elem "network.target" nixosPaired.systemd.services.eidetica.after
+          && lib.elem "eidetica-dashboard.service" nixosPaired.systemd.services.eidetica.wants
           && !(lib.elem "eidetica-dashboard.service" nixosPaired.systemd.services.eidetica.requires)
+          && !(socketRefused nixosPaired)
+          && invalidSocketsRefused nixosVariant {
+            daemon = true;
+            dashboard = true;
+            host = "::1";
+          }
           && nixosPaired.systemd.services.eidetica.environment.EIDETICA_HTTP_SYNC_BIND == "0.0.0.0:8081"
           && nixosPaired.networking.firewall.allowedTCPPorts == [8081]
           && !(loopbackRefused nixosPaired)
@@ -245,6 +262,7 @@ in {
           && hmEnabledResult.httpSyncBind == null
           && lib.hasSuffix "/bin/eidetica daemon" hmHeadless.systemd.user.services.eidetica.Service.ExecStart
           && !(hmHeadless.systemd.user.services ? eidetica-dashboard)
+          && hmHeadless.systemd.user.services.eidetica.Unit.Wants == ["network-online.target"]
           && lib.elem (builtins.toJSON "EIDETICA_SOCKET=%t/eidetica/service.sock") hmHeadless.systemd.user.services.eidetica.Service.Environment
           && lib.hasSuffix "/bin/eidetica daemon" hmPaired.systemd.user.services.eidetica.Service.ExecStart
           && lib.hasSuffix (pairedExec "127.0.0.2" 9000) hmGui.Service.ExecStart
@@ -254,7 +272,17 @@ in {
           && hmGui.Unit.Requires == ["eidetica.service"]
           && hmGui.Unit.After == ["eidetica.service"]
           && hmGui.Unit.PartOf == ["eidetica.service"]
+          && hmPaired.systemd.user.services.eidetica.Unit.Wants == ["network-online.target" "eidetica-dashboard.service"]
           && !(hmPaired.systemd.user.services.eidetica.Unit ? Requires)
+          && !(socketRefused hmPaired)
+          && !(socketRefused (hmVariant {
+            daemon = true;
+            dashboard = true;
+          }))
+          && invalidSocketsRefused hmVariant {
+            daemon = true;
+            dashboard = true;
+          }
           && !(loopbackRefused hmPaired)
           && !(collisionRefused hmPaired)
           && collisionRefused (hmVariant {
@@ -361,6 +389,22 @@ in {
         machine.succeed("test \"$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:5943/api/v0)\" = 404")
         machine.succeed("test -S '/var/lib/eidetica/custom service.sock'")
         machine.succeed("test $(systemctl show -p User --value eidetica-dashboard.service) = eidetica")
+        # A separate daemon start must pull in the dashboard without help from the boot target.
+        machine.succeed("systemctl stop eidetica.service")
+        machine.fail("systemctl is-active eidetica-dashboard.service")
+        machine.succeed("systemctl start eidetica.service")
+        machine.wait_until_succeeds("curl -fsS http://127.0.0.1:5943/health | grep '\"backend\":\"daemon\"'", timeout=30)
+        machine.succeed(
+            "set -eu; umask 077; cookies=$(mktemp); trap 'rm -f \"$cookies\"' EXIT; "
+            "base=http://127.0.0.1:5943; "
+            "page=$(curl -fsS -c \"$cookies\" \"$base/login\"); "
+            r"""generation=$(printf '%s' "$page" | sed -n 's/.*name="generation" value="\([^"]*\)".*/\1/p'); """
+            "test -n \"$generation\"; "
+            "status=$(curl -fsS -o /dev/null -w '%{http_code}' -b \"$cookies\" -c \"$cookies\" -H \"Origin: $base\" "
+            "--data username=admin --data password= --data \"generation=$generation\" \"$base/login\"); "
+            "test \"$status\" = 303; "
+            "curl -fsS -b \"$cookies\" \"$base/dashboard\" | grep -F '<title>Eidetica - Dashboard</title>'"
+        )
         daemon_pid = machine.succeed("systemctl show -p MainPID --value eidetica.service").strip()
         assert int(daemon_pid) > 0
         machine.succeed("systemctl stop eidetica-dashboard.service")
