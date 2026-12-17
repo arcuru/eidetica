@@ -1771,12 +1771,15 @@ mod retirement_tests;
 mod sweep_tests;
 
 #[cfg(test)]
+pub(crate) use tests::connect_peer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
     /// Exercise the real connect/handshake/background-reader path, not a mock FIFO.
-    pub(super) async fn connect_peer() -> (RemoteConnection, UnixStream) {
+    pub(crate) async fn connect_peer() -> (RemoteConnection, UnixStream) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("peer.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
