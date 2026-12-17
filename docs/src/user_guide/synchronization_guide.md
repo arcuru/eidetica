@@ -272,7 +272,9 @@ Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
 
 - `enable_sync()` prepares sync. Registering a transport starts the background engine.
 - Committed entries are queued for each related peer and sent in batches about every 5 seconds.
-  Queued means not acknowledged; the queue is held in memory.
+  Queued means not acknowledged. Each in-memory queue holds up to 128 peer/database groups
+  of 256 entry IDs each. A timer tick serves up to four groups in rotation, with at most 32
+  entries and 128 KiB of canonical entry data per batch. Larger entries require a pull.
 - Periodic sync runs every 300 seconds by default, or at the smallest `interval_seconds`
   among tracked databases (checked once a minute). Each round attempts to pull each `Active` peer's
   related databases. These rounds only receive data. To recover missed pushes or restart gaps

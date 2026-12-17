@@ -251,13 +251,16 @@ async fn device_membership_enrolls_once_and_syncs_two_cold_delegators() -> Resul
         assert_read_refused(sync.sync_tree_with_peer(&peer, db.root_id()).await);
         refused.push(post_revocation);
     }
-    // Flush attempts the queued sends, then the retries, after both targets
-    // have adopted removal. The same route delivered an earlier update.
-    for _ in 0..2 {
-        assert!(owner_laptop.flush_sync().await.is_err());
-        for id in &refused {
-            assert!(!laptop.has_entry(id).await);
-        }
+    // The same route delivered an earlier update. Revocation is terminal,
+    // so the first flush reports the loss and the next has nothing to retry.
+    let failure = owner_laptop.flush_sync().await.unwrap_err();
+    assert!(
+        matches!(&failure, Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(message) if message.contains("discarded entries, 0 entries scheduled for retry"))),
+        "{failure}"
+    );
+    owner_laptop.flush_sync().await?;
+    for id in &refused {
+        assert!(!laptop.has_entry(id).await);
     }
     sync.sync_tree_snapshot_with_peer_as(&peer, notes.root_id(), &authorized_notes, None)
         .await?;

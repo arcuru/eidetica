@@ -33,7 +33,7 @@ impl LocalPeer {
             sync_tree_id: sync.sync_tree_root_id().clone(),
             queue: Arc::clone(&sync.queue),
             peer_state: Arc::clone(&sync.peer_state),
-            retry_queue: Vec::new(),
+            retry_queue: SyncQueue::new(),
             command_rx,
         };
         engine.transport_manager.add(
@@ -528,8 +528,7 @@ async fn verified_sync_periodic_round_advertises_and_transfers_only_verified_sta
 }
 
 #[tokio::test]
-async fn verified_sync_queue_and_retry_reject_nonverified_payloads_at_actual_send() -> Result<()> {
-    use crate::backend::VerificationStatus;
+async fn verified_sync_queue_discards_pending_payload_without_retrying() -> Result<()> {
     let mut sender = LocalPeer::new().await?;
     let mut recipient = LocalPeer::new().await?;
     let tree = sender.shared_tree().await?;
@@ -549,15 +548,114 @@ async fn verified_sync_queue_and_retry_reject_nonverified_payloads_at_actual_sen
         .sync
         .queue
         .enqueue(&peer, pending.id(), tree.root_id().clone());
-    assert_eq!(sender.engine.process_queue().await, 1);
-    assert_eq!(sender.engine.retry_queue.len(), 1);
+    sender.engine.process_queue().await;
+    assert!(sender.engine.retry_queue.is_empty());
     assert!(!recipient.instance.has_entry(&pending.id()).await);
-    engine
-        .update_verification_status(&pending.id(), VerificationStatus::Failed)
-        .await?;
-    assert_eq!(sender.engine.flush_retry_queue().await, 1);
-    assert!(!recipient.instance.has_entry(&pending.id()).await);
+    let error = flush(&mut sender.engine).await.unwrap_err();
+    assert!(error.to_string().contains("1 discarded entries"), "{error}");
+    flush(&mut sender.engine).await?;
     recipient.engine.stop_server(None).await?;
+    Ok(())
+}
+
+async fn flush(engine: &mut BackgroundSync) -> Result<()> {
+    let (response, completion) = oneshot::channel();
+    engine
+        .handle_command(
+            SyncCommand::Flush { response },
+            &mut JoinSet::new(),
+            &mut JoinSet::new(),
+        )
+        .await;
+    completion.await.expect("engine responds to flush")
+}
+
+#[tokio::test]
+async fn bounded_queue_rotates_from_unreachable_to_healthy_peer() -> Result<()> {
+    use crate::sync::queue::MAX_IDS_PER_BATCH;
+
+    let mut sender = LocalPeer::new().await?;
+    let mut dead = LocalPeer::new().await?;
+    let mut healthy = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let root = tree.root_id();
+    dead.engine.start_server(None).await?;
+    healthy.engine.start_server(None).await?;
+    sender.follow(&dead, &[&tree]).await?;
+    sender.follow(&healthy, &[&tree]).await?;
+    dead.engine.stop_server(None).await?;
+    let dead_id = PeerId::new(dead.instance.id());
+    let healthy_id = PeerId::new(healthy.instance.id());
+    let queue = &sender.sync.queue;
+    queue.enqueue(&dead_id, root.clone(), root.clone());
+    // Keep the first group nonempty after its turn, then fill the rest of
+    // this tick with wrong-tree hints. Loading the real root must reject them.
+    for i in 0..MAX_IDS_PER_BATCH {
+        queue.enqueue(&dead_id, ID::from_bytes(i.to_le_bytes()), root.clone());
+    }
+    for i in 1..MAX_BATCHES_PER_TICK {
+        queue.enqueue(&dead_id, root.clone(), ID::from_bytes(i.to_le_bytes()));
+    }
+    let entry = sender.instance.require_local_engine()?.get(root).await?;
+    sender
+        .engine
+        .handle_command(
+            SyncCommand::SendEntries {
+                peer: healthy_id.clone(),
+                entries: vec![entry],
+            },
+            &mut JoinSet::new(),
+            &mut JoinSet::new(),
+        )
+        .await;
+
+    sender.engine.process_queue().await;
+    assert!(
+        !healthy.instance.has_entry(root).await,
+        "tick budget exceeded"
+    );
+    assert_eq!(queue.group_count(), 2);
+    assert_eq!(queue.front_batch(None).unwrap().peer, healthy_id);
+    assert_eq!(sender.engine.retry_queue.group_count(), 1);
+
+    sender.engine.process_queue().await;
+    assert!(healthy.instance.has_entry(root).await);
+    assert!(queue.is_empty());
+    assert_eq!(sender.engine.retry_queue.group_count(), 1);
+    healthy.engine.stop_server(None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_reports_final_network_failure_even_after_retry_was_discarded() -> Result<()> {
+    let mut sender = LocalPeer::new().await?;
+    let mut dead = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    dead.engine.start_server(None).await?;
+    sender.follow(&dead, &[&tree]).await?;
+    dead.engine.stop_server(None).await?;
+    let peer = PeerId::new(dead.instance.id());
+    let root = tree.root_id();
+
+    for on_tick in [false, true] {
+        assert!(sender.engine.retry_queue.push(
+            &peer,
+            root,
+            PendingId {
+                id: root.clone(),
+                attempts: MAX_SEND_ATTEMPTS - 1,
+                ready_at_ms: if on_tick { 0 } else { u64::MAX },
+            },
+        ));
+        if on_tick {
+            sender.engine.process_retry_queue().await;
+            assert!(sender.engine.retry_queue.is_empty());
+        }
+        let error = flush(&mut sender.engine).await.unwrap_err();
+        assert!(error.to_string().contains("1 discarded entries"), "{error}");
+        assert!(sender.engine.retry_queue.is_empty());
+        flush(&mut sender.engine).await?;
+    }
     Ok(())
 }
 

@@ -4,7 +4,7 @@
 //! in a single background thread, removing circular dependency issues and providing
 //! automatic retry, periodic sync, and reconnection handling.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use tokio::{
     sync::{mpsc, oneshot},
@@ -22,13 +22,14 @@ use super::{
     peer_state::PeerStates,
     peer_types::{Address, PeerId, PeerStatus},
     protocol::{SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
-    queue::SyncQueue,
+    queue::{Group, PendingId, SyncQueue},
     transport_manager::TransportManager,
     transports::SyncTransport,
 };
 use crate::{
     Database, Error, Instance, Result, WeakInstance,
     auth::crypto::PublicKey,
+    backend::BackendError,
     entry::{Entry, ID},
     store::DocStore,
 };
@@ -167,15 +168,10 @@ struct SelectedRoute {
     channel: Option<outbound::RecipientConnection>,
 }
 
-/// Entry in the retry queue for failed sends
-#[derive(Debug, Clone)]
-struct RetryEntry {
-    peer: PeerId,
-    entries: Vec<Entry>,
-    attempts: u32,
-    /// Timestamp of last attempt in milliseconds since Unix epoch
-    last_attempt_ms: u64,
-}
+const MAX_BATCHES_PER_TICK: usize = 4;
+const MAX_SEND_ATTEMPTS: u32 = 10;
+// Leave room for JSON expansion under Iroh's 1 MiB request limit.
+const MAX_BATCH_BYTES: usize = 128 * 1024;
 
 /// Background sync engine that owns all sync state and handles operations
 pub struct BackgroundSync {
@@ -193,7 +189,7 @@ pub struct BackgroundSync {
     peer_state: Arc<PeerStates>,
 
     // Retry queue for failed sends
-    retry_queue: Vec<RetryEntry>,
+    retry_queue: SyncQueue,
 
     // Communication
     command_rx: mpsc::Receiver<SyncCommand>,
@@ -225,7 +221,7 @@ impl BackgroundSync {
             sync_tree_id,
             queue,
             peer_state,
-            retry_queue: Vec::new(),
+            retry_queue: SyncQueue::new(),
             command_rx: rx,
         };
 
@@ -423,9 +419,16 @@ impl BackgroundSync {
     ) {
         match command {
             SyncCommand::SendEntries { peer, entries } => {
-                if let Err(e) = self.send_to_peer(&peer, entries.clone()).await {
-                    let now_ms = self.instance().map(|i| i.clock().now_millis()).unwrap_or(0);
-                    self.add_to_retry_queue(peer, entries, e, now_ms);
+                // The frontend command still carries Entries; do not retain them in
+                // either queue or trust them as the source of the outgoing payload.
+                for entry in entries {
+                    if entry.bounded_canonical_len(MAX_BATCH_BYTES).is_none() {
+                        self.queue.record_discarded(1);
+                        continue;
+                    }
+                    let id = entry.id();
+                    self.queue
+                        .enqueue(&peer, id.clone(), entry.root().unwrap_or(id));
                 }
             }
 
@@ -589,20 +592,7 @@ impl BackgroundSync {
             }
 
             SyncCommand::Flush { response } => {
-                // Process retry queue first (old failures), then main queue (new entries)
-                // This avoids double-trying entries that fail in process_queue
-                let retry_failures = self.flush_retry_queue().await;
-                let queue_failures = self.process_queue().await;
-
-                // Report error if any failures occurred
-                let result = match (retry_failures, queue_failures) {
-                    (0, 0) => Ok(()),
-                    (r, q) => Err(SyncError::Network(format!(
-                        "Flush had failures: {r} from retry queue, {q} from new entries"
-                    ))
-                    .into()),
-                };
-                let _ = response.send(result);
+                let _ = response.send(self.flush_queues().await);
             }
 
             SyncCommand::Shutdown => unreachable!("handled by the command loop"),
@@ -647,22 +637,7 @@ impl BackgroundSync {
         })
     }
 
-    /// Send specific entries to a peer without duplicate filtering.
-    ///
-    /// This method performs direct entry transmission and is used by:
-    /// - `SendEntries` commands from the frontend (caller handles filtering)
-    /// - `sync_tree_with_peer()` after smart duplicate prevention analysis
-    ///
-    /// # Design Note
-    ///
-    /// This method does NOT perform duplicate prevention - that responsibility
-    /// lies with the caller. The background sync's smart duplicate prevention
-    /// happens in `sync_tree_with_peer()` via tip comparison, while direct
-    /// `SendEntries` commands trust the caller to send appropriate entries.
-    ///
-    /// # Error Handling
-    ///
-    /// Failed sends are automatically added to the retry queue with exponential backoff.
+    /// Attempt one batch. The queue owns deduplication and retry policy.
     #[tracing::instrument(skip_all, fields(peer = %peer, entry_count = entries.len()))]
     async fn send_to_peer(&self, peer: &PeerId, entries: Vec<Entry>) -> Result<()> {
         let mut operation = SyncOperation::new("send_entries");
@@ -718,137 +693,163 @@ impl BackgroundSync {
         result
     }
 
-    /// Add failed send to retry queue
-    fn add_to_retry_queue(&mut self, peer: PeerId, entries: Vec<Entry>, error: Error, now_ms: u64) {
-        // Log send failure and add to retry queue
-        tracing::warn!("Failed to send to {peer}: {error}. Adding to retry queue.");
-        self.retry_queue.push(RetryEntry {
-            peer,
-            entries,
-            attempts: 1,
-            last_attempt_ms: now_ms,
-        });
+    async fn process_queue(&self) {
+        self.process_queue_round(&self.queue, None, MAX_BATCHES_PER_TICK)
+            .await;
     }
 
-    /// Process entries from the sync queue, batching by peer and database.
-    ///
-    /// Drains the queue and sends entries to each peer. Failed sends
-    /// are added to the retry queue with exponential backoff.
-    /// Returns the number of failed batches.
-    async fn process_queue(&mut self) -> usize {
-        let batches = self.queue.drain();
-        if batches.is_empty() {
-            return 0;
-        }
+    async fn process_retry_queue(&self) {
+        let now_ms = self
+            .instance()
+            .map(|i| i.clock().now_millis())
+            .unwrap_or(u64::MAX);
+        self.process_queue_round(&self.retry_queue, Some(now_ms), MAX_BATCHES_PER_TICK)
+            .await;
+    }
 
-        let instance = match self.instance() {
-            Ok(i) => i,
-            Err(e) => {
-                tracing::warn!("Failed to get instance for queue processing: {e}");
-                return batches.len(); // All batches failed
+    /// Give each group at most one turn, skipping groups still in backoff
+    /// without using up a batch slot. Returns the number of IDs kept for retry;
+    /// discarded IDs are accounted for separately, even across ticks.
+    async fn process_queue_round(
+        &self,
+        source: &SyncQueue,
+        now_ms: Option<u64>,
+        max_batches: usize,
+    ) -> usize {
+        let mut batches = 0;
+        let mut retrying = 0;
+        for _ in 0..source.group_count() {
+            if batches == max_batches {
+                break;
+            }
+            let Some(batch) = source.front_batch(now_ms) else {
+                break;
+            };
+            if batch.ids.is_empty() {
+                source.advance(&[]);
+                continue;
+            }
+            batches += 1;
+            retrying += self.process_queue_batch(source, batch).await;
+        }
+        retrying
+    }
+
+    async fn process_queue_batch(&self, source: &SyncQueue, batch: Group) -> usize {
+        let Group { peer, tree, ids } = batch;
+        let backend = match self.instance().and_then(|i| i.require_local_engine()) {
+            Ok(backend) => backend,
+            Err(error) => {
+                tracing::warn!(%peer, %tree, %error, "Cannot load sync batch");
+                source.record_discarded(ids.len());
+                source.advance(&ids);
+                return 0;
             }
         };
-
-        let mut failures = 0;
-        for (peer, entry_ids) in batches {
-            // Fetch entries from backend
-            let mut by_tree: BTreeMap<ID, Vec<Entry>> = BTreeMap::new();
-            for (entry_id, _tree_id) in &entry_ids {
-                match instance.backend().get(entry_id).await {
-                    Ok(entry) => by_tree
-                        .entry(entry.root().unwrap_or_else(|| entry.id()))
-                        .or_default()
-                        .push(entry),
-                    Err(e) => {
-                        tracing::warn!("Failed to fetch entry {entry_id} for peer {peer}: {e}");
+        let mut entries = Vec::new();
+        let mut sending = Vec::new();
+        let mut remaining = MAX_BATCH_BYTES;
+        let mut consumed = 0;
+        for pending in &ids {
+            let id = &pending.id;
+            // A duplicate new offer must not bypass a pending retry's backoff.
+            if pending.attempts == 0 && self.retry_queue.contains(&peer, &tree, id) {
+                consumed += 1;
+                continue;
+            }
+            let loaded = backend
+                .get_bounded(id, remaining)
+                .await
+                .and_then(|(entry, _)| {
+                    let size = entry.bounded_canonical_len(remaining).ok_or(
+                        BackendError::EntryTooLarge {
+                            max_bytes: remaining,
+                        },
+                    )?;
+                    if entry.id_ref() != id || entry.root().unwrap_or_else(|| id.clone()) != tree {
+                        return Err(SyncError::InvalidEntry(format!(
+                            "queued entry {id} does not match its ID or database {tree}"
+                        ))
+                        .into());
                     }
+                    Ok((entry, size))
+                });
+            match loaded {
+                Ok((entry, size)) => {
+                    entries.push(entry);
+                    sending.push(pending);
+                    remaining -= size;
+                }
+                Err(Error::Backend(error))
+                    if !entries.is_empty()
+                        && matches!(*error, BackendError::EntryTooLarge { .. }) =>
+                {
+                    // Leave this ID at the head of its group for a fresh budget.
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%peer, %tree, %id, %error, "Discarding queued sync entry");
+                    source.record_discarded(1);
                 }
             }
-
-            // A refused private tree must not hold up a public tree queued
-            // for the same peer. Derive the root from the entry, not the queue hint.
-            for entries in by_tree.into_values() {
-                if let Err(e) = self.send_to_peer(&peer, entries.clone()).await {
-                    let now_ms = instance.clock().now_millis();
-                    self.add_to_retry_queue(peer.clone(), entries, e, now_ms);
-                    failures += 1;
-                }
-            }
+            consumed += 1;
         }
-        failures
-    }
 
-    /// Process retry queue with exponential backoff
-    async fn process_retry_queue(&mut self) {
+        let result = if entries.is_empty() {
+            Ok(())
+        } else {
+            self.send_to_peer(&peer, entries).await
+        };
+        source.advance(&ids[..consumed]);
+        let Err(error) = result else {
+            return 0;
+        };
+        tracing::warn!(%peer, %tree, %error, "Queued sync send failed");
         let now_ms = self.instance().map(|i| i.clock().now_millis()).unwrap_or(0);
-        let mut still_failed = Vec::new();
-
-        // Take the retry queue to avoid borrowing issues
-        let retry_queue = std::mem::take(&mut self.retry_queue);
-
-        // Process entries that are ready for retry
-        for mut entry in retry_queue {
-            // Backoff in milliseconds: 2^attempts * 1000ms, max 64 seconds
-            let backoff_ms = 2u64.pow(entry.attempts.min(6)) * 1000;
-            let elapsed_ms = now_ms.saturating_sub(entry.last_attempt_ms);
-
-            if elapsed_ms >= backoff_ms {
-                // Try sending again
-                if let Err(_e) = self.send_to_peer(&entry.peer, entry.entries.clone()).await {
-                    entry.attempts += 1;
-                    entry.last_attempt_ms = now_ms;
-
-                    if entry.attempts < 10 {
-                        // Max 10 attempts
-                        still_failed.push(entry);
-                    } else {
-                        // Max retries exceeded - give up on this batch
-                        tracing::error!("Giving up on sending to {} after 10 attempts", entry.peer);
-                    }
-                } else {
-                    // Successfully retried after failure
+        let mut retrying = 0;
+        for pending in sending {
+            let attempts = pending.attempts + 1;
+            if error.is_network_error() && attempts < MAX_SEND_ATTEMPTS {
+                let backoff_ms = 2u64.pow(attempts.min(6)) * 1000;
+                if self.retry_queue.push(
+                    &peer,
+                    &tree,
+                    PendingId {
+                        id: pending.id.clone(),
+                        attempts,
+                        ready_at_ms: now_ms.saturating_add(backoff_ms),
+                    },
+                ) {
+                    retrying += 1;
                 }
             } else {
-                // Not ready for retry yet
-                still_failed.push(entry);
+                source.record_discarded(1);
             }
         }
-
-        self.retry_queue = still_failed;
+        retrying
     }
 
-    /// Flush retry queue immediately, ignoring backoff timers.
-    /// Returns the number of entries that still failed after retry.
-    async fn flush_retry_queue(&mut self) -> usize {
-        let mut still_failed = Vec::new();
-        let now_ms = self.instance().map(|i| i.clock().now_millis()).unwrap_or(0);
-
-        // Take the retry queue to process
-        let retry_queue = std::mem::take(&mut self.retry_queue);
-
-        // Try sending each entry immediately (ignore backoff)
-        for mut retry_entry in retry_queue {
-            if let Err(_e) = self
-                .send_to_peer(&retry_entry.peer, retry_entry.entries.clone())
-                .await
-            {
-                retry_entry.attempts += 1;
-                retry_entry.last_attempt_ms = now_ms;
-
-                if retry_entry.attempts < 10 {
-                    still_failed.push(retry_entry);
-                } else {
-                    tracing::error!(
-                        "Giving up on sending to {} after 10 attempts",
-                        retry_entry.peer
-                    );
-                }
+    async fn flush_queues(&self) -> Result<()> {
+        // Snapshot both queues once. Try old failures first (ignoring backoff),
+        // and never reattempt work rescheduled by this flush.
+        let queued = self.queue.snapshot();
+        let retries = self.retry_queue.snapshot();
+        let mut retrying = 0usize;
+        let mut discarded = 0usize;
+        for source in [&retries, &queued] {
+            while source.group_count() != 0 {
+                retrying += self.process_queue_round(source, None, usize::MAX).await;
             }
+            discarded = discarded.saturating_add(source.take_discarded());
         }
-
-        let failed_count = still_failed.len();
-        self.retry_queue = still_failed;
-        failed_count
+        discarded = discarded.saturating_add(self.retry_queue.take_discarded());
+        if discarded == 0 && retrying == 0 {
+            Ok(())
+        } else {
+            Err(SyncError::Network(format!(
+                "Flush incomplete: {discarded} discarded entries, {retrying} entries scheduled for retry"
+            )).into())
+        }
     }
 
     /// Perform periodic sync with all active peers

@@ -1,124 +1,195 @@
-//! Sync queue for batching entries before sending to peers.
-//!
-//! The `SyncQueue` provides a thread-safe queue for entry IDs that need to be
-//! synchronized to peers. Entries are stored by peer ID and can be drained
-//! in batches for efficient sending.
-//!
-//! This is an in-memory queue - entries are lost on restart. The DAG comparison
-//! mechanism handles re-synchronization after restart.
+//! Bounded in-memory queues for outgoing sync. Recipients can recover
+//! dropped work or restart gaps by pulling from an eligible serving peer.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::{collections::VecDeque, sync::Mutex};
 
 use super::peer_types::PeerId;
 use crate::entry::ID;
 
-/// Thread-safe queue for entries pending synchronization.
-///
-/// Entries are grouped by peer ID and can be drained in batches.
-/// The background sync thread wakes on a timer to process the queue.
-#[derive(Debug)]
-pub struct SyncQueue {
-    /// Per-peer queues of (entry_id, tree_id) pairs
-    queues: Mutex<HashMap<PeerId, Vec<(ID, ID)>>>,
+pub(super) const MAX_GROUPS: usize = 128;
+pub(super) const MAX_IDS_PER_GROUP: usize = 256;
+pub(super) const MAX_IDS_PER_BATCH: usize = 32;
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingId {
+    pub(super) id: ID,
+    pub(super) attempts: u32,
+    pub(super) ready_at_ms: u64,
 }
 
-impl Default for SyncQueue {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Debug)]
+pub(super) struct Group {
+    pub(super) peer: PeerId,
+    pub(super) tree: ID,
+    pub(super) ids: Vec<PendingId>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    groups: VecDeque<Group>,
+    discarded: usize,
+}
+
+/// FIFO of peer/tree groups, with FIFO ordering and deduplication within a group.
+/// Producers only append; the background engine is the sole consumer.
+#[derive(Debug, Default)]
+pub struct SyncQueue {
+    state: Mutex<State>,
 }
 
 impl SyncQueue {
-    /// Create a new empty sync queue.
     pub fn new() -> Self {
-        Self {
-            queues: Mutex::new(HashMap::new()),
+        Self::default()
+    }
+
+    pub fn enqueue(&self, peer: &PeerId, id: ID, tree: ID) {
+        self.push(
+            peer,
+            &tree,
+            PendingId {
+                id,
+                attempts: 0,
+                ready_at_ms: 0,
+            },
+        );
+    }
+
+    /// Returns false on overflow, which is also recorded for the next flush.
+    pub(super) fn push(&self, peer: &PeerId, tree: &ID, pending: PendingId) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if let Some(group) = state
+            .groups
+            .iter_mut()
+            .find(|group| &group.peer == peer && &group.tree == tree)
+        {
+            if group.ids.iter().any(|queued| queued.id == pending.id) {
+                return true;
+            }
+            if group.ids.len() < MAX_IDS_PER_GROUP {
+                group.ids.push(pending);
+                return true;
+            }
+        } else if state.groups.len() < MAX_GROUPS {
+            state.groups.push_back(Group {
+                peer: peer.clone(),
+                tree: tree.clone(),
+                ids: vec![pending],
+            });
+            return true;
+        }
+        state.discarded = state.discarded.saturating_add(1);
+        false
+    }
+
+    pub(super) fn contains(&self, peer: &PeerId, tree: &ID, id: &ID) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .groups
+            .iter()
+            .find(|group| &group.peer == peer && &group.tree == tree)
+            .is_some_and(|group| group.ids.iter().any(|pending| &pending.id == id))
+    }
+
+    pub(super) fn group_count(&self) -> usize {
+        self.state.lock().unwrap().groups.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn drain(&self) -> std::collections::HashMap<PeerId, Vec<(ID, ID)>> {
+        let mut result = std::collections::HashMap::new();
+        for group in self.snapshot().state.into_inner().unwrap().groups {
+            result
+                .entry(group.peer)
+                .or_insert_with(Vec::new)
+                .extend(group.ids.into_iter().map(|id| (id.id, group.tree.clone())));
+        }
+        result
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.group_count() == 0
+    }
+
+    /// Copy only the next candidates. Leave them in the queue during I/O so
+    /// concurrent producers cannot take their slots or enqueue duplicates.
+    pub(super) fn front_batch(&self, now_ms: Option<u64>) -> Option<Group> {
+        let state = self.state.lock().unwrap();
+        let group = state.groups.front()?;
+        Some(Group {
+            peer: group.peer.clone(),
+            tree: group.tree.clone(),
+            ids: group
+                .ids
+                .iter()
+                .filter(|pending| now_ms.is_none_or(|now| now >= pending.ready_at_ms))
+                .take(MAX_IDS_PER_BATCH)
+                .cloned()
+                .collect(),
+        })
+    }
+
+    /// Retire the consumed candidates and rotate any remainder behind other groups.
+    pub(super) fn advance(&self, consumed: &[PendingId]) {
+        let mut state = self.state.lock().unwrap();
+        let mut group = state.groups.pop_front().expect("a batch was selected");
+        group
+            .ids
+            .retain(|queued| !consumed.iter().any(|done| done.id == queued.id));
+        if !group.ids.is_empty() {
+            state.groups.push_back(group);
         }
     }
 
-    /// Add an entry to the queue for a specific peer.
-    pub fn enqueue(&self, peer: &PeerId, entry_id: ID, tree_id: ID) {
-        let mut queues = self.queues.lock().unwrap();
-        queues
-            .entry(peer.clone())
-            .or_default()
-            .push((entry_id, tree_id));
+    pub(super) fn record_discarded(&self, n: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.discarded = state.discarded.saturating_add(n);
     }
 
-    /// Take all queued entries, grouped by peer.
-    ///
-    /// Returns a map of peer ID to list of (entry_id, tree_id) pairs.
-    /// The queue is emptied after this call.
-    pub fn drain(&self) -> HashMap<PeerId, Vec<(ID, ID)>> {
-        let mut queues = self.queues.lock().unwrap();
-        std::mem::take(&mut *queues)
+    pub(super) fn take_discarded(&self) -> usize {
+        std::mem::take(&mut self.state.lock().unwrap().discarded)
     }
 
-    /// Check if the queue is empty.
-    pub fn is_empty(&self) -> bool {
-        self.queues.lock().unwrap().is_empty()
-    }
-
-    /// Get the total number of entries across all peers.
-    pub fn len(&self) -> usize {
-        self.queues
-            .lock()
-            .unwrap()
-            .values()
-            .map(|v: &Vec<(ID, ID)>| v.len())
-            .sum()
-    }
-
-    /// Get the number of peers with pending entries.
-    pub fn peer_count(&self) -> usize {
-        self.queues.lock().unwrap().len()
+    /// Atomically capture pending work and losses for an explicit flush. Writes
+    /// arriving during the flush are left for the next tick or flush.
+    pub(super) fn snapshot(&self) -> Self {
+        Self {
+            state: Mutex::new(std::mem::take(&mut *self.state.lock().unwrap())),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::auth::crypto::PublicKey;
 
-    use super::*;
-
     #[test]
-    fn test_enqueue_and_drain() {
+    fn queue_bounds_groups_and_ids_without_charging_duplicates() {
         let queue = SyncQueue::new();
-
-        let peer1 = PeerId::new(PublicKey::random());
-        let peer2 = PeerId::new(PublicKey::random());
-        let entry1 = ID::from_bytes("entry1");
-        let entry2 = ID::from_bytes("entry2");
-        let tree = ID::from_bytes("tree1");
-
-        queue.enqueue(&peer1, entry1.clone(), tree.clone());
-        queue.enqueue(&peer1, entry2.clone(), tree.clone());
-        queue.enqueue(&peer2, entry1.clone(), tree.clone());
-
-        assert_eq!(queue.len(), 3);
-        assert_eq!(queue.peer_count(), 2);
-        assert!(!queue.is_empty());
-
-        let batches = queue.drain();
-
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches.get(&peer1).unwrap().len(), 2);
-        assert_eq!(batches.get(&peer2).unwrap().len(), 1);
-
+        let peer = PeerId::new(PublicKey::random());
+        let tree = ID::from_bytes("first tree");
+        for i in 0..MAX_IDS_PER_GROUP {
+            queue.enqueue(&peer, ID::from_bytes(i.to_le_bytes()), tree.clone());
+        }
+        queue.enqueue(&peer, ID::from_bytes(0usize.to_le_bytes()), tree.clone());
+        queue.enqueue(&peer, ID::from_bytes("overflowing ID"), tree);
+        for i in 1..=MAX_GROUPS {
+            queue.enqueue(
+                &peer,
+                ID::from_bytes("entry"),
+                ID::from_bytes(i.to_le_bytes()),
+            );
+        }
+        assert_eq!(queue.group_count(), MAX_GROUPS);
+        let snapshot = queue.snapshot();
+        assert_eq!(snapshot.take_discarded(), 2);
+        assert_eq!(
+            snapshot.front_batch(None).unwrap().ids.len(),
+            MAX_IDS_PER_BATCH
+        );
         assert!(queue.is_empty());
-        assert_eq!(queue.len(), 0);
-    }
-
-    #[test]
-    fn test_empty_queue() {
-        let queue = SyncQueue::new();
-
-        assert!(queue.is_empty());
-        assert_eq!(queue.len(), 0);
-        assert_eq!(queue.peer_count(), 0);
-
-        let batches = queue.drain();
-        assert!(batches.is_empty());
+        assert_eq!(queue.take_discarded(), 0);
     }
 }
