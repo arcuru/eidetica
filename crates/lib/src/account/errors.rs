@@ -134,6 +134,11 @@ pub enum AccountError {
     LoginRotationMismatch,
 
     #[error(
+        "Account Auth conflicts with the pending rotation; reconcile the direct grants before retrying (see account maintenance in the CLI guide)"
+    )]
+    LoginRotationAuthConflict,
+
+    #[error(
         "Rotation requires an unshared, non-device login key with direct Account Admin and no instance-admin grant"
     )]
     LoginRotationUnsupported,

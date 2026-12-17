@@ -188,6 +188,8 @@ pub(crate) struct InstanceInternal {
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
     // Set under the _users tree lock before exposing the instance to a service or sync.
     login_rotation_exposed: AtomicBool,
+    // Outermost lock: never hold system tree locks across Account creation.
+    rotation_admission: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -745,6 +747,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             login_rotation_exposed: AtomicBool::new(false),
+            rotation_admission: Default::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -942,6 +945,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             login_rotation_exposed: AtomicBool::new(false),
+            rotation_admission: Default::default(),
         });
         Ok(Self { inner })
     }
@@ -999,6 +1003,7 @@ impl Instance {
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
                 login_rotation_exposed: AtomicBool::new(false),
+                rotation_admission: Default::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1033,6 +1038,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             login_rotation_exposed: AtomicBool::new(false),
+            rotation_admission: Default::default(),
         });
 
         let instance = Self { inner };
@@ -1347,6 +1353,19 @@ impl Instance {
         expected_new: &PublicKey,
     ) -> Result<()> {
         crate::account::rotation::finish(self, username, password, expected_old, expected_new).await
+    }
+
+    pub(crate) async fn rotation_admission(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.rotation_admission.lock().await
+    }
+
+    pub(crate) async fn admit_account_creation(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.rotation_admission().await;
+        // Connected creation runs against a service that already excludes rotation.
+        if self.backend().local_engine().is_some() {
+            crate::account::rotation::require_idle(self).await?;
+        }
+        Ok(guard)
     }
 
     pub(crate) fn require_offline_login_rotation(&self) -> Result<()> {

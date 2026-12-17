@@ -237,10 +237,33 @@ the daemon, enabling sync, registering logins, changing instance-admin roles,
 or downgrading to a release that does not understand the rotation record. Keep
 independent changes to the Account's Auth paused until completion; a conflicting
 grant causes rotation to stop rather than overwrite it. Grant instance admin
-again separately if needed.
+again separately if needed. If service or sync startup failed or was cancelled,
+drop all handles and reopen the installation offline before attempting rotation.
+
+**Reconciling an Auth conflict.** A conflict is not a transient write failure.
+Keep the installation offline and preserve the receipt and both public IDs.
+Use `inventory` to identify the current login anchor. With an independently
+trusted Account admin, inspect the verified Account settings and compare the
+direct grants with the original name and Admin priority at staging. Investigate
+any unexpected revocation before authorizing a correction. Use an embedded
+Account database transaction (`get_settings().set_auth_key` and `commit`),
+not an instance-admin grant, to correct only the approved discrepancy:
+
+- **Old anchor:** the old grant must still be active and unchanged. The new
+  grant may be absent or an exact active copy of the old grant.
+- **New anchor:** the new grant must be an exact active copy. The old record
+  must retain the original name and priority; leave it revoked if already
+  revoked. Do not reactivate it to finish rotation.
+
+Verify the corrected settings and rerun `finish-key-rotation` with the same
+pair. If the anchor is neither key, the original role cannot be established,
+or no trusted signer can authorize the correction, stop and seek recovery
+from the Account owner. Never delete the receipt or force a grant to bypass
+an intentional revocation.
 
 Rotation keeps the login ID, Account root and tracked database mappings. The
-old key stays in the local bundle for existing mappings; rotation does not
+old key stays in the local bundle for existing mappings. Each rotation adds
+one retained private key and its metadata, even for an unmapped key. Rotation does not
 revoke independent database or Identity access, public access, historical
 signatures or copies of private keys. Use separate Auth maintenance on those
 targets if the old key is no longer trusted.

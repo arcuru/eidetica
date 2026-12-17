@@ -178,6 +178,7 @@ pub async fn create_account(
     password: &str,
 ) -> Result<(String, AccountInfo, crate::auth::crypto::PrivateKey)> {
     let username = username.as_ref();
+    let _admission = instance.admit_account_creation().await?;
     // Names are unique within this installation. The native insertion below
     // is atomic; no credential row is ever written into _users or AccountDB.
     if super::local_logins::list(users_db)

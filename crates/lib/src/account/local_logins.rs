@@ -119,6 +119,10 @@ pub(crate) async fn change_password(
     replacement: &str,
 ) -> Result<()> {
     let backend = instance.require_local_engine()?;
+    let _users = instance
+        .tree_lock(instance.users_db_id())
+        .lock_owned()
+        .await;
     let name = format!("{PREFIX}{username}");
     let before = backend.local_account_record(&name).await?.ok_or_else(|| {
         AccountError::AccountNotFound {
@@ -189,8 +193,20 @@ pub(crate) async fn list(users_db: &Database) -> Result<Vec<String>> {
 
 /// Internal daemon enumeration includes disabled logins without unlocking keys.
 pub(crate) async fn records(instance: &Instance) -> Result<Vec<(String, AccountInfo)>> {
-    let backend = instance.require_local_engine()?;
     let mut records = Vec::new();
+    visit_records(instance, |record| {
+        records.push((record.login_id, record.info));
+        Ok(())
+    })
+    .await?;
+    Ok(records)
+}
+
+pub(super) async fn visit_records(
+    instance: &Instance,
+    mut visit: impl FnMut(LoginRecord) -> Result<()>,
+) -> Result<()> {
+    let backend = instance.require_local_engine()?;
     for name in backend.local_account_names().await? {
         if let Some(username) = name.strip_prefix(PREFIX) {
             let bytes = backend
@@ -202,8 +218,8 @@ pub(crate) async fn records(instance: &Instance) -> Result<Vec<(String, AccountI
             if record.info.username != username || record.login_id.is_empty() {
                 return Err(AccountError::InvalidLocalState.into());
             }
-            records.push((record.login_id, record.info));
+            visit(record)?;
         }
     }
-    Ok(records)
+    Ok(())
 }

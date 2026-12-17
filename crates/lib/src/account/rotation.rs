@@ -66,15 +66,24 @@ async fn journal(instance: &Instance) -> Result<(Option<Vec<u8>>, Option<Rotatio
     Ok((bytes, rotation))
 }
 
-/// Call under the _users lock, so starting a service, registering an alias,
-/// or granting instance Admin cannot pass the check as a rotation starts.
+/// Call under a system tree lock or the outer creation admission lock so
+/// a rotation cannot start between this check and the protected operation.
 pub(crate) async fn require_idle(instance: &Instance) -> Result<()> {
-    if let (_, Some(rotation)) = journal(instance).await?
-        && !rotation.complete
-    {
-        return Err(rotation.pending().into());
+    match journal(instance).await {
+        Ok((_, Some(rotation))) if !rotation.complete => Err(rotation.pending().into()),
+        Ok(_) => Ok(()),
+        // Metadata-only engines cannot stage a rotation. Never hide a failed
+        // read or malformed receipt on an engine that implements this store.
+        Err(crate::Error::Backend(error))
+            if matches!(
+                *error,
+                crate::backend::BackendError::LocalAccountStorageUnsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 async fn offline_guards(instance: &Instance) -> Result<(OwnedMutexGuard<()>, OwnedMutexGuard<()>)> {
@@ -160,14 +169,16 @@ async fn check_scope(
     {
         return Err(AccountError::LoginRotationUnsupported.into());
     }
-    for (id, info) in local_logins::records(instance).await? {
-        if id != login.login_id || info.username != login.info.username {
-            let key = &info.credentials.root_key_id;
-            if id == login.login_id || key == old || key == new {
-                return Err(AccountError::LoginRotationUnsupported.into());
-            }
+    local_logins::visit_records(instance, |record| {
+        let key = &record.info.credentials.root_key_id;
+        if (record.login_id != login.login_id || record.info.username != login.info.username)
+            && (record.login_id == login.login_id || key == old || key == new)
+        {
+            return Err(AccountError::LoginRotationUnsupported.into());
         }
-    }
+        Ok(())
+    })
+    .await?;
     for root in system {
         let database = Database::open(instance, root).await?;
         let auth = database
@@ -214,6 +225,7 @@ pub(crate) async fn stage(
     password: &str,
     old: &PublicKey,
 ) -> Result<PublicKey> {
+    let _admission = instance.rotation_admission().await;
     let _guards = offline_guards(instance).await?;
     let login = Login::read(instance, username, password).await?;
     let (journal_before, previous) = journal(instance).await?;
@@ -300,8 +312,10 @@ pub(crate) async fn finish(
     new: &PublicKey,
 ) -> Result<()> {
     let _guards = offline_guards(instance).await?;
-    for _ in 0..4 {
-        if advance(instance, username, password, old, new).await? {
+    // Registration, password changes and system grants cannot change scope
+    // under these guards. Recheck Account Auth at every durable boundary.
+    for step in 0..4 {
+        if advance(instance, username, password, old, new, step == 0).await? {
             return Ok(());
         }
     }
@@ -317,6 +331,7 @@ async fn advance(
     password: &str,
     old: &PublicKey,
     new: &PublicKey,
+    first_step: bool,
 ) -> Result<bool> {
     let mut login = Login::read(instance, username, password).await?;
     let (journal_before, rotation) = journal(instance).await?;
@@ -331,7 +346,9 @@ async fn advance(
     if rotation.complete {
         return Ok(true);
     }
-    check_scope(instance, &login.record, old, new).await?;
+    if first_step {
+        check_scope(instance, &login.record, old, new).await?;
+    }
     let backend = instance.require_local_engine()?;
     let guard = instance.tree_lock(&rotation.account_id).lock_owned().await;
     let database = Database::open(instance, &rotation.account_id).await?;
@@ -348,9 +365,9 @@ async fn advance(
     };
     let old_grant = direct(&auth, old)?
         .filter(same_grant)
-        .ok_or(AccountError::LoginRotationMismatch)?;
+        .ok_or(AccountError::LoginRotationAuthConflict)?;
     if !switched && !old_grant.is_active() {
-        return Err(AccountError::LoginRotationMismatch.into());
+        return Err(AccountError::LoginRotationAuthConflict.into());
     }
     match direct(&auth, new)? {
         None if !switched => {
@@ -359,7 +376,7 @@ async fn advance(
             return Ok(false);
         }
         Some(grant) if grant.is_active() && same_grant(&grant) => (),
-        _ => return Err(AccountError::LoginRotationMismatch.into()),
+        _ => return Err(AccountError::LoginRotationAuthConflict.into()),
     }
     // The exact direct identity's current grant was checked at the verified
     // frontier while holding the tree lock. Prove the replacement is in the
@@ -452,7 +469,14 @@ mod tests {
         let new = instance
             .stage_login_key_rotation("app", "first", &old)
             .await?;
-        drop((instance, admin, app, target));
+        let backend = instance.require_local_engine()?;
+        let roots = backend.all_roots().await?;
+        assert!(
+            matches!(admin.admin().await?.create_account(NewAccount::passwordless("blocked")).await,
+            Err(crate::Error::Account(e)) if matches!(*e, AccountError::LoginRotationPending { .. }))
+        );
+        assert_eq!(backend.all_roots().await?.len(), roots.len());
+        drop((backend, instance, admin, app, target));
 
         let mut password = "first";
         for (step, expected_anchor) in [&old, &old, &new, &new].into_iter().enumerate() {
@@ -507,6 +531,26 @@ mod tests {
             );
             assert_eq!(auth.get_key_by_pubkey(&old)?.is_active(), step < 3);
             if step == 1 {
+                // A conflicting direct grant requires an authorized correction,
+                // not a blind retry or deletion of the pending receipt.
+                let db = Database::open(&instance, &root)
+                    .await?
+                    .with_key(old_secret.clone());
+                let tx = db.new_transaction().await?;
+                tx.get_settings()?
+                    .rename_auth_key(&new, Some("conflict"))
+                    .await?;
+                tx.commit().await?;
+                assert!(
+                    matches!(instance.finish_login_key_rotation("app", password, &old, &new).await,
+                    Err(crate::Error::Account(e)) if matches!(*e, AccountError::LoginRotationAuthConflict))
+                );
+                assert!(require_idle(&instance).await.is_err());
+                let tx = db.new_transaction().await?;
+                tx.get_settings()?
+                    .set_auth_key(&new, auth.get_key_by_pubkey(&old)?)
+                    .await?;
+                tx.commit().await?;
                 instance
                     .change_login_password("app", password, "second")
                     .await?;
@@ -514,7 +558,7 @@ mod tests {
                 password = "second";
             }
             let _guards = offline_guards(&instance).await?;
-            let done = advance(&instance, "app", password, &old, &new).await?;
+            let done = advance(&instance, "app", password, &old, &new, true).await?;
             assert_eq!(done, step == 3);
         }
 
