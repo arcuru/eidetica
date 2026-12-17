@@ -7,7 +7,7 @@
 
 use std::{
     any::Any,
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -802,6 +802,16 @@ impl BackendImpl for Counting {
         blob_cid: &ID,
     ) -> eidetica::Result<bool> {
         self.inner.unpin_blob(user_id, database_id, blob_cid).await
+    }
+    async fn replace_blob_pins(
+        &self,
+        user_id: &str,
+        database_id: &str,
+        wanted: &BTreeSet<ID>,
+    ) -> eidetica::Result<()> {
+        self.inner
+            .replace_blob_pins(user_id, database_id, wanted)
+            .await
     }
     async fn pinned_cids(&self) -> eidetica::Result<std::collections::HashSet<ID>> {
         self.inner.pinned_cids().await

@@ -10,7 +10,7 @@
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ops::Range,
 };
 
@@ -1264,6 +1264,15 @@ pub trait BackendImpl: Send + Sync + Any {
 
     /// Remove a `(user_id, database_id, blob)` pin. Returns whether it existed.
     async fn unpin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool>;
+
+    /// Atomically replace the complete pin set for one `(user_id, database_id)`.
+    /// Other owners and databases are untouched. An empty set clears this pair.
+    async fn replace_blob_pins(
+        &self,
+        user_id: &str,
+        database_id: &str,
+        wanted: &BTreeSet<ID>,
+    ) -> Result<()>;
 
     /// Whether this exact `(user_id, database_id, blob_cid)` pin exists.
     async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {

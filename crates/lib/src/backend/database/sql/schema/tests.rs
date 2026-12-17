@@ -2985,6 +2985,9 @@ async fn blob_wanted_failed_full_replacement_survives_sqlite_reopen() -> Result<
     for cid in [&replacement, &shared, &held] {
         assert!(instance.get_blob_local(cid).await?.is_some());
     }
+    println!(
+        "BLOB_WANTED SQLite injected removal failure reached; old set survived reopen; replacement and GC succeeded"
+    );
     drop((database, other, account, instance));
     db.cleanup().await;
     Ok(())

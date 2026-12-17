@@ -158,26 +158,17 @@ impl Instance {
 
     /// Replace a registration's wanted set for a caller holding `blob_lock`.
     ///
-    /// Additions are recorded before removals, under the lock GC holds for its
-    /// whole sweep, so a CID present in both the old and new set is never
-    /// collectible during the update. Only this registration's records change.
+    /// The lock serializes registration changes with GC and fetch admission;
+    /// the engine commits the whole replacement or none of it.
     async fn replace_wanted_blobs_locked(
         &self,
         owner: &BlobOwner,
         database: &ID,
         wanted: &BTreeSet<ID>,
     ) -> Result<()> {
-        let owner_key = owner.key();
-        let database_key = database.to_string();
-        let engine = self.local_blob_engine()?;
-        let current = self.registration_wanted(owner, database).await?;
-        for cid in wanted.difference(&current) {
-            engine.pin_blob(&owner_key, &database_key, cid).await?;
-        }
-        for cid in current.difference(wanted) {
-            engine.unpin_blob(&owner_key, &database_key, cid).await?;
-        }
-        Ok(())
+        self.local_blob_engine()?
+            .replace_blob_pins(&owner.key(), &database.to_string(), wanted)
+            .await
     }
 
     /// Replace a registration's wanted set after checking that it exists.
@@ -247,12 +238,20 @@ impl Instance {
         databases: &BTreeSet<&str>,
     ) -> Result<()> {
         let engine = self.local_blob_engine()?;
-        for (key, db, cid) in engine.all_blob_pins().await? {
-            if databases.contains(db.as_str())
-                && BlobOwner::parse(&key).is_some_and(|owner| owner.login_id == login_id)
-            {
-                engine.unpin_blob(&key, &db, &cid).await?;
-            }
+        let abandoned: BTreeSet<_> = engine
+            .all_blob_pins()
+            .await?
+            .into_iter()
+            .filter(|(key, db, _)| {
+                databases.contains(db.as_str())
+                    && BlobOwner::parse(key).is_some_and(|owner| owner.login_id == login_id)
+            })
+            .map(|(key, db, _)| (key, db))
+            .collect();
+        for (key, db) in abandoned {
+            engine
+                .replace_blob_pins(&key, &db, &BTreeSet::new())
+                .await?;
         }
         Ok(())
     }

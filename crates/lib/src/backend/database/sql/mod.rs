@@ -42,6 +42,7 @@ pub mod schema;
 pub use maintenance::SqliteCheckpoint;
 
 use std::any::Any;
+use std::collections::BTreeSet;
 #[cfg(feature = "sqlite")]
 use std::fs::{File, OpenOptions, TryLockError};
 #[cfg(feature = "sqlite")]
@@ -1604,6 +1605,15 @@ impl BackendImpl for SqlxBackend {
 
     async fn unpin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
         storage::unpin_blob(self, user_id, database_id, blob_cid).await
+    }
+
+    async fn replace_blob_pins(
+        &self,
+        user_id: &str,
+        database_id: &str,
+        wanted: &BTreeSet<ID>,
+    ) -> Result<()> {
+        storage::replace_blob_pins(self, user_id, database_id, wanted).await
     }
 
     async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
