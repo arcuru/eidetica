@@ -2028,15 +2028,7 @@ async fn test_structured_wrapped_declarations_across_padding_boundary() {
 
 #[tokio::test]
 async fn test_structured_wrapped_type_budget_boundary_and_compatibility() {
-    use aes_gcm::{
-        Aes256Gcm, KeyInit,
-        aead::{Aead, AeadCore, OsRng},
-    };
-    use argon2::{Argon2, Params, password_hash::SaltString};
-    use eidetica::store::{
-        DEFAULT_ARGON2_M_COST, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, EncryptedFragment,
-        EncryptionInfo, PasswordStoreConfig,
-    };
+    use eidetica::store::PasswordStoreConfig;
 
     const fn escaped_exact_4096() -> [u8; 4086] {
         let mut bytes = [b'e'; 4086];
@@ -2326,72 +2318,8 @@ async fn test_structured_wrapped_type_budget_boundary_and_compatibility() {
         ("hist_unpadded", Pa::TYPE_ID, 41u64),
         ("hist_over", OverEscaped::TYPE_ID, 42u64),
     ] {
-        let salt = SaltString::generate(&mut OsRng);
-        let params = Params::new(
-            DEFAULT_ARGON2_M_COST,
-            DEFAULT_ARGON2_T_COST,
-            DEFAULT_ARGON2_P_COST,
-            Some(32),
-        )
-        .unwrap();
-        let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-        let mut key = [0u8; 32];
-        argon2
-            .hash_password_into(b"test-password", salt.as_str().as_bytes(), &mut key)
-            .unwrap();
-        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
-
-        let meta_nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let raw_meta = serde_json::to_vec(&serde_json::json!({
-            "type": type_id,
-            "config": Doc::new(),
-        }))
-        .unwrap();
-        let meta_ct = cipher.encrypt(&meta_nonce, raw_meta.as_slice()).unwrap();
-
-        let data_nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let raw_data = dag_cbor::encode(&Lww::Set(value)).unwrap();
-        let mut data_wire = data_nonce.to_vec();
-        data_wire.extend(cipher.encrypt(&data_nonce, raw_data.as_slice()).unwrap());
-
-        let pwd_cfg = PasswordStoreConfig {
-            encryption: EncryptionInfo {
-                algorithm: "aes-256-gcm".into(),
-                kdf: "argon2id".into(),
-                salt: salt.as_str().into(),
-                version: "v0".into(),
-                argon2_m_cost: Some(DEFAULT_ARGON2_M_COST),
-                argon2_t_cost: Some(DEFAULT_ARGON2_T_COST),
-                argon2_p_cost: Some(DEFAULT_ARGON2_P_COST),
-            },
-            wrapped_config: EncryptedFragment {
-                ciphertext: meta_ct,
-                nonce: meta_nonce.to_vec(),
-            },
-        };
-        let mut row = Doc::new();
-        row.set("type", "encrypted:password:v0");
-        row.set("config", Value::Doc(pwd_cfg.into()));
-        let mut index = Doc::new();
-        index.set_literal(store, Value::Doc(row));
-
-        let parent = db.get_entry(&kept_id).await.unwrap();
-        let entry = Entry::builder(db.root_id().clone())
-            .set_parents(vec![parent.id()])
-            .set_height(parent.height() + 1)
-            .set_subtree_parents("_index", vec![parent.id()])
-            .set_subtree_data("_index", index.encode().unwrap())
-            .set_subtree_parents(store, vec![])
-            .set_subtree_data(store, data_wire)
-            .set_metadata(parent.metadata().unwrap().clone())
-            .set_auth(eidetica::auth::types::AuthInfo::from_pubkey(
-                &fixture.key.public_key(),
-            ))
-            .build()
-            .unwrap()
-            .sign(&fixture.key)
-            .unwrap();
-        let hist_id = receive(&fixture, &db, entry).await;
+        let hist_id =
+            legacy_wrapped_contribution(&fixture, &db, &kept_id, store, type_id, value).await;
 
         let tx = tx_at(&db, &[&hist_id]).await;
         if store == "hist_unpadded" {
@@ -2419,6 +2347,194 @@ async fn test_structured_wrapped_type_budget_boundary_and_compatibility() {
                 Lww::Set(42)
             );
         }
+    }
+}
+
+fn legacy_wrapped_cipher(salt: &str) -> aes_gcm::Aes256Gcm {
+    use aes_gcm::{Aes256Gcm, KeyInit};
+    use argon2::{Argon2, Params};
+    use eidetica::store::{
+        DEFAULT_ARGON2_M_COST, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST,
+    };
+
+    let params = Params::new(
+        DEFAULT_ARGON2_M_COST,
+        DEFAULT_ARGON2_T_COST,
+        DEFAULT_ARGON2_P_COST,
+        Some(32),
+    )
+    .unwrap();
+    let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon2
+        .hash_password_into(b"test-password", salt.as_bytes(), &mut key)
+        .unwrap();
+    Aes256Gcm::new_from_slice(&key).unwrap()
+}
+
+fn wrapped_data(cipher: &aes_gcm::Aes256Gcm, value: u64) -> Vec<u8> {
+    use aes_gcm::{
+        Aes256Gcm,
+        aead::{Aead, AeadCore, OsRng},
+    };
+
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let data = dag_cbor::encode(&Lww::Set(value)).unwrap();
+    let mut wire = nonce.to_vec();
+    wire.extend(cipher.encrypt(&nonce, data.as_slice()).unwrap());
+    wire
+}
+
+/// Write the historical v0 wire format, with unpadded metadata and a directly derived data key.
+async fn legacy_wrapped_contribution(
+    fixture: &Fixture,
+    db: &Database,
+    parent: &ID,
+    store: &str,
+    type_id: &str,
+    value: u64,
+) -> ID {
+    use aes_gcm::{
+        Aes256Gcm,
+        aead::{Aead, AeadCore, OsRng},
+    };
+    use argon2::password_hash::SaltString;
+    use eidetica::store::{
+        DEFAULT_ARGON2_M_COST, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, EncryptedFragment,
+        EncryptionInfo, PasswordStoreConfig,
+    };
+
+    let salt = SaltString::generate(&mut OsRng);
+    let cipher = legacy_wrapped_cipher(salt.as_str());
+
+    let meta_nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let raw_meta = serde_json::to_vec(&serde_json::json!({
+        "type": type_id,
+        "config": Doc::new(),
+    }))
+    .unwrap();
+    let meta_ct = cipher.encrypt(&meta_nonce, raw_meta.as_slice()).unwrap();
+
+    let pwd_cfg = PasswordStoreConfig {
+        encryption: EncryptionInfo {
+            algorithm: "aes-256-gcm".into(),
+            kdf: "argon2id".into(),
+            salt: salt.as_str().into(),
+            version: "v0".into(),
+            salt_encoding: None,
+            argon2_m_cost: Some(DEFAULT_ARGON2_M_COST),
+            argon2_t_cost: Some(DEFAULT_ARGON2_T_COST),
+            argon2_p_cost: Some(DEFAULT_ARGON2_P_COST),
+        },
+        wrapped_config: EncryptedFragment {
+            ciphertext: meta_ct,
+            nonce: meta_nonce.to_vec(),
+        },
+        wrapped_key: None,
+    };
+    let mut row = Doc::new();
+    row.set("type", "encrypted:password:v0");
+    row.set("config", Value::Doc(pwd_cfg.into()));
+    let mut index = Doc::new();
+    index.set_literal(store, Value::Doc(row));
+
+    receive_wrapped_data(
+        fixture,
+        db,
+        parent,
+        store,
+        wrapped_data(&cipher, value),
+        Some(&index),
+    )
+    .await
+}
+
+async fn receive_wrapped_data(
+    fixture: &Fixture,
+    db: &Database,
+    parent: &ID,
+    store: &str,
+    data: Vec<u8>,
+    index: Option<&Doc>,
+) -> ID {
+    let parent = db.get_entry(parent).await.unwrap();
+    let mut builder = Entry::builder(db.root_id().clone())
+        .set_parents(vec![parent.id()])
+        .set_height(parent.height() + 1)
+        .set_subtree_parents(store, vec![])
+        .set_subtree_data(store, data)
+        .set_metadata(parent.metadata().unwrap().clone())
+        .set_auth(eidetica::auth::types::AuthInfo::from_pubkey(
+            &fixture.key.public_key(),
+        ));
+    if let Some(index) = index {
+        let index_parents = parent.in_subtree("_index").then(|| parent.id());
+        builder = builder
+            .set_subtree_parents("_index", index_parents.into_iter().collect())
+            .set_subtree_data("_index", index.encode().unwrap());
+    }
+    let entry = builder.build().unwrap().sign(&fixture.key).unwrap();
+    receive(fixture, db, entry).await
+}
+
+#[tokio::test]
+async fn test_structured_kdf_upgrade_preserves_inner_type_attribution() {
+    let (fixture, db) = setup_tree().await;
+    let origin =
+        legacy_wrapped_contribution(&fixture, &db, db.root_id(), "secret", Pa::TYPE_ID, 41).await;
+    let legacy = public_config(&db, &origin).await;
+
+    let tx = tx_at(&db, &[&origin]).await;
+    let mut wrapped = unlocked::<Pa>(&tx).await;
+    assert!(wrapped.upgrade_kdf().await.unwrap());
+    let upgraded = tx.commit().await.unwrap();
+
+    let tx = tx_at(&db, &[&upgraded]).await;
+    let wrapped = unlocked::<Pa>(&tx).await;
+    assert!(!wrapped.needs_rehash().unwrap());
+    let config = wrapped.get_config().await.unwrap();
+    let config = eidetica::store::PasswordStoreConfig::try_from(&config).unwrap();
+    assert_eq!(config.wrapped_config, legacy.wrapped_config);
+    let inner = wrapped.inner().await.unwrap();
+    assert_eq!(inner.read().await.unwrap().into_value(), Lww::Set(41));
+    inner.apply(Lww::Set(42)).await.unwrap();
+    let a = tx.commit().await.unwrap();
+
+    let tx = tx_at(&db, &[&a]).await;
+    let wrapped = unlocked::<Pa>(&tx).await;
+    wrapped
+        .declare_inner::<StructuredStore<Pb>>(Doc::new())
+        .await
+        .unwrap();
+    let declared_b = tx.commit().await.unwrap();
+    // A typed Pb write would have to fold the incompatible Pa contributions.
+    // Receive an independent Store branch that sees Pb through its main parent.
+    let cipher = legacy_wrapped_cipher(&legacy.encryption.salt);
+    let b = receive_wrapped_data(
+        &fixture,
+        &db,
+        &declared_b,
+        "secret",
+        wrapped_data(&cipher, 43),
+        None,
+    )
+    .await;
+
+    let tx = tx_at(&db, &[&b]).await;
+    let locked = tx.get_store::<E<Pb>>("secret").await.unwrap();
+    let reopened = unlocked::<Pb>(&tx).await;
+    for (id, type_id, declaration) in [
+        (&origin, Pa::TYPE_ID, &origin),
+        (&a, Pa::TYPE_ID, &origin),
+        (&b, Pb::TYPE_ID, &declared_b),
+    ] {
+        let error = locked.inspect_contribution(id).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("private:"));
+        let found = reopened.inspect_contribution(id).await.unwrap().unwrap();
+        assert_eq!(
+            (found.type_id.as_str(), found.declared_by.as_slice()),
+            (type_id, std::slice::from_ref(declaration))
+        );
     }
 }
 
@@ -2501,7 +2617,7 @@ async fn test_structured_encrypted_inner_type_is_historical_and_private() {
     for id in [&first, left] {
         assert_eq!(
             type_at(&db, "secret", &[id], &first).await.unwrap().type_id,
-            "encrypted:password:v0"
+            "encrypted:password:v1"
         );
     }
     // Separately encrypted equal metadata is not a conflict.
