@@ -8,6 +8,14 @@ use crate::{
     state::{ComputedDoc, check_projection},
 };
 
+mod table;
+use table::{Page, PageRequest};
+
+enum Projection {
+    Doc(ComputedDoc),
+    Table(Page),
+}
+
 impl StateReader<'_> {
     /// Plaintext [`Self::read_doc`] with one cumulative input budget. An index
     /// miss may require walking the pinned main history under the same limits.
@@ -28,8 +36,36 @@ impl StateReader<'_> {
         context: &ReadContext,
         store: &str,
         limits: ReadLimits,
-        mut on_cut_mask: impl FnMut(bool),
+        on_cut_mask: impl FnMut(bool),
     ) -> Result<ComputedDoc> {
+        match self
+            .read_bounded_inner(context, store, limits, None, on_cut_mask)
+            .await?
+        {
+            Projection::Doc(doc) => Ok(doc),
+            Projection::Table(_) => unreachable!(),
+        }
+    }
+
+    async fn read_bounded(
+        &self,
+        context: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+        page: Option<PageRequest<'_>>,
+    ) -> Result<Projection> {
+        self.read_bounded_inner(context, store, limits, page, |_| {})
+            .await
+    }
+
+    async fn read_bounded_inner(
+        &self,
+        context: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+        page: Option<PageRequest<'_>>,
+        mut on_cut_mask: impl FnMut(bool),
+    ) -> Result<Projection> {
         self.admit(context.database(), StateOperation::ReadDoc { store })?;
         let mut budget = CaptureBudget(limits, Some(limits.max_tips));
         budget.checkpoint()?;
@@ -60,7 +96,8 @@ impl StateReader<'_> {
                 anchor: &anchor,
                 budget: &mut budget,
             };
-            let settings = read.fold(&anchor, SETTINGS, true).await.map_err(mask)?;
+            let cold = page.is_some();
+            let settings = read.settings(&anchor, true, cold).await.map_err(mask)?;
             let current = self.allowed(&settings, read.budget).await?;
             if !current {
                 set_cut_mask(true);
@@ -75,7 +112,7 @@ impl StateReader<'_> {
             }
             let cut = context.snapshot();
             charge(read.budget.tips(), cut.len())?;
-            let changed = read.suffix(cut).await?;
+            let changed = read.suffix(cut, cold).await?;
             let unchanged =
                 |name: &str| changed.as_ref().is_some_and(|names| !names.contains(name));
             let settings = if unchanged(SETTINGS) {
@@ -84,7 +121,7 @@ impl StateReader<'_> {
                 }
                 Some(settings)
             } else if !current {
-                let historical = read.fold(cut, SETTINGS, false).await?;
+                let historical = read.settings(cut, false, cold).await?;
                 if !self.allowed(&historical, read.budget).await? {
                     return Err(StateError::Denied.into());
                 }
@@ -94,6 +131,12 @@ impl StateReader<'_> {
             } else {
                 None
             };
+            if let Some(request) = page {
+                return read
+                    .page(context, store, request)
+                    .await
+                    .map(Projection::Table);
+            }
             let value = match (store, settings) {
                 (SETTINGS, Some(doc)) => doc,
                 (INDEX | SETTINGS, _) => read.fold(cut, store, unchanged(store)).await?,
@@ -103,11 +146,11 @@ impl StateReader<'_> {
                         .await?
                 }
             };
-            Ok(ComputedDoc {
+            Ok(Projection::Doc(ComputedDoc {
                 context: context.clone(),
                 store: store.to_owned(),
                 value,
-            })
+            }))
         })
         .await;
         budget
@@ -183,11 +226,16 @@ impl Read<'_> {
     }
 
     /// Cold Store order at a pinned cut, keeping only ID/height metadata.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Table page source not yet wired")
-    )]
     async fn ordered_ids(&mut self, cut: &Snapshot, store: &str) -> Result<Vec<ID>> {
+        self.walk_ids(cut, Some(store), None).await
+    }
+
+    async fn walk_ids(
+        &mut self,
+        cut: &Snapshot,
+        store: Option<&str>,
+        unresolved: Option<&mut Vec<&ID>>,
+    ) -> Result<Vec<ID>> {
         self.budget.checkpoint()?;
         if cut.is_empty() {
             return Err(StateError::InvalidBoundary.into());
@@ -231,7 +279,9 @@ impl Read<'_> {
             }
             walk.extend(parents.clone(), self.budget)?;
             require_below(self.budget, &mut main_bounds, parents, entry.height())?;
-            if entry.in_subtree(store) {
+            if let Some(store) = store
+                && entry.in_subtree(store)
+            {
                 let height = entry.subtree_height(store)?;
                 if height > i64::MAX as u64 {
                     return Err(StateError::Refused.into());
@@ -254,6 +304,9 @@ impl Read<'_> {
                 }
             }
         }
+        if let Some(unresolved) = unresolved {
+            unresolved.retain(|id| !main.contains_key(*id));
+        }
         let mut rows: Vec<_> = members.into_iter().collect();
         self.budget.checkpoint()?;
         sort_ids_by_height(&mut rows);
@@ -264,7 +317,7 @@ impl Read<'_> {
 
     // Stop at the requested tips. A redundant ancestor may be hidden behind
     // another requested tip; in that case prove reachability on the cold path.
-    async fn suffix(&mut self, cut: &Snapshot) -> Result<Option<HashSet<String>>> {
+    async fn suffix(&mut self, cut: &Snapshot, cold: bool) -> Result<Option<HashSet<String>>> {
         if cut.is_empty() {
             return Err(StateError::InvalidBoundary.into());
         }
@@ -288,7 +341,11 @@ impl Read<'_> {
             changed.extend(entry.subtrees());
         }
         if reached != cut.len() {
-            let unresolved: Vec<_> = if reached != 0 {
+            let unresolved: Vec<_> = if reached != 0 && cold {
+                let mut unresolved = cut.iter().collect();
+                self.walk_ids(self.anchor, None, Some(&mut unresolved)).await?;
+                unresolved
+            } else if reached != 0 {
                 let all = self
                     .budget
                     .verified_entries(self.backend, self.tree, self.anchor)
@@ -396,6 +453,14 @@ impl Read<'_> {
         check_projection(&self.budget.fold_ordered(index, INDEX).await?, store)?;
         let ordered = self.budget.store_order(&mut entries, store)?;
         self.budget.fold_ordered(ordered, store).await
+    }
+
+    async fn settings(&mut self, cut: &Snapshot, current: bool, cold: bool) -> Result<Doc> {
+        if cold {
+            self.fold_metadata(cut, SETTINGS).await
+        } else {
+            self.fold(cut, SETTINGS, current).await
+        }
     }
 
     async fn fold(&mut self, cut: &Snapshot, store: &str, unchanged: bool) -> Result<Doc> {

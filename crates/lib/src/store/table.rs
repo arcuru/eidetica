@@ -1,8 +1,4 @@
-use std::{
-    marker::PhantomData,
-    ops::Bound::{Included, Unbounded},
-    sync::Arc,
-};
+use std::{marker::PhantomData, sync::Arc};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -123,9 +119,13 @@ impl RecordProjection<Doc> for TableProjection {
     }
 }
 
+#[cfg(all(unix, feature = "service-read-v1"))]
+use crate::state::StateError;
+
 /// One pass over Store-ordered Table deltas, keeping the smallest distinct text
 /// mutation keys after an exclusive cursor, including keys no longer live.
 /// The caller's cumulative State input budget bounds the decoded values.
+#[cfg(all(unix, feature = "service-read-v1"))]
 pub(crate) struct TableWindow<'a> {
     after: Option<&'a [u8]>,
     capacity: usize,
@@ -133,6 +133,7 @@ pub(crate) struct TableWindow<'a> {
     overflow: bool,
 }
 
+#[cfg(all(unix, feature = "service-read-v1"))]
 impl<'a> TableWindow<'a> {
     pub(crate) fn new(after: Option<&'a [u8]>, capacity: usize) -> Self {
         Self {
@@ -143,19 +144,75 @@ impl<'a> TableWindow<'a> {
         }
     }
 
-    pub(crate) fn apply_delta(&mut self, delta: &Doc) -> Result<()> {
-        visit_doc_delta(delta, "", &mut |key, value| {
-            self.apply_mutation(key.into_bytes(), value.map(str::as_bytes));
-            Ok(())
-        })
+    /// Charge each expanded path to the caller's shared budget. On error the
+    /// caller must discard the window; earlier mutations may have been applied.
+    pub(crate) fn apply_delta(
+        &mut self,
+        delta: &Doc,
+        mut charge: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        self.apply_doc_delta(delta, &[], &mut charge)
     }
 
-    fn apply_mutation(&mut self, mut key: Vec<u8>, value: Option<&[u8]>) {
+    fn apply_doc_delta(
+        &mut self,
+        delta: &Doc,
+        prefix: &[u8],
+        charge: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        // A tombstone-only Doc still has mutations, so don't use Doc::is_empty.
+        let mut entries = delta.iter_all().peekable();
+        if delta.is_atomic() || (!prefix.is_empty() && entries.peek().is_none()) {
+            return Err(StateError::UnsupportedProjection.into());
+        }
+        for (component, value) in entries {
+            // Table normalizes the empty primary key to itself, but never
+            // emits an empty path segment inside a compound key.
+            if component.contains('.')
+                || (component.is_empty() && (!prefix.is_empty() || matches!(value, Value::Doc(_))))
+            {
+                return Err(StateError::UnsupportedProjection.into());
+            }
+            let len = prefix
+                .len()
+                .checked_add(usize::from(!prefix.is_empty()))
+                .and_then(|len| len.checked_add(component.len()))
+                .ok_or(StateError::Limit)?;
+            // Leave room for the descendant lookup's temporary separator.
+            let capacity = len.checked_add(1).ok_or(StateError::Limit)?;
+            charge(len)?;
+            let mut key = Vec::new();
+            key.try_reserve_exact(capacity)
+                .map_err(|_| StateError::Limit)?;
+            if !prefix.is_empty() {
+                key.extend_from_slice(prefix);
+                key.push(b'.');
+            }
+            key.extend_from_slice(component.as_bytes());
+            match value {
+                Value::Doc(doc) => self.apply_doc_delta(doc, &key, charge)?,
+                Value::Text(text) => self.apply_mutation(key, Some(text.as_bytes()), charge)?,
+                Value::Deleted => self.apply_mutation(key, None, charge)?,
+                _ => return Err(StateError::UnsupportedProjection.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_mutation(
+        &mut self,
+        mut key: Vec<u8>,
+        value: Option<&[u8]>,
+        charge: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        use std::ops::Bound::{Included, Unbounded};
         // Even mutations outside the window can suppress retained relatives.
         for (i, &byte) in key.iter().enumerate() {
-            if byte == b'.'
-                && let Some(ancestor) = self.candidates.get_mut(&key[..i])
-            {
+            if byte != b'.' {
+                continue;
+            }
+            charge(0)?;
+            if let Some(ancestor) = self.candidates.get_mut(&key[..i]) {
                 *ancestor = None;
             }
         }
@@ -164,6 +221,7 @@ impl<'a> TableWindow<'a> {
             .candidates
             .range_mut::<[u8], _>((Included(key.as_slice()), Unbounded))
         {
+            charge(0)?;
             if !descendant.starts_with(&key) {
                 break;
             }
@@ -173,11 +231,11 @@ impl<'a> TableWindow<'a> {
 
         if let Some(retained) = self.candidates.get_mut(key.as_slice()) {
             *retained = value.map(<[u8]>::to_vec);
-            return;
+            return Ok(());
         }
-        let Some(value) = value else { return };
+        let Some(value) = value else { return Ok(()) };
         if self.after.is_some_and(|after| key.as_slice() <= after) {
-            return;
+            return Ok(());
         }
         if self.candidates.len() == self.capacity {
             self.overflow = true;
@@ -187,11 +245,12 @@ impl<'a> TableWindow<'a> {
                 .last_key_value()
                 .is_some_and(|(last, _)| key < *last)
             {
-                return;
+                return Ok(());
             }
             self.candidates.pop_last();
         }
         self.candidates.insert(key, Some(value.to_vec()));
+        Ok(())
     }
 
     /// Returns byte-ordered candidates and whether any eligible text key was
@@ -498,7 +557,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "service-read-v1"))]
 mod tests {
     use super::*;
 
@@ -508,7 +567,7 @@ mod tests {
             Some(value) => delta.set(key, value),
             None => delta.remove(key),
         };
-        window.apply_delta(&delta).unwrap();
+        window.apply_delta(&delta, |_| Ok(())).unwrap();
     }
 
     #[test]
@@ -576,6 +635,145 @@ mod tests {
                 ]),
                 true,
             ),
+        );
+    }
+
+    #[test]
+    fn window_keeps_an_empty_primary_key() {
+        let mut window = TableWindow::new(None, 1);
+        apply(&mut window, "", Some("v"));
+        assert_eq!(
+            window.finish().0,
+            RecordMutations::from([(vec![], Some(vec![b'v']))])
+        );
+    }
+
+    #[test]
+    fn window_rejects_deltas_outside_the_cold_projection() {
+        let mut atomic = Doc::atomic();
+        atomic.set("child", "text");
+        let mut invalid = vec![atomic.clone()];
+        for (key, value) in [
+            ("branch", Value::Doc(atomic)),
+            ("branch", Value::Doc(Doc::new())),
+            ("literal.dot", Value::from("text")),
+            ("", Value::Doc(Doc::new())),
+            ("row", Value::Null),
+            ("row", Value::Bool(false)),
+            ("row", Value::Int(1)),
+            ("row", Value::List(crate::crdt::doc::List::new())),
+        ] {
+            let mut delta = Doc::new();
+            delta.set_literal(key, value);
+            invalid.push(delta);
+        }
+        for delta in invalid {
+            // Validation must not depend on a key qualifying for the window.
+            let mut window = TableWindow::new(Some(b"z"), 0);
+            assert!(matches!(
+                window.apply_delta(&delta, |_| Ok(())),
+                Err(crate::Error::State(StateError::UnsupportedProjection))
+            ));
+        }
+    }
+
+    #[test]
+    fn native_projection_still_accepts_atomic_and_literal_keys() {
+        let mut delta = Doc::atomic();
+        delta.set_literal("literal.dot", "text");
+        delta.set_literal("", "empty key");
+        delta.set_literal("unsupported leaf", false);
+        let mut projected = RecordMutations::new();
+        TableProjection
+            .project_delta(&delta, &mut projected)
+            .unwrap();
+        assert_eq!(
+            projected,
+            RecordMutations::from([
+                (b"literal.dot".to_vec(), Some(b"text".to_vec())),
+                (vec![], Some(b"empty key".to_vec())),
+            ])
+        );
+    }
+
+    #[test]
+    fn window_charges_full_paths_across_deltas_before_applying_mutations() {
+        let mut window = TableWindow::new(None, 2);
+        let mut delta = Doc::new();
+        delta.set("é.x", "live");
+        let mut tombstone = Doc::new();
+        tombstone.remove("é.x");
+        window.apply_delta(&Doc::new(), |_| Ok(())).unwrap();
+
+        // First delta costs 2 + 4 bytes. There's only enough left for the
+        // tombstone's branch, not its expanded path.
+        let mut remaining = 8usize;
+        let mut amounts = Vec::new();
+        let mut charge = |amount| {
+            if amount != 0 {
+                amounts.push(amount);
+            }
+            remaining = remaining.checked_sub(amount).ok_or(StateError::Limit)?;
+            Ok(())
+        };
+        window.apply_delta(&delta, &mut charge).unwrap();
+        assert!(matches!(
+            window.apply_delta(&tombstone, &mut charge),
+            Err(crate::Error::State(StateError::Limit))
+        ));
+        assert_eq!(amounts, [2, 4, 2, 4]);
+        assert_eq!(
+            window.candidates.get("é.x".as_bytes()).unwrap().as_deref(),
+            Some(&b"live"[..])
+        );
+
+        let mut window = TableWindow::new(None, 2);
+        window.apply_delta(&delta, |_| Ok(())).unwrap();
+        window.apply_delta(&tombstone, |_| Ok(())).unwrap();
+        assert_eq!(window.finish().0.get("é.x".as_bytes()), Some(&None));
+    }
+
+    #[test]
+    fn window_checkpoints_before_suppressing_ancestors_and_each_descendant() {
+        let mut window = TableWindow::new(None, 3);
+        apply(&mut window, "p", Some("parent"));
+        let mut delta = Doc::new();
+        delta.set("p.a", "child");
+        assert!(matches!(
+            window.apply_delta(&delta, |amount| if amount == 0 {
+                Err(StateError::Limit.into())
+            } else {
+                Ok(())
+            }),
+            Err(crate::Error::State(StateError::Limit))
+        ));
+        assert_eq!(
+            window.candidates.get(&b"p"[..]).unwrap().as_deref(),
+            Some(&b"parent"[..])
+        );
+
+        let mut window = TableWindow::new(None, 3);
+        apply(&mut window, "p.a", Some("first"));
+        apply(&mut window, "p.b", Some("second"));
+        let mut delta = Doc::new();
+        delta.remove("p");
+        let mut checkpoints = 0;
+        assert!(matches!(
+            window.apply_delta(&delta, |amount| {
+                if amount == 0 {
+                    checkpoints += 1;
+                    if checkpoints == 2 {
+                        return Err(StateError::Limit.into());
+                    }
+                }
+                Ok(())
+            }),
+            Err(crate::Error::State(StateError::Limit))
+        ));
+        assert_eq!(window.candidates.get(&b"p.a"[..]), Some(&None));
+        assert_eq!(
+            window.candidates.get(&b"p.b"[..]).unwrap().as_deref(),
+            Some(&b"second"[..])
         );
     }
 }
