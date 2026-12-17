@@ -216,6 +216,9 @@
     // {
       pname = "test-check-postgres";
       TEST_BACKEND = "postgres";
+      # Keep concurrent isolated test pools within the disposable server's
+      # default max_connections limit (100) on high-core hosts.
+      cargoNextestExtraArgs = "${testCheckArgs.cargoNextestExtraArgs} --test-threads 8";
       nativeBuildInputs =
         baseArgs.nativeBuildInputs
         ++ [
