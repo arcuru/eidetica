@@ -1,4 +1,8 @@
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+    marker::PhantomData,
+    ops::Bound::{Included, Unbounded},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -20,7 +24,11 @@ const DEFAULT_SCAN_PAGE_SIZE: usize = 128;
 
 struct TableProjection;
 
-fn project_doc_delta(delta: &Doc, prefix: &str, out: &mut RecordMutations) {
+fn visit_doc_delta(
+    delta: &Doc,
+    prefix: &str,
+    visit: &mut impl FnMut(String, Option<&str>) -> Result<()>,
+) -> Result<()> {
     for (key, value) in delta.iter_all() {
         let key = if prefix.is_empty() {
             key.clone()
@@ -28,14 +36,20 @@ fn project_doc_delta(delta: &Doc, prefix: &str, out: &mut RecordMutations) {
             format!("{prefix}.{key}")
         };
         match value {
-            Value::Doc(doc) => project_doc_delta(doc, &key, out),
-            Value::Text(value) => {
-                insert_projected_record(out, key.into_bytes(), Some(value.as_bytes().to_vec()))
-            }
-            Value::Deleted => insert_projected_record(out, key.into_bytes(), None),
+            Value::Doc(doc) => visit_doc_delta(doc, &key, visit)?,
+            Value::Text(value) => visit(key, Some(value))?,
+            Value::Deleted => visit(key, None)?,
             _ => {}
         }
     }
+    Ok(())
+}
+
+fn project_doc_delta(delta: &Doc, out: &mut RecordMutations) -> Result<()> {
+    visit_doc_delta(delta, "", &mut |key, value| {
+        insert_projected_record(out, key.into_bytes(), value.map(|v| v.as_bytes().to_vec()));
+        Ok(())
+    })
 }
 
 fn insert_projected_record(out: &mut RecordMutations, key: Vec<u8>, value: Option<Vec<u8>>) {
@@ -56,8 +70,7 @@ impl RecordProjection<Doc> for TableProjection {
     }
 
     fn project_delta(&self, delta: &Doc, out: &mut RecordMutations) -> Result<()> {
-        project_doc_delta(delta, "", out);
-        Ok(())
+        project_doc_delta(delta, out)
     }
 
     fn encode_entry_delta(&self, mutations: &RecordMutations) -> Result<Doc> {
@@ -107,6 +120,85 @@ impl RecordProjection<Doc> for TableProjection {
         staged_key
             .strip_prefix(key)
             .is_some_and(|suffix| suffix.starts_with(b"."))
+    }
+}
+
+/// One pass over Store-ordered Table deltas, keeping the smallest distinct text
+/// mutation keys after an exclusive cursor, including keys no longer live.
+/// The caller's cumulative State input budget bounds the decoded values.
+pub(crate) struct TableWindow<'a> {
+    after: Option<&'a [u8]>,
+    capacity: usize,
+    candidates: RecordMutations,
+    overflow: bool,
+}
+
+impl<'a> TableWindow<'a> {
+    pub(crate) fn new(after: Option<&'a [u8]>, capacity: usize) -> Self {
+        Self {
+            after,
+            capacity,
+            candidates: RecordMutations::new(),
+            overflow: false,
+        }
+    }
+
+    pub(crate) fn apply_delta(&mut self, delta: &Doc) -> Result<()> {
+        visit_doc_delta(delta, "", &mut |key, value| {
+            self.apply_mutation(key.into_bytes(), value.map(str::as_bytes));
+            Ok(())
+        })
+    }
+
+    fn apply_mutation(&mut self, mut key: Vec<u8>, value: Option<&[u8]>) {
+        // Even mutations outside the window can suppress retained relatives.
+        for (i, &byte) in key.iter().enumerate() {
+            if byte == b'.'
+                && let Some(ancestor) = self.candidates.get_mut(&key[..i])
+            {
+                *ancestor = None;
+            }
+        }
+        key.push(b'.');
+        for (descendant, retained) in self
+            .candidates
+            .range_mut::<[u8], _>((Included(key.as_slice()), Unbounded))
+        {
+            if !descendant.starts_with(&key) {
+                break;
+            }
+            *retained = None;
+        }
+        key.pop();
+
+        if let Some(retained) = self.candidates.get_mut(key.as_slice()) {
+            *retained = value.map(<[u8]>::to_vec);
+            return;
+        }
+        let Some(value) = value else { return };
+        if self.after.is_some_and(|after| key.as_slice() <= after) {
+            return;
+        }
+        if self.candidates.len() == self.capacity {
+            self.overflow = true;
+            // The cutoff only moves lower: a rejected or evicted key can never reenter.
+            if !self
+                .candidates
+                .last_key_value()
+                .is_some_and(|(last, _)| key < *last)
+            {
+                return;
+            }
+            self.candidates.pop_last();
+        }
+        self.candidates.insert(key, Some(value.to_vec()));
+    }
+
+    /// Returns byte-ordered candidates and whether any eligible text key was
+    /// omitted. On overflow, a positive-capacity caller can rescan after the
+    /// largest candidate key, even if that candidate has no live value.
+    pub(crate) fn finish(self) -> (RecordMutations, bool) {
+        (self.candidates, self.overflow)
     }
 }
 
@@ -403,5 +495,87 @@ where
             rows,
             next: page.next.map(TableCursor),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(window: &mut TableWindow<'_>, key: &str, value: Option<&str>) {
+        let mut delta = Doc::new();
+        match value {
+            Some(value) => delta.set(key, value),
+            None => delta.remove(key),
+        };
+        window.apply_delta(&delta).unwrap();
+    }
+
+    #[test]
+    fn window_keeps_tombstoned_candidates_and_allows_resurrection() {
+        let mut window = TableWindow::new(None, 2);
+        apply(&mut window, "a", Some("old a"));
+        apply(&mut window, "b", Some("old b"));
+        apply(&mut window, "a", None);
+        apply(&mut window, "b", None);
+        apply(&mut window, "a", Some("new a"));
+        apply(&mut window, "c", None); // Never a text mutation, so not a candidate.
+
+        assert_eq!(
+            window.finish(),
+            (
+                RecordMutations::from([
+                    (b"a".to_vec(), Some(b"new a".to_vec())),
+                    (b"b".to_vec(), None),
+                ]),
+                false,
+            ),
+        );
+    }
+
+    #[test]
+    fn window_checks_prefix_conflicts_even_outside_the_cursor_and_capacity() {
+        let mut window = TableWindow::new(Some(b"p-"), 3);
+        apply(&mut window, "p-keep", Some("sibling"));
+        apply(&mut window, "p.child", Some("descendant"));
+        apply(&mut window, "q", Some("ancestor"));
+        apply(&mut window, "p-", Some("at cursor"));
+        apply(&mut window, "p", None); // Ancestor before the cursor.
+        apply(&mut window, "q.child", Some("too large"));
+
+        assert_eq!(
+            window.finish(),
+            (
+                RecordMutations::from([
+                    (b"p-keep".to_vec(), Some(b"sibling".to_vec())),
+                    (b"p.child".to_vec(), None),
+                    (b"q".to_vec(), None),
+                ]),
+                true,
+            ),
+        );
+    }
+
+    #[test]
+    fn window_evicts_the_largest_candidate_even_if_suppressed() {
+        let mut window = TableWindow::new(None, 2);
+        apply(&mut window, "z", Some("first"));
+        apply(&mut window, "b", Some("second"));
+        apply(&mut window, "z", None);
+        apply(&mut window, "a", Some("third"));
+        assert!(window.overflow);
+        apply(&mut window, "z", Some("cannot reenter"));
+        apply(&mut window, "b", None);
+
+        assert_eq!(
+            window.finish(),
+            (
+                RecordMutations::from([
+                    (b"a".to_vec(), Some(b"third".to_vec())),
+                    (b"b".to_vec(), None),
+                ]),
+                true,
+            ),
+        );
     }
 }
