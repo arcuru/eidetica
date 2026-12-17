@@ -1438,7 +1438,7 @@ async fn silent_uds_fails_pending_calls_and_requires_explicit_recovery() {
         .unwrap();
     let checkpoint = client.capture(&owner, root).await.unwrap();
     assert_eq!(stream.initial(), &checkpoint);
-    let mut pending = std::pin::pin!(client.capture(&owner, slow.root_id()));
+    let mut pending = Box::pin(client.capture(&owner, slow.root_id()));
     let budget = Duration::from_secs(5);
     tokio::select! {
         result = &mut pending => panic!("Capture finished before gate: {result:?}"),
@@ -1469,7 +1469,7 @@ async fn silent_uds_fails_pending_calls_and_requires_explicit_recovery() {
         .unwrap();
     let missed = tx.commit().await.unwrap();
     let (update, capture) = timeout(Duration::from_secs(25), async {
-        tokio::join!(stream.next_snapshot(), &mut pending)
+        tokio::join!(stream.next_snapshot(), pending)
     })
     .await
     .expect("silent transport outlasted the keepalive budget");
