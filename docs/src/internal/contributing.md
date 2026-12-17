@@ -69,7 +69,21 @@ Binary caching via a [binary cache](https://cache.eidetica.dev) speeds up builds
 
 Criterion benchmarks live in `crates/lib/benches/`. Run them with `nix run .#bench`, or a
 single target with `cargo bench --bench backend_benchmarks`. CI runs `cargo bench --workspace`
-weekly and uploads the results to Bencher.
+weekly and uploads the results to Bencher. The Monday 06:00 UTC job fails on a benchmark or
+upload error, or when Bencher detects latency more than 50% above the mean of the last
+3–8 samples. Check the failed step first: a failed suite does not upload partial results.
+
+Run `cargo bench --bench history` to compare 16 and 1,024 unrelated commits on SQLite and
+the Unix socket service. Each write gets a fresh copy of the same checkpointed history.
+`cold_capture` measures client open, passwordless login, Database open and a Table insert
+through commit. The other writes start at transaction creation. The join has two 32-commit
+branches above the shared history. Warm reads open fresh viewers after priming the Store.
+These are cold application caches, not cold OS pages or process startup measurements.
+
+For deterministic counts, run `cargo test -p eidetica --all-features --test it native_capture_and_warm_read -- --nocapture`.
+The regular integration suite bounds socket requests for writes and warm reads, and Entry
+loads and traversals for warm reads. The in-memory server still walks history on commit;
+the test reports its write loads separately rather than assuming constant work.
 
 Sample size is set per harness — 30 for `backend_benchmarks`, 50 for `benchmarks` — and
 `--sample-size N` overrides it:

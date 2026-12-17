@@ -13,7 +13,8 @@ jobs:
     name: Benchmark
     runs-on: ubicloud-standard-4
     timeout-minutes: 180
-    if: github.repository_owner == 'arcuru'
+    if: github.repository_owner == 'arcuru' && github.ref == 'refs/heads/main'
+    environment: publish
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,15 +26,34 @@ jobs:
 
       - name: Install Bencher CLI
         uses: bencherdev/bencher@c1af422ce465c0caec8070ec00e1966ba24c0ef1 # v0.6.19
+        with:
+          version: "0.6.19"
 
       - name: Run Benchmarks
-        if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
+        shell: bash
+        run: nix develop --command cargo bench --workspace | tee "$RUNNER_TEMP/criterion.txt"
+
+      # The Eidetica project uses BMF v0 (one threshold per measure).
+      - name: Publish results and check latency
+        env:
+          BENCHER_TOKEN: ${{ secrets.BENCHER_API_TOKEN }}
         run: |
-          nix develop --command bencher run \
+          bencher run \
             --project eidetica \
-            --token '${{ secrets.BENCHER_API_TOKEN }}' \
+            --token "$BENCHER_TOKEN" \
             --branch main \
             --testbed ubicloud-standard-4 \
             --adapter rust_criterion \
-            --err \
-            "cargo bench --workspace"
+            --threshold-measure latency \
+            --threshold-test percentage \
+            --threshold-min-sample-size 3 \
+            --threshold-max-sample-size 8 \
+            --threshold-upper-boundary 0.50 \
+            --error-on-alert \
+            --file "$RUNNER_TEMP/criterion.txt"
+
+      - name: Flag benchmark failure
+        if: failure()
+        run: |
+          echo '::error::Benchmark run, upload or latency check failed. Inspect the failed step and Bencher report.'
+          echo '### Benchmarks failed — check the failed step and [Bencher alerts](https://bencher.dev/perf/eidetica).' >> "$GITHUB_STEP_SUMMARY"
