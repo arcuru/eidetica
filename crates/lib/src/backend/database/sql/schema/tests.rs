@@ -2882,6 +2882,116 @@ async fn check_blob_range_metadata(disk: bool) {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
+async fn blob_wanted_failed_full_replacement_survives_sqlite_reopen() -> Result<()> {
+    use crate::{Instance, NewAccount, blob::MAX_WANTED_BLOBS, crdt::Doc, instance::GcOptions};
+
+    let Some(db) = TestDatabase::new().await else {
+        return Ok(());
+    };
+    if !db.url.starts_with("sqlite:") {
+        db.cleanup().await;
+        return Ok(());
+    }
+    let (instance, mut account) = Instance::create_backend(
+        Box::new(db.open().await?),
+        NewAccount::passwordless("owner"),
+    )
+    .await?;
+    let key = account.get_default_key()?;
+    let database = account.create_database(Doc::new(), &key).await?;
+    let other = account.create_database(Doc::new(), &key).await?;
+    let root = database.root_id().clone();
+    let other_root = other.root_id().clone();
+    let retired = instance.put_blob(b"old only".to_vec()).await?;
+    let shared = instance.put_blob(b"shared".to_vec()).await?;
+    let held = instance.put_blob(b"operation hold".to_vec()).await?;
+    let replacement_bytes = b"new only";
+    let replacement = instance.put_blob(replacement_bytes.to_vec()).await?;
+    instance
+        .require_local_engine()?
+        .pin_blob("operation-hold", "", &held)
+        .await?;
+    other.set_wanted_blobs([shared.clone()]).await?;
+
+    let common: Vec<_> = (0..MAX_WANTED_BLOBS - 2)
+        .map(|i| crate::ID::from_bytes(i.to_le_bytes()))
+        .collect();
+    let mut old = common.clone();
+    old.extend([retired.clone(), shared.clone()]);
+    old.sort_unstable();
+    let mut new = common;
+    new.extend([
+        replacement.clone(),
+        crate::ID::from_bytes(b"not yet present"),
+    ]);
+    new.sort_unstable();
+    database.set_wanted_blobs(old.clone()).await?;
+
+    // Interrupt the replacement at removal: the old loop has already durably
+    // inserted both new CIDs by this point, so it leaks a 4098-entry set.
+    db.pool
+        .execute(
+            "CREATE TRIGGER fail_wanted_removal BEFORE DELETE ON blob_pins
+             BEGIN SELECT RAISE(ABORT, 'injected wanted removal failure'); END",
+        )
+        .await
+        .unwrap();
+    let error = database.set_wanted_blobs(new.clone()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected wanted removal failure")
+    );
+    drop((other, database, account, instance));
+
+    let instance = Instance::open_backend(Box::new(db.open().await?)).await?;
+    let account = instance.login_account("owner", "").await?;
+    let database = account.open_database(&root).await?;
+    let other = account.open_database(&other_root).await?;
+    let status = database.wanted_blob_status().await?;
+    assert!(status.iter().map(|entry| &entry.cid).eq(&old));
+    assert!(
+        status
+            .iter()
+            .all(|entry| { entry.is_available() == (entry.cid == retired || entry.cid == shared) })
+    );
+
+    db.pool
+        .execute("DROP TRIGGER fail_wanted_removal")
+        .await
+        .unwrap();
+    let collect = GcOptions {
+        min_age_ms: 0,
+        ..Default::default()
+    };
+    assert_eq!(instance.gc_blobs(collect.clone()).await?.evicted_count, 1);
+    assert!(instance.get_blob_local(&replacement).await?.is_none());
+    for cid in [&retired, &shared, &held] {
+        assert!(instance.get_blob_local(cid).await?.is_some());
+    }
+
+    instance.put_blob(replacement_bytes.to_vec()).await?;
+    database.set_wanted_blobs(new.clone()).await?;
+    let status = database.wanted_blob_status().await?;
+    assert!(status.iter().map(|entry| &entry.cid).eq(&new));
+    assert!(
+        status
+            .iter()
+            .all(|entry| entry.is_available() == (entry.cid == replacement))
+    );
+    assert_eq!(other.wanted_blobs().await?, vec![shared.clone()]);
+    assert_eq!(instance.gc_blobs(collect).await?.evicted_count, 1);
+    assert!(instance.get_blob_local(&retired).await?.is_none());
+    for cid in [&replacement, &shared, &held] {
+        assert!(instance.get_blob_local(cid).await?.is_some());
+    }
+    drop((database, other, account, instance));
+    db.cleanup().await;
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
 async fn sqlite_blob_unlink_requires_durable_commit() {
     let Some(db) = TestDatabase::new().await else {
         return;
