@@ -329,6 +329,11 @@ server.run(shutdown_rx).await?;
 
 Clients reach the daemon by passing a `unix://` URL to `Instance::connect`. With the [Getting Started manifest](getting_started.md#installation), add `service` alongside `sqlite`. Run this inside your async application with the default socket and pass the password you chose for `ops` at `daemon init` as `ops_password: &str`. The empty password below is only for the disposable `alice` account. Create it once, then log in directly on later runs.
 
+`Instance::connect_or_create` with a `unix://` URL also only connects: it does
+not initialize storage or start a daemon. If no daemon is listening, the call
+fails. On success, it ignores `NewAccount` and returns `(instance, None)`;
+initialize and start the daemon separately and log in with an existing account.
+
 <!-- Code block ignored: Requires a running daemon -->
 
 ```rust,ignore
@@ -346,6 +351,34 @@ let db = user.create_database(eidetica::crdt::Doc::new(), &default_key).await?;
 ```
 
 Use the same Transaction and Store calls as in the [SQLite walkthrough](getting_started.md#working-with-data). The daemon owns verification and [sync](synchronization_guide.md#embedded-sync-and-daemon-owned-sync); the client has no local `Sync` handle.
+
+### Opening and checking a database
+
+`Database::open` reads the root using the connection's session identity, which
+may not have access even when your account holds a separate key for the database.
+`Database::with_key` attaches a transaction signing key; it does not register
+the key or change the handle's service identity. For account-held keys, use
+`AccountSession::open_database`, or `open_database_with_key` to select a key
+explicitly.
+
+Treat `Instance::has_entry` and `Instance::has_database` as best-effort checks,
+not as evidence that data is absent. They use the session identity and return
+`false` on denial or I/O failure as well as on a missing entry or an empty tip
+snapshot, respectively. Don't use a `false` result to decide to create a
+replacement database. Use the scoped, fallible operations that match what you
+need to read:
+
+<!-- Code block ignored: Requires a logged-in session and known IDs -->
+
+```rust,ignore
+let db = user.open_database(&root_id).await?;
+let entry = db.get_entry(&entry_id).await?;
+let tips = db.snapshot().await?;
+```
+
+`get_entry` checks that the entry belongs to that database. `snapshot` reports
+the selected tip frontier, which can be empty even on success. Neither is a
+global existence check.
 
 ## Importing existing entries
 

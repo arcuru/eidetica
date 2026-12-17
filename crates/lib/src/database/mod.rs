@@ -447,12 +447,20 @@ impl Database {
     /// for read-only access. To perform authenticated writes, chain
     /// `.with_key(key)` after opening.
     ///
+    /// On a connected Instance, both the root check and the backing handle use
+    /// the connection's session identity. Neither `open` nor `with_key` binds
+    /// a per-database service identity. Use
+    /// [`AccountSession::open_database`](crate::AccountSession::open_database)
+    /// or [`AccountSession::open_database_with_key`](crate::AccountSession::open_database_with_key)
+    /// to open with an account-held key and its database identity.
+    ///
     /// # Arguments
     /// * `instance` - Instance handle for storage and coordination
     /// * `root_id` - The root entry ID of the database to open
     ///
     /// # Errors
-    /// Returns an error if the root entry does not exist in the backend.
+    /// Returns an error if the backend cannot read the root entry, including
+    /// when the entry is missing or the service denies access.
     ///
     /// # Example
     /// ```rust,no_run
@@ -535,7 +543,8 @@ impl Database {
     /// calling [`current_permission`](Self::current_permission).
     ///
     /// Calling `with_key` again replaces any previously-attached key — the
-    /// most recent call wins.
+    /// most recent call wins. It does not register the key on a service
+    /// connection or change the handle's bound service identity.
     ///
     /// To discover which `SigKey` identity to use for a given public key,
     /// use [`Database::find_sigkeys`].
