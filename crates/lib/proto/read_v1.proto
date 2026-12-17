@@ -5,7 +5,7 @@ package eidetica.service.v1;
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
-  // Server: Challenge, then Start and provisional Data (State only), then End and clean OK trailers.
+  // Server: Challenge, then Start and provisional Data (State or Table), then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
 }
@@ -100,6 +100,15 @@ message Context {
   Format format = 4;
   string store = 5;
   string projection = 6;
+  TableContext table = 22;
+}
+message TableContext {
+  TableMode mode = 1;
+  Snapshot base = 2; // Delta only.
+  uint32 projection_version = 3;
+  uint32 max_rows = 4;
+  uint32 max_body_bytes = 5;
+  optional bytes after_key = 6;
 }
 enum Format {
   FORMAT_UNSPECIFIED = 0;
@@ -119,6 +128,15 @@ message ReadFrame {
 message End {
   Outcome outcome = 1;
   Context context = 2; // Required and identical to Start for COMPLETE only.
+  TableCompletion table = 22; // COMPLETE for Table only.
+}
+message TableCompletion {
+  uint32 row_count = 1;
+  uint32 body_bytes = 2;
+  oneof disposition {
+    bool exhausted = 3; // Must be true.
+    bytes more = 4; // Last delivered key; may be empty.
+  }
 }
 enum Outcome {
   OUTCOME_UNSPECIFIED = 0;

@@ -8,6 +8,7 @@ use std::{
 };
 
 use futures_util::{Stream, StreamExt, task::AtomicWaker};
+use prost::Message;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::UnixStream,
@@ -29,7 +30,7 @@ use crate::{
     state::{ReadLimits, StateAdmission, StateError, StateOperation, StateReader},
 };
 
-use super::{ReadError, client::framing::CheckedBody, wire::*};
+use super::{ReadError, client::framing::CheckedBody, table_body::Disposition, wire::*};
 
 mod table;
 #[cfg(test)]
@@ -62,6 +63,8 @@ impl ReadServer {
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
                 work_timeout: WORK_TIMEOUT,
+                #[cfg(test)]
+                table_delivery: false,
             },
         })
     }
@@ -77,6 +80,12 @@ impl ReadServer {
     pub(super) fn test_read_budget(&mut self, work: Duration) -> Arc<Semaphore> {
         self.service.work_timeout = work;
         self.service.reads.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_table_delivery(mut self) -> Self {
+        self.service.table_delivery = true;
+        self
     }
 
     /// Serve until the shutdown watch changes or is dropped.
@@ -182,6 +191,8 @@ struct ReadService {
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
     work_timeout: Duration,
+    #[cfg(test)]
+    table_delivery: bool,
 }
 
 #[tonic::async_trait]
@@ -211,7 +222,7 @@ impl reads_server::Reads for ReadService {
         let Ok(permit) = self.reads.clone().try_acquire_owned() else {
             // Domain outcomes require an End frame and OK trailers, even
             // when admission fails before we read or authenticate the query.
-            let frames = futures_util::stream::iter([Ok(terminal(Outcome::Limit, None))]);
+            let frames = futures_util::stream::iter([Ok(failure_frame(Outcome::Limit))]);
             return Ok(Response::new(Box::pin(frames)));
         };
         let mut input = request.into_inner();
@@ -220,6 +231,10 @@ impl reads_server::Reads for ReadService {
         let producer = self.producer;
         let work_timeout = self.work_timeout;
         let (budget, timer) = watch::channel(Budget::proof());
+        #[cfg(test)]
+        let table_delivery = self.table_delivery;
+        #[cfg(not(test))]
+        let table_delivery = false;
         let response = async_stream::try_stream! {
             let _permit = permit;
             let query = match next_input(&mut input).await? {
@@ -252,7 +267,7 @@ impl reads_server::Reads for ReadService {
             drop(input);
             let deadline = Instant::now() + work_timeout;
             budget.send_replace(Budget { deadline, phase: Phase::Work });
-            let mut body = std::pin::pin!(produce(&instance, admission.as_deref(), producer, plan, &budget));
+            let mut body = std::pin::pin!(produce(&instance, admission.as_deref(), producer, plan, &budget, table_delivery));
             while let Some(item) = body.next().await {
                 match item {
                     Ok(frame) => yield frame,
@@ -389,10 +404,11 @@ fn frame(frame: read_frame::Frame) -> ReadFrame {
     ReadFrame { frame: Some(frame) }
 }
 
-fn terminal(outcome: Outcome, context: Option<Context>) -> ReadFrame {
+fn failure_frame(outcome: Outcome) -> ReadFrame {
     frame(read_frame::Frame::End(End {
         outcome: outcome.into(),
-        context,
+        context: None,
+        table: None,
     }))
 }
 
@@ -408,7 +424,7 @@ fn failure(error: ReadError) -> Result<ReadFrame, Status> {
         ReadError::InvalidData(_) => return Err(Status::invalid_argument("invalid read data")),
         _ => return Err(Status::internal("read did not complete")),
     };
-    Ok(terminal(outcome, None))
+    Ok(failure_frame(outcome))
 }
 
 fn engine_error(error: crate::Error) -> ReadError {
@@ -483,17 +499,17 @@ fn produce<'a>(
     producer: [u8; 16],
     plan: Plan,
     budget: &'a watch::Sender<Budget>,
+    table_delivery: bool,
 ) -> impl Stream<Item = Result<ReadFrame, ReadError>> + 'a {
     async_stream::try_stream! {
         let deadline = budget.borrow().deadline;
         let execution = ReadExecution::new(instance, admission, &plan, deadline)?;
         let limits = execution.limits;
-        let context = match &plan.operation {
+        let (context, body, store, table) = match &plan.operation {
             Operation::Capture => {
                 let cut = execution.reader.capture_bounded(&plan.database, limits).await.map_err(engine_error)?;
                 let context = plan.wire_context(producer, cut.snapshot());
-                yield frame(read_frame::Frame::Start(context.clone()));
-                context
+                (context, Vec::new(), None, None)
             }
             Operation::State { at, store } => {
                 let projection = execution.reader.read_doc_bounded_with_cut_mask(&plan.context(at), store, limits, |hide| {
@@ -504,22 +520,67 @@ fn produce<'a>(
                 let body = encode_doc(&projection.value);
                 drop(projection);
                 check_deadline(limits.deadline)?;
-                let body = body?;
                 let context = plan.wire_context(producer, at);
-                yield frame(read_frame::Frame::Start(context.clone()));
-                // The independent admission policy can stop delivery after Start.
-                for chunk in body.chunks(CHUNK_BYTES) {
-                    execution.recheck_store(store)?;
-                    yield frame(read_frame::Frame::Data(chunk.to_vec()));
-                }
-                execution.recheck_store(store)?;
-                context
+                (context, body?, Some(store.as_str()), None)
+            }
+            Operation::Table(table) if table_delivery => {
+                let TableCut { store, target, base } = &table.selection;
+                let position = table.after.as_deref();
+                let output = if let Some(base) = base {
+                    execution.table_delta(base, target, store, table.budget, position).await?
+                } else {
+                    execution.table_page(target, store, table.budget, position).await?
+                };
+                let disposition = match output.completion.disposition {
+                    Disposition::Exhausted => table_completion::Disposition::Exhausted(true),
+                    Disposition::More(key) => table_completion::Disposition::More(key),
+                };
+                let completion = TableCompletion {
+                    row_count: output.completion.rows as u32,
+                    body_bytes: output.completion.bytes as u32,
+                    disposition: Some(disposition),
+                };
+                let context = plan.wire_context(producer, target);
+                (context, output.body, Some(store.as_str()), Some(completion))
             }
             Operation::Table(_) => Err(ReadError::Unsupported)?,
         };
+        let is_table = table.is_some();
+        let start = frame(read_frame::Frame::Start(context.clone()));
+        let end = frame(read_frame::Frame::End(End {
+            outcome: Outcome::Complete.into(),
+            context: Some(context),
+            table,
+        }));
+        if is_table {
+            // Check the real echoed controls, including the completion key,
+            // before sending any provisional output.
+            check_message(&start)?;
+            check_message(&end)?;
+            execution.recheck_store(store.expect("Table always has a Store"))?;
+        }
+        yield start;
+        if let Some(store) = store {
+            for chunk in body.chunks(CHUNK_BYTES) {
+                let data = frame(read_frame::Frame::Data(chunk.to_vec()));
+                if is_table {
+                    check_message(&data)?;
+                }
+                execution.recheck_store(store)?;
+                yield data;
+            }
+            execution.recheck_store(store)?;
+        }
         check_deadline(limits.deadline)?;
-        yield terminal(Outcome::Complete, Some(context));
+        yield end;
     }
+}
+
+fn check_message(frame: &ReadFrame) -> Result<(), ReadError> {
+    if frame.encoded_len() > MESSAGE_BYTES {
+        return Err(ReadError::Limit);
+    }
+    Ok(())
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), ReadError> {

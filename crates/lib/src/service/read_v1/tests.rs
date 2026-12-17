@@ -418,7 +418,8 @@ fn table_query_transcript_binds_modes_cuts_position_budgets_and_challenge() {
         producer: PRODUCER.to_vec(),
         nonce: (16..48).collect(),
     };
-    let transcript = |request, challenge| Plan::parse(request).unwrap().transcript(challenge);
+    let transcript =
+        |request, challenge: &Challenge| Plan::parse(request).unwrap().transcript(challenge);
     let prefix = transcript(capture.clone(), &challenge);
     let page = table_query(capture.clone(), TableMode::Page);
     let mut delta = table_query(capture, TableMode::Delta);
@@ -464,7 +465,8 @@ fn table_query_transcript_binds_modes_cuts_position_budgets_and_challenge() {
         .tips = vec![FIXTURE_DB.into(), FIXTURE_TIP.into()];
     let plan = Plan::parse(delta.clone()).unwrap();
     let proof = key().signing_key().sign(&plan.transcript(&challenge));
-    let verify = |query, challenge| plan.key.verify(&transcript(query, challenge), &proof);
+    let verify =
+        |query, challenge: &Challenge| plan.key.verify(&transcript(query, challenge), &proof);
     verify(canonical, &challenge).unwrap();
     for mutate in [
         (|q| table(q).max_rows += 1) as fn(&mut Query),
@@ -697,6 +699,9 @@ enum Script {
     LateLimit,
     LateRefusal,
     LateAbsence,
+    StrayTableStart,
+    StrayTableComplete,
+    StrayTableFailure,
 }
 
 #[derive(Clone, Copy)]
@@ -852,8 +857,12 @@ impl reads_server::Reads for Script {
             };
             let plan = Plan::parse(query).unwrap();
             let frame = |frame| ReadFrame { frame: Some(frame) };
-            if matches!(script, Script::EarlyLimit | Script::EarlyLimitLostTrailers) {
-                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+            if matches!(script, Script::EarlyLimit | Script::EarlyLimitLostTrailers | Script::StrayTableFailure) {
+                yield frame(Frame::End(End {
+                    outcome: Outcome::Limit.into(),
+                    context: None,
+                    table: matches!(script, Script::StrayTableFailure).then(TableCompletion::default),
+                }));
                 let tail = input.message().await?;
                 assert!(tail.is_none());
                 if matches!(script, Script::EarlyLimitLostTrailers) {
@@ -891,6 +900,9 @@ impl reads_server::Reads for Script {
                 Script::WrongStore => context.store.push('x'),
                 _ => {}
             }
+            if matches!(script, Script::StrayTableStart) {
+                context.table = Some(TableContext::default());
+            }
             yield frame(Frame::Start(context.clone()));
             if matches!(plan.operation, Operation::State { .. }) {
                 // Even a complete, decodable body must remain provisional.
@@ -902,7 +914,7 @@ impl reads_server::Reads for Script {
                     _ => None,
                 };
                 if let Some(outcome) = failure {
-                    yield frame(Frame::End(End { outcome: outcome.into(), context: None }));
+                    yield frame(Frame::End(End { outcome: outcome.into(), context: None, table: None }));
                     return;
                 }
             }
@@ -910,10 +922,14 @@ impl reads_server::Reads for Script {
                 return;
             }
             if matches!(script, Script::LimitAfterStart) {
-                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None, table: None }));
                 return;
             }
-            yield frame(Frame::End(End { outcome: Outcome::Complete.into(), context: Some(context) }));
+            yield frame(Frame::End(End {
+                outcome: Outcome::Complete.into(),
+                context: Some(context),
+                table: matches!(script, Script::StrayTableComplete).then(TableCompletion::default),
+            }));
             if matches!(script, Script::LostTrailers) {
                 // Make the terminal available before injecting non-OK trailers.
                 tokio::task::yield_now().await;
@@ -1294,6 +1310,22 @@ async fn state_requires_negotiation_matching_context_and_clean_completion() {
 }
 
 #[tokio::test]
+async fn capture_and_state_reject_table_metadata() {
+    for state in [false, true] {
+        for script in [
+            Script::StrayTableStart,
+            Script::StrayTableComplete,
+            Script::StrayTableFailure,
+        ] {
+            assert!(matches!(
+                scripted_read(script, state).await,
+                Err(ReadError::InvalidData(_))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn capture_denies_replayed_proof_before_admission() {
     use std::sync::{
         Arc,
@@ -1421,6 +1453,7 @@ async fn capture_denies_replayed_proof_before_admission() {
         };
         assert_eq!(end.outcome, i32::from(expected));
         assert_eq!(end.context.is_some(), expected == Outcome::Complete);
+        assert!(end.table.is_none());
         assert!(response.message().await.unwrap().is_none());
     }
     assert_eq!(admitted.load(Ordering::Relaxed), 1);
@@ -1430,4 +1463,221 @@ async fn capture_denies_replayed_proof_before_admission() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+async fn signed_frames(
+    client: &mut reads_client::ReadsClient<tonic::transport::Channel>,
+    key: &DatabaseKey,
+    query: Query,
+    producer: &[u8],
+) -> Vec<read_frame::Frame> {
+    let plan = Plan::parse(query.clone()).unwrap();
+    let (send, recv) = mpsc::channel(1);
+    send.try_send(ReadInput {
+        frame: Some(read_input::Frame::Query(query)),
+    })
+    .unwrap();
+    let mut request = Request::new(ReceiverStream::new(recv));
+    request.set_timeout(Duration::from_secs(5));
+    let mut body = client.read(request).await.unwrap().into_inner();
+    let Some(read_frame::Frame::Challenge(challenge)) =
+        body.message().await.unwrap().unwrap().frame
+    else {
+        panic!("expected proof challenge");
+    };
+    assert_eq!(challenge.producer, producer);
+    send.send(ReadInput {
+        frame: Some(read_input::Frame::Signature(
+            key.signing_key().sign(&plan.transcript(&challenge)),
+        )),
+    })
+    .await
+    .unwrap();
+    drop(send);
+    let mut frames = Vec::new();
+    while let Some(frame) = body.message().await.unwrap() {
+        assert!(frame.encoded_len() <= MESSAGE_BYTES);
+        frames.push(frame.frame.unwrap());
+    }
+    frames
+}
+
+#[tokio::test]
+async fn table_delivery_completes_signed_bounded_suffixes() -> crate::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    use crate::store::Table;
+
+    use super::table_body::{Budget, Completion, Decoder, Disposition, Mode};
+    use read_frame::Frame;
+    use table_completion::Disposition as WireDisposition;
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await?;
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+    let tx = db.new_transaction().await?;
+    let rows = tx.get_store::<Table<String>>("rows").await?;
+    for name in ["", "a"] {
+        rows.set(name, "x".into()).await?;
+    }
+    let before = Cut::from([tx.commit().await?]);
+    let tx = db.new_transaction().await?;
+    let rows = tx.get_store::<Table<String>>("rows").await?;
+    for name in ["", "a"] {
+        rows.set(name, "y".into()).await?;
+    }
+    let after = Cut::from([tx.commit().await?]);
+
+    let admissions_left = Arc::new(AtomicUsize::new(usize::MAX));
+    let remaining = admissions_left.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path)
+        .await?
+        .with_table_delivery()
+        .with_state_admission(Arc::new(move |_, _| remaining.fetch_sub(1, Relaxed) != 0));
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = reads_client::ReadsClient::new(channel);
+    let caps = client
+        .get_capabilities(CapabilityRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!caps.table_v1);
+    let producer: [u8; 16] = caps.producer.try_into().unwrap();
+
+    for (base, mode, bytes) in [(None, Mode::Page, 9), (Some(&before), Mode::Delta, 14)] {
+        let mut request = table_query(
+            query(&key, db.root_id()),
+            if base.is_some() {
+                TableMode::Delta
+            } else {
+                TableMode::Page
+            },
+        );
+        let selection = table(&mut request).selection.as_mut().unwrap();
+        selection.target = Some(snapshot(if base.is_some() { &after } else { &before }));
+        selection.base = base.map(snapshot);
+        table(&mut request).max_body_bytes = bytes;
+
+        for (position, expected) in [
+            (None, Some(b"".as_slice())),
+            (Some(b"".as_slice()), Some(b"a".as_slice())),
+            (Some(b"a".as_slice()), None),
+        ] {
+            let mut request = request.clone();
+            if let Some(position) = position {
+                resume(&mut request, Some(position.to_vec()));
+            }
+            let plan = Plan::parse(request.clone()).unwrap();
+            let replies = signed_frames(&mut client, &key, request, &producer).await;
+            let [Frame::Start(start), data @ .., Frame::End(end)] = replies.as_slice() else {
+                panic!("expected Start and Complete, got {replies:?}");
+            };
+            assert_eq!(*start, plan.wire_context(producer, &after));
+            assert_eq!(
+                start.at,
+                Some(snapshot(if base.is_some() { &after } else { &before }))
+            );
+            assert_eq!(start.format, i32::from(Format::Table));
+            let table = start.table.as_ref().unwrap();
+            assert_eq!(
+                table.mode,
+                i32::from(if base.is_some() {
+                    TableMode::Delta
+                } else {
+                    TableMode::Page
+                })
+            );
+            assert_eq!(table.base, base.map(snapshot));
+            assert_eq!(table.max_rows, 2);
+            assert_eq!(table.max_body_bytes, bytes);
+            assert_eq!(table.after_key.as_deref(), position);
+            assert_eq!(end.outcome, i32::from(Outcome::Complete));
+            assert_eq!(end.context.as_ref(), Some(start));
+            let meta = end.table.as_ref().unwrap();
+            let disposition = if position.is_none() {
+                assert_eq!(meta.disposition, Some(WireDisposition::More(Vec::new())));
+                Disposition::More(Vec::new())
+            } else {
+                assert_eq!(meta.disposition, Some(WireDisposition::Exhausted(true)));
+                Disposition::Exhausted
+            };
+            let mut decoder = Decoder::new(
+                mode,
+                Budget {
+                    rows: 2,
+                    bytes: bytes as usize,
+                },
+                position,
+                OBJECT_BYTES,
+                CHUNK_BYTES,
+            )
+            .unwrap();
+            for frame in data {
+                let Frame::Data(chunk) = frame else {
+                    panic!("expected Data")
+                };
+                decoder.push(chunk).unwrap();
+            }
+            let rows = decoder
+                .finish(&Completion {
+                    rows: meta.row_count as usize,
+                    bytes: meta.body_bytes as usize,
+                    disposition,
+                })
+                .unwrap();
+            assert_eq!(rows.len(), usize::from(expected.is_some()));
+            if let Some(key) = expected {
+                assert_eq!(rows[0].key.as_deref(), Some(key));
+                assert_eq!(
+                    rows[0].old_json.as_deref(),
+                    base.map(|_| b"\"x\"".as_slice())
+                );
+                assert_eq!(
+                    rows[0].new_json.as_deref(),
+                    Some(if base.is_some() { b"\"y\"" } else { b"\"x\"" }.as_slice())
+                );
+            }
+        }
+
+        let mut too_small = request.clone();
+        table(&mut too_small).max_body_bytes = 7;
+        let replies = signed_frames(&mut client, &key, too_small, &producer).await;
+        let [Frame::End(end)] = replies.as_slice() else {
+            panic!("Limit must precede Start")
+        };
+        assert_eq!(end.outcome, i32::from(Outcome::Limit));
+        assert!(end.context.is_none() && end.table.is_none());
+
+        // Accept the native admission, adapter result, Start and single Data;
+        // withdraw permission at the check immediately before Complete.
+        admissions_left.store(4, Relaxed);
+        let replies = signed_frames(&mut client, &key, request, &producer).await;
+        let [Frame::Start(_), Frame::Data(_), Frame::End(end)] = replies.as_slice() else {
+            panic!("expected refusal after Data, got {replies:?}")
+        };
+        assert_eq!(end.outcome, i32::from(Outcome::Refused));
+        assert!(end.context.is_none() && end.table.is_none());
+    }
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    Ok(())
 }

@@ -119,19 +119,27 @@ pub(super) enum Operation {
 }
 
 pub(super) struct TablePlan {
-    selection: TableCut,
-    budget: Budget,
-    after: Option<Vec<u8>>,
+    pub(super) selection: TableCut,
+    pub(super) budget: Budget,
+    pub(super) after: Option<Vec<u8>>,
 }
 
 #[derive(PartialEq, Eq)]
-struct TableCut {
-    store: String,
-    target: Cut,
-    base: Option<Cut>, // Present exactly for Delta.
+pub(super) struct TableCut {
+    pub(super) store: String,
+    pub(super) target: Cut,
+    pub(super) base: Option<Cut>, // Present exactly for Delta.
 }
 
 impl TableCut {
+    fn mode(&self) -> TableMode {
+        if self.base.is_some() {
+            TableMode::Delta
+        } else {
+            TableMode::Page
+        }
+    }
+
     fn parse(selection: Option<TableSelection>) -> Result<Self, ReadError> {
         let selection = selection.ok_or(ReadError::Unsupported)?;
         if selection.format != Format::Table as i32
@@ -202,12 +210,7 @@ impl TablePlan {
             target,
             base,
         } = &self.selection;
-        let mode = if base.is_some() {
-            TableMode::Delta
-        } else {
-            TableMode::Page
-        };
-        dst.extend_from_slice(&[TABLE_OP, mode as u8]);
+        dst.extend_from_slice(&[TABLE_OP, self.selection.mode() as u8]);
         field(dst, TABLE_PROJECTION.as_bytes());
         dst.extend_from_slice(&TABLE_PROJECTION_VERSION.to_be_bytes());
         dst.push(Format::Table as u8);
@@ -363,12 +366,29 @@ impl Plan {
     }
 
     pub fn wire_context(&self, producer: [u8; 16], captured: &Cut) -> Context {
-        let (at, format, store, projection) = match &self.operation {
-            Operation::Capture => (captured, Format::Snapshot, "", ""),
-            Operation::State { at, store } => {
-                (at, Format::Doc, store.as_str(), ComputedDoc::PROJECTION)
-            }
-            Operation::Table(_) => unreachable!("Table delivery is not bound"),
+        let (at, format, store, projection, table) = match &self.operation {
+            Operation::Capture => (captured, Format::Snapshot, "", "", None),
+            Operation::State { at, store } => (
+                at,
+                Format::Doc,
+                store.as_str(),
+                ComputedDoc::PROJECTION,
+                None,
+            ),
+            Operation::Table(table) => (
+                &table.selection.target,
+                Format::Table,
+                table.selection.store.as_str(),
+                TABLE_PROJECTION,
+                Some(TableContext {
+                    mode: table.selection.mode().into(),
+                    base: table.selection.base.as_ref().map(snapshot),
+                    projection_version: TABLE_PROJECTION_VERSION,
+                    max_rows: table.budget.rows as u32,
+                    max_body_bytes: table.budget.bytes as u32,
+                    after_key: table.after.clone(),
+                }),
+            ),
         };
         Context {
             producer: producer.to_vec(),
@@ -377,6 +397,7 @@ impl Plan {
             format: format.into(),
             store: store.to_owned(),
             projection: projection.to_owned(),
+            table,
         }
     }
 }

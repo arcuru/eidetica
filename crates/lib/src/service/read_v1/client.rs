@@ -258,6 +258,9 @@ impl ReadClient {
         if end.context.as_ref() != Some(&start) {
             return Err(ReadError::InvalidData("terminal context mismatch"));
         }
+        if end.table.is_some() {
+            return Err(ReadError::InvalidData("unexpected Table completion"));
+        }
         Ok((
             Source {
                 producer: self.producer,
@@ -289,8 +292,8 @@ async fn clean_end(body: &mut Streaming<ReadFrame>, deadline: Instant) -> Result
 }
 
 fn failure(end: End, proven_state: bool) -> ReadError {
-    if end.context.is_some() {
-        return ReadError::InvalidData("failure with success context");
+    if end.context.is_some() || end.table.is_some() {
+        return ReadError::InvalidData("failure with success metadata");
     }
     match Outcome::try_from(end.outcome) {
         Ok(Outcome::Refused) => ReadError::Refused,
