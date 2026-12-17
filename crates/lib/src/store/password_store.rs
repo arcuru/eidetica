@@ -1344,6 +1344,7 @@ impl<S: Store> PasswordStore<S> {
             .inspect_wrapped(&self.name, entry, declares_inner)
             .await
     }
+
     /// Whether an authenticated Store needs the current KDF envelope or higher costs.
     ///
     /// This never changes metadata. Call after `open()` and explicitly opt into
@@ -1399,14 +1400,15 @@ impl<S: Store> PasswordStore<S> {
                 .password,
             &self.name,
         )?;
-        config.wrapped_key = Some(EncryptedFragment::encrypt(
+        let wrapped_key = EncryptedFragment::encrypt(
             wrapping_key.as_bytes(),
             self.data_key
                 .as_ref()
                 .expect("Unlocked state requires data key")
                 .as_bytes(),
             &self.name,
-        )?);
+        )?;
+        config.wrapped_key = Some(wrapped_key.clone());
         drop(wrapping_key);
         if Self::uses_literal_registration() {
             // Declare the new outer Type without redeclaring the protected Type.
@@ -1414,7 +1416,7 @@ impl<S: Store> PasswordStore<S> {
             index.entry(&self.name, true).await?;
             let mut patch = Doc::new();
             patch.set("encryption", Value::Doc(config.encryption.clone().into()));
-            patch.set("wrapped_key", Value::Doc(config.wrapped_key.clone().unwrap().into()));
+            patch.set("wrapped_key", Value::Doc(wrapped_key.into()));
             index.set_literal_entry(&self.name, Self::type_id(), patch).await?;
         } else {
             self.set_config(config.clone().into()).await?;

@@ -126,7 +126,10 @@ Entries, opaque cached state, and projected row caches.
 ### `_index` configuration
 
 New `_index` registry entries have type `encrypted:password:v1`; loading also accepts
-`encrypted:password:v0`. The configuration is an atomic `Doc`
+`encrypted:password:v0`. Structured Store upgrades declare the new outer Type and patch only
+`encryption` and `wrapped_key`, so the original inner Type declaration remains attributable.
+Historical lookup authenticates `wrapped_config` with the unlocked data key, without deriving
+keys from historical KDF parameters. The complete configuration is an atomic `Doc`
 with this logical shape:
 
 ```text
