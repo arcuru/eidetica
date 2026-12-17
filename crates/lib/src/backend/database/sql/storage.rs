@@ -1337,7 +1337,20 @@ pub async fn put_blob(backend: &SqlxBackend, cid: &ID, data: Vec<u8>) -> Result<
             .fetch_one(&mut *tx)
             .await
             .sql_context("Failed to read existing blob tier")?;
-        parse_file_id(file_id)?
+        let file_id = parse_file_id(file_id)?;
+        // A matching key doesn't guarantee intact bytes or Bao metadata.
+        // Repair in place so the file generation, recency and pins survive.
+        sqlx::query(
+            "UPDATE blobs SET size = $2, data = $3, outboard = $4 WHERE cid = $1 RETURNING 1",
+        )
+        .bind(&cid)
+        .bind(size)
+        .bind(file_id.is_none().then_some(data.as_slice()))
+        .bind(&outboard)
+        .fetch_one(&mut *tx)
+        .await
+        .sql_context("Failed to repair existing blob")?;
+        file_id
     };
     if let Some(file_id) = file_id {
         let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;

@@ -2358,6 +2358,68 @@ async fn blob_missing_required_index_ancestry_refuses_without_writes() {
 }
 
 #[tokio::test]
+async fn blob_retry_repairs_existing_tier_after_reopen() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap();
+    let inline = vec![7u8; 40_000];
+    let disk = vec![8u8; 40_000];
+    let inline_id = crate::ID::from_bytes(&inline);
+    let disk_id = crate::ID::from_bytes(&disk);
+    // Enabling the file tier must not move an existing large inline row.
+    backend.put_blob(&inline_id, inline.clone()).await.unwrap();
+    let backend = backend.with_blob_dir(dir.path());
+    backend.put_blob(&disk_id, disk.clone()).await.unwrap();
+    let file = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for cid in [&inline_id, &disk_id] {
+        backend.pin_blob("a", "db", cid).await.unwrap();
+    }
+    let damaged = vec![0u8; inline.len()];
+    std::fs::write(&file, &damaged).unwrap();
+    sqlx::query("UPDATE blobs SET data = $1 WHERE file_id IS NULL")
+        .bind(&damaged)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for cid in [&inline_id, &disk_id] {
+        assert!(backend.get_blob(cid).await.is_err());
+    }
+    sqlx::query("UPDATE blobs SET size = 1, outboard = $1")
+        .bind(Vec::<u8>::new())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (cid, bytes) in [(&inline_id, &inline), (&disk_id, &disk)] {
+        backend.put_blob(cid, bytes.clone()).await.unwrap();
+    }
+    db.close_backend(backend).await;
+
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    assert_eq!(std::fs::read(file).unwrap(), disk);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    for (cid, bytes) in [(inline_id, inline), (disk_id, disk)] {
+        assert!(backend.pinned_cids().await.unwrap().contains(&cid));
+        assert_eq!(
+            backend.get_blob_header(&cid).await.unwrap(),
+            Some((
+                bytes.len() as u64,
+                crate::blob::bao::compute_outboard(&bytes)
+            ))
+        );
+        assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(bytes));
+    }
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn blob_corrupt_range_metadata_returns_error() {
     check_blob_range_metadata(false).await;
     check_blob_range_metadata(true).await;
