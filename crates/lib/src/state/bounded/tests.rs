@@ -406,6 +406,37 @@ async fn capture_caps_and_admission() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn bounded_store_difference_refuses_before_read_work() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let context = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let root = db.root_id().clone();
+    let admit = move |database: &ID, operation: StateOperation<'_>| {
+        database != &root || !matches!(operation, StateOperation::StoreDifference { store: "x" })
+    };
+    let reader = reader.with_admission(Some(&admit));
+
+    // The first budget checkpoint would return Limit before touching history.
+    let expired = CaptureLimits {
+        deadline: Instant::now(),
+        ..limits()
+    };
+    for (store, expected) in [("x", StateError::Refused), ("other", StateError::Limit)] {
+        let result = reader
+            .read_store_difference(&context, store, &Snapshot::EMPTY, expired)
+            .await;
+        assert!(
+            matches!(&result, Err(Error::State(error)) if *error == expected),
+            "{store}: expected {expected:?}, got {result:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn bounded_store_difference_requires_a_closed_replay_prefix() -> Result<()> {
     let root = Entry::root_builder()
