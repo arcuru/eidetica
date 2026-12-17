@@ -1,4 +1,4 @@
-//! Internal bridge to one bounded Table result. No wire operation selects it yet.
+//! Internal bridge to one bounded Table result.
 
 use crate::{
     Snapshot,
@@ -10,7 +10,6 @@ use super::{OBJECT_BYTES, ReadError, ReadExecution, check_deadline, engine_error
 
 impl ReadExecution<'_> {
     // `position` must come from the matching authenticated Table request.
-    #[cfg_attr(not(test), expect(dead_code, reason = "pending Table request binding"))]
     async fn table_page(
         &self,
         at: &Snapshot,
@@ -52,7 +51,6 @@ impl ReadExecution<'_> {
     }
 
     // `position` must come from the matching authenticated Table request.
-    #[cfg_attr(not(test), expect(dead_code, reason = "pending Table request binding"))]
     async fn table_delta(
         &self,
         before: &Snapshot,
@@ -162,7 +160,7 @@ mod tests {
             database: db.root_id().clone(),
             key: key.public_key(),
             identity: key.identity().clone(),
-            operation: Operation::Capture, // No Table proof DTO exists yet.
+            operation: Operation::Capture, // This test calls the native adapters directly.
         };
         let cuts = (plan.context(&before), plan.context(&after));
         let execute = || ReadExecution::new(&instance, None, &plan).unwrap();
