@@ -51,11 +51,13 @@ type Change = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 #[derive(Debug)]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "private result pending two-cut authorization")
+    expect(dead_code, reason = "private result pending service integration")
 )]
 pub(super) struct DeltaPage {
     pub rows: Vec<Change>,
     pub next: Option<DeltaCursor>,
+    #[cfg(test)]
+    remaining_input: ReadLimits,
 }
 
 impl StateReader<'_> {
@@ -71,11 +73,37 @@ impl StateReader<'_> {
         request: PageRequest<'_>,
     ) -> Result<Page> {
         match self
-            .read_bounded(context, store, limits, Some(request))
+            .read_bounded(context, store, limits, ProjectionRequest::Table(request))
             .await?
         {
             Projection::Table(page) => Ok(page),
-            Projection::Doc(_) => unreachable!(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "private source pending service integration")
+    )]
+    async fn read_table_delta(
+        &self,
+        before: &ReadContext,
+        after: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+        request: DeltaRequest<'_>,
+    ) -> Result<DeltaPage> {
+        match self
+            .read_bounded(
+                before,
+                store,
+                limits,
+                ProjectionRequest::Delta(after, request),
+            )
+            .await?
+        {
+            Projection::Delta(page) => Ok(page),
+            _ => unreachable!(),
         }
     }
 }
@@ -166,10 +194,6 @@ impl Read<'_> {
 
     /// Projection only. The caller must authorize and prove both cuts against
     /// this Read's anchor under its shared budget and deadline before calling.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "private source pending two-cut authorization")
-    )]
     pub(super) async fn table_delta(
         &mut self,
         before: &ReadContext,
@@ -178,12 +202,9 @@ impl Read<'_> {
         request: DeltaRequest<'_>,
     ) -> Result<DeltaPage> {
         check_store_name(store)?;
-        if [before, after]
-            .iter()
-            .any(|cut| cut.database() != self.tree || cut.scope() != ReadScope::Verified)
-            || request
-                .cursor
-                .is_some_and(|c| &c.before != before || &c.after != after || c.store != store)
+        if request
+            .cursor
+            .is_some_and(|c| &c.before != before || &c.after != after || c.store != store)
         {
             return Err(StateError::InvalidBoundary.into());
         }
@@ -259,6 +280,8 @@ impl Read<'_> {
                     return Ok(DeltaPage {
                         rows,
                         next: Some(next),
+                        #[cfg(test)]
+                        remaining_input: self.budget.0,
                     });
                 }
                 remaining -= size;
@@ -266,7 +289,12 @@ impl Read<'_> {
             }
             self.budget.checkpoint()?;
             if end.is_none() {
-                return Ok(DeltaPage { rows, next: None });
+                return Ok(DeltaPage {
+                    rows,
+                    next: None,
+                    #[cfg(test)]
+                    remaining_input: self.budget.0,
+                });
             }
             key = end;
         }
@@ -326,12 +354,18 @@ fn row_size<'a>(key: &[u8], values: impl IntoIterator<Item = &'a [u8]>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        },
+    };
 
     use super::*;
     use crate::{
         Database, Instance,
-        auth::crypto::generate_keypair,
+        auth::{AuthKey, Permission, crypto::generate_keypair},
         database::DatabaseKey,
         state::bounded::tests::{instance, limits},
         store::DocStore,
@@ -342,6 +376,25 @@ mod tests {
             rows: 1,
             bytes: 1024,
             cursor,
+        }
+    }
+
+    fn delta_request(cursor: Option<&DeltaCursor>) -> DeltaRequest<'_> {
+        DeltaRequest {
+            rows: 1,
+            bytes: 1024,
+            cursor,
+        }
+    }
+
+    fn delta_limits() -> ReadLimits {
+        // Two cuts, their authority proofs, and repeats for ordered windows.
+        ReadLimits {
+            max_entries: 128,
+            max_bytes: 256 * 1024,
+            max_discovered: 128,
+            max_edges: 256,
+            ..limits()
         }
     }
 
@@ -531,9 +584,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delta_proves_and_authorizes_both_cuts_on_every_page() -> Result<()> {
+        let limit = delta_limits();
+        let instance = instance().await?;
+        let owner = generate_keypair().0;
+        let (member, pubkey) = generate_keypair();
+        let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+        let owner = DatabaseKey::new(owner);
+        let owner = StateReader::new(&instance, &owner);
+        let member = DatabaseKey::new(member);
+        let admissions = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&admissions);
+        let admit = move |_: &ID, op: StateOperation<'_>| {
+            count.fetch_add(1, Relaxed);
+            matches!(op, StateOperation::ReadDoc { store: "rows" })
+        };
+        let reader = StateReader::new(&instance, &member).with_admission(Some(&admit));
+
+        let tx = db.new_transaction().await?;
+        tx.get_store::<Table<String>>("rows").await?;
+        tx.commit().await?;
+        let denied = owner.capture(db.root_id(), ReadScope::Verified).await?;
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(&pubkey, AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+        let before = owner.capture(db.root_id(), ReadScope::Verified).await?;
+        let tx = db.new_transaction().await?;
+        let table = tx.get_store::<Table<String>>("rows").await?;
+        table.set("a", "one".into()).await?;
+        table.set("b", "two".into()).await?;
+        tx.commit().await?;
+        let after = owner.capture(db.root_id(), ReadScope::Verified).await?;
+
+        // Current Read permits a comparison including a pre-grant cut.
+        let first = reader
+            .read_table_delta(&denied, &after, "rows", limit, delta_request(None))
+            .await?;
+        assert_eq!(admissions.load(Relaxed), 1);
+        let cursor = first.next.as_ref().expect("second change");
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?.revoke_auth_key(&pubkey).await?;
+        tx.commit().await?;
+        let current = owner.capture(db.root_id(), ReadScope::Verified).await?;
+        let result = reader
+            .read_table_delta(&denied, &after, "rows", limit, delta_request(Some(cursor)))
+            .await;
+        assert!(matches!(result, Err(Error::State(StateError::Denied))));
+
+        // Both pinned Settings grant Read independently after revocation.
+        let request = DeltaRequest {
+            rows: 2,
+            ..delta_request(None)
+        };
+        let historical = reader
+            .read_table_delta(&before, &after, "rows", limit, request)
+            .await?;
+        assert_eq!(
+            historical.rows,
+            [
+                (b"a".to_vec(), None, Some(b"\"one\"".to_vec())),
+                (b"b".to_vec(), None, Some(b"\"two\"".to_vec())),
+            ]
+        );
+        assert!(historical.next.is_none());
+
+        let ghost = ID::from_dagcbor_bytes(b"unreachable cut");
+        let invalid = ReadContext::at(
+            db.root_id().clone(),
+            Snapshot::from([ghost.clone()]),
+            ReadScope::Verified,
+        );
+        let foreign = ReadContext::at(ghost, after.snapshot().clone(), ReadScope::Verified);
+        let raw = ReadContext::at(
+            db.root_id().clone(),
+            after.snapshot().clone(),
+            ReadScope::AllowUnverified,
+        );
+        for (other, error) in [
+            (&invalid, StateError::InvalidBoundary),
+            (&raw, StateError::UnsupportedProjection),
+            (&denied, StateError::Denied),
+            (&current, StateError::Denied),
+        ] {
+            for (a, b) in [(&before, other), (other, &before)] {
+                let result = reader.read_table_delta(a, b, "rows", limit, request).await;
+                assert!(
+                    matches!(result, Err(Error::State(StateError::Denied))),
+                    "{result:?}"
+                );
+                if error != StateError::Denied {
+                    let result = owner.read_table_delta(a, b, "rows", limit, request).await;
+                    assert!(
+                        matches!(result, Err(Error::State(actual)) if actual == error),
+                        "{result:?}"
+                    );
+                }
+            }
+        }
+        for (caller, expected) in [
+            (&owner, StateError::InvalidBoundary),
+            (&reader, StateError::Denied),
+        ] {
+            let result = caller
+                .read_table_delta(&before, &foreign, "rows", limit, request)
+                .await;
+            assert!(
+                matches!(result, Err(Error::State(actual)) if actual == expected),
+                "{result:?}"
+            );
+        }
+
+        // The frontier budget fits the anchor and first grant, but not the
+        // second proof. A projection failure after both grants is visible.
+        let tight = ReadLimits {
+            max_tips: current.snapshot().len() + before.snapshot().len(),
+            ..limit
+        };
+        let result = reader
+            .read_table_delta(&before, &after, "rows", tight, request)
+            .await;
+        assert!(
+            matches!(result, Err(Error::State(StateError::Denied))),
+            "{result:?}"
+        );
+        let result = reader
+            .read_table_delta(
+                &before,
+                &after,
+                "rows",
+                limit,
+                DeltaRequest {
+                    bytes: 1,
+                    ..request
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(Error::State(StateError::Limit))),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn delta_matches_cold_forks_with_asymmetric_overflow() -> Result<()> {
         let instance = instance().await?;
-        let backend = instance.require_local_engine()?;
         for (duplicate, receipt) in [(false, false), (false, true), (true, false), (true, true)] {
             let owner = generate_keypair().0;
             let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
@@ -593,8 +790,14 @@ mod tests {
                 [b"a-input".as_slice(), b"b-final", b"m-update", b"n-delete"]
             );
 
-            // Advance again so both compared cuts are historical. The new
-            // anchor must not contribute rows to the pinned comparison.
+            let limit = delta_limits();
+            let first = reader
+                .read_table_delta(&before, &after, "rows", limit, delta_request(None))
+                .await?;
+            assert_eq!(first.rows, expected[..1]);
+            let first_cursor = first.next.expect("further differences");
+            // Resume after both cuts become historical. The new anchor
+            // must not contribute rows to the pinned comparison.
             let tx = db.new_transaction().await?;
             tx.get_store::<Table<String>>("rows")
                 .await?
@@ -602,30 +805,34 @@ mod tests {
                 .await?;
             tx.commit().await?;
             let anchor = reader.capture(db.root_id(), ReadScope::Verified).await?;
-            let limit = ReadLimits {
-                max_entries: 128,
-                max_discovered: 128,
-                ..limits()
-            };
-            let mut budget = CaptureBudget(limit, Some(limit.max_tips));
-            let mut read = Read {
-                backend: backend.as_ref(),
-                tree: db.root_id(),
-                anchor: anchor.snapshot(),
-                budget: &mut budget,
-            };
             let request = DeltaRequest {
                 rows: expected.len(),
                 bytes: 1024,
                 cursor: None,
             };
+            let resumed = reader
+                .read_table_delta(
+                    &before,
+                    &after,
+                    "rows",
+                    limit,
+                    DeltaRequest {
+                        cursor: Some(&first_cursor),
+                        ..request
+                    },
+                )
+                .await?;
+            assert_eq!(resumed.rows, expected[1..]);
+            assert!(resumed.next.is_none());
             // With asymmetric overflow the first window ends at suppressed
             // n-delete. Both sides agree on the omitted y/z tail in all cases.
-            let page = read.table_delta(&before, &after, "rows", request).await?;
+            let page = reader
+                .read_table_delta(&before, &after, "rows", limit, request)
+                .await?;
             assert_eq!(page.rows, expected);
             assert!(page.next.is_none());
-            let loads = limit.max_entries - read.budget.0.max_entries;
-            let bytes = limit.max_bytes - read.budget.0.max_bytes;
+            let loads = limit.max_entries - page.remaining_input.max_entries;
+            let bytes = limit.max_bytes - page.remaining_input.max_bytes;
             eprintln!("Table delta with unchanged tail: {loads} daemon loads, {bytes} input bytes");
             for tight in [
                 ReadLimits {
@@ -637,18 +844,27 @@ mod tests {
                     ..limit
                 },
                 ReadLimits {
+                    max_tips: anchor.snapshot().len()
+                        + before.snapshot().len()
+                        + after.snapshot().len()
+                        - 1,
+                    ..limit
+                },
+                ReadLimits {
                     deadline: Instant::now(),
                     ..limit
                 },
             ] {
-                read.budget.0 = tight;
                 assert!(matches!(
-                    read.table_delta(&before, &after, "rows", request).await,
+                    reader
+                        .read_table_delta(&before, &after, "rows", tight, request)
+                        .await,
                     Err(Error::State(StateError::Limit))
                 ));
             }
-            read.budget.0 = limit;
-            let reverse = read.table_delta(&after, &before, "rows", request).await?;
+            let reverse = reader
+                .read_table_delta(&after, &before, "rows", limit, request)
+                .await?;
             assert_eq!(
                 reverse.rows,
                 expected
@@ -658,17 +874,18 @@ mod tests {
             );
             assert!(reverse.next.is_none());
 
-            read.budget.0 = limit;
-            let later = read.table_delta(&before, &anchor, "rows", request).await?;
+            let later = reader
+                .read_table_delta(&before, &anchor, "rows", limit, request)
+                .await?;
             assert_eq!(later.rows, expected);
             let cursor = later.next.expect("difference past shared prefix");
             assert_eq!(cursor.key, b"n-delete");
-            read.budget.0 = limit;
-            let last = read
-                .table_delta(
+            let last = reader
+                .read_table_delta(
                     &before,
                     &anchor,
                     "rows",
+                    limit,
                     DeltaRequest {
                         cursor: Some(&cursor),
                         ..request
@@ -693,28 +910,29 @@ mod tests {
                     + row.1.as_ref().map_or(0, Vec::len)
                     + row.2.as_ref().map_or(0, Vec::len);
                 if i == 2 {
-                    read.budget.0 = limit;
                     assert!(matches!(
-                        read.table_delta(
-                            &before,
-                            &after,
-                            "rows",
-                            DeltaRequest {
-                                cursor: next.as_ref(),
-                                bytes: size - 1,
-                                ..request
-                            }
-                        )
-                        .await,
+                        reader
+                            .read_table_delta(
+                                &before,
+                                &after,
+                                "rows",
+                                limit,
+                                DeltaRequest {
+                                    cursor: next.as_ref(),
+                                    bytes: size - 1,
+                                    ..request
+                                }
+                            )
+                            .await,
                         Err(Error::State(StateError::Limit))
                     ));
                 }
-                read.budget.0 = limit;
-                let page = read
-                    .table_delta(
+                let page = reader
+                    .read_table_delta(
                         &before,
                         &after,
                         "rows",
+                        limit,
                         DeltaRequest {
                             cursor: next.as_ref(),
                             rows: if i == 2 { usize::MAX } else { 1 },
@@ -733,16 +951,18 @@ mod tests {
                         (&before, &after, "other"),
                     ] {
                         assert!(matches!(
-                            read.table_delta(
-                                a,
-                                b,
-                                store,
-                                DeltaRequest {
-                                    cursor: Some(cursor),
-                                    ..request
-                                }
-                            )
-                            .await,
+                            reader
+                                .read_table_delta(
+                                    a,
+                                    b,
+                                    store,
+                                    limit,
+                                    DeltaRequest {
+                                        cursor: Some(cursor),
+                                        ..request
+                                    }
+                                )
+                                .await,
                             Err(Error::State(StateError::InvalidBoundary))
                         ));
                     }
