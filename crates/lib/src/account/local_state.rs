@@ -19,6 +19,10 @@ use crate::instance::WriteCallback;
 
 pub(super) const MAPPING_VIEW_ATTEMPTS: usize = 8;
 
+/// The session owns the watches, but replacing its connection proof can
+/// retire them earlier, even if the caller retains the stale session.
+pub(crate) type MappingWatches = std::sync::Mutex<Option<[WriteCallback; 2]>>;
+
 /// One session's public compatibility view. The callback and writer registry
 /// use weak references, and never touch session keys or native credentials.
 pub(crate) struct MappingView {
@@ -47,7 +51,7 @@ impl MappingView {
         database: Database,
         account: &Database,
         scope: &Arc<LocalScope>,
-    ) -> Result<Option<[WriteCallback; 2]>> {
+    ) -> Result<Option<Arc<MappingWatches>>> {
         self.source
             .set((database.clone(), Arc::downgrade(scope)))
             .map_err(|_| invalid_state())?;
@@ -59,10 +63,16 @@ impl MappingView {
             instance.register_managed_account_view(account.root_id(), self);
             return Ok(None);
         }
-        Ok(Some([
+        let watches = Arc::new(MappingWatches::new(Some([
             self.watch(&database).await?,
             self.watch(account).await?,
-        ]))
+        ])));
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(connection) = instance.remote_connection() {
+            connection
+                .bind_mapping_watches(scope.proof_epoch.ok_or_else(invalid_state)?, &watches)?;
+        }
+        Ok(Some(watches))
     }
 
     async fn watch(self: &Arc<Self>, database: &Database) -> Result<WriteCallback> {

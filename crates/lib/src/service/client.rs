@@ -26,7 +26,7 @@ use tokio::net::{
 use tokio::sync::mpsc;
 use tokio::sync::{Mutex, oneshot};
 
-use crate::account::types::AccountInfo;
+use crate::account::{local_state::MappingWatches, types::AccountInfo};
 use crate::auth::crypto::{PrivateKey, PublicKey};
 use crate::auth::types::SigKey;
 use crate::backend::{
@@ -123,6 +123,7 @@ pub fn set_sweep_interval_for_test(d: std::time::Duration) {
 /// `login_id` (for chunk 6's cache scoping); the client doesn't need it.
 #[derive(Clone, Debug)]
 struct SessionState {
+    mapping_watches: Weak<MappingWatches>,
     session_pubkey: PublicKey,
     writer_cache: Arc<crate::transaction::WriterCache>,
 }
@@ -590,6 +591,7 @@ impl RemoteConnection {
 
     async fn record_authenticated_key(&self, pubkey: PublicKey) {
         *self.inner.session_write() = Some(SessionState {
+            mapping_watches: Weak::new(),
             session_pubkey: pubkey.clone(),
             writer_cache: Arc::default(),
         });
@@ -600,8 +602,32 @@ impl RemoteConnection {
         keys.insert(pubkey);
     }
 
+    pub(crate) fn bind_mapping_watches(
+        &self,
+        epoch: u64,
+        watches: &Arc<MappingWatches>,
+    ) -> crate::Result<()> {
+        // Serialize installation with proof invalidation. A late login must
+        // never replace the next proof's registrations.
+        let mut session = self.inner.session_write();
+        let current = session
+            .as_mut()
+            .filter(|_| {
+                self.inner.proof_epoch.load(Ordering::Acquire) == epoch
+                    && !self.inner.closed.load(Ordering::Acquire)
+            })
+            .ok_or_else(|| crate::account::AccountError::LocalStateUnavailable {
+                reason: "registered login proof has ended".to_owned(),
+            })?;
+        current.mapping_watches = Arc::downgrade(watches);
+        Ok(())
+    }
+
     fn invalidate_proof(&self) -> u64 {
-        *self.inner.session_write() = None;
+        let old = self.inner.session_write().take();
+        if let Some(watches) = old.and_then(|s| s.mapping_watches.upgrade()) {
+            watches.lock().unwrap().take();
+        }
         self.inner
             .proof_epoch
             .fetch_add(1, Ordering::AcqRel)
@@ -1667,21 +1693,18 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         return false;
     }
     let expired = {
-        let mut subscriptions = inner
+        let subscriptions = inner
             .subscriptions
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let now = std::time::Instant::now();
-        let ids: Vec<_> = subscriptions
+        subscriptions
             .iter()
             .filter_map(|(id, sub)| {
                 sub.idle_since
                     .filter(|since| now.duration_since(*since) >= idle_grace_window())
-                    .map(|_| *id)
+                    .map(|_| (*id, sub.tree.clone(), sub.identity.clone()))
             })
-            .collect();
-        ids.into_iter()
-            .map(|id| (id, subscriptions.remove(&id).unwrap()))
             .collect::<Vec<_>>()
     };
     let conn = RemoteConnection {
@@ -1689,7 +1712,7 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         _live: None,
         signer: None,
     };
-    for (id, sub) in expired {
+    for (id, tree, identity) in expired {
         // Another authenticated request may hold admission for its whole
         // round trip. That is local queueing, not evidence against the peer,
         // so only time the cancellation itself. Admission cannot outlive
@@ -1701,8 +1724,8 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         // The sweep has no signer to register; use the same request envelope
         // without adding another async frame to ordinary database requests.
         let request = RemoteConnection::authenticated_db_request(
-            sub.tree,
-            sub.identity,
+            tree,
+            identity,
             DatabaseOp::UnsubscribeWrites {
                 subscription_id: id.0,
             },
@@ -1710,7 +1733,13 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         match tokio::time::timeout(rtt_budget, conn.request_ok(request)).await {
             Ok(response) => {
                 if let Err(error) = response.and_then(RemoteConnection::expect_ok) {
-                    tracing::debug!(%error, "Unsubscribe failed");
+                    tracing::debug!(%error, "Unsubscribe failed; retry on next sweep");
+                } else {
+                    conn.inner
+                        .subscriptions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
                 }
             }
             Err(_) => {
