@@ -27,6 +27,7 @@ impl LocalPeer {
         let sync = Sync::new(instance.clone()).await?;
         let (_, command_rx) = mpsc::channel(1);
         let mut engine = BackgroundSync {
+            settings_cache: Arc::default(),
             transport_manager: TransportManager::new(),
             instance: instance.downgrade(),
             sync_tree_id: sync.sync_tree_root_id().clone(),
@@ -87,6 +88,40 @@ async fn write(database: &Database, message: &str) -> Result<ID> {
         .set_string("message", message)
         .await?;
     tx.commit().await
+}
+
+#[tokio::test]
+async fn outbound_reuses_linear_settings_but_checks_the_submission_cut() -> Result<()> {
+    use crate::backend::VerificationStatus;
+    let sender = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let engine = sender.instance.require_local_engine()?;
+    let public = engine.verified_snapshot(tree.root_id()).await?;
+    let cache = &sender.engine.settings_cache;
+    for i in 0..16 {
+        let next = write(&tree, &i.to_string()).await?;
+        let entries = [engine.get(&next).await?];
+        assert!(
+            !outbound::requires_recipient_proof(&sender.instance, cache, &entries, None).await?
+        );
+    }
+    assert_eq!(cache.scans.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // The root remains Verified but its public grant no longer does.
+    engine
+        .update_verification_status(&public.tips()[0], VerificationStatus::Failed)
+        .await?;
+    let root = engine.get(tree.root_id()).await?;
+    let result = outbound::send_entries(
+        &sender.instance,
+        cache,
+        &HttpTransport::builder().build_sync()?,
+        &Address::http("127.0.0.1:1"),
+        vec![root],
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Sync(e)) if matches!(*e, SyncError::PermissionDenied(_))));
+    Ok(())
 }
 
 #[tokio::test]

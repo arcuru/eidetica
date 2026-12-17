@@ -178,6 +178,8 @@ struct RetryEntry {
 
 /// Background sync engine that owns all sync state and handles operations
 pub struct BackgroundSync {
+    settings_cache: Arc<super::history::SettingsCache>,
+
     // Core components - owns everything
     pub(super) transport_manager: TransportManager,
     instance: WeakInstance,
@@ -215,6 +217,7 @@ impl BackgroundSync {
         let (tx, rx) = mpsc::channel(100);
 
         let background = Self {
+            settings_cache: Arc::default(),
             transport_manager: TransportManager::new(),
             instance: instance.downgrade(),
             sync_tree_id,
@@ -521,6 +524,7 @@ impl BackgroundSync {
                 match self.transport_manager.handle_for_address(&address) {
                     Some(transport) => {
                         let instance = self.instance.clone();
+                        let cache = self.settings_cache.clone();
                         tokio::spawn(
                             async move {
                                 debug!(address = ?address, "Sending sync request");
@@ -532,6 +536,7 @@ impl BackgroundSync {
                                                 .ok_or(SyncError::InstanceDropped)?;
                                             outbound::send_to_address(
                                                 &instance,
+                                                &cache,
                                                 transport.as_ref(),
                                                 &address,
                                                 entries,
@@ -650,13 +655,19 @@ impl BackgroundSync {
 
             let instance = self.instance()?;
             let expected = peer.public_key();
-            let proof =
-                outbound::requires_recipient_proof(&instance, &entries, Some(expected)).await?;
+            let proof = outbound::requires_recipient_proof(
+                &instance,
+                &self.settings_cache,
+                &entries,
+                Some(expected),
+            )
+            .await?;
             let route = self
                 .select_route(&addresses, expected, proof, &mut operation)
                 .await?;
             let response = outbound::send_entries(
                 &instance,
+                &self.settings_cache,
                 route.transport.as_ref(),
                 &route.address,
                 entries,
