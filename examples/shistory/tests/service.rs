@@ -803,6 +803,140 @@ async fn cli_status_reports_unavailable_and_unresponsive_daemons_within_deadline
     }
 }
 
+#[cfg(feature = "service-read-v1")]
+#[tokio::test]
+async fn v1_history_refusal_does_not_fall_back() -> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::service::read_v1::ReadServer;
+
+    let daemon = Daemon::start("alice").await;
+    let (_instance, mut user) = connect_to(&daemon.socket_url, "alice").await?;
+    let local = setup(&mut user, None, "fixture-host").await?;
+    let db = open_database(&user).await?;
+    let before = db.snapshot().await?;
+    let path = daemon._dir.path().join("refuse.sock");
+    let server = ReadServer::bind(daemon.instance.clone(), &path)
+        .await?
+        .with_signed_submission()
+        .with_state_admission(std::sync::Arc::new(|_, _| false));
+    let (stop, rx) = watch::channel(());
+    let service = tokio::spawn(server.run(rx));
+    let id = local.id.to_string();
+    let mut args = capture_args("alice", &id, START);
+    args.extend([
+        "--v1-socket",
+        path.to_str().unwrap(),
+        "--extended-capture-deadline",
+    ]);
+    let output = run_cli_with_stdin(&daemon, &args, b"echo refused").await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr.contains("daemon refused bounded Capture"),
+        "{stderr}"
+    );
+    assert_eq!(db.snapshot().await?, before);
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(5), service).await???;
+    daemon.stop().await;
+    Ok(())
+}
+
+#[cfg(feature = "service-read-v1")]
+#[tokio::test]
+async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::service::read_v1::{ReadClient, ReadServer};
+    use shistory::{finish_in, query_in, start_in};
+
+    let serve_v1 = async |daemon: &Daemon| {
+        let path = daemon._dir.path().join("v1.sock");
+        let server = ReadServer::bind(daemon.instance.clone(), &path)
+            .await
+            .unwrap()
+            .with_signed_submission();
+        let (stop, shutdown) = watch::channel(());
+        let service = tokio::spawn(server.run(shutdown));
+        let client = ReadClient::connect(&path).await.unwrap();
+        (client, stop, service)
+    };
+
+    let dir = tempfile::tempdir()?;
+    let sqlite = dir.path().join("history.sqlite");
+    let daemon = Daemon::start_backend(
+        "alice",
+        Box::new(Sqlite::open(&sqlite).await?),
+        tempfile::tempdir()?,
+    )
+    .await;
+    let (client, stop, service) = serve_v1(&daemon).await;
+    let (instance, mut alice) = connect_to(&daemon.socket_url, "alice").await?;
+    let local = setup(&mut alice, None, "fixture-host").await?;
+    let db = open_database(&alice).await?;
+    let root = db.root_id().clone();
+    let seed = start_in(
+        db.new_transaction_v1(&client).await?,
+        local.id,
+        "fixture",
+        "/",
+        "echo seed",
+        time(1),
+    )
+    .await?
+    .unwrap();
+
+    // Capture before the append, but do not load history until after it commits.
+    let pinned = db.new_transaction_v1(&client).await?;
+    let appended = start_in(
+        db.new_transaction_v1(&client).await?,
+        local.id,
+        "fixture",
+        "/tmp",
+        "echo appended",
+        time(2),
+    )
+    .await?
+    .unwrap();
+    let rows = query_in(&pinned, Some(local.id), None, 10, true).await?;
+    assert_eq!(rows.len(), 1, "the captured cut excludes the later append");
+    assert_eq!(rows[0].entry_id, seed);
+    finish_in(
+        db.new_transaction_v1(&client).await?,
+        local.id,
+        &appended,
+        17,
+        3,
+    )
+    .await?;
+
+    drop((pinned, db, alice, instance, client, stop));
+    tokio::time::timeout(Duration::from_secs(5), service).await???;
+    daemon.stop().await;
+
+    let daemon = Daemon::serve(
+        Instance::open_backend(Box::new(Sqlite::open(&sqlite).await?)).await?,
+        tempfile::tempdir()?,
+    )
+    .await;
+    let (client, stop, service) = serve_v1(&daemon).await;
+    let (instance, alice) = connect_to(&daemon.socket_url, "alice").await?;
+    let db = open_database(&alice).await?;
+    assert_eq!(db.root_id(), &root);
+    let readback = db.new_transaction_v1(&client).await?;
+    let rows = query_in(&readback, Some(local.id), None, 10, true).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].entry_id, appended);
+    assert_eq!(rows[0].command, "echo appended");
+    assert_eq!(rows[0].duration_ms, Some(17));
+    assert_eq!(rows[0].exit_status, Some(3));
+    assert_eq!(rows[1].entry_id, seed);
+
+    drop((readback, db, alice, instance, client, stop));
+    tokio::time::timeout(Duration::from_secs(5), service).await???;
+    daemon.stop().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_private_password_file_preserves_history_across_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -2224,7 +2358,7 @@ async fn cli_capture_deadlines_are_enforced() {
         assert!(!output.status.success());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(&format!(
-                "daemon request exceeded the {seconds} second capture deadline"
+                "daemon request exceeded the {seconds} second capture deadline; write outcome unknown, check history before retrying"
             )),
             "{}",
             String::from_utf8_lossy(&output.stderr)
