@@ -440,10 +440,18 @@ pub(crate) fn store_snapshot_at(
         return Ok(Vec::new());
     }
 
-    // The empty store name denotes the main tree, not an entry subtree.
     let current_tree_tips = snapshot(inner, tree)?;
+    // The cached frontier has no stable order; compare the cuts as sets.
+    let is_current_cut = main_entries.len() == current_tree_tips.len() && {
+        let main_entries: HashSet<_> = main_entries.iter().collect();
+        current_tree_tips
+            .iter()
+            .all(|tip| main_entries.contains(tip))
+    };
+
+    // The empty store name denotes the main tree, not an entry subtree.
     if subtree.is_empty() {
-        if main_entries == current_tree_tips {
+        if is_current_cut {
             return Ok(current_tree_tips);
         }
         let entries = super::storage::get_tree_from_tips(&*inner, tree, main_entries)?;
@@ -454,7 +462,7 @@ pub(crate) fn store_snapshot_at(
     // checks complete main/delegated history before promoting signed entries;
     // low-level status injection or old labels without a reset are not covered.
     // Fast path: if main_entries represents current tree tips, use cached subtree tips
-    if main_entries == current_tree_tips {
+    if is_current_cut {
         // Check cache first - O(1) lookup
         if let Some(cache) = inner.tips.get(tree)
             && let Some(subtree_tips) = cache.subtree_tips.get(subtree)
@@ -509,4 +517,82 @@ pub(crate) fn store_snapshot_at(
         .collect();
 
     Ok(tips)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::InMemory, snapshot, store_snapshot_at};
+    use crate::{Snapshot, backend::BackendImpl as _, entry::Entry};
+
+    #[tokio::test]
+    async fn current_store_snapshot_ignores_main_tip_order() {
+        let backend = InMemory::new();
+        let store = "data";
+        let root = Entry::root_builder()
+            .set_subtree_data(store, b"root")
+            .build()
+            .unwrap();
+        let tree = root.id();
+        backend.put(root).await.unwrap();
+
+        let missing = Entry::builder(tree.clone())
+            .add_parent(tree.clone())
+            .build()
+            .unwrap();
+        let child = Entry::builder(tree.clone())
+            .add_parent(missing.id())
+            .add_subtree_parent(store, tree.clone())
+            .set_subtree_data(store, b"child")
+            .build()
+            .unwrap();
+        let sibling = Entry::builder(tree.clone())
+            .add_parent(tree.clone())
+            .add_subtree_parent(store, tree.clone())
+            .set_subtree_data(store, b"sibling")
+            .build()
+            .unwrap();
+        let other_store = Entry::builder(tree.clone())
+            .add_parent(tree.clone())
+            .set_subtree_data("other", b"other store")
+            .build()
+            .unwrap();
+        let incomplete = [child.id(), sibling.id(), tree.clone()];
+        let store_tips = Snapshot::from([child.id(), sibling.id()]);
+        for entry in [child, sibling, other_store] {
+            backend.put(entry).await.unwrap();
+        }
+
+        assert!(
+            backend
+                .try_verified_store_boundary(&tree, store)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut inner = backend.inner.write().unwrap();
+        let mut main_tips = snapshot(&mut inner, &tree).unwrap();
+        assert_eq!(main_tips.len(), 3);
+        let main_cut = Snapshot::from(main_tips.clone());
+        // Start in cache order, then try the other five permutations of the same cut.
+        for _ in 0..2 {
+            for _ in 0..3 {
+                for (name, expected) in [(store, &store_tips), ("", &main_cut)] {
+                    let tips = store_snapshot_at(&mut inner, &tree, name, &main_tips)
+                        .unwrap_or_else(|err| panic!("current cut for {name:?}: {err}"));
+                    assert_eq!(&Snapshot::from(tips), expected);
+                }
+                main_tips.rotate_left(1);
+            }
+            main_tips.reverse();
+        }
+
+        for name in [store, ""] {
+            let tips =
+                store_snapshot_at(&mut inner, &tree, name, std::slice::from_ref(&tree)).unwrap();
+            assert_eq!(tips, std::slice::from_ref(&tree));
+            let err = store_snapshot_at(&mut inner, &tree, name, &incomplete)
+                .expect_err("a different cut with incomplete ancestry must not use current tips");
+            assert!(err.is_not_found(), "{err}");
+        }
+    }
 }
