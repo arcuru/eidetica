@@ -77,6 +77,15 @@ Transactions provide several key benefits:
 
 ## Snapshot and Store-Parent Selection
 
+To bookmark a local database view, save the database root ID and the entire
+`Snapshot` returned by `Database::snapshot()` on the default Verified handle.
+After restarting and logging in, open by root and use
+`Database::new_transaction_at(&snapshot)` for reads without committing.
+Use a separate `new_transaction()` for the current view. The bookmark does not
+grant access or carry any history; the needed Entries must be available locally.
+The [Snapshot Bookmark example](https://github.com/arcuru/eidetica/blob/main/examples/at/README.md)
+demonstrates both reads and distinguishes an unavailable tip from an absent Store key.
+
 A transaction fixes its main-parent boundary when it starts. Each Store read
 and parent discovery uses that boundary, not a later live head. Ordinary Store
 tips are the unconsumed contributions within main ancestry, even when one tip's

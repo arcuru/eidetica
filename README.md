@@ -63,6 +63,8 @@ The library is extremely modular. It is simple to define your own CRDT, your own
 
 See the [current feature overview](https://docs.eidetica.dev/), try the [SQLite example](https://docs.eidetica.dev/user_guide/getting_started.html#working-with-data) or [connect two peers](https://docs.eidetica.dev/user_guide/synchronization_guide.html#two-peer-walkthrough). See [docs/](docs/README.md) for API versions, internal architecture and design docs.
 
+The [Snapshot Bookmark example](examples/at/README.md) shows how to reopen a saved database view after a restart.
+
 ## Data Model
 
 The user facing data model is intentionally designed to match existing Databases closely.
