@@ -13,10 +13,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::{
-    sync::{Notify, Semaphore},
-    task::JoinHandle,
-};
+use tokio::{sync::Notify, task::JoinHandle};
 
 use super::{Instance, WeakInstance};
 use crate::{
@@ -632,8 +629,8 @@ mod blob_ownership_tests {
     }
 
     /// Hold the fetch slots so planning can be observed without racing a peer or
-    /// relying on a transport deadline. The first plan is driven by the initial
-    /// retry tick, not by submitting a declaration while sync is running.
+    /// relying on a transport deadline. Declare the first CID after enabling
+    /// sync so the fixture does not wait for the 30-second retry timer.
     async fn blocked_automatic_round() -> Result<(
         Instance,
         crate::Database,
@@ -645,7 +642,6 @@ mod blob_ownership_tests {
         let db = account.create_database(Doc::new(), &key).await?;
         db.share().await?;
         let first = ID::from_bytes(b"first wanted");
-        db.set_wanted_blobs([first.clone()]).await?;
         let (planned, plans) = tokio::sync::mpsc::unbounded_channel();
         instance.inner.blob_fetch.lock().unwrap().planned = Some(planned);
         instance
@@ -656,6 +652,7 @@ mod blob_ownership_tests {
             .unwrap()
             .forget();
         instance.enable_sync().await?;
+        db.set_wanted_blobs([first.clone()]).await?;
         Ok((instance, db, first, plans))
     }
 
