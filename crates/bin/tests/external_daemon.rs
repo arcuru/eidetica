@@ -17,7 +17,7 @@ use eidetica::{
     },
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -136,14 +136,11 @@ struct DaemonChild {
     process: Child,
     socket: PathBuf,
     log_path: PathBuf,
-    _dir: tempfile::TempDir,
 }
 
 impl DaemonChild {
-    fn spawn(binary: &str, ticket: &DatabaseTicket, args: &[&str]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        let socket = dir.path().join("service.sock");
+    fn spawn_with_ticket(binary: &str, dir: &Path, ticket: &DatabaseTicket, args: &[&str]) -> Self {
+        let data = dir.join("data");
         assert!(
             Command::new(binary)
                 .args(["daemon", "--data-dir"])
@@ -153,16 +150,23 @@ impl DaemonChild {
                 .unwrap()
                 .success()
         );
-        let log_path = dir.path().join("daemon.log");
+        let mut command = Command::new(binary);
+        command
+            .args(["daemon", "--sync-ticket"])
+            .arg(ticket.to_string())
+            .args(args);
+        Self::spawn(command, dir)
+    }
+
+    fn spawn(mut command: Command, dir: &Path) -> Self {
+        let socket = dir.join("service.sock");
+        let log_path = dir.join("daemon.log");
         let log = std::fs::File::create(&log_path).unwrap();
-        let process = Command::new(binary)
-            .args(["daemon", "--data-dir"])
-            .arg(&data)
+        let process = command
+            .arg("--data-dir")
+            .arg(dir.join("data"))
             .arg("--socket")
             .arg(&socket)
-            .arg("--sync-ticket")
-            .arg(ticket.to_string())
-            .args(args)
             .stdout(log.try_clone().unwrap())
             .stderr(Stdio::from(log))
             .spawn()
@@ -171,7 +175,6 @@ impl DaemonChild {
             process,
             socket,
             log_path,
-            _dir: dir,
         }
     }
 
@@ -225,6 +228,85 @@ impl Drop for DaemonChild {
 }
 
 #[tokio::test]
+async fn daemon_json_write_survives_graceful_restart() {
+    let Ok(binary) = std::env::var("EIDETICA_BIN") else {
+        return;
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let root = {
+            let (instance, mut admin) = Instance::create_backend(
+                Box::new(InMemory::new()),
+                NewAccount::passwordless("admin"),
+            )
+            .await
+            .unwrap();
+            let db = admin
+                .create_database(Doc::new(), &admin.get_default_key().unwrap())
+                .await
+                .unwrap();
+            // Seed the account and database, but leave the marker for the socket client.
+            instance
+                .snapshot_to_path(data.join("eidetica.json"))
+                .unwrap();
+            db.root_id().clone()
+        };
+        let start = || {
+            let mut command = Command::new(&binary);
+            command.args([
+                "daemon",
+                "--backend",
+                "inmemory",
+                "--cache-backend",
+                "inmemory",
+            ]);
+            DaemonChild::spawn(command, dir.path())
+        };
+        {
+            let mut daemon = start();
+            {
+                let client = daemon.connect().await;
+                let admin = client.login_account("admin", "").await.unwrap();
+                let db = admin.open_database(&root).await.unwrap();
+                let tx = db.new_transaction().await.unwrap();
+                tx.get_store::<DocStore>("data")
+                    .await
+                    .unwrap()
+                    .set_string("marker", "written over the socket")
+                    .await
+                    .unwrap();
+                tx.commit().await.expect("daemon acknowledged the write");
+            }
+            daemon.terminate();
+            daemon.wait().await;
+            assert!(!daemon.socket.exists());
+        }
+
+        let mut daemon = start();
+        {
+            let client = daemon.connect().await;
+            let admin = client.login_account("admin", "").await.unwrap();
+            let db = admin.open_database(&root).await.unwrap();
+            assert_eq!(
+                db.get_store_viewer::<DocStore>("data")
+                    .await
+                    .unwrap()
+                    .get_string("marker")
+                    .await
+                    .expect("acknowledged marker must survive restart"),
+                "written over the socket"
+            );
+        }
+        daemon.terminate();
+        daemon.wait().await;
+    })
+    .await
+    .expect("JSON daemon restart must be bounded");
+}
+
+#[tokio::test]
 async fn daemon_http_outbound_without_listener() {
     let Ok(binary) = std::env::var("EIDETICA_BIN") else {
         return;
@@ -248,7 +330,8 @@ async fn daemon_http_outbound_without_listener() {
                 sync.get_server_address_for("http").await.unwrap()
             ))],
         );
-        let mut daemon = DaemonChild::spawn(&binary, &ticket, &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = DaemonChild::spawn_with_ticket(&binary, dir.path(), &ticket, &[]);
         let client = daemon.connect().await;
         let admin = client.login_account("admin", "").await.unwrap();
         let copied = eidetica::Database::open(&client, db.root_id())
@@ -356,7 +439,13 @@ async fn daemon_http_listener_survives_final_flush() {
                 .await
                 .unwrap();
         });
-        let mut daemon = DaemonChild::spawn(&binary, &ticket, &["--http-sync-bind", "127.0.0.1:0"]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = DaemonChild::spawn_with_ticket(
+            &binary,
+            dir.path(),
+            &ticket,
+            &["--http-sync-bind", "127.0.0.1:0"],
+        );
         let client = daemon.connect().await;
         let url = daemon
             .log()

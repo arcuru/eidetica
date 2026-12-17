@@ -21,7 +21,7 @@ use eidetica::sync::DatabaseTicket;
 use eidetica::sync::transports::http::HttpTransport;
 use eidetica::sync::transports::iroh::IrohTransport;
 
-use crate::backend::{create_backend, open_instance};
+use crate::backend::{ServerSnapshot, create_backend, open_instance};
 use crate::cli::{BackendConfig, DaemonArgs, DaemonInitArgs};
 
 /// Run the Eidetica daemon against an already-initialised backend.
@@ -32,7 +32,7 @@ use crate::cli::{BackendConfig, DaemonArgs, DaemonInitArgs};
 pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
 
-    // Create backend
+    let snapshot = ServerSnapshot::acquire(&args.backend_config).await?;
     let backend = create_backend(&args.backend_config).await?;
 
     // Initialize Instance — load only. Map NotInitialized to a friendly
@@ -145,6 +145,10 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         .into()),
     };
     let sync_stop = sync.stop_server().await;
+    // A failed sync flush must not discard acknowledged local writes.
+    if let Some(snapshot) = snapshot {
+        snapshot.save(&instance)?;
+    }
     service_result?;
     sync_flush?;
     sync_stop?;
@@ -183,6 +187,7 @@ pub async fn run_init(
         NewAccount::with_password(&args.username, pw)
     };
 
+    let snapshot = ServerSnapshot::acquire(backend_args).await?;
     let backend = create_backend(backend_args).await?;
     let initialized = match backend_args.device_key_dir.as_deref() {
         Some(directory) => {
@@ -206,6 +211,9 @@ pub async fn run_init(
         }
     };
 
+    if let Some(snapshot) = snapshot {
+        snapshot.save(&instance)?;
+    }
     println!(
         "Eidetica instance initialised on {}",
         crate::backend::backend_label(backend_args)
@@ -257,6 +265,35 @@ mod tests {
         }
     }
 
+    fn admin() -> DaemonInitArgs {
+        DaemonInitArgs {
+            username: "admin".into(),
+            password: None,
+            passwordless: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn json_server_ownership_is_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = daemon_args(dir.path(), &dir.path().join("service.sock"));
+        let owner = ServerSnapshot::acquire(&args.backend_config).await.unwrap();
+        assert!(run_init(&admin(), &args.backend_config).await.is_err());
+        drop(owner);
+        run_init(&admin(), &args.backend_config).await.unwrap();
+        assert!(dir.path().join("eidetica.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn json_init_preserves_unreadable_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eidetica.json");
+        std::fs::write(&path, "broken").unwrap();
+        let args = daemon_args(dir.path(), &dir.path().join("service.sock"));
+        assert!(run_init(&admin(), &args.backend_config).await.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
+    }
+
     #[tokio::test]
     async fn daemon_bind_error_returns_within_a_bound() {
         let dir = tempfile::tempdir().unwrap();
@@ -266,28 +303,11 @@ mod tests {
         tokio::fs::write(&socket_parent, b"not a directory")
             .await
             .unwrap();
-        let backend = create_backend(&BackendConfig {
-            cache_dir: None,
-            cache_backend: None,
-            backend: Backend::Inmemory,
-            data_dir: Some(data_dir.clone()),
-            postgres_url: None,
-            device_key_dir: None,
-            cache_bytes: None,
-            cache_namespaces: 1024,
-        })
-        .await
-        .unwrap();
-        Instance::create_backend(backend, NewAccount::passwordless("admin"))
+        let args = daemon_args(&data_dir, &socket_path);
+        run_init(&admin(), &args.backend_config).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), run(&args))
             .await
-            .unwrap();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            run(&daemon_args(&data_dir, &socket_path)),
-        )
-        .await
-        .expect("daemon startup failure must not hang");
+            .expect("daemon startup failure must not hang");
 
         assert!(result.is_err());
         assert!(!socket_path.exists());
@@ -297,23 +317,9 @@ mod tests {
     async fn http_sync_bind_failure_releases_socket() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("service.sock");
-        let backend = create_backend(&BackendConfig {
-            backend: Backend::Inmemory,
-            data_dir: Some(dir.path().into()),
-            postgres_url: None,
-            cache_dir: None,
-            cache_backend: None,
-            device_key_dir: None,
-            cache_bytes: None,
-            cache_namespaces: 1024,
-        })
-        .await
-        .unwrap();
-        Instance::create_backend(backend, NewAccount::passwordless("admin"))
-            .await
-            .unwrap();
-        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut args = daemon_args(dir.path(), &socket);
+        run_init(&admin(), &args.backend_config).await.unwrap();
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         args.http_sync_bind = Some(occupied.local_addr().unwrap());
         let result = tokio::time::timeout(Duration::from_secs(5), run(&args))
             .await
@@ -335,22 +341,12 @@ mod tests {
             .await
             .unwrap();
         let socket_path = socket_parent.join("daemon.sock");
-        let backend = create_backend(&BackendConfig {
-            cache_dir: None,
-            cache_backend: None,
-            backend: Backend::Inmemory,
-            data_dir: Some(data_dir.clone()),
-            postgres_url: None,
-            device_key_dir: None,
-            cache_bytes: None,
-            cache_namespaces: 1024,
-        })
-        .await
-        .unwrap();
-        let (instance, _admin) =
-            Instance::create_backend(backend, NewAccount::passwordless("admin"))
-                .await
-                .unwrap();
+        let args = daemon_args(&data_dir, &socket_path);
+        let config = &args.backend_config;
+        run_init(&admin(), config).await.unwrap();
+        let instance = open_instance(config, create_backend(config).await.unwrap())
+            .await
+            .unwrap();
         let owner = ServiceServer::bind(instance.clone(), &socket_path)
             .await
             .unwrap();
@@ -358,12 +354,9 @@ mod tests {
         let (shutdown, rx) = tokio::sync::watch::channel(());
         let owner_task = tokio::spawn(owner.run(rx));
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            run(&daemon_args(&data_dir, &socket_path)),
-        )
-        .await
-        .expect("concurrent daemon startup must be bounded");
+        let result = tokio::time::timeout(Duration::from_secs(1), run(&args))
+            .await
+            .expect("concurrent daemon startup must be bounded");
 
         assert!(result.is_err());
         let client = tokio::time::timeout(
