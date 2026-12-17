@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use eidetica::crdt::{
-    CRDT, Doc, Lww, Map, dag_cbor,
+    CRDT, Doc, ListDelta, Lww, Map, dag_cbor,
     doc::{List, Value, list::Position},
 };
 use ipld_core::ipld::Ipld;
@@ -310,6 +310,51 @@ fn test_dag_cbor_rejects_typed_schema_loss() {
     assert!(serde_ipld_dagcbor::from_slice::<f32>(&lossy).is_err());
     assert!(dag_cbor::decode::<f32>(&lossy).is_err());
     roundtrip(&dag_cbor::decode::<f64>(&lossy).unwrap());
+}
+
+#[test]
+fn test_list_delta_keeps_order_across_staging_and_replay() {
+    use ListDelta::{Edit, Replace};
+
+    golden(&Replace(List::new()), "a1675265706c61636580");
+    golden(&Edit(vec![List::new()]), "a164456469748180");
+
+    let one = |value: Value| {
+        let mut list = List::new();
+        list.insert_at_position(position(1), value);
+        list
+    };
+    let mut before = Doc::new();
+    before.set("old", true);
+    let mut after = Doc::new();
+    after.set("new", true);
+    let base = one(before.into());
+    let expected = one(after.into());
+    let last = Edit(vec![expected.clone()]);
+    for barrier in [Value::Null, Value::Deleted] {
+        let middle = Edit(vec![one(barrier)]);
+        // Collapsing these two positional edits to a single List would
+        // merge the two Docs, incorrectly bringing back `old`.
+        let staged = roundtrip(&middle.merge(&last).unwrap());
+        for first in [Replace(base.clone()), Edit(vec![base.clone()])] {
+            let separate = first.merge(&middle).unwrap().merge(&last).unwrap();
+            assert_eq!(first.merge(&staged).unwrap(), separate);
+            assert_eq!(separate.into_list(), expected);
+        }
+    }
+
+    let mut malformed = List::new();
+    malformed.insert_at_position(
+        Position {
+            denominator: 0,
+            ..position(1)
+        },
+        true,
+    );
+    let mut nested = Doc::new();
+    nested.set("bad", malformed);
+    let bytes = dag_cbor::encode(&Replace(one(nested.into()))).unwrap();
+    assert!(dag_cbor::decode::<ListDelta>(&bytes).is_err());
 }
 
 fn assert_continuation<T>(initial: &T, suffix: &[T])

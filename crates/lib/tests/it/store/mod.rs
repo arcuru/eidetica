@@ -8,6 +8,7 @@ mod docstore_operations;
 pub mod helpers;
 mod index_store;
 mod integration;
+mod list_store;
 mod password_store;
 mod registration_boundary;
 mod structured;

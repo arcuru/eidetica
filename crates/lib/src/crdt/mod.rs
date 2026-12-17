@@ -10,6 +10,7 @@
 //! - [`doc::Value`] - The value type for nested structures  
 //! - [`doc::List`] - An ordered collection with rational number positioning
 //! - [`doc::list::Position`] - Rational number-based positions for stable list ordering
+//! - [`ListDelta`] - Ordered list patches and whole-list replacements
 //! - [`Map`] - Per-key composition of arbitrary CRDT operations
 //! - [`Lww`] - Ordered register operations with an explicit identity and tombstone
 //!
@@ -25,6 +26,7 @@
 pub mod dag_cbor;
 pub mod doc;
 pub mod errors;
+pub mod list_delta;
 pub mod lww;
 pub mod map;
 pub mod traits;
@@ -32,6 +34,7 @@ pub mod traits;
 // Re-export core types
 pub use doc::Doc;
 pub use errors::CRDTError;
+pub use list_delta::ListDelta;
 pub use lww::Lww;
 pub use map::Map;
 pub use traits::{CRDT, Codec};
