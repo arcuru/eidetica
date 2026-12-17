@@ -79,6 +79,10 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // Determine socket path
     let socket_path = args.socket.clone().unwrap_or_else(default_socket_path);
+    #[cfg(feature = "service-read-v1")]
+    if args.read_v1 {
+        return run_read_v1(instance, &socket_path, &args.backend_config).await;
+    }
     let server = ServiceServer::bind(instance.clone(), &socket_path).await?;
 
     // Reserve the address before announcing readiness; no second backend is opened.
@@ -200,7 +204,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         never = crate::backend::sqlite_maintenance(&instance) => match never {},
     };
     drop(shutdown_tx);
-    let drain = Duration::from_secs(10);
+    let drain = LISTENER_DRAIN;
     // Stop browser writes and wait for admitted requests before flushing. The
     // shared sync router stays served during the flush.
     let dashboard_result = dashboard.close_and_drain(drain).await;
@@ -284,6 +288,48 @@ fn http_sync_shares_dashboard(
     // Compare the configured port (including zero) and retain IPv6 scope.
     bound_dashboard.set_port(dashboard_port);
     http_sync_bind == Some(bound_dashboard)
+}
+
+const LISTENER_DRAIN: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "service-read-v1")]
+async fn run_read_v1(
+    instance: Instance,
+    socket_path: &std::path::Path,
+    backend_config: &BackendConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::service::read_v1::ReadServer;
+
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let server = ReadServer::bind(instance.clone(), socket_path).await?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+    let mut listener =
+        tokio::spawn(async move { server.run(shutdown_rx).await.map_err(|e| e.to_string()) });
+
+    println!(
+        "Eidetica read v1 daemon listening on {}",
+        socket_path.display()
+    );
+    println!(
+        "  Backend: {}",
+        crate::backend::backend_label(backend_config)
+    );
+
+    tokio::select! {
+        result = &mut listener => {
+            result.map_err(|e| format!("read v1 listener task failed: {e}"))?
+                .map_err(|e| format!("read v1 listener failed: {e}"))?;
+            return Err("read v1 listener stopped unexpectedly".into());
+        }
+        _ = sigterm.recv() => {}
+        _ = sigint.recv() => {}
+        never = crate::backend::sqlite_maintenance(&instance) => match never {},
+    }
+    drop(shutdown_tx);
+    drain_listener(&mut listener, "read v1", LISTENER_DRAIN).await?;
+    println!("Daemon shut down");
+    Ok(())
 }
 
 #[derive(Default)]
@@ -423,6 +469,8 @@ mod tests {
     fn daemon_args(data_dir: &std::path::Path, socket: &std::path::Path) -> DaemonArgs {
         DaemonArgs {
             command: None,
+            #[cfg(feature = "service-read-v1")]
+            read_v1: false,
             sync_tickets: Vec::new(),
             http_sync_bind: None,
             socket: Some(socket.to_path_buf()),

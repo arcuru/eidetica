@@ -19,6 +19,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Serve(ref args)) => commands::serve::run(args).await,
         Some(Commands::Daemon(ref args)) => match &args.command {
             Some(DaemonCommand::Init(init_args)) => {
+                #[cfg(feature = "service-read-v1")]
+                if args.read_v1 {
+                    return Err("--read-v1 is only valid when serving, not with daemon init".into());
+                }
                 commands::daemon::run_init(init_args, &args.backend_config).await
             }
             None => commands::daemon::run(args).await,

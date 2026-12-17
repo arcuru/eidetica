@@ -10,6 +10,9 @@ description = "Eidetica CLI and standalone dashboard"
 default-run = "eidetica"
 publish = false
 
+[features]
+service-read-v1 = ["eidetica/service-read-v1"]
+
 [[bin]]
 name = "eidetica"
 path = "src/main.rs"
