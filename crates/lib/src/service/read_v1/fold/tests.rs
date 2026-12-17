@@ -1,0 +1,499 @@
+use std::{
+    future::pending,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use futures_util::poll;
+
+use super::*;
+use crate::{
+    Database, DatabaseKey, Entry, Instance, NewAccount, Registered, Store, Transaction,
+    auth::generate_keypair,
+    backend::database::InMemory,
+    constants::INDEX,
+    store::{DocStore, PasswordStore},
+};
+
+fn limits() -> ReadLimits {
+    ReadLimits {
+        max_tips: 64,
+        max_entries: 128,
+        max_bytes: 1024 * 1024,
+        max_discovered: 128,
+        max_edges: 256,
+        deadline: Instant::now() + Duration::from_secs(15),
+    }
+}
+
+async fn database() -> (Instance, Database, DatabaseKey) {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let (signer, _) = generate_keypair();
+    let db = Database::create(&instance, signer.clone(), Doc::new())
+        .await
+        .unwrap();
+    (instance, db, DatabaseKey::new(signer))
+}
+
+fn at(db: &Database, tip: ID) -> ReadContext {
+    ReadContext::at(
+        db.root_id().clone(),
+        Snapshot::from([tip]),
+        ReadScope::Verified,
+    )
+}
+
+async fn registration(tx: &Transaction, store: &str) -> Doc {
+    tx.get_index().await.unwrap();
+    DocStore::load(tx, INDEX.into())
+        .await
+        .unwrap()
+        .get(store)
+        .await
+        .unwrap()
+        .as_doc()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn encrypted_one_then_zero_and_corrupt_ciphertext_is_atomic() {
+    const PASSWORD: &str = "fold fixture password";
+    let (instance, db, key) = database().await;
+    let reader = StateReader::new(&instance, &key);
+    let tx = db.new_transaction().await.unwrap();
+    let mut secret = tx.get_store::<PasswordStore<DocStore>>("x").await.unwrap();
+    secret.initialize(PASSWORD, Doc::new()).await.unwrap();
+    secret
+        .inner()
+        .await
+        .unwrap()
+        .set("value", "first")
+        .await
+        .unwrap();
+    let first = at(&db, tx.commit().await.unwrap());
+    let tx = db.new_transaction().await.unwrap();
+    let mut secret = tx.get_store::<PasswordStore<DocStore>>("x").await.unwrap();
+    secret.open(PASSWORD).unwrap();
+    let refuse = AtomicBool::new(false);
+    let admit = |_: &ID, _: crate::state::StateOperation<'_>| !refuse.load(Ordering::Relaxed);
+    let mut fold = StoreFold::<Doc>::new(
+        StateReader::new(&instance, &key).with_admission(Some(&admit)),
+        db.root_id().clone(),
+        "x".into(),
+        registration(&tx, "x").await,
+        Some(secret.fold_test_encryptor()),
+    );
+    assert_eq!(
+        fold.read(&first, limits(), limits())
+            .await
+            .unwrap()
+            .get("value")
+            .unwrap()
+            .as_text(),
+        Some("first")
+    );
+    secret
+        .inner()
+        .await
+        .unwrap()
+        .set("value", "later")
+        .await
+        .unwrap();
+    let later_id = tx.commit().await.unwrap();
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("noise")
+        .await
+        .unwrap()
+        .set("value", "not transferred")
+        .await
+        .unwrap();
+    let later = at(&db, tx.commit().await.unwrap());
+
+    let mut delta = reader
+        .read_store_difference(&later, "x", first.snapshot(), limits())
+        .await
+        .unwrap();
+    assert_eq!(delta.base, *first.snapshot());
+    assert_eq!(delta.frontier, Snapshot::from([later_id.clone()]));
+    assert_eq!(delta.entries, vec![db.ops().get(&later_id).await.unwrap()]);
+    let native_tx = db.new_transaction_at(later.snapshot()).await.unwrap();
+    let mut native = native_tx
+        .get_store::<PasswordStore<DocStore>>("x")
+        .await
+        .unwrap();
+    native.open(PASSWORD).unwrap();
+    // Native Store traversal is independent of both difference selection and the private fold.
+    let parents = db
+        .ops()
+        .store_snapshot_at(db.root_id(), "x", later.snapshot())
+        .await
+        .unwrap();
+    let oracle_decryptor = native.fold_test_encryptor();
+    let mut oracle = Doc::new();
+    for entry in db
+        .ops()
+        .store_at(db.root_id(), "x", &parents)
+        .await
+        .unwrap()
+    {
+        let local =
+            Doc::decode(&oracle_decryptor.decrypt(entry.data("x").unwrap()).unwrap()).unwrap();
+        oracle = oracle.merge(&local).unwrap();
+    }
+    assert_eq!(oracle.get("value").unwrap().as_text(), Some("later"));
+
+    let entry = delta.entries.pop().unwrap();
+    let mut tampered = entry.data("x").unwrap().to_vec();
+    *tampered.last_mut().unwrap() ^= 1;
+    let corrupt = Entry::builder(db.root_id().clone())
+        .set_subtree_data("x", tampered)
+        .set_subtree_height("x", Some(entry.subtree_height("x").unwrap()))
+        .set_subtree_parents("x", entry.subtree_parents("x").unwrap())
+        .build()
+        .unwrap();
+    delta.frontier = Snapshot::from([corrupt.id()]);
+    delta.entries = vec![corrupt];
+    assert!(matches!(
+        fold.finish(&later, first.snapshot(), delta, limits(), ready(Ok(())))
+            .await,
+        Err(ReadError::InvalidData("Store reduction failed"))
+    ));
+    assert_eq!(
+        fold.committed.last.as_ref().unwrap().1,
+        first.snapshot().tips()[0]
+    );
+    assert_eq!(fold.read(&later, limits(), limits()).await.unwrap(), oracle);
+
+    let unchanged = reader
+        .read_store_difference(&later, "x", &parents, limits())
+        .await
+        .unwrap();
+    assert_eq!(unchanged.base, parents);
+    assert!(unchanged.entries.is_empty());
+    let mut zero = limits();
+    zero.max_entries = 0;
+    zero.max_bytes = 0;
+    assert_eq!(fold.read(&later, limits(), zero).await.unwrap(), oracle);
+    refuse.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        fold.read(&later, limits(), zero).await,
+        Err(ReadError::Refused)
+    ));
+}
+
+#[derive(Default)]
+struct Log(Arc<Mutex<Vec<String>>>);
+
+impl Codec for Log {
+    fn encode(&self) -> crate::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&*self.0.lock().unwrap())?)
+    }
+
+    fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        Ok(Self(Arc::new(Mutex::new(serde_json::from_slice(bytes)?))))
+    }
+}
+
+impl CRDT for Log {
+    fn merge(&self, other: &Self) -> crate::Result<Self> {
+        let append = other.0.lock().unwrap().clone();
+        self.0.lock().unwrap().extend(append);
+        Ok(Self(self.0.clone()))
+    }
+}
+
+struct LogStore(Transaction, String);
+
+impl Registered for LogStore {
+    fn type_id() -> &'static str {
+        "test-log:v0"
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for LogStore {
+    type Data = Log;
+    async fn load(txn: &Transaction, name: String) -> crate::Result<Self> {
+        Ok(Self(txn.clone(), name))
+    }
+    fn name(&self) -> &str {
+        &self.1
+    }
+    fn transaction(&self) -> &Transaction {
+        &self.0
+    }
+}
+
+async fn append(db: &Database, parent: Option<&ReadContext>, value: &str) -> ReadContext {
+    let tx = match parent {
+        Some(parent) => db.new_transaction_at(parent.snapshot()).await,
+        None => db.new_transaction().await,
+    }
+    .unwrap();
+    tx.get_store::<LogStore>("x").await.unwrap();
+    tx.update_subtree("x", serde_json::to_vec(&[value]).unwrap())
+        .await
+        .unwrap();
+    at(db, tx.commit().await.unwrap())
+}
+
+#[tokio::test]
+async fn custom_replay_cold_for_earlier_sibling_eviction_and_incompatible_base() {
+    let (instance, db, key) = database().await;
+    let reader = StateReader::new(&instance, &key);
+    let seed = append(&db, None, "seed").await;
+    let a = append(&db, Some(&seed), "a").await;
+    let tail = append(&db, Some(&a), "tail").await;
+    let tx = db.new_transaction_at(seed.snapshot()).await.unwrap();
+    let expected = registration(&tx, "x").await;
+    let new_fold = || {
+        StoreFold::<Log>::new(
+            StateReader::new(&instance, &key),
+            db.root_id().clone(),
+            "x".into(),
+            expected.clone(),
+            None,
+        )
+    };
+    let mut fold = new_fold();
+    assert_eq!(
+        *fold
+            .read(&tail, limits(), limits())
+            .await
+            .unwrap()
+            .0
+            .lock()
+            .unwrap(),
+        ["seed", "a", "tail"]
+    );
+    let b = append(&db, Some(&seed), "b").await;
+    let joined = reader
+        .capture(db.root_id(), ReadScope::Verified)
+        .await
+        .unwrap();
+    let delta = reader
+        .read_store_difference(&joined, "x", tail.snapshot(), limits())
+        .await
+        .unwrap();
+    assert!(
+        delta.base.is_empty(),
+        "new sibling sorts before the committed tail"
+    );
+    let frontier = db
+        .ops()
+        .store_snapshot_at(db.root_id(), "x", joined.snapshot())
+        .await
+        .unwrap();
+    let mut oracle = Vec::<String>::new();
+    for entry in db
+        .ops()
+        .store_at(db.root_id(), "x", &frontier)
+        .await
+        .unwrap()
+    {
+        oracle.extend(serde_json::from_slice::<Vec<String>>(entry.data("x").unwrap()).unwrap());
+    }
+    assert_eq!(oracle.len(), 4);
+    assert_eq!(oracle.last().unwrap(), "tail");
+    let earlier_sibling = if oracle[1] == "a" { &a } else { &b };
+    let delta = reader
+        .read_store_difference(&joined, "x", earlier_sibling.snapshot(), limits())
+        .await
+        .unwrap();
+    assert_eq!(&delta.base, earlier_sibling.snapshot());
+    assert_eq!(delta.entries.len(), 2); // One suffix Entry consumes the interior seed.
+    let mut warm = new_fold();
+    warm.read(earlier_sibling, limits(), limits())
+        .await
+        .unwrap();
+    assert_eq!(
+        *warm
+            .read(&joined, limits(), limits())
+            .await
+            .unwrap()
+            .0
+            .lock()
+            .unwrap(),
+        oracle
+    );
+    assert_eq!(
+        *fold
+            .read(&joined, limits(), limits())
+            .await
+            .unwrap()
+            .0
+            .lock()
+            .unwrap(),
+        oracle
+    );
+    assert_eq!(
+        *new_fold()
+            .read(&joined, limits(), limits())
+            .await
+            .unwrap()
+            .0
+            .lock()
+            .unwrap(),
+        oracle
+    );
+    // Replacing the prefix for a different branch must discard the staged history first.
+    assert_eq!(
+        *fold
+            .read(&b, limits(), limits())
+            .await
+            .unwrap()
+            .0
+            .lock()
+            .unwrap(),
+        ["seed", "b"]
+    );
+}
+
+#[tokio::test]
+async fn staged_reduction_is_not_published_on_cancellation_or_terminal_loss() {
+    let (instance, db, key) = database().await;
+    let reader = StateReader::new(&instance, &key);
+    let first = append(&db, None, "first").await;
+    let second = append(&db, Some(&first), "second").await;
+    let tx = db.new_transaction_at(second.snapshot()).await.unwrap();
+    let mut fold = StoreFold::<Log>::new(
+        StateReader::new(&instance, &key),
+        db.root_id().clone(),
+        "x".into(),
+        registration(&tx, "x").await,
+        None,
+    );
+    let published = fold.read(&first, limits(), limits()).await.unwrap();
+    published.0.lock().unwrap().push("external mutation".into());
+    let difference = || reader.read_store_difference(&second, "x", first.snapshot(), limits());
+    {
+        let mut read = Box::pin(fold.finish(
+            &second,
+            first.snapshot(),
+            difference().await.unwrap(),
+            limits(),
+            pending(),
+        ));
+        assert!(poll!(&mut read).is_pending()); // Entry has reduced; terminal is still outstanding.
+    }
+    assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
+    assert!(matches!(
+        fold.finish(
+            &second,
+            first.snapshot(),
+            difference().await.unwrap(),
+            limits(),
+            ready(Err(ReadError::Incomplete))
+        )
+        .await,
+        Err(ReadError::Incomplete)
+    ));
+    assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
+    assert_eq!(
+        *fold
+            .read(&second, limits(), limits())
+            .await
+            .unwrap()
+            .0
+            .lock()
+            .unwrap(),
+        ["first", "second"]
+    );
+}
+
+#[tokio::test]
+async fn malformed_difference_never_replaces_committed_prefix() {
+    let (instance, db, key) = database().await;
+    let reader = StateReader::new(&instance, &key);
+    let first = append(&db, None, "first").await;
+    let second = append(&db, Some(&first), "second").await;
+    let third = append(&db, Some(&second), "third").await;
+    let tx = db.new_transaction_at(third.snapshot()).await.unwrap();
+    let mut fold = StoreFold::<Log>::new(
+        StateReader::new(&instance, &key),
+        db.root_id().clone(),
+        "x".into(),
+        registration(&tx, "x").await,
+        None,
+    );
+    fold.read(&first, limits(), limits()).await.unwrap();
+    let difference = || reader.read_store_difference(&third, "x", first.snapshot(), limits());
+    for (corrupt, expected) in [
+        (0, "missing or invalid Store parent"),
+        (1, "invalid Store replay order"),
+        (2, "Store difference frontier mismatch"),
+        (3, "Store difference binding mismatch"),
+        (4, "Store difference base mismatch"),
+    ] {
+        let mut delta = difference().await.unwrap();
+        match corrupt {
+            0 => {
+                delta.entries.remove(0);
+            }
+            1 => delta.entries.push(delta.entries[0].clone()),
+            2 => delta.frontier = second.snapshot().clone(),
+            3 => {
+                delta.registration.set("type", "wrong:v0");
+            }
+            4 => delta.base = second.snapshot().clone(),
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(fold.finish(&third, first.snapshot(), delta, limits(), ready(Ok(()))).await,
+            Err(ReadError::InvalidData(reason)) if reason == expected)
+        );
+        assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
+    }
+    let bytes = difference()
+        .await
+        .unwrap()
+        .entries
+        .iter()
+        .map(|entry| entry.canonical_bytes().unwrap().len())
+        .sum::<usize>();
+    for local in [
+        ReadLimits {
+            max_discovered: 2,
+            ..limits()
+        },
+        ReadLimits {
+            max_edges: 1,
+            ..limits()
+        },
+        ReadLimits {
+            max_bytes: bytes - 1,
+            ..limits()
+        },
+        ReadLimits {
+            max_tips: 3,
+            ..limits()
+        },
+        ReadLimits {
+            deadline: Instant::now(),
+            ..limits()
+        },
+    ] {
+        assert!(matches!(
+            fold.read(&third, limits(), local).await,
+            Err(ReadError::LocalLimit)
+        ));
+        assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
+    }
+    assert_eq!(
+        *fold
+            .read(&third, limits(), limits())
+            .await
+            .unwrap()
+            .0
+            .lock()
+            .unwrap(),
+        ["first", "second", "third"]
+    );
+}

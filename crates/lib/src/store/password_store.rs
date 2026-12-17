@@ -1421,6 +1421,15 @@ impl<S: Store> PasswordStore<S> {
             .await
     }
 
+    #[cfg(all(test, unix, feature = "service-read-v1"))]
+    pub(crate) fn fold_test_encryptor(&self) -> Box<dyn Encryptor> {
+        Box::new(PasswordEncryptor::new(
+            self.cached_password.clone().expect("open test Store"),
+            self.name.clone(),
+            self.transaction.database_id().to_string().as_bytes(),
+        ))
+    }
+
     /// Check if the store is currently unlocked (password cached)
     pub fn is_open(&self) -> bool {
         self.state() == PasswordStoreState::Unlocked

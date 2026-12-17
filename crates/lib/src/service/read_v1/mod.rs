@@ -6,6 +6,9 @@
 //! independently authenticated remote or an independently verified replica.
 
 mod client;
+// Private SDK replay, not reachable over v1 until a wire binding exists.
+#[allow(dead_code)]
+mod fold;
 mod server;
 mod wire;
 
