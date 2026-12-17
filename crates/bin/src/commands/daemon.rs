@@ -135,7 +135,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let address = match startup {
         Ok(address) => address,
         Err(error) => {
-            let _ = sync.stop_server().await;
+            let _ = sync.shutdown().await;
             return Err(Box::new(error));
         }
     };
@@ -262,7 +262,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Ok(())
     };
-    let sync_stop = sync.stop_server().await;
+    let sync_shutdown = sync.shutdown().await;
     service_result?;
     web_result?;
     shared_web_result?;
@@ -274,7 +274,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("{name} listener stopped unexpectedly").into());
     }
     sync_flush?;
-    sync_stop?;
+    sync_shutdown?;
 
     println!("Daemon shut down");
     Ok(())
