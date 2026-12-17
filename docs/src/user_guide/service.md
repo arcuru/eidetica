@@ -88,7 +88,10 @@ public hostname will be rejected, and rewriting `Host` alone will leave
 form submissions with a mismatched `Origin`. Do not bypass these checks.
 Use passwords for accounts on a host shared with other users: a local user
 who can reach the dashboard can sign in to a passwordless account. Each browser
-login holds its own unlocked keys and daemon connection in the dashboard process.
+login holds its own unlocked keys and two daemon connections in the dashboard
+process. One handles a single ticket join at a time so you can browse and
+change sync preferences while waiting for a peer. A second simultaneous join
+from the same browser session is refused.
 The daemon sees proofs and signed operations, not the browser password or
 unlocked keys. A disabled local login cannot sign in. Sessions are capped at 32, including sign-ins in
 progress, and expire after 15 minutes of inactivity. Logout, expiry and

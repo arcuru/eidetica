@@ -110,20 +110,35 @@ struct Active {
 
 struct Session {
     instance: Instance,
-    connection: RemoteConnection,
+    connections: [RemoteConnection; 2],
     user: RwLock<AccountSession>,
+    // A peer wait occupies both its AccountSession and the daemon's serial
+    // request loop. Keep one separate authenticated lane for ticket joins.
+    join_user: tokio::sync::Mutex<AccountSession>,
     generation: String,
     // In-flight handlers still count against the bound until their keys drop.
     _slot: OwnedSemaphorePermit,
+}
+
+impl Session {
+    fn is_closed(&self) -> bool {
+        self.connections.iter().any(RemoteConnection::is_closed)
+    }
+
+    fn retire(&self) {
+        for connection in &self.connections {
+            connection.retire();
+        }
+    }
 }
 
 impl Browsers {
     fn prune(&mut self, now: Instant, idle: Duration) {
         self.intents.retain(|_, intent| intent.expires > now);
         self.sessions.retain(|_, active| {
-            let live = !active.session.connection.is_closed() && now - active.last_seen < idle;
+            let live = now - active.last_seen < idle && !active.session.is_closed();
             if !live {
-                active.session.connection.retire();
+                active.session.retire();
             }
             live
         });
@@ -273,7 +288,7 @@ async fn require_session(
     // Do not return protected content from a request that finished after its
     // generation was removed. In particular, never set a new cookie here.
     if response.is_err() {
-        session.connection.retire();
+        session.retire();
     }
     let live = state
         .session(&cookies, false)
@@ -400,7 +415,7 @@ async fn login(
         intent.started = true;
         slot
     };
-    let authenticate = async {
+    let authenticate = || async {
         let instance = Instance::connect(&*state.url).await?;
         let connection = instance
             .remote_connection()
@@ -408,7 +423,26 @@ async fn login(
         let user = instance.login_account(&form.username, &password).await?;
         Ok::<_, Error>((instance, connection, user))
     };
-    let result = tokio::time::timeout(LOGIN_TIMEOUT, authenticate).await;
+    let result = timeout(LOGIN_TIMEOUT, async {
+        let (instance, connection, user) = authenticate().await?;
+        let (_, join_connection, join_user) = authenticate().await?;
+        // Never pair two different logins if the name changed hands.
+        if user.login_id() != join_user.login_id()
+            || user.account().id() != join_user.account().id()
+            || user.get_default_key()? != join_user.get_default_key()?
+        {
+            return Err(eidetica::account::AccountError::InvalidLocalState.into());
+        }
+        Ok::<_, Error>(Session {
+            instance,
+            connections: [connection, join_connection],
+            user: RwLock::new(user),
+            join_user: tokio::sync::Mutex::new(join_user),
+            generation: random(),
+            _slot: slot,
+        })
+    })
+    .await;
     drop(password);
     let mut browsers = state.browsers.lock().unwrap();
     if browsers
@@ -419,15 +453,9 @@ async fn login(
         return (StatusCode::CONFLICT, "Sign-in expired; load /login again.").into_response();
     }
     match result {
-        Ok(Ok((instance, connection, user))) if !connection.is_closed() => {
+        Ok(Ok(session)) if !session.is_closed() => {
             let token = random();
-            let session = Arc::new(Session {
-                instance,
-                connection,
-                user: RwLock::new(user),
-                generation: random(),
-                _slot: slot,
-            });
+            let session = Arc::new(session);
             browsers.sessions.insert(
                 token.clone(),
                 Active {
@@ -485,7 +513,7 @@ async fn logout(
             return StatusCode::FORBIDDEN.into_response();
         }
         let session = browsers.sessions.remove(cookie.value()).unwrap();
-        session.session.connection.retire();
+        session.session.retire();
     } else if let Some(intent) = browsers.intents.get(cookie.value()) {
         if input.generation != intent.generation {
             return StatusCode::FORBIDDEN.into_response();
@@ -669,7 +697,9 @@ async fn track(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let root = ticket.database_id();
-    let mut user = session.user.write().await;
+    let Ok(mut user) = session.join_user.try_lock() else {
+        return (StatusCode::CONFLICT, "Another join is in progress.").into_response();
+    };
     let Ok(key) = user.get_default_key() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
