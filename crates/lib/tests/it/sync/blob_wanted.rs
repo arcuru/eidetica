@@ -643,15 +643,48 @@ async fn blob_wanted_cancelled_fetch_can_be_retried() {
 
 #[tokio::test]
 async fn blob_wanted_pause_prevents_queued_fetches() {
+    check_queued_fetch(QueueChange::Pause).await;
+}
+
+#[tokio::test]
+async fn blob_wanted_clear_prevents_queued_fetches() {
+    check_queued_fetch(QueueChange::Clear).await;
+}
+
+#[tokio::test]
+async fn blob_wanted_unlink_prevents_queued_fetches() {
+    check_queued_fetch(QueueChange::Unlink).await;
+}
+
+enum QueueChange {
+    Pause,
+    Clear,
+    Unlink,
+}
+
+async fn check_queued_fetch(change: QueueChange) {
     let cids = (0..5u8).map(|i| ID::from_bytes([i])).collect();
-    let (_instance, database, provider, gate) = manual_round(cids).await;
+    let (instance, database, provider, gate) = manual_round(cids).await;
     let db = database.clone();
     let round = tokio::spawn(async move { db.fetch_wanted_blobs().await });
     eventually("four in-flight requests", || async {
         provider.hits.load(Ordering::SeqCst) == 4
     })
     .await;
-    database.stop_sharing().await.unwrap();
+    match change {
+        QueueChange::Pause => database.stop_sharing().await.unwrap(),
+        QueueChange::Clear => database.set_wanted_blobs([]).await.unwrap(),
+        QueueChange::Unlink => {
+            let sync = instance.sync().unwrap();
+            let root = database.root_id();
+            let peers = sync.get_tree_peers(root).await.unwrap();
+            assert_eq!(peers.len(), 1);
+            sync.remove_tree_sync(peers[0].public_key(), root)
+                .await
+                .unwrap();
+            assert!(sync.get_tree_peers(root).await.unwrap().is_empty());
+        }
+    }
     gate.notify_waiters();
     gate.notify_one(); // The negative control's fifth request can also finish.
     tokio::time::timeout(WAIT, round)
@@ -660,7 +693,12 @@ async fn blob_wanted_pause_prevents_queued_fetches() {
         .unwrap()
         .unwrap();
     assert_eq!(provider.hits.load(Ordering::SeqCst), 4);
-    assert_eq!(database.wanted_blobs().await.unwrap().len(), 5);
+    let remaining = if matches!(change, QueueChange::Clear) {
+        0
+    } else {
+        5
+    };
+    assert_eq!(database.wanted_blobs().await.unwrap().len(), remaining);
 }
 
 /// Replacing `[X, Y]` with `[Y, Z]` keeps Y owned throughout, and a fetch of
