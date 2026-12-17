@@ -376,6 +376,104 @@ async fn blob_wanted_set_survives_restart_before_presence() {
     holder.sync.stop_server().await.unwrap();
 }
 
+#[cfg(all(unix, feature = "service", feature = "sqlite"))]
+#[tokio::test]
+async fn blob_wanted_sqlite_daemon_restart_before_presence_preserves_paused_owner() {
+    use eidetica::backend::database::Sqlite;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("wanted.db");
+    let backend = Sqlite::open(&file).await.unwrap();
+    let (instance, mut account) =
+        Instance::create_backend(Box::new(backend), NewAccount::passwordless("receiver"))
+            .await
+            .unwrap();
+    let key = account.get_default_key().unwrap();
+    let database = account.create_database(Doc::new(), &key).await.unwrap();
+    let root = database.root_id().clone();
+    drop((database, account));
+
+    let bytes = data("wanted across daemon restart");
+    let cid = ID::from_bytes(&bytes);
+    let daemon = Daemon::serve(&instance).await;
+    let caller = daemon_caller(&daemon, &root).await;
+    caller.database.stop_sharing().await.unwrap();
+    caller
+        .database
+        .set_wanted_blobs([cid.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&caller.database, &cid).await.state,
+        WantedBlobState::Pending { last_fetch: None }
+    );
+    drop(caller);
+    daemon.stop().await;
+    drop(instance);
+
+    let backend = Sqlite::open(&file).await.unwrap();
+    let instance = Instance::open_backend(Box::new(backend)).await.unwrap();
+    assert!(instance.get_blob(&cid).await.unwrap().is_none());
+    let holder = Node::new("holder", Transport::Http).await;
+    holder.instance.put_blob(bytes.clone()).await.unwrap();
+    instance.enable_sync().await.unwrap();
+    let sync = instance.sync().unwrap();
+    sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+        .await
+        .unwrap();
+    link(&sync, &holder.pubkey(), holder.address.clone(), Some(&root)).await;
+
+    let daemon = Daemon::serve(&instance).await;
+    let mut caller = daemon_caller(&daemon, &root).await;
+    assert_eq!(
+        caller.database.wanted_blobs().await.unwrap(),
+        vec![cid.clone()]
+    );
+    caller.database.fetch_wanted_blobs().await.unwrap();
+    assert_eq!(
+        status(&caller.database, &cid).await.state,
+        WantedBlobState::Pending { last_fetch: None },
+        "the reopened registration must remain paused even with a provider"
+    );
+    caller.database.share().await.unwrap();
+    tokio::time::timeout(
+        WAIT,
+        caller.database.wait_for_blobs(std::slice::from_ref(&cid)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    caller.database.stop_sharing().await.unwrap();
+    assert_eq!(
+        caller
+            .instance
+            .gc_blobs(COLLECT_ALL)
+            .await
+            .unwrap()
+            .evicted_count,
+        0
+    );
+    assert_eq!(
+        caller.instance.get_blob(&cid).await.unwrap().as_deref(),
+        Some(bytes.as_slice())
+    );
+    caller.account.untrack_database(&root).await.unwrap();
+    assert_eq!(
+        caller
+            .instance
+            .gc_blobs(COLLECT_ALL)
+            .await
+            .unwrap()
+            .evicted_count,
+        1
+    );
+    assert!(caller.instance.get_blob(&cid).await.unwrap().is_none());
+    drop(caller);
+    daemon.stop().await;
+    sync.stop_server().await.unwrap();
+    holder.sync.stop_server().await.unwrap();
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn blob_wanted_status_refuses_a_missing_disk_file() {
