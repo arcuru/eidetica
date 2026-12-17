@@ -244,7 +244,10 @@ async fn assert_public_config_writer_refused(with_data: bool) {
     let (_instance, db) = database().await;
     let tx = db.new_transaction().await.unwrap();
     let mut wrapped = tx.get_store::<Wrapped>("subject").await.unwrap();
-    wrapped.initialize("test-password", Doc::new()).await.unwrap();
+    wrapped
+        .initialize("test-password", Doc::new())
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let before = db.snapshot().await.unwrap();
 
