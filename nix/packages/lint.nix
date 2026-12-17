@@ -218,6 +218,7 @@
     clippy = (craneLib.cargoClippy (debugArgs
       // {
         cargoClippyExtraArgs = "--workspace --all-targets --all-features -- -D warnings";
+        doInstallCargoArtifacts = false;
       })).overrideAttrs (old: {
       passthru =
         (old.passthru or {})
