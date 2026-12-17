@@ -7,6 +7,7 @@ use std::{
 
 use futures_util::Stream;
 use http_body::{Body as HttpBody, Frame};
+use prost::Message;
 use tokio::{
     net::{UnixListener, UnixStream},
     sync::{mpsc, oneshot, watch},
@@ -387,6 +388,20 @@ async fn scripted_capture_response(
         client.capture(&key, &db).await
     })
     .await
+}
+
+#[test]
+fn watch_capability_uses_its_own_wire_tag() {
+    // Retired join capability: bool field 12 set to true.
+    let retired = Capabilities::decode(&[0x60, 0x01][..]).unwrap();
+    assert!(!retired.snapshot_watches);
+
+    let watch = Capabilities {
+        snapshot_watches: true,
+        ..Default::default()
+    };
+    // bool field 18 set to true.
+    assert_eq!(watch.encode_to_vec(), [0x90, 0x01, 0x01]);
 }
 
 #[tokio::test]
@@ -987,8 +1002,10 @@ async fn shutdown_releases_quiet_watch_and_cancels_pending_registration() {
             instance,
             owner,
             watched,
+            slow,
             server,
-            ..
+            entered,
+            release,
         } = gated_capture(&path).await;
         let root = watched.root_id();
         let admitted = Arc::new(tokio::sync::Notify::new());
@@ -1016,12 +1033,28 @@ async fn shutdown_releases_quiet_watch_and_cancels_pending_registration() {
             _ = &mut pending => panic!("registration finished before shutdown"),
             result = timeout(budget, admitted.notified()) => result.unwrap(),
         }
+        let mut capture = Box::pin(client.capture(&owner, slow.root_id()));
+        tokio::select! {
+            result = &mut capture => panic!("Capture finished before gate: {result:?}"),
+            signal = timeout(budget, entered) => signal.unwrap().unwrap(),
+        }
         if signal {
             stop.send(()).unwrap();
         } else {
             drop(stop);
         }
-        // Don't drive or drop the client or its watch to make server exit possible.
+        // Release the watch before the same-channel Capture is allowed to drain.
+        timeout(budget, async {
+            while instance.write_callback_count(root) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+        let captured = timeout(budget, capture).await.unwrap().unwrap();
+        assert_eq!(captured.database(), slow.root_id());
+        // Don't drive or drop either watch to make server exit possible.
         timeout(budget, task)
             .await
             .expect("server did not shut down")

@@ -17,8 +17,8 @@ message CapabilityRequest {}
 message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
-  reserved 3 to 6;
-  bool snapshot_watches = 12;
+  reserved 3 to 6, 7, 8, 12;
+  bool snapshot_watches = 18;
 }
 
 message ReadInput {
