@@ -91,10 +91,14 @@ They preserve peer relationships and inherited local settings; direct tracking t
 Historical-only acquisition is **not** permission to fetch a full current dependency replica.
 Full replicas remain available through independently authorized ordinary sync.
 
+## Peer protocol compatibility
+
+Peer sync protocol v3 adds the `PassiveRead` request and response. The handshake requires an exact version match; v2 and v3 peers cannot sync, even for ordinary transfers. Upgrade all peers that need to sync with one another together, including service daemons that participate as peers. There is no downgrade.
+
 ## Historical read bounds
 
 `SyncTreeRequest::bounds` selects a target snapshot and one historical parent snapshot per dependency-path step.
-Protocol version 2 signatures authenticate these bounds, the path, peer tips, responding server, timestamp and nonce; no unsigned bounds are accepted as a fallback.
+The signatures introduced in peer protocol v2 still authenticate these bounds, the path, peer tips, responding server, timestamp and nonce; no unsigned bounds are accepted as a fallback.
 A signed dependency request without explicit bounds selects server-side required history, not unrestricted child heads.
 Wire snapshots are limited to 64 tips, paths to ten steps; nonce/freshness and finite scope deduplication still apply.
 
