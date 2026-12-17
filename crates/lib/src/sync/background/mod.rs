@@ -225,9 +225,6 @@ pub struct BackgroundSync {
     // Blob work runs off the command loop but cannot outlive the engine.
     blob_tasks: JoinSet<()>,
     outbound_blob_slots: Arc<Semaphore>,
-
-    // The running wanted-blob reconciliation round, if any.
-    blob_reconciliation: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// How many peers may be synced at once, and so how many outbound connections a
@@ -261,7 +258,6 @@ impl BackgroundSync {
             command_rx: rx,
             blob_tasks: JoinSet::new(),
             outbound_blob_slots: instance.outbound_blob_slots(),
-            blob_reconciliation: None,
         };
 
         // Spawn background sync as a regular tokio task
@@ -409,7 +405,9 @@ impl BackgroundSync {
                     // Process retry queue
                     _ = retry_check.tick() => {
                         self.process_retry_queue().await;
-                        self.spawn_blob_reconciliation();
+                        if let Ok(instance) = self.instance() {
+                            instance.request_blob_reconciliation();
+                        }
                     }
 
                     // Check and reconnect disconnected peers
@@ -888,32 +886,6 @@ impl BackgroundSync {
         let failed_count = still_failed.len();
         self.retry_queue = still_failed;
         failed_count
-    }
-
-    /// Reconcile wanted blobs on the retry cadence, off the engine loop.
-    ///
-    /// Retries missing wanted blobs and releases ownership left by an
-    /// interrupted untrack. A round still running from the previous tick is
-    /// not doubled up.
-    fn spawn_blob_reconciliation(&mut self) {
-        if self
-            .blob_reconciliation
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-        {
-            return;
-        }
-        let Ok(instance) = self.instance() else {
-            return;
-        };
-        if instance.backend().local_engine().is_none() {
-            return;
-        }
-        self.blob_reconciliation = Some(tokio::spawn(async move {
-            if let Err(e) = instance.reconcile_wanted_blobs().await {
-                tracing::debug!(error = %e, "Wanted blob reconciliation failed");
-            }
-        }));
     }
 
     /// Perform periodic sync with all active peers
