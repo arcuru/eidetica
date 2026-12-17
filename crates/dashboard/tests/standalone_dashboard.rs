@@ -211,6 +211,7 @@ impl Browser {
     async fn login(&self, username: &str, password: &str) -> String {
         let start = self.get("/login", "").await;
         assert_eq!(start.status(), StatusCode::OK);
+        assert_eq!(start.headers()["referrer-policy"], "same-origin");
         let intent = cookie(&start);
         let start = start.text().await.unwrap();
         let response = self
@@ -244,6 +245,7 @@ impl Browser {
         let response = self.get(path, jar).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["referrer-policy"], "same-origin");
         response.text().await.unwrap()
     }
 }

@@ -3,7 +3,7 @@
 use std::{fmt::Write, io::Cursor};
 
 use axum::{
-    http::{StatusCode, header},
+    http::StatusCode,
     response::{Html, IntoResponse, Response},
 };
 use eidetica::{
@@ -170,15 +170,7 @@ pub(super) async fn browse_session(user: &AccountSession, query: Option<&str>) -
         <p><strong>Signed in as:</strong> {}</p>{content}</main></body></html>"#,
         escape(user.username()),
     );
-    (
-        status,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::REFERRER_POLICY, "no-referrer"),
-        ],
-        Html(html),
-    )
-        .into_response()
+    (status, Html(html)).into_response()
 }
 
 async fn content(user: &AccountSession, location: &Location) -> Option<String> {
