@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, OnceLock, RwLock, Weak},
 };
 
-use crate::instance::WriteCallback;
+use crate::instance::{ManagedAccountViewRegistration, WriteCallback};
 
 pub(super) const MAPPING_VIEW_ATTEMPTS: usize = 8;
 
@@ -28,6 +28,7 @@ pub(crate) type MappingWatches = std::sync::Mutex<Option<[WriteCallback; 2]>>;
 pub(crate) struct MappingView {
     state: RwLock<MappingObservation>,
     source: OnceLock<(Database, Weak<LocalScope>)>,
+    registration: OnceLock<ManagedAccountViewRegistration>,
 }
 
 struct MappingObservation {
@@ -43,6 +44,7 @@ impl MappingView {
                 keys: Some(keys),
             }),
             source: OnceLock::new(),
+            registration: OnceLock::new(),
         })
     }
 
@@ -59,8 +61,12 @@ impl MappingView {
         // the current authority to read them can change on different trees.
         let instance = database.instance()?;
         if instance.backend().local_engine().is_some() {
-            instance.register_managed_account_view(database.root_id(), self);
-            instance.register_managed_account_view(account.root_id(), self);
+            self.registration
+                .set(instance.register_managed_account_view(
+                    [database.root_id().clone(), account.root_id().clone()],
+                    self,
+                ))
+                .map_err(|_| invalid_state())?;
             return Ok(None);
         }
         let watches = Arc::new(MappingWatches::new(Some([

@@ -143,6 +143,34 @@ impl Drop for WriteCallback {
     }
 }
 
+/// Removes both embedded write subscriptions when the last owner of a view drops it.
+pub(crate) struct ManagedAccountViewRegistration {
+    instance: WeakInstance,
+    roots: [ID; 2],
+    view: Weak<MappingView>,
+}
+
+impl Drop for ManagedAccountViewRegistration {
+    fn drop(&mut self) {
+        let Some(instance) = self.instance.upgrade() else {
+            return;
+        };
+        let mut by_root = instance
+            .inner
+            .managed_account_views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for root in &self.roots {
+            if let Some(views) = by_root.get_mut(root) {
+                views.retain(|view| !view.ptr_eq(&self.view));
+                if views.is_empty() {
+                    by_root.remove(root);
+                }
+            }
+        }
+    }
+}
+
 /// Internal state for Instance
 ///
 /// This structure holds the actual implementation data for Instance.
@@ -1480,11 +1508,24 @@ impl Instance {
     // All entry writes go through Instance::put_entry() which handles backend storage
     // and callback dispatch. This centralizes write coordination and ensures hooks fire.
 
-    pub(crate) fn register_managed_account_view(&self, root: &ID, view: &Arc<MappingView>) {
+    pub(crate) fn register_managed_account_view(
+        &self,
+        roots: [ID; 2],
+        view: &Arc<MappingView>,
+    ) -> ManagedAccountViewRegistration {
+        let registration = ManagedAccountViewRegistration {
+            instance: self.downgrade(),
+            roots,
+            view: Arc::downgrade(view),
+        };
         let mut by_root = self.inner.managed_account_views.lock().unwrap();
-        let views = by_root.entry(root.clone()).or_default();
-        views.retain(|view| view.strong_count() != 0);
-        views.push(Arc::downgrade(view));
+        for root in &registration.roots {
+            by_root
+                .entry(root.clone())
+                .or_default()
+                .push(registration.view.clone());
+        }
+        registration
     }
 
     /// Install a handle-scoped mailbox. Caller supplies the initial Snapshot
@@ -1854,18 +1895,20 @@ impl Instance {
         source: WriteSource,
         run_hooks: bool,
     ) -> Result<()> {
-        let account_views = {
-            let mut by_root = self.inner.managed_account_views.lock().unwrap();
-            if let Some(registered) = by_root.get_mut(tree_id) {
-                registered.retain(|view| view.strong_count() != 0);
-                registered
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            }
-        };
+        // Upgrade outside the mutex: dropping the last strong reference to a
+        // view takes this same mutex to unregister it.
+        let registered = self
+            .inner
+            .managed_account_views
+            .lock()
+            .unwrap()
+            .get(tree_id)
+            .cloned()
+            .unwrap_or_default();
+        let account_views: Vec<_> = registered
+            .into_iter()
+            .filter_map(|view| view.upgrade())
+            .collect();
         // Fence in-flight samples before dropping the writer lock. Only
         // internal Account views participate, never arbitrary callbacks.
         for view in &account_views {
@@ -1980,6 +2023,55 @@ impl WeakInstance {
     pub fn upgrade(&self) -> Option<Instance> {
         self.inner.upgrade().map(|inner| Instance { inner })
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn test_managed_account_view_registration_lifetime() -> Result<()> {
+    use crate::{account::local_db, backend::database::InMemory};
+
+    let backend = InMemory::new();
+    backend.activate_managed_local_account_state().await?;
+    let (instance, owner) =
+        Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+    let counts = || {
+        let by_root = instance.inner.managed_account_views.lock().unwrap();
+        (by_root.len(), by_root.values().map(Vec::len).sum::<usize>())
+    };
+    assert_eq!(counts(), (2, 2));
+
+    let account_root = owner.account().id();
+    let working_root = local_db::local_bound_root(&instance, account_root)
+        .await?
+        .expect("managed working root");
+    let retained = {
+        let by_root = instance.inner.managed_account_views.lock().unwrap();
+        let account_view = &by_root[account_root][0];
+        assert!(account_view.ptr_eq(&by_root[&working_root][0]));
+        account_view.clone()
+    }
+    .upgrade()
+    .expect("owner holds the view");
+
+    let same_roots = instance.login_account("owner", "").await?;
+    assert_eq!(counts(), (2, 4));
+    owner
+        .admin()
+        .await?
+        .create_account(NewAccount::passwordless("another"))
+        .await?;
+    let distinct_roots = instance.login_account("another", "").await?;
+    assert_eq!(counts(), (4, 6));
+
+    drop(owner);
+    assert_eq!(counts(), (4, 6));
+    drop(retained);
+    assert_eq!(counts(), (4, 4));
+    drop(distinct_roots);
+    assert_eq!(counts(), (2, 2));
+    drop(same_roots);
+    assert_eq!(counts(), (0, 0));
+    Ok(())
 }
 
 // ============ URL-dispatch backend constructors ============
