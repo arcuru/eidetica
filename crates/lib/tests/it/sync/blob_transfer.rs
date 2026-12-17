@@ -14,7 +14,7 @@ use std::{
 use async_trait::async_trait;
 use axum::{Router, http::StatusCode, routing::post};
 use eidetica::{
-    Database, Instance, NewAccount, Result,
+    Database, FixedClock, GcOptions, Instance, NewAccount, Result,
     account::AccountSession,
     auth::crypto::{PublicKey, generate_keypair},
     backend::BackendError,
@@ -332,6 +332,43 @@ fn attempt(error: eidetica::Error) -> eidetica::blob::BlobFetchAttempt {
         },
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn blob_peer_range_does_not_refresh_local_gc_grace() {
+    let clock = Arc::new(FixedClock::new(1_000));
+    let (instance, _account) = Instance::create_backend_with_clock(
+        test_backend().await,
+        clock.clone(),
+        NewAccount::passwordless("holder"),
+    )
+    .await
+    .unwrap();
+    instance.enable_sync().await.unwrap();
+    let handler = SyncHandlerImpl::new(
+        instance.clone(),
+        instance.sync().unwrap().sync_tree_root_id().clone(),
+    );
+    let peer = instance.put_blob(b"peer".to_vec()).await.unwrap();
+    let local = instance.put_blob(b"local".to_vec()).await.unwrap();
+    let gc = GcOptions::default();
+    clock.advance(2 * gc.min_age_ms);
+
+    let encoded = handler
+        .serve_blob_range(&peer, 0..2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!encoded.is_empty());
+    assert_eq!(
+        instance.get_blob_range(&local, 0..2).await.unwrap(),
+        Some(b"lo".to_vec())
+    );
+
+    let report = instance.gc_blobs(gc).await.unwrap();
+    assert_eq!(report.evicted_count, 1);
+    assert!(instance.get_blob_local(&peer).await.unwrap().is_none());
+    assert!(instance.get_blob_local(&local).await.unwrap().is_some());
 }
 
 #[tokio::test]
