@@ -33,6 +33,7 @@ use crate::helpers::LocalBackendTestExt;
 
 mod compatibility;
 mod notifications;
+mod permission_queries;
 mod private_cache;
 mod retirement;
 
