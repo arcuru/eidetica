@@ -110,6 +110,7 @@ pub mod background;
 pub mod error;
 pub mod handler;
 mod handler_tree_ops;
+mod handshake;
 mod history;
 pub mod peer_manager;
 pub mod peer_types;
