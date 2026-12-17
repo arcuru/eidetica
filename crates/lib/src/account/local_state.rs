@@ -820,6 +820,71 @@ mod tests {
         two_installations(true, true).await
     }
 
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn managed_watches_retire_on_replacement_and_drop() -> Result<()> {
+        use crate::{backend::BackendImpl, service::client};
+        use std::time::Duration;
+
+        client::set_idle_grace_window_for_test(Duration::from_millis(20));
+        client::set_sweep_interval_for_test(Duration::from_millis(5));
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (server, admin) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        admin
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("other"))
+            .await?;
+        let account = admin.account().id().clone();
+        let working = local_db::local_bound_root(&server, &account)
+            .await?
+            .unwrap();
+        let counts = || {
+            [
+                server.write_callback_count(&account),
+                server.write_callback_count(&working),
+            ]
+        };
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join("watches.sock");
+        let service = ServiceServer::bind(server.clone(), &path).await?;
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(service.run(rx));
+        let url = format!("unix://{}", path.display());
+        let client = Instance::connect(&url).await?;
+        let peer = Instance::connect(&url).await?;
+        let retained = peer.login_account("owner", "").await?;
+        let old = client.login_account("owner", "").await?;
+        assert_eq!(counts(), [2, 2]);
+        for _ in 0..8 {
+            old.databases().await?;
+        }
+        let replacement = client.login_account("other", "").await?;
+        let wait_for = async |expected| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while counts() != expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("expected {expected:?}, got {:?}", counts()));
+        };
+        wait_for([1, 1]).await;
+        assert!(old.databases().await.is_err());
+        retained.databases().await?;
+        assert_eq!(peer.write_callback_count(&account), 1);
+        drop(retained);
+        wait_for([0, 0]).await;
+        assert!(peer.remote_connection().unwrap().proof_epoch().is_some());
+        replacement.databases().await?;
+        drop(shutdown);
+        task.await.unwrap()?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn managed_scope_uses_the_proof_that_established_it() -> Result<()> {
         let (instance, _) =
