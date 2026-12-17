@@ -9,7 +9,7 @@ use crate::{
 };
 
 mod table;
-use table::{DeltaPage, DeltaRequest, Page, PageRequest};
+pub(crate) use table::{DeltaPage, DeltaRequest, Page, PageRequest};
 
 enum ProjectionRequest<'a> {
     Doc,
