@@ -6,6 +6,7 @@ use std::{
 
 use futures_util::Stream;
 use http_body::{Body as HttpBody, Frame};
+use prost::Message;
 use tokio::{
     net::UnixListener,
     sync::{mpsc, oneshot, watch},
@@ -32,6 +33,7 @@ use crate::{
 use super::{ReadClient, ReadError, ReadServer, wire::*};
 
 const FIXTURE_DB: &str = "bafyr4iac6a3ogzhcoaxeyretr36jxbzuulsmniwbgqh34livdmfphskawq";
+const FIXTURE_TIP: &str = "bafyr4ibjn2smxkt2elzmt77eyz7ghe2xularxakepduwve3rml5kgjc4nu";
 const PRODUCER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 // OpenSSL signature over the canonical Capture transcript, not protobuf encoding.
 const CAPTURE_PROOF: &str = concat!(
@@ -332,6 +334,318 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
     })
     .await
     .expect("shutdown left connection or read permit live");
+
+fn table_query(mut query: Query, mode: TableMode) -> Query {
+    query.require = vec!["table-v1".into()];
+    query.operation = Some(query::Operation::Table(TableQuery {
+        selection: Some(TableSelection {
+            mode: mode.into(),
+            projection: "eidetica/table/rows".into(),
+            projection_version: 0,
+            format: 22,
+            store: "rows".into(),
+            target: Some(Snapshot {
+                tips: vec![FIXTURE_TIP.into()],
+            }),
+            base: (mode == TableMode::Delta).then(|| Snapshot {
+                tips: vec![FIXTURE_DB.into()],
+            }),
+        }),
+        max_rows: 2,
+        max_body_bytes: 18,
+        resume: None,
+    }));
+    query
+}
+
+fn table(query: &mut Query) -> &mut TableQuery {
+    match query.operation.as_mut().unwrap() {
+        query::Operation::Table(table) => table,
+        _ => panic!("expected Table query"),
+    }
+}
+
+fn resume(query: &mut Query, after_key: Option<Vec<u8>>) {
+    let position = TablePosition {
+        version: 1,
+        database: query.database.clone(),
+        public_key: query.public_key.clone(),
+        identity: query.identity.clone(),
+        selection: table(query).selection.clone(),
+        after_key,
+    };
+    table(query).resume = Some(position);
+}
+
+#[test]
+fn table_query_generated_oneof_and_exact_requirement() {
+    let capture = query(&key(), &id(FIXTURE_DB).unwrap());
+    let request = table_query(capture.clone(), TableMode::Page);
+    let bytes = request.encode_to_vec();
+    assert_eq!(Query::decode(&*bytes).unwrap(), request);
+    assert!(matches!(
+        Plan::parse(Query::decode(&*bytes).unwrap())
+            .unwrap()
+            .operation,
+        Operation::Table(_)
+    ));
+
+    // Prost keeps the last distinct oneof arm. Validate that arm, not an
+    // assumption that the incoming message contained only one raw tag.
+    let capture_arm = [0x32, 0x00];
+    for (parts, valid) in [
+        ([&bytes[..], &capture_arm[..]], false),
+        ([&capture_arm[..], &bytes[..]], true),
+    ] {
+        let decoded = Query::decode(parts.concat().as_slice()).unwrap();
+        assert_eq!(Plan::parse(decoded).is_ok(), valid);
+    }
+    for required in [vec![], vec![STATE.into()], vec![TABLE.into(), TABLE.into()]] {
+        assert!(matches!(
+            Plan::parse(Query {
+                require: required,
+                ..request.clone()
+            }),
+            Err(ReadError::Unsupported)
+        ));
+    }
+}
+
+#[test]
+fn table_query_transcript_binds_modes_cuts_position_budgets_and_challenge() {
+    let capture = query(&key(), &id(FIXTURE_DB).unwrap());
+    let challenge = Challenge {
+        producer: PRODUCER.to_vec(),
+        nonce: (16..48).collect(),
+    };
+    let transcript = |request, challenge| Plan::parse(request).unwrap().transcript(challenge);
+    let prefix = transcript(capture.clone(), &challenge);
+    let page = table_query(capture.clone(), TableMode::Page);
+    let mut delta = table_query(capture, TableMode::Delta);
+    let mut positioned = page.clone();
+    resume(&mut positioned, Some(vec![]));
+
+    for (request, mode, base, key) in [
+        (page.clone(), 1, &b"\x00"[..], &b"\x00"[..]),
+        (positioned.clone(), 1, &b"\x00"[..], &b"\x01\0\0\0\0"[..]),
+        (
+            delta.clone(),
+            2,
+            &[&b"\x01\0\0\0\x01\0\0\0\x3b"[..], FIXTURE_DB.as_bytes()].concat(),
+            &b"\x00"[..],
+        ),
+    ] {
+        let expected = [
+            &prefix[..prefix.len() - 1],
+            &[22, mode],
+            b"\0\0\0\x13eidetica/table/rows\0\0\0\0\x16\0\0\0\x04rows",
+            b"\0\0\0\x01\0\0\0\x3b",
+            FIXTURE_TIP.as_bytes(),
+            base,
+            b"\0\0\0\x02\0\0\0\x12",
+            key,
+        ]
+        .concat();
+        assert_eq!(transcript(request, &challenge), expected);
+    }
+
+    let selection = table(&mut delta).selection.as_mut().unwrap();
+    selection.target.as_mut().unwrap().tips =
+        vec![FIXTURE_TIP.into(), FIXTURE_DB.into(), FIXTURE_TIP.into()];
+    resume(&mut delta, Some(vec![]));
+    let mut canonical = delta.clone();
+    table(&mut canonical)
+        .selection
+        .as_mut()
+        .unwrap()
+        .target
+        .as_mut()
+        .unwrap()
+        .tips = vec![FIXTURE_DB.into(), FIXTURE_TIP.into()];
+    let plan = Plan::parse(delta.clone()).unwrap();
+    let proof = key().signing_key().sign(&plan.transcript(&challenge));
+    let verify = |query, challenge| plan.key.verify(&transcript(query, challenge), &proof);
+    verify(canonical, &challenge).unwrap();
+    for mutate in [
+        (|q| table(q).max_rows += 1) as fn(&mut Query),
+        |q| table(q).max_body_bytes += 1,
+        |q| table(q).resume.as_mut().unwrap().after_key = Some(b"a".to_vec()),
+        |q| table(q).resume = None,
+    ] {
+        let mut changed = delta.clone();
+        mutate(&mut changed);
+        assert!(verify(changed, &challenge).is_err());
+    }
+    for fresh in [
+        Challenge {
+            nonce: vec![0; 32],
+            ..challenge.clone()
+        },
+        Challenge {
+            producer: vec![0; 16],
+            ..challenge.clone()
+        },
+    ] {
+        assert!(verify(delta.clone(), &fresh).is_err());
+        let mut changed_limits = delta.clone();
+        table(&mut changed_limits).max_rows += 1;
+        table(&mut changed_limits).max_body_bytes += 1;
+        let plan = Plan::parse(changed_limits).unwrap();
+        let bytes = plan.transcript(&fresh);
+        plan.key
+            .verify(&bytes, &key().signing_key().sign(&bytes))
+            .unwrap();
+    }
+
+    let mut reversed = delta.clone();
+    let selection = table(&mut reversed).selection.as_mut().unwrap();
+    std::mem::swap(&mut selection.target, &mut selection.base);
+    resume(&mut reversed, Some(vec![]));
+    assert!(verify(reversed, &challenge).is_err());
+    let mut other_store = delta.clone();
+    table(&mut other_store).selection.as_mut().unwrap().store = "other".into();
+    resume(&mut other_store, Some(vec![]));
+    assert!(verify(other_store, &challenge).is_err());
+    assert!(verify(positioned, &challenge).is_err());
+}
+
+#[test]
+fn table_query_position_rejects_scope_changes_and_invalid_key() {
+    let mut request = table_query(query(&key(), &id(FIXTURE_DB).unwrap()), TableMode::Delta);
+    request.identity.as_mut().unwrap().delegation = vec![FIXTURE_DB.into(), FIXTURE_TIP.into()];
+    resume(&mut request, Some(vec![]));
+    assert!(Plan::parse(request.clone()).is_ok());
+    let mutate_scope: &[fn(&mut TablePosition)] = &[
+        |p| p.version += 1,
+        |p| p.database = FIXTURE_TIP.into(),
+        |p| {
+            p.public_key = DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x54; 32]).unwrap())
+                .public_key()
+                .to_prefixed_string()
+        },
+        |p| p.identity.as_mut().unwrap().hint = Some(signer_identity::Hint::Name("alice".into())),
+        |p| p.identity.as_mut().unwrap().delegation.reverse(),
+        |p| p.identity = None,
+        |p| p.selection.as_mut().unwrap().store = "other".into(),
+        |p| p.selection.as_mut().unwrap().projection = "eidetica/doc".into(),
+        |p| p.selection.as_mut().unwrap().projection_version = 1,
+        |p| p.selection.as_mut().unwrap().format = Format::Doc.into(),
+        |p| p.selection.as_mut().unwrap().target.as_mut().unwrap().tips[0] = FIXTURE_DB.into(),
+        |p| p.selection.as_mut().unwrap().base.as_mut().unwrap().tips[0] = FIXTURE_TIP.into(),
+        |p| {
+            let s = p.selection.as_mut().unwrap();
+            s.mode = TableMode::Page.into();
+            s.base = None;
+        },
+    ];
+    for mutate in mutate_scope {
+        let mut changed = request.clone();
+        mutate(table(&mut changed).resume.as_mut().unwrap());
+        assert!(Plan::parse(changed).is_err());
+    }
+    for key in [
+        None,
+        Some(vec![0xff]),
+        Some(b"a..b".to_vec()),
+        Some(vec![b'a'; 16 * 1024 + 1]),
+    ] {
+        let mut changed = request.clone();
+        resume(&mut changed, key);
+        assert!(Plan::parse(changed).is_err());
+    }
+}
+
+#[test]
+fn table_query_bounds_generated_controls_raw_tips_and_effective_budget() {
+    let mut request = table_query(query(&key(), &id(FIXTURE_DB).unwrap()), TableMode::Delta);
+    // Exercise the actual nested ReadInput with both cuts echoed in the
+    // position, using large canonical CIDs and maximum other control fields.
+    let tips = (0..MAX_TIPS as u8)
+        .map(|i| {
+            let hash = cid::multihash::Multihash::wrap(u64::MAX, &[i; 64]).unwrap();
+            cid::Cid::new_v1(0x71, hash).to_string()
+        })
+        .collect::<Vec<_>>();
+    let signer = request.identity.as_mut().unwrap();
+    signer.hint = Some(signer_identity::Hint::Name("n".repeat(256)));
+    signer.delegation = tips[..MAX_DELEGATION_STEPS].to_vec();
+    let op = table(&mut request);
+    op.max_rows = 4096;
+    op.max_body_bytes = OBJECT_BYTES as u32;
+    let selection = op.selection.as_mut().unwrap();
+    selection.store = "s".repeat(256);
+    selection.target = Some(Snapshot { tips: tips.clone() });
+    selection.base = Some(Snapshot { tips });
+    resume(&mut request, Some(vec![b'k'; 16 * 1024]));
+    let envelope = ReadInput {
+        frame: Some(read_input::Frame::Query(request.clone())),
+    };
+    assert!(envelope.encoded_len() <= MESSAGE_BYTES);
+    eprintln!(
+        "Table control ReadInput: {} / {MESSAGE_BYTES} protobuf bytes",
+        envelope.encoded_len()
+    );
+    let Some(read_input::Frame::Query(decoded)) =
+        ReadInput::decode(envelope.encode_to_vec().as_slice())
+            .unwrap()
+            .frame
+    else {
+        panic!("expected query");
+    };
+    assert!(Plan::parse(decoded).is_ok());
+    assert!(matches!(
+        Plan::parse_with_object_cap(request.clone(), OBJECT_BYTES - 1),
+        Err(ReadError::Limit)
+    ));
+
+    for mutate in [
+        (|q| table(q).max_rows = 0) as fn(&mut Query),
+        |q| table(q).max_rows = 4097,
+        |q| table(q).max_body_bytes = 0,
+        |q| table(q).max_body_bytes += 1,
+        |q| {
+            table(q)
+                .selection
+                .as_mut()
+                .unwrap()
+                .target
+                .as_mut()
+                .unwrap()
+                .tips = vec![FIXTURE_DB.into(); MAX_TIPS + 1]
+        },
+        |q| {
+            table(q)
+                .resume
+                .as_mut()
+                .unwrap()
+                .selection
+                .as_mut()
+                .unwrap()
+                .base
+                .as_mut()
+                .unwrap()
+                .tips
+                .push(FIXTURE_DB.into())
+        },
+        |q| table(q).resume.as_mut().unwrap().after_key = Some(vec![b'k'; MESSAGE_BYTES]),
+    ] {
+        let mut changed = request.clone();
+        mutate(&mut changed);
+        assert!(matches!(Plan::parse(changed), Err(ReadError::Limit)));
+    }
+    for mutate in [
+        (|s| s.mode = 127) as fn(&mut TableSelection),
+        |s| s.mode = TableMode::Page.into(), // Base still present.
+        |s| s.base = None,
+        |s| s.target.as_mut().unwrap().tips.clear(),
+        |s| s.store = "_system".into(),
+        |s| s.store = "rows.".into(),
+        |s| s.store.push('s'),
+    ] {
+        let mut changed = request.clone();
+        mutate(table(&mut changed).selection.as_mut().unwrap());
+        assert!(Plan::parse(changed).is_err());
+    }
 }
 
 #[test]
@@ -514,6 +828,7 @@ impl reads_server::Reads for Script {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
             state_v1: !matches!(self, Script::CaptureOnly),
+            table_v1: false,
             chunk_bytes: CHUNK_BYTES as u32,
             object_bytes: if matches!(self, Script::OversizedObject) {
                 1
@@ -996,7 +1311,6 @@ async fn capture_denies_replayed_proof_before_admission() {
         .await
         .unwrap();
     let query = query(&key, db.root_id());
-    let plan = Plan::parse(query.clone()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let admitted = Arc::new(AtomicUsize::new(0));
@@ -1050,8 +1364,23 @@ async fn capture_denies_replayed_proof_before_admission() {
         assert!(response.message().await.unwrap().is_none());
     }
     let mut client = reads_client::ReadsClient::new(channel);
+    let caps = client
+        .get_capabilities(CapabilityRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!caps.table_v1);
     let mut proof = None;
-    for replay in [false, true] {
+    for (query, expected) in [
+        (query.clone(), Outcome::Complete),
+        (query.clone(), Outcome::Denied),
+        (
+            table_query(query.clone(), TableMode::Page),
+            Outcome::Unsupported,
+        ),
+        (table_query(query, TableMode::Delta), Outcome::Unsupported),
+    ] {
+        let plan = Plan::parse(query.clone()).unwrap();
         let (send, recv) = mpsc::channel(1);
         send.try_send(ReadInput {
             frame: Some(read_input::Frame::Query(query.clone())),
@@ -1065,31 +1394,33 @@ async fn capture_denies_replayed_proof_before_admission() {
         else {
             panic!("expected proof challenge");
         };
-        let signature =
-            proof.get_or_insert_with(|| key.signing_key().sign(&plan.transcript(&challenge)));
+        let signature = if expected == Outcome::Denied {
+            proof.clone().unwrap()
+        } else {
+            let signature = key.signing_key().sign(&plan.transcript(&challenge));
+            if expected == Outcome::Complete {
+                proof = Some(signature.clone());
+            }
+            signature
+        };
         send.send(ReadInput {
-            frame: Some(read_input::Frame::Signature(signature.clone())),
+            frame: Some(read_input::Frame::Signature(signature)),
         })
         .await
         .unwrap();
         drop(send);
         let reply = response.message().await.unwrap().unwrap().frame.unwrap();
-        let expected = if replay {
-            Outcome::Denied
-        } else {
+        let terminal = if expected == Outcome::Complete {
             assert!(matches!(reply, read_frame::Frame::Start(_)));
-            Outcome::Complete
-        };
-        let terminal = if replay {
-            reply
-        } else {
             response.message().await.unwrap().unwrap().frame.unwrap()
+        } else {
+            reply
         };
         let read_frame::Frame::End(end) = terminal else {
             panic!("expected {expected:?} terminal");
         };
         assert_eq!(end.outcome, i32::from(expected));
-        assert_eq!(end.context.is_some(), !replay);
+        assert_eq!(end.context.is_some(), expected == Outcome::Complete);
         assert!(response.message().await.unwrap().is_none());
     }
     assert_eq!(admitted.load(Ordering::Relaxed), 1);

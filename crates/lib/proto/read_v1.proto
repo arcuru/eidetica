@@ -18,6 +18,7 @@ message Capabilities {
   uint32 object_bytes = 4;
   reserved 5, 6, 7, 8, 12;
   bool state_v1 = 14; // Supports state-v1 including authorized STORE_NOT_FOUND.
+  bool table_v1 = 22; // Not advertised until both Table modes are available.
 }
 
 message ReadInput {
@@ -36,15 +37,44 @@ message State {
   string store = 2;
   string projection = 3; // eidetica/doc:v0 (native Doc JSON).
 }
+enum TableMode {
+  TABLE_MODE_UNSPECIFIED = 0;
+  PAGE = 1;
+  DELTA = 2;
+}
+message TableSelection {
+  TableMode mode = 1;
+  string projection = 2; // eidetica/table/rows
+  uint32 projection_version = 3; // 0
+  Format format = 4; // TABLE
+  string store = 5;
+  Snapshot target = 6;
+  Snapshot base = 7; // Required for Delta, forbidden for Page.
+}
+message TablePosition {
+  uint32 version = 1;
+  string database = 2;
+  string public_key = 3;
+  SignerIdentity identity = 4;
+  TableSelection selection = 5;
+  optional bytes after_key = 6; // Exclusive; a present empty key is valid.
+}
+message TableQuery {
+  TableSelection selection = 1;
+  uint32 max_rows = 2;
+  uint32 max_body_bytes = 3;
+  TablePosition resume = 4;
+}
 message Query {
   uint32 revision = 1;
   string database = 2;
   string public_key = 3; // <algorithm>:<standard padded base64 of raw public key bytes>.
   SignerIdentity identity = 4;
-  repeated string require = 5; // Empty for Capture, exactly ["state-v1"] for State.
+  repeated string require = 5; // Empty for Capture; exactly ["state-v1"] or ["table-v1"] otherwise.
   oneof operation {
     Capture capture = 6;
     State state = 7;
+    TableQuery table = 22;
   }
   reserved 8;
 }
@@ -76,6 +106,7 @@ enum Format {
   SNAPSHOT = 1;
   DOC = 2;
   reserved 3;
+  TABLE = 22;
 }
 message ReadFrame {
   oneof frame {
