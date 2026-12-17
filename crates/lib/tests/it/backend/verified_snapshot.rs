@@ -654,14 +654,21 @@ impl HotPathCounters {
 struct Counting {
     inner: Box<dyn BackendImpl>,
     counters: Arc<HotPathCounters>,
+    native_accounts: bool,
 }
 
 #[async_trait::async_trait]
 impl BackendImpl for Counting {
     async fn local_account_record(&self, name: &str) -> eidetica::Result<Option<Vec<u8>>> {
+        if !self.native_accounts {
+            return Err(BackendError::LocalAccountStorageUnsupported.into());
+        }
         self.inner.local_account_record(name).await
     }
     async fn local_account_names(&self) -> eidetica::Result<Vec<String>> {
+        if !self.native_accounts {
+            return Err(BackendError::LocalAccountStorageUnsupported.into());
+        }
         self.inner.local_account_names().await
     }
     async fn compare_exchange_local_account_record(
@@ -670,6 +677,9 @@ impl BackendImpl for Counting {
         expected: Option<&[u8]>,
         replacement: &[u8],
     ) -> eidetica::Result<bool> {
+        if !self.native_accounts {
+            return Err(BackendError::LocalAccountStorageUnsupported.into());
+        }
         self.inner
             .compare_exchange_local_account_record(name, expected, replacement)
             .await
@@ -872,6 +882,54 @@ impl BackendImpl for Counting {
     }
 }
 
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn credential_disabled_service_starts_on_metadata_only_backend() -> eidetica::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use eidetica::service::ServiceServer;
+    use tokio::sync::watch;
+
+    let (initialized, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let engine = initialized.backend().local_engine().unwrap();
+    let metadata = engine.get_instance_metadata().await?.unwrap();
+    // Keep only instance identity, with no login directory or Account trees.
+    let storage = InMemory::new();
+    storage.set_instance_metadata(&metadata).await?;
+    storage
+        .set_instance_secrets(&engine.get_instance_secrets().await?.unwrap())
+        .await?;
+    let instance = Instance::open_backend(Box::new(Counting {
+        inner: Box::new(storage),
+        counters: Arc::default(),
+        native_accounts: false,
+    }))
+    .await?;
+
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let socket = dir.path().join("metadata.sock");
+    let server = ServiceServer::bind(instance, &socket)
+        .await?
+        .without_credentials();
+    let (shutdown, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+
+    let remote = Instance::connect(format!("unix://{}", socket.display())).await?;
+    assert_eq!(remote.id(), metadata.id);
+    assert!(matches!(
+        remote.login_account("admin", "").await,
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::Unsupported
+    ));
+
+    drop(remote);
+    drop(shutdown);
+    task.await.unwrap()?;
+    Ok(())
+}
+
 /// The settled hot path through the real `Database::snapshot()` entry
 /// point: after creating a user, database, and committed transaction, a
 /// final `verify()` settles every entry, and repeated `snapshot()` calls
@@ -883,6 +941,7 @@ async fn settled_snapshot_reads_are_scan_free() {
         Box::new(Counting {
             inner: test_backend().await,
             counters: counters.clone(),
+            native_accounts: true,
         }),
         NewAccount::passwordless("admin"),
     )
@@ -927,6 +986,7 @@ async fn snapshot_watch_selected_registration_and_write_fanout_are_scan_free() {
         Box::new(Counting {
             inner: test_backend().await,
             counters: counters.clone(),
+            native_accounts: true,
         }),
         NewAccount::passwordless("watch"),
     )
@@ -1117,6 +1177,7 @@ async fn verified_sync_retained_frontier_and_delta_do_not_scan_history() {
     let backend: Box<dyn BackendImpl> = Box::new(Counting {
         inner: test_backend().await,
         counters: Arc::clone(&counters),
+        native_accounts: true,
     });
     let root = root_entry();
     let tree = root.id();
