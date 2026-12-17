@@ -1,6 +1,9 @@
 //! Immutable history bounds shared by proof discovery and serving.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
 
 use crate::{
     Entry, Error, Instance, Result, Snapshot,
@@ -96,6 +99,88 @@ pub(super) fn public_read(auth: &AuthSettings) -> bool {
     auth.as_doc().is_empty() || auth.get_global_permission().is_some()
 }
 
+/// Per-engine, disposable settings folds, never cached permission decisions.
+/// Bound both the number of trees and the size of each retained projection.
+#[derive(Default)]
+pub(super) struct SettingsCache {
+    folds: Mutex<VecDeque<(ID, Snapshot, Arc<AuthSettings>)>>,
+    #[cfg(test)]
+    pub(super) scans: std::sync::atomic::AtomicUsize,
+}
+
+impl SettingsCache {
+    async fn load(
+        &self,
+        instance: &Instance,
+        tree: &ID,
+        cut: &Snapshot,
+    ) -> Result<Arc<AuthSettings>> {
+        let backend = instance.require_local_engine()?;
+        let previous = self
+            .folds
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(root, _, _)| root == tree)
+            .cloned();
+        if let Some((_, prior, auth)) = previous {
+            // A delegated floor is not necessarily a live head. Demotion cascades
+            // to descendants, so every tip must still be Verified on every hit.
+            let mut verified = !cut.is_empty() && cut.len() <= 64;
+            for tip in cut {
+                if !verified {
+                    break;
+                }
+                verified =
+                    backend.get_verification_status(tip).await? == VerificationStatus::Verified;
+            }
+            if verified {
+                let mut frontier = cut.clone();
+                for _ in 0..=64 {
+                    if frontier == prior {
+                        if cut != &prior {
+                            self.remember(tree, cut, auth.clone());
+                        }
+                        return Ok(auth);
+                    }
+                    // Only extend a complete fold through a linear suffix with
+                    // no settings data. Merges and settings writes take the oracle.
+                    let [tip] = frontier.tips() else { break };
+                    let entry = backend.get(tip).await?;
+                    if !entry.in_tree(tree) || entry.data(SETTINGS).is_ok() {
+                        break;
+                    }
+                    frontier = Snapshot::from(entry.parents()?);
+                }
+            }
+        }
+        #[cfg(test)]
+        self.scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let auth = Arc::new(fold_settings_entries(
+            &verified_entries(instance, tree, cut).await?,
+        )?);
+        if cut.len() <= 64
+            && auth
+                .as_doc()
+                .encode()
+                .is_ok_and(|bytes| bytes.len() <= 128 * 1024)
+        {
+            self.remember(tree, cut, auth.clone());
+        }
+        Ok(auth)
+    }
+
+    fn remember(&self, tree: &ID, cut: &Snapshot, auth: Arc<AuthSettings>) {
+        let mut folds = self.folds.lock().unwrap();
+        folds.retain(|(root, _, _)| root != tree);
+        if folds.len() == 64 {
+            folds.pop_front();
+        }
+        folds.push_back((tree.clone(), cut.clone(), auth));
+    }
+}
+
 /// Pubkey-only discovery remains one hop. Use the evaluating database's
 /// Verified cut and its own effective frontier, including signed advances
 /// that leave the configured grant unchanged. A child head or requester tip
@@ -107,6 +192,27 @@ pub(super) async fn grants_at(
     auth: &AuthSettings,
     key: &PublicKey,
     required: Permission,
+) -> Result<bool> {
+    grants_with_cache(
+        instance,
+        tree,
+        snapshot,
+        auth,
+        key,
+        required,
+        &SettingsCache::default(),
+    )
+    .await
+}
+
+async fn grants_with_cache(
+    instance: &Instance,
+    tree: &ID,
+    snapshot: &Snapshot,
+    auth: &AuthSettings,
+    key: &PublicKey,
+    required: Permission,
+    cache: &SettingsCache,
 ) -> Result<bool> {
     if auth
         .find_all_sigkeys_for_pubkey(key)
@@ -128,8 +234,8 @@ pub(super) async fn grants_at(
         if root != reference.tree.root || reference.permission_bounds.max < required {
             continue;
         }
-        let entries = match verified_entries(instance, &root, &floors.floor_for(&root)).await {
-            Ok(entries) => entries,
+        let delegated = match cache.load(instance, &root, &floors.floor_for(&root)).await {
+            Ok(auth) => auth,
             // Neither pending nor proven-invalid evidence can grant Read via
             // this path. An independent, locally proven grant can still apply.
             Err(Error::Auth(e))
@@ -143,7 +249,6 @@ pub(super) async fn grants_at(
             }
             Err(e) => return Err(e),
         };
-        let delegated = fold_settings_entries(&entries)?;
         // The Identity's wildcard is not membership in the delegating database.
         match delegated.get_key_by_pubkey(key) {
             Ok(member)
@@ -183,12 +288,22 @@ pub(super) async fn read_access_at(
     cut: &Snapshot,
     key: Option<&PublicKey>,
 ) -> Result<ReadAccess> {
-    let auth = fold_settings_entries(&verified_entries(instance, tree, cut).await?)?;
+    cached_read_access(instance, tree, cut, key, &SettingsCache::default()).await
+}
+
+pub(super) async fn cached_read_access(
+    instance: &Instance,
+    tree: &ID,
+    cut: &Snapshot,
+    key: Option<&PublicKey>,
+    cache: &SettingsCache,
+) -> Result<ReadAccess> {
+    let auth = cache.load(instance, tree, cut).await?;
     if public_read(&auth) {
         return Ok(ReadAccess::Public);
     }
     if let Some(key) = key
-        && grants_at(instance, tree, cut, &auth, key, Permission::Read).await?
+        && grants_with_cache(instance, tree, cut, &auth, key, Permission::Read, cache).await?
     {
         return Ok(ReadAccess::Recipient);
     }
