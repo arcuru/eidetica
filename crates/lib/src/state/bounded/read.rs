@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{
+    backend::database::sorting::sort_ids_by_height,
     constants::INDEX,
     state::{ComputedDoc, check_projection},
 };
@@ -179,6 +180,86 @@ impl Read<'_> {
             return Err(StateError::UnavailableHistory.into());
         }
         Ok(entry)
+    }
+
+    /// Cold Store order at a pinned cut, keeping only ID/height metadata.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Table page source not yet wired")
+    )]
+    async fn ordered_ids(&mut self, cut: &Snapshot, store: &str) -> Result<Vec<ID>> {
+        self.budget.checkpoint()?;
+        if cut.is_empty() {
+            return Err(StateError::InvalidBoundary.into());
+        }
+        if cut.len() > self.budget.0.max_tips {
+            return Err(StateError::Limit.into());
+        }
+
+        let mut walk = Walk::new(cut, self.budget)?;
+        let mut main = HashMap::new();
+        let mut members = HashMap::new();
+        let mut main_bounds = HashMap::new();
+        let mut store_bounds = HashMap::new();
+        // All edges to a parent must descend, so only the lowest child
+        // height matters. Still charge every reference, including repeats.
+        fn require_below(
+            budget: &CaptureBudget,
+            bounds: &mut HashMap<ID, u64>,
+            parents: Vec<ID>,
+            child: u64,
+        ) -> Result<()> {
+            for parent in parents {
+                budget.checkpoint()?;
+                bounds
+                    .entry(parent)
+                    .and_modify(|bound| *bound = (*bound).min(child))
+                    .or_insert(child);
+            }
+            Ok(())
+        }
+        while let Some(id) = walk.pending.pop() {
+            let entry = self.load(&id).await?;
+            self.budget.checkpoint()?;
+            let parents = entry.parents()?;
+            if &id == self.tree {
+                if !entry.is_root() {
+                    return Err(StateError::InvalidBoundary.into());
+                }
+            } else if parents.is_empty() {
+                return Err(StateError::UnavailableHistory.into());
+            }
+            walk.extend(parents.clone(), self.budget)?;
+            require_below(self.budget, &mut main_bounds, parents, entry.height())?;
+            if entry.in_subtree(store) {
+                let height = entry.subtree_height(store)?;
+                if height > i64::MAX as u64 {
+                    return Err(StateError::Refused.into());
+                }
+                let parents = entry.subtree_parents(store)?;
+                charge(&mut self.budget.0.max_edges, parents.len())?;
+                require_below(self.budget, &mut store_bounds, parents, height)?;
+                members.insert(id.clone(), height);
+            }
+            main.insert(id, entry.height());
+        }
+        if !main.contains_key(self.tree) {
+            return Err(StateError::UnavailableHistory.into());
+        }
+        for (bounds, heights) in [(main_bounds, &main), (store_bounds, &members)] {
+            for (parent, child) in bounds {
+                self.budget.checkpoint()?;
+                if !heights.get(&parent).is_some_and(|height| *height < child) {
+                    return Err(StateError::UnavailableHistory.into());
+                }
+            }
+        }
+        let mut rows: Vec<_> = members.into_iter().collect();
+        self.budget.checkpoint()?;
+        sort_ids_by_height(&mut rows);
+        let ids = rows.into_iter().map(|(id, _)| id).collect();
+        self.budget.checkpoint()?;
+        Ok(ids)
     }
 
     // Stop at the requested tips. A redundant ancestor may be hidden behind
@@ -454,6 +535,188 @@ async fn bounded_doc_retries_an_index_gap_but_reports_a_pinned_gap() -> Result<(
 struct Walk {
     pending: Vec<ID>,
     seen: HashSet<ID>,
+}
+
+#[cfg(test)]
+mod ordered_ids_tests {
+    use super::super::tests::{instance, limits};
+    use super::*;
+    use crate::{
+        Database, auth::crypto::generate_keypair, backend::database::InMemory, store::Table,
+    };
+
+    #[tokio::test]
+    async fn matches_cold_order_at_current_and_historical_forks() -> Result<()> {
+        let instance = instance().await?;
+        let db = Database::create(&instance, generate_keypair().0, Doc::new()).await?;
+        let tx = db.new_transaction().await?;
+        tx.get_store::<Table<String>>("rows")
+            .await?
+            .set("base", "v".into())
+            .await?;
+        let base = Snapshot::from([tx.commit().await?]);
+        let mut siblings = Vec::new();
+        for key in ["left", "right"] {
+            let tx = db.new_transaction_at(&base).await?;
+            tx.get_store::<Table<String>>("rows")
+                .await?
+                .set(key, "v".into())
+                .await?;
+            siblings.push(tx.commit().await?);
+        }
+        let fork = Snapshot::new(siblings);
+        assert_eq!(db.snapshot().await?, fork);
+        let tx = db.new_transaction().await?;
+        tx.get_store::<Table<String>>("rows")
+            .await?
+            .set("latest", "v".into())
+            .await?;
+        tx.commit().await?;
+        let anchor = db.snapshot().await?;
+        assert_ne!(anchor, fork);
+        let backend = instance.require_local_engine()?;
+
+        for (cut, store, count) in [
+            (&anchor, "rows", 4),
+            (&fork, "rows", 3),
+            (&fork, "absent", 0),
+        ] {
+            let limits = limits();
+            let mut oracle = CaptureBudget(limits, None);
+            let mut entries = oracle
+                .verified_entries(backend.as_ref(), db.root_id(), cut)
+                .await?;
+            let expected: Vec<_> = oracle
+                .store_order(&mut entries, store)?
+                .iter()
+                .map(Entry::id)
+                .collect();
+            assert_eq!(expected.len(), count);
+            // Exact oracle cost fits; one less of any allowance must refuse.
+            // The fork charges each sibling's reference to the same parent.
+            let exact = ReadLimits {
+                max_entries: limits.max_entries - oracle.0.max_entries,
+                max_bytes: limits.max_bytes - oracle.0.max_bytes,
+                max_discovered: limits.max_discovered - oracle.0.max_discovered,
+                max_edges: limits.max_edges - oracle.0.max_edges,
+                ..limits
+            };
+            for label in ["exact", "entries", "bytes", "discovered", "edges"] {
+                let mut limits = exact;
+                match label {
+                    "exact" => (),
+                    "entries" => limits.max_entries -= 1,
+                    "bytes" => limits.max_bytes -= 1,
+                    "discovered" => limits.max_discovered -= 1,
+                    "edges" => limits.max_edges -= 1,
+                    _ => unreachable!(),
+                }
+                let mut budget = CaptureBudget(limits, Some(limits.max_tips));
+                let mut read = Read {
+                    backend: backend.as_ref(),
+                    tree: db.root_id(),
+                    anchor: &anchor,
+                    budget: &mut budget,
+                };
+                let result = read.ordered_ids(cut, store).await;
+                if label == "exact" {
+                    assert_eq!(result?, expected);
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::State(StateError::Limit))),
+                        "{label}: {result:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_inconsistent_verified_edges() -> Result<()> {
+        let backend = InMemory::new();
+        let root = Entry::root_builder().build()?;
+        let tree = root.id();
+        let parent = Entry::builder(tree.clone())
+            .set_parents(vec![tree.clone()])
+            .set_height(1)
+            .set_subtree_height("rows", Some(1))
+            .build()?;
+        let parent_id = parent.id();
+        for entry in [root, parent] {
+            let id = entry.id();
+            backend.put(entry).await?;
+            backend
+                .update_verification_status(&id, VerificationStatus::Verified)
+                .await?;
+        }
+        for (label, main_height, store_parent, store_height, expected) in [
+            (
+                "nonmember",
+                2,
+                tree.clone(),
+                2,
+                StateError::UnavailableHistory,
+            ),
+            (
+                "missing",
+                2,
+                ID::from_dagcbor_bytes(b"missing Store parent"),
+                2,
+                StateError::UnavailableHistory,
+            ),
+            (
+                "main height",
+                1,
+                parent_id.clone(),
+                2,
+                StateError::UnavailableHistory,
+            ),
+            (
+                "Store height",
+                2,
+                parent_id.clone(),
+                1,
+                StateError::UnavailableHistory,
+            ),
+            (
+                "Store range",
+                2,
+                parent_id.clone(),
+                i64::MAX as u64 + 1,
+                StateError::Refused,
+            ),
+        ] {
+            let entry = Entry::builder(tree.clone())
+                .set_parents(vec![parent_id.clone()])
+                .set_height(main_height)
+                .set_subtree_parents("rows", vec![store_parent])
+                .set_subtree_height("rows", Some(store_height))
+                .build()?;
+            let id = entry.id();
+            // Inject a Verified closure directly to exercise the reader's
+            // defensive checks rather than the normal admission path.
+            backend.put(entry).await?;
+            backend
+                .update_verification_status(&id, VerificationStatus::Verified)
+                .await?;
+            let cut = Snapshot::from([id]);
+            let limits = limits();
+            let mut budget = CaptureBudget(limits, Some(limits.max_tips));
+            let mut read = Read {
+                backend: &backend,
+                tree: &tree,
+                anchor: &cut,
+                budget: &mut budget,
+            };
+            let result = read.ordered_ids(&cut, "rows").await;
+            assert!(
+                matches!(result, Err(Error::State(error)) if error == expected),
+                "{label}: {result:?}"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Walk {
