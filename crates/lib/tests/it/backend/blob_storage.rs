@@ -454,6 +454,108 @@ async fn test_blob_pins_are_a_union_of_trusted_engine_roots() {
     assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(bytes));
 }
 
+#[cfg(all(feature = "sqlite", target_os = "linux"))]
+#[tokio::test]
+async fn test_blob_disk_deferred_write_failure_does_not_publish() {
+    use eidetica::{
+        Error,
+        backend::{BackendImpl, database::Sqlite},
+    };
+
+    const CHILD_DB: &str = "EIDETICA_TEST_BLOB_FILE_LIMIT_DB";
+    const CHILD_DONE: &str = "blob file-limit child checked both puts";
+    const FILE_LIMIT: u64 = 1024 * 1024;
+    // One Tokio file write (less than its 2 MiB default buffer), but too large
+    // to finish on disk. The SQLite rows and WAL still fit under FILE_LIMIT.
+    let existing = vec![31; 1536 * 1024];
+    let fresh = vec![37; existing.len()];
+    let existing_cid = ID::from_bytes(&existing);
+    let fresh_cid = ID::from_bytes(&fresh);
+
+    if let Some(path) = std::env::var_os(CHILD_DB) {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+
+        let backend = Sqlite::open(std::path::PathBuf::from(path)).await.unwrap();
+        // SAFETY: SIG_IGN is a valid disposition. This is the isolated test
+        // child; no other tests run here or inherit its signal/limit changes.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) },
+            libc::SIG_ERR
+        );
+        let mut limit = getrlimit(Resource::Fsize);
+        limit.current = Some(FILE_LIMIT);
+        setrlimit(Resource::Fsize, limit).unwrap();
+
+        let fresh_result = backend.put_blob(&fresh_cid, fresh).await;
+        let retry_result = backend.put_blob(&existing_cid, existing).await;
+        for (attempt, result) in [("new put", fresh_result), ("re-put", retry_result)] {
+            assert!(
+                matches!(&result, Err(Error::Backend(error))
+                    if matches!(error.as_ref(), BackendError::FileIo { source }
+                        if source.raw_os_error() == Some(libc::EFBIG))),
+                "{attempt}: expected file write EFBIG, got {result:?}"
+            );
+        }
+        println!("{CHILD_DONE}");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deferred-write.db");
+    let backend = Sqlite::open(&path).await.unwrap();
+    backend
+        .put_blob(&existing_cid, existing.clone())
+        .await
+        .unwrap();
+    backend
+        .pin_blob("owner", "db", &existing_cid)
+        .await
+        .unwrap();
+    let header = backend
+        .get_blob_header(&existing_cid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(header.0, existing.len() as u64);
+    assert!(!header.1.is_empty());
+    let file = crate::helpers::only_blob_file(&dir.path().join("deferred-write.db.blobs"));
+    assert_eq!(file.metadata().unwrap().len(), existing.len() as u64);
+    drop(backend);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "backend::blob_storage::test_blob_disk_deferred_write_failure_does_not_publish",
+            "--nocapture",
+        ])
+        .env(CHILD_DB, &path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == CHILD_DONE),
+        "file-limit child did not finish: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let backend = Sqlite::open(&path).await.unwrap();
+    assert!(!backend.has_blob(&fresh_cid).await.unwrap());
+    assert_eq!(
+        backend.get_blob(&existing_cid).await.unwrap(),
+        Some(existing)
+    );
+    assert_eq!(
+        backend.get_blob_header(&existing_cid).await.unwrap(),
+        Some(header)
+    );
+    assert!(backend.pinned_cids().await.unwrap().contains(&existing_cid));
+    assert_eq!(
+        backend.pinned_size_by_user("owner").await.unwrap(),
+        1536 * 1024
+    );
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_blob_disk_reopen_keeps_bytes_outboard_and_roots() {

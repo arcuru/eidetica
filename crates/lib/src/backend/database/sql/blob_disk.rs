@@ -42,8 +42,9 @@ pub async fn write_atomic(dir: &Path, file_id: Uuid, data: &[u8]) -> Result<()> 
     {
         let mut file = tokio::fs::File::create(&tmp_path).await.map_err(io_err)?;
         file.write_all(data).await.map_err(io_err)?;
-        // Durably flush the bytes before the rename so a crash can't leave a
-        // renamed-but-empty file under the published name.
+        // Tokio can defer write errors until flush. Surface them before
+        // syncing or replacing the published file.
+        file.flush().await.map_err(io_err)?;
         file.sync_all().await.map_err(io_err)?;
     }
 
