@@ -1304,6 +1304,65 @@ impl Sync {
 }
 
 #[cfg(test)]
+mod reverse_send_tests {
+    use super::*;
+    use crate::{Instance, NewAccount, backend::database::InMemory};
+
+    #[tokio::test]
+    async fn reverse_send_skips_refusals_but_propagates_network_errors() -> Result<()> {
+        let (instance, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let sync = Sync::new(instance.clone()).await?;
+        let db = Database::create(&instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let entries = db.get_all_entries().await?;
+        assert!(!entries.is_empty());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        sync.background_tx
+            .set(super::super::BackgroundTask {
+                sender: tx,
+                join: tokio::sync::Mutex::new(None),
+            })
+            .unwrap();
+        let address = Address::iroh("unused by command stub");
+        let key = PublicKey::random();
+
+        for error in [
+            SyncError::PermissionDenied("no Read grant".into()),
+            SyncError::AuthenticationFailed("invalid recipient proof".into()),
+            SyncError::Network("proof stream reset".into()),
+        ] {
+            let network = matches!(&error, SyncError::Network(_));
+            let (result, ()) = tokio::join!(
+                sync.send_missing_entries_to_peer(&address, &key, db.root_id(), entries.clone()),
+                async {
+                    let command =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                            .await
+                            .expect("reverse send did not issue a command");
+                    let Some(SyncCommand::SendRequest { response, .. }) = command else {
+                        panic!("expected reverse send command");
+                    };
+                    assert!(response.send(Err(error.into())).is_ok());
+                }
+            );
+            if network {
+                assert!(matches!(result, Err(Error::Sync(e))
+                    if matches!(*e, SyncError::Network(ref message) if message == "proof stream reset")));
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "reverse refusal should be skipped: {result:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod orphan_bootstrap_tests {
     use super::*;
     use crate::{Instance, NewAccount, backend::database::InMemory, store::DocStore};

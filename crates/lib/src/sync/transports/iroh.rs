@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
     endpoint::{
-        Builder as EndpointBuilder, Connection, PortmapperConfig, RecvStream, SendStream, presets,
+        Builder as EndpointBuilder, Connection, PortmapperConfig, ReadToEndError, RecvStream,
+        SendStream, presets,
     },
 };
 #[cfg(any(test, feature = "testing"))]
@@ -863,7 +864,12 @@ impl IrohTransport {
 }
 
 impl IrohConnection {
-    async fn exchange(&self, request_bytes: &[u8], response_limit: usize) -> Result<Vec<u8>> {
+    async fn exchange(
+        &self,
+        request_bytes: &[u8],
+        response_limit: usize,
+        read_error: fn(ReadToEndError) -> SyncError,
+    ) -> Result<Vec<u8>> {
         // One deadline covers the whole exchange: a peer can otherwise stall
         // any single step of it indefinitely.
         timeout(REQUEST_TIMEOUT, async {
@@ -886,7 +892,7 @@ impl IrohConnection {
             recv_stream
                 .read_to_end(response_limit)
                 .await
-                .map_err(|e| SyncError::Network(format!("Failed to read response: {e}")))
+                .map_err(read_error)
         })
         .await
         .map_err(|_| {
@@ -907,7 +913,11 @@ impl IrohConnection {
 impl AuthenticatedSyncConnection for IrohConnection {
     async fn send_request(&self, request: &SyncRequest) -> Result<SyncResponse> {
         let request_bytes = JsonHandler::serialize_request(request)?;
-        let response = self.exchange(&request_bytes, 1024 * 1024).await?;
+        let response = self
+            .exchange(&request_bytes, 1024 * 1024, |e| {
+                SyncError::Network(format!("Failed to read response: {e}"))
+            })
+            .await?;
         JsonHandler::deserialize_response(&response).map_err(Into::into)
     }
 }
@@ -974,11 +984,26 @@ impl SyncTransport for IrohTransport {
         let channel = self.open_connection(address).await?;
         let binding = recipient_binding(&channel.conn)?;
         let proof = channel
-            .exchange(RECIPIENT_PROBE, crate::auth::crypto::ED25519_SIGNATURE_SIZE)
-            .await
-            .map_err(|_| {
-                SyncError::AuthenticationFailed("recipient channel proof unavailable".into())
-            })?;
+            .exchange(
+                RECIPIENT_PROBE,
+                crate::auth::crypto::ED25519_SIGNATURE_SIZE,
+                |e| match e {
+                    ReadToEndError::TooLong => SyncError::AuthenticationFailed(
+                        "recipient channel proof exceeds signature size".into(),
+                    ),
+                    ReadToEndError::Read(_) => {
+                        SyncError::Network(format!("Failed to read recipient channel proof: {e}"))
+                    }
+                },
+            )
+            .await?;
+        if proof.is_empty() {
+            // A peer without proof support can finish the stream without replying.
+            return Err(SyncError::AuthenticationFailed(
+                "recipient channel proof unavailable".into(),
+            )
+            .into());
+        }
         verify_sync_recipient(&binding, &proof, expected).map_err(|_| {
             SyncError::AuthenticationFailed(
                 "recipient did not prove its Instance key on this connection".into(),
@@ -998,7 +1023,158 @@ impl SyncTransport for IrohTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use crate::{
+        Database, Error, Instance, NewAccount,
+        auth::{
+            Permission,
+            crypto::{PrivateKey, sign_sync_recipient},
+            types::AuthKey,
+        },
+        backend::database::InMemory,
+        sync::outbound,
+    };
+
+    #[tokio::test]
+    async fn recipient_proof_distinguishes_stream_reset_from_invalid_replies() -> Result<()> {
+        let server = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let endpoint = server.ensure_endpoint().await?;
+        let address = Address::iroh(
+            EndpointTicket::new(server.advertised_endpoint_addr(&endpoint)).encode_string(),
+        );
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let expected = PublicKey::random();
+
+        for reply in [
+            None,
+            Some(0),
+            Some(crate::auth::crypto::ED25519_SIGNATURE_SIZE + 1),
+        ] {
+            // Keep the accepted connection alive until the client reads the reply.
+            let (result, _conn) = timeout(CONNECT_TIMEOUT + REQUEST_TIMEOUT, async {
+                tokio::join!(client.connect_authenticated(&address, &expected), async {
+                    let conn = endpoint.accept().await.unwrap().await.unwrap();
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    assert_eq!(
+                        recv.read_to_end(RECIPIENT_PROBE.len()).await.unwrap(),
+                        RECIPIENT_PROBE
+                    );
+                    match reply {
+                        None => send.reset(1u32.into()).unwrap(),
+                        Some(len) => {
+                            send.write_all(&vec![0; len]).await.unwrap();
+                            send.finish().unwrap();
+                        }
+                    }
+                    conn
+                })
+            })
+            .await
+            .expect("proof exchange did not complete");
+            let Err(Error::Sync(error)) = result else {
+                panic!("expected a sync error for proof reply {reply:?}");
+            };
+            match reply {
+                None => assert!(
+                    matches!(*error, SyncError::Network(ref message)
+                    if message.starts_with("Failed to read recipient channel proof:")),
+                    "{error}"
+                ),
+                Some(_) => assert!(
+                    matches!(*error, SyncError::AuthenticationFailed(_)),
+                    "{error}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    struct RecordingRecipient {
+        key: PrivateKey,
+        delivered: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SyncHandler for RecordingRecipient {
+        fn prove_recipient(&self, binding: &[u8; 32]) -> Option<Vec<u8>> {
+            sign_sync_recipient(binding, &self.key)
+        }
+
+        async fn handle_request(&self, request: &SyncRequest, _: &RequestContext) -> SyncResponse {
+            let SyncRequest::SendEntries(entries) = request else {
+                panic!("expected only a protected push");
+            };
+            self.delivered.fetch_add(entries.len(), Ordering::Relaxed);
+            SyncResponse::Ack
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_iroh_send_rejects_wrong_recipient_key_without_delivery() -> Result<()> {
+        let (sender, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let db = Database::create(&sender, sender.signing_key()?.clone(), Doc::new()).await?;
+        let expected = PublicKey::random();
+        let wrong = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            delivered: AtomicUsize::new(0),
+        });
+        // Both keys have Read: the failure must come from the channel proof,
+        // not from a denied grant or a recipient unable to sign.
+        assert_ne!(expected, wrong.key.public_key());
+        let txn = db.new_transaction().await?;
+        let settings = txn.get_settings()?;
+        for key in [&expected, &wrong.key.public_key()] {
+            settings
+                .set_auth_key(key, AuthKey::active(None, Permission::Read))
+                .await?;
+        }
+        txn.commit().await?;
+        let entries = db.get_all_entries().await?;
+        assert!(!entries.is_empty());
+
+        let receiver = IrohTransport::builder().loopback_for_tests(0).build()?;
+        receiver.start_server(wrong.clone()).await?;
+        let address = Address::iroh(receiver.get_server_address()?);
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let result = outbound::send_to_address(
+            &sender,
+            &Default::default(),
+            &client,
+            &address,
+            entries.clone(),
+            Some(&expected),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(Error::Sync(error))
+            if matches!(error.as_ref(), SyncError::AuthenticationFailed(message)
+                if message == "recipient did not prove its Instance key on this connection")),
+            "{result:?}"
+        );
+        assert_eq!(wrong.delivered.load(Ordering::Relaxed), 0);
+
+        // The same channel target accepts the same batch when named by its real key.
+        let count = entries.len();
+        let result = outbound::send_to_address(
+            &sender,
+            &Default::default(),
+            &client,
+            &address,
+            entries,
+            Some(&wrong.key.public_key()),
+        )
+        .await?;
+        assert!(matches!(result, SyncResponse::Ack));
+        assert_eq!(wrong.delivered.load(Ordering::Relaxed), count);
+        receiver.stop_server().await?;
+        Ok(())
+    }
 
     // Iroh exposes these settings through Builder's Debug, but has no getters.
     // Inspect only configuration markers, without binding or printing key material.
