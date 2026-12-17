@@ -178,6 +178,43 @@ pub async fn open_instance(
     }
 }
 
+/// Serialize JSON server owners from before load through the final atomic
+/// rename. The socket lock alone expires before the daemon finishes flushing.
+pub(crate) struct ServerSnapshot {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl ServerSnapshot {
+    pub(crate) async fn acquire(
+        config: &BackendConfig,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        if !matches!(config.backend, Backend::Inmemory) {
+            return Ok(None);
+        }
+        let dir = config
+            .data_dir
+            .as_deref()
+            .unwrap_or(std::path::Path::new("."));
+        tokio::fs::create_dir_all(dir).await?;
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("eidetica.json.lock"))?;
+        lock.try_lock()
+            .map_err(|e| format!("Cannot lock eidetica.json for exclusive use: {e}"))?;
+        Ok(Some(Self {
+            path: dir.join("eidetica.json"),
+            _lock: lock,
+        }))
+    }
+
+    pub(crate) fn save(&self, instance: &Instance) -> eidetica::Result<()> {
+        instance.snapshot_to_path(&self.path)
+    }
+}
+
 /// Create the appropriate backend based on configuration
 pub async fn create_backend(
     config: &BackendConfig,
@@ -220,16 +257,11 @@ pub async fn create_backend(
                 "Using in-memory backend with persistence at {}",
                 json_path.display()
             );
-            match InMemory::load_from_file_with_cache_policy(&json_path, policy).await {
-                Ok(backend) => {
-                    tracing::info!("Loaded existing data from {}", json_path.display());
-                    Ok(Box::new(backend))
-                }
-                Err(_) => {
-                    tracing::info!("Starting with fresh database");
-                    Ok(Box::new(InMemory::new_with_cache_policy(policy)))
-                }
-            }
+            // Missing files already yield an empty backend. Never let init
+            // overwrite a snapshot that failed to read or deserialize.
+            Ok(Box::new(
+                InMemory::load_from_file_with_cache_policy(&json_path, policy).await?,
+            ))
         }
     }
 }

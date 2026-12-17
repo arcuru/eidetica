@@ -1,6 +1,6 @@
 //! Serve command: peer sync over HTTP and Iroh, without a browser UI.
 
-use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{Router, extract::State, routing::get};
 use tokio::signal::unix::{SignalKind, signal};
@@ -15,7 +15,7 @@ use eidetica::{
     },
 };
 
-use crate::backend::{create_backend, open_instance};
+use crate::backend::{ServerSnapshot, create_backend, open_instance};
 use crate::cli::ServeArgs;
 
 /// Run the Eidetica server
@@ -27,7 +27,7 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    // Create the storage backend
+    let snapshot = ServerSnapshot::acquire(&args.backend_config).await?;
     let backend_box = create_backend(&args.backend_config).await?;
 
     // Load the existing Instance — initialise via `eidetica daemon init`
@@ -98,12 +98,6 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     println!();
     println!("Press Ctrl+C to shutdown");
 
-    let data_dir = args
-        .backend_config
-        .data_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
-
     // Start server with graceful shutdown
     let serving_instance = instance.clone();
     let server = axum::serve(
@@ -127,30 +121,16 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = tokio::time::timeout(flush_timeout, instance.flush_sync()).await {
             tracing::warn!("Sync flush timed out: {e}");
         }
-
-        // Save database on shutdown (only needed for InMemory backend)
-        let engine = instance.backend().local_engine();
-        if let Some(in_memory_backend) =
-            engine.as_ref().and_then(|e| e.as_any().downcast_ref::<InMemory>())
-        {
-            let json_path = data_dir.join("eidetica.json");
-            match in_memory_backend.save_to_file(&json_path) {
-                Ok(_) => {
-                    tracing::info!("Database saved to {}", json_path.display());
-                    println!("\nDatabase saved successfully");
-                }
-                Err(e) => {
-                    tracing::error!("Failed to save database: {e:?}");
-                    eprintln!("Failed to save database: {e:?}");
-                }
-            }
-        }
     });
     tokio::select! {
         result = server.into_future() => result?,
         never = crate::backend::sqlite_maintenance(&instance) => match never {},
     }
 
+    if let Some(snapshot) = snapshot {
+        snapshot.save(&instance)?;
+        println!("Database saved successfully");
+    }
     println!("Server shut down");
     Ok(())
 }
