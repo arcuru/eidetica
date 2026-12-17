@@ -20,7 +20,7 @@ use crate::{
 #[cfg(all(unix, feature = "service-read-v1"))]
 pub(crate) mod bounded;
 #[cfg(all(unix, feature = "service-read-v1"))]
-pub use bounded::ReadLimits;
+pub use bounded::{ReadLimits, StoreDifference};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -118,7 +118,14 @@ impl From<StateError> for crate::Error {
 #[non_exhaustive]
 pub enum StateOperation<'a> {
     Capture,
-    ReadDoc { store: &'a str },
+    ReadDoc {
+        store: &'a str,
+    },
+    /// Canonical Entries, potentially including other Stores in the same Entry.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    StoreDifference {
+        store: &'a str,
+    },
 }
 
 /// A serving engine's optional, nonblocking admission decision. A rejection can

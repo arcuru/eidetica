@@ -11,7 +11,7 @@ use crate::{
     constants::INDEX,
     crdt::{Codec, Doc, doc::List},
     database::DatabaseKey,
-    store::{DocStore, Registered},
+    store::{DocStore, PasswordStore, Registered},
 };
 
 pub(super) fn limits() -> CaptureLimits {
@@ -402,6 +402,114 @@ async fn capture_caps_and_admission() -> Result<()> {
     assert!(matches!(
         reader.capture(db.root_id(), ReadScope::Verified).await,
         Err(Error::State(StateError::Refused))
+    ));
+    Ok(())
+}
+
+#[test]
+fn bounded_store_difference_requires_a_closed_replay_prefix() -> Result<()> {
+    let root = Entry::root_builder()
+        .set_subtree_data("x", b"base")
+        .build()?;
+    let sibling = |value: &[u8]| {
+        Entry::builder(root.id())
+            .set_parents(vec![root.id()])
+            .set_height(1)
+            .set_subtree_parents("x", vec![root.id()])
+            .set_subtree_data("x", value.to_vec())
+            .build()
+    };
+    let mut entries = [sibling(b"p")?, sibling(b"q")?, root.clone()];
+    let mut budget = CaptureBudget(limits(), Some(64));
+    let ordered = budget.store_order(&mut entries, "x")?;
+    let both = Snapshot::from([ordered[1].id(), ordered[2].id()]);
+    // The later sibling alone cannot be extended by appending the earlier one.
+    let late = Snapshot::from([ordered[2].id()]);
+    assert_eq!(budget.prefix(ordered, "x", &late)?, (0, both.clone()));
+    let common = Snapshot::from([root.id()]);
+    assert_eq!(budget.prefix(ordered, "x", &common)?, (1, both));
+    assert!(matches!(
+        budget.store_order(&mut entries[1..], "x"),
+        Err(Error::State(StateError::UnavailableHistory))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_difference_transfers_only_canonical_encrypted_entries() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let password = "test password";
+    let write_noise = |value| {
+        db.with_transaction(move |tx| async move {
+            tx.get_store::<DocStore>("noise")
+                .await?
+                .set("value", value)
+                .await
+        })
+    };
+
+    let tx = db.new_transaction().await?;
+    let mut encrypted = tx.get_store::<PasswordStore<DocStore>>("x").await?;
+    encrypted.initialize(password, Doc::new()).await?;
+    encrypted.inner().await?.set("value", "first").await?;
+    let first = tx.commit().await?;
+    let base = Snapshot::from([first.clone()]);
+    write_noise("between").await?;
+
+    let tx = db.new_transaction().await?;
+    let mut encrypted = tx.get_store::<PasswordStore<DocStore>>("x").await?;
+    encrypted.open(password)?;
+    encrypted.inner().await?.set("value", "later").await?;
+    let later = tx.commit().await?;
+    let frontier = Snapshot::from([later.clone()]);
+    write_noise("after").await?;
+    let context = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_ne!(context.snapshot(), &frontier);
+
+    // Use the committed X entries as the oracle, not another difference read.
+    let backend = instance.require_local_engine()?;
+    let first_entry = backend.get(&first).await?;
+    let later_entry = backend.get(&later).await?;
+    let delta = reader
+        .read_store_difference(&context, "x", &base, limits())
+        .await?;
+    assert_eq!(delta.base, base);
+    assert_eq!(delta.frontier, frontier);
+    assert_eq!(delta.entries.as_slice(), std::slice::from_ref(&later_entry));
+
+    let unchanged = reader
+        .read_store_difference(&context, "x", &frontier, limits())
+        .await?;
+    assert_eq!(unchanged.base, frontier);
+    assert_eq!(unchanged.frontier, frontier);
+    assert!(unchanged.entries.is_empty());
+
+    let empty = Snapshot::default();
+    let cold = reader
+        .read_store_difference(&context, "x", &empty, limits())
+        .await?;
+    assert_eq!(cold.base, empty);
+    assert_eq!(cold.frontier, frontier);
+    assert_eq!(cold.entries, vec![first_entry, later_entry]);
+
+    let mut small = limits();
+    small.max_entries = 1;
+    assert!(matches!(
+        reader
+            .read_store_difference(&context, "x", &frontier, small)
+            .await,
+        Err(Error::State(StateError::Limit))
+    ));
+    let stranger = DatabaseKey::new(generate_keypair().0);
+    assert!(matches!(
+        StateReader::new(&instance, &stranger)
+            .read_store_difference(&context, "x", &frontier, limits())
+            .await,
+        Err(Error::State(StateError::Denied))
     ));
     Ok(())
 }

@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod read;
+pub use read::StoreDifference;
 
 #[cfg(test)]
 thread_local! {
