@@ -59,6 +59,20 @@ Do not run direct commands against a live service's owned files; use socket clie
 
 The daemon prints its socket path on startup and runs until interrupted (SIGINT/SIGTERM).
 
+### Opt-in read-only v1 endpoint
+
+Build the CLI with `cargo build -p eidetica-bin --features service-read-v1` and
+start it with `eidetica daemon --read-v1` against an initialized backend. This
+serves only authenticated Capture through `eidetica::service::read_v1::ReadClient`
+on the protected Unix socket selected by `--socket` or the usual default.
+Capture requires a caller-held database key with Read permission and returns a
+Verified cut, not Store contents. There is no login, write API, dashboard, peer
+sync, or network listener in this mode. `--read-v1` cannot be combined with
+`--dashboard`, `--http-sync-bind`, or `--sync-ticket`.
+
+Omit `--read-v1` to keep the regular service used by `Instance::connect`. The
+two protocols do not share a listener or fall back to one another.
+
 ### Standalone web dashboard
 
 Run `eidetica-dashboard` as a client of a regular headless daemon. Start the
