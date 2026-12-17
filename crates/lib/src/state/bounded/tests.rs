@@ -8,6 +8,7 @@ use crate::{
         TreeReference, crypto::generate_keypair,
     },
     backend::database::InMemory,
+    constants::INDEX,
     crdt::{Codec, Doc},
     database::DatabaseKey,
     store::DocStore,
@@ -493,6 +494,68 @@ async fn bounded_doc_reads_a_b_a_at_a_pinned_cut_without_walking_the_prefix() ->
     Ok(())
 }
 
+#[test]
+fn store_order_repartitions_the_full_cut_and_shares_edge_budget() -> Result<()> {
+    const PAYLOAD: &str = "payload";
+    let index_only = Entry::root_builder()
+        .set_subtree_height(INDEX, Some(0))
+        .build()?;
+    let root = index_only.id();
+    let first = Entry::builder(root.clone())
+        .set_parents(vec![root.clone()])
+        .set_subtree_height(PAYLOAD, Some(0))
+        .build()?;
+    let middle = Entry::builder(root.clone())
+        .set_parents(vec![first.id()])
+        .set_subtree_parents(INDEX, vec![root.clone()])
+        .set_subtree_height(INDEX, Some(1))
+        .set_subtree_parents(PAYLOAD, vec![first.id()])
+        .set_subtree_height(PAYLOAD, Some(1))
+        .build()?;
+
+    // One Index edge and two payload edges. The Index-only Entry is in the
+    // main cut, but cannot satisfy a payload parent lookup.
+    for (parent, height, max_edges, expected_error) in [
+        (middle.id(), 2, 3, None),
+        (middle.id(), 2, 2, Some(StateError::Limit)),
+        (root.clone(), 2, 3, Some(StateError::UnavailableHistory)),
+        (middle.id(), 1, 3, Some(StateError::UnavailableHistory)),
+    ] {
+        let last = Entry::builder(root.clone())
+            .set_parents(vec![middle.id()])
+            .set_subtree_parents(PAYLOAD, vec![parent])
+            .set_subtree_height(PAYLOAD, Some(height))
+            .build()?;
+        let payload_order = [first.id(), middle.id(), last.id()];
+        let mut entries = [last, middle.clone(), first.clone(), index_only.clone()];
+        let mut budget = CaptureBudget(
+            CaptureLimits {
+                max_edges,
+                ..limits()
+            },
+            None,
+        );
+        let index = budget.store_order(&mut entries, INDEX)?;
+        assert_eq!(
+            index.iter().map(Entry::id).collect::<Vec<_>>(),
+            [root.clone(), middle.id()]
+        );
+        let payload = budget.store_order(&mut entries, PAYLOAD);
+        if let Some(expected) = expected_error {
+            assert!(
+                matches!(payload, Err(Error::State(error)) if error == expected),
+                "expected {expected:?}, got {payload:?}"
+            );
+        } else {
+            assert_eq!(
+                payload?.iter().map(Entry::id).collect::<Vec<_>>(),
+                payload_order
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn bounded_historical_doc_read_after_unrelated_store_registration() -> Result<()> {
     let instance = instance().await?;
@@ -558,6 +621,31 @@ async fn bounded_historical_doc_read_after_unrelated_store_registration() -> Res
         matches!(result, Err(Error::State(StateError::Limit))),
         "{result:?}"
     );
+
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("b")
+            .await?
+            .set("value", "later B")
+            .await
+    })
+    .await?;
+    let later = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_ne!(later, latest);
+    let native_b = reader.read_doc(&later, "b").await?;
+    let bounded_b = reader.read_doc_bounded(&later, "b", one_pass()).await?;
+    assert_eq!(bounded_b.context, later);
+    assert_eq!(bounded_b.store, "b");
+    assert_eq!(bounded_b.value, native_b.value);
+    assert_eq!(
+        bounded_b.value.get("value").and_then(|v| v.as_text()),
+        Some("later B")
+    );
+
+    let pinned_a = reader.read_doc_bounded(&cut, "a", one_pass()).await?;
+    assert_eq!(pinned_a.context, cut);
+    assert_eq!(pinned_a.store, "a");
+    assert_eq!(pinned_a.value, reader.read_doc(&cut, "a").await?.value);
+    assert_eq!(pinned_a.value, bounded.value);
     Ok(())
 }
 
