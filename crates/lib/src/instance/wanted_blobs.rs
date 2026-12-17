@@ -770,6 +770,74 @@ mod blob_ownership_tests {
     }
 
     #[tokio::test]
+    async fn blob_wanted_single_registration_does_not_scan_all_pins() -> Result<()> {
+        use crate::backend::database::ReadEvent;
+
+        // Leave sync disabled so the trace contains no background reconciliation.
+        let (instance, mut account) = instance_with_account().await?;
+        assert!(instance.sync().is_none());
+        let key = account.get_default_key()?;
+        let db = account.create_database(Doc::new(), &key).await?;
+        let other_db = account.create_database(Doc::new(), &key).await?;
+        account
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("other"))
+            .await?;
+        let other = instance.login_account("other", "").await?;
+        let owner = owner_of(&account);
+        let other_owner = owner_of(&other);
+        let shared = ID::from_bytes(b"shared wanted");
+        let exclusive = ID::from_bytes(b"wanted only here");
+        let expected = BTreeSet::from([shared.clone(), exclusive]);
+        db.set_wanted_blobs(expected.iter().cloned()).await?;
+
+        let engine = instance.local_blob_engine()?;
+        for (user, database, cid) in [
+            (other_owner.key(), db.root_id().to_string(), shared),
+            (
+                other_owner.key(),
+                db.root_id().to_string(),
+                ID::from_bytes(b"other owner only"),
+            ),
+            (
+                owner.key(),
+                other_db.root_id().to_string(),
+                ID::from_bytes(b"other database only"),
+            ),
+            (
+                "operation-hold".to_owned(),
+                String::new(),
+                ID::from_bytes(b"engine hold only"),
+            ),
+        ] {
+            engine.pin_blob(&user, &database, &cid).await?;
+        }
+        let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        let registration = [(owner, db.root_id().clone())];
+        let inventory_read = ReadEvent::General("all_blob_pins");
+
+        memory.start_read_trace();
+        let listed = db.wanted_blobs().await?;
+        let list_trace = memory.take_read_trace();
+        memory.start_read_trace();
+        let plan = instance.plan_wanted_blobs(&registration).await?;
+        let plan_trace = memory.take_read_trace();
+
+        assert_eq!(listed, expected.iter().cloned().collect::<Vec<_>>());
+        assert!(plan.keys().eq(expected.iter()));
+        assert_eq!(
+            (
+                list_trace.contains(&inventory_read),
+                plan_trace.contains(&inventory_read),
+            ),
+            (false, false),
+            "neither wanted listing nor single-registration planning needs the global inventory"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn blob_status_bounds_duplicate_rows() -> Result<()> {
         let (_, mut account) = instance_with_account().await?;
         let key = account.get_default_key()?;

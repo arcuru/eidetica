@@ -1357,6 +1357,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn all_blob_pins(&self) -> Result<Vec<(String, String, ID)>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("all_blob_pins"));
         let inner = self.inner.read().unwrap();
         Ok(inner.blob_pins.iter().cloned().collect())
     }
