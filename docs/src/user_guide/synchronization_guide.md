@@ -270,15 +270,17 @@ A Pending join records no new relationship on either side.
 
 Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
 
-- `enable_sync()` starts the engine; it sends nothing until a transport is registered.
+- `enable_sync()` prepares sync. Registering a transport starts the background engine.
 - Committed entries are queued for each related peer and sent in batches about every 5 seconds.
   Queued means not acknowledged; the queue is held in memory.
 - Periodic sync runs every 300 seconds by default, or at the smallest `interval_seconds`
   among tracked databases (checked once a minute). Each round attempts to pull each `Active` peer's
-  related databases and sends local changes only to eligible recipients.
-- Failed sends enter an in-memory retry queue checked every 30 seconds, with exponential backoff
-  from 2 to 64 seconds. A batch is dropped after 10 attempts. After a restart, periodic DAG
-  comparison, not the queue, recovers unsent entries.
+  related databases. These rounds only receive data. To recover missed pushes or restart gaps
+  in both directions, configure both peers to serve and to make authorized pulls from each other.
+- Only network failures enter the bounded in-memory retry queue, checked every 30 seconds
+  with exponential backoff from 2 to 64 seconds. After 10 attempts the sender drops the entry.
+  `flush()` reports incomplete delivery, including discarded work. A refusal or an unsupported
+  recipient proof requires a change of access or route, or an authorized pull.
 - There is no connection health check or automatic reconnection beyond these rounds.
 
 These timers schedule attempts; they do not guarantee delivery, ordering or latency.

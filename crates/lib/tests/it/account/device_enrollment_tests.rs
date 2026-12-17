@@ -3,11 +3,11 @@ use std::sync::Arc;
 use eidetica::{
     Database, Error, FixedClock, Instance, Result,
     account::SyncSettings,
-    auth::{Permission, PermissionBounds, SigKey},
+    auth::{AuthKey, KeyStatus, Permission, PermissionBounds, SigKey},
     backend::database::InMemory,
     crdt::Doc,
     store::DocStore,
-    sync::{Address, BootstrapRequest, SyncError, transports::iroh::IrohTransport},
+    sync::{Address, BootstrapRequest, DatabaseTicket, SyncError, transports::iroh::IrohTransport},
 };
 
 use super::helpers::{login_account, setup_local_instance_with_users};
@@ -27,6 +27,33 @@ fn assert_read_refused(result: Result<()>) {
         matches!(&result, Err(Error::Sync(error)) if matches!(error.as_ref(), SyncError::SyncProtocolError(reason) if reason.contains("not authorized to read this database") || reason.contains("Authentication required:"))),
         "expected a read refusal from the serving peer, got {result:?}"
     );
+}
+
+#[tokio::test]
+async fn device_membership_refuses_held_private_identity_before_route_selection() -> Result<()> {
+    let (laptop, _) = setup_local_instance_with_users(&[("owner", "")]).await;
+    let mut owner = login_account(&laptop, "owner", "").await;
+    let owner_key = owner.get_default_key()?;
+    assert_ne!(owner_key, laptop.id());
+    let team = owner.create_identity("team", &owner_key).await?;
+    let tx = team.database().new_transaction().await?;
+    tx.get_settings()?
+        .set_global_auth_key(AuthKey::new(None, Permission::Read, KeyStatus::Revoked))
+        .await?;
+    tx.commit().await?;
+    assert!(!team.database().snapshot().await?.is_empty());
+
+    laptop.enable_sync().await?;
+    let sync = laptop.sync().unwrap();
+    // An addressless ticket makes route selection fail deterministically, with no
+    // listener or timeout. The held replica must be refused before that point.
+    let ticket = DatabaseTicket::new(team.root_id().clone());
+    let result = sync.request_device_membership(&ticket, "this laptop").await;
+    assert!(
+        matches!(&result, Err(Error::Sync(error)) if matches!(error.as_ref(), SyncError::AuthenticationFailed(reason) if reason == "held database is not readable by the requesting key")),
+        "expected local refusal before route selection, got {result:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
