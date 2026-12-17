@@ -2,6 +2,8 @@
 
 **Proposal for review.** Add `docstore:v1` for new application Stores in historical Databases. Keep the current `Doc` and `DocStore` intact. Give each new container a permanent identity, resolve paths when editing, and cache the reachable fields and list positions as separate records. No change to Entry, sync, authentication or Table is required to define the CRDT.
 
+The baseline here includes historical Type attribution on `main` at `84c1ff14bf`. The Doc v1 adapter, commit recovery, resource bounds and compatibility gates below are requirements for review, not guarantees of current releases.
+
 Suppose two people open `profile = {city: "Oslo"}`. One replaces the profile with `{name: "Sam"}`. The other changes the old profile's city. **The result is `{name: "Sam"}` in either order.** The second person edited an object that is no longer in the document. They did not assign `profile`. By contrast, two people editing different fields of the **same** profile keep both edits.
 
 ## What to collaborate on
@@ -27,16 +29,25 @@ A path-only barrier would need to identify which reset each descendant had obser
 
 ## From an edit to a signed contribution
 
-Select the [Store frontier](verification.md#store-parent-frontiers) at the transaction's main parents. Follow explicit Store parents from **all** those tips, including independent roots. Deduplicate by Entry ID. Order by increasing [effective Store height, then Entry ID](height_strategy.md) (CID tuple order, not printed base32), then by increasing zero-based operation ordinal within the Store contribution. Call this triple the operation's rank. Heights increase along Store edges. Arrival order, wall time and the current registry winner are not extra tie-breakers.
+Before materializing or writing Doc v1, scan the raw subtree vectors of every Entry in the complete verified main closure of the requested cut (the captured main parents for a write). Apply the same check to the proposed Entry before signing. Count nodes by exact name: at most one for the target Store and at most one for `_index` in each Entry. Check before any first-match lookup of those nodes, Type or config attribution, Store frontier or effective height computation, or operation allocation. Check the main closure, not just the selected Store ancestry. Duplicates are invalid even if the nodes are identical or metadata-only. Refuse typed reads and writes, not opaque retention or relay. If the complete verified closure or the raw-node check cannot be proven, report unavailable history, not absence. A warm read may reuse proof only for the exact authorized cut, not infer it from a materialized view.
+
+Required refusal vectors (on cold and warm paths, regardless of fold grouping):
+
+- At ancestor A, the raw vector contains two identical target-Store nodes putting `profile = {city:"Oslo"}`. A descendant replaces `profile` with `{name:"Sam"}`. Refuse both cuts; the replacement does not hide the duplicate.
+- At A, the raw vector contains a target-Store insertion into `items` and a second, metadata-only node of the same name. A descendant removes the inserted element using the first node's would-be ordinal. Refuse; neither a missing second payload nor the removal makes the ordinal well-defined.
+- At A, two `_index` nodes declare conflicting Types, or both are metadata-only. A is in the main closure but not on a target-Store edge. A later Entry declares `docstore:v1` and writes a valid contribution. Refuse in either vector order. If A's raw vector cannot be obtained or proven instead, report unavailable.
+
+After this check, select the [Store frontier](verification.md#store-parent-frontiers) at the transaction's main parents. Follow explicit Store parents from **all** those tips, including independent roots. Deduplicate by Entry ID. Order by increasing [effective Store height, then Entry ID](height_strategy.md) (CID tuple order, not printed base32), then by increasing zero-based operation ordinal within the Store contribution. Call this triple the operation's rank. Heights increase along Store edges. Arrival order, wall time and the current registry winner are not extra tie-breakers.
 
 An allocation ID is `(Entry ID, ordinal, role)` within this Store. `child` names the fresh map or list created by a value; `element` names the insertion itself. Thus one insertion can allocate both. The transaction uses provisional ordinals. It signs references to **earlier ordinals**, not a prediction of its own CID. Bind them to the actual Entry ID on replay. Prior references carry the creator's CID and ordinal; the operand position determines the role.
 
 ### Plaintext grammar
 
-Use the existing [strict structured DAG-CBOR helper](../internal/crdt.md#structured-dag-cbor-persistence) once over this entire Serde value. The notation below specifies arrays and literal text tags, not Rust enum defaults. `cid` is a DAG-CBOR CID link, `i` a `u32`, `k` text. No per-child codecs or version fields.
+Use the existing [strict structured DAG-CBOR helper](../internal/crdt.md#structured-dag-cbor-persistence) once over this entire Serde value. The notation below specifies arrays and literal text tags, not Rust enum defaults. `bstr32` is a byte string of exactly 32 bytes, `cid` a DAG-CBOR CID link, `i` a `u32`, and `k` text. No per-child codecs or version fields.
 
 ```text
-contribution = [op, ...]                         (nonempty)
+contribution = [nonce, [op, ...]]               (nonempty operation array)
+nonce        = bstr32
 op           = ["put", map, k, value] | ["del", map, k]
              | ["ins", ref, left, value] | ["rm", ref, ref]
 map          = "root" | ref
@@ -46,21 +57,40 @@ value        = ["null"] | ["bool", boolean] | ["int", i64]
              | ["text", text] | ["map"] | ["list"]
 ```
 
-`ins` and `rm` take a list first; the last `rm` operand is the element to hide. `map` and `list` values allocate empty containers, never links to existing ones. Expand a tree assignment parent first, map children in ascending unsigned UTF-8 byte order, list children left to right, recursively finishing each child before the next. Preserve command order. For example, creating `items = [{ok:true}]` takes three operations:
+For each independent logical commit generate a fresh intent nonce per contributing Doc v1 Store with a cryptographically secure random generator. Fail preparation if randomness is unavailable. The nonce distinguishes otherwise identical intents in the signed bytes with overwhelming probability. It is not a separate ordering field, authorization token or deduplication key. Entry ID still determines identity and breaks height ties. Count ordinals only within the operation array.
 
-```json
+`ins` and `rm` take a list first; the last `rm` operand is the element to hide. `map` and `list` values allocate empty containers, never links to existing ones. Expand a tree assignment parent first, map children in ascending unsigned UTF-8 byte order, list children left to right, recursively finishing each child before the next. Preserve command order. For example, creating `items = [{ok:true}]` takes three operations (CBOR diagnostic notation; fixed nonce for illustration only):
+
+```text
 [
-  ["put", "root", "items", ["list"]],
-  ["ins", ["here", 0], "head", ["map"]],
-  ["put", ["here", 1], "ok", ["bool", true]]
+  h'000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+  [
+    ["put", "root", "items", ["list"]],
+    ["ins", ["here", 0], "head", ["map"]],
+    ["put", ["here", 1], "ok", ["bool", true]]
+  ]
 ]
 ```
 
 In Entry `E`, `E:1:element` belongs to `E:0:child`; `E:1:child` is its map. Removing the item later uses `rm(prior(E,0), prior(E,1))`. The Entry retains **all** successful edits, including an overwritten string or a later-deleted item. Do not use staging as a private scratch buffer; abort and start over to discard intermediate values before signing.
 
-Proposed v1 admission limits: 1 MiB of canonical contribution bytes, 512 bytes per key, 256 KiB per text scalar and 128 nested containers below root. Check depth at allocation through the immutable ownership chain, not by counting list predecessors. Wider transactions still obey enclosing Entry and transport limits. Reject oversized edits atomically, including recursive expansions; never silently split a transaction.
+Proposed v1 admission limits: 1 MiB of canonical contribution bytes including the nonce and both array headers, 512 bytes per key, 256 KiB per text scalar and 128 nested containers below root. Check depth at allocation through the immutable ownership chain, not by counting list predecessors. Wider transactions still obey enclosing Entry and transport limits. Reject oversized edits atomically, including recursive expansions; never silently split a transaction.
 
 Reject wrong shapes, unknown tags, noncanonical or trailing bytes, wrong kinds, forward/self references and cross-list anchors or removals. A `prior` creator must be in this contribution's **strict Store ancestry**, not merely earlier in the total order or visible through main links. Check against a birth index and the actual parent graph, not the joined visible document. A well-typed operation targeting a detached container is inert for visibility; a repeated removal is harmless. Accept a known deleted anchor. These rules make validation independent of concurrent displacements. A missing parent is unavailable history, not an empty map. No partial fold on error.
+
+Test a single, otherwise well-formed contribution that inserts into L using a predecessor from another list. Later replace L's binding or remove the invalid insertion by ID. Both suffixes must still fail on the bad ancestor, cold and warm (including a plausible cached tree), under every grouping. Validate before discarding hidden state.
+
+### Commit preparation and recovery
+
+Today's `commit` returns the CID after writing. The service can store and promote an Entry before the reply arrives. Doc v1 requires a new prepare-and-recover path: freeze and validate the transaction, build and sign the full Entry once, and compute its CID. **Before submission or local write**, durably associate the caller's intent with a recovery ticket containing the CID and exact signed Entry bytes, not just operations or a nonce. If persistence fails, do not submit. Bind the ticket to the Database and authorized caller, protect it at rest, preserve unlock boundaries and never log its contents. Make the ticket discoverable after restart and retain it until the caller durably records the outcome.
+
+- **Acknowledged verified:** the authorized commit path confirms this exact Entry was accepted as `Verified`.
+- **Proven rejection:** no attempt could have reached storage, or authoritative evidence rules out acceptance of this Entry including any outstanding attempt. Rejection of one retry is insufficient.
+- **Unknown:** neither is proven. For example, storage or promotion can complete before an acknowledgement is lost. A timeout, a missing response, or an Entry merely present as `Unverified` does not settle the outcome.
+
+Under current authorization, reconcile by exact CID and signed bytes and consult the authoritative verification status in that Database. A raw hit, a matching visible value or local absence is not enough. If still unknown, resubmit only those bytes through an authorized idempotent path that preserves existing verification and deduplicates by CID, or leave the outcome unknown. Never rebuild, rebase, regenerate the nonce or re-sign a retry, including after restart. Cache invalidation neither settles nor retries a commit.
+
+Given the same main and Store parents and signer, with timestamps disabled, two independent commits inserting `"x"` at the head of the same empty list have different nonces and Entry IDs. Both elements survive the join: `["x", "x"]`. If instead the first commit is promoted and its reply is lost, recovery after a crash uses its ticket to check or resubmit that same Entry. The list contains just one `"x"`; repeated delivery of one Entry does not create another element. Also drop the connection between storage and promotion: the ticket stays pending until verification settles. This is not exactly-once delivery of callbacks.
 
 ## Ordered reduction
 
@@ -129,25 +159,55 @@ A parent slot distinguishes an empty map from absence. Index arithmetic is check
 
 To enumerate immediate children, scan `[prefix, successor(prefix))` for tag plus C, using the shortest upper bound obtained by incrementing the last non-`ff` byte and dropping the suffix. Map order is unsigned UTF-8 byte order, **not** DAG-CBOR map order; list order is numeric. Return shallow slots. `read_tree` follows child slots iteratively, scanning one container at a time; a subtree need not be one contiguous range. Full reconstruction starts at root and costs all reachable records plus per-container scan overhead.
 
-### Pages and local changes
+### One transaction view
 
-Accept positive row and byte limits. Bound both backend requests and the final page after applying local changes. Charge the canonical DAG-CBOR size of `[rows, continuation]` with `[key_or_index, slot]` rows, `null` or a fixed-size 32-byte transaction cursor, and `[kind, "here", i]` for provisional child slots. This is page accounting, not another persisted format. Separately cap transport batches using the actual framed encoding. The service currently requests 4 MiB record pages, with a 64 MiB frame limit. JSON byte arrays can cost much more than the raw bytes. Fetch at most 16 records at once, fewer for small requests: server trimming after a fetch does not bound the fetch's memory. Stop before the next item would overflow, or return `RecordTooLarge` if the first cannot fit. Never signal completion because a batch was filtered out.
+All handles share one ordered operation buffer per Store. Pin the verified main and Store cuts and capture a transaction-wide revision covering **all** staged changes (including `_index` through other handles), access scope and unlock epoch. Resolve against that base plus the captured overlay. Check permission and interpretation at entry and recheck access and revision atomically with returning a result, advancing a cursor or installing a command and its overlay. A change, even one subsequently undone, invalidates the attempt. Discard partial work and require a fresh call; never switch interpretations mid-read. Lock or access loss revokes protected views and outstanding work. Apply this rule to point reads, walks, handle validation and every retry.
 
-A cursor is opaque, transaction-local and exclusive of the **last emitted** key or rank. Bind it to the cut, scope, layout, container, ordering and staging revision. Reject mismatches. Peek for another visible item before issuing a continuation; restart discarded work from the input cursor, not a prefetched key. Pages over the same view and budgets must concatenate to the same rows as a full walk, including on history fallback.
-
-All handles share one ordered operation buffer and revision per transaction and Store. Resolve each command against the captured base plus that buffer. Publish a successful expansion and its overlay together; retry resolution if a concurrent handle changed the revision. Freeze staging across Stores before commit validation. Failure or abort publishes no partial edits.
+Freeze staging across Stores before commit validation. A failed command stages nothing; abort discards staged edits. An uncertain submission is **not** an abort.
 
 - Overlay map slots by `(container,key)` including explicit deletes. Merge sorted staged and base ranges, suppressing shadowed rows. A fresh container starts empty. Resolve every ancestor through this overlay; never retry a missing descendant against the pre-edit path.
 - On the first structural edit of a list, collect that list's shallow visible vector, including IDs. Splice locally and page that vector until commit. This costs linear space and potentially linear work per edit. It works because new local children sort first and removal hides exactly one visible node. Keep the actual predecessor operations for replay. Editing a map inside an item need not copy the list.
 - Sign only after checking the frozen operations, parents and final declaration together. Revalidate references against the consumed history, not just a cached position. Refuse parent changes rather than rebasing a numeric path. For the same parents, replacing provisional IDs with the signed ones preserves local order because the new Entry follows every parent.
 
-### Cold, warm and protected reads
+### Packing a page
 
-On a cold read, validate and fold the whole captured history, render the index, stage bounded chunks privately and publish atomically. Allow memory for history, birth and ancestry checks, retained facts, ordering and the record map. A new snapshot can require a complete rebuild even for a one-field change. Do not patch an old generation. On a warm read check access and the historical interpretation boundary before resolving a view. Reuse validated context only for the exact authorized cut; a cache hit alone proves neither validity nor permission. Without such evidence replay first.
+Accept positive limits up to 4,096 rows and 4 MiB per page. Charge the exact canonical DAG-CBOR size of `[rows, continuation]` after overlay, including array headers. Rows are `[key_or_index, slot]` with text keys or unsigned indices; use `[kind, "here", i]` for provisional child slots. The continuation is `null` or a 32-byte string (CBOR major type 2). This is page accounting, not a persisted format.
 
-Reuse [cache refusal and stale-view rules](../internal/cache.md). Disabled or unsupported retention and confirmed budget refusal use the same projection in memory. On invalidation discard the partial read, resolve once more, then rebuild at the original cut. Propagate proof, decode, storage, decryption and uncertain publication errors. Readers assume the backend serves complete records as published; these are not authenticated completeness proofs. Checked State reads must not trust client uploads. Keep the existing whole-Doc State and `GetStoreState` paths explicitly unsupported for v1.
+1. Reject a byte budget below 3 even for an empty walk: `[[], null]` costs 3. Otherwise collect the longest prefix fitting with `null` and within the row cap, keeping cumulative sizes. Stop at the first overflow or the row cap and establish whether another **visible** row exists. A filtered batch is not end of input.
+2. If exhausted, return that terminal page. Otherwise take the longest **positive** prefix fitting with the token instead of `null`, recalculating the rows header when backing up. If none fits, return `RecordTooLarge` without advancing. Larger limits may be needed for progress.
+3. Resume strictly after the **last emitted** key or rank. Discard extra rows; never advance past a prefetched key. Concatenated successful pages must equal a full walk, including after history fallback.
+
+For `[["a",["null"]],["b",["null"]]]`, each row costs 9. At row cap 2, 21 bytes returns both; 20 fails. At cap 1, 44 fails and 45 returns `a` with a token; `b` alone ends in 12 bytes. Reserving a token before checking for the terminal page would reject the 21-byte case. For 24 such one-byte keys, the rows header grows by one byte: a 220-byte budget returns all 24, but 219 returns 20 with a token.
+
+Use random, opaque, **single-use** tokens. Keep at most 64 live walks and 64 KiB of cursor state per transaction, charged before allocation. Store only the last key or rank and fixed-size bindings to the transaction view, literal Store, layout, container and order; never pin a generation or retain prefetched rows. On success replace the input token atomically or release it at end. Concurrent reuse has one winner. Reject stale, foreign or mismatched tokens; fail exhaustion without advancing an existing walk. Release on explicit close, revision change, lock, transaction end or five minutes idle (sweep before admission). Test abandoned walks, duplicate resumes, exhaustion and reuse of capacity. A lost page response may require restarting the walk.
+
+### Bounding the fetch
+
+Page bytes do not bound storage work. InMemory currently filters from the start, and both it and SQL can materialize `limit + 1` records. For v1 require a seek to the range lower bound or exclusive continuation on **every** batch, including overlay skips. Use an ordered range iterator or an indexed keyset query; check query plans. Restarting from zero in fixed batches can turn a linear walk into quadratic work.
+
+Limit each fetch to 16 records and 1 MiB of raw key/value bytes, including lookahead, and enforce the service's 4 MiB record-page and 64 MiB frame limits separately. Reserve from checked lengths or conservative encoded upper bounds **before** copying values, allocating result buffers or serializing (JSON arrays can expand bytes). Use a bounded length probe then fetch the admitted keys in the same immutable view if necessary. No free extra row: use a separate bounded probe or batch. Split batches before overflow; fail explicitly if one record cannot be fetched. Trimming a materialized result does not qualify. Until a backend supports these bounds use the in-process ordered projection instead.
+
+Instrument rows examined, materialized and returned separately, including probes, shadowed rows, refetches and wire bytes. Test 16 versus 17 small records, four 256 KiB text values plus framing (cannot fit one raw batch), and a long deleted prefix. For a fixed-size page walk over increasing widths, require no repeated scan of earlier prefixes; report seek costs and total work, not just response size. One page may still examine many hidden rows.
+
+### Cold and warm reads
+
+On a cold read validate and fold the whole captured history and render the index. A new snapshot can require a complete rebuild even for a one-field change. Do not patch an old generation. Budget history, ancestry checks, retained facts, ordering, record map and overlays separately from fetch and staging limits. These can grow with the entire history; exceeding the configured working-memory budget fails the operation, never truncates history.
+
+**Trust the builder, not the login.** Reuse transaction-local records built directly from validated history. To reuse a published generation require live access and locally retained evidence linking a complete validated build to this exact authorized cut, layout and immutable generation. Only the validating adapter can record that evidence, after confirming publication of its own build. Scope it to the open session, bound the evidence cache and treat eviction as loss of proof. A same-target winner, same-login upload or reconnect does not confer it. Without that evidence, replay into transaction-local records before answering **or resolving edits**. If the backend cannot distinguish generations or attest which build won, use only that local result. Assume storage faithfully returns an identified generation; this is not a proof against malicious storage. Checked State must not trust uploads. Keep whole-Doc State and `GetStoreState` unsupported for v1.
+
+For example, inject a same-login generation with `[b,a]` for a verified `[a,b]` and reconnect. Both IDs are valid. `remove(0)` must still remove `a` or fail before staging; checking only that `b` exists would sign the wrong edit. Exercise swapped child bindings too.
+
+Reuse [cache refusal and stale-view rules](../internal/cache.md). Disabled or unsupported retention and confirmed budget refusal use the in-memory projection. On generation invalidation discard partial results and retry resolution once from the input cursor, then rebuild at the original cut. Neither path bypasses provenance or transaction revision checks. Race a page and a rebuild with another handle staging an incompatible `_index` patch or locking the wrapper: no old result, cursor advance or edit may escape after invalidation. Propagate proof, decode, storage, decryption and uncertain publication errors.
 
 A service client can fetch opaque Entries and build plain records in its own authorized scope, never another login's. A warm path can take one dependent RPC per step plus view and authority work. A cold path pays for history download and possibly a full upload. Today's `GetStoreEntries` can return a whole history in one response. For large cuts walk verified parents by ID with deduplication and checked membership rather than require a single oversized response; refuse if even one Entry cannot be transported. Count those round trips. Record paging does not solve history transport.
+
+### Private build lifetime
+
+For optional retention stage bounded chunks privately and publish atomically. Require the storage owner to enforce the [client staging limits](../internal/cache.md) for v1 **also for local builds**: at most 8 builds and 64 MiB per principal, 64 builds and 256 MiB in aggregate. Count all local builders together as one principal. Reserve slots before starting and charge key, value and 32 bytes per mutation before accepting each chunk, without refunds for rewrites. Respect tighter backend limits. Neither ordinary Derived clear nor a per-login upload quota suffices for local Staging.
+
+Keep cancelled and uncertain builds charged until publication or actual reclamation. On error, cancellation, disconnect or lost publication race, abort unpublished work via owner-managed cleanup independent of the requesting future. Give builds a renewable five-minute idle lease; fence expired writers and reap abandoned staging on expiry and before admission, including recovery after restart. Serialize cleanup with publication so it cannot delete the winner. If this is unavailable, skip staging. Test cancellation after each chunk more than 64 times without restarting InMemory or the service: counters never exceed limits, return to baseline after cleanup, no partial view resolves and a subsequent build can publish.
+
+### Protected reads
 
 **For password protection, keep the index local to the unlocked transaction in v1.** Decrypt authorized history on the client, use the same ordered records in memory and discard them on lock or close. No persistent plaintext, Doc-specific server descriptor, exported cursor or field-key queries. A fresh transaction pays cold history cost again, even on the same daemon. Enforce a client memory budget and fail explicitly if exceeded. Do not fall back to plaintext service storage.
 
@@ -155,11 +215,23 @@ A service client can fetch opaque Entries and build plain records in its own aut
 
 ## Type attribution and rollout
 
-This proposal **requires** historical Type attribution before enabling writers. The structured codec exists; the following attribution and Doc adapter are requirements, not claims about deployed APIs.
+### Reuse historical Type attribution
 
-1. Use a new, nonempty, single-segment application Store name (no dots or reserved prefix) to avoid legacy [registration path ambiguity](subtree_index.md). Resolve `_index[name].type` separately for each contribution from verified **main** ancestry including its own declaration. Use the causal maxima, not Store ordering. Identical surviving Types agree; different Types or a removal racing a declaration conflict. A settings-only patch does not redeclare. A later explicit declaration can resolve future writes, not repair past ambiguity. Incomplete history is not absence.
-2. Require `docstore:v1` and an explicitly empty config Doc at the requested cut and for every consumed payload. Refuse ambiguous config or a malformed row rather than supplying defaults. The Type checks its own historical config. No core revision field, override or decoder guessing. Metadata-only nodes carry no edits; present empty bytes are invalid. Locked, ambiguous, unknown, invalid or mixed inputs refuse typed materialization and writing, not opaque retention or relay. Preserve existing authorization and verification rules.
-3. For example, an offline v0 write stays v0 after a sibling declares v1 and writes v1 in the same Entry. Each branch retains its own interpretation. Refuse their combined Doc view even if the latest declaration uniquely says v1. A writer that has seen v1 must encode v1 or refuse before signing anything, regardless of API call order. For `encrypted:password:v0` resolve inner declarations and config only after authorized unlock at each historical cut, including same-Entry changes.
+Eidetica's `StructuredStore` and `Transaction::inspect_contribution` already use historical Type attribution. Resolve the literal `_index[name].type` separately for each contribution from verified **main** ancestry including its own declaration. Compare causal maxima, not Store order or the merged registry row. Identical surviving Types agree; disagreement, a surviving removal or malformed declaration gives no Type. An ordinary config or settings patch does not declare; an atomic row replacement without a Type can remove one. An explicit declaration can settle future writes, not change past attribution. Incomplete history is unavailable, not absence.
+
+Doc v1 adds the following checks. They are not implied by Entry verification, the whole-state structured reader or native writer checkpoints:
+
+- Require `docstore:v1` and an explicitly empty config Doc both at the requested cut (including staged metadata) and for **every** consumed payload. Check every surviving config state before defaulting: the structured grammar callback can receive an empty Doc for an absent config. Reject absence, text `"{}"`, nonempty or malformed config, not just disagreement between grammar results. Type alone selects the decoder. Metadata-only nodes carry no edits; present empty bytes are invalid.
+- For `encrypted:password:v0` apply the same rule to the inner registration after authorized unlock at each historical cut, including same-Entry changes. Do not substitute current metadata for unavailable historical metadata. Refuse locked, ambiguous, invalid or mixed views for typed materialization and writing, not opaque retention or relay.
+- Check every participating writer against the actual parents and final staged declaration, regardless of API order. Extend the existing transaction checks to the new adapter; a raw signed Entry need not have passed through them. An offline v0 contribution stays v0 when a sibling declares and writes v1. Refuse their combined Doc view even if a later declaration uniquely says v1. Copy from a readable pre-conflict cut instead.
+
+### Legacy evidence and names
+
+`Registry::set_subtree_settings` now checks for conflicting Types and stages only settings. **Read the signed delta, not the presumed API call.** Older binaries copied `type` and `config` into the settings update. Such bytes are indistinguishable from a declaration and count as one, even if that hides a previous conflict. No heuristic can recover the writer's intention.
+
+Pin an old-binary fixture: from v0, fork a v1 declaration and a settings update on the v0 branch. The old full row gives competing v0 and v1 declarations at the join; the new settings patch leaves only v1. At the conflict the new settings API refuses; an old binary copying the merged v0 winner **after** the join would declare v0 anew. Check attribution separately from readability: none of this converts an existing v0 payload to v1.
+
+Reserve a fresh, nonempty, single-segment application name (no dots or reserved prefix) **and its dotted descendants** for each v1 Store. This is stricter than structured literal naming. Before creation require a complete verified cut with no previous use, even a removed row. On reads and writes inspect historical and staged registry deltas and raw Store names for overlaps, including legacy paths after dropping empty segments. Reject dotted aliases, nested registrations or row shapes inconsistent with `type`, Store config and subtree settings. Enforce the reservation in both directions: no literal or path writer may occupy `notes.*` alongside v1 `notes`. A metadata-only legacy `set_entry("notes.config", …)` can put a registration inside `notes`' config with no dotted top-level key. Refuse that history even after a clean replacement; test both creation orders and a literal dotted sibling. If the namespace cannot be shown clean or old clients cannot be excluded, do not enable v1 there.
 
 ### Why a new Store rather than a new `Doc::decode`
 
@@ -169,7 +241,11 @@ The current `docstore:v0` uses structural JSON and a [whole-state record](../int
 - `SettingsStore` constructs DocStore directly. Genesis, historical settings, auth and delegation use Doc, including atomic replacements. Bootstrap approval reads settings JSON directly. Registry writes `_index` as Doc; EntryBuilder also decodes it directly as JSON.
 - PasswordStore's protected config, bootstrap metadata, settings APIs, `ComputedDoc` (`eidetica/doc:v0`) and daemon responses depend on Doc's Serde shape. A Codec change alone cannot migrate them.
 
-Leave these paths and legacy signatures alone. Do not reinterpret v0's atomic flag, repair its reducer here, auto-upgrade a name or depend on a Table redesign. Gate legacy and low-level writer paths as well as the new typed handle. Test old readers and rollback binaries before rollout; isolate incompatible writers or keep v1 disabled where refusal cannot be enforced. Ship readers first. Reverting software does not undo signed writes.
+Leave these formats and legacy signatures alone. Do not reinterpret v0's atomic flag, repair its reducer here, auto-upgrade a name or depend on a Table redesign.
+
+**Ship readers first.** Require supported readers, writers and rollback builds to interpret or refuse affected histories correctly, including legacy, delegated, raw and service access paths. Exclude incompatible clients from interpreting or writing those Databases, or keep v1 disabled. Opaque relay alone is safe. Reverting software does not undo signed writes.
+
+Rollback fixture: race a valid v0 declaration and payload against a **metadata-only** v1 declaration; order them so the merged registry shows v0. An older checked State reader dispatching on that winner can return a perfectly decodable v0 Doc. Require conflict refusal even on a warm v0 cache hit. A rollback binary returning that value fails the compatibility gate; testing only unknown payload bytes misses it.
 
 Offer only an explicit **visible copy** from a pinned readable v0 snapshot into a fresh v1 Store. Preserve literal keys, scalar types and visible list order. Allocate new identities; omit tombstones, atomic metadata and history. Refuse an unrepresentable or oversized single contribution without partial import. Verify visible equality before switching callers. Old offline edits do not follow the copy; retain the source for history. There is no automatic reverse conversion.
 
@@ -177,7 +253,7 @@ Offer only an explicit **visible copy** from a pinned readable v0 snapshot into 
 
 1. **Reducer and codec, no writers.** Pin canonical bytes and IDs, including same-Entry allocation, malformed references, noncanonical encodings and numeric limits. Generate small valid Store DAGs with diamonds, disjoint roots, independent heights and equal-height CID tie-breaks. Compare an independent ordered interpreter to every binary grouping of short bound streams, including empty chunks, then apply a distinguishing suffix. Shuffle ingestion, duplicate deliveries and withhold a parent. Check full summaries as well as visible results. Negative controls: prune a hidden anchor, re-resolve a stale path, sort printed IDs or concatenate overlapping branches.
 2. **Read-only projection.** Compare every point, subtree and paginated walk to the interpreter at intermediate and joined cuts. Include empty and dotted keys, UTF-8, prefix neighbors, deep chains, deleted anchors, exact byte boundaries and oversized first records. Exercise private build failures, competing publishers, clear during a page, disabled retention and rebuild. Check incompatible Type, metadata-only changes and session isolation on warm hits.
-3. **Transaction and reader gate.** On disposable databases run the batching and list vectors through each command prefix, cloned handles, abort, freeze races, commit, cold replay, warm reads and clear/rebuild. Assert the expected trees, not just agreement between readers. Repeat with same-Entry registration, unsupported writers, service clients and unlocked wrappers; verify locked refusal and no leaked index. Test legacy settings, auth, bootstrap, Table and rollback fixtures unchanged. Only then enable opt-in writes and visible import.
+3. **Transaction and reader gate.** On disposable databases run the batching and list vectors through each command prefix, cloned handles, abort, freeze races, commit, cold replay, warm reads and clear/rebuild. Assert the expected trees, not just agreement between readers. Repeat with same-Entry registration, unsupported writers, service clients and unlocked wrappers; verify locked refusal and no leaked index. Exercise the commit-loss and rollback fixtures above. Verify unchanged v0 behavior for unrelated settings, auth, bootstrap and Table data. Only then enable opt-in writes and visible import.
 4. **Measure and document.** Compare identical visible fixtures and query traces with v0 `get` and whole reads. Vary unrelated fields (100, 1,000, 10,000), depth (1, 4, 16), list length, tombstone fraction, history length and fork width independently. Hold target size fixed. Report cold after clear, warm same cut, fresh transaction, one new tip, staged edits, subtree, full walk and no retention separately. Run InMemory, SQLite, PostgreSQL and service, plain and protected. Record versions, seeds, cache limits, repetitions, median and p95 latency, peak memory, Entry loads, record gets/scans, bytes decoded, staged and transferred, and RPCs, separating authorization from data.
 
 The point-read acceptance test is structural: on a warm validated plain view, reading `profile.city` takes two data gets, no scan, no history fold and no unrelated payload as sibling count grows. Demonstrate fewer decoded data bytes than v0 on the wide fixture. Verify the analogous in-transaction local lookup for protected data and report reopen cost separately. Publish cold-build, list-edit and full-read regressions alongside gains. These are targets, not measurements. Require the full Nix matrix, migration guide and compatibility results before release.
