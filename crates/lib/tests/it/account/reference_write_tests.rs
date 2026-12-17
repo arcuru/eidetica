@@ -37,6 +37,10 @@ fn permission_denied(error: &Error) -> bool {
     matches!(error, Error::Auth(e) if matches!(e.as_ref(), AuthError::PermissionDenied { .. }))
 }
 
+fn missing_direct_grant(error: &Error) -> bool {
+    matches!(error, Error::Auth(e) if matches!(e.as_ref(), AuthError::KeyNotFound { .. }))
+}
+
 async fn assert_preallocation_failure(
     server: &Instance,
     owner: &AccountSession,
@@ -64,6 +68,7 @@ async fn assert_preallocation_failure(
         .await
         .unwrap_err();
     assert!(expected(&error), "{case} build: {error:?}");
+    assert!(error.created_database_id().is_none(), "{case}: {error:?}");
     assert_eq!(roots(server).await, before, "{case} allocated a root");
     assert_eq!(caller.list_keys().unwrap(), keys, "{case} generated a key");
     assert_eq!(caller.databases().await.unwrap(), tracked);
@@ -123,15 +128,22 @@ async fn assert_authority_read_failure(
     let engine = server.backend().local_engine().unwrap();
     let backend = engine.as_any().downcast_ref::<InMemory>().unwrap();
     let before = roots(server).await;
+    let keys = caller.list_keys().unwrap();
+    let tracked = caller.databases().await.unwrap();
     backend.testing_fail_verified_snapshot_for(Some(fault_root));
     let check = caller.check_reference_write(APP, ALIAS).await;
     let build = caller
         .new_database()
         .with_reference(APP, ALIAS)
+        .initialize_store::<DocStore, _, _>("seed", |_| async {
+            panic!("an authority read failure ran the genesis initializer")
+        })
         .build()
         .await;
     backend.testing_fail_verified_snapshot_for(None);
 
+    assert_eq!(caller.list_keys().unwrap(), keys);
+    assert_eq!(caller.databases().await.unwrap(), tracked);
     assert_eq!(
         roots(server).await,
         before,
@@ -216,9 +228,50 @@ async fn exercise_reference_writes(
     );
     assert_preallocation_failure(server, owner, &mut caller, permission_denied, "read-only").await;
 
+    // An unlisted key can still read via the wildcard, but only an explicit
+    // global hint can use the wildcard to sign the resulting reference Entry.
     let tx = account.new_transaction().await.unwrap();
     tx.get_settings()
         .unwrap()
+        .set_global_auth_key(AuthKey::active(None, Permission::Write(1)))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (unlisted_key, unlisted_id) = generate_keypair();
+    let unlisted = AccountSigner::new(account.root_id().clone(), unlisted_key);
+    let mut implicit = AccountSession::from_signer(client, unlisted.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        implicit.reference(APP, ALIAS).await.unwrap(),
+        Some(identity.root_id().clone())
+    );
+    let missing = if client.backend().local_engine().is_some() {
+        missing_direct_grant
+    } else {
+        permission_denied
+    };
+    assert_preallocation_failure(server, owner, &mut implicit, missing, "implicit global").await;
+    let global = SigKey::global(&unlisted_id);
+    let mut explicit = AccountSession::from_signer(client, unlisted.with_identity(global.clone()))
+        .await
+        .unwrap();
+    build_and_check_signatures(
+        owner,
+        &mut explicit,
+        &unlisted_id,
+        &global,
+        "explicit global",
+    )
+    .await;
+
+    let tx = account.new_transaction().await.unwrap();
+    let settings = tx.get_settings().unwrap();
+    settings
+        .set_global_auth_key(AuthKey::active(None, Permission::Read))
+        .await
+        .unwrap();
+    settings
         .set_auth_key(&direct_id, AuthKey::active(None, Permission::Write(1)))
         .await
         .unwrap();
@@ -231,14 +284,7 @@ async fn exercise_reference_writes(
     let mut omitted = AccountSession::from_signer(client, member.clone())
         .await
         .unwrap();
-    assert_preallocation_failure(
-        server,
-        owner,
-        &mut omitted,
-        permission_denied,
-        "omitted delegation",
-    )
-    .await;
+    assert_preallocation_failure(server, owner, &mut omitted, missing, "omitted delegation").await;
     let path = SigKey::Delegation {
         path: vec![DelegationStep {
             tree: identity.root_id().clone(),
@@ -311,6 +357,21 @@ async fn exercise_reference_writes(
     assert_eq!(genesis.id_ref(), &root_id);
     assert!(genesis.in_subtree("seed"));
     verify_entry_signature(&genesis, &target_key).unwrap();
+    assert_eq!(
+        caller
+            .tracked_database(&root_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .key_id,
+        target_key
+    );
+    let recovered = caller.open_database(&root_id).await.unwrap();
+    assert_eq!(recovered.root_id(), &root_id);
+    assert_eq!(
+        recovered.current_permission().await.unwrap(),
+        Permission::Admin(0)
+    );
 
     // A separate set_reference call cannot reuse the earlier successful check.
     let denied = caller
@@ -335,7 +396,7 @@ async fn exercise_reference_writes(
         .unwrap();
     tx.commit().await.unwrap();
     let revoked_denial = if client.backend().local_engine().is_some() {
-        |error: &Error| matches!(error, Error::Auth(_))
+        |error: &Error| matches!(error, Error::Auth(e) if matches!(e.as_ref(), AuthError::SigningKeyMismatch { .. }))
     } else {
         permission_denied
     };

@@ -792,7 +792,7 @@ async fn exercise_owned_app_service() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_owned_app_link_failure_keeps_the_created_root_and_login() -> Result<()> {
+async fn test_account_creation_write_denial_precedes_genesis() -> Result<()> {
     let instance = test_local_instance().await;
     let mut person = instance.login_account("admin", "").await?;
     let personal_key = person.get_default_key()?;
@@ -800,38 +800,184 @@ async fn test_owned_app_link_failure_keeps_the_created_root_and_login() -> Resul
     person
         .set_reference("accounts", "keep", owner.root_id())
         .await?;
-    // An instance admin may only be a reader of its own Account. Creating and
-    // registering a new root still works, but publishing the parent link must fail.
+    // Instance administration does not imply Write on the administering Account.
     let tx = person.account().database().new_transaction().await?;
     tx.get_settings()?
         .set_auth_key(&personal_key, grant(Permission::Read))
         .await?;
     tx.commit().await?;
 
+    assert_creation_preflight_failure(&instance, &mut person, &owner, |error| {
+        matches!(error, Error::Auth(e) if matches!(e.as_ref(), eidetica::auth::AuthError::PermissionDenied { .. }))
+    })
+    .await?;
+    assert_eq!(
+        person.reference("accounts", "keep").await?,
+        Some(owner.root_id().clone())
+    );
+    Ok(())
+}
+
+async fn assert_creation_preflight_failure(
+    instance: &Instance,
+    person: &mut AccountSession,
+    owner: &eidetica::account::Identity,
+    expected: impl Fn(&Error) -> bool,
+) -> Result<()> {
+    let engine = instance.backend().local_engine().unwrap();
+    let roots = engine.all_roots().await?;
+    let logins = person.admin().await?.list_accounts().await?;
+    let personal_key = person.get_default_key()?;
+    let identity = person.create_identity("blocked", &personal_key).await;
+    let app = person
+        .admin()
+        .await?
+        .provision_owned_app("notes", owner, NewAccount::passwordless("notes-local"))
+        .await;
+    for error in [
+        identity.err().expect("identity creation must fail"),
+        app.unwrap_err(),
+    ] {
+        assert!(expected(&error), "{error:?}");
+        assert!(error.created_database_id().is_none(), "{error:?}");
+    }
+    assert_eq!(person.admin().await?.list_accounts().await?, logins);
+    assert_eq!(person.identity_id("blocked").await?, None);
+    assert!(person.tracked_identity("blocked").await?.is_none());
+    assert_eq!(person.reference("accounts", "notes").await?, None);
+    let after = engine.all_roots().await?;
+    assert_eq!(after.len(), roots.len());
+    assert!(after.iter().all(|id| roots.contains(id)));
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn test_account_creation_write_service() -> Result<()> {
+    use eidetica::service::{
+        ServiceServer,
+        protocol::{read_frame, write_frame},
+    };
+    use serde_json::Value;
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use tokio::{
+        io,
+        net::{UnixListener, UnixStream},
+        sync::watch,
+    };
+
+    #[derive(Clone, Copy)]
+    enum CheckMode {
+        Forward,
+        Unsupported,
+        RevokeOnSecond,
+    }
+
+    let (instance, local) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let service_path = dir.path().join("service.sock");
+    let service = ServiceServer::bind(instance.clone(), &service_path).await?;
+    let (shutdown, rx) = watch::channel(());
+    let daemon = tokio::spawn(service.run(rx));
+    let relay_path = dir.path().join("relay.sock");
+    let listener = UnixListener::bind(&relay_path)?;
+    let (mode, control) = watch::channel(CheckMode::Forward);
+    let account = local.account().database().clone();
+    let local_key = local.get_default_key()?;
+    let relay = tokio::spawn(async move {
+        let (client, _) = listener.accept().await?;
+        let daemon = UnixStream::connect(service_path).await?;
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_daemon, mut to_daemon) = daemon.into_split();
+        let forward = async {
+            let mut checks = 0;
+            while let Some(mut frame) = read_frame::<_, Value>(&mut from_client).await? {
+                if let Some(op) = frame
+                    .get_mut("AuthenticatedDb")
+                    .and_then(|db| db.get_mut("op"))
+                    && op.as_str() == Some("CheckWritePermission")
+                {
+                    let mode = *control.borrow();
+                    match mode {
+                        CheckMode::Forward => {}
+                        CheckMode::Unsupported => {
+                            // Model a same-revision daemon without this additive operation.
+                            *op = Value::String("UnknownDatabaseOperation".into());
+                        }
+                        CheckMode::RevokeOnSecond => {
+                            checks += 1;
+                            if checks == 2 {
+                                let tx = account.new_transaction().await?;
+                                tx.get_settings()?
+                                    .set_auth_key(&local_key, grant(Permission::Read))
+                                    .await?;
+                                tx.commit().await?;
+                            }
+                        }
+                    }
+                }
+                write_frame(&mut to_daemon, &frame).await?;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            result = forward => result,
+            result = io::copy(&mut from_daemon, &mut to_client) => result.map(|_| ()).map_err(Error::from),
+        }
+    });
+
+    let result =
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let client = Instance::connect(format!("unix://{}", relay_path.display())).await?;
+            let mut person = client.login_account("admin", "").await?;
+            let key = person.get_default_key()?;
+            let owner = person.create_identity("owner", &key).await?;
+            mode.send_replace(CheckMode::Unsupported);
+            // The same connection remains usable for ordinary reads after both refusals.
+            assert_creation_preflight_failure(&instance, &mut person, &owner, |error| {
+            matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::Unsupported)
+        }).await?;
+            assert_eq!(
+                person.identity_id("owner").await?,
+                Some(owner.root_id().clone())
+            );
+
+            mode.send_replace(CheckMode::RevokeOnSecond);
+            assert_owned_app_late_link_failure(&instance, &person, &owner).await?;
+            Ok::<(), Error>(())
+        })
+        .await;
+    drop(shutdown);
+    daemon.await.unwrap()?;
+    relay.await.unwrap()?;
+    result.expect("service creation test timed out")
+}
+
+#[cfg(all(unix, feature = "service"))]
+async fn assert_owned_app_late_link_failure(
+    instance: &Instance,
+    person: &AccountSession,
+    owner: &eidetica::account::Identity,
+) -> Result<()> {
     let error = person
         .admin()
         .await?
-        .provision_owned_app(
-            "notes",
-            &owner,
-            NewAccount::with_password("notes-local", "notes password"),
-        )
+        .provision_owned_app("notes", owner, NewAccount::passwordless("notes-local"))
         .await
-        .expect_err("a reader cannot publish a reference");
+        .expect_err("the second Write check must see the downgrade");
     let root = error
         .created_database_id()
         .expect("return the durable app root");
     assert!(matches!(&error, Error::DatabaseCreation { source, .. }
         if matches!(source.as_ref(), Error::Account(e)
-            if matches!(e.as_ref(), AccountError::OwnedAppSetup { step: "Account link", .. }))));
+            if matches!(e.as_ref(), AccountError::OwnedAppSetup { step: "Account link", source }
+                if matches!(source.as_ref(), Error::Auth(auth)
+                    if matches!(auth.as_ref(), eidetica::auth::AuthError::PermissionDenied { .. }))))));
     assert_eq!(person.reference("accounts", "notes").await?, None);
-    assert_eq!(
-        person.reference("accounts", "keep").await?,
-        Some(owner.root_id().clone())
-    );
-    let app = instance
-        .login_account("notes-local", "notes password")
-        .await?;
+    let app = instance.login_account("notes-local", "").await?;
     assert_eq!(app.account().id(), root);
     assert_eq!(
         owner
