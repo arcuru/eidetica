@@ -32,7 +32,8 @@ pub enum LeaseOwner {
 pub struct LeaseStatus {
     /// Current cooperative holder, if any.
     pub holder: Option<LeaseOwner>,
-    /// Registry-local observation generation; not a durable fencing term.
+    /// Orders observations within a watch. May reset once the key has no grant
+    /// or watches; not a durable fencing term.
     pub generation: u64,
 }
 
@@ -180,6 +181,10 @@ impl Lease {
 
     /// Subscribe, try, and retry on changes on the client. Contenders race;
     /// this never blocks the daemon's per-connection dispatch loop.
+    ///
+    /// Returns an `AlreadyExists` I/O error if this client still holds the
+    /// lease, including if a remote guard's drop-triggered release is pending.
+    /// Await [`LeaseGuard::release`] before reacquiring on the same connection.
     pub async fn wait_acquire(&self) -> Result<LeaseGuard> {
         let mut watcher = self.watch().await?;
         loop {
@@ -400,6 +405,10 @@ struct State {
 }
 
 impl State {
+    fn is_empty(&self) -> bool {
+        self.grant.is_none() && self.watchers.is_empty()
+    }
+
     fn status(&self) -> LeaseStatus {
         LeaseStatus {
             holder: self.grant.as_ref().map(|g| g.owner),
@@ -480,6 +489,9 @@ impl LeaseRegistry {
             return false;
         }
         state.release();
+        if state.is_empty() {
+            registry.remove(key);
+        }
         true
     }
 
@@ -503,19 +515,24 @@ impl LeaseRegistry {
         let Some(state) = registry.get_mut(key) else {
             return false;
         };
-        state.watchers.remove(&(owner, id)).is_some()
+        let removed = state.watchers.remove(&(owner, id)).is_some();
+        if state.is_empty() {
+            registry.remove(key);
+        }
+        removed
     }
 
     #[cfg(all(unix, feature = "service"))]
     pub(crate) fn disconnect(&self, owner: LeaseOwner) {
-        for state in self.lock().values_mut() {
+        self.lock().retain(|_, state| {
             state
                 .watchers
                 .retain(|(watch_owner, _), _| *watch_owner != owner);
             if state.grant.as_ref().is_some_and(|g| g.owner == owner) {
                 state.release();
             }
-        }
+            !state.is_empty()
+        });
     }
 }
 
@@ -562,7 +579,7 @@ mod tests {
             assert!(*loss.borrow());
             assert_eq!(registry.status(&key).holder, None);
             registry.disconnect(standby);
-            assert!(registry.lock()[&key].watchers.is_empty());
+            assert!(registry.lock().is_empty());
             assert!(rx.has_changed().is_err());
         }
         #[cfg(not(all(unix, feature = "service")))]
@@ -588,10 +605,21 @@ mod tests {
             1
         );
         drop(watcher);
-        assert!(
-            instance.lease_registry().lock()[&lease.key]
-                .watchers
-                .is_empty()
-        );
+        assert!(instance.lease_registry().lock().is_empty());
+    }
+
+    #[test]
+    fn test_lease_registry_release_prunes_unwatched_keys() {
+        let registry = LeaseRegistry::default();
+        let key = LeaseKey {
+            root: ID::from_bytes("db"),
+            name: "runtime".into(),
+        };
+        let owner = LeaseOwner::Embedded;
+        let (LeaseAcquireResponse::Granted { grant_id }, _) = registry.acquire(&key, owner) else {
+            panic!("missing grant");
+        };
+        assert!(registry.release(&key, owner, grant_id));
+        assert!(registry.lock().is_empty());
     }
 }

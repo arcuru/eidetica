@@ -2219,6 +2219,7 @@ mod tests {
         let (_, pubkey) = crate::auth::crypto::generate_keypair();
         *conn.inner.session.write().unwrap() = Some(SessionState {
             session_pubkey: pubkey.clone(),
+            writer_cache: Arc::default(),
         });
         cleanup();
         assert!(conn.inner.lease_watches.lock().unwrap().is_empty());
