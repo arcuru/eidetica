@@ -1,6 +1,5 @@
-//! Exercise the private periodic round against local engines and real HTTP
-//! transports. No event loops or write callbacks run, so only an explicit
-//! periodic round can move data or update liveness.
+//! Exercise explicit periodic rounds and queue ticks against local engines.
+//! No event loops or write callbacks drive the tests.
 
 use super::*;
 use crate::{
@@ -623,6 +622,161 @@ async fn bounded_queue_rotates_from_unreachable_to_healthy_peer() -> Result<()> 
     assert!(queue.is_empty());
     assert_eq!(sender.engine.retry_queue.group_count(), 1);
     healthy.engine.stop_server(None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_queue_ticks_deliver_public_writes_and_reuse_settings_folds() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    use crate::{Snapshot, backend::VerificationStatus, sync::route_preference_tests::Fixture};
+
+    let mut sender = LocalPeer::new().await?;
+    let mut healthy = LocalPeer::new().await?;
+    let mut refused = LocalPeer::new().await?;
+    let public = sender.shared_tree().await?;
+    let protected = Database::create(
+        &sender.instance,
+        sender.instance.signing_key()?.clone(),
+        Doc::new(),
+    )
+    .await?;
+    let tx = protected.new_transaction().await?;
+    // The peer has Read, but HTTP cannot prove its Instance key.
+    tx.get_settings()?
+        .set_auth_key(
+            &refused.instance.id(),
+            AuthKey::active(None, Permission::Read),
+        )
+        .await?;
+    let grant = tx.commit().await?;
+
+    healthy.engine.start_server(None).await?;
+    refused.engine.start_server(None).await?;
+    sender.follow(&healthy, &[&public]).await?;
+    sender.follow(&refused, &[&protected]).await?;
+    let dead = PeerId::new(PublicKey::random());
+    sender.engine.transport_manager.add(
+        "offline",
+        Arc::new(Fixture {
+            kind: "offline",
+            log: Default::default(),
+            source: Arc::new(SyncHandlerImpl::new(
+                healthy.instance.clone(),
+                healthy.sync.sync_tree_root_id().clone(),
+            )),
+            down: Arc::new(true.into()),
+        }),
+    );
+    sender.sync.register_peer(dead.public_key(), None).await?;
+    sender
+        .sync
+        .add_peer_address(dead.public_key(), Address::new("offline", "unreachable"))
+        .await?;
+
+    let queue = &sender.sync.queue;
+    let healthy_id = PeerId::new(healthy.instance.id());
+    let refused_id = PeerId::new(refused.instance.id());
+    let replica = healthy.instance.require_local_engine()?;
+    let scans = || sender.engine.settings_cache.scans.load(Ordering::Relaxed);
+    let tick = async |public_ids: &[ID], protected_ids: &[ID]| -> Result<()> {
+        let last = public_ids.last().unwrap();
+        queue.enqueue(&dead, last.clone(), public.root_id().clone());
+        for id in protected_ids {
+            queue.enqueue(&refused_id, id.clone(), protected.root_id().clone());
+        }
+        for id in public_ids {
+            assert!(!healthy.instance.has_entry(id).await);
+            queue.enqueue(&healthy_id, id.clone(), public.root_id().clone());
+        }
+        sender.engine.process_queue().await;
+        assert!(queue.is_empty(), "all three groups get a turn in one tick");
+        for id in public_ids {
+            assert_eq!(
+                replica.get_verification_status(id).await?,
+                VerificationStatus::Verified,
+                "healthy peer did not receive and verify {id} in this tick"
+            );
+        }
+        for id in protected_ids {
+            assert!(!refused.instance.has_entry(id).await, "disclosed {id}");
+            assert!(
+                !sender
+                    .engine
+                    .retry_queue
+                    .contains(&refused_id, protected.root_id(), id)
+            );
+        }
+        assert_eq!(queue.take_discarded(), protected_ids.len());
+        assert_eq!(sender.engine.retry_queue.group_count(), 1);
+        assert!(
+            sender
+                .engine
+                .retry_queue
+                .contains(&dead, public.root_id(), last)
+        );
+        Ok(())
+    };
+
+    let seed = public.snapshot().await?.tips()[0].clone();
+    tick(
+        &[public.root_id().clone(), seed],
+        &[protected.root_id().clone(), grant],
+    )
+    .await?;
+    let warm = scans();
+    assert_eq!(warm, 2, "one cold fold per tree");
+    for i in 0..12 {
+        tick(
+            &[write(&public, &format!("linear {i}")).await?],
+            &[write(&protected, &format!("private {i}")).await?],
+        )
+        .await?;
+    }
+    assert_eq!(scans(), warm, "linear writes reuse both folds");
+
+    let fork = public.snapshot().await?;
+    let mut branches = Vec::new();
+    for name in ["left", "right"] {
+        let tx = public.new_transaction_at(&fork).await?;
+        tx.get_store::<DocStore>("messages")
+            .await?
+            .set_string("message", name)
+            .await?;
+        branches.push(tx.commit().await?);
+    }
+    assert_eq!(public.snapshot().await?, Snapshot::from(branches.clone()));
+    tick(&branches, &[write(&protected, "fork tick").await?]).await?;
+    assert_eq!(scans() - warm, 1, "multi-tip cut folds once");
+
+    let merge = write(&public, "merge").await?;
+    assert_eq!(
+        Snapshot::from(public.get_entry(&merge).await?.parents()?),
+        Snapshot::from(branches)
+    );
+    tick(&[merge], &[write(&protected, "merge tick").await?]).await?;
+    assert_eq!(scans() - warm, 1, "merge reuses its cached parent cut");
+
+    let tx = public.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(
+            &healthy.instance.id(),
+            AuthKey::active(None, Permission::Read),
+        )
+        .await?;
+    let change = tx.commit().await?;
+    tick(&[change], &[write(&protected, "settings tick").await?]).await?;
+    assert_eq!(scans() - warm, 2, "accepted settings change folds once");
+    for i in 0..12 {
+        tick(
+            &[write(&public, &format!("after settings {i}")).await?],
+            &[write(&protected, &format!("still private {i}")).await?],
+        )
+        .await?;
+    }
+    assert_eq!(scans() - warm, 2, "linear reuse resumes after the change");
+    healthy.engine.stop_server(None).await?;
+    refused.engine.stop_server(None).await?;
     Ok(())
 }
 
