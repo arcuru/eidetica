@@ -669,7 +669,10 @@ initial response and notifications by generation, keeping the newer observation.
 Lease notifications update coalescing watch channels directly in the reader;
 user callbacks do not block that reader.
 Dropped watches remove local routing synchronously. Background release and
-unwatch time only the round trip after authentication admission. If a failed
+unwatch run on the connection runtime. They reserve the next frame and wait for
+all earlier replies (including abandoned calls) before starting the cleanup timeout.
+A cancelled watch sends an unwatch only if the daemon confirms registration.
+If a failed
 login left the socket unauthenticated, the client retries the exact cleanup ID
 after the next successful proof on that socket. A timeout or unexpected reply
 retires the socket so the daemon can run disconnect cleanup.

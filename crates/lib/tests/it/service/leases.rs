@@ -1,5 +1,7 @@
 //! Real-socket acceptance tests for daemon-local advisory leases.
 
+use std::pin::pin;
+
 use super::*;
 use crate::lease::granted;
 use eidetica::auth::types::AuthKey;
@@ -379,7 +381,47 @@ async fn test_lease_disconnect_and_guard_drop_release() {
 }
 
 #[tokio::test]
-async fn test_lease_wait_acquire_release_race_does_not_block_dispatch() {
+async fn test_lease_instance_teardown_wakes_waiters_with_database_retained() {
+    let (path, _shutdown, server, _dir) = start_test_server().await;
+    let local = admin_db(&server).await;
+    let client = login_client(&path, "admin").await;
+    let db = Database::open(&client, local.root_id()).await.unwrap();
+    let lease = db.local_lease("runtime");
+    let mut guard = granted(lease.try_acquire().await.unwrap());
+    let mut watch = lease.watch().await.unwrap();
+
+    timeout(Duration::from_secs(3), async {
+        // Poll both waiters before dropping the Instance. The retained Database
+        // still owns the remote backend, so teardown cannot rely on socket EOF.
+        let mut lost = pin!(guard.lost());
+        let mut changed = pin!(watch.changed());
+        tokio::select! {
+            biased;
+            () = &mut lost => panic!("guard lost before teardown"),
+            result = &mut changed => panic!("unexpected change: {result:?}"),
+            () = std::future::ready(()) => drop(client),
+        }
+        let ((), result) = tokio::join!(lost, changed);
+        assert!(matches!(result, Err(eidetica::Error::Io(error))
+            if error.kind() == std::io::ErrorKind::ConnectionAborted));
+    })
+    .await
+    .expect("instance teardown must wake both lease waiters");
+    assert!(guard.is_lost());
+    assert!(db.instance().is_err());
+    assert!(
+        local
+            .local_lease("runtime")
+            .status()
+            .await
+            .unwrap()
+            .holder
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn test_lease_observed_contention_does_not_block_dispatch() {
     let (path, _shutdown, server, _dir) = start_test_server().await;
     let local = admin_db(&server).await;
     let first = login_client(&path, "admin").await;
@@ -389,18 +431,27 @@ async fn test_lease_wait_acquire_release_race_does_not_block_dispatch() {
     for _ in 0..16 {
         let holder = granted(db1.local_lease("runtime").try_acquire().await.unwrap());
         let lease = db2.local_lease("runtime");
-        let waiting = tokio::spawn(async move { lease.wait_acquire().await });
-        // Unrelated RPC on the same waiting connection must still complete.
-        timeout(Duration::from_secs(3), db2.snapshot())
-            .await
-            .unwrap()
-            .unwrap();
-        holder.release().await.unwrap();
-        let winner = timeout(Duration::from_secs(3), waiting)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let winner = timeout(Duration::from_secs(3), async {
+            // Drive the wait loop explicitly so the unrelated RPC runs only
+            // after the contender has observed Held, not just been spawned.
+            let mut watch = lease.watch().await.unwrap();
+            assert!(matches!(
+                lease.try_acquire().await.unwrap(),
+                LeaseAcquire::Held(_)
+            ));
+            let mut changed = pin!(watch.changed());
+            tokio::select! {
+                biased;
+                result = &mut changed => panic!("change before release: {result:?}"),
+                result = db2.snapshot() => { result.unwrap(); }
+            }
+            // Also race the public wait loop against release as before.
+            let (winner, released) = tokio::join!(biased; lease.wait_acquire(), holder.release());
+            released.unwrap();
+            winner.unwrap()
+        })
+        .await
+        .expect("lease contention blocked dispatch or release notification");
         winner.release().await.unwrap();
     }
 }

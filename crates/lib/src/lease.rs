@@ -111,17 +111,19 @@ impl Lease {
         if let Some((conn, identity)) = &self.remote {
             let conn = conn.upgrade()?;
             let response = conn.lease_acquire(&self.key, identity.clone()).await?;
-            return Ok(self.acquisition(response, Some(conn.lease_loss_receiver())));
+            let loss = conn.lease_loss_receiver();
+            return Ok(self.acquisition(&instance, response, Some(loss)));
         }
         require_database(&instance, &self.key.root).await?;
         let (response, loss) = instance
             .lease_registry()
             .acquire(&self.key, LeaseOwner::Embedded);
-        Ok(self.acquisition(response, loss))
+        Ok(self.acquisition(&instance, response, loss))
     }
 
     fn acquisition(
         &self,
+        instance: &Instance,
         response: LeaseAcquireResponse,
         loss: Option<watch::Receiver<bool>>,
     ) -> LeaseAcquire {
@@ -130,6 +132,7 @@ impl Lease {
                 lease: Box::new(self.clone()),
                 grant_id,
                 loss: loss.expect("granted acquisitions have a loss receiver"),
+                instance_lifetime: instance.lease_registry().lifetime.subscribe(),
                 active: true,
                 #[cfg(all(unix, feature = "service"))]
                 cleanup: self
@@ -155,6 +158,7 @@ impl Lease {
             lease: self.clone(),
             id,
             rx,
+            instance_lifetime: instance.lease_registry().lifetime.subscribe(),
             #[cfg(all(unix, feature = "service"))]
             cleanup: None,
         };
@@ -233,6 +237,7 @@ pub struct LeaseGuard {
     lease: Box<Lease>,
     grant_id: Uuid,
     loss: watch::Receiver<bool>,
+    instance_lifetime: watch::Receiver<()>,
     active: bool,
     #[cfg(all(unix, feature = "service"))]
     cleanup: Option<Box<dyn Fn() + Send + Sync>>,
@@ -256,11 +261,13 @@ impl LeaseGuard {
             || self.loss.has_changed().is_err()
     }
 
-    /// Wait for loss. This does not renew, reconnect or reacquire the lease.
+    /// Wait for release, Instance teardown, or transport loss.
+    /// This does not renew, reconnect or reacquire the lease.
     pub async fn lost(&mut self) {
         while !self.is_lost() {
-            if self.loss.changed().await.is_err() {
-                break;
+            tokio::select! {
+                _ = self.instance_lifetime.changed() => return,
+                _ = self.loss.changed() => {}
             }
         }
     }
@@ -300,6 +307,7 @@ pub struct LeaseWatch {
     lease: Lease,
     id: Uuid,
     rx: watch::Receiver<Option<LeaseStatus>>,
+    instance_lifetime: watch::Receiver<()>,
     #[cfg(all(unix, feature = "service"))]
     cleanup: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -319,7 +327,10 @@ impl LeaseWatch {
         if self.rx.has_changed().is_err() {
             return Err(connection_lost());
         }
-        self.rx.changed().await.map_err(|_| connection_lost())?;
+        tokio::select! {
+            _ = self.instance_lifetime.changed() => return Err(connection_lost()),
+            result = self.rx.changed() => result.map_err(|_| connection_lost())?,
+        }
         if self.lease.instance.upgrade().is_none() || self.rx.has_changed().is_err() {
             return Err(connection_lost());
         }
@@ -436,11 +447,16 @@ impl State {
 /// One registry per shared Instance. All transitions and watch registration are
 /// synchronous under this lock; no CRDT data or per-tree write locks participate.
 #[derive(Default)]
-pub(crate) struct LeaseRegistry(Mutex<HashMap<LeaseKey, State>>);
+pub(crate) struct LeaseRegistry {
+    states: Mutex<HashMap<LeaseKey, State>>,
+    // Only the Instance owns this sender. Closing it wakes SDK waiters even
+    // when a surviving Database keeps their transport alive.
+    lifetime: watch::Sender<()>,
+}
 
 impl LeaseRegistry {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<LeaseKey, State>> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.states.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn status(&self, key: &LeaseKey) -> LeaseStatus {
