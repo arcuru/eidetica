@@ -489,17 +489,8 @@ impl Sync {
 
     /// Send specific entries to a peer via the background sync engine.
     ///
-    /// This method queues entries for direct transmission without duplicate filtering.
-    /// The caller is responsible for determining which entries should be sent.
-    ///
-    /// # Duplicate Prevention Architecture
-    ///
-    /// Eidetica uses **smart duplicate prevention** in the background sync engine:
-    /// - **Database sync** (`SyncWithPeer` command): Uses tip comparison for semantic filtering
-    /// - **Direct send** (this method): Trusts caller to provide appropriate entries
-    ///
-    /// For automatic duplicate prevention, use tree-based sync relationships instead
-    /// of calling this method directly.
+    /// Pending IDs are coalesced by peer and database. This does not compare
+    /// remote tips. The engine reloads entries from local storage before sending.
     ///
     /// # Arguments
     /// * `peer_id` - The peer ID to send to
@@ -625,8 +616,8 @@ impl Sync {
             for entry_id in new_ids {
                 self.queue_entry_for_sync(&peer, &entry_id, tree_id)?;
             }
-            // Queued, not acknowledged. Send failures use the retry queue; a
-            // process restart recovers with periodic Verified DAG comparison.
+            // Queued, not acknowledged. A recipient can pull to repair gaps
+            // after queue overflow, terminal failure or restart.
             *cursor = latest.clone();
         }
 
@@ -1211,8 +1202,8 @@ impl Sync {
     /// 1. Retries all entries in the retry queue (ignoring backoff timers)
     /// 2. Processes all entries in the sync queue (batched by peer)
     ///
-    /// When this method returns, all pending sync work has been attempted.
-    /// This is useful to eensuree that all pending pushes have completed.
+    /// This covers work pending when the engine processes the command. It reports
+    /// discarded work since the previous flush as well as failed attempts.
     ///
     /// # Returns
     /// `Ok(())` if all operations completed successfully, or an error
