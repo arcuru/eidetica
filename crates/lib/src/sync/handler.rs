@@ -564,10 +564,7 @@ fn allows_incoming_route_updates(context: &RequestContext) -> bool {
 impl SyncHandler for SyncHandlerImpl {
     fn prove_recipient(&self, binding: &[u8; 32]) -> Option<Vec<u8>> {
         let instance = self.instance().ok()?;
-        Some(crate::auth::crypto::sign_sync_recipient(
-            binding,
-            instance.signing_key().ok()?,
-        ))
+        crate::auth::crypto::sign_sync_recipient(binding, instance.signing_key().ok()?)
     }
 
     async fn handle_request(
