@@ -1,6 +1,7 @@
 //! Timing at fixed Store history, varying the number of commits to another
 //! Store in the same Database. Cold refers to Eidetica caches, not the OS page
-//! cache. Opening, login, fixture copies, and teardown are not timed.
+//! cache. Only capture includes client open and login. Fixture copies, daemon
+//! startup and teardown are never timed.
 
 use std::{
     hint::black_box,
@@ -28,13 +29,15 @@ const BRANCH_DEPTH: usize = 32;
 enum Write {
     Doc,
     Table,
+    Capture,
     YDoc,
     FirstStore,
     Join,
 }
 
 impl Write {
-    const CASES: [Self; 5] = [
+    const CASES: [Self; 6] = [
+        Self::Capture,
         Self::Doc,
         Self::Table,
         Self::YDoc,
@@ -46,6 +49,7 @@ impl Write {
         match self {
             Self::Doc => "cold_doc_write",
             Self::Table => "cold_table_write",
+            Self::Capture => "cold_capture",
             Self::YDoc => "cold_ydoc_write",
             Self::FirstStore => "first_store",
             Self::Join => "deep_two_parent_join",
@@ -64,6 +68,14 @@ impl Write {
                     .await
                     .unwrap()
                     .set_string("value", value)
+                    .await
+                    .unwrap();
+            }
+            Self::Capture => {
+                tx.get_store::<Table<String>>("table")
+                    .await
+                    .unwrap()
+                    .insert(value.to_owned())
                     .await
                     .unwrap();
             }
@@ -208,6 +220,7 @@ type Daemon = (
 // Each write gets a fresh owner; service mode also gets a new socket client.
 // Keep the daemon and its files alive until the last operation has finished.
 struct Fixture {
+    client_start: Instant,
     db: Database,
     instance: Instance,
     #[cfg(unix)]
@@ -220,11 +233,12 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.db");
         std::fs::copy(seed, &path).unwrap();
+        let open_start = Instant::now();
         let owner = sqlite(&path).await;
         #[cfg(unix)]
         let mut daemon = None;
-        let instance = match mode {
-            Mode::Sqlite => owner,
+        let (client_start, instance) = match mode {
+            Mode::Sqlite => (open_start, owner),
             #[cfg(unix)]
             Mode::Service => {
                 std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
@@ -233,13 +247,16 @@ impl Fixture {
                 let server = ServiceServer::bind(owner, &socket).await.unwrap();
                 let (stop, shutdown) = watch::channel(());
                 daemon = Some((stop, tokio::spawn(server.run(shutdown))));
-                Instance::connect(format!("unix://{}", socket.display()))
+                let start = Instant::now();
+                let client = Instance::connect(format!("unix://{}", socket.display()))
                     .await
-                    .unwrap()
+                    .unwrap();
+                (start, client)
             }
         };
         let db = open_database(&instance, root).await;
         Self {
+            client_start,
             db,
             instance,
             #[cfg(unix)]
@@ -315,7 +332,11 @@ fn bench_history(c: &mut Criterion) {
                             let mut total = Duration::ZERO;
                             for _ in 0..iters {
                                 let fixture = Fixture::open(mode, seed, &root).await;
-                                let start = Instant::now();
+                                let start = if matches!(write, Write::Capture) {
+                                    fixture.client_start
+                                } else {
+                                    Instant::now()
+                                };
                                 let tx = fixture.db.new_transaction().await.unwrap();
                                 write.stage(&tx, "timed").await;
                                 let id = tx.commit().await.unwrap();
