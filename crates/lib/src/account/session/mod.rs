@@ -51,7 +51,7 @@ use std::sync::Arc;
 use super::{
     Account, AccountKeyManager,
     admin::InstanceAdmin,
-    local_state::{MAPPING_VIEW_ATTEMPTS, MappingView},
+    local_state::{MAPPING_VIEW_ATTEMPTS, MappingView, MappingWatches},
     types::AccountInfo,
 };
 use crate::{
@@ -111,7 +111,7 @@ pub struct AccountSession {
     /// Public signer mappings as of the latest completed local-state read,
     /// serving the synchronous lookups. Async opens read current state first.
     mapping_view: std::sync::Arc<MappingView>,
-    mapping_watches: Option<[crate::instance::WriteCallback; 2]>,
+    mapping_watches: Option<std::sync::Arc<MappingWatches>>,
 }
 
 impl std::fmt::Debug for AccountSession {

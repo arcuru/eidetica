@@ -1112,6 +1112,24 @@ async fn dispatch_inner(
                 op,
             } = *inner;
 
+            // Cancellation exercises ownership of an existing registration,
+            // not authority to read its database. Reauthentication can remove
+            // the registering key, but cannot transfer the socket's registry.
+            if let DatabaseOp::UnsubscribeWrites { subscription_id } = op {
+                let mut subs = ctx.subscribed_lock();
+                if let Some(sub) = subs.get(&subscription_id) {
+                    if sub.tree != root_id || sub.identity != identity {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "subscription scope mismatch",
+                        )
+                        .into());
+                    }
+                    subs.remove(&subscription_id);
+                }
+                return Ok(ServiceResponse::Ok);
+            }
+
             // Submit is verification-gated, not session-gated.
             //
             // Reads are session-gated (confidentiality boundary); submits
@@ -1162,10 +1180,9 @@ async fn dispatch_inner(
                 }
             };
 
-            // Signed submits, computed State and tip observation have their own gates. Watch
-            // cancellation drops a connection-, root- and identity-bound handle
-            // without needing an active Read grant. Private cache staging and
-            // indexed reads require Read, not create-flow passthrough.
+            // Signed submits, computed State and tip observation have their own gates.
+            // Private cache staging and indexed reads require Read, not
+            // create-flow passthrough.
             if is_set_metadata {
                 gate_tree_permission(
                     instance,
@@ -1176,10 +1193,7 @@ async fn dispatch_inner(
                     true,
                 )
                 .await?;
-            } else if !is_submit
-                && !has_own_read_gate
-                && !matches!(op, DatabaseOp::UnsubscribeWrites { .. })
-            {
+            } else if !is_submit && !has_own_read_gate {
                 let require_existing = matches!(
                     &op,
                     DatabaseOp::BeginStoreStateStaging { .. }
@@ -1696,20 +1710,7 @@ async fn dispatch_database_op(
             );
             Ok(ServiceResponse::Ok)
         }
-        DatabaseOp::UnsubscribeWrites { subscription_id } => {
-            let mut subs = ctx.subscribed_lock();
-            if let Some(sub) = subs.get(&subscription_id) {
-                if sub.tree != root_id || &sub.identity != identity {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "subscription scope mismatch",
-                    )
-                    .into());
-                }
-                subs.remove(&subscription_id);
-            }
-            Ok(ServiceResponse::Ok)
-        }
+        DatabaseOp::UnsubscribeWrites { .. } => unreachable!("handled before key resolution"),
 
         DatabaseOp::CreateTicket => Ok(ServiceResponse::DatabaseTicket(
             crate::account::ticket_locator(instance, &root_id).await?,
