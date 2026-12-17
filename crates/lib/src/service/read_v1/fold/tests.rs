@@ -81,8 +81,11 @@ async fn encrypted_one_then_zero_and_corrupt_ciphertext_is_atomic() {
     let tx = db.new_transaction().await.unwrap();
     let mut secret = tx.get_store::<PasswordStore<DocStore>>("x").await.unwrap();
     secret.open(PASSWORD).unwrap();
-    let refuse = AtomicBool::new(false);
-    let admit = |_: &ID, _: crate::state::StateOperation<'_>| !refuse.load(Ordering::Relaxed);
+    let refuse = Arc::new(AtomicBool::new(false));
+    let admission_refuse = Arc::clone(&refuse);
+    let admit = move |_: &ID, _: crate::state::StateOperation<'_>| {
+        !admission_refuse.load(Ordering::Relaxed)
+    };
     let mut fold = StoreFold::<Doc>::new(
         StateReader::new(&instance, &key).with_admission(Some(&admit)),
         db.root_id().clone(),
