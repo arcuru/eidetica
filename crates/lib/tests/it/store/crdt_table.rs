@@ -287,13 +287,21 @@ async fn test_crdt_table_clones_do_not_lose_concurrent_updates() {
 #[serde(transparent)]
 struct Checked(#[serde(serialize_with = "serialize_checked")] u64);
 
+thread_local! {
+    // DAG-CBOR masks nested serializer messages. Record the rejected value to
+    // distinguish a staged-encoding failure from an overlay-encoding failure.
+    static REJECTED_ENCODING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 fn serialize_checked<S: serde::Serializer>(
     value: &u64,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
     match value {
-        7 => Err(serde::ser::Error::custom("refuse staged encoding")),
-        18 => Err(serde::ser::Error::custom("refuse preview encoding")),
+        7 | 18 => {
+            REJECTED_ENCODING.set(Some(*value));
+            Err(serde::ser::Error::custom("refuse encoding"))
+        }
         _ => serializer.serialize_u64(*value),
     }
 }
@@ -341,11 +349,18 @@ async fn test_crdt_table_failed_apply_preserves_staged_rows() {
         (9, "refuse overlay merge"),
         (3, "refuse staged merge"),
         (4, "refuse preview merge"),
-        (5, "refuse staged encoding"),
-        (6, "refuse preview encoding"),
     ] {
         let err = table.apply("a", Checked(value)).await.unwrap_err();
-        assert!(err.to_string().contains(reason), "{err}");
+        assert!(
+            err.is_crdt_merge_error() && err.to_string().contains(reason),
+            "{err}"
+        );
+        assert_eq!(table.scan_values().await.unwrap(), expected);
+    }
+    for (value, rejected) in [(5, 7), (6, 18)] {
+        let err = table.apply("a", Checked(value)).await.unwrap_err();
+        assert!(err.is_crdt_serialization_error(), "{err}");
+        assert_eq!(REJECTED_ENCODING.take(), Some(rejected));
         assert_eq!(table.scan_values().await.unwrap(), expected);
     }
     tx.commit().await.unwrap();
