@@ -47,13 +47,7 @@ impl ReadServer {
         instance.require_local_engine()?;
         Ok(Self {
             socket: BoundSocket::bind(path.into()).await?,
-            service: ReadService {
-                instance,
-                producer: *uuid::Uuid::new_v4().as_bytes(),
-                reads: Arc::new(Semaphore::new(ACTIVE_READS)),
-                admission: None,
-                submissions: false,
-            },
+            service: ReadService::new(instance, *uuid::Uuid::new_v4().as_bytes(), false),
         })
     }
 
@@ -94,11 +88,7 @@ impl ReadServer {
                 )
                 .rpc()
             }))
-            .add_service(
-                reads_server::ReadsServer::new(self.service)
-                    .max_decoding_message_size(MESSAGE_BYTES)
-                    .max_encoding_message_size(MESSAGE_BYTES),
-            )
+            .add_service(self.service.rpc())
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown.changed().await;
             })
@@ -112,12 +102,30 @@ fn checked_request_body(body: Body) -> Body {
 
 type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
 
-struct ReadService {
+pub(super) struct ReadService {
     instance: Instance,
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
     submissions: bool,
+}
+
+impl ReadService {
+    pub(super) fn new(instance: Instance, producer: [u8; 16], submissions: bool) -> Self {
+        Self {
+            instance,
+            producer,
+            reads: Arc::new(Semaphore::new(ACTIVE_READS)),
+            admission: None,
+            submissions,
+        }
+    }
+
+    pub(super) fn rpc(self) -> reads_server::ReadsServer<Self> {
+        reads_server::ReadsServer::new(self)
+            .max_decoding_message_size(MESSAGE_BYTES)
+            .max_encoding_message_size(MESSAGE_BYTES)
+    }
 }
 
 #[tonic::async_trait]
@@ -131,9 +139,13 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
-            chunk_bytes: CHUNK_BYTES as u32,
             submit_entry_bytes: if self.submissions {
-                OBJECT_BYTES as u32
+                SUBMIT_ENTRY_BYTES as u32
+            } else {
+                0
+            },
+            submit_chunk_bytes: if self.submissions {
+                SUBMIT_CHUNK_BYTES as u32
             } else {
                 0
             },

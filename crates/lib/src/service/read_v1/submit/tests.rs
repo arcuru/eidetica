@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use futures_util::StreamExt;
+use prost::Message;
 use tokio::{
     io::copy_bidirectional,
     net::{UnixListener, UnixStream},
@@ -14,7 +15,7 @@ use crate::{
     backend::{VerificationStatus, database::InMemory},
     crdt::Doc,
     instance::WriteSource,
-    service::read_v1::ReadClient,
+    service::read_v1::{ReadClient, server::ReadService},
     store::DocStore,
 };
 
@@ -47,7 +48,7 @@ async fn fixture() -> (Instance, Database, PrivateKey, Entry) {
     (instance, db, key, entry)
 }
 
-struct Capability;
+struct Capability(Capabilities);
 
 #[tonic::async_trait]
 impl reads_server::Reads for Capability {
@@ -57,12 +58,7 @@ impl reads_server::Reads for Capability {
         &self,
         _: Request<CapabilityRequest>,
     ) -> Result<Response<Capabilities>, Status> {
-        Ok(Response::new(Capabilities {
-            revision: REVISION,
-            producer: PRODUCER.to_vec(),
-            chunk_bytes: CHUNK_BYTES as u32,
-            submit_entry_bytes: OBJECT_BYTES as u32,
-        }))
+        Ok(Response::new(self.0.clone()))
     }
 
     async fn read(
@@ -106,6 +102,106 @@ impl Writes for Fault {
     }
 }
 
+#[test]
+fn test_v1_submit_capability_tags() {
+    let entry = Capabilities {
+        submit_entry_bytes: 1,
+        ..Default::default()
+    };
+    let chunk = Capabilities {
+        submit_chunk_bytes: 1,
+        ..Default::default()
+    };
+    assert_eq!(entry.encode_to_vec(), [0x98, 0x01, 0x01]); // 19, varint
+    assert_eq!(chunk.encode_to_vec(), [0xa0, 0x01, 0x01]); // 20, varint
+}
+
+#[tokio::test]
+async fn test_v1_submit_requires_both_current_capabilities_before_writes() {
+    let (instance, db, key, entry) = fixture().await;
+    let no_limits = Capabilities {
+        revision: REVISION,
+        producer: PRODUCER.to_vec(),
+        ..Default::default()
+    };
+    let disabled = reads_server::Reads::get_capabilities(
+        &ReadService::new(instance.clone(), PRODUCER, false),
+        Request::new(CapabilityRequest {}),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(disabled, no_limits);
+
+    #[derive(Message)]
+    struct RetiredLimits {
+        #[prost(uint32, tag = "7")]
+        entry: u32,
+        #[prost(uint32, tag = "8")]
+        chunk: u32,
+    }
+    let mut retired = no_limits.encode_to_vec();
+    retired.extend(
+        RetiredLimits {
+            entry: SUBMIT_ENTRY_BYTES as u32,
+            chunk: SUBMIT_CHUNK_BYTES as u32,
+        }
+        .encode_to_vec(),
+    );
+    // Run the old peer's wire bytes through the same generated decoder used by
+    // the client before serving the resulting capability via the fixture.
+    let retired = Capabilities::decode(retired.as_slice()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    for (peer, capabilities) in [
+        ("absent", no_limits.clone()),
+        (
+            "entry-only",
+            Capabilities {
+                submit_entry_bytes: SUBMIT_ENTRY_BYTES as u32,
+                ..no_limits.clone()
+            },
+        ),
+        (
+            "chunk-only",
+            Capabilities {
+                submit_chunk_bytes: SUBMIT_CHUNK_BYTES as u32,
+                ..no_limits
+            },
+        ),
+        ("retired", retired),
+    ] {
+        let socket = dir.path().join(format!("{peer}.sock"));
+        let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (stop, shutdown) = oneshot::channel::<()>();
+        let task = tokio::spawn(
+            Server::builder()
+                .add_service(reads_server::ReadsServer::new(Capability(capabilities)))
+                .add_service(writes_server::WritesServer::new(Fault {
+                    service: SubmitService::new(instance.clone(), PRODUCER),
+                    attempts: attempts.clone(),
+                }))
+                .serve_with_incoming_shutdown(listener, async {
+                    let _ = shutdown.await;
+                }),
+        );
+        let result = timeout(TEST_TIMEOUT, async {
+            let client = ReadClient::connect(&socket).await.unwrap();
+            client.submit_signed_entry(&key, db.root_id(), &entry).await
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(CommitError::Unsupported)),
+            "{peer}: {result:?}"
+        );
+        assert_eq!(attempts.load(Relaxed), 0, "{peer} attempted Writes");
+        drop(stop);
+        timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn test_v1_submit_lost_ack_is_uncertain_and_not_replayed() {
     let (instance, db, key, entry) = fixture().await;
@@ -116,7 +212,7 @@ async fn test_v1_submit_lost_ack_is_uncertain_and_not_replayed() {
     let (stop, shutdown) = oneshot::channel::<()>();
     let task = tokio::spawn(
         Server::builder()
-            .add_service(reads_server::ReadsServer::new(Capability))
+            .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
             .add_service(writes_server::WritesServer::new(Fault {
                 service: SubmitService::new(instance.clone(), PRODUCER),
                 attempts: attempts.clone(),
@@ -159,7 +255,7 @@ async fn test_v1_submit_admission_timeout_detaches_without_releasing_slot() {
     let (stop, shutdown) = oneshot::channel::<()>();
     let task = tokio::spawn(
         Server::builder()
-            .add_service(reads_server::ReadsServer::new(Capability))
+            .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
             .add_service(service.rpc())
             .serve_with_incoming_shutdown(listener, async {
                 let _ = shutdown.await;
@@ -269,7 +365,7 @@ async fn test_v1_submit_bounds_input_refuses_saturation_and_releases_cancelled_s
         let (stop, shutdown) = oneshot::channel::<()>();
         let task = tokio::spawn(
             Server::builder()
-                .add_service(reads_server::ReadsServer::new(Capability))
+                .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
                 .add_service(service.rpc())
                 .serve_with_incoming_shutdown(listener, async {
                     let _ = shutdown.await;
@@ -315,7 +411,7 @@ async fn test_v1_submit_bounds_input_refuses_saturation_and_releases_cancelled_s
             ),
             (
                 SubmitHeader {
-                    entry_bytes: OBJECT_BYTES as u32 + 1,
+                    entry_bytes: SUBMIT_ENTRY_BYTES as u32 + 1,
                     ..query.clone()
                 },
                 SubmitOutcome::SubmitLimit,
@@ -330,7 +426,7 @@ async fn test_v1_submit_bounds_input_refuses_saturation_and_releases_cancelled_s
             (bytes[..1].to_vec(), SubmitOutcome::InvalidEntry),
             (vec![0; bytes.len()], SubmitOutcome::InvalidEntry),
             (vec![0; bytes.len() + 1], SubmitOutcome::SubmitLimit),
-            (vec![0; CHUNK_BYTES + 1], SubmitOutcome::SubmitLimit),
+            (vec![0; SUBMIT_CHUNK_BYTES + 1], SubmitOutcome::SubmitLimit),
             (bytes.clone(), SubmitOutcome::SubmitDenied),
         ] {
             let (send, mut body) = start(&mut rpc, query.clone()).await;
@@ -415,6 +511,15 @@ async fn test_v1_submit_bounds_input_refuses_saturation_and_releases_cancelled_s
             client.submit_signed_entry(&key, db.root_id(), &entry).await,
             Err(CommitError::Refused)
         ));
+        let captured = timeout(
+            TEST_TIMEOUT,
+            client.capture(&DatabaseKey::new(key.clone()), db.root_id()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(captured.at.snapshot(), &before);
+        assert_eq!(permits.available_permits(), 0);
         relay.abort();
         assert!(relay.await.unwrap_err().is_cancelled());
         let all = timeout(TEST_TIMEOUT, permits.acquire_many(ACTIVE_SUBMITS as u32))

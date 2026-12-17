@@ -6,7 +6,7 @@ As with the legacy service's signer challenge, authentication for submission pro
 
 ## Request
 
-1. Check `GetCapabilities` for revision 1 and `submit_entry_bytes`; zero (including an absent field) means submission is unavailable. Use the smaller of the local limits and the advertised `chunk_bytes` and `submit_entry_bytes`.
+1. Check `GetCapabilities` for revision 1 and both upload limits: `submit_entry_bytes` and `submit_chunk_bytes`. If either is zero (including an absent field), submission is unavailable. Clamp each advertised limit to the corresponding local limit.
 2. Send a `SubmitHeader` with the revision, canonical database and Entry CID strings, canonical Entry byte length, and prefixed transport public key (`ed25519:` or `ml-dsa-44:` with standard padded base64). Leave `require` empty; this revision supports no required extensions. The body is exactly one signed Entry in its existing DAG-CBOR encoding, not CAR and not a Protobuf Entry.
 3. Unless the daemon terminates early, receive one `Challenge`. Validate its 16-byte producer against the capability reply and its 32-byte nonce. Sign the following bytes, using `u32` (big-endian) and `field(x)` (a `u32` byte length followed by `x`):
    - Literal `eidetica.service.v1/Writes/Submit` followed by one NUL byte, then `u32(revision)`, `u32(entry_bytes)`.

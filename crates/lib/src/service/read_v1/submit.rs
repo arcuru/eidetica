@@ -172,7 +172,7 @@ fn parse(header: &SubmitHeader) -> Result<(ID, ID, PublicKey), SubmitOutcome> {
     }
     match header.entry_bytes as usize {
         0 => return Err(SubmitOutcome::InvalidEntry),
-        n if n > OBJECT_BYTES => return Err(SubmitOutcome::SubmitLimit),
+        n if n > SUBMIT_ENTRY_BYTES => return Err(SubmitOutcome::SubmitLimit),
         _ => {}
     }
     let database = wire::id(&header.database).map_err(|_| SubmitOutcome::InvalidEntry)?;
@@ -233,7 +233,7 @@ async fn receive_entry(
             Some(Input::Finish(_)) => break,
             _ => return Ok(Err(SubmitOutcome::InvalidEntry)),
         };
-        if chunk.len() > CHUNK_BYTES || chunk.len() > length - bytes.len() {
+        if chunk.len() > SUBMIT_CHUNK_BYTES || chunk.len() > length - bytes.len() {
             return Ok(Err(SubmitOutcome::SubmitLimit));
         }
         if chunk.is_empty() {

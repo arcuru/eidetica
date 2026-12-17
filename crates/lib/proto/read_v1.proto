@@ -22,9 +22,10 @@ message CapabilityRequest {}
 message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
-  reserved 3 to 6;
-  uint32 chunk_bytes = 8;
-  uint32 submit_entry_bytes = 7; // Zero means signed submission is unavailable.
+  reserved 3 to 6, 7, 8, 12;
+  // Both limits must be nonzero for signed submission to be available.
+  uint32 submit_entry_bytes = 19;
+  uint32 submit_chunk_bytes = 20;
 }
 
 message SubmitInput {

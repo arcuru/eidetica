@@ -34,8 +34,8 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     writes: wire::writes_client::WritesClient<framing::CheckedChannel>,
-    chunk: usize,
-    max_entry: usize,
+    submit_chunk_bytes: usize,
+    submit_entry_bytes: usize,
     producer: [u8; 16],
 }
 
@@ -86,8 +86,10 @@ impl ReadClient {
             rpc,
             producer,
             writes,
-            chunk: wire::CHUNK_BYTES.min(capabilities.chunk_bytes as usize),
-            max_entry: wire::OBJECT_BYTES.min(capabilities.submit_entry_bytes as usize),
+            submit_chunk_bytes: wire::SUBMIT_CHUNK_BYTES
+                .min(capabilities.submit_chunk_bytes as usize),
+            submit_entry_bytes: wire::SUBMIT_ENTRY_BYTES
+                .min(capabilities.submit_entry_bytes as usize),
         })
     }
 
@@ -102,8 +104,8 @@ impl ReadClient {
         super::submit::send(
             self.writes.clone(),
             self.producer,
-            self.chunk,
-            self.max_entry,
+            self.submit_chunk_bytes,
+            self.submit_entry_bytes,
             key,
             database,
             entry,
