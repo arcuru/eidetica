@@ -612,3 +612,14 @@ This is a **fully trusted local-client** v1. Filesystem access to the socket gra
 - **PAKE for network transport**: `TrustedLogin` is safe only because the socket is filesystem-gated. A network transport must replace it with a password-authenticated key exchange.
 - **Sync delegation**: as above.
 - **Derived-key caching**: cache the Argon2id-derived encryption key in an OS secret store with a TTL, evolving the daemon into an ssh-agent-like key agent to eliminate repeated password prompts for CLI tools.
+
+## Local blob operations
+
+`GetBlob`, `PutBlob`, `GetBlobRange` and `GcBlobs` require an authenticated session and operate on daemon-local storage only.
+They carry neither a Database root nor an acting identity; naming a CID permits reading it, but never enumerating stored CIDs.
+Puts re-verify the CID and the 64 MiB byte limit.
+Window reads use the persisted Bao outboard; GC shares the local publication/read lock and returns only aggregate counts.
+Backend retention records are internal substrate; no application pin/unpin operation is exposed.
+Responses that exceed the existing service-frame budget return `BlobResponseTooLarge` before framing, so a client can continue with smaller ranges on the same connection.
+The frame cap remains 64 MiB and is independent of the blob byte cap.
+See [Blob Storage](../user_guide/concepts/blobs.md).
