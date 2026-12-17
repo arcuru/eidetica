@@ -6,7 +6,7 @@
 }:
 with lib; let
   cfg = config.services.eidetica;
-  dashboard = import ./dashboard-service.nix lib cfg;
+  dashboard = import ./dashboard-service.nix lib cfg socket;
   socket = cfg.environment.EIDETICA_SOCKET or "${cfg.dataDir}/service.sock";
 in {
   options.services.eidetica = {
@@ -166,6 +166,7 @@ in {
       }
       dashboard.loopbackAssertion
       dashboard.distinctPortsAssertion
+      dashboard.socketAssertion
       {
         assertion = !(cfg.backend == "inmemory" && cfg.cacheBackend == "sqlite");
         message = "services.eidetica.cacheBackend = \"sqlite\" requires a persistent backend";
@@ -217,6 +218,7 @@ in {
     systemd.services.eidetica = {
       description = "Eidetica Decentralized Database Server";
       after = ["network.target"];
+      wants = optional cfg.dashboard "eidetica-dashboard.service";
       wantedBy = ["multi-user.target"];
 
       environment =
