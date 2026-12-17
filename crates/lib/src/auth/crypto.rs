@@ -542,16 +542,19 @@ pub fn verify_challenge_response(
 // challenge bytes returned by an ordinary (including older) peer handshake.
 const SYNC_RECIPIENT_CONTEXT: &[u8] = b"eidetica sync recipient v1";
 
-pub(crate) fn sign_sync_recipient(binding: &[u8; 32], key: &PrivateKey) -> Vec<u8> {
+pub(crate) fn sign_sync_recipient(binding: &[u8; 32], key: &PrivateKey) -> Option<Vec<u8>> {
     match key {
-        PrivateKey::Ed25519(key) => key
-            .sign_prehashed(
+        // The v1 channel proof is specifically Ed25519ph, not an ordinary signature.
+        PrivateKey::MlDsa44(_) => None,
+        PrivateKey::Ed25519(key) => Some(
+            key.sign_prehashed(
                 Sha512::new_with_prefix(binding),
                 Some(SYNC_RECIPIENT_CONTEXT),
             )
             .expect("fixed context is within the Ed25519ph length bound")
             .to_bytes()
             .to_vec(),
+        ),
     }
 }
 
@@ -561,6 +564,7 @@ pub(crate) fn verify_sync_recipient(
     expected: &PublicKey,
 ) -> Result<(), AuthError> {
     match expected {
+        PublicKey::MlDsa44(_) => Err(AuthError::InvalidSignature),
         PublicKey::Ed25519(key) => {
             let signature =
                 Signature::from_slice(response).map_err(|_| AuthError::InvalidSignature)?;
@@ -583,7 +587,10 @@ mod tests {
     fn recipient_proof_binds_channel_key_and_signature_mode() {
         let (device, key) = generate_keypair();
         let binding = [7; 32];
-        let proof = sign_sync_recipient(&binding, &device);
+        let proof = sign_sync_recipient(&binding, &device).unwrap();
+        let other = PrivateKey::generate_with_algorithm(SigningAlgorithm::MlDsa44).unwrap();
+        assert!(sign_sync_recipient(&binding, &other).is_none());
+        assert!(verify_sync_recipient(&binding, &proof, &other.public_key()).is_err());
         verify_sync_recipient(&binding, &proof, &key).unwrap();
         assert!(verify_sync_recipient(&[8; 32], &proof, &key).is_err());
         assert!(verify_sync_recipient(&binding, &proof, &PublicKey::random()).is_err());
