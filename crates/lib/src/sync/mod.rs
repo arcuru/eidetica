@@ -91,7 +91,10 @@ use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinHandle,
+};
 
 use crate::{
     Database, Instance, Result, Snapshot, WeakInstance,
@@ -286,11 +289,10 @@ pub struct SyncStatus {
 /// // Get all server addresses
 /// let addresses = sync.get_all_server_addresses().await?;
 /// ```
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Sync {
-    /// Communication channel to the background sync engine.
-    /// Initialized when the first transport is enabled via `enable_*_transport()` or `add_transport()`.
-    background_tx: OnceLock<mpsc::Sender<SyncCommand>>,
+    /// Command channel and join handle for the background sync engine, shared by all clones.
+    background_tx: Arc<OnceLock<BackgroundTask>>,
     /// The instance for read operations and tree management
     instance: WeakInstance,
     /// The tree containing synchronization settings
@@ -307,21 +309,15 @@ pub struct Sync {
     write_cursors: Arc<tokio::sync::Mutex<HashMap<(PeerId, ID), Snapshot>>>,
 }
 
-impl Clone for Sync {
-    fn clone(&self) -> Self {
-        let background_tx = OnceLock::new();
-        if let Some(tx) = self.background_tx.get() {
-            let _ = background_tx.set(tx.clone());
-        }
-        Self {
-            background_tx,
-            instance: self.instance.clone(),
-            sync_tree: self.sync_tree.clone(),
-            queue: Arc::clone(&self.queue),
-            reconciliation: Arc::clone(&self.reconciliation),
-            peer_state: Arc::clone(&self.peer_state),
-            write_cursors: Arc::clone(&self.write_cursors),
-        }
+#[derive(Debug)]
+struct BackgroundTask {
+    sender: mpsc::Sender<SyncCommand>,
+    join: Mutex<Option<JoinHandle<Result<()>>>>,
+}
+
+impl BackgroundTask {
+    async fn send(&self, command: SyncCommand) -> Result<(), mpsc::error::SendError<SyncCommand>> {
+        self.sender.send(command).await
     }
 }
 
@@ -344,7 +340,7 @@ impl Sync {
         let sync_tree = Database::create(&instance, signing_key, sync_settings).await?;
 
         let sync = Self {
-            background_tx: OnceLock::new(),
+            background_tx: Arc::new(OnceLock::new()),
             instance: instance.downgrade(),
             sync_tree,
             queue: Arc::new(SyncQueue::new()),
@@ -375,7 +371,7 @@ impl Sync {
             .with_key(device_key);
 
         let sync = Self {
-            background_tx: OnceLock::new(),
+            background_tx: Arc::new(OnceLock::new()),
             instance: instance.downgrade(),
             sync_tree,
             queue: Arc::new(SyncQueue::new()),
