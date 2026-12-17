@@ -148,7 +148,7 @@ impl writes_server::Writes for SubmitService {
                 })?;
             if verified {
                 yield frame(Output::End(SubmitEnd {
-                    outcome: SubmitOutcome::Verified.into(),
+                    outcome: SubmitOutcome::SubmitVerified.into(),
                     receipt: Some(receipt(producer, header)),
                 }));
             } else {
@@ -362,7 +362,7 @@ pub(super) async fn send(
     }
     if let Some(ack) = end.receipt {
         if proof_released
-            && end.outcome == i32::from(SubmitOutcome::Verified)
+            && end.outcome == i32::from(SubmitOutcome::SubmitVerified)
             && ack == receipt(producer, header)
         {
             return Ok(id);

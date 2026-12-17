@@ -53,7 +53,7 @@ message SubmitFrame {
 }
 message SubmitEnd {
   SubmitOutcome outcome = 1;
-  SubmitReceipt receipt = 2; // Present only for VERIFIED.
+  SubmitReceipt receipt = 2; // Present only for SUBMIT_VERIFIED.
 }
 message SubmitReceipt {
   bytes producer = 1;
@@ -62,7 +62,7 @@ message SubmitReceipt {
 }
 enum SubmitOutcome {
   SUBMIT_OUTCOME_UNSPECIFIED = 0;
-  VERIFIED = 1;
+  SUBMIT_VERIFIED = 1;
   SUBMIT_REFUSED = 2;
   SUBMIT_UNSUPPORTED = 3;
   SUBMIT_DENIED = 4;

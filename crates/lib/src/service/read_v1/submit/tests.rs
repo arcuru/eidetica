@@ -89,7 +89,7 @@ impl Writes for Fault {
         Ok(Response::new(Box::pin(async_stream::try_stream! {
             while let Some(frame) = body.next().await {
                 let frame = frame?;
-                let verified = matches!(&frame.frame, Some(Output::End(end)) if end.outcome == i32::from(SubmitOutcome::Verified));
+                let verified = matches!(&frame.frame, Some(Output::End(end)) if end.outcome == i32::from(SubmitOutcome::SubmitVerified));
                 yield frame;
                 if verified {
                     // Commit and its matching receipt are real, but the RPC

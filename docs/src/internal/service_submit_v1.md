@@ -15,7 +15,7 @@ As with the legacy service's signer challenge, authentication for submission pro
 
 ## Outcomes
 
-Only a `VERIFIED` terminal with the expected producer, database and Entry CID followed by clean gRPC `OK` trailers acknowledges a commit. The daemon stores the complete candidate as `Unverified`, runs its existing admission pass, then checks the status of that exact Entry. An unrelated Verified Entry is not a success.
+Only a `SUBMIT_VERIFIED` terminal with the expected producer, database and Entry CID followed by clean gRPC `OK` trailers acknowledges a commit. The daemon stores the complete candidate as `Unverified`, runs its existing admission pass, then checks the status of that exact Entry. An unrelated Verified Entry is not a success.
 
 A typed refusal, unsupported revision, denial, invalid upload or limit ends the call before admission. `NOT_VERIFIED` means the exact Entry did not reach Verified at the check, and may still be stored. Loss, timeout, invalid response or missing trailers once the SDK has released the proof can mean the daemon already committed; the SDK reports `CommitError::Uncertain` with the Entry ID. Dropping the call during admission gives the caller no verdict either. Resolve the exact ID's admission in the intended database before retrying. Raw byte presence is not confirmation. None of these outcomes triggers automatic replay.
 
