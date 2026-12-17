@@ -809,6 +809,14 @@ impl Transaction {
         let positions = history.positions(&parents)?;
         let registration = Registrations::new(&history)
             .staged(&positions, builder.data(INDEX).ok().map(Vec::as_slice))?;
+        // Structured config writers stage public patches. Unlocking a wrapper
+        // does not protect a patch already in the frozen Entry.
+        if registration.type_id == PASSWORD_TYPE && !config_writers.is_empty() {
+            return Err(unresolved(
+                store,
+                "wrapped configuration must be changed through PasswordStore",
+            ));
+        }
         let (type_id, configs) = self.interpret(store, &registration)?;
         if config_writers.iter().any(|writer| *writer != type_id) {
             return Err(unresolved(
