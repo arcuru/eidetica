@@ -1034,16 +1034,13 @@ async fn dispatch_inner(
             };
             if !removed.is_empty() || instance.sync().is_some() {
                 let account_id = local_login_account_id(instance, state, &login_id).await?;
-                // Recheck each committed removal under the blob lock. A
-                // concurrent retrack keeps its new set, and reconciliation
-                // handles an interruption between the exchange and release.
-                if !removed.is_empty() {
-                    let owner = BlobOwner::new(&login_id, &account_id)?;
-                    for database in removed {
-                        instance.release_if_unregistered(&owner, &database).await?;
-                    }
-                }
-                crate::account::local_state::refresh_sync(instance, &login_id, &account_id).await?;
+                crate::account::local_state::finish_exchange(
+                    instance,
+                    &login_id,
+                    &account_id,
+                    &removed,
+                )
+                .await?;
             }
             Ok(ServiceResponse::LocalAccountStateExchanged(true))
         }
