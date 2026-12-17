@@ -250,9 +250,11 @@ async fn local_host(State(state): State<Web>, request: Request, next: Next) -> R
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    // `no-referrer` makes browsers send Origin: null on form navigation.
+    // Keep the origin for local POSTs without sending referrers off-site.
     response
         .headers_mut()
-        .insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+        .insert(header::REFERRER_POLICY, "same-origin".parse().unwrap());
     response
 }
 
