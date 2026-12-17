@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::Result;
-use crate::backend::errors::BackendError;
+use crate::backend::{DEFAULT_MAX_BLOB_BYTES, errors::BackendError};
 use crate::entry::ID;
 
 /// Map an I/O failure to a backend error, preserving the source.
@@ -71,19 +71,20 @@ pub async fn write_atomic(dir: &Path, file_id: Uuid, data: &[u8]) -> Result<()> 
     Ok(())
 }
 
-/// Read a blob's whole bytes from disk, or `None` if the file is absent.
-pub async fn read_whole(dir: &Path, file_id: Uuid) -> Result<Option<Vec<u8>>> {
-    match tokio::fs::read(blob_path(dir, file_id)).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io_err(e)),
+fn check_size_limit(size: u64) -> Result<()> {
+    if size > DEFAULT_MAX_BLOB_BYTES as u64 {
+        return Err(BackendError::BlobTooLarge {
+            size: usize::try_from(size).unwrap_or(usize::MAX),
+            max: DEFAULT_MAX_BLOB_BYTES,
+        }
+        .into());
     }
+    Ok(())
 }
 
-/// Read a byte range of an on-disk blob via `pread` (seek + read), reading only
-/// the requested window — never the whole file. `range` is clamped to the file
-/// length: an over-long `end` yields the available tail and an empty/past-end
-/// range yields empty bytes. Returns `None` if the file is absent.
+/// Read only the requested window of an on-disk blob. Clamp to the declared
+/// length after checking it against the open file. An empty or past-end range
+/// yields empty bytes. Returns `None` if the file is absent.
 pub async fn read_range(
     dir: &Path,
     file_id: Uuid,
@@ -91,28 +92,42 @@ pub async fn read_range(
     size: u64,
     range: std::ops::Range<u64>,
 ) -> Result<Option<Vec<u8>>> {
+    check_size_limit(size)?;
     let mut file = match tokio::fs::File::open(blob_path(dir, file_id)).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_err(e)),
     };
 
-    let len = file.metadata().await.map_err(io_err)?.len();
-    super::storage::verify_blob_size(cid, size, len)?;
-    let start = range.start.min(len);
-    let end = range.end.clamp(start, len);
-    let n = (end - start) as usize;
-    if n == 0 {
-        return Ok(Some(Vec::new()));
-    }
+    check_file_size(&file, cid, size).await?;
+    read_window(&mut file, cid, size, range).await.map(Some)
+}
 
-    file.seek(std::io::SeekFrom::Start(start))
-        .await
-        .map_err(io_err)?;
-    let mut buf = vec![0u8; n];
-    // `n` is bounded by the file length, so the window is fully readable.
-    file.read_exact(&mut buf).await.map_err(io_err)?;
-    Ok(Some(buf))
+async fn check_file_size(file: &tokio::fs::File, cid: &ID, size: u64) -> Result<()> {
+    let actual = file.metadata().await.map_err(io_err)?.len();
+    check_size_limit(actual)?;
+    super::storage::verify_blob_size(cid, size, actual)
+}
+
+async fn read_window(
+    file: &mut tokio::fs::File,
+    cid: &ID,
+    size: u64,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<u8>> {
+    let start = range.start.min(size);
+    let end = range.end.clamp(start, size);
+    let mut buf = vec![0u8; (end - start) as usize];
+    if !buf.is_empty() {
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(io_err)?;
+        file.read_exact(&mut buf).await.map_err(io_err)?;
+    }
+    // Recheck the same open file, even for empty windows. A fixed-length read
+    // cannot on its own distinguish an unchanged file from one that grew.
+    check_file_size(file, cid, size).await?;
+    Ok(buf)
 }
 
 /// Delete a blob's on-disk file. Absent is success (the goal state is reached).
@@ -121,5 +136,37 @@ pub async fn delete(dir: &Path, file_id: Uuid) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_err(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disk_blob_read_rejects_growth_after_length_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        let bytes = b"blob";
+        tokio::fs::write(&path, bytes).await.unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let len = file.metadata().await.unwrap().len();
+        // Enlarge the same inode after the reader has sampled its length.
+        let writer = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .await
+            .unwrap();
+        writer.set_len(len + 1).await.unwrap();
+        let cid = ID::from_bytes(bytes);
+        for range in [0..len, len..len] {
+            let result = read_window(&mut file, &cid, len, range).await;
+            assert!(
+                matches!(result, Err(crate::Error::Backend(e)) if matches!(*e,
+                    BackendError::BlobSizeMismatch { declared, actual, .. }
+                        if declared == len && actual == len + 1
+                ))
+            );
+        }
     }
 }
