@@ -350,6 +350,38 @@ async fn test_instance_connect_convenience() {
 }
 
 #[tokio::test]
+async fn test_connect_or_create_only_connects_to_running_daemon() {
+    let absent_dir = tempfile::tempdir().unwrap();
+    let absent_socket = absent_dir.path().join("absent.sock");
+    let result = Instance::connect_or_create(
+        format!("unix://{}", absent_socket.display()),
+        NewAccount::passwordless("unused"),
+    )
+    .await;
+    assert!(matches!(result, Err(eidetica::Error::Io(ref e))
+        if e.kind() == std::io::ErrorKind::NotFound));
+    assert!(!absent_socket.exists());
+
+    let (socket_path, _tx, server, _dir) = start_test_server().await;
+    let (client, session) = Instance::connect_or_create(
+        format!("unix://{}", socket_path.display()),
+        NewAccount::passwordless("unused"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.id(), server.id());
+    assert!(session.is_none());
+    assert_eq!(
+        crate::helpers::list_accounts(&server).await.unwrap(),
+        ["admin"]
+    );
+    assert_eq!(
+        client.login_account("admin", "").await.unwrap().username(),
+        "admin"
+    );
+}
+
+#[tokio::test]
 async fn test_instance_identity_round_trip() {
     let (socket_path, _tx, server, _dir) = start_test_server().await;
     let client = Instance::connect(format!("unix://{}", socket_path.display()))
@@ -2656,6 +2688,16 @@ async fn test_open_database_with_non_login_per_database_key() {
         "the user tracks the database under its per-database key"
     );
 
+    let denied = eidetica::Database::open(&instance, &root_id)
+        .await
+        .expect_err("plain open must not select the account's per-database key");
+    assert!(
+        matches!(&denied, eidetica::Error::Io(e) if e.to_string().starts_with("[auth::PermissionDenied]")),
+        "expected session identity denial, got {denied:?}"
+    );
+    assert!(!instance.has_entry(&root_id).await);
+    assert!(!instance.has_database(&root_id).await);
+
     let database = user
         .open_database_with_key(&root_id, &per_db_key)
         .await
@@ -2684,6 +2726,35 @@ async fn test_open_database_with_non_login_per_database_key() {
             .expect("tip hydration must use the per-database key"),
         expected
     );
+    assert_eq!(database.get_entry(&root_id).await.unwrap().id(), root_id);
+    assert!(!database.snapshot().await.unwrap().is_empty());
+
+    // Replacing the transaction key does not replace the bound read identity.
+    let database = database.with_key(user.get_signing_key(&login_key).unwrap());
+    assert_eq!(database.get_entry(&root_id).await.unwrap().id(), root_id);
+}
+
+#[tokio::test]
+async fn test_instance_boolean_lookups_hide_service_connection_failure() {
+    let (socket_path, _tx, server, _dir) = start_test_server().await;
+    let (instance, root_id, _identity) = setup_db(&server, &socket_path, "alice").await;
+    let database = eidetica::Database::open(&instance, &root_id).await.unwrap();
+
+    assert!(instance.has_entry(&root_id).await);
+    assert!(instance.has_database(&root_id).await);
+
+    remote_conn(&instance).retire();
+
+    assert!(!instance.has_entry(&root_id).await);
+    assert!(!instance.has_database(&root_id).await);
+    let entry_error = database.get_entry(&root_id).await.unwrap_err();
+    let snapshot_error = database.snapshot().await.unwrap_err();
+    for error in [entry_error, snapshot_error] {
+        assert!(
+            matches!(&error, eidetica::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionAborted),
+            "expected retired connection error, got {error:?}"
+        );
+    }
 }
 
 /// Negative control for the test above: a key the user does not hold cannot be

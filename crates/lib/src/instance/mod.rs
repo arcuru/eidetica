@@ -420,9 +420,11 @@ impl Instance {
     /// On the bootstrap arm: initialises the backend at the URL with the
     /// supplied [`NewAccount`] as the first admin and returns
     /// `(Instance, Some(AccountSession))`. Only embedded backends
-    /// (sqlite/postgres/memory) ever take the bootstrap arm — `unix://` URLs
-    /// degrade to `connect` (the daemon owns its own initialisation), so the
-    /// returned `Option<AccountSession>` is always `None` for `unix://`.
+    /// (sqlite/postgres/memory) ever take the bootstrap arm. For `unix://` URLs,
+    /// this only connects to an already running daemon. It neither starts nor
+    /// initializes the daemon, and returns an error if the connection fails.
+    /// On success, `initial` is ignored and the second tuple element is `None`;
+    /// log in separately with [`Instance::login_account`].
     ///
     /// # Example
     /// ```
@@ -1098,16 +1100,26 @@ impl Instance {
         self.inner.backend.remote_connection()
     }
 
-    /// Check if an entry exists in storage.
+    /// Check whether the Instance's backend can read an entry.
+    ///
+    /// `false` can mean the entry is missing, access was denied, or a backend
+    /// or connection error occurred. On a connected Instance this uses the
+    /// connection's session identity, not a per-database identity. To read an
+    /// entry and handle errors, use [`Database::get_entry`](crate::Database::get_entry)
+    /// on a handle opened with the intended database identity.
     pub async fn has_entry(&self, id: &ID) -> bool {
         self.inner.backend.get(id).await.is_ok()
     }
 
-    /// Check if a database is present locally.
+    /// Check whether the Instance's backend reports a nonempty tip snapshot.
     ///
-    /// This differs from `has_entry` in that it checks for the active tracking
-    /// of the database by the Instance. This method checks if we're tracking
-    /// the database's tip state.
+    /// Unlike [`Self::has_entry`], this checks tip state rather than the root
+    /// entry. An empty snapshot or any error (including denial or connection
+    /// failure) returns `false`. On a connected Instance this uses the
+    /// connection's session identity, not a per-database identity. To inspect
+    /// the selected tip frontier and handle errors, use
+    /// [`Database::snapshot`](crate::Database::snapshot) on a handle opened with
+    /// the intended database identity. A successful snapshot can still be empty.
     pub async fn has_database(&self, root_id: &ID) -> bool {
         match self.inner.backend.snapshot(root_id).await {
             Ok(snap) => !snap.is_empty(),
