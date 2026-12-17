@@ -17,6 +17,18 @@ use crate::entry::ID;
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum TransactionError {
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    #[error("expected a Verified connected handle with a matching signing identity")]
+    InvalidConnectedHandle,
+
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    #[error("transaction capture: {0}")]
+    V1Capture(#[source] crate::service::read_v1::ReadError),
+
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    #[error("transaction submission: {0}")]
+    V1Submit(#[source] crate::service::read_v1::CommitError),
+
     /// Transaction has already been committed and cannot be used again
     #[error("Transaction has already been committed")]
     TransactionAlreadyCommitted,
