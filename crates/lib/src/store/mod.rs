@@ -128,7 +128,9 @@ impl<D: CRDT + 'static> StoreStateModel<D> {
 mod errors;
 pub use errors::StoreError;
 
+mod crdt_table;
 pub mod schema;
+pub use crdt_table::{CrdtTable, LwwTable};
 mod structured;
 pub use structured::StructuredStore;
 

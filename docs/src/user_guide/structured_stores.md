@@ -35,6 +35,39 @@ assert_eq!(found.type_id, "example/messages:v0.1");
 # }
 ```
 
+## Choosing row semantics
+
+`LwwTable<T>` is shorthand for `CrdtTable<Lww<T>>`. Both use `table:v0.1`, not the existing `Table<T>` format (`table:v0`). Use a fresh Store name: changing a declaration does not migrate old rows.
+
+```rust,no_run
+use eidetica::{Database, Result, Store, crdt::{Doc, Lww}};
+use eidetica::store::{CrdtTable, LwwTable};
+
+# async fn example(db: Database) -> Result<()> {
+let tx = db.new_transaction().await?;
+let rows = LwwTable::<Doc>::open(&tx, "profiles").await?;
+let mut profile = Doc::new();
+profile.set("name", "Ada");
+rows.set("team.1", profile.clone()).await?; // whole Doc, even for nested fields
+assert!(rows.delete("team.1").await?);
+assert_eq!(rows.get("team.1").await?, None);
+assert_eq!(rows.get_value("team.1").await?, Some(Lww::Delete));
+rows.set("team.1", profile.clone()).await?; // visible again
+let patches = CrdtTable::<Doc>::open(&tx, "patches").await?;
+patches.apply("team.1", profile).await?; // Doc merge, not replacement
+let mut patch = Doc::new();
+patch.set("city", "London");
+patches.apply("team.1", patch).await?;
+tx.commit().await?;
+# Ok(()) }
+```
+
+`LwwTable` uses replay order, not wall-clock time. `delete` always writes a tombstone, even when it returns `false`. `insert` generates a UUID. `get` and `scan` hide markers; `get_value` and `scan_values` retain them, including explicit `NoOp`. Scans sort by literal key, including the empty key. Dots never denote paths.
+
+For application payloads implement `store::schema::RowSchema` with a stable `SCHEMA_ID`, plus Clone and structural Serde. For a custom operation implement `CRDT` and `RowOperation` with `type Schema = Self` and an `OPERATION_ID` naming the complete merge contract. Supply deletion through `apply` if the operation supports it. Composition must be associative: concatenating event lists in order works, but replacing the list on every update loses earlier events. `Doc` supports simple structural patches; its delete/scalar/descendant replacement sequences can lose boundaries under batching. Use `LwwTable<Doc>` for full replacements.
+
+The Type checks these two IDs in each contribution's historical config before decoding. Change the corresponding ID for an incompatible change. When initializing a `PasswordStore`, pass the inner table's `default_config()` as the wrapped config. The native contribution is a canonical DAG-CBOR map, not a collection of individually encoded rows. Even a single lookup or update can cost **O(total state)** plus history validation. The existing Table's bounded reads and DocStore's JSON codec are unchanged.
+
 ## A contribution keeps the Type its writer saw
 
 The Type string is the only version discriminator. A contribution is the Type's native value, with no tag, schema name, or other common framing.

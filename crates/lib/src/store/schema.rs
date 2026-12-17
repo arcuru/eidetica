@@ -23,6 +23,12 @@ pub trait StructuredType: Send + Sync + 'static {
     /// The complete native contribution and its merge.
     type Data: CRDT + Clone + Serialize + DeserializeOwned + Send + Sync + 'static;
 
+    /// For handles specialized to one fixed grammar, its registration config.
+    /// Also binds staged and cached values before application deserialization.
+    fn fixed_grammar() -> Option<Doc> {
+        None
+    }
+
     /// Interpret the Store config in the history of one contribution, or refuse.
     ///
     /// `configs` holds every distinct value left by concurrent config changes
@@ -86,13 +92,13 @@ impl<T: StructuredType> StructuredState<T> {
     pub(crate) fn encode_cached(&self) -> Result<Vec<u8>> {
         dag_cbor::encode(&Cached {
             data: self.0.as_ref().ok_or_else(no_source)?,
-            kind: serde_bytes::Bytes::new(type_digest::<T>().as_bytes()),
+            kind: serde_bytes::Bytes::new(type_digest::<T>()?.as_bytes()),
         })
     }
 
     pub(crate) fn decode_cached(bytes: &[u8]) -> Result<Self> {
         let cached: Cached<ipld_core::ipld::Ipld, serde_bytes::ByteBuf> = dag_cbor::decode(bytes)?;
-        if cached.kind != type_digest::<T>().as_bytes().as_slice() {
+        if cached.kind != type_digest::<T>()?.as_bytes().as_slice() {
             return Err(invalid("cached value has a different Type"));
         }
         Self::decode(&dag_cbor::encode(&cached.data)?)
@@ -106,8 +112,45 @@ struct Cached<T, B> {
     kind: B,
 }
 
-fn type_digest<T: StructuredType>() -> blake3::Hash {
-    blake3::hash(T::TYPE_ID.as_bytes())
+fn type_digest<T: StructuredType>() -> Result<blake3::Hash> {
+    match T::fixed_grammar() {
+        None => Ok(blake3::hash(T::TYPE_ID.as_bytes())),
+        Some(grammar) => Ok(blake3::hash(&dag_cbor::encode(&(T::TYPE_ID, grammar))?)),
+    }
+}
+
+/// Stable application identity for the full structural Serde representation.
+pub trait RowSchema {
+    const SCHEMA_ID: &'static str;
+}
+
+/// Identity of the complete row operation, including its merge semantics.
+pub trait RowOperation:
+    CRDT + Clone + Serialize + DeserializeOwned + Send + Sync + 'static
+{
+    /// The payload schema. Use `Self` for a custom self-contained operation.
+    type Schema: RowSchema;
+    const OPERATION_ID: &'static str;
+}
+
+impl<T: RowSchema + Clone + Serialize + DeserializeOwned + Send + Sync + 'static> RowOperation
+    for crate::crdt::Lww<T>
+{
+    type Schema = T;
+    const OPERATION_ID: &'static str = "eidetica/lww:v0.1";
+}
+
+impl RowSchema for Doc {
+    const SCHEMA_ID: &'static str = "eidetica/doc:v0.1";
+}
+
+impl RowOperation for Doc {
+    type Schema = Self;
+    const OPERATION_ID: &'static str = "eidetica/doc-merge:v0.1";
+}
+
+impl RowSchema for String {
+    const SCHEMA_ID: &'static str = "eidetica/text:v0.1";
 }
 
 fn no_source() -> crate::Error {
