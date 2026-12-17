@@ -2322,38 +2322,80 @@ async fn blob_current_missing_table_refuses_without_recreating_content() {
 }
 
 #[tokio::test]
-async fn blob_missing_required_index_ancestry_refuses_without_writes() {
+async fn disk_blob_reads_enforce_size_bounds() {
     let Some(db) = TestDatabase::new().await else {
         return;
     };
-    let backend = db.open().await.unwrap();
-    db.populate(&backend).await;
-    db.close_backend(backend).await;
-    db.pool
-        .execute("DROP TABLE verified_index_parents")
-        .await
-        .unwrap();
-    // Pre-replay candidate v8 has blob tables but no ancestry table.
-    let content = db.content().await;
-    for version in [8_i64, 7] {
-        if version == 7 {
-            db.pool.execute("DROP TABLE blob_pins").await.unwrap();
-            db.pool.execute("DROP TABLE blobs").await.unwrap();
-            db.pool.execute("UPDATE schema_version SET version = 7").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let cap = crate::backend::DEFAULT_MAX_BLOB_BYTES;
+    let mut bytes = vec![8; 40_000];
+    bytes.resize(cap, 0);
+    let cid = crate::ID::from_bytes(&bytes);
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), None);
+    backend.put_blob(&cid, bytes).await.unwrap();
+    let path = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let set_size = async |size: usize| {
+        sqlx::query("UPDATE blobs SET size = $1 WHERE cid = $2")
+            .bind(size as i64)
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    for (declared, actual) in [(cap + 1, cap), (cap, cap + 1), (cap + 1, cap + 1)] {
+        set_size(declared).await;
+        file.set_len(actual as u64).unwrap(); // sparse extension, no oversized write
+        for result in [
+            backend.get_blob(&cid).await,
+            backend.get_blob_range(&cid, 0..1).await,
+        ] {
+            assert!(
+                matches!(result, Err(crate::Error::Backend(e)) if matches!(*e,
+                    BackendError::BlobTooLarge { size, max } if size == cap + 1 && max == cap
+                )),
+                "declared {declared}, actual {actual}"
+            );
         }
-        let catalog = db.catalog().await;
-        let error = match db.open().await {
-            Ok(backend) => {
-                db.close_backend(backend).await;
-                panic!("SQL v{version} opened without required ancestry");
-            }
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("missing columns in verified_index_parents"), "{error}");
-        assert_eq!(db.versions().await, [(version,)]);
-        assert_eq!(db.catalog().await, catalog);
-        assert_eq!(db.content().await, content);
     }
+
+    set_size(cap).await;
+    file.set_len(cap as u64).unwrap();
+    assert_eq!(backend.get_blob(&cid).await.unwrap().unwrap().len(), cap);
+    let end = cap as u64;
+    assert_eq!(
+        backend
+            .get_blob_range(&cid, end - 1..end + 1)
+            .await
+            .unwrap(),
+        Some(vec![0])
+    );
+    let reversed = std::ops::Range { start: end, end: 0 };
+    assert_eq!(
+        backend.get_blob_range(&cid, reversed).await.unwrap(),
+        Some(Vec::new())
+    );
+    file.set_len(end - 1).unwrap();
+    assert!(
+        matches!(backend.get_blob(&cid).await, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::BlobSizeMismatch { declared, actual, .. }
+                if declared == end && actual == end - 1
+        ))
+    );
+    drop(file);
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        matches!(backend.get_blob(&cid).await, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::BlobFileMissing { .. }
+        ))
+    );
+    db.close_backend(backend).await;
     db.cleanup().await;
 }
 
@@ -2853,6 +2895,42 @@ async fn blob_experimental_sql6_and_sql7_refused_before_layout_changes() {
         assert!(error.to_string().contains("unsupported experimental blob layout"), "{error}");
         assert_eq!(db.versions().await, [(version,)]);
         assert_eq!(db.catalog().await, before);
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_missing_required_index_ancestry_refuses_without_writes() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    db.close_backend(backend).await;
+    db.pool
+        .execute("DROP TABLE verified_index_parents")
+        .await
+        .unwrap();
+    // Pre-replay candidate v8 has blob tables but no ancestry table.
+    let content = db.content().await;
+    for version in [8_i64, 7] {
+        if version == 7 {
+            db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+            db.pool.execute("DROP TABLE blobs").await.unwrap();
+            db.pool.execute("UPDATE schema_version SET version = 7").await.unwrap();
+        }
+        let catalog = db.catalog().await;
+        let error = match db.open().await {
+            Ok(backend) => {
+                db.close_backend(backend).await;
+                panic!("SQL v{version} opened without required ancestry");
+            }
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("missing columns in verified_index_parents"), "{error}");
+        assert_eq!(db.versions().await, [(version,)]);
+        assert_eq!(db.catalog().await, catalog);
+        assert_eq!(db.content().await, content);
     }
     db.cleanup().await;
 }

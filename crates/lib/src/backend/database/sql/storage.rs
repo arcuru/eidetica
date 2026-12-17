@@ -1484,18 +1484,19 @@ pub async fn get_blob_header(backend: &SqlxBackend, cid: &ID) -> Result<Option<(
 
 /// Fetch a blob's bytes by content address, or `None` if not held locally.
 pub async fn get_blob(backend: &SqlxBackend, cid: &ID) -> Result<Option<Vec<u8>>> {
-    let row: Option<(Option<String>, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT file_id, data FROM blobs WHERE cid = $1")
+    let row: Option<(i64, Option<String>, Option<Vec<u8>>)> =
+        sqlx::query_as("SELECT size, file_id, data FROM blobs WHERE cid = $1")
             .bind(cid.to_string())
             .fetch_optional(backend.pool())
             .await
             .sql_context("Failed to get blob")?;
-    let Some((file_id, data)) = row else {
+    let Some((size, file_id, data)) = row else {
         return Ok(None);
     };
     if let Some(file_id) = parse_file_id(file_id)? {
         let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
-        return super::blob_disk::read_whole(dir, file_id)
+        let size = blob_size(cid, size)?;
+        return super::blob_disk::read_range(dir, file_id, cid, size, 0..size)
             .await?
             .map(Some)
             .ok_or_else(|| blob_file_missing(cid));
