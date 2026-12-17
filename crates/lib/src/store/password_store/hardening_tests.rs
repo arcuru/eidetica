@@ -340,6 +340,45 @@ async fn open_with<S: Store>(db: &crate::Database, password: String) -> Result<(
     store.open(password)
 }
 
+#[tokio::test]
+async fn password_store_kdf_upgrade_rejects_overlap_and_retries_after_release() {
+    let (_instance, db) = database().await;
+    let config = crafted_config(
+        &valid_wrapped(DocStore::type_id()),
+        SALT,
+        vec![7; AES_GCM_NONCE_SIZE],
+    );
+    write_config(&db, config.clone()).await;
+
+    let tx = db.new_transaction().await.unwrap();
+    let mut store = tx
+        .get_store::<PasswordStore<DocStore>>("secrets")
+        .await
+        .unwrap();
+    store.open(PASSWORD).unwrap();
+    assert!(store.needs_rehash().unwrap());
+
+    // Stand in for an upgrade paused after reservation, before reading _index.
+    let competing_tx = tx.clone();
+    let reservation = competing_tx.try_reserve_kdf_upgrade("secrets").unwrap();
+    let _other_store = tx.try_reserve_kdf_upgrade("other").unwrap();
+    let error = store.upgrade_kdf().await.unwrap_err();
+    assert!(error.to_string().contains("retry after it finishes"));
+    let entry = tx
+        .get_index()
+        .await
+        .unwrap()
+        .entry("secrets", false)
+        .await
+        .unwrap();
+    assert_eq!(entry.config, config);
+    assert!(store.needs_rehash().unwrap());
+
+    drop(reservation);
+    assert!(store.upgrade_kdf().await.unwrap());
+    assert!(!store.upgrade_kdf().await.unwrap());
+}
+
 fn formatted_chain(error: &crate::Error) -> String {
     let mut text = format!("{error}\n{error:?}");
     let mut source = std::error::Error::source(error);

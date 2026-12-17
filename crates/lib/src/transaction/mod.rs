@@ -207,6 +207,7 @@ pub struct Transaction {
     record_views: Arc<Mutex<HashMap<String, RecordView>>>,
     /// Captured Store boundaries which declined optional retention.
     record_bypass: Arc<Mutex<HashSet<String>>>,
+    kdf_upgrades_in_flight: Arc<Mutex<HashSet<String>>>,
     native_writers: Arc<Mutex<NativeWriters>>,
     structured_staging: Arc<Mutex<HashMap<String, attribution::StagedContribution>>>,
     structured_config_writers: Arc<Mutex<HashMap<String, BTreeSet<&'static str>>>>,
@@ -226,6 +227,18 @@ pub(crate) struct SystemSubtreeLockGuard {
 impl Drop for SystemSubtreeLockGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Release);
+    }
+}
+
+/// Keeps the Store reserved across awaits without holding the set's mutex.
+pub(crate) struct KdfUpgradeReservation<'a> {
+    in_flight: &'a Mutex<HashSet<String>>,
+    store: &'a str,
+}
+
+impl Drop for KdfUpgradeReservation<'_> {
+    fn drop(&mut self) {
+        self.in_flight.lock().unwrap().remove(self.store);
     }
 }
 
@@ -285,6 +298,7 @@ impl Transaction {
             logical_record_mutations: Arc::new(Mutex::new(HashMap::new())),
             record_views: Arc::new(Mutex::new(HashMap::new())),
             record_bypass: Arc::new(Mutex::new(HashSet::new())),
+            kdf_upgrades_in_flight: Arc::default(),
             native_writers: Arc::default(),
             structured_staging: Arc::new(Mutex::new(HashMap::new())),
             structured_config_writers: Arc::new(Mutex::new(HashMap::new())),
@@ -314,6 +328,25 @@ impl Transaction {
         SystemSubtreeLockGuard {
             flag: self.system_subtrees_locked.clone(),
         }
+    }
+
+    /// Reserve a Store for one KDF upgrade across all clones of this transaction.
+    pub(crate) fn try_reserve_kdf_upgrade<'a>(
+        &'a self,
+        store: &'a str,
+    ) -> Option<KdfUpgradeReservation<'a>> {
+        if !self
+            .kdf_upgrades_in_flight
+            .lock()
+            .unwrap()
+            .insert(store.to_owned())
+        {
+            return None;
+        }
+        Some(KdfUpgradeReservation {
+            in_flight: &self.kdf_upgrades_in_flight,
+            store,
+        })
     }
 
     /// Set signing key directly for user context (internal API).

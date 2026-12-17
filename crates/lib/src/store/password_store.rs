@@ -1377,14 +1377,26 @@ impl<S: Store> PasswordStore<S> {
     /// Explicitly stage a KDF upgrade using the password authenticated by `open()`.
     ///
     /// Returns `true` if an upgrade was staged, `false` if already current.
+    /// Only one upgrade call per Store name can run at a time within a transaction,
+    /// including its clones. If another call is in progress, retry after it finishes.
     /// If the transaction's configuration no longer matches this handle, load a
-    /// fresh handle and call `open()` before retrying. Serialize upgrades within
-    /// the same transaction.
+    /// fresh handle and call `open()` before retrying. This does not coordinate
+    /// with other transactions or other operations that modify the registry.
+    ///
     /// The transaction must be committed to persist it. The data key, encrypted
     /// history and cached rows are unchanged; only its password wrapping changes.
     /// This is not password rotation: old history retains old KDF metadata.
     pub async fn upgrade_kdf(&mut self) -> Result<bool> {
         let needs_rehash = self.needs_rehash()?;
+        let _reservation = self
+            .transaction
+            .try_reserve_kdf_upgrade(&self.name)
+            .ok_or_else(|| StoreError::InvalidOperation {
+                store: self.name.clone(),
+                operation: "upgrade_kdf".to_string(),
+                reason: "A KDF upgrade is already in progress - retry after it finishes"
+                    .to_string(),
+            })?;
         let snapshot = self
             .config
             .as_ref()
