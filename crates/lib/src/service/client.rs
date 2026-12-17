@@ -238,7 +238,9 @@ struct RemoteConnectionInner {
     registered_keys: Mutex<HashSet<PublicKey>>,
     /// Keep compound possession proofs and database requests outside a racing
     /// login handshake, which replaces the server's connection keyset.
-    authentication: Mutex<()>,
+    /// Cleanup rejected during failed login waits here until the next proof
+    /// on this socket. Admission serializes rejection with draining the queue.
+    authentication: Mutex<Vec<(ID, DatabaseOp)>>,
     subscriptions: std::sync::Mutex<HashMap<CallbackId, RemoteSubscription>>,
     /// Set to `true` when the reader task exits (clean EOF, socket error,
     /// or deserialization failure). Once set, [`RemoteConnection::request`]
@@ -479,7 +481,7 @@ impl RemoteConnection {
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
             registered_keys: Mutex::new(HashSet::new()),
-            authentication: Mutex::new(()),
+            authentication: Mutex::new(Vec::new()),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             lease_loss: watch::channel(false).0,
@@ -777,7 +779,17 @@ impl RemoteConnection {
                     watch_id: id,
                 },
             )
-            .await?;
+            .await
+            .inspect_err(|_| {
+                // A rejected registration needs no unwatch. In particular, do
+                // not accumulate deferred cleanups for unauthenticated reads.
+                // Cancellation skips this path and still runs Drop cleanup.
+                self.inner
+                    .lease_watches
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&id);
+            })?;
         let ServiceResponse::LeaseStatus(status) = response else {
             return Err(unexpected_response("LeaseStatus", &response));
         };
@@ -821,13 +833,33 @@ impl RemoteConnection {
         watch_id: Option<Uuid>,
         grant_id: Option<Uuid>,
     ) {
-        if let Some(id) = watch_id {
-            self.inner
+        let op = if let Some(id) = watch_id {
+            if self
+                .inner
                 .lease_watches
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
-        }
+                .remove(&id)
+                .is_none()
+            {
+                return;
+            }
+            DatabaseOp::UnwatchLease {
+                name: key.name,
+                watch_id: id,
+            }
+        } else if let Some(id) = grant_id {
+            DatabaseOp::ReleaseLease {
+                name: key.name,
+                grant_id: id,
+            }
+        } else {
+            return;
+        };
+        self.spawn_lease_cleanup(key.root, op, UNSUBSCRIBE_RTT_TIMEOUT);
+    }
+
+    fn spawn_lease_cleanup(&self, root: ID, op: DatabaseOp, budget: std::time::Duration) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -837,36 +869,35 @@ impl RemoteConnection {
             signer: None,
         };
         runtime.spawn(async move {
-            let op = if let Some(id) = watch_id {
-                DatabaseOp::UnwatchLease {
-                    name: key.name,
-                    watch_id: id,
-                }
-            } else if let Some(id) = grant_id {
-                DatabaseOp::ReleaseLease {
-                    name: key.name,
-                    grant_id: id,
-                }
-            } else {
+            // Another authenticated round trip is local queueing, not peer delay.
+            let mut deferred = conn.inner.authentication.lock().await;
+            if conn.inner.closed.load(Ordering::Acquire) {
                 return;
-            };
-            if tokio::time::timeout(
-                UNSUBSCRIBE_RTT_TIMEOUT,
-                conn.lease_cleanup_request(key.root, op),
-            )
-            .await
-            .is_err()
-            {
-                // A wedged cleanup cannot leave an orphan watch/grant on a live
-                // connection indefinitely; teardown runs server-side cleanup.
-                conn.inner.mark_dead();
+            }
+            let identity = conn.session_identity().unwrap_or_default();
+            let request = Self::authenticated_db_request(root.clone(), identity, op.clone());
+            match tokio::time::timeout(budget, conn.request(request)).await {
+                Ok(Ok(ServiceResponse::Ok)) => {}
+                Ok(Ok(ServiceResponse::Error(e)))
+                    if e.module == "auth" && e.kind == "InvalidAuthConfiguration" =>
+                {
+                    // Failed or abandoned login left the socket without a session.
+                    deferred.push((root, op));
+                }
+                Ok(Ok(ServiceResponse::Error(e)))
+                    if e.module == "auth" && e.kind == "PermissionDenied" =>
+                {
+                    // This connection no longer owns that ID (e.g. a cancelled
+                    // release succeeded). Never disturb a successor.
+                }
+                _ => conn.inner.mark_dead(), // ConnectionGuard is the fallback.
             }
         });
     }
 
     /// Prove a caller-owned signer, with no daemon credential-store dependency.
     pub(crate) async fn authenticate_signer(&self, signer: &PrivateKey) -> crate::Result<()> {
-        let _guard = self.inner.authentication.lock().await;
+        let mut deferred = self.inner.authentication.lock().await;
         self.inner.registered_keys.lock().await.clear();
         let response = self
             .request_ok(ServiceRequest::SignerChallenge {
@@ -883,14 +914,19 @@ impl RemoteConnection {
             .await?
         {
             ServiceResponse::TrustedLoginOk => {
-                self.record_authenticated_key(signer.public_key()).await;
+                self.record_authenticated_key(signer.public_key(), &mut deferred)
+                    .await;
                 Ok(())
             }
             other => Err(unexpected_response("TrustedLoginOk", &other)),
         }
     }
 
-    async fn record_authenticated_key(&self, pubkey: PublicKey) {
+    async fn record_authenticated_key(
+        &self,
+        pubkey: PublicKey,
+        deferred: &mut Vec<(ID, DatabaseOp)>,
+    ) {
         *self.inner.session_write() = Some(SessionState {
             session_pubkey: pubkey.clone(),
             writer_cache: Arc::default(),
@@ -900,6 +936,9 @@ impl RemoteConnection {
         let mut keys = self.inner.registered_keys.lock().await;
         keys.clear();
         keys.insert(pubkey);
+        for (root, op) in deferred.drain(..) {
+            self.spawn_lease_cleanup(root, op, UNSUBSCRIBE_RTT_TIMEOUT);
+        }
     }
 
     pub(crate) async fn register_local_account(
@@ -983,7 +1022,7 @@ impl RemoteConnection {
         username: &str,
         password: &str,
     ) -> crate::Result<(String, AccountInfo, crate::account::UnlockedCredentials)> {
-        let _guard = self.inner.authentication.lock().await;
+        let mut deferred = self.inner.authentication.lock().await;
         // A failed/abandoned attempt also invalidates the server keyset.
         self.inner.registered_keys.lock().await.clear();
         // Step 1: name the user, receive challenge + user record.
@@ -1013,7 +1052,7 @@ impl RemoteConnection {
             .await?;
         match resp {
             ServiceResponse::TrustedLoginOk => {
-                self.record_authenticated_key(credentials.root_key_id.clone())
+                self.record_authenticated_key(credentials.root_key_id.clone(), &mut deferred)
                     .await;
                 Ok((login_id, account_info, unlocked))
             }
@@ -2142,7 +2181,7 @@ mod tests {
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
             registered_keys: Mutex::new(HashSet::new()),
-            authentication: Mutex::new(()),
+            authentication: Mutex::new(Vec::new()),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             lease_loss: watch::channel(false).0,

@@ -104,6 +104,60 @@ async fn expired_watch_waits_for_in_flight_read_without_retiring_connection() {
 }
 
 #[tokio::test]
+async fn lease_cleanup_times_only_the_admitted_request() {
+    let (conn, mut peer) = connect_peer().await;
+    let key = LeaseKey {
+        root: ID::default(),
+        name: "runtime".into(),
+    };
+    let mut held = Box::pin(read(&conn));
+    tokio::select! {
+        biased;
+        result = &mut held => panic!("read completed without a reply: {result:?}"),
+        op = next_op(&mut peer) => assert!(matches!(op, DatabaseOp::GetStoreEntries { .. })),
+    }
+    let grant = Uuid::new_v4();
+    conn.spawn_lease_cleanup(
+        key.root.clone(),
+        DatabaseOp::ReleaseLease {
+            name: key.name.clone(),
+            grant_id: grant,
+        },
+        BUDGET,
+    );
+    tokio::select! {
+        result = &mut held => panic!("cleanup retired an in-flight read: {result:?}"),
+        _ = tokio::time::sleep(BUDGET * 4) => {}
+    }
+    respond(&mut peer, ServiceResponse::Entries(vec![])).await;
+    tokio::time::timeout(TIMEOUT, held).await.unwrap().unwrap();
+    assert!(
+        matches!(next_op(&mut peer).await, DatabaseOp::ReleaseLease { grant_id, .. } if grant_id == grant)
+    );
+    respond(&mut peer, ServiceResponse::Ok).await;
+
+    // A second cleanup gets admission, but this time the daemon stalls.
+    let mut loss = conn.inner.lease_loss.subscribe();
+    conn.spawn_lease_cleanup(
+        key.root,
+        DatabaseOp::UnwatchLease {
+            name: key.name,
+            watch_id: Uuid::new_v4(),
+        },
+        BUDGET,
+    );
+    assert!(matches!(
+        next_op(&mut peer).await,
+        DatabaseOp::UnwatchLease { .. }
+    ));
+    tokio::time::timeout(TIMEOUT, loss.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(*loss.borrow());
+}
+
+#[tokio::test]
 async fn submitted_unsubscribe_without_reply_retires_connection() {
     let (conn, mut peer) = connect_peer().await;
     insert_expired(&conn, CallbackId(8));

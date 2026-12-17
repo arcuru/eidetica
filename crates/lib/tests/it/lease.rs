@@ -28,7 +28,7 @@ pub(super) fn granted(result: LeaseAcquire) -> LeaseGuard {
 async fn test_lease_embedded_clones_and_independent_keys() {
     let (instance, db) = setup().await;
     let before = db.snapshot().await.unwrap();
-    let lease = db.lease("runtime");
+    let lease = db.local_lease("runtime");
     let mut watch = lease.watch().await.unwrap();
     assert_eq!(watch.status().holder, None);
     let guard = granted(lease.try_acquire().await.unwrap());
@@ -37,7 +37,7 @@ async fn test_lease_embedded_clones_and_independent_keys() {
         .await
         .unwrap();
     assert!(matches!(
-        clone_db.lease("runtime").try_acquire().await.unwrap(),
+        clone_db.local_lease("runtime").try_acquire().await.unwrap(),
         LeaseAcquire::AlreadyHeld(_)
     ));
     let status = timeout(Duration::from_secs(2), watch.changed())
@@ -46,11 +46,11 @@ async fn test_lease_embedded_clones_and_independent_keys() {
         .unwrap();
     assert_eq!(status, lease.status().await.unwrap());
     assert_eq!(status.generation, 1);
-    let _different_name = granted(db.lease("standby").try_acquire().await.unwrap());
+    let _different_name = granted(db.local_lease("standby").try_acquire().await.unwrap());
     let mut user = instance.login_account("admin", "").await.unwrap();
     let key = user.get_default_key().unwrap();
     let other = user.create_database(Doc::new(), &key).await.unwrap();
-    let _different_db = granted(other.lease("runtime").try_acquire().await.unwrap());
+    let _different_db = granted(other.local_lease("runtime").try_acquire().await.unwrap());
     // No lease transition creates a signed Entry or changes the DAG.
     assert_eq!(before, db.snapshot().await.unwrap());
     guard.release().await.unwrap();
@@ -66,17 +66,22 @@ async fn test_lease_distinct_instances_and_restart_clear_state() {
     let dir = tempfile::tempdir().unwrap();
     let snapshot = dir.path().join("db.json");
     instance.snapshot_to_path(&snapshot).unwrap();
-    let guard = granted(db.lease("runtime").try_acquire().await.unwrap());
+    let guard = granted(db.local_lease("runtime").try_acquire().await.unwrap());
     // Loading the same persisted database does not recover or coordinate leases.
     let reopened = Instance::connect(format!("memory://{}", snapshot.display()))
         .await
         .unwrap();
     let other_db = Database::open(&reopened, db.root_id()).await.unwrap();
     assert_eq!(
-        other_db.lease("runtime").status().await.unwrap().generation,
+        other_db
+            .local_lease("runtime")
+            .status()
+            .await
+            .unwrap()
+            .generation,
         0
     );
-    let other = granted(other_db.lease("runtime").try_acquire().await.unwrap());
+    let other = granted(other_db.local_lease("runtime").try_acquire().await.unwrap());
     assert!(!guard.is_lost());
     assert!(!other.is_lost());
     drop(other);
@@ -87,12 +92,17 @@ async fn test_lease_distinct_instances_and_restart_clear_state() {
         .unwrap();
     let restarted_db = Database::open(&restarted, db.root_id()).await.unwrap();
     assert_eq!(
-        restarted_db.lease("runtime").status().await.unwrap().holder,
+        restarted_db
+            .local_lease("runtime")
+            .status()
+            .await
+            .unwrap()
+            .holder,
         None
     );
     assert_eq!(
         restarted_db
-            .lease("runtime")
+            .local_lease("runtime")
             .status()
             .await
             .unwrap()
@@ -104,7 +114,7 @@ async fn test_lease_distinct_instances_and_restart_clear_state() {
 #[tokio::test]
 async fn test_lease_embedded_teardown_signals_loss() {
     let (instance, db) = setup().await;
-    let lease = db.lease("runtime");
+    let lease = db.local_lease("runtime");
     let mut guard = granted(lease.try_acquire().await.unwrap());
     let mut watch = lease.watch().await.unwrap();
     drop(db);
@@ -118,7 +128,7 @@ async fn test_lease_embedded_teardown_signals_loss() {
 #[tokio::test]
 async fn test_lease_embedded_race_has_one_guard_and_no_ttl() {
     let (_instance, db) = setup().await;
-    let lease = db.lease("runtime");
+    let lease = db.local_lease("runtime");
     let results = futures_util::future::join_all((0..24).map(|_| lease.try_acquire())).await;
     let mut guards = Vec::new();
     for result in results {
@@ -145,10 +155,10 @@ async fn test_lease_embedded_race_has_one_guard_and_no_ttl() {
 #[tokio::test]
 async fn test_lease_names_are_opaque_and_byte_bounded() {
     let (_instance, db) = setup().await;
-    let _empty = granted(db.lease("").try_acquire().await.unwrap());
+    let _empty = granted(db.local_lease("").try_acquire().await.unwrap());
     let max = "é".repeat(MAX_LEASE_NAME_BYTES / 2);
-    let _max = granted(db.lease(&max).try_acquire().await.unwrap());
-    let over = db.lease(format!("{max}é"));
+    let _max = granted(db.local_lease(&max).try_acquire().await.unwrap());
+    let over = db.local_lease(format!("{max}é"));
     assert!(over.status().await.is_err());
     assert!(over.try_acquire().await.is_err());
     assert!(over.watch().await.is_err());

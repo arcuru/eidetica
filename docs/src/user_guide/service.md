@@ -515,16 +515,17 @@ Legacy v0 connections are rejected rather than falling back to bracket events.
 
 ## Advisory leases
 
-`Database::lease(name)` coordinates cooperative work among clients of one live
-Instance, without writing lease data into the database.
-It also works embedded: an Instance and its clones share one implicit client.
-Separate Instances and daemons do not coordinate, even on identical database data.
+`Database::local_lease(name)` coordinates cooperative work only among clients
+connected to the same live daemon or handles on the same live embedded Instance.
+An embedded Instance and its clones share one implicit client.
+Lease state is in memory and is not replicated: separate Instances or daemons
+can each grant a lease for the same database root and name.
 Names are opaque strings of at most 256 UTF-8 bytes; the key includes the database root.
 
 ```rust,no_run
 # use eidetica::{Database, Result};
 # async fn example(database: &Database) -> Result<()> {
-let lease = database.lease("runtime");
+let lease = database.local_lease("runtime");
 let guard = lease.wait_acquire().await?;
 // Run cooperative work only while the guard and transport remain healthy.
 // Select guard.lost() alongside long-running work and stop on loss.
@@ -546,6 +547,8 @@ Remote status/watch require Read permission; acquisition requires Write.
 Release requires the active grant on the same connection, including after database
 permission revocation.
 Dropping a remote guard sends a best-effort release; `release().await` waits for acknowledgment.
+After a failed login, release can return an error and leave the grant held.
+Log in successfully on that connection to retry cleanup, or disconnect it.
 An immediate reacquire on the same connection may still see `AlreadyHeld` (`AlreadyExists` with `wait_acquire()`).
 Await `release()` instead of dropping the guard when reacquiring on the same connection.
 Server-observed disconnect and shutdown clean up that connection's grants and watches.
