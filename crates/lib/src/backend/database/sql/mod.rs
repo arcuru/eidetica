@@ -62,9 +62,9 @@ use sqlx::{AnyPool, Executor};
 use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
-    BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
-    RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-    VerificationStatus,
+    BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, LocalAccountRecordUpdate,
+    RecordMutations, RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle,
+    StoreStateRequest, VerificationStatus,
 };
 use crate::entry::{Entry, ID};
 use crate::snapshot::Snapshot;
@@ -99,6 +99,35 @@ pub enum DbKind {
     Sqlite,
     /// PostgreSQL database
     Postgres,
+}
+
+async fn exchange_local_account_record<'e>(
+    executor: impl Executor<'e, Database = sqlx::Any>,
+    update: LocalAccountRecordUpdate<'_>,
+) -> Result<bool> {
+    let LocalAccountRecordUpdate {
+        name,
+        expected,
+        replacement,
+    } = update;
+    let result = if let Some(expected) = expected {
+        sqlx::query("UPDATE local_accounts SET data = $1 WHERE name = $2 AND data = $3")
+            .bind(replacement)
+            .bind(name)
+            .bind(expected)
+            .execute(executor)
+            .await
+    } else {
+        sqlx::query(
+            "INSERT INTO local_accounts (name, data) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(name)
+        .bind(replacement)
+        .execute(executor)
+        .await
+    }
+    .sql_context("Failed to persist local account record")?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// SQL-based backend implementing `BackendImpl` using sqlx.
@@ -336,6 +365,11 @@ fn canonical_database_path(path: &Path, transient: bool) -> io::Result<PathBuf> 
 
 #[cfg(feature = "sqlite")]
 fn sqlite_path_url(path: &Path) -> Result<String> {
+    sqlite_path_url_with_mode(path, "rwc")
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_path_url_with_mode(path: &Path, mode: &str) -> Result<String> {
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
@@ -354,7 +388,7 @@ fn sqlite_path_url(path: &Path) -> Result<String> {
         source: None,
     })?;
     Ok(format!(
-        "sqlite:{}?mode=rwc",
+        "sqlite:{}?mode={mode}",
         &file_url.as_str()["file:".len()..]
     ))
 }
@@ -714,7 +748,7 @@ impl SqlxBackend {
     ///
     /// * `url` - SQLite connection URL (e.g., "sqlite:./my.db")
     pub async fn connect_sqlite(url: &str) -> Result<Self> {
-        Self::connect_sqlite_configured(url, None, None).await
+        Self::connect_sqlite_configured(url, None, None, false).await
     }
 
     /// Connect with explicit bounds, applied before startup reclamation/trim.
@@ -722,7 +756,7 @@ impl SqlxBackend {
         url: &str,
         policy: DerivedCachePolicy,
     ) -> Result<Self> {
-        Self::connect_sqlite_configured(url, Some(policy), None).await
+        Self::connect_sqlite_configured(url, Some(policy), None, false).await
     }
 
     /// Open a file with explicit live derived-cache bounds.
@@ -744,6 +778,7 @@ impl SqlxBackend {
             url,
             Some(policy),
             Some(SqliteCacheLocation::File(cache_path)),
+            false,
         )
         .await
     }
@@ -752,6 +787,7 @@ impl SqlxBackend {
         url: &str,
         policy: Option<DerivedCachePolicy>,
         cache_location: Option<SqliteCacheLocation<'_>>,
+        require_initialized: bool,
     ) -> Result<Self> {
         // Install any driver support
         sqlx::any::install_default_drivers();
@@ -817,6 +853,23 @@ impl SqlxBackend {
             recency_flushes: std::sync::atomic::AtomicU64::new(0),
         };
 
+        let directory_cache = matches!(cache_location, Some(SqliteCacheLocation::Directory(_)));
+        let metadata = if require_initialized || directory_cache {
+            let (exists,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'instance_metadata'",
+            ).fetch_one(backend.pool()).await.sql_context("Failed to inspect SQLite instance metadata")?;
+            if exists == 0 {
+                None
+            } else {
+                backend.get_instance_metadata().await?
+            }
+        } else {
+            None
+        };
+        if require_initialized && metadata.is_none() {
+            return Err(crate::instance::InstanceError::NotInitialized.into());
+        }
+
         let cache_url = if let Some(url) = fixed_cache_url {
             url
         } else if let Some(SqliteCacheLocation::Directory(dir)) = cache_location {
@@ -826,14 +879,6 @@ impl SqlxBackend {
                 }
                 .into());
             }
-            let (exists,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'instance_metadata'",
-            ).fetch_one(backend.pool()).await.sql_context("Failed to inspect SQLite instance metadata")?;
-            let metadata = if exists == 0 {
-                None
-            } else {
-                backend.get_instance_metadata().await?
-            };
             if let Some(metadata) = metadata {
                 let url =
                     checked_cache_url(&normalized_url, &dir.join(instance_cache_file(&metadata)))?;
@@ -898,6 +943,7 @@ impl SqlxBackend {
             &sqlite_path_url(path)?,
             Some(policy),
             Some(SqliteCacheLocation::Directory(directory)),
+            false,
         )
         .await
     }
@@ -914,6 +960,23 @@ impl SqlxBackend {
             &sqlite_path_url(path)?,
             Some(policy),
             Some(SqliteCacheLocation::Memory),
+            false,
+        )
+        .await
+    }
+
+    /// Open an initialized SQLite instance without creating a history image or
+    /// bootstrapping an empty one. Check initialization under the ownership claim.
+    pub async fn open_existing_sqlite(
+        path: &Path,
+        cache_dir: Option<&Path>,
+        policy: DerivedCachePolicy,
+    ) -> Result<Self> {
+        Self::connect_sqlite_configured(
+            &sqlite_path_url_with_mode(path, "rw")?,
+            Some(policy),
+            Some(cache_dir.map_or(SqliteCacheLocation::Memory, SqliteCacheLocation::Directory)),
+            true,
         )
         .await
     }
@@ -1002,7 +1065,7 @@ impl SqlxBackend {
         url: &str,
         policy: DerivedCachePolicy,
     ) -> Result<Self> {
-        Self::connect_postgres_configured(url, None, policy).await
+        Self::connect_postgres_configured(url, None, policy, false).await
     }
 
     /// Connect to a PostgreSQL database with a specific schema for isolation.
@@ -1015,13 +1078,21 @@ impl SqlxBackend {
     /// * `url` - PostgreSQL connection URL
     /// * `schema_name` - Optional schema name. If None, uses the default (public) schema.
     async fn connect_postgres_with_schema(url: &str, schema_name: Option<String>) -> Result<Self> {
-        Self::connect_postgres_configured(url, schema_name, DerivedCachePolicy::persistent()).await
+        Self::connect_postgres_configured(url, schema_name, DerivedCachePolicy::persistent(), false)
+            .await
+    }
+
+    /// Open an initialized PostgreSQL namespace without creating tables in an
+    /// empty target. Check initialization under the same exclusive claim as startup.
+    pub async fn open_existing_postgres(url: &str, policy: DerivedCachePolicy) -> Result<Self> {
+        Self::connect_postgres_configured(url, None, policy, true).await
     }
 
     async fn connect_postgres_configured(
         url: &str,
         schema_name: Option<String>,
         policy: DerivedCachePolicy,
+        require_initialized: bool,
     ) -> Result<Self> {
         // Install any driver support
         sqlx::any::install_default_drivers();
@@ -1080,6 +1151,11 @@ impl SqlxBackend {
             .into());
         }
 
+        if require_initialized && let Err(error) = Self::require_postgres_metadata(&mut owner).await
+        {
+            release_failed_postgres_claim(None, owner).await;
+            return Err(error);
+        }
         let token = uuid::Uuid::new_v4().to_string();
         let pool = match Self::finish_postgres_claim(&mut owner, url, schema_name, &token).await {
             Ok(pool) => pool,
@@ -1119,6 +1195,26 @@ impl SqlxBackend {
         });
 
         Ok(backend)
+    }
+
+    async fn require_postgres_metadata(owner: &mut AnyConnection) -> Result<()> {
+        let (has_table,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables
+             WHERE table_schema = current_schema() AND table_name = 'instance_metadata')",
+        )
+        .fetch_one(&mut *owner)
+        .await
+        .sql_context("Failed to inspect PostgreSQL instance metadata")?;
+        if !has_table
+            || sqlx::query("SELECT 1 FROM instance_metadata WHERE singleton = 1")
+                .fetch_optional(owner)
+                .await
+                .sql_context("Failed to read PostgreSQL instance metadata")?
+                .is_none()
+        {
+            return Err(crate::instance::InstanceError::NotInitialized.into());
+        }
+        Ok(())
     }
 
     /// Publish this claim's ownership token, fence the owner session, and open the pool.
@@ -1475,16 +1571,44 @@ impl BackendImpl for SqlxBackend {
         expected: Option<&[u8]>,
         replacement: &[u8],
     ) -> Result<bool> {
-        let result = if let Some(expected) = expected {
-            sqlx::query("UPDATE local_accounts SET data = $1 WHERE name = $2 AND data = $3")
-                .bind(replacement).bind(name).bind(expected)
-                .execute(self.pool()).await
-        } else {
-            sqlx::query("INSERT INTO local_accounts (name, data) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING")
-                .bind(name).bind(replacement)
-                .execute(self.pool()).await
-        }.sql_context("Failed to persist local account record")?;
-        Ok(result.rows_affected() == 1)
+        exchange_local_account_record(
+            self.pool(),
+            LocalAccountRecordUpdate {
+                name,
+                expected,
+                replacement,
+            },
+        )
+        .await
+    }
+
+    async fn compare_exchange_local_account_records(
+        &self,
+        mut updates: [LocalAccountRecordUpdate<'_>; 2],
+    ) -> Result<bool> {
+        if updates[0].name == updates[1].name {
+            return Ok(false);
+        }
+        // Acquire row locks in one order even when the caller supplies the
+        // two records in reverse order.
+        updates.sort_unstable_by(|a, b| a.name.cmp(b.name));
+        let mut tx = self
+            .pool()
+            .begin()
+            .await
+            .sql_context("Failed to start local account transaction")?;
+        for update in updates {
+            if !exchange_local_account_record(&mut *tx, update).await? {
+                tx.rollback()
+                    .await
+                    .sql_context("Failed to roll back local account transaction")?;
+                return Ok(false);
+            }
+        }
+        tx.commit()
+            .await
+            .sql_context("Failed to commit local account transaction")?;
+        Ok(true)
     }
 
     async fn local_account_names(&self) -> Result<Vec<String>> {
@@ -1541,6 +1665,7 @@ impl SqliteCache {
                 &private_history_url(),
                 Some(policy),
                 Some(SqliteCacheLocation::Standalone(path)),
+                false,
             )
             .await?,
         ))
