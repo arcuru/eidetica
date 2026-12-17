@@ -292,7 +292,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_direct_dependency_repairs_peer_link_without_redundant_commits() -> Result<()>
     {
-        let (_, sync, roots) = graph(3).await?;
+        let (_instance, sync, roots) = graph(3).await?;
         let [parent, dependency, later_dependency] = roots.as_slice() else {
             unreachable!();
         };
