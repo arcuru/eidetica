@@ -899,6 +899,170 @@ async fn standalone_logout_does_not_wait_for_its_in_flight_ticket() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_ticket_wait_allows_same_session_browsing_and_preference_changes() {
+    use eidetica::{
+        account::SyncSettings,
+        backend::database::InMemory,
+        sync::{Address, DatabaseTicket, transports::http::HttpTransport},
+    };
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        task::JoinSet,
+        time::timeout,
+    };
+
+    let installation = Installation::new().await;
+    let mut daemon = installation.start().await;
+    let client = installation.connect().await;
+    let mut alice = client.login_account("alice", ALICE).await.unwrap();
+    let key = alice.get_default_key().unwrap();
+
+    let (peer, mut owner) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::with_password("bob", BOB),
+    )
+    .await
+    .unwrap();
+    peer.enable_sync().await.unwrap();
+    let sync = peer.sync().unwrap();
+    sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+        .await
+        .unwrap();
+    sync.accept_connections().await.unwrap();
+    let upstream = sync.get_server_address_for("http").await.unwrap();
+    let owner_key = owner.get_default_key().unwrap();
+    let mut settings = Doc::new();
+    settings.set("name", "Already tracked");
+    let db = owner.create_database(settings, &owner_key).await.unwrap();
+    let root = db.root_id();
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let direct = db.share_ticket().await.unwrap();
+    alice
+        .join(
+            &direct,
+            &key,
+            Permission::Read,
+            SyncSettings::disabled(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (mut gui, browser) = start_gui(&installation.native).await;
+    let jar = browser.login("alice", ALICE).await;
+    let detail = format!("/dashboard/database?id={root}");
+    let page = browser.page(&detail, &jar).await;
+    assert!(page.contains("Already tracked"));
+
+    let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ticket = DatabaseTicket::with_addresses(
+        root.clone(),
+        vec![Address::http(gate.local_addr().unwrap().to_string())],
+    )
+    .to_string();
+    let fields = [
+        ("generation", generation(&page)),
+        ("ticket", &ticket),
+        ("permission", "read"),
+    ];
+    let pending = browser.post("/dashboard/track", &jar, &fields);
+    tokio::pin!(pending);
+    // The retry has reached its only ticket address, but the relay has not
+    // forwarded anything to the real peer yet.
+    let waiting_peer = tokio::select! {
+        peer = timeout(Duration::from_secs(10), gate.accept()) => {
+            peer.expect("ticket did not reach the relay").unwrap().0
+        }
+        result = &mut pending => panic!("ticket returned {} before reaching the relay", result.status()),
+    };
+    let changed = SyncSettings::disabled().with_interval(123);
+    let root_text = root.to_string();
+    let edit_during_join = async {
+        let current = timeout(Duration::from_secs(5), browser.page(&detail, &jar))
+            .await
+            .expect("same-session browse waited for ticket");
+        assert!(current.contains("Already tracked"));
+        let prefs = [
+            ("generation", generation(&current)),
+            ("id", &root_text),
+            ("enabled", "false"),
+            ("sync_on_commit", "false"),
+            ("interval_seconds", "123"),
+        ];
+        let response = timeout(
+            Duration::from_secs(5),
+            browser.post("/dashboard/database/sync", &jar, &prefs),
+        )
+        .await
+        .expect("same-session preference write waited for ticket");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()["location"], detail.as_str());
+    };
+    tokio::select! {
+        () = edit_during_join => {},
+        result = &mut pending => panic!("ticket returned {} before releasing the gate", result.status()),
+    }
+
+    // Release the existing connection and relay any additional connections
+    // needed for the actual authorization and transfer. Dropping the relay
+    // on completion cancels its connection tasks, including idle keep-alives.
+    let relay = async {
+        async fn forward(mut inbound: TcpStream, upstream: String) {
+            let mut outbound = TcpStream::connect(upstream).await.unwrap();
+            tokio::io::copy_bidirectional(&mut inbound, &mut outbound)
+                .await
+                .unwrap();
+        }
+        let mut connections = JoinSet::new();
+        connections.spawn(forward(waiting_peer, upstream.clone()));
+        loop {
+            tokio::select! {
+                incoming = gate.accept() => {
+                    connections.spawn(forward(incoming.unwrap().0, upstream.clone()));
+                }
+                Some(result) = connections.join_next() => result.unwrap(),
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = &mut pending => result,
+        () = relay => unreachable!("relay stopped before the ticket completed"),
+    };
+    let status = result.status();
+    let body = result.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Access granted and recorded locally"));
+    assert!(body.contains(&root_text));
+    assert!(
+        browser
+            .page(&detail, &jar)
+            .await
+            .contains("Already tracked")
+    );
+
+    let fresh = installation.connect().await;
+    let alice = fresh.login_account("alice", ALICE).await.unwrap();
+    assert_eq!(
+        alice
+            .tracked_database(root)
+            .await
+            .unwrap()
+            .unwrap()
+            .sync_settings,
+        changed
+    );
+    gui.kill().await.unwrap();
+    daemon.kill().await.unwrap();
+    sync.stop_server().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standalone_ticket_and_target_decisions_use_ordinary_service() {
     use eidetica::{
         account::{IdentityRegistration, SyncSettings},
