@@ -1880,7 +1880,8 @@ impl AccountSession {
     /// * `database_id` - The ID of the database to stop tracking
     ///
     /// # Errors
-    /// Returns `DatabaseNotTracked` if the database is not in the account's list
+    /// Returns `DatabaseNotTracked` if the database is not in the account's list.
+    /// Blob cleanup or sync refresh may fail after the removal has committed.
     pub async fn untrack_database(&mut self, database_id: &ID) -> Result<()> {
         self.update_local_state(|state| {
             state
@@ -1892,23 +1893,20 @@ impl AccountSession {
             Ok(())
         })
         .await?;
-        if self.caller_state.is_none() {
-            // The existing exchange is the only RPC needed. Daemons that
-            // support wanted blobs release pins as part of that exchange.
-            #[cfg(all(unix, feature = "service"))]
-            if self.instance.remote_connection().is_some() {
-                return Ok(());
-            }
-            // Release only this registration's blob ownership, re-checked
-            // under the blob lock so a registration tracked again meanwhile
-            // keeps its set. If this step is interrupted, reconciliation
-            // releases records whose registration no longer exists.
-            let owner = self.blob_owner(database_id)?;
-            self.instance
-                .release_if_unregistered(&owner, database_id)
-                .await?;
+        if self.caller_state.is_some() {
+            return Ok(());
         }
-        self.refresh_local_sync().await?;
-        Ok(())
+        // Daemons finish the committed exchange within the same RPC.
+        #[cfg(all(unix, feature = "service"))]
+        if self.instance.remote_connection().is_some() {
+            return Ok(());
+        }
+        super::local_state::finish_exchange(
+            &self.instance,
+            &self.login_id,
+            self.account.id(),
+            std::slice::from_ref(database_id),
+        )
+        .await
     }
 }

@@ -144,6 +144,37 @@ pub(crate) async fn refresh_sync(
     Ok(())
 }
 
+/// Finish a committed local exchange without letting an abandoned pin keep
+/// stale sync policy active. Pin cleanup can also run during reconciliation.
+pub(crate) async fn finish_exchange(
+    instance: &Instance,
+    login_id: &str,
+    account_id: &ID,
+    removed: &[ID],
+) -> Result<()> {
+    let cleanup: Result<()> = async {
+        if !removed.is_empty() {
+            let owner = crate::instance::wanted_blobs::BlobOwner::new(login_id, account_id)?;
+            for database in removed {
+                // A concurrent retrack keeps its new wanted set.
+                instance.release_if_unregistered(&owner, database).await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    // Release has dropped the blob lock, including on error.
+    let refresh = refresh_sync(instance, login_id, account_id).await;
+    if let Err(cleanup_error) = cleanup {
+        if let Err(refresh_error) = refresh {
+            tracing::warn!(error = %refresh_error, "Failed to refresh sync after blob cleanup failed");
+        }
+        return Err(cleanup_error);
+    }
+    refresh
+}
+
 #[cfg(all(test, unix, feature = "service"))]
 mod tests {
     use super::*;
