@@ -16,6 +16,7 @@ use super::{
 /// Returns whether a recipient proof is required before transmitting the batch.
 pub(super) async fn requires_recipient_proof(
     instance: &Instance,
+    cache: &history::SettingsCache,
     entries: &[Entry],
     recipient: Option<&PublicKey>,
 ) -> Result<bool> {
@@ -28,7 +29,7 @@ pub(super) async fn requires_recipient_proof(
     let mut protected = false;
     for tree in trees {
         let cut = engine.verified_snapshot(&tree).await?;
-        match history::read_access_at(instance, &tree, &cut, recipient).await? {
+        match history::cached_read_access(instance, &tree, &cut, recipient, cache).await? {
             ReadAccess::Public => {}
             ReadAccess::Recipient => protected = true,
             ReadAccess::Denied => {
@@ -66,18 +67,27 @@ pub(super) async fn connect_recipient(
 
 pub(super) async fn send_to_address(
     instance: &Instance,
+    cache: &history::SettingsCache,
     transport: &dyn SyncTransport,
     address: &Address,
     entries: Vec<Entry>,
     recipient: Option<&PublicKey>,
 ) -> Result<SyncResponse> {
     let channel = match recipient {
-        Some(key) if requires_recipient_proof(instance, &entries, Some(key)).await? => {
+        Some(key) if requires_recipient_proof(instance, cache, &entries, Some(key)).await? => {
             Some(connect_recipient(transport, address, key).await?)
         }
         _ => None,
     };
-    send_entries(instance, transport, address, entries, channel.as_ref()).await
+    send_entries(
+        instance,
+        cache,
+        transport,
+        address,
+        entries,
+        channel.as_ref(),
+    )
+    .await
 }
 
 /// Recheck at transport submission, after any route race or recipient proof.
@@ -85,12 +95,19 @@ pub(super) async fn send_to_address(
 /// registration handshake answered as the expected device.
 pub(super) async fn send_entries(
     instance: &Instance,
+    cache: &history::SettingsCache,
     transport: &dyn SyncTransport,
     address: &Address,
     entries: Vec<Entry>,
     authenticated: Option<&RecipientConnection>,
 ) -> Result<SyncResponse> {
-    requires_recipient_proof(instance, &entries, authenticated.map(|conn| &conn.key)).await?;
+    requires_recipient_proof(
+        instance,
+        cache,
+        &entries,
+        authenticated.map(|conn| &conn.key),
+    )
+    .await?;
     let request = SyncRequest::SendEntries(entries);
     match authenticated {
         Some(conn) => conn.channel.send_request(&request).await,
