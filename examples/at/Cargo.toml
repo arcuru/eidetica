@@ -1,0 +1,15 @@
+[package]
+name = "example-at"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Reopen a bookmarked Eidetica snapshot after restart"
+publish = false
+
+[dependencies]
+eidetica = { path = "../../crates/lib", default-features = false, features = ["sqlite"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

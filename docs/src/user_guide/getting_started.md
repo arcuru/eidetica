@@ -233,6 +233,8 @@ For complete working examples, see:
 
 - **[Merge Lab Example](https://github.com/arcuru/eidetica/blob/main/examples/mergelab/README.md)** - Offline writes and reconciliation through manual signed-entry exchange
 
+- **[Snapshot Bookmark Example](https://github.com/arcuru/eidetica/blob/main/examples/at/README.md)** - Save a database snapshot and read it after restarting, alongside the current SQLite view
+
 ## Next Steps
 
 After getting familiar with the basics, you might want to explore:

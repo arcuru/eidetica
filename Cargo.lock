@@ -1462,6 +1462,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-at"
+version = "0.2.0"
+dependencies = [
+ "eidetica",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "example-chat"
 version = "0.2.0"
 dependencies = [
