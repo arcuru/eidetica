@@ -9,11 +9,18 @@ use crate::{
 };
 
 mod table;
-use table::{Page, PageRequest};
+use table::{DeltaPage, DeltaRequest, Page, PageRequest};
+
+enum ProjectionRequest<'a> {
+    Doc,
+    Table(PageRequest<'a>),
+    Delta(&'a ReadContext, DeltaRequest<'a>),
+}
 
 enum Projection {
     Doc(ComputedDoc),
     Table(Page),
+    Delta(DeltaPage),
 }
 
 impl StateReader<'_> {
@@ -39,11 +46,11 @@ impl StateReader<'_> {
         on_cut_mask: impl FnMut(bool),
     ) -> Result<ComputedDoc> {
         match self
-            .read_bounded_inner(context, store, limits, None, on_cut_mask)
+            .read_bounded_inner(context, store, limits, ProjectionRequest::Doc, on_cut_mask)
             .await?
         {
             Projection::Doc(doc) => Ok(doc),
-            Projection::Table(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 
@@ -52,9 +59,9 @@ impl StateReader<'_> {
         context: &ReadContext,
         store: &str,
         limits: ReadLimits,
-        page: Option<PageRequest<'_>>,
+        request: ProjectionRequest<'_>,
     ) -> Result<Projection> {
-        self.read_bounded_inner(context, store, limits, page, |_| {})
+        self.read_bounded_inner(context, store, limits, request, |_| {})
             .await
     }
 
@@ -63,7 +70,7 @@ impl StateReader<'_> {
         context: &ReadContext,
         store: &str,
         limits: ReadLimits,
-        page: Option<PageRequest<'_>>,
+        request: ProjectionRequest<'_>,
         mut on_cut_mask: impl FnMut(bool),
     ) -> Result<Projection> {
         self.admit(context.database(), StateOperation::ReadDoc { store })?;
@@ -96,47 +103,45 @@ impl StateReader<'_> {
                 anchor: &anchor,
                 budget: &mut budget,
             };
-            let cold = page.is_some();
+            let cold = !matches!(request, ProjectionRequest::Doc);
             let settings = read.settings(&anchor, true, cold).await.map_err(mask)?;
             let current = self.allowed(&settings, read.budget).await?;
             if !current {
                 set_cut_mask(true);
             }
-            if context.scope() != ReadScope::Verified {
-                return Err(if current {
-                    StateError::UnsupportedProjection
-                } else {
-                    StateError::Denied
+            let (changed, historical) = self.prove_cut(&mut read, context, current, cold).await?;
+            if let ProjectionRequest::Delta(after, _) = &request {
+                self.prove_cut(&mut read, after, current, true).await?;
+            }
+            // A historical grant for one cut does not unmask anything
+            // about the other cut, including exhaustion during its proof.
+            if !current {
+                read.budget.checkpoint()?;
+                set_cut_mask(false);
+            }
+            match request {
+                ProjectionRequest::Table(request) => {
+                    return read
+                        .page(context, store, request)
+                        .await
+                        .map(Projection::Table);
                 }
-                .into());
+                ProjectionRequest::Delta(after, request) => {
+                    return read
+                        .table_delta(context, after, store, request)
+                        .await
+                        .map(Projection::Delta);
+                }
+                ProjectionRequest::Doc => {}
             }
             let cut = context.snapshot();
-            charge(read.budget.tips(), cut.len())?;
-            let changed = read.suffix(cut, cold).await?;
             let unchanged =
                 |name: &str| changed.as_ref().is_some_and(|names| !names.contains(name));
             let settings = if unchanged(SETTINGS) {
-                if !current {
-                    return Err(StateError::Denied.into());
-                }
                 Some(settings)
-            } else if !current {
-                let historical = read.settings(cut, false, cold).await?;
-                if !self.allowed(&historical, read.budget).await? {
-                    return Err(StateError::Denied.into());
-                }
-                read.budget.checkpoint()?;
-                set_cut_mask(false);
-                Some(historical)
             } else {
-                None
+                historical
             };
-            if let Some(request) = page {
-                return read
-                    .page(context, store, request)
-                    .await
-                    .map(Projection::Table);
-            }
             let value = match (store, settings) {
                 (SETTINGS, Some(doc)) => doc,
                 (INDEX | SETTINGS, _) => read.fold(cut, store, unchanged(store)).await?,
@@ -163,6 +168,40 @@ impl StateReader<'_> {
                     error
                 }
             })
+    }
+
+    async fn prove_cut(
+        &self,
+        read: &mut Read<'_>,
+        context: &ReadContext,
+        current: bool,
+        cold: bool,
+    ) -> Result<(Option<HashSet<String>>, Option<Doc>)> {
+        if context.database() != read.tree {
+            return Err(StateError::InvalidBoundary.into());
+        }
+        if context.scope() != ReadScope::Verified {
+            return Err(StateError::UnsupportedProjection.into());
+        }
+        let cut = context.snapshot();
+        charge(read.budget.tips(), cut.len())?;
+        let changed = read.suffix(cut, cold).await?;
+        let historical = if current {
+            None
+        } else {
+            if changed
+                .as_ref()
+                .is_some_and(|names| !names.contains(SETTINGS))
+            {
+                return Err(StateError::Denied.into());
+            }
+            let settings = read.settings(cut, false, cold).await?;
+            if !self.allowed(&settings, read.budget).await? {
+                return Err(StateError::Denied.into());
+            }
+            Some(settings)
+        };
+        Ok((changed, historical))
     }
 
     async fn allowed(&self, settings: &Doc, budget: &mut CaptureBudget) -> Result<bool> {
@@ -602,6 +641,29 @@ struct Walk {
     seen: HashSet<ID>,
 }
 
+impl Walk {
+    fn new(tips: &Snapshot, budget: &mut CaptureBudget) -> Result<Self> {
+        charge(&mut budget.0.max_discovered, tips.len())?;
+        Ok(Self {
+            pending: tips.tips().to_vec(),
+            seen: tips.iter().cloned().collect(),
+        })
+    }
+
+    fn extend(&mut self, parents: Vec<ID>, budget: &mut CaptureBudget) -> Result<()> {
+        charge(&mut budget.0.max_edges, parents.len())?;
+        for parent in parents {
+            budget.checkpoint()?;
+            if !self.seen.contains(&parent) {
+                charge(&mut budget.0.max_discovered, 1)?;
+                self.seen.insert(parent.clone());
+                self.pending.push(parent);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod ordered_ids_tests {
     use super::super::tests::{instance, limits};
@@ -779,29 +841,6 @@ mod ordered_ids_tests {
                 matches!(result, Err(Error::State(error)) if error == expected),
                 "{label}: {result:?}"
             );
-        }
-        Ok(())
-    }
-}
-
-impl Walk {
-    fn new(tips: &Snapshot, budget: &mut CaptureBudget) -> Result<Self> {
-        charge(&mut budget.0.max_discovered, tips.len())?;
-        Ok(Self {
-            pending: tips.tips().to_vec(),
-            seen: tips.iter().cloned().collect(),
-        })
-    }
-
-    fn extend(&mut self, parents: Vec<ID>, budget: &mut CaptureBudget) -> Result<()> {
-        charge(&mut budget.0.max_edges, parents.len())?;
-        for parent in parents {
-            budget.checkpoint()?;
-            if !self.seen.contains(&parent) {
-                charge(&mut budget.0.max_discovered, 1)?;
-                self.seen.insert(parent.clone());
-                self.pending.push(parent);
-            }
         }
         Ok(())
     }
