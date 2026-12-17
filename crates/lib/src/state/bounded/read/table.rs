@@ -11,20 +11,20 @@ use std::cmp::Ordering;
 const WINDOW: usize = 128;
 
 #[derive(Debug)]
-pub(super) struct Cursor {
+pub(crate) struct Cursor {
     context: ReadContext,
     store: String,
     after: Vec<u8>,
 }
 
-pub(super) struct PageRequest<'a> {
+pub(crate) struct PageRequest<'a> {
     pub rows: usize,
     pub bytes: usize,
     pub cursor: Option<&'a Cursor>,
 }
 
 #[derive(Debug)]
-pub(super) struct Page {
+pub(crate) struct Page {
     pub rows: Vec<(Vec<u8>, Vec<u8>)>,
     pub next: Option<Cursor>,
     #[cfg(test)]
@@ -32,7 +32,7 @@ pub(super) struct Page {
 }
 
 #[derive(Debug)]
-pub(super) struct DeltaCursor {
+pub(crate) struct DeltaCursor {
     before: ReadContext,
     after: ReadContext,
     store: String,
@@ -40,7 +40,7 @@ pub(super) struct DeltaCursor {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct DeltaRequest<'a> {
+pub(crate) struct DeltaRequest<'a> {
     pub rows: usize,
     pub bytes: usize,
     pub cursor: Option<&'a DeltaCursor>,
@@ -51,9 +51,9 @@ type Change = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 #[derive(Debug)]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "private result pending service integration")
+    expect(dead_code, reason = "output pending the Table response binding")
 )]
-pub(super) struct DeltaPage {
+pub(crate) struct DeltaPage {
     pub rows: Vec<Change>,
     pub next: Option<DeltaCursor>,
     #[cfg(test)]
@@ -61,11 +61,7 @@ pub(super) struct DeltaPage {
 }
 
 impl StateReader<'_> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "private source pending service integration")
-    )]
-    async fn read_table_page(
+    pub(crate) async fn read_table_page(
         &self,
         context: &ReadContext,
         store: &str,
@@ -81,11 +77,7 @@ impl StateReader<'_> {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "private source pending service integration")
-    )]
-    async fn read_table_delta(
+    pub(crate) async fn read_table_delta(
         &self,
         before: &ReadContext,
         after: &ReadContext,

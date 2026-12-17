@@ -31,6 +31,7 @@ use crate::{
 
 use super::{ReadError, client::framing::CheckedBody, wire::*};
 
+mod table;
 #[cfg(test)]
 mod tests;
 
@@ -425,6 +426,56 @@ fn engine_error(error: crate::Error) -> ReadError {
     }
 }
 
+// Created only after the request's signer proof and half-close. Unbound
+// operation adapters must not be selected by the RPC until their inputs are
+// covered by that same proof.
+struct ReadExecution<'a> {
+    plan: &'a Plan,
+    reader: StateReader<'a>,
+    admission: Option<&'a StateAdmission>,
+    limits: ReadLimits,
+}
+
+impl<'a> ReadExecution<'a> {
+    fn new(
+        instance: &'a Instance,
+        admission: Option<&'a StateAdmission>,
+        plan: &'a Plan,
+        deadline: Instant,
+    ) -> Result<Self, ReadError> {
+        // Native credential records cannot be reached through this endpoint.
+        if &plan.database == instance.users_db_id() {
+            return Err(ReadError::Denied);
+        }
+        let reader = StateReader::from_proven_signer(instance, plan.key.clone(), &plan.identity)
+            .with_admission(admission);
+        let limits = ReadLimits {
+            max_tips: MAX_TIPS,
+            max_entries: READ_ENTRIES,
+            max_bytes: READ_BYTES,
+            max_discovered: READ_DISCOVERED,
+            max_edges: READ_EDGES,
+            deadline,
+        };
+        Ok(Self {
+            plan,
+            reader,
+            admission,
+            limits,
+        })
+    }
+
+    fn recheck_store(&self, store: &str) -> Result<(), ReadError> {
+        if self
+            .admission
+            .is_some_and(|admit| !admit(&self.plan.database, StateOperation::ReadDoc { store }))
+        {
+            return Err(ReadError::Refused);
+        }
+        check_deadline(self.limits.deadline)
+    }
+}
+
 fn produce<'a>(
     instance: &'a Instance,
     admission: Option<&'a StateAdmission>,
@@ -433,29 +484,18 @@ fn produce<'a>(
     budget: &'a watch::Sender<Budget>,
 ) -> impl Stream<Item = Result<ReadFrame, ReadError>> + 'a {
     async_stream::try_stream! {
-        // Native credential records cannot be reached through this endpoint.
-        if &plan.database == instance.users_db_id() {
-            Err(ReadError::Denied)?;
-        }
-        let limits = ReadLimits {
-            max_tips: MAX_TIPS,
-            max_entries: READ_ENTRIES,
-            max_bytes: READ_BYTES,
-            max_discovered: READ_DISCOVERED,
-            max_edges: READ_EDGES,
-            deadline: budget.borrow().deadline,
-        };
-        let reader = StateReader::from_proven_signer(instance, plan.key.clone(), &plan.identity)
-            .with_admission(admission);
+        let deadline = budget.borrow().deadline;
+        let execution = ReadExecution::new(instance, admission, &plan, deadline)?;
+        let limits = execution.limits;
         let context = match &plan.operation {
             Operation::Capture => {
-                let cut = reader.capture_bounded(&plan.database, limits).await.map_err(engine_error)?;
+                let cut = execution.reader.capture_bounded(&plan.database, limits).await.map_err(engine_error)?;
                 let context = plan.wire_context(producer, cut.snapshot());
                 yield frame(read_frame::Frame::Start(context.clone()));
                 context
             }
             Operation::State { at, store } => {
-                let projection = reader.read_doc_bounded_with_cut_mask(&plan.context(at), store, limits, |hide| {
+                let projection = execution.reader.read_doc_bounded_with_cut_mask(&plan.context(at), store, limits, |hide| {
                     // Retain the last phase even if the watchdog drops the engine future.
                     budget.send_modify(|budget| budget.phase = if hide { Phase::MaskedCut } else { Phase::Work });
                 })
@@ -467,17 +507,11 @@ fn produce<'a>(
                 let context = plan.wire_context(producer, at);
                 yield frame(read_frame::Frame::Start(context.clone()));
                 // The independent admission policy can stop delivery after Start.
-                let recheck = || {
-                    if admission.is_some_and(|admit| !admit(&plan.database, StateOperation::ReadDoc { store })) {
-                        return Err(ReadError::Refused);
-                    }
-                    check_deadline(limits.deadline)
-                };
                 for chunk in body.chunks(CHUNK_BYTES) {
-                    recheck()?;
+                    execution.recheck_store(store)?;
                     yield frame(read_frame::Frame::Data(chunk.to_vec()));
                 }
-                recheck()?;
+                execution.recheck_store(store)?;
                 context
             }
         };
