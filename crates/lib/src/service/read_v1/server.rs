@@ -209,6 +209,9 @@ impl reads_server::Reads for ReadService {
             chunk_bytes: CHUNK_BYTES as u32,
             object_bytes: OBJECT_BYTES as u32,
             state_v1: true,
+            #[cfg(test)]
+            table_v1: self.table_delivery,
+            #[cfg(not(test))]
             table_v1: false,
         }))
     }

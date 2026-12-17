@@ -45,6 +45,10 @@ pub(super) fn key() -> DatabaseKey {
     DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x53; 32]).unwrap())
 }
 
+fn verified(db: ID, cut: Cut) -> crate::state::ReadContext {
+    crate::state::ReadContext::at(db, cut, crate::state::ReadScope::Verified)
+}
+
 pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
     let public = key.public_key();
     Query {
@@ -702,6 +706,21 @@ enum Script {
     StrayTableStart,
     StrayTableComplete,
     StrayTableFailure,
+    Table(TableScript),
+}
+
+#[derive(Clone, Copy)]
+enum TableScript {
+    Complete,
+    InvalidCaps,
+    ChangedProducer,
+    WrongStart(fn(&mut Context)),
+    WrongEnd(fn(&mut End)),
+    BadData(&'static [u8]),
+    MissingTerminal,
+    ExtraFrame,
+    LostTrailers,
+    Failure(Outcome),
 }
 
 #[derive(Clone, Copy)]
@@ -832,9 +851,13 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
-            state_v1: !matches!(self, Script::CaptureOnly),
-            table_v1: false,
-            chunk_bytes: CHUNK_BYTES as u32,
+            state_v1: !matches!(self, Script::CaptureOnly | Script::Table(_)),
+            table_v1: matches!(self, Script::Table(_)),
+            chunk_bytes: match self {
+                Script::Table(TableScript::InvalidCaps) => 0,
+                Script::Table(_) => 16,
+                _ => CHUNK_BYTES as u32,
+            },
             object_bytes: if matches!(self, Script::OversizedObject) {
                 1
             } else {
@@ -871,7 +894,7 @@ impl reads_server::Reads for Script {
                 return;
             }
             let mut challenge = Challenge { producer: PRODUCER.to_vec(), nonce: (16..48).collect() };
-            if matches!(script, Script::ChangedProducer) {
+            if matches!(script, Script::ChangedProducer | Script::Table(TableScript::ChangedProducer)) {
                 challenge.producer[0] ^= 1;
             }
             yield frame(Frame::Challenge(challenge.clone()));
@@ -891,6 +914,59 @@ impl reads_server::Reads for Script {
                 return;
             }
             let mut context = plan.wire_context(PRODUCER, &Cut::from([plan.database.clone()]));
+            if let Script::Table(script) = script {
+                let Operation::Table(table) = plan.operation else { panic!("expected Table query") };
+                if let TableScript::WrongStart(mutate) = script {
+                    mutate(&mut context);
+                }
+                yield frame(Frame::Start(context.clone()));
+                let empty = table.selection.base.as_ref() == Some(&table.selection.target);
+                let first = table.after.is_none();
+                let bytes: &[u8] = if empty { b"" } else if first {
+                    b"\x08\x0a\x00\x1a\x04null" // insert empty key
+                } else {
+                    b"\x09\x0a\x01z\x12\x04null" // delete z
+                };
+                if let TableScript::BadData(bytes) = script {
+                    yield frame(Frame::Data(bytes.to_vec()));
+                } else {
+                    for chunk in bytes.chunks(1) {
+                        yield frame(Frame::Data(chunk.to_vec()));
+                    }
+                }
+                if matches!(script, TableScript::MissingTerminal) { return; }
+                let mut end = if let TableScript::Failure(outcome) = script {
+                    End { outcome: outcome.into(), context: None, table: None }
+                } else {
+                    use table_completion::Disposition;
+                    End {
+                        outcome: Outcome::Complete.into(),
+                        context: Some(context),
+                        table: Some(TableCompletion {
+                            row_count: u32::from(!empty),
+                            body_bytes: match script {
+                                TableScript::BadData(bytes) => bytes.len(),
+                                _ => bytes.len(),
+                            } as u32,
+                            disposition: Some(if first && !empty {
+                                Disposition::More(vec![])
+                            } else {
+                                Disposition::Exhausted(true)
+                            }),
+                        }),
+                    }
+                };
+                if let TableScript::WrongEnd(mutate) = script { mutate(&mut end); }
+                yield frame(Frame::End(end));
+                if matches!(script, TableScript::ExtraFrame) {
+                    yield frame(Frame::Data(vec![0]));
+                }
+                if matches!(script, TableScript::LostTrailers) {
+                    tokio::task::yield_now().await;
+                    Err(Status::unavailable("injected loss after Table Complete"))?;
+                }
+                return;
+            }
             match script {
                 Script::OversizedStart => {
                     context.at.as_mut().unwrap().tips = vec![plan.database.to_string(); MAX_TIPS + 1];
@@ -981,6 +1057,35 @@ async fn scripted_read_with(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
+    with_script_with_status(script, initial_ok, omit_trailers, |client| async move {
+        let db = ID::parse(FIXTURE_DB).unwrap();
+        if let Some(max_bytes) = state_max_bytes {
+            let at = crate::state::ReadContext::at(
+                db.clone(),
+                Cut::from([db]),
+                crate::state::ReadScope::Verified,
+            );
+            client
+                .read_state(&key, &at, "table", max_bytes)
+                .await
+                .map(|doc| doc.source)
+        } else {
+            client.capture(&key, &db).await
+        }
+    })
+    .await
+}
+
+async fn with_script<T>(script: Script, run: impl AsyncFnOnce(ReadClient) -> T) -> T {
+    with_script_with_status(script, false, false, run).await
+}
+
+async fn with_script_with_status<T>(
+    script: Script,
+    initial_ok: bool,
+    omit_trailers: bool,
+    run: impl AsyncFnOnce(ReadClient) -> T,
+) -> T {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -1018,31 +1123,168 @@ async fn scripted_read_with(
             }),
     );
     let client = ReadClient::connect(path).await.unwrap();
-    let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), async {
-        if let Some(max_bytes) = state_max_bytes {
-            let at = crate::state::ReadContext::at(
-                db.clone(),
-                Cut::from([db]),
-                crate::state::ReadScope::Verified,
-            );
-            client
-                .read_state(&key, &at, "table", max_bytes)
-                .await
-                .map(|doc| doc.source)
-        } else {
-            client.capture(&key, &db).await
-        }
-    })
-    .await
-    .unwrap();
-    drop((client, stop));
+    let result = timeout(Duration::from_secs(5), run(client)).await.unwrap();
+    drop(stop);
     timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     result
+}
+
+const TABLE_BUDGET: super::TableBudget = super::TableBudget {
+    rows: 1,
+    bytes: 128,
+};
+
+fn table_cuts() -> (crate::state::ReadContext, crate::state::ReadContext) {
+    let db = ID::parse(FIXTURE_DB).unwrap();
+    (
+        verified(db.clone(), Cut::from([db.clone()])),
+        verified(db, Cut::from([ID::parse(FIXTURE_TIP).unwrap()])),
+    )
+}
+
+async fn scripted_table(script: Script) -> Result<super::TablePage, ReadError> {
+    with_script(script, |client| async move {
+        let (base, target) = table_cuts();
+        client
+            .read_table(&key(), &target, "rows", Some(&base), TABLE_BUDGET, None)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn table_sdk_resumes_exact_delta_with_changed_budget() {
+    use super::TableDisposition::{Exhausted, More};
+    let (base, target) = table_cuts();
+    let first = scripted_table(Script::Table(TableScript::Complete))
+        .await
+        .unwrap();
+    assert_eq!(first.source.at, target);
+    assert_eq!(first.source.producer, PRODUCER);
+    assert_eq!(first.base.as_ref(), Some(&base));
+    assert_eq!(first.body_bytes, 9);
+    let [row] = first.rows.as_slice() else {
+        panic!("expected one insertion")
+    };
+    assert_eq!(row.key, "");
+    assert_eq!(row.old_json, None);
+    assert_eq!(row.new_json.as_deref(), Some(b"null".as_slice()));
+    let More(position) = first.disposition else {
+        panic!("expected More at empty key")
+    };
+    with_script(Script::Table(TableScript::Complete), |client| async move {
+        let signer = key();
+        let other = DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x54; 32]).unwrap());
+        for (signer, target, store, base) in [
+            (&signer, &target, "other", Some(&base)),
+            (&signer, &target, "rows", None),
+            (&signer, &base, "rows", Some(&base)),
+            (&signer, &target, "rows", Some(&target)),
+            (&other, &target, "rows", Some(&base)),
+        ] {
+            assert!(matches!(
+                client
+                    .read_table(signer, target, store, base, TABLE_BUDGET, Some(&position))
+                    .await,
+                Err(ReadError::InvalidData("Table position scope mismatch"))
+            ));
+        }
+        let budget = super::TableBudget { rows: 2, bytes: 10 };
+        let page = client
+            .read_table(
+                &signer,
+                &target,
+                "rows",
+                Some(&base),
+                budget,
+                Some(&position),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(page.disposition, Exhausted));
+        let [row] = page.rows.as_slice() else {
+            panic!("expected one deletion")
+        };
+        assert_eq!(row.key, "z");
+        assert_eq!(row.old_json.as_deref(), Some(b"null".as_slice()));
+        assert_eq!(row.new_json, None);
+        let empty = client
+            .read_table(&signer, &target, "rows", Some(&target), budget, None)
+            .await
+            .unwrap();
+        assert!(matches!(empty.disposition, Exhausted));
+        assert!(empty.rows.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn table_sdk_rejects_mismatched_context_and_completion() {
+    use TableScript::*;
+    use table_completion::Disposition;
+    for script in [
+        ChangedProducer,
+        WrongStart(|s| s.producer[0] ^= 1),
+        WrongStart(|s| s.store.push('x')),
+        WrongStart(|s| s.format = Format::Doc.into()),
+        WrongStart(|s| s.projection.push('x')),
+        WrongStart(|s| s.at = s.table.as_ref().unwrap().base.clone()),
+        WrongStart(|s| s.table.as_mut().unwrap().base = None),
+        WrongStart(|s| s.table.as_mut().unwrap().mode = TableMode::Page.into()),
+        WrongStart(|s| s.table.as_mut().unwrap().max_body_bytes -= 1),
+        WrongStart(|s| s.table.as_mut().unwrap().after_key = Some(vec![])),
+        WrongEnd(|e| e.context.as_mut().unwrap().store.push('x')),
+        WrongEnd(|e| e.table = None),
+        WrongEnd(|e| e.table.as_mut().unwrap().disposition = None),
+        WrongEnd(|e| e.table.as_mut().unwrap().disposition = Some(Disposition::Exhausted(false))),
+        WrongEnd(|e| {
+            e.table.as_mut().unwrap().disposition = Some(Disposition::More(b"z".to_vec()))
+        }),
+        WrongEnd(|e| e.table.as_mut().unwrap().body_bytes -= 1),
+        WrongEnd(|e| e.table.as_mut().unwrap().row_count = 0),
+        WrongEnd(|e| e.outcome = Outcome::Refused.into()),
+        BadData(b""),
+        BadData(b"\x80"),
+        BadData(b"\x88\x00\x0a\x00\x1a\x04null"),
+        BadData(b"\x09\x0a\x01\xff\x1a\x04null"),
+        BadData(b"\x08\x0a\x00\x1a\x04NULL"),
+        ExtraFrame,
+        Failure(Outcome::StoreNotFound),
+    ] {
+        let result = scripted_table(Script::Table(script)).await;
+        assert!(
+            matches!(result, Err(ReadError::InvalidData(_))),
+            "{result:?}"
+        );
+    }
+    for script in [MissingTerminal, LostTrailers] {
+        assert!(matches!(
+            scripted_table(Script::Table(script)).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+    assert!(matches!(
+        scripted_table(Script::Table(BadData(&[1; 17]))).await,
+        Err(ReadError::LocalLimit)
+    ));
+    assert!(matches!(
+        scripted_table(Script::Table(Failure(Outcome::Refused))).await,
+        Err(ReadError::Refused)
+    ));
+    assert!(matches!(
+        scripted_table(Script::Table(Failure(Outcome::Limit))).await,
+        Err(ReadError::Limit)
+    ));
+    for script in [Script::Complete, Script::Table(InvalidCaps)] {
+        assert!(matches!(
+            scripted_table(script).await,
+            Err(ReadError::Unsupported)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -1401,7 +1643,7 @@ async fn capture_denies_replayed_proof_before_admission() {
         .await
         .unwrap()
         .into_inner();
-    assert!(!caps.table_v1);
+    assert!(caps.table_v1);
     let mut proof = None;
     for (query, expected) in [
         (query.clone(), Outcome::Complete),
@@ -1545,6 +1787,29 @@ async fn table_delivery_completes_signed_bounded_suffixes() -> crate::Result<()>
         .with_state_admission(Arc::new(move |_, _| remaining.fetch_sub(1, Relaxed) != 0));
     let (stop, shutdown) = watch::channel(());
     let task = tokio::spawn(server.run(shutdown));
+    let sdk = ReadClient::connect(&path).await.unwrap();
+    let at = verified(db.root_id().clone(), before.clone());
+    let budget = super::TableBudget { rows: 2, bytes: 9 };
+    let first = sdk
+        .read_table(&key, &at, "rows", None, budget, None)
+        .await
+        .unwrap();
+    assert_eq!(first.source.at, at);
+    assert_eq!(first.rows[0].key, "");
+    let super::TableDisposition::More(position) = first.disposition else {
+        panic!("expected continuation at empty key");
+    };
+    let last = sdk
+        .read_table(&key, &at, "rows", None, budget, Some(&position))
+        .await
+        .unwrap();
+    assert!(matches!(
+        last.disposition,
+        super::TableDisposition::Exhausted
+    ));
+    assert_eq!(last.rows[0].key, "a");
+    assert_eq!(last.rows[0].new_json.as_deref(), Some(b"\"x\"".as_slice()));
+    drop(sdk);
     let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
         .unwrap()
         .connect()

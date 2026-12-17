@@ -1,5 +1,4 @@
 //! Table-only body and completion, independent of the shared Reads envelope.
-//! Not reachable until the Table request and delivery bindings are installed.
 
 use prost::{Message, encoding};
 
@@ -9,10 +8,14 @@ const MAX_ROWS: usize = 4096;
 const MAX_KEY_BYTES: usize = 16 * 1024;
 const INVALID_RECORD: ReadError = ReadError::InvalidData("invalid Table record");
 
-#[derive(Clone, Copy)]
-pub(super) struct Budget {
-    pub(super) rows: usize,
-    pub(super) bytes: usize,
+/// Per-request limits for a Table suffix. The encoded body limit excludes
+/// transport framing and control messages. Neither limit is silently clamped.
+#[derive(Clone, Copy, Debug)]
+pub struct Budget {
+    /// Maximum number of rows (1 to 4096).
+    pub rows: usize,
+    /// Maximum encoded body bytes (1 to the lesser of 32 MiB and the peer cap).
+    pub bytes: usize,
 }
 
 impl Budget {
@@ -51,10 +54,6 @@ pub(super) enum Disposition {
 }
 
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pending Table delivery binding")
-)]
 pub(super) struct Completion {
     pub(super) rows: usize,
     pub(super) bytes: usize,
@@ -62,10 +61,6 @@ pub(super) struct Completion {
 }
 
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pending Table delivery binding")
-)]
 pub(super) struct Encoded {
     pub(super) body: Vec<u8>,
     pub(super) completion: Completion,
@@ -164,10 +159,6 @@ pub(super) fn encode_prefix(
 
 /// The transport must discard this decoder on any error. Even successful
 /// body validation does not establish matching context or clean trailers.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pending Table delivery binding")
-)]
 pub(super) struct Decoder<'a> {
     mode: Mode,
     budget: Budget,
@@ -176,10 +167,6 @@ pub(super) struct Decoder<'a> {
     body: Vec<u8>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pending Table delivery binding")
-)]
 impl<'a> Decoder<'a> {
     pub(super) fn new(
         mode: Mode,
@@ -253,10 +240,6 @@ impl<'a> Decoder<'a> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pending Table delivery binding")
-)]
 fn take_field<'a>(record: &mut &'a [u8], tag: u8) -> Result<Option<&'a [u8]>, ReadError> {
     if record.first() != Some(&tag) {
         return Ok(None);
@@ -265,10 +248,6 @@ fn take_field<'a>(record: &mut &'a [u8], tag: u8) -> Result<Option<&'a [u8]>, Re
     take_delimited(record).map(Some)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pending Table delivery binding")
-)]
 fn take_delimited<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], ReadError> {
     // At most four base-128 groups can describe a length inside OBJECT_BYTES.
     // Bound Prost's input even for unterminated or overflowing varints.
