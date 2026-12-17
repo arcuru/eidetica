@@ -17,6 +17,16 @@ pub(crate) struct Cursor {
     after: Vec<u8>,
 }
 
+impl Cursor {
+    pub(crate) fn at(context: ReadContext, store: &str, after: &[u8]) -> Self {
+        Self {
+            context,
+            store: store.to_owned(),
+            after: after.to_vec(),
+        }
+    }
+}
+
 pub(crate) struct PageRequest<'a> {
     pub rows: usize,
     pub bytes: usize,
@@ -39,6 +49,17 @@ pub(crate) struct DeltaCursor {
     key: Vec<u8>,
 }
 
+impl DeltaCursor {
+    pub(crate) fn at(before: ReadContext, after: ReadContext, store: &str, key: &[u8]) -> Self {
+        Self {
+            before,
+            after,
+            store: store.to_owned(),
+            key: key.to_vec(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DeltaRequest<'a> {
     pub rows: usize,
@@ -49,10 +70,6 @@ pub(crate) struct DeltaRequest<'a> {
 type Change = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "output pending the Table response binding")
-)]
 pub(crate) struct DeltaPage {
     pub rows: Vec<Change>,
     pub next: Option<DeltaCursor>,
@@ -168,11 +185,7 @@ impl Read<'_> {
                     // This live row proves more data exists. Resume only after
                     // the last emitted row, not the internal window boundary.
                     let (last, _) = page.rows.last().ok_or(StateError::Limit)?;
-                    page.next = Some(Cursor {
-                        context: context.clone(),
-                        store: store.to_owned(),
-                        after: last.clone(),
-                    });
+                    page.next = Some(Cursor::at(context.clone(), store, last));
                     return Ok(page);
                 }
                 remaining -= size;
@@ -263,12 +276,7 @@ impl Read<'_> {
                 }
                 if rows.len() == request.rows || size > remaining {
                     let (last, _, _) = rows.last().ok_or(StateError::Limit)?;
-                    let next = DeltaCursor {
-                        before: before.clone(),
-                        after: after.clone(),
-                        store: store.to_owned(),
-                        key: last.clone(),
-                    };
+                    let next = DeltaCursor::at(before.clone(), after.clone(), store, last);
                     return Ok(DeltaPage {
                         rows,
                         next: Some(next),
