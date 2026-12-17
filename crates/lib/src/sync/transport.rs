@@ -5,7 +5,7 @@ use tokio::sync::oneshot;
 use tracing::info;
 
 use super::{
-    DatabaseTicket, Sync, SyncError, TRANSPORT_STATE_STORE,
+    BackgroundTask, DatabaseTicket, Sync, SyncError, TRANSPORT_STATE_STORE,
     background::BackgroundSync,
     background::SyncCommand,
     peer_types::Address,
@@ -20,6 +20,28 @@ use crate::{
 
 impl Sync {
     // === Network Transport Methods ===
+
+    /// Permanently shut down this sync engine and wait for its task to exit.
+    ///
+    /// This stops sync servers and cancels in-flight background request tasks.
+    /// It does not flush queued entries; flush separately if needed. All clones
+    /// of this Sync share the engine and cannot restart it after shutdown. If no
+    /// engine has been started, this does nothing.
+    pub async fn shutdown(&self) -> Result<()> {
+        let Some(background) = self.background_tx.get() else {
+            return Ok(());
+        };
+        let mut task = background.join.lock().await;
+        let Some(join) = task.as_mut() else {
+            return Ok(());
+        };
+        // If the receiver already closed, joining still reports its outcome.
+        let _ = background.send(SyncCommand::Shutdown).await;
+        // Keep the handle stored if this caller is cancelled while waiting.
+        let result = join.await;
+        *task = None;
+        result.map_err(|e| SyncError::Network(format!("Background sync task failed: {e}")))?
+    }
 
     /// Stop the running sync server (async version).
     ///
@@ -264,20 +286,18 @@ impl Sync {
         let sync_tree_id = self.sync_tree.root_id().clone();
         let instance = self.instance()?;
 
-        // Create the background sync and get command sender
-        let background_tx = BackgroundSync::start(
-            instance,
-            sync_tree_id,
-            Arc::clone(&self.queue),
-            Arc::clone(&self.peer_state),
-        );
-
-        // Initialize the command channel (can only be done once)
-        self.background_tx
-            .set(background_tx)
-            .map_err(|_| SyncError::ServerAlreadyRunning {
-                address: "command channel already initialized".to_string(),
-            })?;
+        self.background_tx.get_or_init(|| {
+            let (sender, join) = BackgroundSync::start(
+                instance,
+                sync_tree_id,
+                Arc::clone(&self.queue),
+                Arc::clone(&self.peer_state),
+            );
+            BackgroundTask {
+                sender,
+                join: tokio::sync::Mutex::new(Some(join)),
+            }
+        });
 
         Ok(())
     }
