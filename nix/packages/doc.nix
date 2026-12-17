@@ -89,6 +89,7 @@
     // {
       src = docSrc;
       cargoTestExtraArgs = "--doc --workspace --all-features";
+      doInstallCargoArtifacts = false;
     });
 in {
   builds = {
