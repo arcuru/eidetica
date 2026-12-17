@@ -100,6 +100,7 @@ The provider receives only the CID and byte range, not the requesting Database o
 HTTP and Iroh both return Bao-verified ranges; requesting `0..u64::MAX` receives the whole blob within the unchanged 64 MiB limit.
 Empty and past-EOF ranges follow the local range semantics.
 Neither partial nor whole network reads publish bytes to local storage or establish retention.
+Serving a peer does not refresh the provider's GC grace window or change its eviction order.
 An application can explicitly store received whole bytes with `Instance::put_blob`.
 
 ```rust,no_run

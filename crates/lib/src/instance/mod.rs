@@ -1352,7 +1352,8 @@ impl Instance {
         Ok(())
     }
 
-    /// Encode a range for a peer from local storage only.
+    /// Encode a range for a peer from local storage only, without refreshing
+    /// the blob's GC grace window.
     pub(crate) async fn encode_blob_range_for_peer(
         &self,
         cid: &ID,
@@ -1361,12 +1362,7 @@ impl Instance {
         crate::backend::validate_blob_cid(cid)?;
         let _guard = self.inner.blob_lock.lock().await;
         let engine = self.local_blob_engine()?;
-        let encoded = Self::encode_blob_range_local(engine.as_ref(), cid, range).await?;
-        if encoded.is_some() {
-            let now = self.inner.clock.now_millis() as i64;
-            engine.touch_blob_accessed(cid, now).await?;
-        }
-        Ok(encoded)
+        Self::encode_blob_range_local(engine.as_ref(), cid, range).await
     }
 
     /// Read and encode the chunk-aligned window without stamping access.
