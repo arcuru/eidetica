@@ -230,6 +230,47 @@ async fn structured_clones_cannot_change_a_transaction_that_is_committing() {
 }
 
 #[tokio::test]
+async fn structured_commit_rejects_public_config_writer_for_password_type() {
+    assert_public_config_writer_refused(false).await;
+}
+
+#[tokio::test]
+async fn structured_commit_rejects_public_config_writer_with_encrypted_data() {
+    assert_public_config_writer_refused(true).await;
+}
+
+async fn assert_public_config_writer_refused(with_data: bool) {
+    type Wrapped = PasswordStore<S>;
+    let (_instance, db) = database().await;
+    let tx = db.new_transaction().await.unwrap();
+    let mut wrapped = tx.get_store::<Wrapped>("subject").await.unwrap();
+    wrapped.initialize("test-password", Doc::new()).await.unwrap();
+    tx.commit().await.unwrap();
+    let before = db.snapshot().await.unwrap();
+
+    let tx = db.new_transaction().await.unwrap();
+    let mut wrapped = tx.get_store::<Wrapped>("subject").await.unwrap();
+    wrapped.open("test-password").unwrap();
+    let inner = wrapped.inner().await.unwrap();
+    assert!(inner.set_config(Doc::new()).await.is_err());
+    if with_data {
+        inner.apply(Lww::Set(7)).await.unwrap();
+    }
+    // Exercise the finalization policy with synthetic attribution metadata,
+    // without putting a plaintext config patch in the Entry builder.
+    tx.literal_registrations
+        .lock()
+        .unwrap()
+        .insert("subject".into());
+    tx.structured_config_writers
+        .lock()
+        .unwrap()
+        .insert("subject".into(), BTreeSet::from([A::TYPE_ID]));
+    assert!(tx.commit().await.is_err());
+    assert_eq!(db.snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
 async fn structured_warm_cache_cannot_replace_verified_history() {
     let (_instance, db) = database().await;
     let tx = db.new_transaction().await.unwrap();
