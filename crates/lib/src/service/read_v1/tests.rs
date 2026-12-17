@@ -1,5 +1,6 @@
 use std::{
-    pin::Pin,
+    future::{Future, poll_fn},
+    pin::{Pin, pin},
     sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
@@ -91,6 +92,11 @@ impl Script {
                 | Self::WatchComplete
         )
     }
+}
+
+struct ScriptedReads {
+    script: Script,
+    trailers: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -198,7 +204,7 @@ impl HttpBody for FramedBody {
 }
 
 #[tonic::async_trait]
-impl reads_server::Reads for Script {
+impl reads_server::Reads for ScriptedReads {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
     type WatchSnapshotStream = Self::ReadStream;
 
@@ -209,7 +215,7 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
-            snapshot_watches: self.watch(),
+            snapshot_watches: self.script.watch(),
         }))
     }
 
@@ -217,7 +223,7 @@ impl reads_server::Reads for Script {
         &self,
         request: Request<Streaming<ReadInput>>,
     ) -> Result<Response<Self::WatchSnapshotStream>, Status> {
-        assert!(self.watch());
+        assert!(self.script.watch());
         self.read(request).await
     }
 
@@ -226,7 +232,8 @@ impl reads_server::Reads for Script {
         request: Request<Streaming<ReadInput>>,
     ) -> Result<Response<Self::ReadStream>, Status> {
         use read_frame::Frame;
-        let script = *self;
+        let script = self.script;
+        let trailers = self.trailers.lock().unwrap().take();
         let mut input = request.into_inner();
         let stream: Self::ReadStream = Box::pin(async_stream::try_stream! {
             let Some(read_input::Frame::Query(query)) = input.message().await?.and_then(|m| m.frame) else {
@@ -284,8 +291,8 @@ impl reads_server::Reads for Script {
                 Script::WatchEof => return,
                 Script::WatchLimit | Script::WatchLimitLostTrailers => {
                     yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+                    trailers.unwrap().await.unwrap();
                     if matches!(script, Script::WatchLimitLostTrailers) {
-                        tokio::task::yield_now().await;
                         Err(Status::unavailable("injected watch loss"))?;
                     }
                     return;
@@ -317,6 +324,7 @@ async fn exercise<T>(
     initial: ResponseStatus,
     completion: ResponseStatus,
     framing: ResponseFraming,
+    trailers: Option<oneshot::Receiver<()>>,
     check: impl AsyncFnOnce(ReadClient, DatabaseKey, ID) -> T,
 ) -> T {
     let dir = tempfile::tempdir().unwrap();
@@ -350,7 +358,10 @@ async fn exercise<T>(
                     response
                 },
             ))
-            .add_service(reads_server::ReadsServer::new(script))
+            .add_service(reads_server::ReadsServer::new(ScriptedReads {
+                script,
+                trailers: Mutex::new(trailers),
+            }))
             .serve_with_incoming_shutdown(incoming, async {
                 let _ = shutdown.await;
             }),
@@ -387,9 +398,7 @@ async fn scripted_capture_response(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
-    exercise(script, initial, completion, framing, async move |client, _, db| {
-        client.capture(&key, &db).await
-    })
+    exercise(script, initial, completion, framing, None, async move |client, _, db| client.capture(&key, &db).await)
     .await
 }
 
@@ -415,11 +424,9 @@ async fn watch_validates_source_and_never_completes_at_eof() {
         Script::Complete,
         Script::WatchContextChanged,
         Script::WatchEof,
-        Script::WatchLimit,
-        Script::WatchLimitLostTrailers,
         Script::WatchComplete,
     ] {
-        exercise(script, ResponseStatus::Original, ResponseStatus::Original, ResponseFraming::Original, async |client, key, db| {
+        exercise(script, ResponseStatus::Original, ResponseStatus::Original, ResponseFraming::Original, None, async |client, key, db| {
             let opened = client.watch_snapshot(&key, &db, ReadScope::Verified).await;
             if !script.watch() {
                 assert!(matches!(opened, Err(ReadError::Unsupported)));
@@ -435,7 +442,6 @@ async fn watch_validates_source_and_never_completes_at_eof() {
                     Err(ReadError::InvalidData("watch context changed"))
                 )),
                 Script::WatchComplete => assert!(matches!(result, Err(ReadError::InvalidData(_)))),
-                Script::WatchLimit => assert!(matches!(result, Err(ReadError::Limit))),
                 _ => assert!(matches!(result, Err(ReadError::Incomplete))),
             }
             assert!(matches!(
@@ -443,6 +449,48 @@ async fn watch_validates_source_and_never_completes_at_eof() {
                 Err(ReadError::Incomplete)
             ));
         })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn watch_retains_end_when_next_snapshot_is_cancelled_before_trailers() {
+    for script in [Script::WatchLimit, Script::WatchLimitLostTrailers] {
+        let (release, trailers) = oneshot::channel();
+        exercise(
+            script,
+            ResponseStatus::Original,
+            ResponseStatus::Original,
+            ResponseFraming::Original,
+            Some(trailers),
+            async |client, key, db| {
+                let mut stream = client
+                    .watch_snapshot(&key, &db, ReadScope::Verified)
+                    .await
+                    .unwrap();
+                poll_fn(|cx| {
+                    // Drop the pending call before inspecting whether it consumed End.
+                    assert!(pin!(stream.next_snapshot()).poll(cx).is_pending());
+                    if stream.has_received_end() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                release.send(()).unwrap();
+                let result = stream.next_snapshot().await;
+                if matches!(script, Script::WatchLimit) {
+                    assert!(matches!(result, Err(ReadError::Limit)), "{result:?}");
+                } else {
+                    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+                }
+                assert!(matches!(
+                    stream.next_snapshot().await,
+                    Err(ReadError::Incomplete)
+                ));
+            },
+        )
         .await;
     }
 }
@@ -1377,8 +1425,8 @@ async fn silent_uds_fails_pending_calls_and_requires_explicit_recovery() {
             result = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => panic!("transport closed before silence: {result:?}"),
             ack = pause => ack.unwrap().send(()).unwrap(),
         }
-        // Stop all traffic without dropping either socket. No reconnect can
-        // use this proxy, and no EOF or synthetic status signals the loss.
+        // Stop all traffic without dropping either socket. No EOF or
+        // synthetic status signals the loss of this connection.
         std::future::pending::<()>().await;
         drop((downstream, upstream));
     });
@@ -1390,17 +1438,25 @@ async fn silent_uds_fails_pending_calls_and_requires_explicit_recovery() {
         .unwrap();
     let checkpoint = client.capture(&owner, root).await.unwrap();
     assert_eq!(stream.initial(), &checkpoint);
-    assert!(
-        timeout(Duration::from_millis(150), stream.next_snapshot())
-            .await
-            .is_err()
-    );
     let mut pending = std::pin::pin!(client.capture(&owner, slow.root_id()));
     let budget = Duration::from_secs(5);
     tokio::select! {
         result = &mut pending => panic!("Capture finished before gate: {result:?}"),
         signal = timeout(budget, entered) => signal.unwrap().unwrap(),
     }
+
+    // Replace the listener at the client's original path before freezing the
+    // existing connection. Route to the same producer so a reconnect could
+    // really work rather than fail a producer identity check.
+    std::fs::remove_file(&proxy_path).unwrap();
+    let listener = UnixListener::bind(&proxy_path).unwrap();
+    let (accepted, mut replacement_connection) = oneshot::channel();
+    let replacement = tokio::spawn(async move {
+        let (mut downstream, _) = listener.accept().await.unwrap();
+        accepted.send(()).unwrap();
+        let mut upstream = UnixStream::connect(path).await.unwrap();
+        tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await
+    });
     let (ack, paused) = oneshot::channel();
     blackhole.send(ack).unwrap();
     timeout(budget, paused).await.unwrap().unwrap();
@@ -1420,22 +1476,28 @@ async fn silent_uds_fails_pending_calls_and_requires_explicit_recovery() {
     assert!(matches!(update, Err(ReadError::Incomplete)));
     assert!(matches!(capture, Err(ReadError::Incomplete)));
     assert!(matches!(
-        client.capture(&owner, root).await,
+        timeout(budget, client.capture(&owner, root)).await.unwrap(),
         Err(ReadError::Incomplete)
     ));
-    proxy.abort();
-    assert!(proxy.await.unwrap_err().is_cancelled());
-    // The proxy severing upstream now lets the server abandon its gated
-    // response. Keep the gate closed until that connection is gone.
-    drop(release);
+    assert!(matches!(
+        replacement_connection.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
 
-    let fresh = ReadClient::connect(&path).await.unwrap();
-    let restarted = fresh
-        .watch_snapshot(&owner, root, ReadScope::Verified)
-        .await
-        .unwrap();
-    let processed = fresh.capture(&owner, root).await.unwrap();
-    assert_eq!(restarted.initial(), &processed);
+    let processed = timeout(budget, async {
+        let fresh = ReadClient::connect(&proxy_path).await.unwrap();
+        (&mut replacement_connection).await.unwrap();
+        let restarted = fresh
+            .watch_snapshot(&owner, root, ReadScope::Verified)
+            .await
+            .unwrap();
+        let processed = fresh.capture(&owner, root).await.unwrap();
+        assert_eq!(restarted.initial(), &processed);
+        assert_eq!(processed.producer, checkpoint.producer);
+        processed
+    })
+    .await
+    .unwrap();
     assert_eq!(
         watched
             .ids_added(checkpoint.at.snapshot(), processed.at.snapshot())
@@ -1443,7 +1505,24 @@ async fn silent_uds_fails_pending_calls_and_requires_explicit_recovery() {
             .unwrap(),
         vec![missed]
     );
-    drop((stream, restarted, fresh, stop));
+    proxy.abort();
+    assert!(
+        timeout(budget, proxy)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled()
+    );
+    // Keep the original gated response parked until its relay is gone.
+    drop(release);
+    replacement.abort();
+    match timeout(budget, replacement).await.unwrap() {
+        Ok(result) => {
+            result.unwrap();
+        }
+        Err(err) => assert!(err.is_cancelled()),
+    }
+    drop((stream, client, stop));
     timeout(budget, task).await.unwrap().unwrap().unwrap();
     assert_eq!(instance.write_callback_count(root), 0);
 }

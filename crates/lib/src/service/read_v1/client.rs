@@ -278,6 +278,11 @@ impl WatchStream {
         &self.initial
     }
 
+    #[cfg(test)]
+    pub(super) fn has_received_end(&self) -> bool {
+        self.end.is_some()
+    }
+
     /// Await the next selected boundary; transport loss is never clean EOF.
     /// After an error, reconnect or resubscribe explicitly, and reconcile
     /// from the caller's last successfully processed checkpoint.
