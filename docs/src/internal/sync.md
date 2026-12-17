@@ -16,9 +16,9 @@ sequenceDiagram
 
 1. Peer A sends its current tips for a Tree
 2. Peer B compares DAGs, returns entries A is missing plus B's tips
-3. A sends entries B is missing based on the tip comparison
+3. On an unbounded foreground incremental sync, A may send entries B is missing if the reverse send passes the outgoing checks.
 
-This is **stateless** and **self-correcting** - no tracking of previously synced entries.
+Tip comparison does not track previously synced entries. A pull alone only closes gaps on the pulling peer.
 
 Sync advertises the local retained Verified frontier and serves only its Verified
 ancestry. Unverified and Failed entries are not outgoing payloads, even when an
@@ -30,8 +30,12 @@ The internal write hook owns a checkpoint per peer and database, independently
 of application notifications. The first queueing includes the Verified ancestry;
 later queueing walks from the current Verified frontier to the last queued one.
 An unchanged frontier queues nothing. These checkpoints mean queued, not
-acknowledged, and are volatile like the queue. Periodic DAG comparison recovers
-restart gaps without relying on an application's last processed Snapshot.
+acknowledged, and are volatile like the queue. Periodic pulls can recover gaps
+from missed pushes or restarts without relying on an application's last processed
+Snapshot. Periodic rounds are receive-only: for recovery in both directions,
+both peers must be set up to pull from each other. On each side that means an
+active peer relationship, a usable route, and a device key authorized to read
+from the other peer, which must enable serving the database.
 
 Explicit sends and queued/retried batches recheck local verification before
 submitting entry payloads to the transport. A non-Verified or unheld entry refuses
@@ -114,13 +118,22 @@ For a full pull containing an invalid sibling, acquisition can request proof thr
 
 `Sync::sync_tree_snapshot_with_peer_as` offers a bounded historical pull and recursive proof acquisition without a reverse full-replica push.
 Historical requests do not enter the named-key grant/approval lifecycle or add read authority.
-The unbounded API can also send entries back to the peer, but a successful pull does not authorize a reverse send.
+The unbounded foreground API can also send entries back to the peer, but a successful pull does not authorize a reverse send.
+If the recipient lacks Read, the transport does not support recipient proof, or the proof is invalid, sync skips the protected reverse send without undoing the completed pull.
+Operational failures, including transient I/O while exchanging the proof, are returned to the caller even though the pulled entries have already been stored. No protected reverse payload is sent on a failed proof exchange.
 
 ## Outgoing entries
 
 Queue drains, retries, direct sends and incremental send-back check every database in the batch at its current, locally adopted Verified cut. Prior grants, peer registration, and the sender's foreground credentials don't authorize disclosure. Removing a member from an Identity stops new protected sends after the sending replica adopts removal for the target database.
 
 Public batches still travel over ordinary routes. To send a protected batch, the recipient must hold Read and prove its Instance key on the same encrypted connection that will carry the entries. Iroh derives a connection binding using its TLS exporter; the receiving Instance signs it with a separate Ed25519ph context. The transport probe does not change application request or entry formats. HTTP and peers without that proof cannot receive protected pushes; an authorized user can still use a signed foreground pull over a trusted channel. The address-only `Sync::send_entries` cannot select a device for protected entries.
+
+These checks belong to `Sync`. Calling the raw `SyncTransport::send_entries` or `SyncTransport::send_request` with `SendEntries` does not apply `Sync`'s outgoing verification, authorization, or recipient-proof checks. Use the checked `Sync` APIs for replication; receiver-side entry validation does not protect confidentiality once bytes have been sent.
+
+## Mixed-version peers
+
+- An older Iroh receiver without the recipient-proof probe cannot receive protected pushes from a checked sender, even if its Instance key has Read. Upgrade the receiver or have an authorized peer pull; the sender does not fall back to an unbound push.
+- An older server that requires named-key bootstrap for private databases rejects a proof-only cold pull even when the signer already has Read: the request omits the required named-key fields. Upgrade the serving peer for proof-only cold pulls. A proof-only pull is not a named-key access request and does not start approval.
 
 ## Architecture
 
