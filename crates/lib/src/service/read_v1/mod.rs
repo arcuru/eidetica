@@ -7,6 +7,7 @@
 
 mod client;
 mod server;
+mod table_body;
 mod wire;
 
 pub use client::ReadClient;
