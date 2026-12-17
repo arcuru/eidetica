@@ -130,10 +130,12 @@ Public batches still travel over ordinary routes. To send a protected batch, the
 
 These checks belong to `Sync`. Calling the raw `SyncTransport::send_entries` or `SyncTransport::send_request` with `SendEntries` does not apply `Sync`'s outgoing verification, authorization, or recipient-proof checks. Use the checked `Sync` APIs for replication; receiver-side entry validation does not protect confidentiality once bytes have been sent.
 
-## Mixed-version peers
+### Capability differences between compatible peers
 
-- An older Iroh receiver without the recipient-proof probe cannot receive protected pushes from a checked sender, even if its Instance key has Read. Upgrade the receiver or have an authorized peer pull; the sender does not fall back to an unbound push.
-- An older server that requires named-key bootstrap for private databases rejects a proof-only cold pull even when the signer already has Read: the request omits the required named-key fields. Upgrade the serving peer for proof-only cold pulls. A proof-only pull is not a named-key access request and does not start approval.
+The exact-version handshake still applies. Matching the peer protocol version does not guarantee that a peer supports either of these capabilities:
+
+- An Iroh receiver without the recipient-proof probe cannot receive protected pushes from a checked sender, even if its Instance key has Read. Upgrade the receiver or have an authorized, protocol-compatible peer pull; the sender does not fall back to an unbound push.
+- A server that still requires named-key bootstrap for private databases rejects a proof-only cold pull even when the signer already has Read. Upgrade the serving peer for proof-only cold pulls. A proof-only pull is not a named-key access request and does not start approval.
 
 ## Architecture
 
