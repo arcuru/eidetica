@@ -45,7 +45,7 @@ pub async fn resolve_identity_permission(
 
 pub(crate) enum LiveMode {
     Live,
-    /// Report delegated storage I/O separately from an invalid identity.
+    /// Use signed-Entry hint semantics and report delegated storage I/O separately.
     WriteCheck,
 }
 
@@ -106,6 +106,19 @@ pub(crate) async fn resolve_permission(
     authority: Authority<'_, '_>,
 ) -> Result<Permission> {
     match identity {
+        SigKey::Direct { hint }
+            if matches!(authority, Authority::Current(_, LiveMode::WriteCheck)) =>
+        {
+            // The reference Entry will use this exact hint. Unlike a live
+            // read, an unlisted direct signer cannot inherit the global grant.
+            let candidates = auth_settings.resolve_hint(hint)?;
+            select_effective_permission(&candidates, pubkey).ok_or_else(|| {
+                AuthError::PermissionDenied {
+                    reason: "no active grant for the configured signing key and hint".to_string(),
+                }
+                .into()
+            })
+        }
         SigKey::Direct { hint } if hint.is_global() => {
             if let Some(embedded_pubkey) = &hint.pubkey
                 && *embedded_pubkey != *pubkey

@@ -90,9 +90,10 @@ async fn open_todo_database(session: &AccountSession) -> Result<Database> {
 ```
 
 Setup runs only for a newly created embedded instance, under exclusive backend ownership.
-A builder can also combine these steps with `session.new_database().name("todo").with_reference(TODO_APP, TODO_LIST).build().await?`.
+A builder can also combine these steps with `session.new_database().name("todo").with_key(key).with_reference(TODO_APP, TODO_LIST).build().await?`, where `key` is the existing key selected above.
 The builder checks current Account Write permission before creating the database, then checks again before writing the reference.
-If linking fails after genesis is acknowledged, use `Error::created_database_id()` to recover the known root for repair instead of creating a replacement.
+If the builder reports a link failure after genesis is acknowledged, use `Error::created_database_id()` to recover the known root for repair instead of creating a replacement.
+With separate creation and linking calls as shown above, retain `todos.root_id()` yourself before attempting the link.
 `create_database` and builder calls without `with_reference` leave the new database unlinked.
 A returning login never creates a replacement on missing metadata or lookup failure.
 Partial setup requires explicit repair; ordinary CRDT writes are not distributed create-if-absent locks.

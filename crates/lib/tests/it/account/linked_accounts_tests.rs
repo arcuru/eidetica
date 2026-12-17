@@ -835,7 +835,7 @@ async fn assert_creation_preflight_failure(
         .provision_owned_app("notes", owner, NewAccount::passwordless("notes-local"))
         .await;
     for error in [
-        identity.err().expect("identity creation must fail"),
+        identity.expect_err("identity creation must fail"),
         app.unwrap_err(),
     ] {
         assert!(expected(&error), "{error:?}");
@@ -979,14 +979,9 @@ async fn assert_owned_app_late_link_failure(
     assert_eq!(person.reference("accounts", "notes").await?, None);
     let app = instance.login_account("notes-local", "").await?;
     assert_eq!(app.account().id(), root);
-    assert_eq!(
-        owner
-            .open_database(root)
-            .await?
-            .current_permission()
-            .await?,
-        Permission::Admin(0)
-    );
+    let genesis = owner.open_database(root).await?.get_entry(root).await?;
+    assert!(genesis.is_root());
+    verify_entry_signature(&genesis, owner.key_id())?;
     Ok(())
 }
 

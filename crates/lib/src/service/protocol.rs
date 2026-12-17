@@ -219,7 +219,8 @@ pub enum DatabaseOp {
     /// Read-gated; never accepts client-supplied verification status.
     VerifyEntrySignature { id: ID },
 
-    /// Check current Write authority on an existing tree without changing it.
+    /// Check current Write authority on an existing tree without authoring an
+    /// Entry. Opportunistic verification can advance the Verified frontier.
     CheckWritePermission,
 
     /// Rewrite the daemon's instance metadata (system-DB pointers). Gated by
