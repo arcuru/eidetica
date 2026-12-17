@@ -82,6 +82,18 @@ pub enum BackendError {
     #[error("Bounded Entry reads are not supported by this backend")]
     BoundedEntryReadUnsupported,
 
+    /// The backend cannot look up the owning tree without reading the Entry payload.
+    #[error("Entry owner lookup is not supported by this backend")]
+    EntryOwnerLookupUnsupported,
+
+    /// One of the frontiers in a paired Store boundary exceeds its tip cap.
+    #[error("Store boundary frontier exceeds the {max_tips}-tip read limit")]
+    StoreBoundaryTooLarge { max_tips: usize },
+
+    /// The backend cannot read the paired Store boundary with tip caps.
+    #[error("Bounded Store boundary reads are not supported by this backend")]
+    BoundedStoreBoundaryUnsupported,
+
     /// The retained verified frontier exceeds the caller's tip cap.
     #[error("Verified frontier exceeds the {max_tips}-tip read limit")]
     VerifiedFrontierTooLarge { max_tips: usize },

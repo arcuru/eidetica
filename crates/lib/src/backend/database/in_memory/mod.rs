@@ -24,10 +24,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Result,
     backend::{
-        BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, MAX_OBSERVED_MAIN_TIPS,
-        MAX_OBSERVED_STORE_TIPS, RecordMutations, RecordPage, RecordRange, RecordView,
-        StagingToken, StoreStateLifecycle, StoreStateRequest, VerificationStatus,
-        errors::BackendError, private_cache,
+        BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
+        RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
+        VerificationStatus, errors::BackendError, private_cache,
     },
     entry::{Entry, ID},
     snapshot::Snapshot,
@@ -160,38 +159,6 @@ pub(crate) enum ReadEvent {
 }
 
 impl InMemory {
-    fn read_verified_store_boundary(
-        &self,
-        tree: &ID,
-        store: &str,
-        bounded: bool,
-    ) -> Option<(Snapshot, Snapshot)> {
-        #[cfg(test)]
-        self.record_read(ReadEvent::Indexed(store.to_owned()));
-        let inner = self.inner.read().unwrap();
-        let raw = inner.tips.get(tree)?;
-        let verified = &inner.verified.get(tree)?.frontier;
-        let tips = raw.subtree_tips.get(store)?;
-
-        // Check all widths under the same guard, before comparing or copying IDs.
-        if bounded
-            && (raw.tree_tips.len() > MAX_OBSERVED_MAIN_TIPS
-                || verified.len() > MAX_OBSERVED_MAIN_TIPS
-                || tips.len() > MAX_OBSERVED_STORE_TIPS)
-        {
-            return None;
-        }
-        if verified.is_empty() || tips.is_empty() || &raw.tree_tips != verified {
-            return None;
-        }
-
-        let main = verified.iter().cloned().collect::<Vec<_>>();
-        let store = tips.iter().cloned().collect::<Vec<_>>();
-        #[cfg(test)]
-        self.record_read(ReadEvent::IndexedCopies(main.len() + store.len()));
-        Some((Snapshot::new(main), Snapshot::new(store)))
-    }
-
     #[cfg(test)]
     pub(crate) fn start_read_trace(&self) {
         assert!(
@@ -283,6 +250,42 @@ impl InMemory {
 }
 
 impl InMemory {
+    fn read_verified_store_boundary(
+        &self,
+        tree: &ID,
+        store: &str,
+        max_main_tips: usize,
+        max_store_tips: usize,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::Indexed(store.to_owned()));
+        let inner = self.inner.read().unwrap();
+        let raw = inner.tips.get(tree);
+        let main = raw.map(|cache| &cache.tree_tips);
+        let verified = inner.verified.get(tree).map(|state| &state.frontier);
+        let store_tips = raw.and_then(|cache| cache.subtree_tips.get(store));
+        for (tips, max_tips) in [
+            (main, max_main_tips),
+            (verified, max_main_tips),
+            (store_tips, max_store_tips),
+        ] {
+            if tips.is_some_and(|tips| tips.len() > max_tips) {
+                return Err(BackendError::StoreBoundaryTooLarge { max_tips }.into());
+            }
+        }
+        let (Some(main), Some(verified), Some(store_tips)) = (main, verified, store_tips) else {
+            return Ok(None);
+        };
+        if main.is_empty() || store_tips.is_empty() || main != verified {
+            return Ok(None);
+        }
+        let main = verified.iter().cloned().collect::<Vec<_>>();
+        let store = store_tips.iter().cloned().collect::<Vec<_>>();
+        #[cfg(test)]
+        self.record_read(ReadEvent::IndexedCopies(main.len() + store.len()));
+        Ok(Some((Snapshot::new(main), Snapshot::new(store))))
+    }
+
     /// Creates a new, empty `InMemory` database.
     pub fn new() -> Self {
         Self::new_with_cache_policy(DerivedCachePolicy::default())
@@ -928,6 +931,15 @@ impl BackendImpl for InMemory {
         Ok((entry.clone(), size))
     }
 
+    async fn entry_owner(&self, id: &ID) -> Result<ID> {
+        let inner = self.inner.read().unwrap();
+        let entry = inner
+            .entries
+            .get(id)
+            .ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
+        Ok(entry.root().unwrap_or_else(|| id.clone()))
+    }
+
     /// Gets the verification status of an entry.
     ///
     /// # Arguments
@@ -1090,15 +1102,17 @@ impl BackendImpl for InMemory {
         tree: &ID,
         store: &str,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        Ok(self.read_verified_store_boundary(tree, store, false))
+        self.read_verified_store_boundary(tree, store, usize::MAX, usize::MAX)
     }
 
-    async fn try_verified_store_boundary_bounded(
+    async fn try_verified_store_boundary_with_limits(
         &self,
         tree: &ID,
         store: &str,
+        max_main_tips: usize,
+        max_store_tips: usize,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        Ok(self.read_verified_store_boundary(tree, store, true))
+        self.read_verified_store_boundary(tree, store, max_main_tips, max_store_tips)
     }
 
     /// Retrieves the IDs of all top-level root entries stored in the database.

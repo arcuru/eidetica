@@ -21,6 +21,7 @@ use eidetica::{
         RecordRange, RecordView, SplitBackend, StagingToken, StoreStateRequest, VerificationStatus,
         database::InMemory,
     },
+    constants::SETTINGS,
     crdt::Doc,
     entry::{Entry, ID},
     store::DocStore,
@@ -37,6 +38,86 @@ async fn promote(backend: &dyn BackendImpl, ids: &[ID]) {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn test_backend_bounded_paired_store_boundary() {
+    let primary = test_backend().await;
+    let backend = SplitBackend::new(primary, Box::new(InMemory::new()));
+    let store = SETTINGS;
+    let root = Entry::root_builder()
+        .set_subtree_data(store, "root")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    let boundary = |main, settings| {
+        backend.try_verified_store_boundary_with_limits(&tree, store, main, settings)
+    };
+    let assert_overflow = |result: eidetica::Result<_>, cap| {
+        assert!(matches!(result, Err(Error::Backend(err))
+            if matches!(*err, BackendError::StoreBoundaryTooLarge { max_tips } if max_tips == cap)));
+    };
+
+    assert_eq!(boundary(0, 0).await.unwrap(), None);
+    backend.put(root).await.unwrap();
+    assert_eq!(boundary(1, 1).await.unwrap(), None);
+    promote(&backend, std::slice::from_ref(&tree)).await;
+    let genesis = Snapshot::from([tree.clone()]);
+    assert_eq!(
+        boundary(1, 1).await.unwrap(),
+        Some((genesis.clone(), genesis))
+    );
+    assert_eq!(
+        backend
+            .try_verified_store_boundary_with_limits(&tree, "absent", 1, 0)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let fork = |data| {
+        Entry::builder(tree.clone())
+            .add_parent(tree.clone())
+            .set_subtree_data(store, data)
+            .add_subtree_parent(store, tree.clone())
+            .build()
+            .unwrap()
+    };
+    let (left, right) = (fork("left"), fork("right"));
+    let (left_id, right_id) = (left.id(), right.id());
+    backend.put(left).await.unwrap();
+    backend.put(right).await.unwrap();
+    promote(&backend, std::slice::from_ref(&left_id)).await;
+
+    // Raw alone exceeds the main cap. Settings also overflows its own cap,
+    // independently of the unequal main snapshots.
+    assert_overflow(boundary(1, 2).await, 1);
+    assert_overflow(boundary(2, 1).await, 1);
+    assert_eq!(boundary(2, 2).await.unwrap(), None);
+
+    promote(&backend, std::slice::from_ref(&right_id)).await;
+    let tips = Snapshot::from([left_id.clone(), right_id.clone()]);
+    let expected = Some((tips.clone(), tips));
+    assert_eq!(boundary(2, 2).await.unwrap(), expected);
+    assert_eq!(boundary(usize::MAX, usize::MAX).await.unwrap(), expected);
+    assert_eq!(
+        backend
+            .try_verified_store_boundary(&tree, store)
+            .await
+            .unwrap(),
+        expected
+    );
+
+    // An unverified merge shrinks only raw main, so now retained Verified
+    // alone exceeds the main cap.
+    let merge = Entry::builder(tree.clone())
+        .add_parent(left_id)
+        .add_parent(right_id)
+        .build()
+        .unwrap();
+    backend.put(merge).await.unwrap();
+    assert_overflow(boundary(1, 2).await, 1);
+    assert_eq!(boundary(2, 2).await.unwrap(), None);
 }
 
 /// Independent read-only reconstruction: repeated closure expansion, not the
@@ -654,6 +735,29 @@ impl HotPathCounters {
 struct Counting {
     inner: Box<dyn BackendImpl>,
     counters: Arc<HotPathCounters>,
+}
+
+#[tokio::test]
+async fn test_backend_point_probes_default_to_unsupported() {
+    let backend = Counting {
+        inner: Box::new(InMemory::new()),
+        counters: Arc::default(),
+    };
+    let entry = Entry::root_builder()
+        .set_subtree_data(SETTINGS, "root")
+        .build()
+        .unwrap();
+    let tree = entry.id();
+    backend.put(entry).await.unwrap();
+    promote(&backend, std::slice::from_ref(&tree)).await;
+    assert!(matches!(
+        backend.entry_owner(&tree).await,
+        Err(Error::Backend(err)) if matches!(*err, BackendError::EntryOwnerLookupUnsupported)
+    ));
+    assert!(matches!(
+        backend.try_verified_store_boundary_with_limits(&tree, SETTINGS, 1, 1).await,
+        Err(Error::Backend(err)) if matches!(*err, BackendError::BoundedStoreBoundaryUnsupported)
+    ));
 }
 
 #[async_trait::async_trait]
