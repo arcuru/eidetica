@@ -575,6 +575,142 @@ mod tests {
             .collect())
     }
 
+    fn cold_delta(
+        old: &BTreeMap<Vec<u8>, Vec<u8>>,
+        new: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Vec<Change> {
+        let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+        keys.into_iter()
+            .filter_map(|key| {
+                let (old, new) = (old.get(key), new.get(key));
+                (old != new).then(|| (key.clone(), old.cloned(), new.cloned()))
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_reopen_resumes_pinned_table_page_and_delta() -> Result<()> {
+        use crate::{NewAccount, backend::database::Sqlite};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("table.db");
+        let owner = generate_keypair().0;
+        let key = DatabaseKey::new(owner.clone());
+        // Carry only cuts and page results across the reopen, not a reader,
+        // database handle, or server-side session.
+        let (before, after, mut page, mut delta) = {
+            let (instance, _) = Instance::create_backend(
+                Box::new(Sqlite::open(&path).await?),
+                NewAccount::passwordless("admin"),
+            )
+            .await?;
+            let db = Database::create(&instance, owner, Doc::new()).await?;
+            let reader = StateReader::new(&instance, &key);
+            let tx = db.new_transaction().await?;
+            let table = tx.get_store::<Table<String>>("rows").await?;
+            for (k, v) in [("b", "old"), ("c", "remove"), ("d", "stable")] {
+                table.set(k, v.into()).await?;
+            }
+            tx.commit().await?;
+            let before = reader.capture(db.root_id(), ReadScope::Verified).await?;
+            let tx = db.new_transaction().await?;
+            let table = tx.get_store::<Table<String>>("rows").await?;
+            table.set("a", "add".into()).await?;
+            table.set("b", "update".into()).await?;
+            assert!(table.delete("c").await?);
+            tx.commit().await?;
+            let after = reader.capture(db.root_id(), ReadScope::Verified).await?;
+            let page = reader
+                .read_table_page(&after, "rows", limits(), request(None))
+                .await?;
+            let delta = reader
+                .read_table_delta(&before, &after, "rows", delta_limits(), delta_request(None))
+                .await?;
+            (before, after, page, delta)
+        };
+
+        let instance = Instance::open_backend(Box::new(Sqlite::open(&path).await?)).await?;
+        let root = after.database();
+        let db = Database::open(&instance, root).await?.with_key(key.clone());
+        let tx = db.new_transaction().await?;
+        let table = tx.get_store::<Table<String>>("rows").await?;
+        table.set("b", "new live value".into()).await?;
+        table.set("e", "only live".into()).await?;
+        let live = tx.commit().await?;
+        let reader = StateReader::new(&instance, &key);
+        let current = reader.capture(root, ReadScope::Verified).await?;
+        assert_eq!(current.snapshot(), &Snapshot::from([live]));
+        assert_ne!(after, current);
+
+        let expected_root = root.clone();
+        let refuse = move |tree: &ID, op: StateOperation<'_>| {
+            assert_eq!(tree, &expected_root);
+            assert!(matches!(op, StateOperation::ReadDoc { store: "rows" }));
+            false
+        };
+        let refused = StateReader::new(&instance, &key).with_admission(Some(&refuse));
+        assert!(matches!(
+            refused
+                .read_table_page(
+                    &after,
+                    "rows",
+                    limits(),
+                    request(Some(page.next.as_ref().expect("saved page continuation"))),
+                )
+                .await,
+            Err(Error::State(StateError::Refused))
+        ));
+        assert!(matches!(
+            refused
+                .read_table_delta(
+                    &before,
+                    &after,
+                    "rows",
+                    delta_limits(),
+                    delta_request(Some(delta.next.as_ref().expect("saved delta continuation"))),
+                )
+                .await,
+            Err(Error::State(StateError::Refused))
+        ));
+
+        let mut rows = Vec::new();
+        loop {
+            assert_eq!(page.rows.len(), 1);
+            rows.extend(page.rows);
+            let Some(cursor) = page.next else { break };
+            assert!(rows.len() < 3, "unexpected continuation after three rows");
+            page = reader
+                .read_table_page(&after, "rows", limits(), request(Some(&cursor)))
+                .await?;
+        }
+        let mut changes = Vec::new();
+        loop {
+            assert_eq!(delta.rows.len(), 1);
+            changes.extend(delta.rows);
+            let Some(cursor) = delta.next else { break };
+            assert!(
+                changes.len() < 3,
+                "unexpected continuation after three changes"
+            );
+            delta = reader
+                .read_table_delta(
+                    &before,
+                    &after,
+                    "rows",
+                    delta_limits(),
+                    delta_request(Some(&cursor)),
+                )
+                .await?;
+        }
+        let old = cold_rows(&instance, &db, &before).await?;
+        let new = cold_rows(&instance, &db, &after).await?;
+        assert_eq!((rows.len(), changes.len()), (3, 3));
+        assert_eq!(changes, cold_delta(&old, &new));
+        assert_eq!(rows, new.into_iter().collect::<Vec<_>>());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn delta_proves_and_authorizes_both_cuts_on_every_page() -> Result<()> {
         let limit = delta_limits();
@@ -769,14 +905,7 @@ mod tests {
             let old = cold_rows(&instance, &db, &before).await?;
             let new = cold_rows(&instance, &db, &after).await?;
             assert_eq!((old.len(), new.len()), (base_count, base_count + 1));
-            let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
-            let expected: Vec<Change> = keys
-                .into_iter()
-                .filter_map(|key| {
-                    let (old, new) = (old.get(key), new.get(key));
-                    (old != new).then(|| (key.clone(), old.cloned(), new.cloned()))
-                })
-                .collect();
+            let expected = cold_delta(&old, &new);
             assert_eq!(
                 expected.iter().map(|r| &r.0[..]).collect::<Vec<_>>(),
                 [b"a-input".as_slice(), b"b-final", b"m-update", b"n-delete"]
