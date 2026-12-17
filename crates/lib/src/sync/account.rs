@@ -191,6 +191,130 @@ mod tests {
     use super::*;
     use crate::{NewAccount, account::SyncSettings, backend::database::InMemory, crdt::Doc};
 
+    #[cfg(all(unix, feature = "sqlite", feature = "service"))]
+    async fn untrack_with_failed_blob_cleanup(connected: bool) -> Result<()> {
+        use crate::{backend::database::sql::SqlxBackend, service::ServiceServer};
+        use sqlx::Executor;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::sync::watch;
+
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let backend = SqlxBackend::open_sqlite(dir.path().join("untrack.db")).await?;
+        let pool = backend.pool().clone();
+        let (instance, mut account) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let key = account.get_default_key()?;
+        let removed = account.create_database(Doc::new(), &key).await?;
+        let retained = account.create_database(Doc::new(), &key).await?;
+        let removed_cid = ID::from_bytes(b"removed wanted blob");
+        let retained_cid = ID::from_bytes(b"retained wanted blob");
+        for (database, cid) in [(&removed, &removed_cid), (&retained, &retained_cid)] {
+            account
+                .track_database_with_wanted_blobs(
+                    database.root_id(),
+                    &key,
+                    SyncSettings::enabled(),
+                    [cid.clone()],
+                )
+                .await?;
+        }
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let login_id = account.login_id().to_owned();
+        {
+            let tx = sync.sync_tree.new_transaction().await?;
+            let manager = AccountSyncManager::new(&tx);
+            for database in [&removed, &retained] {
+                assert_eq!(
+                    manager.get_linked_accounts(database.root_id()).await?,
+                    [login_id.clone()]
+                );
+            }
+        }
+
+        // Fail pin release, but leave the account CAS and sync writes usable.
+        pool.execute(
+            "CREATE TRIGGER fail_untrack_cleanup BEFORE DELETE ON blob_pins
+             BEGIN SELECT RAISE(ABORT, 'injected untrack cleanup failure'); END",
+        )
+        .await
+        .unwrap();
+
+        let (shutdown, rx) = watch::channel(());
+        let mut server = None;
+        if connected {
+            let path = dir.path().join("untrack.sock");
+            server = Some(tokio::spawn(
+                ServiceServer::bind(instance.clone(), &path).await?.run(rx),
+            ));
+            account = Instance::connect(format!("unix://{}", path.display()))
+                .await?
+                .login_account("owner", "")
+                .await?;
+        }
+        let error = account
+            .untrack_database(removed.root_id())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected untrack cleanup failure"),
+            "{error}"
+        );
+        assert!(account.tracked_database(removed.root_id()).await?.is_none());
+        assert_eq!(
+            account.wanted_blobs(retained.root_id()).await?,
+            [retained_cid]
+        );
+
+        let tx = sync.sync_tree.new_transaction().await?;
+        let manager = AccountSyncManager::new(&tx);
+        assert!(
+            manager
+                .get_linked_accounts(removed.root_id())
+                .await?
+                .is_empty(),
+            "committed removal left a stale live sync link after cleanup failed"
+        );
+        assert!(
+            manager
+                .get_combined_settings(removed.root_id())
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            manager.get_linked_accounts(retained.root_id()).await?,
+            [login_id]
+        );
+        assert!(
+            manager
+                .get_combined_settings(retained.root_id())
+                .await?
+                .unwrap()
+                .sync_enabled
+        );
+
+        drop((account, shutdown));
+        if let Some(server) = server {
+            server.await.unwrap()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "sqlite", feature = "service"))]
+    #[tokio::test]
+    async fn untrack_refreshes_sync_after_blob_cleanup_failure_local() -> Result<()> {
+        untrack_with_failed_blob_cleanup(false).await
+    }
+
+    #[cfg(all(unix, feature = "sqlite", feature = "service"))]
+    #[tokio::test]
+    async fn untrack_refreshes_sync_after_blob_cleanup_failure_service() -> Result<()> {
+        untrack_with_failed_blob_cleanup(true).await
+    }
+
     #[tokio::test]
     async fn direct_preference_refresh_serializes_shared_account_links() -> Result<()> {
         let (instance, mut first) =
