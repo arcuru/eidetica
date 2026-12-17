@@ -380,6 +380,7 @@ mod tests {
     }
 
     fn delta_limits() -> ReadLimits {
+        // Create per request: limits() starts the absolute deadline here.
         // Two cuts, their authority proofs, and repeats for ordered windows.
         ReadLimits {
             max_entries: 128,
@@ -713,7 +714,6 @@ mod tests {
 
     #[tokio::test]
     async fn delta_proves_and_authorizes_both_cuts_on_every_page() -> Result<()> {
-        let limit = delta_limits();
         let instance = instance().await?;
         let owner = generate_keypair().0;
         let (member, pubkey) = generate_keypair();
@@ -748,7 +748,7 @@ mod tests {
 
         // Current Read permits a comparison including a pre-grant cut.
         let first = reader
-            .read_table_delta(&denied, &after, "rows", limit, delta_request(None))
+            .read_table_delta(&denied, &after, "rows", delta_limits(), delta_request(None))
             .await?;
         assert_eq!(admissions.load(Relaxed), 1);
         let cursor = first.next.as_ref().expect("second change");
@@ -757,7 +757,13 @@ mod tests {
         tx.commit().await?;
         let current = owner.capture(db.root_id(), ReadScope::Verified).await?;
         let result = reader
-            .read_table_delta(&denied, &after, "rows", limit, delta_request(Some(cursor)))
+            .read_table_delta(
+                &denied,
+                &after,
+                "rows",
+                delta_limits(),
+                delta_request(Some(cursor)),
+            )
             .await;
         assert!(matches!(result, Err(Error::State(StateError::Denied))));
 
@@ -767,7 +773,7 @@ mod tests {
             ..delta_request(None)
         };
         let historical = reader
-            .read_table_delta(&before, &after, "rows", limit, request)
+            .read_table_delta(&before, &after, "rows", delta_limits(), request)
             .await?;
         assert_eq!(
             historical.rows,
@@ -797,13 +803,17 @@ mod tests {
             (&current, StateError::Denied),
         ] {
             for (a, b) in [(&before, other), (other, &before)] {
-                let result = reader.read_table_delta(a, b, "rows", limit, request).await;
+                let result = reader
+                    .read_table_delta(a, b, "rows", delta_limits(), request)
+                    .await;
                 assert!(
                     matches!(result, Err(Error::State(StateError::Denied))),
                     "{result:?}"
                 );
                 if error != StateError::Denied {
-                    let result = owner.read_table_delta(a, b, "rows", limit, request).await;
+                    let result = owner
+                        .read_table_delta(a, b, "rows", delta_limits(), request)
+                        .await;
                     assert!(
                         matches!(result, Err(Error::State(actual)) if actual == error),
                         "{result:?}"
@@ -816,7 +826,7 @@ mod tests {
             (&reader, StateError::Denied),
         ] {
             let result = caller
-                .read_table_delta(&before, &foreign, "rows", limit, request)
+                .read_table_delta(&before, &foreign, "rows", delta_limits(), request)
                 .await;
             assert!(
                 matches!(result, Err(Error::State(actual)) if actual == expected),
@@ -828,7 +838,7 @@ mod tests {
         // second proof. A projection failure after both grants is visible.
         let tight = ReadLimits {
             max_tips: current.snapshot().len() + before.snapshot().len(),
-            ..limit
+            ..delta_limits()
         };
         let result = reader
             .read_table_delta(&before, &after, "rows", tight, request)
@@ -842,7 +852,7 @@ mod tests {
                 &before,
                 &after,
                 "rows",
-                limit,
+                delta_limits(),
                 DeltaRequest {
                     bytes: 1,
                     ..request
@@ -911,9 +921,8 @@ mod tests {
                 [b"a-input".as_slice(), b"b-final", b"m-update", b"n-delete"]
             );
 
-            let limit = delta_limits();
             let first = reader
-                .read_table_delta(&before, &after, "rows", limit, delta_request(None))
+                .read_table_delta(&before, &after, "rows", delta_limits(), delta_request(None))
                 .await?;
             assert_eq!(first.rows, expected[..1]);
             let first_cursor = first.next.expect("further differences");
@@ -936,7 +945,7 @@ mod tests {
                     &before,
                     &after,
                     "rows",
-                    limit,
+                    delta_limits(),
                     DeltaRequest {
                         cursor: Some(&first_cursor),
                         ..request
@@ -947,6 +956,7 @@ mod tests {
             assert!(resumed.next.is_none());
             // With asymmetric overflow the first window ends at suppressed
             // n-delete. Both sides agree on the omitted y/z tail in all cases.
+            let limit = delta_limits();
             let page = reader
                 .read_table_delta(&before, &after, "rows", limit, request)
                 .await?;
@@ -955,27 +965,18 @@ mod tests {
             let loads = limit.max_entries - page.remaining_input.max_entries;
             let bytes = limit.max_bytes - page.remaining_input.max_bytes;
             eprintln!("Table delta with unchanged tail: {loads} daemon loads, {bytes} input bytes");
-            for tight in [
-                ReadLimits {
-                    max_entries: loads - 1,
-                    ..limit
-                },
-                ReadLimits {
-                    max_bytes: bytes - 1,
-                    ..limit
-                },
-                ReadLimits {
-                    max_tips: anchor.snapshot().len()
-                        + before.snapshot().len()
-                        + after.snapshot().len()
-                        - 1,
-                    ..limit
-                },
-                ReadLimits {
-                    deadline: Instant::now(),
-                    ..limit
-                },
+            let tips = anchor.snapshot().len() + before.snapshot().len() + after.snapshot().len();
+            for (max_entries, max_bytes, max_tips) in [
+                (loads - 1, limit.max_bytes, limit.max_tips),
+                (limit.max_entries, bytes - 1, limit.max_tips),
+                (limit.max_entries, limit.max_bytes, tips - 1),
             ] {
+                let tight = ReadLimits {
+                    max_entries,
+                    max_bytes,
+                    max_tips,
+                    ..delta_limits()
+                };
                 assert!(matches!(
                     reader
                         .read_table_delta(&before, &after, "rows", tight, request)
@@ -983,8 +984,18 @@ mod tests {
                     Err(Error::State(StateError::Limit))
                 ));
             }
+            let expired = ReadLimits {
+                deadline: Instant::now(),
+                ..delta_limits()
+            };
+            assert!(matches!(
+                reader
+                    .read_table_delta(&before, &after, "rows", expired, request)
+                    .await,
+                Err(Error::State(StateError::Limit))
+            ));
             let reverse = reader
-                .read_table_delta(&after, &before, "rows", limit, request)
+                .read_table_delta(&after, &before, "rows", delta_limits(), request)
                 .await?;
             assert_eq!(
                 reverse.rows,
@@ -996,7 +1007,7 @@ mod tests {
             assert!(reverse.next.is_none());
 
             let later = reader
-                .read_table_delta(&before, &anchor, "rows", limit, request)
+                .read_table_delta(&before, &anchor, "rows", delta_limits(), request)
                 .await?;
             assert_eq!(later.rows, expected);
             let cursor = later.next.expect("difference past shared prefix");
@@ -1006,7 +1017,7 @@ mod tests {
                     &before,
                     &anchor,
                     "rows",
-                    limit,
+                    delta_limits(),
                     DeltaRequest {
                         cursor: Some(&cursor),
                         ..request
@@ -1037,7 +1048,7 @@ mod tests {
                                 &before,
                                 &after,
                                 "rows",
-                                limit,
+                                delta_limits(),
                                 DeltaRequest {
                                     cursor: next.as_ref(),
                                     bytes: size - 1,
@@ -1053,7 +1064,7 @@ mod tests {
                         &before,
                         &after,
                         "rows",
-                        limit,
+                        delta_limits(),
                         DeltaRequest {
                             cursor: next.as_ref(),
                             rows: if i == 2 { usize::MAX } else { 1 },
@@ -1077,7 +1088,7 @@ mod tests {
                                     a,
                                     b,
                                     store,
-                                    limit,
+                                    delta_limits(),
                                     DeltaRequest {
                                         cursor: Some(cursor),
                                         ..request
