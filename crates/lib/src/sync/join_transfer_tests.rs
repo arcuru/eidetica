@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use super::{
     Sync,
     background::SyncCommand,
+    error::SyncError,
     protocol::{BootstrapResponse, IncrementalResponse, SyncResponse, SyncTreeRequest},
 };
 use crate::{
@@ -1301,14 +1302,38 @@ async fn join_approval_refuses_removed_key_and_rejection_is_idempotent() -> Resu
     })
     .await?;
     let before = db.snapshot().await?;
-    assert!(
-        owner
-            .approve_bootstrap_request(&sync, &request, &key)
-            .await
-            .is_err(),
-        "removed grant was reactivated"
-    );
+    let refusal = owner
+        .approve_bootstrap_request(&sync, &request, &key)
+        .await
+        .expect_err("removed grant was reactivated");
+    let Error::Sync(error) = refusal else {
+        panic!("expected a sync refusal, got {refusal:?}");
+    };
+    let SyncError::PermissionDenied(reason) = *error else {
+        panic!("expected permission denied, got {error:?}");
+    };
     assert_eq!(before, db.snapshot().await?);
+
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("content")
+            .await?
+            .set_string("message", "unrelated write")
+            .await
+    })
+    .await?;
+    let after_write = db.snapshot().await?;
+    assert_ne!(before, after_write);
+    let retry_refusal = owner
+        .approve_bootstrap_request(&sync, &request, &key)
+        .await
+        .expect_err("removed grant was reactivated after an unrelated Store write");
+    assert!(
+        matches!(&retry_refusal, Error::Sync(error)
+            if matches!(error.as_ref(), SyncError::PermissionDenied(message) if message == &reason)),
+        "expected the same refusal, got {retry_refusal:?}"
+    );
+    assert_eq!(after_write, db.snapshot().await?);
+
     owner
         .reject_bootstrap_request(&sync, &request, &key)
         .await?;
