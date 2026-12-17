@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::{
-    Sync,
+    BackgroundTask, Sync,
     background::SyncCommand,
     error::SyncError,
     protocol::{BootstrapResponse, IncrementalResponse, SyncResponse, SyncTreeRequest},
@@ -319,7 +319,10 @@ async fn exchange_with_access(
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1);
     let mut sync = sync.clone();
-    sync.background_tx = std::sync::OnceLock::from(tx);
+    sync.background_tx = Arc::new(std::sync::OnceLock::from(BackgroundTask {
+        sender: tx,
+        join: tokio::sync::Mutex::new(None),
+    }));
     let task = tokio::spawn(async move {
         let SyncCommand::SendRequest {
             response: reply, ..
