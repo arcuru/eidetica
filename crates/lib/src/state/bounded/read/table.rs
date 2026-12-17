@@ -1,10 +1,12 @@
-//! Cold Table projection. No cursor carries authorization or a scan checkpoint.
+//! Cold Table projections. No cursor carries authorization or a scan checkpoint.
 
 use super::*;
 use crate::{
     Registered,
+    backend::RecordMutations,
     store::{Table, table::TableWindow},
 };
+use std::cmp::Ordering;
 
 const WINDOW: usize = 128;
 
@@ -27,6 +29,33 @@ pub(super) struct Page {
     pub next: Option<Cursor>,
     #[cfg(test)]
     remaining_input: ReadLimits,
+}
+
+#[derive(Debug)]
+pub(super) struct DeltaCursor {
+    before: ReadContext,
+    after: ReadContext,
+    store: String,
+    key: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DeltaRequest<'a> {
+    pub rows: usize,
+    pub bytes: usize,
+    pub cursor: Option<&'a DeltaCursor>,
+}
+
+type Change = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "private result pending two-cut authorization")
+)]
+pub(super) struct DeltaPage {
+    pub rows: Vec<Change>,
+    pub next: Option<DeltaCursor>,
 }
 
 impl StateReader<'_> {
@@ -71,9 +100,7 @@ impl Read<'_> {
         store: &str,
         request: PageRequest<'_>,
     ) -> Result<Page> {
-        if store.starts_with('_') || store.split('.').any(str::is_empty) {
-            return Err(StateError::UnsupportedProjection.into());
-        }
+        check_store_name(store)?;
         if request
             .cursor
             .is_some_and(|c| &c.context != context || c.store != store)
@@ -84,16 +111,7 @@ impl Read<'_> {
             return Err(StateError::Limit.into());
         }
         let cut = context.snapshot();
-        let index = self.fold_metadata(cut, INDEX).await?;
-        let metadata = index.get(store).ok_or(StateError::StoreNotFound)?;
-        let declared = metadata
-            .as_doc()
-            .and_then(|d| d.get("type"))
-            .and_then(Value::as_text);
-        if !matches!(declared, Some(t) if t == Table::<()>::type_id()) {
-            return Err(StateError::UnsupportedProjection.into());
-        }
-        let ids = self.ordered_ids(cut, store).await?;
+        let ids = self.table_ids(cut, store).await?;
         let mut after = request.cursor.map(|c| c.after.clone());
         let mut page = Page {
             rows: Vec::new(),
@@ -106,22 +124,13 @@ impl Read<'_> {
         // either allowance on a second pass over suppressed candidates.
         let mut expanded = self.budget.0.max_bytes;
         loop {
-            let mut window = TableWindow::new(after.as_deref(), WINDOW);
-            for id in &ids {
-                let entry = self.load(id).await?;
-                self.budget.checkpoint()?;
-                if let Ok(data) = entry.data(store) {
-                    window.apply_delta(&Doc::decode(data)?, |bytes| {
-                        self.budget.checkpoint()?;
-                        charge(&mut expanded, bytes)
-                    })?;
-                }
-            }
+            let (candidates, overflow) = self
+                .table_window(store, &ids, after.as_deref(), &mut expanded)
+                .await?;
             #[cfg(test)]
             {
                 page.remaining_input = self.budget.0;
             }
-            let (candidates, overflow) = window.finish();
             if overflow {
                 after = Some(
                     candidates
@@ -134,12 +143,7 @@ impl Read<'_> {
             for (key, value) in candidates {
                 self.budget.checkpoint()?;
                 let Some(value) = value else { continue };
-                serde_json::from_slice::<serde::de::IgnoredAny>(&value)
-                    .map_err(|_| StateError::UnsupportedProjection)?;
-                let size = key
-                    .len()
-                    .checked_add(value.len())
-                    .ok_or(StateError::Limit)?;
+                let size = row_size(&key, [value.as_slice()])?;
                 if page.rows.len() == request.rows || size > remaining {
                     // This live row proves more data exists. Resume only after
                     // the last emitted row, not the internal window boundary.
@@ -159,13 +163,174 @@ impl Read<'_> {
             }
         }
     }
+
+    /// Projection only. The caller must authorize and prove both cuts against
+    /// this Read's anchor under its shared budget and deadline before calling.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "private source pending two-cut authorization")
+    )]
+    pub(super) async fn table_delta(
+        &mut self,
+        before: &ReadContext,
+        after: &ReadContext,
+        store: &str,
+        request: DeltaRequest<'_>,
+    ) -> Result<DeltaPage> {
+        check_store_name(store)?;
+        if [before, after]
+            .iter()
+            .any(|cut| cut.database() != self.tree || cut.scope() != ReadScope::Verified)
+            || request
+                .cursor
+                .is_some_and(|c| &c.before != before || &c.after != after || c.store != store)
+        {
+            return Err(StateError::InvalidBoundary.into());
+        }
+        if request.rows == 0 || request.bytes == 0 {
+            return Err(StateError::Limit.into());
+        }
+        let old_ids = self.table_ids(before.snapshot(), store).await?;
+        let new_ids = self.table_ids(after.snapshot(), store).await?;
+        let mut key = request.cursor.map(|c| c.key.clone());
+        let mut expanded = self.budget.0.max_bytes;
+        let mut remaining = request.bytes;
+        let mut rows: Vec<Change> = Vec::new();
+        loop {
+            let (old, old_overflow) = self
+                .table_window(store, &old_ids, key.as_deref(), &mut expanded)
+                .await?;
+            let (new, new_overflow) = self
+                .table_window(store, &new_ids, key.as_deref(), &mut expanded)
+                .await?;
+
+            // An omitted key might still be live. Absence is only proven
+            // through the smaller overflowing boundary, even if that last
+            // candidate is suppressed. An exhausted side imposes no bound.
+            let end = [(old_overflow, &old), (new_overflow, &new)]
+                .into_iter()
+                .filter(|(overflow, _)| *overflow)
+                .map(|(_, rows)| &rows.last_key_value().expect("positive window capacity").0[..])
+                .min()
+                .map(<[u8]>::to_vec);
+            let in_prefix =
+                |(key, _): &(Vec<u8>, Option<Vec<u8>>)| end.as_ref().is_none_or(|end| key <= end);
+            let mut old = old.into_iter().take_while(in_prefix).peekable();
+            let mut new = new.into_iter().take_while(in_prefix).peekable();
+            while let Some(order) = match (old.peek(), new.peek()) {
+                (Some((a, _)), Some((b, _))) => Some(a.cmp(b)),
+                (Some(_), None) => Some(Ordering::Less),
+                (None, Some(_)) => Some(Ordering::Greater),
+                (None, None) => None,
+            } {
+                self.budget.checkpoint()?;
+                let (key, old_value, new_value) = match order {
+                    Ordering::Less => {
+                        let (key, value) = old.next().unwrap();
+                        (key, value, None)
+                    }
+                    Ordering::Equal => {
+                        let (key, old_value) = old.next().unwrap();
+                        let (_, new_value) = new.next().unwrap();
+                        (key, old_value, new_value)
+                    }
+                    Ordering::Greater => {
+                        let (key, value) = new.next().unwrap();
+                        (key, None, value)
+                    }
+                };
+                let size = row_size(
+                    &key,
+                    [old_value.as_deref(), new_value.as_deref()]
+                        .into_iter()
+                        .flatten(),
+                )?;
+                if old_value == new_value {
+                    continue;
+                }
+                if rows.len() == request.rows || size > remaining {
+                    let (last, _, _) = rows.last().ok_or(StateError::Limit)?;
+                    let next = DeltaCursor {
+                        before: before.clone(),
+                        after: after.clone(),
+                        store: store.to_owned(),
+                        key: last.clone(),
+                    };
+                    return Ok(DeltaPage {
+                        rows,
+                        next: Some(next),
+                    });
+                }
+                remaining -= size;
+                rows.push((key, old_value, new_value));
+            }
+            self.budget.checkpoint()?;
+            if end.is_none() {
+                return Ok(DeltaPage { rows, next: None });
+            }
+            key = end;
+        }
+    }
+
+    async fn table_ids(&mut self, cut: &Snapshot, store: &str) -> Result<Vec<ID>> {
+        let index = self.fold_metadata(cut, INDEX).await?;
+        let metadata = index.get(store).ok_or(StateError::StoreNotFound)?;
+        let declared = metadata
+            .as_doc()
+            .and_then(|d| d.get("type"))
+            .and_then(Value::as_text);
+        if !matches!(declared, Some(t) if t == Table::<()>::type_id()) {
+            return Err(StateError::UnsupportedProjection.into());
+        }
+        self.ordered_ids(cut, store).await
+    }
+
+    async fn table_window(
+        &mut self,
+        store: &str,
+        ids: &[ID],
+        after: Option<&[u8]>,
+        expanded: &mut usize,
+    ) -> Result<(RecordMutations, bool)> {
+        let mut window = TableWindow::new(after, WINDOW);
+        for id in ids {
+            let entry = self.load(id).await?;
+            self.budget.checkpoint()?;
+            if let Ok(data) = entry.data(store) {
+                window.apply_delta(&Doc::decode(data)?, |bytes| {
+                    self.budget.checkpoint()?;
+                    charge(expanded, bytes)
+                })?;
+            }
+        }
+        Ok(window.finish())
+    }
+}
+
+fn check_store_name(store: &str) -> Result<()> {
+    if store.starts_with('_') || store.split('.').any(str::is_empty) {
+        return Err(StateError::UnsupportedProjection.into());
+    }
+    Ok(())
+}
+
+fn row_size<'a>(key: &[u8], values: impl IntoIterator<Item = &'a [u8]>) -> Result<usize> {
+    let mut size = key.len();
+    for value in values {
+        serde_json::from_slice::<serde::de::IgnoredAny>(value)
+            .map_err(|_| StateError::UnsupportedProjection)?;
+        size = size.checked_add(value.len()).ok_or(StateError::Limit)?;
+    }
+    Ok(size)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
     use crate::{
-        Database,
+        Database, Instance,
         auth::crypto::generate_keypair,
         database::DatabaseKey,
         state::bounded::tests::{instance, limits},
@@ -341,6 +506,248 @@ mod tests {
                     .await,
                 Err(Error::State(StateError::Limit))
             ));
+        }
+        Ok(())
+    }
+
+    async fn cold_rows(
+        instance: &Instance,
+        db: &Database,
+        context: &ReadContext,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        instance
+            .require_local_engine()?
+            .clear_derived_store_state()
+            .await?;
+        let tx = db.new_transaction_at(context.snapshot()).await?;
+        let table = tx.get_store::<Table<String>>("rows").await?;
+        let page = table.scan_page(None, WINDOW + 3).await?;
+        assert!(page.next.is_none(), "tiny cold oracle must be complete");
+        Ok(page
+            .rows
+            .into_iter()
+            .map(|(key, value)| (key.into_bytes(), serde_json::to_vec(&value).unwrap()))
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn delta_matches_cold_forks_with_asymmetric_overflow() -> Result<()> {
+        let instance = instance().await?;
+        let backend = instance.require_local_engine()?;
+        for (duplicate, receipt) in [(false, false), (false, true), (true, false), (true, true)] {
+            let owner = generate_keypair().0;
+            let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+            let owner = DatabaseKey::new(owner);
+            let reader = StateReader::new(&instance, &owner);
+            let tx = db.new_transaction().await?;
+            let table = tx.get_store::<Table<String>>("rows").await?;
+            for (key, value) in [
+                ("z-receipt", if receipt { "recorded" } else { "other" }),
+                ("l-final", if duplicate { "match" } else { "other" }),
+                ("m-update", "old"),
+                ("n-delete", "remove me"),
+            ] {
+                table.set(key, value.into()).await?;
+            }
+            // Usually only the target overflows; in the last variant both
+            // overflow at different keys.
+            let base_count = WINDOW + usize::from(duplicate && receipt);
+            for i in 0..(base_count - 5) {
+                table.set(format!("c{i:03}"), "stable".into()).await?;
+            }
+            let fork = Snapshot::from([tx.commit().await?]);
+            let tx = db.new_transaction_at(&fork).await?;
+            tx.get_store::<Table<String>>("rows")
+                .await?
+                .set("y-stable", "stable".into())
+                .await?;
+            tx.commit().await?;
+            let before = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+            let tx = db.new_transaction_at(&fork).await?;
+            let table = tx.get_store::<Table<String>>("rows").await?;
+            for (key, value) in [
+                ("a-input", "input"),
+                ("b-final", "match"),
+                ("m-update", "new"),
+            ] {
+                table.set(key, value.into()).await?;
+            }
+            assert!(table.delete("n-delete").await?);
+            tx.commit().await?;
+            let after = reader.capture(db.root_id(), ReadScope::Verified).await?;
+            assert_eq!(after.snapshot().len(), 2);
+            let old = cold_rows(&instance, &db, &before).await?;
+            let new = cold_rows(&instance, &db, &after).await?;
+            assert_eq!((old.len(), new.len()), (base_count, base_count + 1));
+            let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+            let expected: Vec<Change> = keys
+                .into_iter()
+                .filter_map(|key| {
+                    let (old, new) = (old.get(key), new.get(key));
+                    (old != new).then(|| (key.clone(), old.cloned(), new.cloned()))
+                })
+                .collect();
+            assert_eq!(
+                expected.iter().map(|r| &r.0[..]).collect::<Vec<_>>(),
+                [b"a-input".as_slice(), b"b-final", b"m-update", b"n-delete"]
+            );
+
+            // Advance again so both compared cuts are historical. The new
+            // anchor must not contribute rows to the pinned comparison.
+            let tx = db.new_transaction().await?;
+            tx.get_store::<Table<String>>("rows")
+                .await?
+                .set("zz-later", "not in the delta".into())
+                .await?;
+            tx.commit().await?;
+            let anchor = reader.capture(db.root_id(), ReadScope::Verified).await?;
+            let limit = ReadLimits {
+                max_entries: 128,
+                max_discovered: 128,
+                ..limits()
+            };
+            let mut budget = CaptureBudget(limit, Some(limit.max_tips));
+            let mut read = Read {
+                backend: backend.as_ref(),
+                tree: db.root_id(),
+                anchor: anchor.snapshot(),
+                budget: &mut budget,
+            };
+            let request = DeltaRequest {
+                rows: expected.len(),
+                bytes: 1024,
+                cursor: None,
+            };
+            // With asymmetric overflow the first window ends at suppressed
+            // n-delete. Both sides agree on the omitted y/z tail in all cases.
+            let page = read.table_delta(&before, &after, "rows", request).await?;
+            assert_eq!(page.rows, expected);
+            assert!(page.next.is_none());
+            let loads = limit.max_entries - read.budget.0.max_entries;
+            let bytes = limit.max_bytes - read.budget.0.max_bytes;
+            eprintln!("Table delta with unchanged tail: {loads} daemon loads, {bytes} input bytes");
+            for tight in [
+                ReadLimits {
+                    max_entries: loads - 1,
+                    ..limit
+                },
+                ReadLimits {
+                    max_bytes: bytes - 1,
+                    ..limit
+                },
+                ReadLimits {
+                    deadline: Instant::now(),
+                    ..limit
+                },
+            ] {
+                read.budget.0 = tight;
+                assert!(matches!(
+                    read.table_delta(&before, &after, "rows", request).await,
+                    Err(Error::State(StateError::Limit))
+                ));
+            }
+            read.budget.0 = limit;
+            let reverse = read.table_delta(&after, &before, "rows", request).await?;
+            assert_eq!(
+                reverse.rows,
+                expected
+                    .iter()
+                    .map(|(k, a, b)| (k.clone(), b.clone(), a.clone()))
+                    .collect::<Vec<_>>()
+            );
+            assert!(reverse.next.is_none());
+
+            read.budget.0 = limit;
+            let later = read.table_delta(&before, &anchor, "rows", request).await?;
+            assert_eq!(later.rows, expected);
+            let cursor = later.next.expect("difference past shared prefix");
+            assert_eq!(cursor.key, b"n-delete");
+            read.budget.0 = limit;
+            let last = read
+                .table_delta(
+                    &before,
+                    &anchor,
+                    "rows",
+                    DeltaRequest {
+                        cursor: Some(&cursor),
+                        ..request
+                    },
+                )
+                .await?;
+            assert_eq!(
+                last.rows,
+                [(
+                    b"zz-later".to_vec(),
+                    None,
+                    Some(b"\"not in the delta\"".to_vec())
+                )]
+            );
+            assert!(last.next.is_none());
+
+            // Page by rows, then prove a byte-exact update accounts for
+            // both values (not just the target) and resumes at the last row.
+            let mut next = None;
+            for (i, row) in expected.iter().enumerate() {
+                let size = row.0.len()
+                    + row.1.as_ref().map_or(0, Vec::len)
+                    + row.2.as_ref().map_or(0, Vec::len);
+                if i == 2 {
+                    read.budget.0 = limit;
+                    assert!(matches!(
+                        read.table_delta(
+                            &before,
+                            &after,
+                            "rows",
+                            DeltaRequest {
+                                cursor: next.as_ref(),
+                                bytes: size - 1,
+                                ..request
+                            }
+                        )
+                        .await,
+                        Err(Error::State(StateError::Limit))
+                    ));
+                }
+                read.budget.0 = limit;
+                let page = read
+                    .table_delta(
+                        &before,
+                        &after,
+                        "rows",
+                        DeltaRequest {
+                            cursor: next.as_ref(),
+                            rows: if i == 2 { usize::MAX } else { 1 },
+                            bytes: if i == 2 { size } else { request.bytes },
+                        },
+                    )
+                    .await?;
+                assert_eq!(page.rows, std::slice::from_ref(row));
+                next = page.next;
+                assert_eq!(next.is_some(), i + 1 < expected.len());
+                if let Some(cursor) = &next {
+                    assert_eq!(cursor.key, row.0);
+                    for (a, b, store) in [
+                        (&anchor, &after, "rows"),
+                        (&before, &anchor, "rows"),
+                        (&before, &after, "other"),
+                    ] {
+                        assert!(matches!(
+                            read.table_delta(
+                                a,
+                                b,
+                                store,
+                                DeltaRequest {
+                                    cursor: Some(cursor),
+                                    ..request
+                                }
+                            )
+                            .await,
+                            Err(Error::State(StateError::InvalidBoundary))
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
