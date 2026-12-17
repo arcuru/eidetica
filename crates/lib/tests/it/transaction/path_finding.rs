@@ -63,15 +63,27 @@ async fn test_deep_store_gap_below_merge_base_is_not_cached() -> eidetica::Resul
     let anchor = anchor.commit().await?;
     present.push(anchor.clone());
 
+    // Join the main branches in `other` only. A singleton current main cut
+    // avoids tip-order dependence without changing either `data` tip.
+    let tips = [diamond.left, diamond.right];
+    let join = author
+        .new_transaction_at(&Snapshot::from([tips[0].clone(), tips[1].clone(), anchor]))
+        .await?;
+    join.get_store::<DocStore>("other")
+        .await?
+        .set("joined", "present")
+        .await?;
+    let join = join.commit().await?;
+    let cut = Snapshot::from([join.clone()]);
+    present.push(join);
+
     let (replica, _) =
         Instance::create_backend(test_backend().await, NewAccount::passwordless("admin")).await?;
     let backend = replica.backend();
     for id in &present {
         backend.put(author.get_entry(id).await?).await?;
     }
-    let tips = [diamond.left, diamond.right];
     let store_cut = Snapshot::from(tips.clone());
-    let cut = Snapshot::from([tips[0].clone(), tips[1].clone(), anchor]);
     assert_eq!(backend.snapshot(root).await?, cut);
     assert_eq!(
         backend.store_snapshot_at(root, "data", &cut).await?,
