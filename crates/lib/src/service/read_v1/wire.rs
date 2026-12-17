@@ -7,7 +7,10 @@ use crate::{
     state::{ComputedDoc, ReadContext, ReadScope},
 };
 
-use super::ReadError;
+use super::{
+    ReadError,
+    table_body::{Budget, check_key},
+};
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +23,11 @@ pub(super) use pb::*;
 
 pub(super) const REVISION: u32 = 1;
 pub(super) const STATE: &str = "state-v1";
+pub(super) const TABLE: &str = "table-v1";
+const TABLE_OP: u8 = 22;
+const TABLE_PROJECTION: &str = "eidetica/table/rows";
+const TABLE_PROJECTION_VERSION: u32 = 0;
+const TABLE_POSITION_VERSION: u32 = 1;
 pub(super) const CHUNK_BYTES: usize = 64 * 1024;
 pub(super) const MESSAGE_BYTES: usize = 2 * CHUNK_BYTES;
 pub(super) const OBJECT_BYTES: usize = 32 * 1024 * 1024;
@@ -107,24 +115,147 @@ pub(super) struct Plan {
 pub(super) enum Operation {
     Capture,
     State { at: Cut, store: String },
+    Table(TablePlan),
+}
+
+pub(super) struct TablePlan {
+    selection: TableCut,
+    budget: Budget,
+    after: Option<Vec<u8>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct TableCut {
+    store: String,
+    target: Cut,
+    base: Option<Cut>, // Present exactly for Delta.
+}
+
+impl TableCut {
+    fn parse(selection: Option<TableSelection>) -> Result<Self, ReadError> {
+        let selection = selection.ok_or(ReadError::Unsupported)?;
+        if selection.format != Format::Table as i32
+            || selection.projection != TABLE_PROJECTION
+            || selection.projection_version != TABLE_PROJECTION_VERSION
+            || selection.store.len() > 256
+            || selection.store.starts_with('_')
+            || selection.store.split('.').any(str::is_empty)
+        {
+            return Err(ReadError::Unsupported);
+        }
+        let base = match TableMode::try_from(selection.mode) {
+            Ok(TableMode::Page) if selection.base.is_none() => None,
+            Ok(TableMode::Delta) => Some(cut(selection.base.as_ref())?),
+            _ => return Err(ReadError::Unsupported),
+        };
+        Ok(Self {
+            store: selection.store,
+            target: cut(selection.target.as_ref())?,
+            base,
+        })
+    }
+}
+
+impl TablePlan {
+    fn parse(
+        table: TableQuery,
+        database: &str,
+        public_key: &str,
+        identity: Option<&SignerIdentity>,
+        object_cap: usize,
+    ) -> Result<Self, ReadError> {
+        let selection = TableCut::parse(table.selection)?;
+        let budget = Budget {
+            rows: table.max_rows as usize,
+            bytes: table.max_body_bytes as usize,
+        };
+        budget.check(object_cap)?;
+        let after = if let Some(resume) = table.resume {
+            // The signer fields must equal the request's canonical fields;
+            // the enclosing plan still has to prove that signer on this RPC.
+            if resume.version != TABLE_POSITION_VERSION
+                || resume.database != database
+                || resume.public_key != public_key
+                || resume.identity.as_ref() != identity
+                || TableCut::parse(resume.selection)? != selection
+            {
+                return Err(ReadError::InvalidData("Table position scope mismatch"));
+            }
+            let key = resume
+                .after_key
+                .ok_or(ReadError::InvalidData("missing Table position key"))?;
+            check_key(&key)?;
+            Some(key)
+        } else {
+            None
+        };
+        Ok(Self {
+            selection,
+            budget,
+            after,
+        })
+    }
+
+    fn append_transcript(&self, dst: &mut Vec<u8>) {
+        let TableCut {
+            store,
+            target,
+            base,
+        } = &self.selection;
+        let mode = if base.is_some() {
+            TableMode::Delta
+        } else {
+            TableMode::Page
+        };
+        dst.extend_from_slice(&[TABLE_OP, mode as u8]);
+        field(dst, TABLE_PROJECTION.as_bytes());
+        dst.extend_from_slice(&TABLE_PROJECTION_VERSION.to_be_bytes());
+        dst.push(Format::Table as u8);
+        field(dst, store.as_bytes());
+        append_cut(dst, target);
+        dst.push(u8::from(base.is_some()));
+        if let Some(base) = base {
+            append_cut(dst, base);
+        }
+        dst.extend_from_slice(&(self.budget.rows as u32).to_be_bytes());
+        dst.extend_from_slice(&(self.budget.bytes as u32).to_be_bytes());
+        dst.push(u8::from(self.after.is_some()));
+        if let Some(after) = &self.after {
+            field(dst, after);
+        }
+    }
+}
+
+fn field(dst: &mut Vec<u8>, data: &[u8]) {
+    dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    dst.extend_from_slice(data);
+}
+
+fn append_cut(dst: &mut Vec<u8>, at: &Cut) {
+    dst.extend_from_slice(&(at.len() as u32).to_be_bytes());
+    for tip in at {
+        field(dst, tip.to_string().as_bytes());
+    }
 }
 
 impl Plan {
     pub fn parse(request: Query) -> Result<Self, ReadError> {
+        Self::parse_with_object_cap(request, OBJECT_BYTES)
+    }
+
+    pub(super) fn parse_with_object_cap(
+        request: Query,
+        object_cap: usize,
+    ) -> Result<Self, ReadError> {
         // Tonic's message limit applies to the ReadInput payload, including
         // the Query field tag and length, not just the inner Query.
-        let frame = read_input::Frame::Query(request);
-        if frame.encoded_len() > MESSAGE_BYTES {
+        if prost::encoding::message::encoded_len(1, &request) > MESSAGE_BYTES {
             return Err(ReadError::Limit);
         }
-        let read_input::Frame::Query(request) = frame else {
-            unreachable!();
-        };
-
-        // Unshipped and unknown operation tags decode to an absent operation.
         if request.revision != REVISION {
             return Err(ReadError::Unsupported);
         }
+        // Unshipped and unknown operation tags decode to an absent operation.
         let operation = match request.operation {
             Some(query::Operation::Capture(_)) if request.require.is_empty() => Operation::Capture,
             Some(query::Operation::State(state))
@@ -137,6 +268,15 @@ impl Plan {
                     at: cut(state.at.as_ref())?,
                     store: state.store,
                 }
+            }
+            Some(query::Operation::Table(table)) if request.require == [TABLE] => {
+                Operation::Table(TablePlan::parse(
+                    table,
+                    &request.database,
+                    &request.public_key,
+                    request.identity.as_ref(),
+                    object_cap,
+                )?)
             }
             _ => return Err(ReadError::Unsupported),
         };
@@ -182,10 +322,6 @@ impl Plan {
 
     // A canonical, length-delimited semantic transcript; not Protobuf bytes.
     pub fn transcript(&self, challenge: &Challenge) -> Vec<u8> {
-        fn field(dst: &mut Vec<u8>, data: &[u8]) {
-            dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            dst.extend_from_slice(data);
-        }
         let mut dst = b"eidetica.service.v1/Reads/Read\0".to_vec();
         dst.extend_from_slice(&REVISION.to_be_bytes());
         field(&mut dst, &challenge.producer);
@@ -215,11 +351,9 @@ impl Plan {
                 dst.push(2);
                 field(&mut dst, store.as_bytes());
                 field(&mut dst, ComputedDoc::PROJECTION.as_bytes());
-                dst.extend_from_slice(&(at.len() as u32).to_be_bytes());
-                for tip in at {
-                    field(&mut dst, tip.to_string().as_bytes());
-                }
+                append_cut(&mut dst, at);
             }
+            Operation::Table(table) => table.append_transcript(&mut dst),
         }
         dst
     }
@@ -234,6 +368,7 @@ impl Plan {
             Operation::State { at, store } => {
                 (at, Format::Doc, store.as_str(), ComputedDoc::PROJECTION)
             }
+            Operation::Table(_) => unreachable!("Table delivery is not bound"),
         };
         Context {
             producer: producer.to_vec(),

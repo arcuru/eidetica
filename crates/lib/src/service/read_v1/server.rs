@@ -234,6 +234,7 @@ impl reads_server::Reads for ReadService {
             chunk_bytes: if state_v1 { CHUNK_BYTES as u32 } else { 0 },
             object_bytes: if state_v1 { OBJECT_BYTES as u32 } else { 0 },
             state_v1,
+            table_v1: false,
         }))
     }
 
@@ -555,6 +556,7 @@ fn produce<'a>(
                 execution.recheck_store(store)?;
                 context
             }
+            Operation::Table(_) => Err(ReadError::Unsupported)?,
         };
         check_deadline(limits.deadline)?;
         yield terminal(Outcome::Complete, Some(context));
