@@ -2757,9 +2757,8 @@ async fn test_instance_boolean_lookups_hide_service_connection_failure() {
     }
 }
 
-/// Negative control for the test above: a key the user does not hold cannot be
-/// used to open the database, so the fix widens nothing beyond the user's own
-/// keys.
+/// Negative control for `test_open_database_with_non_login_per_database_key`:
+/// a key the user does not hold cannot be used to open the database.
 #[tokio::test]
 async fn test_open_database_with_unheld_key_is_rejected() {
     use eidetica::instance::backend::{Backend, RemoteBackend};
