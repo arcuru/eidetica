@@ -7,7 +7,7 @@
 use std::{sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::interval,
 };
@@ -46,8 +46,6 @@ pub enum SyncCommand {
     SendEntries { peer: PeerId, entries: Vec<Entry> },
     /// Trigger immediate sync with a peer
     SyncWithPeer { peer: PeerId },
-    /// Shutdown the background engine
-    Shutdown,
 
     // Transport management
     /// Add a named transport to the transport manager
@@ -127,7 +125,6 @@ impl std::fmt::Debug for SyncCommand {
             Self::SyncWithPeer { peer } => {
                 f.debug_struct("SyncWithPeer").field("peer", peer).finish()
             }
-            Self::Shutdown => write!(f, "Shutdown"),
             Self::AddTransport {
                 name, transport, ..
             } => f
@@ -201,6 +198,15 @@ pub struct BackgroundSync {
 const MAX_CONCURRENT_PEER_SYNCS: usize = 16;
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 
+/// Drop inline sync work before the engine starts its joined cleanup.
+async fn interrupted(shutdown: &mut watch::Receiver<()>, work: impl Future<Output = ()>) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => true,
+        () = work => false,
+    }
+}
+
 impl BackgroundSync {
     /// Start the background sync engine and return its command sender and join handle.
     ///
@@ -211,6 +217,7 @@ impl BackgroundSync {
         sync_tree_id: ID,
         queue: Arc<SyncQueue>,
         peer_state: Arc<PeerStates>,
+        shutdown: watch::Receiver<()>,
     ) -> (mpsc::Sender<SyncCommand>, JoinHandle<Result<()>>) {
         let (tx, rx) = mpsc::channel(100);
 
@@ -225,7 +232,7 @@ impl BackgroundSync {
             command_rx: rx,
         };
 
-        (tx, tokio::spawn(background.run()))
+        (tx, tokio::spawn(background.run(shutdown)))
     }
 
     /// Upgrade the weak instance reference to a strong reference.
@@ -319,7 +326,7 @@ impl BackgroundSync {
     }
 
     /// Main event loop that handles all sync operations
-    async fn run(mut self) -> Result<()> {
+    async fn run(mut self, mut shutdown: watch::Receiver<()>) -> Result<()> {
         async move {
             info!("Starting background sync engine");
 
@@ -345,10 +352,19 @@ impl BackgroundSync {
             let mut requests = JoinSet::new();
             loop {
                 tokio::select! {
+                    _ = shutdown.changed() => break,
+
                     // Handle commands from frontend
                     command = self.command_rx.recv() => {
                         match command {
-                            None | Some(SyncCommand::Shutdown) => break,
+                            None => break,
+                            Some(cmd @ (SyncCommand::Flush { .. } | SyncCommand::SyncWithPeer { .. })) => {
+                                if interrupted(&mut shutdown, self.handle_command(cmd, &mut dials, &mut requests)).await {
+                                    break;
+                                }
+                            }
+                            // Leave transport lifecycle commands to finish rather than
+                            // interrupting a listener halfway through start or stop.
                             Some(cmd) => self.handle_command(cmd, &mut dials, &mut requests).await,
                         }
                     }
@@ -367,17 +383,23 @@ impl BackgroundSync {
 
                     // Drain sync queue (batched entries)
                     _ = queue_check.tick() => {
-                        self.process_queue().await;
+                        if interrupted(&mut shutdown, self.process_queue()).await {
+                            break;
+                        }
                     }
 
                     // Periodic sync with all peers
                     _ = periodic_sync.tick() => {
-                        self.periodic_sync_all_peers().await;
+                        if interrupted(&mut shutdown, self.periodic_sync_all_peers()).await {
+                            break;
+                        }
                     }
 
                     // Process retry queue
                     _ = retry_check.tick() => {
-                        self.process_retry_queue().await;
+                        if interrupted(&mut shutdown, self.process_retry_queue()).await {
+                            break;
+                        }
                     }
 
                     // Check and reconnect disconnected peers
@@ -594,8 +616,6 @@ impl BackgroundSync {
             SyncCommand::Flush { response } => {
                 let _ = response.send(self.flush_queues().await);
             }
-
-            SyncCommand::Shutdown => unreachable!("handled by the command loop"),
         }
     }
 
@@ -1180,14 +1200,31 @@ mod tests {
     use super::*;
     use crate::{
         NewAccount,
+        auth::{
+            AuthKey, Permission,
+            crypto::{PrivateKey, create_challenge_response},
+        },
         backend::database::InMemory,
-        sync::{Sync, error::TimeoutPhase, handler::SyncHandler},
+        crdt::Doc,
+        sync::{
+            Sync,
+            error::TimeoutPhase,
+            handler::SyncHandler,
+            protocol::{HandshakeResponse, PROTOCOL_VERSION},
+        },
     };
+    use std::{net::TcpListener, sync::Mutex};
     use tokio::time::timeout;
 
     const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    struct StalledTransport(mpsc::UnboundedSender<oneshot::Receiver<()>>);
+    const SEND_DEADLINE: Duration = Duration::from_secs(30);
+
+    struct StalledTransport {
+        started: mpsc::UnboundedSender<oneshot::Receiver<()>>,
+        key: PrivateKey,
+        listener: Mutex<Option<TcpListener>>,
+    }
     type StartedRequests = mpsc::UnboundedReceiver<oneshot::Receiver<()>>;
 
     #[async_trait::async_trait]
@@ -1201,38 +1238,78 @@ mod tests {
         }
 
         async fn send_request(&self, _: &Address, request: &SyncRequest) -> Result<SyncResponse> {
-            assert!(matches!(request, SyncRequest::SendEntries(_)));
+            match request {
+                SyncRequest::Handshake(request) => {
+                    return Ok(SyncResponse::Handshake(HandshakeResponse {
+                        device_id: self.key.public_key(),
+                        public_key: self.key.public_key(),
+                        display_name: None,
+                        protocol_version: PROTOCOL_VERSION,
+                        challenge_response: create_challenge_response(
+                            &request.challenge,
+                            &self.key,
+                        ),
+                        new_challenge: Vec::new(),
+                        available_trees: Vec::new(),
+                    }));
+                }
+                SyncRequest::SendEntries(_) => {}
+                other => panic!("unexpected lifecycle request: {other:?}"),
+            }
             let (_in_flight, dropped) = oneshot::channel();
-            self.0.send(dropped).unwrap();
-            std::future::pending().await
+            self.started.send(dropped).unwrap();
+            tokio::time::sleep(SEND_DEADLINE).await;
+            Err(SyncError::Network("test send deadline elapsed".into()).into())
         }
 
         async fn start_server(&self, _: Arc<dyn SyncHandler>) -> Result<()> {
-            unreachable!()
+            *self.listener.lock().unwrap() = Some(TcpListener::bind("127.0.0.1:0").unwrap());
+            Ok(())
         }
 
         async fn stop_server(&self) -> Result<()> {
-            unreachable!()
+            assert!(self.listener.lock().unwrap().take().is_some());
+            Ok(())
         }
 
         fn is_server_running(&self) -> bool {
-            false
+            self.listener.lock().unwrap().is_some()
         }
 
         fn get_server_address(&self) -> Result<String> {
-            Err(SyncError::ServerNotRunning.into())
+            Ok(self
+                .listener
+                .lock()
+                .unwrap()
+                .as_ref()
+                .ok_or(SyncError::ServerNotRunning)?
+                .local_addr()
+                .unwrap()
+                .to_string())
         }
     }
 
-    async fn start_stalled_engine() -> Result<(Instance, Sync, StartedRequests)> {
+    async fn start_stalled_engine() -> Result<(Instance, Sync, PublicKey, StartedRequests)> {
         let (instance, _) =
             Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
                 .await?;
         let sync = Sync::new(instance.clone()).await?;
         let (started, requests) = mpsc::unbounded_channel();
-        sync.add_transport("stalled", Box::new(StalledTransport(started)))
+        let key = PrivateKey::generate();
+        let peer = key.public_key();
+        sync.add_transport(
+            "stalled",
+            Box::new(StalledTransport {
+                started,
+                key,
+                listener: Mutex::new(None),
+            }),
+        )
+        .await?;
+        sync.register_peer(&peer, None).await?;
+        sync.add_peer_address(&peer, Address::new("lifecycle-test", "stalled"))
             .await?;
-        Ok((instance, sync, requests))
+        Ok((instance, sync, peer, requests))
     }
 
     async fn reverse_send(sync: &Sync) -> oneshot::Receiver<Result<SyncResponse>> {
@@ -1259,13 +1336,13 @@ mod tests {
     async fn entered(started: &mut StartedRequests) -> oneshot::Receiver<()> {
         timeout(LIFECYCLE_TIMEOUT, started.recv())
             .await
-            .expect("reverse send did not reach transport")
+            .expect("sync request did not reach transport")
             .unwrap()
     }
 
     #[tokio::test]
     async fn shutdown_joins_and_cancels_bounded_reverse_sends() -> Result<()> {
-        let (_instance, sync, mut started) = start_stalled_engine().await?;
+        let (_instance, sync, _, mut started) = start_stalled_engine().await?;
         let mut active = Vec::new();
         for _ in 0..MAX_CONCURRENT_REQUESTS {
             active.push((reverse_send(&sync).await, entered(&mut started).await));
@@ -1307,7 +1384,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_last_command_sender_exits_engine_and_cancels_reverse_send() -> Result<()> {
-        let (_instance, sync, mut started) = start_stalled_engine().await?;
+        let (_instance, sync, _, mut started) = start_stalled_engine().await?;
         let mut caller = reverse_send(&sync).await;
         let mut transport = entered(&mut started).await;
         let join = sync
@@ -1333,6 +1410,80 @@ mod tests {
             transport.try_recv().unwrap_err(),
             oneshot::error::TryRecvError::Closed
         );
+        Ok(())
+    }
+
+    async fn enqueue_public_entry(instance: &Instance, sync: &Sync, peer: PublicKey) -> Result<()> {
+        let db = Database::create(instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?
+            .set_global_auth_key(AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+        sync.queue.enqueue(
+            &PeerId::new(peer),
+            db.root_id().clone(),
+            db.root_id().clone(),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_queued_send_after_flush_waiter_drops() -> Result<()> {
+        let (instance, sync, peer, mut started) = start_stalled_engine().await?;
+        sync.accept_connections_on("stalled").await?;
+        let listener = sync.get_server_address_for("stalled").await?;
+        enqueue_public_entry(&instance, &sync, peer).await?;
+        let transport = {
+            let flush = sync.flush();
+            tokio::pin!(flush);
+            tokio::select! {
+                result = &mut flush => panic!("flush finished before stalling: {result:?}"),
+                transport = entered(&mut started) => transport,
+            }
+        }; // Drop the flush waiter, not the engine's queued send.
+        assert!(
+            sync.queue.is_empty(),
+            "flush must have taken the queue snapshot"
+        );
+        assert_shutdown_cancels(&sync, transport, &listener).await
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_periodic_queue_send() -> Result<()> {
+        let (instance, sync, peer, mut started) = start_stalled_engine().await?;
+        sync.accept_connections_on("stalled").await?;
+        let listener = sync.get_server_address_for("stalled").await?;
+        enqueue_public_entry(&instance, &sync, peer).await?;
+        let transport = timeout(Duration::from_secs(15), started.recv())
+            .await
+            .expect("queue timer did not reach the transport")
+            .unwrap();
+        assert_shutdown_cancels(&sync, transport, &listener).await
+    }
+
+    async fn assert_shutdown_cancels(
+        sync: &Sync,
+        mut transport: oneshot::Receiver<()>,
+        listener: &str,
+    ) -> Result<()> {
+        assert_eq!(
+            transport.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        assert!(
+            TcpListener::bind(listener).is_err(),
+            "listener was not running"
+        );
+        timeout(LIFECYCLE_TIMEOUT, sync.clone().shutdown())
+            .await
+            .expect("shutdown did not interrupt inline network work before the send deadline")?;
+        assert_eq!(
+            transport.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        TcpListener::bind(listener).expect("shutdown did not release the listener");
+        assert!(sync.background_tx.get().unwrap().sender.is_closed());
         Ok(())
     }
 
