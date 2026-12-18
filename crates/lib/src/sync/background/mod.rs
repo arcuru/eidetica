@@ -7,7 +7,7 @@
 use std::{sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::interval,
 };
@@ -196,6 +196,7 @@ const MAX_SEND_ATTEMPTS: u32 = 10;
 /// Background sync engine that owns all sync state and handles operations
 pub struct BackgroundSync {
     settings_cache: Arc<super::history::SettingsCache>,
+    dial_budget: Arc<Semaphore>,
 
     // Core components - owns everything
     pub(super) transport_manager: TransportManager,
@@ -249,6 +250,7 @@ impl BackgroundSync {
 
         let background = Self {
             settings_cache: Arc::default(),
+            dial_budget: Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS)),
             transport_manager: TransportManager::new(),
             instance: instance.downgrade(),
             sync_tree_id,
@@ -266,6 +268,12 @@ impl BackgroundSync {
         self.instance
             .upgrade()
             .ok_or_else(|| SyncError::InstanceDropped.into())
+    }
+
+    fn try_admit_dial(&self) -> Result<OwnedSemaphorePermit> {
+        Arc::clone(&self.dial_budget)
+            .try_acquire_owned()
+            .map_err(|_| SyncError::RequestOverloaded.into())
     }
 
     /// Collect what a handshake needs so it can run off the command loop.
@@ -525,10 +533,13 @@ impl BackgroundSync {
                     }
                 }
                 // Never wait for a slot on the command loop or spawn a waiter.
-                if dials.len() >= MAX_CONCURRENT_DIALS {
-                    let _ = response.send(Err(SyncError::RequestOverloaded.into()));
-                    return;
-                }
+                let permit = match self.try_admit_dial() {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        let _ = response.send(Err(error));
+                        return;
+                    }
+                };
 
                 // Served off the loop, for the same reason as SendRequest
                 // below: a handshake is aimed at a peer this engine has never
@@ -543,7 +554,7 @@ impl BackgroundSync {
                         let addr_info = address.clone();
                         dials.spawn(
                             async move {
-                                tokio::select! {
+                                let result = tokio::select! {
                                     // Check the race first: a dial whose race is
                                     // already over never starts, instead of
                                     // opening a connection it is about to drop.
@@ -556,17 +567,21 @@ impl BackgroundSync {
                                             address = ?addr_info,
                                             "Dial abandoned: another address won the race"
                                         );
+                                        None
                                     }
-                                    () = response.closed() => {}
-                                    result = conn::run_handshake(ctx, address) => {
-                                        let _ = response.send(result);
-                                    }
+                                    () = response.closed() => None,
+                                    result = conn::run_handshake(ctx, address) => Some(result),
+                                };
+                                drop(permit);
+                                if let Some(result) = result {
+                                    let _ = response.send(result);
                                 }
                             }
                             .instrument(span),
                         );
                     }
                     Err(e) => {
+                        drop(permit);
                         let _ = response.send(Err(e));
                     }
                 }
@@ -658,9 +673,13 @@ impl BackgroundSync {
             Some(expected),
             operation,
             |address| {
-                let ctx = self.handshake_ctx(&address).ok()?;
-                let transport = Arc::clone(&ctx.transport);
+                let admitted = match self.try_admit_dial() {
+                    Ok(permit) => Ok((permit, self.handshake_ctx(&address).ok()?)),
+                    Err(error) => Err(error),
+                };
                 Some(async move {
+                    let (_permit, ctx) = admitted?;
+                    let transport = Arc::clone(&ctx.transport);
                     let (peer, channel) = if prove_recipient {
                         let instance = ctx.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
                         let channel = outbound::connect_recipient(
@@ -845,11 +864,13 @@ impl BackgroundSync {
             return 0;
         };
         tracing::warn!(%peer, %tree, %error, "Queued sync send failed");
+        let retryable = error.is_network_error()
+            || matches!(&error, Error::Sync(e) if matches!(**e, SyncError::RequestOverloaded));
         let now_ms = self.instance().map(|i| i.clock().now_millis()).unwrap_or(0);
         let mut retrying = 0;
         for pending in sending {
             let attempts = pending.attempts + 1;
-            if error.is_network_error() && attempts < MAX_SEND_ATTEMPTS {
+            if retryable && attempts < MAX_SEND_ATTEMPTS {
                 let backoff_ms = 2u64.pow(attempts.min(6)) * 1000;
                 if self.retry_queue.push(
                     &peer,
