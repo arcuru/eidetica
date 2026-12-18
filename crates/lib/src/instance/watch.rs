@@ -240,6 +240,22 @@ mod tests {
                 .unwrap(),
             (latest.clone(), true)
         );
+        entry.offer_unavailable();
+        assert_eq!(
+            tokio::time::timeout(timeout, rx.recv())
+                .await
+                .expect("consecutive local failure was lost")
+                .unwrap(),
+            (latest.clone(), true)
+        );
+        entry.offer_observation(latest.clone(), true);
+        assert_eq!(
+            tokio::time::timeout(timeout, rx.recv())
+                .await
+                .expect("consecutive remote failure was lost")
+                .unwrap(),
+            (latest.clone(), true)
+        );
         entry.offer(latest.clone());
         assert_eq!(
             tokio::time::timeout(timeout, rx.recv())

@@ -1013,29 +1013,46 @@ async fn retry_managed_projection(backend: Arc<dyn BackendImpl>, connected: bool
         .await
         .expect("retained connected login did not observe the persisted mapping");
 
+        let wait_unavailable = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if matches!(peer.key_mapping(&key, target.root_id()), Err(Error::Account(error))
+                        if matches!(error.as_ref(), AccountError::LocalStateUnavailable { .. }))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+        };
+        let recovered = crate::auth::SigKey::from_pubkey(&key);
         *fault.lock().unwrap() = Some((Fault::AckThenUnreadableTree, root.clone()));
         let error = user
-            .map_key(
-                &key,
-                target.root_id(),
-                crate::auth::SigKey::from_pubkey(&key),
-            )
+            .map_key(&key, target.root_id(), recovered.clone())
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Account(ref error)
             if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { .. })));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if matches!(peer.key_mapping(&key, target.root_id()), Err(Error::Account(error))
-                    if matches!(error.as_ref(), AccountError::LocalStateUnavailable { .. }))
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("retained connected login served a stale mapping from an unreadable tree");
+        wait_unavailable()
+            .await
+            .expect("first unavailable publication was lost");
+        *fault.lock().unwrap() = None;
+
+        // An explicit read repairs the view without a successful publication
+        // to either the server watch or the client's subscription mailbox.
+        peer.databases().await?;
+        assert_eq!(peer.key_mapping(&key, target.root_id())?, Some(recovered));
+        *fault.lock().unwrap() = Some((Fault::AckThenUnreadableTree, root.clone()));
+        let error = user
+            .map_key(&key, target.root_id(), alternate)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Account(ref error)
+            if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { .. })));
+        wait_unavailable()
+            .await
+            .expect("second unavailable publication left a stale connected mapping");
         *fault.lock().unwrap() = None;
     }
 
