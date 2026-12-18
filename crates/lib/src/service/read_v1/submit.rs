@@ -30,8 +30,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(65);
 
 type Frames = Pin<Box<dyn Stream<Item = Result<SubmitFrame, Status>> + Send>>;
 
-/// Signed submission failures. Only a matching Verified receipt followed by
-/// clean transport completion acknowledges a commit.
+/// Signed submission failures. Only a completed upload and a matching Verified
+/// receipt followed by clean transport completion acknowledge a commit.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CommitError {
@@ -323,7 +323,7 @@ pub(super) async fn send(
         .map_err(|_| CommitError::Incomplete)?
         .into_inner();
     let uncertain = || CommitError::Uncertain { entry: id.clone() };
-    let (end, proof_released) = match receive(&mut body, deadline)
+    let (end, proof_released, uploaded) = match receive(&mut body, deadline)
         .await
         .map_err(|_| CommitError::Incomplete)?
     {
@@ -333,19 +333,23 @@ pub(super) async fn send(
             let proof = key.sign(&transcript(&header, &challenge));
             // The SDK future owns upload production, not the HTTP/2 driver.
             // Dropping it closes input without emitting any unsent Finish.
-            let reply = tokio::select! {
-                reply = receive(&mut body, deadline) => reply,
-                () = upload(send, proof, bytes, chunk) => receive(&mut body, deadline).await,
+            let (reply, uploaded) = tokio::select! {
+                biased;
+                result = upload(send, proof, bytes, chunk) => {
+                    result.map_err(|_| uncertain())?;
+                    (receive(&mut body, deadline).await, true)
+                }
+                reply = receive(&mut body, deadline) => (reply, false),
             };
             match reply {
-                Ok(Some(Output::End(end))) => (end, true),
+                Ok(Some(Output::End(end))) => (end, true, uploaded),
                 _ => return Err(uncertain()),
             }
         }
         Some(Output::End(end)) => {
             // End the request even when the peer refuses before the proof.
             drop(send);
-            (end, false)
+            (end, false, false)
         }
         _ => return Err(CommitError::Incomplete),
     };
@@ -361,7 +365,7 @@ pub(super) async fn send(
         return Err(incomplete());
     }
     if let Some(ack) = end.receipt {
-        if proof_released
+        if uploaded
             && end.outcome == i32::from(SubmitOutcome::SubmitVerified)
             && ack == receipt(producer, header)
         {
@@ -375,7 +379,7 @@ pub(super) async fn send(
         Ok(SubmitOutcome::SubmitDenied) => CommitError::Denied,
         Ok(SubmitOutcome::InvalidEntry) => CommitError::InvalidEntry,
         Ok(SubmitOutcome::SubmitLimit) => CommitError::Limit,
-        Ok(SubmitOutcome::NotVerified) if proof_released => CommitError::NotVerified { entry: id },
+        Ok(SubmitOutcome::NotVerified) if uploaded => CommitError::NotVerified { entry: id },
         _ => incomplete(),
     })
 }
@@ -384,21 +388,21 @@ fn input(frame: Input) -> SubmitInput {
     SubmitInput { frame: Some(frame) }
 }
 
-async fn upload(send: mpsc::Sender<SubmitInput>, proof: Vec<u8>, bytes: Vec<u8>, chunk: usize) {
-    if send.send(input(Input::Signature(proof))).await.is_err() {
-        return;
-    }
+async fn upload(
+    send: mpsc::Sender<SubmitInput>,
+    proof: Vec<u8>,
+    bytes: Vec<u8>,
+    chunk: usize,
+) -> Result<(), mpsc::error::SendError<SubmitInput>> {
+    send.send(input(Input::Signature(proof))).await?;
     for piece in bytes.chunks(chunk) {
         // An in-flight chunk must not retain the whole encoding.
-        if send
-            .send(input(Input::Data(Bytes::copy_from_slice(piece))))
-            .await
-            .is_err()
-        {
-            return;
-        }
+        send.send(input(Input::Data(Bytes::copy_from_slice(piece))))
+            .await?;
     }
-    let _ = send.send(input(Input::Finish(SubmitFinish {}))).await;
+    send.send(input(Input::Finish(SubmitFinish {}))).await?;
+    drop(send);
+    Ok(())
 }
 
 async fn receive(

@@ -102,6 +102,112 @@ impl Writes for Fault {
     }
 }
 
+struct EarlyTerminal(SubmitOutcome);
+
+#[tonic::async_trait]
+impl Writes for EarlyTerminal {
+    type SubmitStream = Frames;
+
+    async fn submit(
+        &self,
+        req: Request<Streaming<SubmitInput>>,
+    ) -> Result<Response<Frames>, Status> {
+        let mut input = req.into_inner();
+        let Some(Input::Header(header)) = input.message().await?.and_then(|m| m.frame) else {
+            return Err(Status::invalid_argument("expected header"));
+        };
+        let outcome = self.0;
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            yield frame(Output::Challenge(Challenge {
+                producer: PRODUCER.to_vec(),
+                nonce: generate_challenge(),
+            }));
+            let proof = input.message().await?;
+            assert!(matches!(proof.and_then(|m| m.frame), Some(Input::Signature(_))));
+            let data = input.message().await?;
+            assert!(matches!(data.and_then(|m| m.frame), Some(Input::Data(_))));
+            // Leave the rest unread. The request exceeds the stream window,
+            // so the SDK cannot enqueue Finish before receiving this terminal.
+            yield frame(Output::End(SubmitEnd {
+                outcome: outcome.into(),
+                receipt: (outcome == SubmitOutcome::SubmitVerified).then(|| receipt(PRODUCER, header)),
+            }));
+            drop(input);
+        })))
+    }
+}
+
+async fn expect_uncertain_early_terminal(outcome: SubmitOutcome) {
+    let (instance, db, key, _) = fixture().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("notes")
+        .await
+        .unwrap()
+        .set("key", "x".repeat(256 * 1024))
+        .await
+        .unwrap();
+    let entry = tx.prepare_entry().await.unwrap();
+    let id = entry.id();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("submit.sock");
+    let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(
+        Server::builder()
+            .http2_adaptive_window(Some(false))
+            .initial_stream_window_size(16 * 1024)
+            .add_service(ReadService::new(instance, PRODUCER, true).rpc())
+            .add_service(writes_server::WritesServer::new(EarlyTerminal(outcome)))
+            .serve_with_incoming_shutdown(listener, async {
+                let _ = shutdown.await;
+            }),
+    );
+    let result = timeout(TEST_TIMEOUT, async {
+        let client = ReadClient::connect(&socket).await.unwrap();
+        client.submit_signed_entry(&key, db.root_id(), &entry).await
+    })
+    .await
+    .unwrap();
+    drop(stop);
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+    assert!(
+        matches!(&result, Err(CommitError::Uncertain { entry }) if entry == &id),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_v1_submit_premature_verified_is_uncertain() {
+    expect_uncertain_early_terminal(SubmitOutcome::SubmitVerified).await;
+}
+
+#[tokio::test]
+async fn test_v1_submit_premature_not_verified_is_uncertain() {
+    expect_uncertain_early_terminal(SubmitOutcome::NotVerified).await;
+}
+
+#[tokio::test]
+async fn test_v1_submit_upload_propagates_failed_finish_send() {
+    let (send, mut recv) = mpsc::channel(1);
+    let upload = upload(send, vec![0], vec![1], 1);
+    tokio::pin!(upload);
+    assert!(futures_util::poll!(&mut upload).is_pending());
+    assert!(matches!(
+        recv.try_recv().unwrap().frame,
+        Some(Input::Signature(_))
+    ));
+    assert!(futures_util::poll!(&mut upload).is_pending());
+    assert!(matches!(
+        recv.try_recv().unwrap().frame,
+        Some(Input::Data(_))
+    ));
+    drop(recv);
+    assert!(matches!(
+        upload.await.unwrap_err().0.frame,
+        Some(Input::Finish(_))
+    ));
+}
+
 #[test]
 fn test_v1_submit_capability_tags() {
     let entry = Capabilities {
