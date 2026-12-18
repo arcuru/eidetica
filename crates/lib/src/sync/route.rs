@@ -12,6 +12,7 @@ const ADDRESS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 // Iroh bounds connect and request separately at 30s each. Leave room for
 // both and local registration so our outer deadline does not hide the phase.
 const IROH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(65);
+const ROUTE_WINDOW: usize = 8;
 
 pub(super) fn is_http(address: &Address) -> bool {
     address.transport_type == super::transports::http::HttpTransport::TRANSPORT_TYPE
@@ -42,6 +43,7 @@ enum FailureKind {
     Connect,
     AttemptDeadline,
     Other,
+    Overloaded,
 }
 
 impl FailureKind {
@@ -56,6 +58,7 @@ impl FailureKind {
                     phase: TimeoutPhase::Connect,
                     ..
                 } => Self::Connect,
+                SyncError::RequestOverloaded => Self::Overloaded,
                 _ => Self::Other,
             },
             _ => Self::Other,
@@ -63,8 +66,8 @@ impl FailureKind {
     }
 }
 
-/// Race handshakes within each tier, but do not begin HTTP unless every
-/// non-HTTP failure was about route establishment. HTTP addresses supplied here
+/// Refill a bounded handshake window within each tier. Do not begin HTTP unless
+/// every non-HTTP failure was about route establishment. HTTP addresses supplied here
 /// must already be explicit (caller-supplied or filtered by the peer store).
 /// Dropping the race cancels its remaining attempts. The exchange runs later,
 /// once, with no retry on another route after a handshake has won.
@@ -84,7 +87,10 @@ where
         if tier == Tier::Http
             && matches!(
                 failure,
-                Some((FailureKind::AttemptDeadline | FailureKind::Other, _))
+                Some((
+                    FailureKind::AttemptDeadline | FailureKind::Other | FailureKind::Overloaded,
+                    _
+                ))
             )
         {
             break;
@@ -95,18 +101,24 @@ where
         } else {
             ADDRESS_ATTEMPT_TIMEOUT
         };
-        let mut available = 0;
+        let mut candidates = addresses.iter().filter(|address| Tier::of(address) == tier);
+        operation.routes(candidates.clone().count(), 0);
         let mut attempts = FuturesUnordered::new();
-        for address in addresses.iter().filter(|address| Tier::of(address) == tier) {
-            available += 1;
-            if let Some(attempt) = dial(address.clone()) {
-                attempts
-                    .push(async move { (address, tokio::time::timeout(deadline, attempt).await) });
+        loop {
+            while attempts.len() < ROUTE_WINDOW {
+                let Some(address) = candidates.next() else {
+                    break;
+                };
+                if let Some(attempt) = dial(address.clone()) {
+                    operation.routes(0, 1);
+                    attempts.push(async move {
+                        (address, tokio::time::timeout(deadline, attempt).await)
+                    });
+                }
             }
-        }
-        operation.routes(available, attempts.len());
-
-        while let Some((address, attempt)) = attempts.next().await {
+            let Some((address, attempt)) = attempts.next().await else {
+                break;
+            };
             let attempt_timed_out = attempt.is_err();
             // The outer deadline also covers queuing, the request and storage.
             // Without phase evidence it cannot permit fallback.

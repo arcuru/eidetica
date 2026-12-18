@@ -64,7 +64,10 @@ The same protocol handles both cases:
 Both transports implement the same `SyncTransport` trait. Multiple transports can be enabled simultaneously.
 
 Outbound ticket, known-peer and background sync prefer Iroh, then custom transports, then explicitly configured HTTP.
-Each tier races bounded handshakes, cancels losing attempts and performs the tree exchange only on the selected route.
+Each tier races up to eight handshakes at a time, trying later addresses as slots open.
+Foreground and background route attempts share a per-engine limit of 128 outstanding handshakes, including recipient proof for queued sends.
+Local overload is retryable and does not authorize HTTP fallback.
+Route selection cancels losing attempts and performs the tree exchange only on the selected route.
 HTTP is tried only if the non-HTTP routes are absent, unsupported or fail to connect (including a connection-phase timeout).
 Wrong peer identities, protocol or authentication errors, request timeouts and other non-connect failures do not authorize HTTP fallback.
 Transfer failures never trigger a second exchange on another route.

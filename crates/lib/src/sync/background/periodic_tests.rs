@@ -27,6 +27,7 @@ impl LocalPeer {
         let (_, command_rx) = mpsc::channel(1);
         let mut engine = BackgroundSync {
             settings_cache: Arc::default(),
+            dial_budget: Arc::new(Semaphore::new(MAX_CONCURRENT_DIALS)),
             transport_manager: TransportManager::new(),
             instance: instance.downgrade(),
             sync_tree_id: sync.sync_tree_root_id().clone(),
@@ -687,6 +688,40 @@ async fn flush_discards_an_http_refusal_once() -> Result<()> {
 #[tokio::test]
 async fn flush_discards_an_http_size_refusal_once() -> Result<()> {
     flush_http_response(413, false).await
+}
+
+#[tokio::test]
+async fn flush_retries_queued_entries_when_dial_budget_is_full() -> Result<()> {
+    let mut sender = LocalPeer::new().await?;
+    let peer = PeerId::new(crate::auth::crypto::PrivateKey::generate().public_key());
+    let root = queue_public_root(&sender, &peer, Address::http("missing-port")).await?;
+    let budget = sender
+        .engine
+        .dial_budget
+        .clone()
+        .try_acquire_many_owned(u32::try_from(MAX_CONCURRENT_DIALS).unwrap())
+        .unwrap();
+
+    let error = flush(&mut sender.engine).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("0 discarded entries, 1 entries scheduled for retry"),
+        "{error}"
+    );
+    assert!(sender.engine.retry_queue.contains(&peer, &root, &root));
+
+    // With admission restored, this address fails permanently during parsing.
+    drop(budget);
+    let error = flush(&mut sender.engine).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("1 discarded entries, 0 entries scheduled for retry"),
+        "{error}"
+    );
+    assert!(sender.engine.retry_queue.is_empty());
+    Ok(())
 }
 
 #[tokio::test]

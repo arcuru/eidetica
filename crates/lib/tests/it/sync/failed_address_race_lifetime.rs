@@ -17,14 +17,17 @@ use eidetica::{
 use super::helpers::{setup, setup_public_sync_enabled_server, start_sync_server};
 
 const PEERS: usize = 2;
-const ADDRESSES_PER_PEER: usize = 60;
+// Stay within one route window per peer so the allocation check samples after
+// one real timeout rather than waiting through several waves.
+const ADDRESSES_PER_PEER: usize = 8;
 const TOTAL_ATTEMPTS: usize = PEERS * ADDRESSES_PER_PEER;
 const ADDRESS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const ALLOWED_EXTRA_BYTES: usize = 128 * 1024;
 const ALLOWED_EXTRA_ALLOCS: usize = 256;
-/// Black-hole addresses racing one live answering peer.
-const LOSER_ADDRESSES: usize = ADDRESSES_PER_PEER;
+/// Leave one slot in the first window for the live peer, so the test observes
+/// winner-driven cancellation rather than waiting for a failure to refill it.
+const LOSER_ADDRESSES: usize = ADDRESSES_PER_PEER - 1;
 /// How long after the sync returns the losing dials may take to disappear.
 const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -223,9 +226,8 @@ async fn address_race_losers_tear_down_once_a_winner_emerges() {
         .await
         .expect("bootstrap through the winning address");
 
-    // One handle per raced address. Attempts whose tasks had not run yet
-    // when the winner was selected are recorded after the sync returns, so
-    // wait for the full set to appear before requiring all of them dead.
+    // The winner is last in the first window, so all addresses in that
+    // window should have a recorded attempt and none should remain alive.
     let expected_attempts = LOSER_ADDRESSES + 1;
     let deadline = Instant::now() + TEARDOWN_GRACE;
     loop {
