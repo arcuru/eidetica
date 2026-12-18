@@ -14,28 +14,31 @@ use crate::{Database, Snapshot};
 pub(super) struct PerDbCallbackEntry {
     pub(super) id: CallbackId,
     pub(super) database: Database,
+    observe_unavailable: bool,
     state: Mutex<Mailbox>,
     task: AbortHandle,
 }
 
 struct Mailbox {
-    last: Option<Snapshot>,
+    last: Option<(Snapshot, bool)>,
     initial: Option<oneshot::Sender<Snapshot>>,
-    latest: watch::Sender<Snapshot>,
+    latest: watch::Sender<(Snapshot, bool)>,
 }
 
 impl PerDbCallbackEntry {
     pub(super) fn new(
         id: CallbackId,
         database: Database,
+        observe_unavailable: bool,
         callback: AsyncWriteCallbackFn,
     ) -> Arc<Self> {
         let (initial, first) = oneshot::channel();
-        let (latest, updates) = watch::channel(Snapshot::EMPTY);
+        let (latest, updates) = watch::channel((Snapshot::EMPTY, false));
         let task = tokio::spawn(run(database.clone(), callback, first, updates)).abort_handle();
         Arc::new(Self {
             id,
             database,
+            observe_unavailable,
             state: Mutex::new(Mailbox {
                 last: None,
                 initial: Some(initial),
@@ -53,15 +56,44 @@ impl PerDbCallbackEntry {
     /// The first Snapshot is never replaced by a subsequent update. Thereafter
     /// only one pending Snapshot is retained, irrespective of callback speed.
     pub(super) fn offer(&self, snapshot: Snapshot) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.last.as_ref() == Some(&snapshot) {
+        self.offer_observation(snapshot, false);
+    }
+
+    pub(super) fn offer_unavailable(&self) {
+        if !self.observe_unavailable {
             return;
         }
-        state.last = Some(snapshot.clone());
-        if let Some(initial) = state.initial.take() {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        // Reuse the last real cursor for compatibility; never invent a cut.
+        if let Some((snapshot, false)) = &state.last {
+            let snapshot = snapshot.clone();
+            state.offer(snapshot, true);
+        }
+    }
+
+    pub(super) fn offer_observation(&self, snapshot: Snapshot, unavailable: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .offer(snapshot, unavailable && self.observe_unavailable);
+    }
+}
+
+impl Mailbox {
+    fn offer(&mut self, snapshot: Snapshot, unavailable: bool) {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(last, failed)| last == &snapshot && *failed == unavailable)
+        {
+            return;
+        }
+        self.last = Some((snapshot.clone(), unavailable));
+        if let Some(initial) = self.initial.take() {
+            debug_assert!(!unavailable, "initial observation ordered first");
             let _ = initial.send(snapshot);
         } else {
-            state.latest.send_replace(snapshot);
+            self.latest.send_replace((snapshot, unavailable));
         }
     }
 }
@@ -76,11 +108,12 @@ async fn run(
     database: Database,
     callback: AsyncWriteCallbackFn,
     initial: oneshot::Receiver<Snapshot>,
-    mut updates: watch::Receiver<Snapshot>,
+    mut updates: watch::Receiver<(Snapshot, bool)>,
 ) {
     let Ok(mut snapshot) = initial.await else {
         return;
     };
+    let mut unavailable = false;
     // JoinSet both contains user panics and aborts an in-flight closure if
     // cancellation drops this worker. No callback tasks outlive registration.
     let mut calls = JoinSet::new();
@@ -95,7 +128,7 @@ async fn run(
         drop(instance);
         let db = database.clone();
         let cb = callback.clone();
-        calls.spawn(async move { cb(&snapshot, &db).await });
+        calls.spawn(async move { cb(&snapshot, &db, unavailable).await });
         match calls.join_next().await {
             Some(Ok(Ok(()))) => {}
             result => {
@@ -105,7 +138,7 @@ async fn run(
         if updates.changed().await.is_err() {
             return;
         }
-        snapshot = updates.borrow_and_update().clone();
+        (snapshot, unavailable) = updates.borrow_and_update().clone();
     }
 }
 
@@ -130,7 +163,8 @@ mod tests {
         let entry = PerDbCallbackEntry::new(
             CallbackId(1),
             db,
-            Arc::new(|_, _| Box::pin(std::future::pending())),
+            false,
+            Arc::new(|_, _, _| Box::pin(std::future::pending())),
         );
         let mut pending = entry.state.lock().unwrap().latest.subscribe();
         entry.offer(initial.clone());
@@ -146,7 +180,7 @@ mod tests {
         }
         assert_eq!(
             *pending.borrow_and_update(),
-            latest,
+            (latest.clone(), false),
             "pending storage is a single replacement slot, not a FIFO"
         );
         assert!(!pending.has_changed().unwrap());
@@ -168,8 +202,9 @@ mod tests {
         let entry = PerDbCallbackEntry::new(
             CallbackId(1),
             db,
-            Arc::new(move |snapshot, _| {
-                let _ = tx.send(snapshot.clone());
+            true,
+            Arc::new(move |snapshot, _, unavailable| {
+                let _ = tx.send((snapshot.clone(), unavailable));
                 Box::pin(async { Ok(()) })
             }),
         );
@@ -187,16 +222,32 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            initial
+            (initial, false)
         );
         assert_eq!(
             tokio::time::timeout(timeout, rx.recv())
                 .await
                 .unwrap()
                 .unwrap(),
-            latest
+            (latest.clone(), false)
         );
         assert!(rx.try_recv().is_err());
+        entry.offer_unavailable();
+        assert_eq!(
+            tokio::time::timeout(timeout, rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            (latest.clone(), true)
+        );
+        entry.offer(latest.clone());
+        assert_eq!(
+            tokio::time::timeout(timeout, rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            (latest, false)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

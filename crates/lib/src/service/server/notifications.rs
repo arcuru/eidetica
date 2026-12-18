@@ -152,6 +152,7 @@ mod tests {
                     root_id: ID::from_bytes("tree"),
                     subscription_id,
                     snapshot: Snapshot::EMPTY,
+                    unavailable: false,
                 },
             );
         };
@@ -230,6 +231,7 @@ mod tests {
                         root_id: root.clone(),
                         subscription_id: id,
                         snapshot: Snapshot::new(vec![ID::from_bytes(tip)]),
+                        unavailable: false,
                     },
                 );
             };
@@ -255,6 +257,7 @@ mod tests {
                     root_id: other.clone(),
                     subscription_id: 4,
                     snapshot: Snapshot::EMPTY,
+                    unavailable: false,
                 },
             );
             {

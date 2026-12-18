@@ -489,6 +489,10 @@ pub enum Notification {
         root_id: ID,
         subscription_id: u64,
         snapshot: Snapshot,
+        /// An internal invalidation hint. The cursor remains the previous
+        /// successful sample so peers ignoring the hint see no invented cut.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unavailable: bool,
     },
 }
 
@@ -1334,6 +1338,7 @@ mod tests {
             root_id: test_id(),
             subscription_id: 42,
             snapshot: snapshot.clone(),
+            unavailable: false,
         });
         let json = serde_json::to_value(frame).unwrap();
         assert_eq!(

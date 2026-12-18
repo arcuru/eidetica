@@ -36,8 +36,12 @@ enum Fault {
     PutTree,
     PromoteTree,
     AckTree,
+    AckThenUnreadableTree,
+    ReadVerifiedTree,
     LocalState,
     AckLocalState,
+    ReadAfterLocalState,
+    ReadLocalState,
 }
 
 /// Only the named operation fails; all other operations use the real backend.
@@ -52,6 +56,11 @@ impl BackendImpl for FaultBackend {
         self.inner.local_account_state_format().await
     }
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        if self.fault.lock().unwrap().as_ref().is_some_and(|(op, id)| {
+            matches!(op, Fault::ReadLocalState) && *id == ID::from_bytes(name)
+        }) {
+            return Err(std::io::Error::other("injected private record reread failure").into());
+        }
         self.inner.local_account_record(name).await
     }
     async fn local_account_names(&self) -> Result<Vec<String>> {
@@ -75,6 +84,13 @@ impl BackendImpl for FaultBackend {
             .inner
             .compare_exchange_local_account_record(name, expected, replacement)
             .await?;
+        if exchanged
+            && fault
+                .as_ref()
+                .is_some_and(|(op, id)| matches!(op, Fault::ReadAfterLocalState) && id == &target)
+        {
+            *self.fault.lock().unwrap() = Some((Fault::ReadLocalState, target.clone()));
+        }
         if exchanged
             && fault
                 .as_ref()
@@ -112,6 +128,12 @@ impl BackendImpl for FaultBackend {
             return Err(std::io::Error::other("injected promotion failure").into());
         }
         self.inner.update_verification_status(id, status).await?;
+        if fault.as_ref().is_some_and(|(op, target)| {
+            matches!(op, Fault::AckThenUnreadableTree) && *target == root
+        }) {
+            *self.fault.lock().unwrap() = Some((Fault::ReadVerifiedTree, root));
+            return Err(std::io::Error::other("injected lost commit acknowledgement").into());
+        }
         if fault
             .as_ref()
             .is_some_and(|(op, target)| matches!(op, Fault::AckTree) && *target == root)
@@ -146,6 +168,18 @@ impl BackendImpl for FaultBackend {
     }
     async fn snapshot(&self, tree: &ID) -> Result<Snapshot> {
         self.inner.snapshot(tree).await
+    }
+    async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
+        if self
+            .fault
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(op, id)| matches!(op, Fault::ReadVerifiedTree) && id == tree)
+        {
+            return Err(std::io::Error::other("injected verified snapshot read failure").into());
+        }
+        self.inner.verified_snapshot(tree).await
     }
     async fn store_snapshot(&self, tree: &ID, store: &str) -> Result<Snapshot> {
         self.inner.store_snapshot(tree, store).await
@@ -913,10 +947,25 @@ async fn retry_managed_projection(backend: Arc<dyn BackendImpl>, connected: bool
 
     // The same submit path must not claim a confirmed commit if the backend
     // lost its acknowledgement before the daemon started reconciliation.
+    #[cfg(all(unix, feature = "service"))]
     if connected {
+        // A different connection must observe the persisted mapping without
+        // an async lookup, another write, or a new login.
+        let peer = Instance::connect(format!(
+            "unix://{}",
+            dir.path().join("retry.sock").display()
+        ))
+        .await?
+        .login_account("client", "")
+        .await?;
+        let alternate = crate::auth::SigKey::from_name("new-identity");
+        assert_eq!(
+            peer.key_mapping(&key, target.root_id())?,
+            Some(crate::auth::SigKey::global(&key))
+        );
         *fault.lock().unwrap() = Some((Fault::AckTree, root.clone()));
         let error = user
-            .track_database(target.root_id(), &key, SyncSettings::disabled())
+            .map_key(&key, target.root_id(), alternate.clone())
             .await
             .unwrap_err();
         *fault.lock().unwrap() = None;
@@ -931,6 +980,47 @@ async fn retry_managed_projection(backend: Arc<dyn BackendImpl>, connected: bool
                 if reported == entry_id)),
             "{error}"
         );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if peer
+                    .key_mapping(&key, target.root_id())
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(&alternate)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retained connected login did not observe the persisted mapping");
+
+        *fault.lock().unwrap() = Some((Fault::AckThenUnreadableTree, root.clone()));
+        let error = user
+            .map_key(
+                &key,
+                target.root_id(),
+                crate::auth::SigKey::from_pubkey(&key),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Account(ref error)
+            if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { .. })));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(peer.key_mapping(&key, target.root_id()), Err(Error::Account(error))
+                    if matches!(error.as_ref(), AccountError::LocalStateUnavailable { .. }))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retained connected login served a stale mapping from an unreadable tree");
+        *fault.lock().unwrap() = None;
     }
 
     drop(user);
@@ -959,20 +1049,23 @@ async fn managed_projection_retry_connected() -> Result<()> {
     retry_managed_projection(backend, true).await
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn managed_working_set_reports_unacknowledged_cid() -> Result<()> {
     use crate::account::{AccountError, SyncSettings, TrackedDatabase, local_db};
 
-    let backend = Arc::new(InMemory::new());
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
     backend.activate_managed_local_account_state().await?;
     let (instance, _sync, fault) = destination(backend.clone()).await?;
     let mut user = instance.login_account("client", "").await?;
+    let peer = instance.login_account("client", "").await?;
     let key = user.get_default_key()?;
     let target = wildcard_database(&instance).await?;
     let root = local_db::local_bound_root(&instance, user.account().id())
         .await?
         .expect("managed login provisions its working set");
     let previous = backend.verified_snapshot(&root).await?;
+    assert_eq!(peer.key_mapping(&key, target.root_id())?, None);
     *fault.lock().unwrap() = Some((Fault::AckTree, root.clone()));
     let settings = SyncSettings::disabled().with_interval(43);
     let error = user
@@ -999,12 +1092,62 @@ async fn managed_working_set_reports_unacknowledged_cid() -> Result<()> {
     let working = Database::open(&instance, &root).await?;
     let rows = local_db::WorkingSet::read_at(&working, &cut).await?;
     assert_eq!(
+        peer.key_mapping(&key, target.root_id())?,
+        Some(crate::auth::SigKey::global(&key)),
+        "retained embedded login did not observe the persisted mapping"
+    );
+    assert_eq!(
         rows.databases.get(&target.root_id().to_string()),
         Some(&TrackedDatabase {
             database_id: target.root_id().clone(),
             key_id: key,
             sync_settings: settings,
         })
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_key_import_reports_failed_postcommit_reread() -> Result<()> {
+    use crate::account::AccountError;
+
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
+    backend.activate_managed_local_account_state().await?;
+    let (instance, _, fault) = destination(backend).await?;
+    let mut user = instance.login_account("client", "").await?;
+    let (private, key) = generate_keypair();
+    let name = ID::from_bytes(format!("account-credentials:{}", user.login_id()));
+    *fault.lock().unwrap() = Some((Fault::LocalState, name.clone()));
+    let error = user
+        .import_private_key(private.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected local state persistence failure")
+    );
+    assert!(!matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::KeyMetadataIncomplete { .. })));
+
+    *fault.lock().unwrap() = Some((Fault::ReadAfterLocalState, name));
+    let error = user
+        .import_private_key(private.clone(), Some("persisted"))
+        .await
+        .unwrap_err();
+    *fault.lock().unwrap() = None;
+    let recovered = instance.login_account("client", "").await?;
+    assert_eq!(
+        recovered.get_signing_key(&key)?.to_bytes(),
+        private.to_bytes()
+    );
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::KeyMetadataIncomplete { key_id, source }
+            if key_id == &key.to_string()
+                && source.to_string().contains("injected private record reread failure"))),
+        "{error}"
     );
     Ok(())
 }
