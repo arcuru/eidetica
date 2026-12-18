@@ -49,6 +49,7 @@ impl FailureKind {
         match error {
             Error::Sync(error) => match error.as_ref() {
                 SyncError::UnsupportedTransport { .. }
+                | SyncError::RecipientProofUnsupported { .. }
                 | SyncError::NoTransportForAddress { .. } => Self::Unsupported,
                 SyncError::ConnectionFailed { .. }
                 | SyncError::Timeout {

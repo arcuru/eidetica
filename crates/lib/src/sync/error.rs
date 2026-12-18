@@ -121,6 +121,10 @@ pub enum SyncError {
     #[error("Transport type '{transport_type}' not supported")]
     UnsupportedTransport { transport_type: String },
 
+    /// The transport cannot establish a channel that proves the recipient key.
+    #[error("Transport '{transport_type}' does not support recipient proof")]
+    RecipientProofUnsupported { transport_type: String },
+
     /// Invalid address format.
     #[error("Invalid address: {0}")]
     InvalidAddress(String),

@@ -626,6 +626,156 @@ async fn bounded_queue_rotates_from_unreachable_to_healthy_peer() -> Result<()> 
 }
 
 #[tokio::test]
+async fn protected_queue_retries_with_an_explicit_http_alternative() -> Result<()> {
+    protected_queue_retries_with_unusable_alternative(true).await
+}
+
+#[tokio::test]
+async fn protected_queue_retries_with_a_learned_raw_iroh_address() -> Result<()> {
+    protected_queue_retries_with_unusable_alternative(false).await
+}
+
+async fn protected_queue_retries_with_unusable_alternative(explicit_http: bool) -> Result<()> {
+    use iroh::EndpointAddr;
+    use iroh_tickets::{Ticket, endpoint::EndpointTicket};
+
+    use crate::sync::{
+        handshake,
+        route_preference_tests::{Fixture, RouteLog},
+        transports::iroh::IrohTransport,
+    };
+
+    let mut sender = LocalPeer::new().await?;
+    let recipient = LocalPeer::new().await?;
+    let peer = PeerId::new(recipient.instance.id());
+    let receiver = IrohTransport::builder().loopback_for_tests(0).build()?;
+    let handler = Arc::new(SyncHandlerImpl::new(
+        recipient.instance.clone(),
+        recipient.sync.sync_tree_root_id().clone(),
+    ));
+    receiver.start_server(handler.clone()).await?;
+    let live = Address::iroh(receiver.get_server_address()?);
+    let endpoint_id = EndpointTicket::decode_string(&live.address)
+        .unwrap()
+        .endpoint_addr()
+        .id;
+    // A valid ticket for an offline endpoint, with no paths or address discovery.
+    let offline = iroh::SecretKey::from_bytes(&[42; 32]).public();
+    let unreachable =
+        Address::iroh(EndpointTicket::new(EndpointAddr::new(offline)).encode_string());
+    let client = Arc::new(IrohTransport::builder().loopback_for_tests(0).build()?);
+    assert!(matches!(
+        client.connect_authenticated(&unreachable, peer.public_key()).await,
+        Err(error) if error.is_network_error()
+    ));
+    sender.engine.transport_manager.add("iroh", client.clone());
+
+    let db = Database::create(
+        &sender.instance,
+        sender.instance.signing_key()?.clone(),
+        Doc::new(),
+    )
+    .await?;
+    let tx = db.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(peer.public_key(), AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    let root = db.root_id();
+    let enqueue = || sender.sync.queue.enqueue(&peer, root.clone(), root.clone());
+    let log = RouteLog::default();
+    let alternative = if explicit_http {
+        sender.engine.transport_manager.add(
+            "http",
+            Arc::new(Fixture {
+                kind: "http",
+                log: log.clone(),
+                source: handler,
+                down: Arc::default(),
+            }),
+        );
+        let http = Address::http("127.0.0.1:1");
+        sender.sync.register_peer(peer.public_key(), None).await?;
+        sender
+            .sync
+            .add_peer_address(peer.public_key(), http.clone())
+            .await?;
+
+        enqueue();
+        let error = sender.engine.flush_queues().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("1 discarded entries, 0 entries scheduled for retry"),
+            "{error}"
+        );
+        assert!(sender.engine.retry_queue.is_empty());
+        http
+    } else {
+        client
+            .start_server(Arc::new(SyncHandlerImpl::new(
+                sender.instance.clone(),
+                sender.sync.sync_tree_root_id().clone(),
+            )))
+            .await?;
+        let request = handshake::request(recipient.instance.id(), Vec::new());
+        let response = receiver
+            .send_request(
+                &Address::iroh(client.get_server_address()?),
+                &SyncRequest::Handshake(request),
+            )
+            .await?;
+        assert!(matches!(response, SyncResponse::Handshake(_)));
+        let raw = Address::iroh(endpoint_id.to_string());
+        let txn = sender.sync.sync_tree.new_transaction().await?;
+        assert_eq!(
+            PeerManager::new(&txn)
+                .get_addresses(peer.public_key(), None)
+                .await?,
+            [raw.clone()]
+        );
+        raw
+    };
+
+    sender
+        .sync
+        .add_peer_address(peer.public_key(), unreachable.clone())
+        .await?;
+    enqueue();
+    let error = sender.engine.flush_queues().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("0 discarded entries, 1 entries scheduled for retry"),
+        "{error}"
+    );
+    assert!(sender.engine.retry_queue.contains(&peer, root, root));
+    assert!(!recipient.instance.has_entry(root).await);
+    {
+        let txn = sender.sync.sync_tree.new_transaction().await?;
+        let routes = PeerManager::new(&txn)
+            .outbound_addresses(peer.public_key())
+            .await?;
+        assert!(routes.contains(&unreachable));
+        assert_eq!(routes.contains(&alternative), explicit_http);
+    }
+
+    sender
+        .sync
+        .add_peer_address(peer.public_key(), live)
+        .await?;
+    sender.engine.flush_queues().await?;
+    assert!(recipient.instance.has_entry(root).await);
+    assert!(sender.engine.retry_queue.is_empty());
+    assert!(log.take().is_empty(), "protected send used unbound HTTP");
+    receiver.stop_server().await?;
+    if !explicit_http {
+        client.stop_server().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn mixed_queue_ticks_deliver_public_writes_and_reuse_settings_folds() -> Result<()> {
     use std::sync::atomic::Ordering;
 
