@@ -278,6 +278,8 @@ async fn serve_http(
     mut listener: TcpListener,
     router: Router,
     mut shutdown: oneshot::Receiver<()>,
+    _max_connections: usize,
+    _io_idle_timeout: Duration,
 ) -> Result<()> {
     let (drain, _) = watch::channel(());
     let mut connections = JoinSet::new();
@@ -391,7 +393,13 @@ impl SyncTransport for HttpTransport {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let router = Self::create_router(handler);
-        *task = Some(tokio::spawn(serve_http(listener, router, shutdown_rx)));
+        *task = Some(tokio::spawn(serve_http(
+            listener,
+            router,
+            shutdown_rx,
+            128,
+            Duration::from_secs(30),
+        )));
         start.complete(actual_addr.to_string(), shutdown_tx);
 
         Ok(())
@@ -512,12 +520,173 @@ mod tests {
     use axum::response::Redirect;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        time::timeout,
+        net::{TcpListener, TcpSocket, TcpStream},
+        sync::Notify,
+        time::{sleep, timeout},
     };
 
     use super::*;
     use crate::sync::operation_tests::Trace;
+
+    const TEST_WAIT: Duration = Duration::from_secs(5);
+    const TEST_IDLE: Duration = Duration::from_millis(500);
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    async fn standalone_listener(
+        router: Router,
+        max_connections: usize,
+    ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(serve_http(
+            listener,
+            router,
+            shutdown,
+            max_connections,
+            TEST_IDLE,
+        ));
+        (addr, stop, server)
+    }
+
+    async fn read_to_close(mut stream: TcpStream) -> Vec<u8> {
+        let mut response = Vec::new();
+        timeout(TEST_WAIT, stream.read_to_end(&mut response))
+            .await
+            .expect("connection did not close")
+            .unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn standalone_http_reaps_and_shuts_down_at_connection_capacity() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let router = Router::new().route(
+            "/",
+            axum::routing::get({
+                let (entered, release) = (entered.clone(), release.clone());
+                move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    "finished"
+                }
+            }),
+        );
+        let (addr, stop, server) = standalone_listener(router, 1).await;
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        first.write_all(GET).await.unwrap();
+        timeout(TEST_WAIT, entered.notified()).await.unwrap();
+
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        second.write_all(GET).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(150), entered.notified())
+                .await
+                .is_err(),
+            "admitted a second handler before the first connection closed"
+        );
+        release.notify_one();
+        assert!(read_to_close(first).await.ends_with(b"finished"));
+        timeout(TEST_WAIT, entered.notified()).await.unwrap();
+
+        stop.send(()).unwrap();
+        // A saturated listener must close before the in-flight handler drains.
+        timeout(TEST_WAIT, async {
+            while TcpStream::connect(addr).await.is_ok() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        TcpListener::bind(addr).await.unwrap();
+        release.notify_one();
+        assert!(read_to_close(second).await.ends_with(b"finished"));
+        timeout(TEST_WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+
+    async fn begin_json_request(addr: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                Content-Type: application/json\r\nContent-Length: 8\r\nExpect: 100-continue\r\n\r\n")
+            .await
+            .unwrap();
+        let mut interim = [0; 25];
+        timeout(TEST_WAIT, stream.read_exact(&mut interim))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stream
+    }
+
+    #[tokio::test]
+    async fn standalone_http_expires_stalled_body_reads() {
+        let router = Router::new().route(
+            "/",
+            post(|ExtractJson(n): ExtractJson<u64>| async move { Json(n) }),
+        );
+        let (addr, stop, server) = standalone_listener(router, 1).await;
+        let mut stream = begin_json_request(addr).await;
+        stream.write_all(b"1234").await.unwrap();
+        let response = read_to_close(stream).await;
+        assert!(!response.starts_with(b"HTTP/1.1 200"));
+
+        let mut next = begin_json_request(addr).await;
+        next.write_all(b"12345678").await.unwrap();
+        assert!(read_to_close(next).await.ends_with(b"12345678"));
+        stop.send(()).unwrap();
+        timeout(TEST_WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn standalone_http_allows_progressing_body_and_slow_handler() {
+        let router = Router::new().route(
+            "/",
+            post(|ExtractJson(n): ExtractJson<u64>| async move {
+                sleep(TEST_IDLE * 2).await;
+                Json(n)
+            }),
+        );
+        let (addr, stop, server) = standalone_listener(router, 1).await;
+        let mut stream = begin_json_request(addr).await;
+        for part in [b"12", b"34", b"56", b"78"] {
+            sleep(TEST_IDLE / 3).await;
+            stream.write_all(part).await.unwrap();
+        }
+        assert!(read_to_close(stream).await.ends_with(b"12345678"));
+        stop.send(()).unwrap();
+        timeout(TEST_WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn standalone_http_expires_blocked_socket_writes() {
+        const RESPONSE_SIZE: usize = 16 * 1024 * 1024;
+        let router = Router::new().route(
+            "/",
+            axum::routing::get(|| async { vec![b'x'; RESPONSE_SIZE] }),
+        );
+        let (addr, stop, server) = standalone_listener(router, 1).await;
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stream = socket.connect(addr).await.unwrap();
+        stream.write_all(GET).await.unwrap();
+        let mut status = [0; 12];
+        timeout(TEST_WAIT, stream.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+        sleep(TEST_IDLE * 3).await;
+        let response = read_to_close(stream).await;
+        assert!(
+            response.len() < RESPONSE_SIZE,
+            "the blocked write completed"
+        );
+        stop.send(()).unwrap();
+        timeout(TEST_WAIT, server).await.unwrap().unwrap().unwrap();
+    }
 
     #[test]
     fn sync_endpoint_accepts_only_http_origins_and_legacy_host_ports() {
