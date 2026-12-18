@@ -71,6 +71,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// slow link or against a large tree, while adding nothing against the peer
 /// that has stopped sending.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 128;
@@ -222,6 +223,7 @@ impl HttpTransportBuilder {
             server_task: Mutex::new(None),
             bind_address: self.bind_address,
             client: build_client()?,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         })
     }
 }
@@ -239,6 +241,7 @@ impl TransportBuilder for HttpTransportBuilder {
             server_task: Mutex::new(None),
             bind_address: self.bind_address,
             client: build_client()?,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         };
         Ok((transport, None))
     }
@@ -255,6 +258,9 @@ pub struct HttpTransport {
     /// Outbound HTTP client, shared across requests so its connection pool
     /// survives between sends rather than being rebuilt per request.
     client: Client,
+    // Test seam until the response reader enforces the budget.
+    #[allow(dead_code)]
+    max_response_bytes: usize,
 }
 
 impl HttpTransport {
@@ -268,6 +274,7 @@ impl HttpTransport {
             server_task: Mutex::new(None),
             bind_address: None,
             client: build_client()?,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         })
     }
 
@@ -857,6 +864,7 @@ mod tests {
             server_task: Mutex::new(None),
             bind_address: None,
             client: client_builder().no_proxy().build().unwrap(),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 
@@ -1103,6 +1111,61 @@ mod tests {
                 assert!(matches!(*error, SyncError::Network(_)), "{error}");
             }
         }
+    }
+
+    async fn send_raw_response(response: Vec<u8>, limit: usize) -> Result<SyncResponse> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Address::http(listener.local_addr().unwrap().to_string());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            socket.write_all(&response).await.unwrap();
+            // The client must finish without relying on the peer closing the socket.
+            pending::<()>().await;
+        });
+        let mut transport = loopback_transport();
+        transport.max_response_bytes = limit;
+        let request = SyncRequest::SendEntries(Vec::new());
+        let result = timeout(TEST_WAIT, transport.send_request(&address, &request)).await;
+        server.abort();
+        result.expect("HTTP response did not finish while the peer held the socket open")
+    }
+
+    fn assert_response_too_large(result: Result<SyncResponse>, limit: usize) {
+        let Err(crate::Error::Sync(error)) = result else {
+            panic!("expected a sync error, got {result:?}");
+        };
+        assert!(
+            matches!(*error, SyncError::HttpResponseTooLarge { limit: actual } if actual == limit),
+            "expected HTTP response limit of {limit} bytes, got {error:?}"
+        );
+        assert!(!error.is_network_error());
+    }
+
+    #[tokio::test]
+    async fn http_response_limit_accepts_valid_json_at_exact_boundary() {
+        let expected = SyncResponse::Error("test".into());
+        let body = JsonHandler::serialize_response(&expected).unwrap();
+        let limit = body.len();
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {limit}\r\n\r\n").into_bytes();
+        response.extend_from_slice(&body);
+
+        assert_eq!(send_raw_response(response, limit).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn http_response_limit_rejects_declared_overflow_from_headers_alone() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        assert_response_too_large(send_raw_response(response.to_vec(), 4).await, 4);
+    }
+
+    #[tokio::test]
+    async fn http_response_limit_rejects_cumulative_chunked_overflow() {
+        // Four payload bytes reach the limit; the next chunk exceeds it by one.
+        // There is no terminating chunk and neither chunk exceeds the limit alone.
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n1\r\ne\r\n";
+        assert_response_too_large(send_raw_response(response.to_vec(), 4).await, 4);
     }
 
     /// A refusal is not a timeout: nothing is listening, so the connection is
