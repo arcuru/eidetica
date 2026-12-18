@@ -1646,7 +1646,7 @@ async fn capture_denies_replayed_proof_before_admission() {
         .await
         .unwrap()
         .into_inner();
-    assert!(caps.table_v1);
+    assert!(!caps.table_v1);
     let mut proof = None;
     for (query, expected) in [
         (query.clone(), Outcome::Complete),
@@ -1824,7 +1824,7 @@ async fn table_delivery_completes_signed_bounded_suffixes() -> crate::Result<()>
         .await
         .unwrap()
         .into_inner();
-    assert!(!caps.table_v1);
+    assert!(caps.table_v1);
     let producer: [u8; 16] = caps.producer.try_into().unwrap();
 
     for (base, mode, bytes) in [(None, Mode::Page, 9), (Some(&before), Mode::Delta, 14)] {
