@@ -40,7 +40,7 @@ pub use errors::TransactionError;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Database, Error, Result, Snapshot, Store,
+    Database, Error, Instance, Result, Snapshot, Store,
     auth::{
         AuthSettings,
         crypto::PrivateKey,
@@ -1567,8 +1567,7 @@ impl Transaction {
     async fn commit_inner(mut self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
         // Keep the nested signing and validation future off the stack of
         // callers that already hold a full account or membership operation.
-        let entry = Box::pin(self.build_entry()).await?;
-        let instance = self.db.instance()?;
+        let (entry, instance) = Box::pin(self.build_entry()).await?;
         let id = entry.id();
         let status = VerificationStatus::Verified;
         if let Some(guard) = guard {
@@ -1593,10 +1592,12 @@ impl Transaction {
     /// staged changes without persisting it. When submitting it to another
     /// replica, that replica decides admission independently.
     pub async fn prepare_entry(mut self) -> Result<Entry> {
-        self.build_entry().await
+        self.build_entry().await.map(|(entry, _)| entry)
     }
 
-    async fn build_entry(&mut self) -> Result<Entry> {
+    // Return the strong handle so commit doesn't have to upgrade again after
+    // construction, when the last external owner may already have gone away.
+    async fn build_entry(&mut self) -> Result<(Entry, Instance)> {
         let structured = self.freeze_staging()?;
         {
             let staged = self.logical_record_mutations.lock().unwrap().clone();
@@ -1979,6 +1980,6 @@ impl Transaction {
             }
         }
 
-        Ok(entry)
+        Ok((entry, instance))
     }
 }
