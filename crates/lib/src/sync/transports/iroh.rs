@@ -1110,6 +1110,61 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn iroh_stop_joins_stalled_handler() -> Result<()> {
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct StalledHandler {
+            entered: Notify,
+            dropped: Notify,
+        }
+
+        struct NotifyOnDrop<'a>(&'a Notify);
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        #[async_trait]
+        impl SyncHandler for StalledHandler {
+            async fn handle_request(&self, _: &SyncRequest, _: &RequestContext) -> SyncResponse {
+                let _guard = NotifyOnDrop(&self.dropped);
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let server = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let handler = Arc::new(StalledHandler::default());
+        server.start_server(handler.clone()).await?;
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let conn = client
+            .open_connection(&Address::iroh(server.get_server_address()?))
+            .await?;
+        let request = SyncRequest::SendEntries(Vec::new());
+        let exchange = conn.send_request(&request);
+        tokio::pin!(exchange);
+        tokio::select! {
+            entered = timeout(CONNECT_TIMEOUT, handler.entered.notified()) => {
+                entered.expect("request did not reach handler");
+            }
+            result = &mut exchange => panic!("stalled request completed: {result:?}"),
+        }
+
+        timeout(CONNECT_TIMEOUT, server.stop_server())
+            .await
+            .expect("stop waited on the stalled handler")?;
+        // Do not wait for cleanup after stop has returned.
+        tokio::select! {
+            biased;
+            _ = handler.dropped.notified() => {}
+            _ = std::future::ready(()) => panic!("handler outlived stop_server"),
+        }
+        Ok(())
+    }
+
     struct RecordingRecipient {
         key: PrivateKey,
         version: AtomicU32,
