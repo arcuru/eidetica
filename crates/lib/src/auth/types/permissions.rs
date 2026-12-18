@@ -149,29 +149,26 @@ impl TryFrom<&Doc> for Permission {
             .ok_or_else(|| CRDTError::ElementNotFound {
                 key: "type".to_string(),
             })?;
-        match ptype {
-            "Admin" => {
-                let p =
-                    doc.get_as::<i64>("priority")
-                        .ok_or_else(|| CRDTError::ElementNotFound {
-                            key: "priority".to_string(),
-                        })?;
-                Ok(Permission::Admin(p as u32))
+        let with_priority: fn(u32) -> Self = match ptype {
+            "Admin" => Permission::Admin,
+            "Write" => Permission::Write,
+            "Read" => return Ok(Permission::Read),
+            other => {
+                return Err(CRDTError::DeserializationFailed {
+                    reason: format!("unknown Permission type: {other}"),
+                }
+                .into());
             }
-            "Write" => {
-                let p =
-                    doc.get_as::<i64>("priority")
-                        .ok_or_else(|| CRDTError::ElementNotFound {
-                            key: "priority".to_string(),
-                        })?;
-                Ok(Permission::Write(p as u32))
-            }
-            "Read" => Ok(Permission::Read),
-            other => Err(CRDTError::DeserializationFailed {
-                reason: format!("unknown Permission type: {other}"),
-            }
-            .into()),
-        }
+        };
+        let priority = doc
+            .get_as::<i64>("priority")
+            .ok_or_else(|| CRDTError::ElementNotFound {
+                key: "priority".to_string(),
+            })?;
+        let priority = u32::try_from(priority).map_err(|_| CRDTError::DeserializationFailed {
+            reason: "Permission priority is outside the u32 range".to_string(),
+        })?;
+        Ok(with_priority(priority))
     }
 }
 

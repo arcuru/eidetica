@@ -13,6 +13,7 @@ use crate::{
     Result,
     auth::{
         crypto::PublicKey,
+        permission::validate_permission_bounds,
         types::{AuthKey, DelegatedTreeRef, KeyHint, KeyStatus, Permission, ResolvedAuth, SigKey},
     },
     crdt::{Doc, doc::Value},
@@ -90,6 +91,9 @@ impl AuthSettings {
                 let reference = DelegatedTreeRef::try_from(doc).map_err(|_| invalid())?;
                 let root = ID::parse(name).map_err(|_| invalid())?;
                 if root.is_empty() || root != reference.tree.root {
+                    return Err(invalid().into());
+                }
+                if !validate_permission_bounds(&reference.permission_bounds) {
                     return Err(invalid().into());
                 }
                 // The native decoder can skip malformed optional fields.
