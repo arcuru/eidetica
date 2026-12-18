@@ -1190,13 +1190,7 @@ impl Instance {
     /// re-verifies the content address.
     pub async fn put_blob(&self, data: impl Into<Vec<u8>>) -> Result<ID> {
         let data = data.into();
-        if data.len() > crate::backend::DEFAULT_MAX_BLOB_BYTES {
-            return Err(crate::backend::errors::BackendError::BlobTooLarge {
-                size: data.len(),
-                max: crate::backend::DEFAULT_MAX_BLOB_BYTES,
-            }
-            .into());
-        }
+        crate::backend::validate_blob_size(data.len())?;
         let cid = ID::from_bytes(&data);
         self.persist_blob(&cid, data).await?;
         Ok(cid)

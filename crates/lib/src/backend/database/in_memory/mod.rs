@@ -1234,6 +1234,7 @@ impl BackendImpl for InMemory {
     }
 
     async fn put_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()> {
+        crate::backend::validate_blob_size(data.len())?;
         crate::backend::verify_blob_cid(cid, &data)?;
         let mut inner = self.inner.write().unwrap();
         storage::put_blob(&mut inner, cid, data);

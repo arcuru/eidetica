@@ -257,6 +257,7 @@ impl BackendImpl for SplitBackend {
     }
 
     async fn put_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()> {
+        crate::backend::validate_blob_size(data.len())?;
         self.primary.put_blob(cid, data).await
     }
 
