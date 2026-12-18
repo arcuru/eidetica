@@ -1028,8 +1028,7 @@ impl Database {
             Ok(())
         })
         .await?;
-        crate::account::local_state::refresh_sync(&instance, &scope.login_id, &scope.account_id)
-            .await?;
+        Box::pin(scope.refresh_sync(&instance)).await?;
         Ok(())
     }
 

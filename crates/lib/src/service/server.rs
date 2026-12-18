@@ -826,6 +826,31 @@ fn require_local_login(state: &ConnectionState, requested: &str) -> crate::Resul
     }
 }
 
+async fn live_managed_account(
+    instance: &Instance,
+    username: &str,
+    proved_login: &str,
+    proved_key: &PublicKey,
+) -> crate::Result<ID> {
+    let (login_id, info) = lookup_account_record(&instance.users_db().await?, username).await?;
+    if login_id != proved_login
+        || &info.credentials.root_key_id != proved_key
+        || !matches!(info.status, crate::account::AccountStatus::Active)
+    {
+        return Err(crate::account::AccountError::InsufficientPermissions.into());
+    }
+    gate_tree_permission(
+        instance,
+        proved_key,
+        &SigKey::from_pubkey(proved_key),
+        &info.account_id,
+        Permission::Read,
+        true,
+    )
+    .await?;
+    Ok(info.account_id)
+}
+
 /// Inner dispatch that returns Result for ergonomic error handling.
 async fn dispatch_inner(
     instance: &Instance,
@@ -843,6 +868,7 @@ async fn dispatch_inner(
                 | ServiceRequest::LocalAccountState { .. }
                 | ServiceRequest::ExchangeLocalAccountState { .. }
                 | ServiceRequest::LocalAccountDatabase { .. }
+                | ServiceRequest::ReconcileLocalAccountSync { .. }
         )
     {
         // TrustedLoginProve completes signer proof too. Disable the hosted
@@ -975,7 +1001,7 @@ async fn dispatch_inner(
             )
             .await?;
             if exchanged
-                && instance.sync().is_some()
+                && let Some(sync) = instance.sync()
                 && instance
                     .require_local_engine()?
                     .local_account_state_format()
@@ -988,8 +1014,7 @@ async fn dispatch_inner(
                 };
                 let (_, info) =
                     lookup_account_record(&instance.users_db().await?, &username).await?;
-                crate::account::local_state::refresh_sync(instance, &login_id, &info.account_id)
-                    .await?;
+                Box::pin(sync.sync_account(&login_id, &info.account_id)).await?;
             }
             Ok(ServiceResponse::LocalAccountStateExchanged(exchanged))
         }
@@ -1013,35 +1038,45 @@ async fn dispatch_inner(
                     LocalAccountStateStorage::Native,
                 ));
             }
-            let (login_id, info) =
-                lookup_account_record(&instance.users_db().await?, &username).await?;
-            if login_id != proved_login
-                || info.credentials.root_key_id != proved_key
-                || !matches!(info.status, crate::account::AccountStatus::Active)
-            {
-                return Err(crate::account::AccountError::InsufficientPermissions.into());
-            }
-            gate_tree_permission(
-                instance,
-                &proved_key,
-                &SigKey::from_pubkey(&proved_key),
-                &info.account_id,
-                Permission::Read,
-                true,
-            )
-            .await?;
+            let account =
+                live_managed_account(instance, &username, &proved_login, &proved_key).await?;
             let root = match candidate {
-                None => {
-                    crate::account::local_db::local_bound_root(instance, &info.account_id).await?
-                }
+                None => crate::account::local_db::local_bound_root(instance, &account).await?,
                 Some(candidate) => Some(
-                    crate::account::local_db::local_publish(instance, &info.account_id, &candidate)
-                        .await?,
+                    crate::account::local_db::local_publish(instance, &account, &candidate).await?,
                 ),
             };
             Ok(ServiceResponse::LocalAccountDatabase(
                 LocalAccountStateStorage::Managed { root },
             ))
+        }
+
+        ServiceRequest::ReconcileLocalAccountSync { login_id } => {
+            require_local_login(state, &login_id)?;
+            let ConnectionState::Authenticated {
+                username,
+                login_pubkey,
+                ..
+            } = state
+            else {
+                unreachable!();
+            };
+            if instance
+                .require_local_engine()?
+                .local_account_state_format()
+                .await?
+                != crate::backend::LocalAccountStateFormat::Managed
+            {
+                return Err(crate::account::AccountError::LocalStateUnavailable {
+                    reason: "the daemon does not use managed local Account state".to_owned(),
+                }
+                .into());
+            }
+            let account = live_managed_account(instance, username, &login_id, login_pubkey).await?;
+            if let Some(sync) = instance.sync() {
+                Box::pin(sync.sync_managed_account(&account)).await?;
+            }
+            Ok(ServiceResponse::Ok)
         }
 
         // === Authenticated storage operations ===
@@ -2634,9 +2669,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_watch_v0_1_server_rejects_legacy_and_wrong_revision() {
+    async fn service_server_rejects_legacy_and_wrong_revision() {
         let (socket, _shutdown, _task, _instance) = start_test_server().await;
-        for revision in [None, Some(0)] {
+        for revision in [None, Some(0), Some(2)] {
             let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let mut handshake = serde_json::json!({"protocol_version":0});
             if let Some(revision) = revision {

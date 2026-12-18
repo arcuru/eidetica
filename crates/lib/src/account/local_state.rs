@@ -617,16 +617,35 @@ pub(crate) async fn update(
     Err(super::AccountError::LocalStateContended.into())
 }
 
-/// Reconcile derived sync settings for a login on this Instance.
-pub(crate) async fn refresh_sync(
-    instance: &Instance,
-    login_id: &str,
-    account_id: &ID,
-) -> Result<()> {
-    if let Some(sync) = instance.sync() {
-        Box::pin(sync.sync_account(login_id, account_id)).await?;
+impl LocalScope {
+    /// Reconcile even if the requested edit changed no rows: the previous
+    /// working-set commit may have succeeded without updating sync policy.
+    pub(crate) async fn refresh_sync(&self, instance: &Instance) -> Result<()> {
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(connection) = instance.remote_connection() {
+            // Native connected edits are already reconciled by the daemon's CAS.
+            if self.format(instance).await? == LocalAccountStateFormat::Managed {
+                connection
+                    .reconcile_local_account_sync(
+                        &self.login_id,
+                        self.proof_epoch.ok_or_else(invalid_state)?,
+                    )
+                    .await?;
+            }
+            return Ok(());
+        }
+        if let Some(sync) = instance.sync() {
+            match self.format(instance).await? {
+                LocalAccountStateFormat::Native => {
+                    Box::pin(sync.sync_account(&self.login_id, &self.account_id)).await?;
+                }
+                LocalAccountStateFormat::Managed => {
+                    Box::pin(sync.sync_managed_account(&self.account_id)).await?;
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(all(test, unix, feature = "service"))]

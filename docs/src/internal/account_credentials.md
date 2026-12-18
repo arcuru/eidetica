@@ -52,7 +52,7 @@ Applications can call `BackendImpl::activate_managed_local_account_state` before
 Managed storage (SQL `7`, InMemory `5`) then uses a signed Instance-local Account state database for each exact Account and a versioned native `account-credentials:<UUID>` record for each login.
 The login directory, encrypted bundle, wrapping data and login timestamp remain outside all Entries.
 Managed clients do not interpret `account-state:<UUID>` as a second authority; the daemon rejects the native state shape on managed storage.
-The exact service revision must match before any login (v0.2 for this format).
+The exact service revision must match before any login (currently v0.3).
 
 Each exact (Instance, Account) pair gets one signed database.
 Its genesis Auth is a single delegation to the Account (permission ceiling `Admin(0)`, no floor), with no direct key or global grant, and its genesis carries the `_local_account_state` marker binding the Account and Instance IDs; that marker excludes the tree from network sync from its first Entry.
