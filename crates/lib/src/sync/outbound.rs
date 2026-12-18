@@ -57,8 +57,8 @@ pub(super) async fn connect_recipient(
     let channel = transport
         .connect_authenticated(address, recipient)
         .await?
-        .ok_or_else(|| {
-            SyncError::AuthenticationFailed("transport cannot prove the recipient key".into())
+        .ok_or_else(|| SyncError::RecipientProofUnsupported {
+            transport_type: transport.transport_type().to_string(),
         })?;
     // Transport proof binds the recipient key, not the application version.
     // Check the version on this exact channel without registering a local peer.
