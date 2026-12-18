@@ -578,7 +578,17 @@ pub(crate) async fn update(
         let public = local_db::WorkingSet::read_at(&database, &snapshot).await?;
         let mut state = compose(private.clone(), public.clone());
         edit(&mut state)?;
-        let (next_private, next_public) = split(&state)?;
+        let (next_private, mut next_public) = split(&state)?;
+        // Compose omits mappings without descriptions. Preserve those rows
+        // when a description is repaired, or when editing unrelated state.
+        for (id, mapping) in &public.mappings {
+            if !public.keys.contains_key(&mapping.key_id.to_string()) {
+                next_public
+                    .mappings
+                    .entry(id.clone())
+                    .or_insert_with(|| mapping.clone());
+            }
+        }
         let public_changed = next_public != public;
         // Commit private custody first. Never replay the edit closure after
         // that write succeeded: it can describe a non-repeatable key import.

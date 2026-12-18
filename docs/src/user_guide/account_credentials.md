@@ -89,6 +89,12 @@ assert_eq!(acting.account_id(), &account_id);
 `AccountSession::import_private_key(key, label)` adds an explicitly supplied key to that session's local bundle using the same observed-bundle update as key generation.
 It rejects duplicate keys without replacing their metadata and does not enroll Identity membership, grant database Auth or activate a target.
 
+On managed storage, `KeyMetadataIncomplete` means the key was saved privately but its public description may be missing.
+Log in again to load that same key, restore the login's Account Write permission if needed, then call `session.repair_key_metadata(&key_id, Some("label")).await?` with the public key ID from the error.
+Do not import the key again: duplicate imports still fail.
+Repeating the repair leaves an existing description and mappings unchanged, even if you pass a different label.
+Repair does not rewrite the private bundle or add target access; configure a mapping separately for a database where the key already has Auth.
+
 `UnlockedCredentials::add_key` adds only an explicitly supplied key.
 Call `seal()` and explicitly persist the result to save that addition; a failure to save does not update the old encrypted bundle.
 `signer(key_id)` fails for an absent key rather than falling back to a personal or default signer.

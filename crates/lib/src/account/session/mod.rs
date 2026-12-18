@@ -623,8 +623,7 @@ impl AccountSession {
                     Ok(())
                 })
                 .await?;
-            self.key_manager
-                .add_key(state.keys[&key_id.to_string()].clone())?;
+            self.install_key_metadata(&state, key_id)?;
             self.refresh_local_sync().await?;
             Ok::<_, crate::Error>(())
         }
@@ -1011,6 +1010,14 @@ impl AccountSession {
 
     async fn refresh_key_metadata(&mut self, key_id: &PublicKey) -> Result<()> {
         let state = self.read_local_state().await?;
+        self.install_key_metadata(&state, key_id)
+    }
+
+    fn install_key_metadata(
+        &mut self,
+        state: &super::local_state::LocalAccountState,
+        key_id: &PublicKey,
+    ) -> Result<()> {
         let metadata =
             state
                 .keys
@@ -1197,6 +1204,75 @@ impl AccountSession {
         self.key_manager = AccountKeyManager::from_state(credentials, &state, login_key)?;
 
         Ok(public_key)
+    }
+
+    /// Restore a missing public description for one key held by this managed login.
+    ///
+    /// After a partial import, log in again to load the persisted private bundle.
+    /// The key must still be in that bundle and the login must currently have
+    /// Account Write permission. An existing description is left unchanged,
+    /// including its label. This does not rewrite the bundle, create a mapping,
+    /// or grant access to any database.
+    pub async fn repair_key_metadata(
+        &mut self,
+        key_id: &PublicKey,
+        display_name: Option<&str>,
+    ) -> Result<()> {
+        match &self.scope {
+            Some(scope) if scope.managed_database(&self.instance).await?.is_some() => {}
+            _ => {
+                return Err(AccountError::LocalStateUnavailable {
+                    reason: "key metadata repair requires a managed login".to_owned(),
+                }
+                .into());
+            }
+        }
+        // The working-set delegation cannot elevate Account permissions. Use the
+        // direct Account handle for the live check, including on no-op repairs.
+        if !self
+            .account
+            .database()
+            .current_permission()
+            .await?
+            .can_write()
+        {
+            return Err(AccountError::InsufficientPermissions.into());
+        }
+        if self.key_manager.get_signing_key(key_id).is_none() {
+            return Err(AccountError::KeyNotFound {
+                key_id: key_id.to_string(),
+            }
+            .into());
+        }
+        let created_at = self.instance.clock().now_secs();
+        let state = self
+            .update_local_state(|state| {
+                let storage = state
+                    .credentials
+                    .as_ref()
+                    .ok_or(AccountError::InvalidLocalState)?;
+                let credentials = self.key_manager.unlock_storage(storage)?;
+                if credentials.get_signer(key_id).is_none() {
+                    return Err(AccountError::KeyNotFound {
+                        key_id: key_id.to_string(),
+                    }
+                    .into());
+                }
+                state
+                    .keys
+                    .entry(key_id.to_string())
+                    .or_insert_with(|| super::AccountKey {
+                        key_id: key_id.clone(),
+                        display_name: display_name.map(str::to_owned),
+                        created_at,
+                        last_used: None,
+                        is_default: false,
+                        database_sigkeys: HashMap::new(),
+                    });
+                Ok(())
+            })
+            .await?;
+        self.install_key_metadata(&state, key_id)
     }
 
     /// List all key IDs owned by this account.

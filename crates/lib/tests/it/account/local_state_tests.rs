@@ -505,6 +505,196 @@ async fn managed_key_import_preserves_existing_account_mapping() {
     }
 }
 
+#[tokio::test]
+async fn managed_database_creation_keeps_each_login_default() {
+    use eidetica::{
+        FixedClock, Instance, NewAccount,
+        auth::{Permission, crypto::PrivateKey},
+    };
+
+    let backend = crate::helpers::test_backend().await;
+    backend
+        .activate_managed_local_account_state()
+        .await
+        .unwrap();
+    let clock = std::sync::Arc::new(FixedClock::default());
+    let _hold = clock.hold();
+    let (instance, owner) = Instance::create_backend_with_clock(
+        backend,
+        clock.clone(),
+        NewAccount::passwordless("owner"),
+    )
+    .await
+    .unwrap();
+    let owner_key = owner.get_default_key().unwrap();
+    clock.advance(1_000); // The owner's flagged description sorts first.
+    let other = PrivateKey::generate();
+    let other_key = other.public_key();
+    set_account_permission(&owner, &other_key, Permission::Admin(5)).await;
+    owner
+        .admin()
+        .await
+        .unwrap()
+        .register_account_login(
+            owner.account().id(),
+            other,
+            NewAccount::passwordless("other"),
+        )
+        .await
+        .unwrap();
+    let mut alias = instance.login_account("other", "").await.unwrap();
+    alias
+        .import_private_key(owner.get_signing_key(&owner_key).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(alias.account().id(), owner.account().id());
+    assert_eq!(
+        alias.list_keys().unwrap(),
+        vec![owner_key.clone(), other_key.clone()]
+    );
+    assert_eq!(alias.get_default_key().unwrap(), other_key);
+    alias.create_database(Doc::new(), &owner_key).await.unwrap();
+    assert_eq!(alias.get_default_key().unwrap(), other_key);
+    assert_eq!(owner.get_default_key().unwrap(), owner_key);
+}
+
+async fn set_account_permission(
+    owner: &eidetica::AccountSession,
+    key: &eidetica::auth::crypto::PublicKey,
+    permission: eidetica::auth::Permission,
+) {
+    let tx = owner.account().database().new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_auth_key(key, eidetica::auth::AuthKey::active(None, permission))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn managed_partial_key_import_repair_unix() {
+    use eidetica::{Instance, service::ServiceServer};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (instance, owner) = managed_permission_fixture().await;
+    let held = eidetica::auth::crypto::PrivateKey::generate();
+    let target = Database::create(&instance, held.clone(), Doc::new())
+        .await
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = directory.path().join("repair.sock");
+    let server = ServiceServer::bind(instance, &socket).await.unwrap();
+    let (shutdown, receiver) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(server.run(receiver));
+    let client = Instance::connect(&format!("unix://{}", socket.display()))
+        .await
+        .unwrap();
+    let observer = client.login_account("observer", "").await.unwrap();
+    repair_partial_import(&owner, &client, observer, &held, &target).await;
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+async fn repair_partial_import(
+    owner: &eidetica::AccountSession,
+    instance: &eidetica::Instance,
+    mut login: eidetica::AccountSession,
+    held: &eidetica::auth::crypto::PrivateKey,
+    target: &Database,
+) {
+    use eidetica::{
+        Error,
+        account::AccountError,
+        auth::{Permission, SigKey},
+    };
+
+    let name = login.username().to_owned();
+    let root = login.get_default_key().unwrap();
+    let key = held.public_key();
+    let sigkey = SigKey::from_pubkey(&key);
+    set_account_permission(owner, &root, Permission::Read).await;
+    let error = login
+        .import_private_key(held.clone(), Some("pending description"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Account(err) if matches!(err.as_ref(), AccountError::KeyMetadataIncomplete { key_id, .. } if key_id == &key.to_string()))
+    );
+    login.logout().unwrap();
+    let mut login = instance.login_account(&name, "").await.unwrap();
+    let engine = owner.backend().local_engine().unwrap();
+    let record = format!("account-credentials:{}", login.login_id());
+    let before = engine.local_account_record(&record).await.unwrap().unwrap();
+    assert_eq!(login.get_signing_key(&key).unwrap().public_key(), key);
+    assert_eq!(login.key_mapping(&key, target.root_id()).unwrap(), None);
+    let error = login
+        .repair_key_metadata(&key, Some("read-only"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Account(err) if matches!(*err, AccountError::InsufficientPermissions))
+    );
+
+    set_account_permission(owner, &root, Permission::Write(5)).await;
+    let error = login
+        .repair_key_metadata(&owner.get_default_key().unwrap(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Account(err) if matches!(*err, AccountError::KeyNotFound { .. }))
+    );
+    let error = login
+        .import_private_key(held.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Account(err) if matches!(*err, AccountError::KeyAlreadyExists { .. }))
+    );
+    assert!(
+        login
+            .map_key(&key, target.root_id(), sigkey.clone())
+            .await
+            .is_err()
+    );
+
+    login
+        .repair_key_metadata(&key, Some("recovered"))
+        .await
+        .unwrap();
+    assert_eq!(login.key_display_name(&key), Some("recovered"));
+    assert_eq!(login.key_mapping(&key, target.root_id()).unwrap(), None);
+    login
+        .map_key(&key, target.root_id(), sigkey.clone())
+        .await
+        .unwrap();
+    login
+        .repair_key_metadata(&key, Some("must not overwrite"))
+        .await
+        .unwrap();
+    assert_eq!(login.key_display_name(&key), Some("recovered"));
+    assert_eq!(
+        login.key_mapping(&key, target.root_id()).unwrap(),
+        Some(sigkey)
+    );
+    assert_eq!(
+        login
+            .open_database(target.root_id())
+            .await
+            .unwrap()
+            .root_id(),
+        target.root_id()
+    );
+    set_account_permission(owner, &root, Permission::Read).await;
+    let error = login.repair_key_metadata(&key, None).await.unwrap_err();
+    assert!(
+        matches!(error, Error::Account(err) if matches!(*err, AccountError::InsufficientPermissions))
+    );
+    assert!(engine.local_account_record(&record).await.unwrap().unwrap() == before);
+}
+
 async fn revoke_mapping_authority(
     owner: &eidetica::AccountSession,
     observer: &mut eidetica::AccountSession,
@@ -696,32 +886,12 @@ async fn managed_logins_sharing_an_account_share_working_state_not_keys() {
         .unwrap_err(); // second_key has no Auth on the target
     // A read-only login can retain custody even when it cannot publish the
     // new key's description. Recover the same key on relogin, not a new one.
-    let tx = owner.account().database().new_transaction().await.unwrap();
-    tx.get_settings()
-        .unwrap()
-        .set_auth_key(&second_public, AuthKey::active(None, Permission::Read))
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
     let held = PrivateKey::generate();
     let held_id = held.public_key();
-    let error = second
-        .import_private_key(held.clone(), Some("pending description"))
+    let held_target = Database::create(&instance, held.clone(), Doc::new())
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error, eidetica::Error::Account(ref err) if matches!(err.as_ref(), eidetica::account::AccountError::KeyMetadataIncomplete { key_id, .. } if key_id == &held_id.to_string()))
-    );
-    second.logout().unwrap();
-    let second = instance.login_account("owner-laptop", "").await.unwrap();
-    assert_eq!(
-        second.get_signing_key(&held_id).unwrap().public_key(),
-        held_id
-    );
-    assert_eq!(
-        second.key_mapping(&held_id, target.root_id()).unwrap(),
-        None
-    );
+        .unwrap();
+    repair_partial_import(&owner, &instance, second, &held, &held_target).await;
     assert!(owner.get_signing_key(&held_id).is_err());
     owner.logout().unwrap();
     let owner = instance.login_account("owner", PASSWORD).await.unwrap();
