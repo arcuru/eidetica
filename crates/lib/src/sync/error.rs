@@ -72,6 +72,10 @@ pub enum SyncError {
     #[error("HTTP sync request rejected with status {status}")]
     HttpResponseRejected { status: u16 },
 
+    /// The HTTP sync response body exceeded the configured byte limit.
+    #[error("HTTP sync response exceeds the {limit}-byte limit")]
+    HttpResponseTooLarge { limit: usize },
+
     /// Acquisition retained data and verification progress, but did not settle
     /// every scope. Original errors distinguish refusals/unavailability from
     /// operational failures; reports retain pending and proven-invalid counts.
