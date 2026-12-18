@@ -847,8 +847,9 @@ impl BackgroundSync {
     async fn flush_queues(&self) -> Result<()> {
         // Snapshot both queues once. Try old failures first (ignoring backoff),
         // and never reattempt work rescheduled by this flush.
-        let queued = self.queue.snapshot();
-        let retries = self.retry_queue.snapshot();
+        let mut queued = self.queue.snapshot();
+        let mut retries = self.retry_queue.snapshot();
+        queued.remove_retried_from_snapshot(&mut retries);
         let mut retrying = 0usize;
         let mut discarded = 0usize;
         for source in [&retries, &queued] {
