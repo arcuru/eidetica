@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -82,6 +82,7 @@ struct Subscription {
 struct ConnectionContext {
     conn_id: ConnectionId,
     lease_owner: LeaseOwner,
+    retired: AtomicBool,
     notifications: Arc<NotificationLane>,
     instance: Instance,
     subscribed: std::sync::Mutex<HashMap<u64, Subscription>>,
@@ -161,8 +162,13 @@ struct ConnectionGuard {
     ctx: Arc<ConnectionContext>,
 }
 
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
+impl ConnectionGuard {
+    // The reader and dispatch are polled by the same task. No await separates
+    // the final retirement check from publishing a grant or subscription.
+    fn retire(&self) {
+        if self.ctx.retired.swap(true, Ordering::Relaxed) {
+            return;
+        }
         let subs = std::mem::take(&mut *self.ctx.subscribed_lock());
         if !subs.is_empty() {
             tracing::debug!(
@@ -176,6 +182,13 @@ impl Drop for ConnectionGuard {
             .instance
             .lease_registry()
             .disconnect(self.ctx.lease_owner);
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.retire();
+        // Started operations can still consume or create staging tokens after EOF.
         let staging = std::mem::take(&mut *self.ctx.staging.lock().unwrap())
             .into_values()
             .filter(|value| !value.published)
@@ -702,6 +715,7 @@ async fn handle_connection(
     let ctx = Arc::new(ConnectionContext {
         conn_id,
         lease_owner: LeaseOwner::Connection(Uuid::new_v4()),
+        retired: AtomicBool::new(false),
         notifications: notifications.clone(),
         instance: instance.clone(),
         subscribed: std::sync::Mutex::new(HashMap::new()),
@@ -713,24 +727,32 @@ async fn handle_connection(
     let guard = ConnectionGuard { ctx: ctx.clone() };
 
     let requests = async move {
-        let mut state = ConnectionState::PreAuth;
-        let result: crate::Result<()> = async {
-            loop {
-                // A writer failure may end an idle read, but not cancel a
-                // dispatched request or interrupt an expiry cleanup.
-                let frame = ctx
-                    .with_staging_expiry(async {
-                        tokio::select! {
-                            biased;
-                            _ = response_tx.closed() => Ok(None),
-                            frame = read_frame(&mut reader) => frame,
-                        }
-                    })
-                    .await?;
-                let request: IncomingRequest = match frame {
-                    Some(req) => req,
-                    None => break, // Clean EOF or writer exited.
-                };
+        // Reserve before reading: at most one frame ahead of serial dispatch.
+        // This observes EOF during a slow operation or response send without
+        // cancelling either. Writer failure also interrupts a full input queue.
+        let (tx, mut rx) = mpsc::channel::<IncomingRequest>(1);
+        let read = async {
+            let result: crate::Result<()> = tokio::select! {
+                biased;
+                _ = response_tx.closed() => Ok(()),
+                result = async {
+                    while let Ok(slot) = tx.reserve().await {
+                        let Some(request) = read_frame(&mut reader).await? else { break };
+                        slot.send(request);
+                    }
+                    Ok(())
+                } => result,
+            };
+            guard.retire();
+            drop(tx);
+            result
+        };
+        let serve = async {
+            let mut state = ConnectionState::PreAuth;
+            while let Some(request) = ctx.with_staging_expiry(rx.recv()).await {
+                if response_tx.is_closed() {
+                    break;
+                }
                 let response = match request {
                     IncomingRequest::Known(request) => {
                         dispatch(&instance, &mut state, &ctx, *request).await
@@ -741,10 +763,8 @@ async fn handle_connection(
                     break; // Writer exited.
                 }
             }
-            Ok(())
-        }
-        .await;
-        // Release every watch before draining responses on a peer half-close.
+        };
+        let (result, ()) = tokio::join!(read, serve);
         drop(guard);
         drop(response_tx);
         result
@@ -1200,6 +1220,13 @@ async fn dispatch_database_op(
     root_id: ID,
     op: DatabaseOp,
 ) -> crate::Result<ServiceResponse> {
+    if matches!(
+        op,
+        DatabaseOp::TryAcquireLease { .. } | DatabaseOp::WatchLease { .. }
+    ) && ctx.retired.load(Ordering::Relaxed)
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+    }
     match op {
         DatabaseOp::LeaseStatus { name } => Ok(ServiceResponse::LeaseStatus(
             instance.lease_registry().status(&LeaseKey {
@@ -1682,6 +1709,9 @@ async fn dispatch_database_op(
                     async { Ok(()) }
                 })
                 .await?;
+            if ctx.retired.load(Ordering::Relaxed) {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+            }
             // The per-connection request loop is serial. The watch's worker
             // orders initial delivery and later frames outside the tree lock.
             ctx.subscribed_lock().insert(
@@ -2278,15 +2308,22 @@ mod tests {
     async fn sdk_reply_connection(
         shutdown_after_fault: Option<oneshot::Sender<()>>,
     ) -> (RemoteConnection, tokio::task::JoinHandle<crate::Result<()>>) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reply.sock");
-        let listener = UnixListener::bind(&path).unwrap();
         let (instance, _admin) = Instance::create_backend(
             Box::new(InMemory::new()),
             crate::NewAccount::passwordless("admin"),
         )
         .await
         .unwrap();
+        sdk_connection(instance, shutdown_after_fault).await
+    }
+
+    async fn sdk_connection(
+        instance: Instance,
+        shutdown_after_fault: Option<oneshot::Sender<()>>,
+    ) -> (RemoteConnection, tokio::task::JoinHandle<crate::Result<()>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reply.sock");
+        let listener = UnixListener::bind(&path).unwrap();
         let handler = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             handle_connection(
@@ -2301,7 +2338,7 @@ mod tests {
                 TOKEN_IDLE_TTL,
                 TOKEN_IDLE_TTL,
                 Capabilities {
-                    credentials: false,
+                    credentials: true,
                     state_admission: None,
                 },
             )
@@ -2309,6 +2346,77 @@ mod tests {
         });
         let client = RemoteConnection::connect(path).await.unwrap();
         (client, handler)
+    }
+
+    #[tokio::test]
+    async fn test_lease_disconnect_during_blocked_dispatch() {
+        use crate::crdt::Doc;
+        use crate::lease::LeaseAcquireResponse::{Granted, Held};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (path, _stop, _server, instance) = start_test_server().await;
+            let mut admin = instance.login_account("admin", "").await.unwrap();
+            let signer = admin.get_default_key().unwrap();
+            let db = admin.create_database(Doc::new(), &signer).await.unwrap();
+            let other = admin.create_database(Doc::new(), &signer).await.unwrap();
+            let key = LeaseKey {
+                root: db.root_id().clone(),
+                name: "runtime".into(),
+            };
+            let (owner, handler) = sdk_connection(instance.clone(), None).await;
+            let standby = RemoteConnection::connect(path).await.unwrap();
+            owner.trusted_login("admin", "").await.unwrap();
+            standby.trusted_login("admin", "").await.unwrap();
+            assert!(matches!(
+                owner.lease_acquire(&key, None).await.unwrap(),
+                Granted { .. }
+            ));
+
+            // Watch installation takes this tree's mutation lock. Wait for the
+            // server to take its own reference, not just for a client send.
+            let lock = instance.tree_lock(other.root_id());
+            let blocked = lock.lock().await;
+            let before = Arc::strong_count(&lock);
+            let client = owner.clone();
+            let subscribe = tokio::spawn(async move {
+                client
+                    .request_ok(ServiceRequest::AuthenticatedDb(Box::new(
+                        AuthenticatedDbRequest {
+                            root_id: other.root_id().clone(),
+                            identity: client.session_identity().unwrap(),
+                            op: DatabaseOp::SubscribeWrites {
+                                subscription_id: 1,
+                                scope: ReadScope::Verified,
+                            },
+                        },
+                    )))
+                    .await
+            });
+            while Arc::strong_count(&lock) == before {
+                tokio::task::yield_now().await;
+            }
+            assert!(matches!(
+                standby.lease_acquire(&key, None).await.unwrap(),
+                Held(_)
+            ));
+            owner.retire();
+            let grant_id = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Granted { grant_id } = standby.lease_acquire(&key, None).await.unwrap() {
+                        break grant_id;
+                    }
+                }
+            })
+            .await
+            .expect("disconnect did not release the lease while dispatch was blocked");
+            assert!(!handler.is_finished());
+            drop(blocked);
+            assert!(subscribe.await.unwrap().is_err());
+            let _ = handler.await.unwrap(); // The retired socket may reject the reply.
+            standby.lease_release(&key, grant_id).await.unwrap();
+        })
+        .await
+        .expect("blocked dispatch did not finish");
     }
 
     #[tokio::test]
@@ -2434,6 +2542,7 @@ mod tests {
         let ctx = ConnectionContext {
             conn_id: 0,
             lease_owner: LeaseOwner::Connection(Uuid::new_v4()),
+            retired: AtomicBool::new(false),
             notifications: Arc::default(),
             instance: instance.clone(),
             subscribed: Default::default(),
