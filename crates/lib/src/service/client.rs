@@ -205,6 +205,8 @@ struct RemoteConnectionInner {
     closed: AtomicBool,
     /// Reader task cancellation, used when the connection is retired.
     reader_abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    #[cfg(test)]
+    frame_stall: std::sync::Mutex<Option<frame_cancellation_tests::FrameStall>>,
 }
 
 impl RemoteConnectionInner {
@@ -398,6 +400,8 @@ impl RemoteConnection {
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             reader_abort: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            frame_stall: Default::default(),
         });
 
         // Spawn the reader task. It holds an Arc clone of `inner` so the
@@ -517,7 +521,21 @@ impl RemoteConnection {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(connection_aborted());
             }
-            write_frame(frame.writer.as_mut().ok_or_else(connection_aborted)?, &req).await?;
+            let writer = frame.writer.as_mut().ok_or_else(connection_aborted)?;
+            #[cfg(test)]
+            let mut stalled;
+            #[cfg(test)]
+            let mut writer =
+                if let Some(stall) = frame_cancellation_tests::take_stall(&self.inner, &req) {
+                    stalled = frame_cancellation_tests::StalledWriter::new(writer, stall);
+                    &mut stalled as &mut (dyn tokio::io::AsyncWrite + Unpin + Send)
+                } else {
+                    writer
+                };
+            #[cfg(test)]
+            write_frame(&mut writer, &req).await?;
+            #[cfg(not(test))]
+            write_frame(writer, &req).await?;
             frame.complete = true;
         }
         rx.await.map_err(|_| connection_aborted())
@@ -1858,6 +1876,7 @@ mod tests {
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             reader_abort: std::sync::Mutex::new(None),
+            frame_stall: Default::default(),
         });
         (
             RemoteConnection {
@@ -1873,8 +1892,184 @@ mod tests {
 #[cfg(test)]
 mod frame_cancellation_tests {
     use super::*;
-    use std::time::Duration;
-    use tokio::io::AsyncReadExt;
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+        time::{Duration, Instant},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWrite};
+
+    pub(super) struct FrameStall {
+        tree: ID,
+        started: Option<oneshot::Sender<()>>,
+        resume: oneshot::Receiver<()>,
+    }
+
+    pub(super) fn take_stall(
+        inner: &RemoteConnectionInner,
+        req: &ServiceRequest,
+    ) -> Option<FrameStall> {
+        let ServiceRequest::AuthenticatedDb(req) = req else {
+            return None;
+        };
+        if !matches!(req.op, DatabaseOp::GetSnapshot { .. }) {
+            return None;
+        }
+        let mut stall = inner.frame_stall.lock().unwrap();
+        if stall
+            .as_ref()
+            .is_some_and(|stall| stall.tree == req.root_id)
+        {
+            stall.take()
+        } else {
+            None
+        }
+    }
+
+    /// Apply deterministic backpressure after writing the length prefix to the real socket.
+    pub(super) struct StalledWriter<'a> {
+        writer: &'a mut OwnedWriteHalf,
+        started: Option<oneshot::Sender<()>>,
+        resume: Option<oneshot::Receiver<()>>,
+    }
+
+    impl<'a> StalledWriter<'a> {
+        pub(super) fn new(writer: &'a mut OwnedWriteHalf, stall: FrameStall) -> Self {
+            Self {
+                writer,
+                started: stall.started,
+                resume: Some(stall.resume),
+            }
+        }
+    }
+
+    impl AsyncWrite for StalledWriter<'_> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.started.is_none()
+                && let Some(resume) = &mut self.resume
+            {
+                let _ = std::task::ready!(Pin::new(resume).poll(cx));
+                self.resume = None;
+            }
+            let n = std::task::ready!(Pin::new(&mut *self.writer).poll_write(cx, buf))?;
+            if n != 0
+                && let Some(started) = self.started.take()
+            {
+                let _ = started.send(());
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut *self.writer).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut *self.writer).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_watch_drop_during_frame_keeps_connected_fifo() -> crate::Result<()> {
+        use crate::{
+            Instance, NewAccount,
+            backend::{BackendImpl, database::InMemory},
+            crdt::Doc,
+            service::ServiceServer,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let backend = InMemory::new();
+            backend.activate_managed_local_account_state().await?;
+            let (server, mut admin) =
+                Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner"))
+                    .await?;
+            let account = admin.account().id().clone();
+            let dir = tempfile::tempdir()?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            let path = dir.path().join("watch.sock");
+            let service = ServiceServer::bind(server.clone(), &path).await?;
+            let (shutdown, rx) = tokio::sync::watch::channel(());
+            let task = tokio::spawn(service.run(rx));
+            let client = Instance::connect(format!("unix://{}", path.display())).await?;
+            let conn = client.remote_connection().unwrap();
+            let session = client.login_account("owner", "").await?;
+            let working = conn
+                .inner
+                .subscriptions
+                .lock()
+                .unwrap()
+                .values()
+                .find(|sub| sub.tree != account)
+                .unwrap()
+                .tree
+                .clone();
+            let counts = |instance: &Instance| {
+                [
+                    instance.write_callback_count(&account),
+                    instance.write_callback_count(&working),
+                ]
+            };
+            assert_eq!(counts(&server), [1, 1]);
+
+            let (started, offered) = oneshot::channel();
+            let (resume, gate) = oneshot::channel();
+            *conn.inner.frame_stall.lock().unwrap() = Some(FrameStall {
+                tree: working.clone(),
+                started: Some(started),
+                resume: gate,
+            });
+            let key = admin.get_default_key()?;
+            admin.create_database(Doc::new(), &key).await?;
+            offered.await.unwrap();
+            assert!(
+                conn.inner.authentication.try_lock().is_err(),
+                "no observation in flight"
+            );
+
+            drop(session);
+            assert_eq!(counts(&client), [0, 0]);
+            // Cross the callback's admission guard before releasing backpressure.
+            // This proves the refresh was cancelled, not merely queued for abortion.
+            drop(conn.inner.authentication.lock().await);
+            let _ = resume.send(());
+            let metadata = conn
+                .get_instance_metadata()
+                .await
+                .expect("watch cancellation broke an unrelated request on the same connection");
+            // The stalled GetSnapshot's response must not be delivered as metadata.
+            assert!(metadata.is_some());
+            assert!(conn.inner.pending_lock().is_empty());
+
+            // Exercise the ordinary unsubscribe sweep without waiting for wall-clock grace.
+            {
+                let mut subscriptions = conn.inner.subscriptions.lock().unwrap();
+                assert_eq!(subscriptions.len(), 2);
+                for sub in subscriptions.values_mut() {
+                    assert!(sub.idle_since.is_some());
+                    sub.idle_since = Some(Instant::now() - idle_grace_window());
+                }
+            }
+            assert!(sweep_expired(conn.inner.clone(), UNSUBSCRIBE_RTT_TIMEOUT).await);
+            assert_eq!(counts(&server), [0, 0]);
+            assert!(conn.inner.subscriptions.lock().unwrap().is_empty());
+            assert!(!conn.is_closed());
+            drop(shutdown);
+            task.await.unwrap()?;
+            Ok(())
+        })
+        .await
+        .expect("timed out waiting for managed watch frame or cleanup")
+    }
 
     #[tokio::test]
     async fn cancelled_partial_service_frame_retires_connection() {
