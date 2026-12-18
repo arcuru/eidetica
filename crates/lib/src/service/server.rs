@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixListener;
+use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
@@ -410,7 +411,7 @@ impl ServiceServer {
                             let capabilities = self.capabilities.clone();
                             let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                             handlers.spawn(async move {
-                                if let Err(e) = handle_connection(stream, instance, conn_id, staging_idle_ttl, published_view_idle_ttl, capabilities).await {
+                                if let Err(e) = handle_connection(stream.into_split(), instance, conn_id, staging_idle_ttl, published_view_idle_ttl, capabilities).await {
                                     tracing::debug!(conn_id, "Connection handler error: {e}");
                                 }
                             });
@@ -658,6 +659,17 @@ impl Drop for ServiceServer {
     }
 }
 
+/// Observe peer shutdown without consuming the next frame. While unread data
+/// keeps READABLE latched, recheck for a separate read-close event (epoll
+/// RDHUP / kqueue EOF) without spinning. Only queue pressure needs this path;
+/// elapsed time alone never retires a connection.
+async fn wait_for_read_close(reader: &OwnedReadHalf) -> std::io::Result<()> {
+    while !reader.ready(Interest::READABLE).await?.is_read_closed() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 /// Handle a single client connection.
 ///
 /// The request loop and writer run concurrently within this handler. The
@@ -667,15 +679,13 @@ impl Drop for ServiceServer {
 /// Handshake I/O runs inline before either loop starts, including when the
 /// peer's version does not match.
 async fn handle_connection(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    (mut reader, mut writer): (OwnedReadHalf, impl AsyncWrite + Unpin + Send + 'static),
     instance: Instance,
     conn_id: ConnectionId,
     staging_idle_ttl: Duration,
     published_view_idle_ttl: Duration,
     capabilities: Capabilities,
 ) -> crate::Result<()> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-
     // 1. Read and validate handshake (inline writer, no channel yet).
     let handshake: crate::service::protocol::Handshake = match read_frame(&mut reader).await? {
         Some(h) => h,
@@ -728,15 +738,25 @@ async fn handle_connection(
 
     let requests = async move {
         // Reserve before reading: at most one frame ahead of serial dispatch.
-        // This observes EOF during a slow operation or response send without
-        // cancelling either. Writer failure also interrupts a full input queue.
+        // A half-close retires ownership but must still drain buffered requests
+        // and their replies. Only writer failure interrupts the read loop.
         let (tx, mut rx) = mpsc::channel::<IncomingRequest>(1);
         let read = async {
             let result: crate::Result<()> = tokio::select! {
                 biased;
                 _ = response_tx.closed() => Ok(()),
                 result = async {
-                    while let Ok(slot) = tx.reserve().await {
+                    loop {
+                        let slot = tokio::select! {
+                            biased;
+                            slot = tx.reserve() => slot,
+                            closed = wait_for_read_close(&reader), if !ctx.retired.load(Ordering::Relaxed) => {
+                                closed?;
+                                guard.retire();
+                                continue;
+                            }
+                        };
+                        let Ok(slot) = slot else { break };
                         let Some(request) = read_frame(&mut reader).await? else { break };
                         slot.send(request);
                     }
@@ -2243,8 +2263,7 @@ mod tests {
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tokio::io::ReadBuf;
-    use tokio::net::UnixStream;
+    use tokio::net::unix::OwnedWriteHalf;
     use tokio::sync::oneshot;
 
     use crate::backend::database::InMemory;
@@ -2253,20 +2272,10 @@ mod tests {
 
     // Fail the first ordinary reply write, without closing the underlying socket.
     struct ReplyIo {
-        stream: UnixStream,
+        stream: OwnedWriteHalf,
         handshake_flushed: bool,
         shutdown_after_fault: Option<oneshot::Sender<()>>,
         failed_reply: bool,
-    }
-
-    impl AsyncRead for ReplyIo {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.stream).poll_read(cx, buf)
-        }
     }
 
     impl AsyncWrite for ReplyIo {
@@ -2326,13 +2335,17 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let handler = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
+            let (reader, stream) = stream.into_split();
             handle_connection(
-                ReplyIo {
-                    stream,
-                    handshake_flushed: false,
-                    shutdown_after_fault,
-                    failed_reply: false,
-                },
+                (
+                    reader,
+                    ReplyIo {
+                        stream,
+                        handshake_flushed: false,
+                        shutdown_after_fault,
+                        failed_reply: false,
+                    },
+                ),
                 instance,
                 1,
                 TOKEN_IDLE_TTL,
@@ -2395,11 +2408,19 @@ mod tests {
             while Arc::strong_count(&lock) == before {
                 tokio::task::yield_now().await;
             }
+            // Fill the single lookahead slot and leave another complete frame
+            // unread in the socket. Neither request can get a response yet.
+            let queued = [owner.clone(), owner.clone()]
+                .map(|client| tokio::spawn(async move { client.get_instance_metadata().await }));
+            owner.wait_for_written_requests(3).await;
             assert!(matches!(
                 standby.lease_acquire(&key, None).await.unwrap(),
                 Held(_)
             ));
             owner.retire();
+            for request in queued {
+                assert!(request.await.unwrap().is_err());
+            }
             let grant_id = tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
                     if let Granted { grant_id } = standby.lease_acquire(&key, None).await.unwrap() {

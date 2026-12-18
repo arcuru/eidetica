@@ -619,6 +619,15 @@ impl RemoteConnection {
         tokio::time::timeout(budget, self.request_locked(req, writer)).await
     }
 
+    #[cfg(test)]
+    pub(super) async fn wait_for_written_requests(&self, count: usize) {
+        while self.inner.pending_lock().len() < count {
+            tokio::task::yield_now().await;
+        }
+        // A pending slot precedes the write; the writer unlocks after it.
+        let _writer = self.inner.writer.lock().await;
+    }
+
     async fn request_locked(
         &self,
         req: ServiceRequest,
