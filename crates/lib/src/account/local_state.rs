@@ -8,7 +8,10 @@
 mod restore;
 
 use super::{AccountKey, AccountSigner, TrackedDatabase, local_db};
-use crate::{Database, ID, Instance, Result, backend::LocalAccountStateFormat};
+use crate::{
+    Database, Error, ID, Instance, Result, Snapshot, backend::LocalAccountStateFormat,
+    transaction::TransactionError,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -18,6 +21,7 @@ use std::{
 use crate::instance::{ManagedAccountViewRegistration, WriteCallback};
 
 pub(super) const MAPPING_VIEW_ATTEMPTS: usize = 8;
+const EDIT_ATTEMPTS: usize = 8;
 
 /// The session owns the watches, but replacing its connection proof can
 /// retire them earlier, even if the caller retains the stale session.
@@ -499,16 +503,7 @@ fn split(state: &LocalAccountState) -> Result<(PrivateState, local_db::WorkingSe
         ..Default::default()
     };
     for (id, key) in &state.keys {
-        public.keys.insert(
-            id.clone(),
-            local_db::KeyRow {
-                key_id: key.key_id.clone(),
-                display_name: key.display_name.clone(),
-                created_at: key.created_at,
-                last_used: key.last_used,
-                is_default: key.is_default,
-            },
-        );
+        public.keys.insert(id.clone(), description_row(key));
         for (database_id, sigkey) in &key.database_sigkeys {
             public.mappings.insert(
                 local_db::mapping_row_key(database_id, &key.key_id),
@@ -526,6 +521,16 @@ fn split(state: &LocalAccountState) -> Result<(PrivateState, local_db::WorkingSe
         last_login: state.last_login,
     };
     Ok((private, public))
+}
+
+fn description_row(key: &AccountKey) -> local_db::KeyRow {
+    local_db::KeyRow {
+        key_id: key.key_id.clone(),
+        display_name: key.display_name.clone(),
+        created_at: key.created_at,
+        last_used: key.last_used,
+        is_default: key.is_default,
+    }
 }
 
 pub(crate) async fn read(instance: &Instance, scope: &LocalScope) -> Result<LocalAccountState> {
@@ -559,7 +564,7 @@ pub(crate) async fn update(
     mut edit: impl FnMut(&mut LocalAccountState) -> Result<()>,
 ) -> Result<LocalAccountState> {
     let managed = scope.format(instance).await? == LocalAccountStateFormat::Managed;
-    for _ in 0..8 {
+    for _ in 0..EDIT_ATTEMPTS {
         scope.require_live(instance)?;
         let before = read_raw(instance, &scope.login_id).await?;
         if !managed {
@@ -572,14 +577,7 @@ pub(crate) async fn update(
             continue;
         }
         let private: PrivateState = parse(before.as_deref())?;
-        let bound = scope.working_database(instance, true).await?;
-        let signer = scope.signer.as_ref().ok_or_else(invalid_state)?;
-        // The locator is stable; a signer path prepared at login is not.
-        // A more recent Account proof in another edit may advance the floor.
-        let database = local_db::open_bound(instance, signer, bound.root_id()).await?;
-        #[cfg(all(test, unix, feature = "service"))]
-        tests::pause_edit(tests::EditPoint::FirstObservation).await;
-        let snapshot = database.local_account_snapshot().await?;
+        let (database, snapshot) = managed_write_basis(instance, scope).await?;
         let public = local_db::WorkingSet::read_at(&database, &snapshot).await?;
         let mut state = compose(private.clone(), public.clone());
         edit(&mut state)?;
@@ -611,27 +609,81 @@ pub(crate) async fn update(
                 .write_changes(&database, &snapshot, &public)
                 .await
             {
-                Err(crate::Error::Transaction(error))
-                    if !private_changed
-                        && matches!(
-                            *error,
-                            crate::transaction::TransactionError::LocalAccountStateConflict
-                        ) =>
-                {
-                    continue;
-                }
-                Err(error) if private_changed => {
-                    return Err(super::AccountError::LocalStatePartiallyUpdated {
-                        source: Box::new(error),
-                    }
-                    .into());
-                }
+                Err(error) if !private_changed && working_set_conflict(&error) => continue,
+                Err(error) if private_changed => return Err(partial_update(error)),
                 result => result?,
             }
         }
         return Ok(compose(next_private, next_public));
     }
     Err(super::AccountError::LocalStateContended.into())
+}
+
+async fn managed_write_basis(
+    instance: &Instance,
+    scope: &LocalScope,
+) -> Result<(Database, Snapshot)> {
+    let bound = scope.working_database(instance, true).await?;
+    let signer = scope.signer.as_ref().ok_or_else(invalid_state)?;
+    // Parents may carry a newer Account proof floor than the cached signer.
+    // Capture the working frontier first, then prove the signer against the
+    // current Account tips. A later working-set advance is a write conflict.
+    let snapshot = bound.local_account_snapshot().await?;
+    #[cfg(all(test, unix, feature = "service"))]
+    tests::pause_edit(tests::EditPoint::FirstObservation).await;
+    let database = local_db::open_bound(instance, signer, bound.root_id()).await?;
+    Ok((database, snapshot))
+}
+
+fn working_set_conflict(error: &Error) -> bool {
+    matches!(error, Error::Transaction(error)
+        if matches!(error.as_ref(), TransactionError::LocalAccountStateConflict))
+}
+
+pub(super) fn partial_update(source: Error) -> Error {
+    super::AccountError::LocalStatePartiallyUpdated {
+        source: Box::new(source),
+    }
+    .into()
+}
+
+/// Login and import can recover a description after a successful private CAS
+/// and a definite public conflict. Never replay the edit or exchange private
+/// bytes: the description alone is safe to insert against a new frontier.
+pub(super) async fn recover_key_description(
+    instance: &Instance,
+    scope: &LocalScope,
+    metadata: &AccountKey,
+    error: Error,
+) -> Result<LocalAccountState> {
+    if !matches!(&error, Error::Account(error)
+        if matches!(error.as_ref(), super::AccountError::LocalStatePartiallyUpdated { source }
+            if working_set_conflict(source)))
+    {
+        return Err(error);
+    }
+
+    let key = metadata.key_id.to_string();
+    let recover = async {
+        for _ in 1..EDIT_ATTEMPTS {
+            scope.require_live(instance)?;
+            let (database, snapshot) = managed_write_basis(instance, scope).await?;
+            let mut public = local_db::WorkingSet::read_at(&database, &snapshot).await?;
+            if !public.keys.contains_key(&key) {
+                let before = public.clone();
+                public.keys.insert(key.clone(), description_row(metadata));
+                match public.write_changes(&database, &snapshot, &before).await {
+                    Err(error) if working_set_conflict(&error) => continue,
+                    result => result?,
+                }
+            }
+            let raw = read_raw(instance, &scope.login_id).await?;
+            scope.require_live(instance)?;
+            return Ok(compose(parse(raw.as_deref())?, public));
+        }
+        Err(super::AccountError::LocalStateContended.into())
+    };
+    recover.await.map_err(partial_update)
 }
 
 impl LocalScope {
@@ -805,12 +857,18 @@ mod tests {
                 Box::pin(left.login_account("left", "")),
                 async {
                     let right_user = Box::pin(right.login_account("right", "")).await?;
-                    assert_eq!(right_user.list_keys()?, [right_key.clone()]);
+                    assert_eq!(
+                        right_user.list_keys()?.as_slice(),
+                        std::slice::from_ref(&right_key)
+                    );
                     Ok(())
                 },
             )
             .await?;
-            assert_eq!(left_user.list_keys()?, [left_key.clone()]);
+            assert_eq!(
+                left_user.list_keys()?.as_slice(),
+                std::slice::from_ref(&left_key)
+            );
             let working = local_db::open_existing(&server, &signer).await?.unwrap();
             let rows = local_db::WorkingSet::read(&working).await?;
             for key in [left_key, right_key] {
@@ -857,6 +915,7 @@ mod tests {
             );
             assert!(left_user.list_keys()?.contains(&key));
             assert!(right_user.list_keys()?.contains(&key));
+            assert_eq!(left_user.key_display_name(&key), Some("winner"));
             drop((left_user, right_user));
             for (client, login, login_key) in
                 [(left, "left", left_key), (right, "right", right_key)]
