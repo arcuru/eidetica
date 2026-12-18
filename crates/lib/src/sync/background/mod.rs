@@ -1212,6 +1212,7 @@ impl BackgroundSync {
 
 #[cfg(test)]
 mod tests {
+    use super::periodic_tests::LocalPeer;
     use super::*;
     use crate::{
         NewAccount,
@@ -1226,6 +1227,7 @@ mod tests {
             error::TimeoutPhase,
             handler::SyncHandler,
             protocol::{HandshakeResponse, PROTOCOL_VERSION},
+            transports::AuthenticatedSyncConnection,
         },
     };
     use std::{net::TcpListener, sync::Mutex};
@@ -1241,6 +1243,15 @@ mod tests {
         listener: Mutex<Option<TcpListener>>,
     }
     type StartedRequests = mpsc::UnboundedReceiver<oneshot::Receiver<()>>;
+
+    impl StalledTransport {
+        async fn stall<T>(&self) -> Result<T> {
+            let (_in_flight, dropped) = oneshot::channel();
+            self.started.send(dropped).unwrap();
+            tokio::time::sleep(SEND_DEADLINE).await;
+            Err(SyncError::Network("test send deadline elapsed".into()).into())
+        }
+    }
 
     #[async_trait::async_trait]
     impl SyncTransport for StalledTransport {
@@ -1277,10 +1288,15 @@ mod tests {
                 | SyncRequest::SyncTree(_) => {}
                 other => panic!("unexpected lifecycle request: {other:?}"),
             }
-            let (_in_flight, dropped) = oneshot::channel();
-            self.started.send(dropped).unwrap();
-            tokio::time::sleep(SEND_DEADLINE).await;
-            Err(SyncError::Network("test send deadline elapsed".into()).into())
+            self.stall().await
+        }
+
+        async fn connect_authenticated(
+            &self,
+            _: &Address,
+            _: &PublicKey,
+        ) -> Result<Option<Box<dyn AuthenticatedSyncConnection>>> {
+            self.stall().await
         }
 
         async fn start_server(&self, _: Arc<dyn SyncHandler>) -> Result<()> {
@@ -1391,6 +1407,80 @@ mod tests {
                 .expect("dial did not release its transport I/O")
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn foreground_and_background_dials_share_capacity() -> Result<()> {
+        let mut local = LocalPeer::new().await?;
+        let engine = &mut local.engine;
+        let (started, mut entered_transport) = mpsc::unbounded_channel();
+        let key = PrivateKey::generate();
+        let peer = key.public_key();
+        engine.transport_manager.add(
+            "stalled",
+            Arc::new(StalledTransport {
+                started,
+                key,
+                listener: Mutex::new(None),
+            }),
+        );
+        let stalled = Address::new("lifecycle-test", "stalled-dial");
+        let healthy = [Address::new("lifecycle-test", "healthy")];
+        let mut dials = JoinSet::new();
+        let mut requests = JoinSet::new();
+        let mut active = Vec::new();
+        for _ in 0..127 {
+            let (race, cancel) = watch::channel(());
+            let (response, caller) = oneshot::channel();
+            engine
+                .handle_command(
+                    SyncCommand::ConnectToPeer {
+                        span: tracing::Span::none(),
+                        address: stalled.clone(),
+                        cancel,
+                        response,
+                    },
+                    &mut dials,
+                    &mut requests,
+                )
+                .await;
+            active.push((race, caller, entered(&mut entered_transport).await));
+        }
+
+        let proof_transport = {
+            let mut proof_operation = SyncOperation::new("proof");
+            let addresses = [stalled];
+            let proof = engine.select_route(&addresses, &peer, true, &mut proof_operation);
+            tokio::pin!(proof);
+            let transport = tokio::select! {
+                _ = &mut proof => panic!("recipient proof did not stall"),
+                transport = entered(&mut entered_transport) => transport,
+            };
+            let mut operation = SyncOperation::new("periodic");
+            let result = timeout(
+                LIFECYCLE_TIMEOUT,
+                engine.select_route(&healthy, &peer, false, &mut operation),
+            )
+            .await
+            .expect("saturated route waited for capacity");
+            assert!(
+                matches!(result, Err(Error::Sync(e)) if matches!(*e, SyncError::RequestOverloaded)),
+                "background route bypassed the shared dial budget"
+            );
+            transport
+        };
+        dial_stopped(proof_transport).await;
+
+        let mut operation = SyncOperation::new("periodic");
+        let route = timeout(
+            LIFECYCLE_TIMEOUT,
+            engine.select_route(&healthy, &peer, false, &mut operation),
+        )
+        .await
+        .expect("route did not recover after proof cancellation")?;
+        assert_eq!(route.address, healthy[0]);
+        dials.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

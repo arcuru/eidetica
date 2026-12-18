@@ -11,14 +11,14 @@ use crate::{
     sync::{Sync, handler::SyncHandler, protocol::RequestContext, transports::http::HttpTransport},
 };
 
-struct LocalPeer {
+pub(super) struct LocalPeer {
     instance: Instance,
     sync: Sync,
-    engine: BackgroundSync,
+    pub(super) engine: BackgroundSync,
 }
 
 impl LocalPeer {
-    async fn new() -> Result<Self> {
+    pub(super) async fn new() -> Result<Self> {
         // Always local, including when the wider suite selects the service backend.
         let (instance, _) =
             Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
