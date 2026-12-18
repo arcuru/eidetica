@@ -65,7 +65,7 @@ impl PerDbCallbackEntry {
         }
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         // Reuse the last real cursor for compatibility; never invent a cut.
-        if let Some((snapshot, false)) = &state.last {
+        if let Some((snapshot, _)) = &state.last {
             let snapshot = snapshot.clone();
             state.offer(snapshot, true);
         }
@@ -81,10 +81,13 @@ impl PerDbCallbackEntry {
 
 impl Mailbox {
     fn offer(&mut self, snapshot: Snapshot, unavailable: bool) {
-        if self
-            .last
-            .as_ref()
-            .is_some_and(|(last, failed)| last == &snapshot && *failed == unavailable)
+        // An independent read may recover the view between failures at the
+        // same cursor. Deliver another invalidation without growing the mailbox.
+        if !unavailable
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(last, failed)| last == &snapshot && !failed)
         {
             return;
         }
