@@ -2017,3 +2017,178 @@ async fn table_delivery_completes_signed_bounded_suffixes() -> crate::Result<()>
         .unwrap();
     Ok(())
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn table_sdk_resumes_pinned_page_and_delta_after_sqlite_restart() -> crate::Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::{backend::database::Sqlite, state::ReadContext, store::Table};
+
+    use super::{TableBudget, TableDisposition, TableRow};
+
+    async fn cold_rows(
+        instance: &Instance,
+        db: &Database,
+        cut: &ReadContext,
+    ) -> crate::Result<BTreeMap<String, Vec<u8>>> {
+        instance
+            .require_local_engine()?
+            .clear_derived_store_state()
+            .await?;
+        let tx = db.new_transaction_at(cut.snapshot()).await?;
+        let rows = tx.get_store::<Table<String>>("rows").await?;
+        let scan = rows.scan_page(None, 4).await?;
+        assert!(scan.next.is_none(), "cold reference must be complete");
+        Ok(scan
+            .rows
+            .into_iter()
+            .map(|(key, value)| (key, serde_json::to_vec(&value).unwrap()))
+            .collect())
+    }
+
+    let dir = tempfile::tempdir()?;
+    let storage = dir.path().join("table.db");
+    let socket = dir.path().join("read.sock");
+    let key = key();
+    let (before, target, live, producer, prefixes) = {
+        let (instance, _) = Instance::create_backend(
+            Box::new(Sqlite::open(&storage).await?),
+            NewAccount::passwordless("v1-admin"),
+        )
+        .await?;
+        let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+        let tx = db.new_transaction().await?;
+        let rows = tx.get_store::<Table<String>>("rows").await?;
+        for (name, value) in [("b", "old"), ("c", "remove"), ("d", "stable")] {
+            rows.set(name, value.into()).await?;
+        }
+        let before = verified(db.root_id().clone(), Cut::from([tx.commit().await?]));
+        let tx = db.new_transaction().await?;
+        let rows = tx.get_store::<Table<String>>("rows").await?;
+        rows.set("", "add".into()).await?;
+        rows.set("b", "pinned".into()).await?;
+        assert!(rows.delete("c").await?);
+        let target = verified(db.root_id().clone(), Cut::from([tx.commit().await?]));
+
+        let server = ReadServer::bind(instance.clone(), &socket)
+            .await?
+            .with_table_delivery();
+        let (stop, shutdown) = watch::channel(());
+        let task = tokio::spawn(server.run(shutdown));
+        let sdk = ReadClient::connect(&socket).await.unwrap();
+        let head = sdk.capture(&key, db.root_id()).await.unwrap();
+        assert_eq!(head.at, target);
+        let mut prefixes = Vec::new();
+        for base in [None, Some(&before)] {
+            let first = sdk
+                .read_table(
+                    &key,
+                    &target,
+                    "rows",
+                    base,
+                    TableBudget { rows: 1, bytes: 32 },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.source, head);
+            assert_eq!(first.base.as_ref(), base);
+            assert_eq!(first.rows.len(), 1);
+            assert_eq!(first.rows[0].key, "");
+            let TableDisposition::More(position) = first.disposition else {
+                panic!("expected a saved continuation for base {base:?}");
+            };
+            prefixes.push((first.rows, position));
+        }
+
+        let tx = db.new_transaction().await?;
+        let rows = tx.get_store::<Table<String>>("rows").await?;
+        rows.set("b", "new live value".into()).await?;
+        rows.set("e", "only live".into()).await?;
+        let live = verified(db.root_id().clone(), Cut::from([tx.commit().await?]));
+
+        drop((sdk, stop));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // Keep only value data across the reopen, never a reader or storage handle.
+        (before, target, live, head.producer, prefixes)
+    };
+
+    let instance = Instance::open_backend(Box::new(Sqlite::open(&storage).await?)).await?;
+    // Resume against persisted history, with no derived Store state to reuse.
+    instance
+        .require_local_engine()?
+        .clear_derived_store_state()
+        .await?;
+    let server = ReadServer::bind(instance.clone(), &socket)
+        .await?
+        .with_table_delivery();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let sdk = ReadClient::connect(&socket).await.unwrap();
+    let head = sdk.capture(&key, target.database()).await.unwrap();
+    assert_eq!(head.at, live);
+    assert_ne!(head.at, target);
+    assert_ne!(head.producer, producer);
+
+    let mut completed = Vec::new();
+    for (base, (mut rows, position)) in [None, Some(&before)].into_iter().zip(prefixes) {
+        let suffix = sdk
+            .read_table(
+                &key,
+                &target,
+                "rows",
+                base,
+                TableBudget {
+                    rows: 2,
+                    bytes: 128,
+                },
+                Some(&position),
+            )
+            .await
+            .unwrap();
+        assert_eq!(suffix.source.producer, head.producer);
+        assert_eq!(suffix.source.at, target);
+        assert_eq!(suffix.base.as_ref(), base);
+        assert!(matches!(suffix.disposition, TableDisposition::Exhausted));
+        assert_eq!(suffix.rows.len(), 2);
+        rows.extend(suffix.rows);
+        completed.push(rows);
+    }
+    drop((sdk, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let db = Database::open(&instance, target.database())
+        .await?
+        .with_key(key);
+    let old = cold_rows(&instance, &db, &before).await?;
+    let new = cold_rows(&instance, &db, &target).await?;
+    let page = new
+        .iter()
+        .map(|(key, value)| TableRow {
+            key: key.clone(),
+            old_json: None,
+            new_json: Some(value.clone()),
+        })
+        .collect::<Vec<_>>();
+    let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+    let delta = keys
+        .into_iter()
+        .filter(|key| old.get(*key) != new.get(*key))
+        .map(|key| TableRow {
+            key: key.clone(),
+            old_json: old.get(key).cloned(),
+            new_json: new.get(key).cloned(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(completed, [page, delta]);
+    Ok(())
+}
