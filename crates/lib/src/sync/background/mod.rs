@@ -1169,7 +1169,6 @@ impl BackgroundSync {
             }
             None => {
                 self.transport_manager.stop_all_servers().await?;
-                tracing::info!("All sync servers stopped");
             }
         }
         Ok(())
