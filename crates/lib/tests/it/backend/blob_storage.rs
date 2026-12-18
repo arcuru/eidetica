@@ -406,6 +406,47 @@ async fn test_blob_corrupted_snapshot_is_rejected() {
         if matches!(**b, BackendError::BlobHashMismatch { .. })));
 }
 
+#[tokio::test]
+async fn test_blob_truncated_snapshot_range_rejected_without_refreshing_recency() {
+    use std::sync::Arc;
+
+    use eidetica::{
+        FixedClock, GcOptions, Instance, NewAccount,
+        backend::{BackendImpl, database::InMemory},
+    };
+
+    let backend = InMemory::new();
+    let bytes = b"snapshot blob".to_vec();
+    let cid = ID::from_bytes(&bytes);
+    backend.put_blob(&cid, bytes).await.unwrap();
+    backend.touch_blob_accessed(&cid, 1_000).await.unwrap();
+    let mut snapshot = serde_json::to_value(&backend).unwrap();
+    snapshot["blobs"][cid.to_string()] = serde_json::json!([]);
+    let restored: InMemory = serde_json::from_value(snapshot).unwrap();
+    let (instance, _admin) = Instance::create_backend_with_clock(
+        Box::new(restored),
+        Arc::new(FixedClock::new(2_000)),
+        NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+
+    let read = instance.get_blob_range(&cid, 0..u64::MAX).await;
+    let report = instance
+        .gc_blobs(GcOptions {
+            min_age_ms: 500,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(read, Err(eidetica::Error::Backend(ref b))
+        if matches!(**b, BackendError::BlobStreamInvalid { .. })));
+    assert_eq!(
+        report.evicted_count, 1,
+        "failed read must not refresh recency"
+    );
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn test_blob_corrupted_disk_is_rejected() {
@@ -669,7 +710,7 @@ async fn test_disk_blob_reopen_without_tier_refuses_reput_and_gc() {
 #[tokio::test]
 async fn test_blob_split_backend_keeps_bytes_and_roots_in_primary() {
     use eidetica::backend::{BackendImpl, SplitBackend, database::InMemory};
-    let backend = SplitBackend::new(Box::new(InMemory::new()), Box::new(InMemory::new()));
+    let backend = SplitBackend::new(test_backend().await, Box::new(InMemory::new()));
     let data = vec![37u8; 40_000];
     let cid = ID::from_bytes(&data);
     backend.put_blob(&cid, data.clone()).await.unwrap();
@@ -677,6 +718,10 @@ async fn test_blob_split_backend_keeps_bytes_and_roots_in_primary() {
     backend.pin_blob("owner-a", "db", &cid).await.unwrap();
     backend.pin_blob("owner-b", "db", &cid).await.unwrap();
     backend.clear_derived_store_state().await.unwrap();
+    assert!(backend.has_blob(&cid).await.unwrap());
+    assert_eq!(backend.all_blob_pins().await.unwrap().len(), 2);
+
+    backend.reset_local_verification().await.unwrap();
     assert!(backend.has_blob(&cid).await.unwrap());
     assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(data.clone()));
     assert_eq!(
