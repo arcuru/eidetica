@@ -412,8 +412,8 @@ The current supported matrix is:
 | SQL `5`                                                   | Rebuild raw main and Store tips, then backfill verified index ancestry.                                                   |
 | Mainline native SQL `6`                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
 | SQL `7` with the required ancestry layout                 | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
-| SQL `7` missing the required ancestry layout              | Refuse before schema initialization, including earlier managed Account candidates.                                       |
-| SQL `8`                                                   | Same layout as native `7`, with managed local Account state; never produced by migration.                                |
+| SQL `7` missing the required ancestry layout              | Refuse before schema initialization, including earlier managed Account candidates.                                        |
+| SQL `8`                                                   | Same layout as native `7`, with managed local Account state; never produced by migration.                                 |
 | SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
 | SQL above `8`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
 | InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `4`.                  |
