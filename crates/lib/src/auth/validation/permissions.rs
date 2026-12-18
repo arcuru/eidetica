@@ -75,13 +75,15 @@ pub(crate) async fn resolve_indexed_identity_permission(
     resolve_permission(pubkey, identity, auth_settings, Authority::Indexed(indexed)).await
 }
 
-enum Authority<'a, 'b> {
+pub(crate) enum Authority<'a, 'b> {
     Current(Option<&'a crate::Instance>),
     Committed(&'a crate::Instance),
     Indexed(&'a mut IndexedAuthority<'b>),
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    Bounded(&'a crate::Instance, crate::state::bounded::CaptureBudget),
 }
 
-async fn resolve_permission(
+pub(crate) async fn resolve_permission(
     pubkey: &PublicKey,
     identity: &SigKey,
     auth_settings: &AuthSettings,
@@ -171,6 +173,20 @@ async fn resolve_permission(
                         .resolve_indexed_delegation_path(path, hint, auth_settings, indexed)
                         .await?
                 }
+                #[cfg(all(unix, feature = "service-read-v1"))]
+                Authority::Bounded(instance, mut budget) => resolver
+                    .resolve_bounded_committed_path(
+                        path,
+                        hint,
+                        auth_settings,
+                        instance,
+                        &mut budget,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        Error::State(_) => e,
+                        _ => legacy_error(e).into(),
+                    })?,
             };
 
             select_effective_permission(&resolved_auths, pubkey).ok_or_else(|| {

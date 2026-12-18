@@ -13,6 +13,8 @@ description.workspace = true
 default = ["full"]
 full = ["y-crdt", "sqlite", "postgres", "service"]
 service = []
+# Optional Unix gRPC adapter for authenticated Capture; not part of `full`.
+service-read-v1 = ["service", "dep:async-stream", "dep:hyper-util", "dep:prost", "dep:tokio-stream", "dep:tonic", "dep:tonic-prost", "dep:tower", "dep:protox", "dep:tonic-prost-build"]
 y-crdt = ["dep:yrs"]
 sqlite = ["dep:sqlx"]
 postgres = ["dep:sqlx"]
@@ -74,7 +76,18 @@ url = { workspace = true }
 normal = ["time", "postcard", "postcard-derive", "z32", "instability"]
 
 [target.'cfg(unix)'.dependencies]
+async-stream = { version = "0.3", optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+prost = { version = "0.14", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
+tonic = { version = "0.14", optional = true }
+tonic-prost = { version = "0.14", optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+
+[build-dependencies]
+protox = { version = "0.10", optional = true }
+tonic-prost-build = { version = "0.14", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
