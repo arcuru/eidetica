@@ -657,6 +657,131 @@ async fn flush(engine: &mut BackgroundSync) -> Result<()> {
 }
 
 #[tokio::test]
+async fn cancelled_flush_keeps_discard_counts_until_received() -> Result<()> {
+    let mut sender = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let peer = PeerId::new(PublicKey::random());
+    for drop_before_reply in [true, false] {
+        let pending = withheld(tree.root_id(), b"not Verified");
+        sender
+            .instance
+            .require_local_engine()?
+            .put(pending.clone())
+            .await?;
+        sender
+            .sync
+            .queue
+            .enqueue(&peer, pending.id(), tree.root_id().clone())?;
+        let (response, reply) = oneshot::channel();
+        let mut reply = Some(reply);
+        if drop_before_reply {
+            drop(reply.take());
+        }
+        sender
+            .engine
+            .handle_command(
+                SyncCommand::Flush { response },
+                &mut JoinSet::new(),
+                &mut JoinSet::new(),
+            )
+            .await;
+        drop(reply);
+        assert!(sender.sync.queue.is_empty());
+        assert!(sender.engine.retry_queue.is_empty());
+        let error = flush(&mut sender.engine)
+            .await
+            .expect_err("cancelled reply must not consume the discard");
+        assert!(
+            error
+                .to_string()
+                .contains("1 discarded entries, 0 entries scheduled for retry"),
+            "{error}"
+        );
+        flush(&mut sender.engine).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_and_restarted_write_queue_overflow_recovers_by_pull() -> Result<()> {
+    use crate::{
+        backend::VerificationStatus,
+        sync::{BackgroundTask, queue::MAX_IDS_PER_GROUP},
+    };
+
+    let mut source = LocalPeer::new().await?;
+    let mut recipient = LocalPeer::new().await?;
+    let tree = source.shared_tree().await?;
+    let mut owner = source.instance.login_account("owner", "").await?;
+    let key = owner.get_default_key()?;
+    owner
+        .track_database(tree.root_id().clone(), &key, SyncSettings::on_commit())
+        .await?;
+    source
+        .sync
+        .sync_account(owner.login_id(), owner.account().id())
+        .await?;
+    source.engine.start_server(None).await?;
+    recipient.engine.start_server(None).await?;
+    source.follow(&recipient, &[&tree]).await?;
+    recipient.follow(&source, &[&tree]).await?;
+    // Two existing entries (root and sharing settings) plus this linear history.
+    let mut last = tree.root_id().clone();
+    for i in 0..MAX_IDS_PER_GROUP {
+        last = write(&tree, &i.to_string()).await?;
+    }
+    let replica = recipient.instance.require_local_engine()?;
+    for restart in [false, true] {
+        if restart {
+            source.sync.shutdown().await?;
+            source.sync =
+                Sync::load(source.instance.clone(), source.sync.sync_tree_root_id()).await?;
+            source.engine.queue = Arc::clone(&source.sync.queue);
+        }
+        let (commands, _receiver) = mpsc::channel(1);
+        source
+            .sync
+            .background_tx
+            .set(BackgroundTask::command_stub(commands))
+            .unwrap();
+        source.sync.on_local_write(&tree).await?;
+        let error = flush(&mut source.engine)
+            .await
+            .expect_err("first frontier exceeds the queue cap");
+        assert!(
+            error
+                .to_string()
+                .contains("2 discarded entries, 0 entries scheduled for retry"),
+            "{error}"
+        );
+        assert_eq!(
+            replica.get_verification_status(tree.root_id()).await?,
+            VerificationStatus::Verified
+        );
+        assert!(!recipient.instance.has_entry(&last).await);
+        source.sync.on_local_write(&tree).await?;
+        assert!(
+            source.sync.queue.is_empty(),
+            "unchanged frontier must not replay overflow"
+        );
+        flush(&mut source.engine).await?;
+    }
+
+    recipient.engine.periodic_sync_all_peers().await;
+    assert_eq!(
+        replica.get_verification_status(&last).await?,
+        VerificationStatus::Verified
+    );
+    assert_eq!(
+        replica.verified_snapshot(tree.root_id()).await?,
+        tree.snapshot().await?
+    );
+    recipient.engine.stop_server(None).await?;
+    source.engine.stop_server(None).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn bounded_queue_rotates_from_unreachable_to_healthy_peer() -> Result<()> {
     use crate::sync::queue::MAX_IDS_PER_BATCH;
 

@@ -8,6 +8,93 @@ use crate::{
 };
 
 #[tokio::test]
+async fn explicit_queue_admission_does_not_wait_for_the_engine() -> Result<()> {
+    use super::queue::MAX_IDS_PER_GROUP;
+
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await?;
+    let sync = Sync::new(instance.clone()).await?;
+    let (commands, mut receiver) = mpsc::channel(1);
+    let peer = PeerId::new(instance.id());
+    commands
+        .try_send(SyncCommand::SyncWithPeer { peer: peer.clone() })
+        .unwrap();
+    sync.background_tx
+        .set(BackgroundTask::command_stub(commands))
+        .unwrap();
+
+    let tree = ID::from_bytes("tree");
+    let mut entries = (0..=MAX_IDS_PER_GROUP)
+        .map(|i| {
+            Entry::builder(tree.clone())
+                .add_parent(tree.clone())
+                .set_height(1)
+                .set_subtree_data("test", i.to_le_bytes())
+                .build()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let first = entries[0].id();
+    let overflow = entries[MAX_IDS_PER_GROUP].id();
+    entries.push(entries[0].clone());
+    entries.push(
+        Entry::builder(tree.clone())
+            .add_parent(tree.clone())
+            .set_height(1)
+            .set_subtree_data("test", vec![b'x'; 128 * 1024])
+            .build()?,
+    );
+    let mut send = std::pin::pin!(sync.send_entries_to_peer(&peer, entries));
+    std::future::poll_fn(|cx| {
+        let std::task::Poll::Ready(result) = send.as_mut().poll(cx) else {
+            panic!("queue admission waited for the stalled command loop");
+        };
+        std::task::Poll::Ready(result)
+    })
+    .await?;
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(SyncCommand::SyncWithPeer { .. })
+    ));
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(sync.queue.take_discarded(), 2);
+    let admitted = sync.queue.drain();
+    assert_eq!(admitted[&peer].len(), MAX_IDS_PER_GROUP);
+    assert_eq!(admitted[&peer][0], (first, tree));
+    assert!(!admitted[&peer].iter().any(|(id, _)| id == &overflow));
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_queue_admission_rejects_during_shutdown() -> Result<()> {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await?;
+    let sync = Sync::new(instance.clone()).await?;
+    let (commands, mut receiver) = mpsc::channel(1);
+    sync.background_tx
+        .set(BackgroundTask::command_stub(commands))
+        .unwrap();
+    let entry = Entry::root_builder().build()?;
+    let peer = PeerId::new(instance.id());
+    let producer = sync.clone();
+    let join = sync.background_tx.get().unwrap().join.lock().await;
+    let mut shutdown = std::pin::pin!(sync.shutdown());
+    std::future::poll_fn(|cx| {
+        assert!(shutdown.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    let late = producer.send_entries_to_peer(&peer, vec![entry]).await;
+    assert!(matches!(late, Err(crate::Error::Sync(e)) if matches!(*e, SyncError::EngineClosed)));
+    assert!(receiver.try_recv().is_err());
+    assert!(sync.queue.is_empty());
+    drop(join);
+    shutdown.await
+}
+
+#[tokio::test]
 async fn verified_sync_owns_per_peer_checkpoints_independently_of_application_view() -> Result<()> {
     let (instance, mut owner) =
         Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
