@@ -1348,9 +1348,13 @@ mod reverse_send_tests {
         Instance, NewAccount,
         auth::{AuthKey, crypto::create_challenge_response},
         backend::database::InMemory,
+        store::DocStore,
         sync::{
             handler::SyncHandler,
-            protocol::{HandshakeResponse, PROTOCOL_VERSION, RequestContext},
+            protocol::{
+                BootstrapResponse, HandshakeResponse, IncrementalResponse, PROTOCOL_VERSION,
+                RequestContext,
+            },
             transports::{SyncTransport, http::HttpTransport},
         },
     };
@@ -1361,6 +1365,8 @@ mod reverse_send_tests {
         key: PrivateKey,
         reply: Mutex<(u32, bool)>,
         requests: Mutex<Vec<&'static str>>,
+        pull_response: Mutex<Option<SyncResponse>>,
+        sent_entries: Mutex<Vec<ID>>,
     }
 
     #[async_trait::async_trait]
@@ -1384,8 +1390,20 @@ mod reverse_send_tests {
                         available_trees: Vec::new(),
                     })
                 }
+                SyncRequest::SyncTree(_) => {
+                    self.requests.lock().unwrap().push("pull");
+                    self.pull_response
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("unexpected pull")
+                }
                 SyncRequest::SendEntries(entries) => {
                     self.requests.lock().unwrap().push("payload");
+                    self.sent_entries
+                        .lock()
+                        .unwrap()
+                        .extend(entries.iter().map(Entry::id));
                     if self.reply.lock().unwrap().0 == LEGACY_RECEIPT_VERSION {
                         // Model failed ingestion on v3: a single-entry request still got Ack.
                         assert_eq!(entries.len(), 1);
@@ -1414,6 +1432,8 @@ mod reverse_send_tests {
             key: PrivateKey::generate(),
             reply: Mutex::new((LEGACY_RECEIPT_VERSION, true)),
             requests: Mutex::default(),
+            pull_response: Mutex::default(),
+            sent_entries: Mutex::default(),
         });
         let server = HttpTransport::builder().bind("127.0.0.1:0").build_sync()?;
         server.start_server(peer.clone()).await?;
@@ -1481,6 +1501,103 @@ mod reverse_send_tests {
         );
         assert_eq!(take_requests(), ["handshake"]);
         assert!(sync.list_peers().await?.is_empty());
+        server.stop_server().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn foreground_pull_accepts_matching_bootstrap_and_incremental_responses() -> Result<()> {
+        let (source, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("source"),
+        )
+        .await?;
+        let signer = source.signing_key()?;
+        let source_db = Database::create(&source, signer.clone(), Doc::new()).await?;
+        let tree = source_db.root_id();
+
+        // Make the tree public so the reverse send can use HTTP.
+        let tx = source_db.new_transaction().await?;
+        tx.get_settings()?
+            .set_global_auth_key(AuthKey::active(None, Permission::Read))
+            .await?;
+        let shared_tip = tx.commit().await?;
+        let peer = Arc::new(PublicPushPeer {
+            key: PrivateKey::generate(),
+            reply: Mutex::new((PROTOCOL_VERSION, true)),
+            requests: Mutex::default(),
+            pull_response: Mutex::new(Some(SyncResponse::Bootstrap(BootstrapResponse {
+                tree_id: tree.clone(),
+                root_entry: source_db.get_entry(tree).await?,
+                all_entries: vec![source_db.get_entry(&shared_tip).await?],
+                key_approved: false,
+                granted_permission: None,
+            }))),
+            sent_entries: Mutex::default(),
+        });
+        let server = HttpTransport::builder().bind("127.0.0.1:0").build_sync()?;
+        server.start_server(peer.clone()).await?;
+        let address = Address::http(server.get_server_address()?);
+        let expected = peer.key.public_key();
+        let (recipient, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("recipient"),
+        )
+        .await?;
+        let sync = Sync::new(recipient.clone()).await?;
+        sync.register_transport("http", HttpTransport::builder())
+            .await?;
+
+        assert!(Database::open(&recipient, tree).await.is_err());
+        sync.sync_one_tree_with_peer_at(&address, &expected, tree, None, &[], None)
+            .await?;
+        let local_db = Database::open(&recipient, tree)
+            .await?
+            .with_key(signer.clone());
+        assert_eq!(local_db.get_entry(tree).await?.id(), *tree);
+        assert_eq!(
+            local_db.snapshot().await?.tips(),
+            std::slice::from_ref(&shared_tip)
+        );
+        assert_eq!(*peer.requests.lock().unwrap(), ["pull"]);
+
+        // Each replica appends independently from the shared bootstrap tip.
+        let tx = local_db.new_transaction().await?;
+        tx.get_store::<DocStore>("content")
+            .await?
+            .set_string("local", "left")
+            .await?;
+        let local_tip = tx.commit().await?;
+        let tx = source_db.new_transaction().await?;
+        tx.get_store::<DocStore>("content")
+            .await?
+            .set_string("remote", "right")
+            .await?;
+        let remote_tip = tx.commit().await?;
+        assert_eq!(
+            local_db.snapshot().await?.tips(),
+            std::slice::from_ref(&local_tip)
+        );
+        let response = SyncResponse::Incremental(IncrementalResponse {
+            tree_id: tree.clone(),
+            their_tips: vec![remote_tip.clone()],
+            missing_entries: vec![source_db.get_entry(&remote_tip).await?],
+        });
+        *peer.pull_response.lock().unwrap() = Some(response);
+
+        sync.sync_one_tree_with_peer_at(&address, &expected, tree, None, &[], None)
+            .await?;
+        let received = local_db.snapshot().await?;
+        assert_eq!(received.tips().len(), 2);
+        assert!(received.tips().contains(&remote_tip));
+        assert!(received.tips().contains(&local_tip));
+        assert_eq!(
+            *peer.requests.lock().unwrap(),
+            ["pull", "pull", "handshake", "payload"]
+        );
+        let sent = std::mem::take(&mut *peer.sent_entries.lock().unwrap());
+        assert!(sent.contains(&local_tip));
+        assert!(!sent.contains(&remote_tip));
         server.stop_server().await?;
         Ok(())
     }
