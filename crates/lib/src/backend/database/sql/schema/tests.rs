@@ -2742,7 +2742,15 @@ async fn check_blob_range_metadata(disk: bool) {
         instance.get_blob_range(&cid, 40_000..40_123).await.unwrap(),
         Some(bytes[40_000..40_123].to_vec())
     );
-    for range in [40_000..40_000, 100_001..100_002] {
+    let empty_ranges = [
+        40_000..40_000,
+        std::ops::Range {
+            start: 40_000,
+            end: 10,
+        },
+        100_001..100_002,
+    ];
+    for range in empty_ranges.clone() {
         assert_eq!(
             instance.get_blob_range(&cid, range).await.unwrap(),
             Some(Vec::new())
@@ -2781,7 +2789,27 @@ async fn check_blob_range_metadata(disk: bool) {
     assert!(instance.get_blob_range(&cid, 40_000..40_123).await.is_err());
     assert_eq!(access_time().await, 1);
 
-    sqlx::query("UPDATE blobs SET size = 3 WHERE cid = $1")
+    // Keep the expected outboard length so only proof verification catches it.
+    sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+        .bind(vec![
+            0u8;
+            crate::blob::bao::outboard_size(bytes.len() as u64)
+                as usize
+        ])
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for range in empty_ranges {
+        assert!(matches!(instance.get_blob_range(&cid, range).await,
+            Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobStreamInvalid { .. })));
+        assert_eq!(access_time().await, 1);
+    }
+
+    // Give the claimed three-byte blob a correctly sized (empty) outboard
+    // so the read reaches the declared-versus-actual data length check.
+    sqlx::query("UPDATE blobs SET size = 3, outboard = $1 WHERE cid = $2")
+        .bind(Vec::<u8>::new())
         .bind(cid.to_string())
         .execute(&db.pool)
         .await
