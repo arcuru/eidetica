@@ -69,6 +69,10 @@ impl<T: StructuredType> Store for StructuredStore<T> {
         true
     }
 
+    fn default_config() -> crate::crdt::Doc {
+        T::fixed_grammar().unwrap_or_default()
+    }
+
     async fn register(txn: &Transaction, name: String) -> Result<Self> {
         Self::stage_declaration(txn, name, Self::default_config()).await
     }
@@ -181,6 +185,18 @@ impl<T: StructuredType> StructuredStore<T> {
     /// Compose, preview and encode before replacing staging under one lock.
     /// Every failure preserves earlier staged bytes.
     pub async fn apply(&self, delta: T::Data) -> Result<()> {
+        self.apply_inspecting(delta, |_, _, _| Ok(())).await
+    }
+
+    pub(super) async fn apply_inspecting<R>(
+        &self,
+        delta: T::Data,
+        inspect: impl FnOnce(
+            &StructuredState<T>,
+            Option<&StructuredState<T>>,
+            &StructuredState<T>,
+        ) -> Result<R>,
+    ) -> Result<R> {
         async {
             let history = self.transaction.read_structured::<T>(&self.name).await?;
             let writer_grammar = history.writer_grammar?;
@@ -197,6 +213,7 @@ impl<T: StructuredType> StructuredStore<T> {
                         ));
                     }
                     let delta = StructuredState::<T>::new(delta);
+                    let result = inspect(&history.state, staged.as_ref(), &delta)?;
                     let composed = match staged {
                         Some(staged) => staged.merge(&delta)?,
                         None => delta,
@@ -206,7 +223,7 @@ impl<T: StructuredType> StructuredStore<T> {
                     let bytes = composed.encode()?;
                     StructuredState::<T>::decode(&bytes)?;
                     StructuredState::<T>::decode(&history.state.merge(&composed)?.encode()?)?;
-                    Ok(((), Some((bytes, writer_grammar))))
+                    Ok((result, Some((bytes, writer_grammar))))
                 })
         }
         .await

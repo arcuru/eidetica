@@ -527,6 +527,11 @@ impl Transaction {
                     .ok_or_else(|| unresolved(store, "staged bytes are not of this Type"))?,
             ),
         };
+        if let (Some(staged), Some(expected)) = (current, T::fixed_grammar())
+            && staged.grammar != expected
+        {
+            return Err(unresolved(store, "incompatible staged Store grammar"));
+        }
         let value = current
             .map(|staged| StructuredState::decode(&staged.bytes))
             .transpose()?;
