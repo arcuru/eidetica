@@ -537,6 +537,11 @@ impl IrohTransport {
     /// Transport type identifier for Iroh
     pub const TRANSPORT_TYPE: &'static str = "iroh";
 
+    pub(in crate::sync) fn is_raw_endpoint_id(address: &Address) -> bool {
+        address.transport_type == Self::TRANSPORT_TYPE
+            && address.address.parse::<iroh::EndpointId>().is_ok()
+    }
+
     /// Create a new Iroh transport instance with production defaults.
     ///
     /// Uses iroh's `presets::N0` defaults (normally n0's production relays).

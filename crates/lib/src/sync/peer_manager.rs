@@ -9,6 +9,7 @@ use super::{
     error::SyncError,
     peer_types::{Address, ConnectionState, PeerInfo, PeerStatus},
     route::is_http,
+    transports::iroh::IrohTransport,
 };
 use crate::{
     Error, Result, Transaction, auth::crypto::PublicKey, crdt::doc::path, entry::ID,
@@ -681,6 +682,10 @@ impl<'a> PeerManager<'a> {
             .get_peer_info(peer_pubkey)
             .await?
             .ok_or_else(|| SyncError::PeerNotFound(peer_pubkey.to_string()))?;
+        // Inbound Iroh connections record the remote endpoint ID for context,
+        // but the dialer requires an EndpointTicket, even for ID-only lookup.
+        info.addresses
+            .retain(|address| !IrohTransport::is_raw_endpoint_id(address));
         if info.addresses.iter().any(is_http) {
             let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
             let configured = Self::configured_http(&peers, &peer_pubkey.to_string()).await?;
