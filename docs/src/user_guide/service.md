@@ -213,6 +213,16 @@ The shared listener closes afterward, as does the separate HTTP listener.
 A dashboard drain timeout leaves the dashboard closed to new requests and is
 reported as an error instead of flushing alongside active browser writes.
 
+An incomplete final flush makes the daemon exit nonzero, even when the only
+failures are discarded deliveries, such as a peer refusing a protected send.
+The daemon still tears down its listeners and removes its Unix socket. The
+`Flush incomplete` error counts discarded entries and entries scheduled for
+retry. A refusal is not retried, and retries are held in memory, so a restart
+does not replay the final flush. This is a delivery failure, not a rollback of
+local commits. Check the send warnings for the cause, fix access or routing if
+appropriate, and have the recipient [pull the missing history](synchronization_guide.md#ongoing-replication)
+if it is authorized to do so.
+
 Both NixOS and Home Manager expose `services.eidetica.httpSyncBind` (default
 `null`, HTTP client-only); it requires `daemon = true`. To share the dashboard
 port, set it to the same `host:port`, for example:

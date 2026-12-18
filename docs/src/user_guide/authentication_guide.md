@@ -381,7 +381,7 @@ Historical entries created by revoked keys remain valid.
 
 ### Removing a key from a delegated identity
 
-1. Call `Identity::revoke_key` with an authorized identity handle. Once a replica verifies that commit, live application access through that membership stops there: the key cannot discover the database or capture a new Snapshot on that basis alone. Peer sync uses the delegating database's own Verified cut, so the Identity change alone does not revoke sync access.
+1. Call `Identity::revoke_key` with an authorized identity handle. Once a replica verifies that commit, live membership checks no longer accept that grant. This differs from [Snapshot-bound capture](identity_guide.md#when-delegated-read-changes), which checks the target's delegation pointer, and from peer sync, which checks the delegating database's own Verified cut. The Identity change alone does not revoke sync access.
 2. In each database that delegates to the identity, use a signer authorized to update its Settings. In a transaction, read the existing delegation, keep its permission bounds, and use `Identity::as_delegation` with those bounds to build the updated reference. Check that the new identity Snapshot includes the revocation and advances the existing pin, then call `SettingsStore::add_delegated_tree` and commit. Syncing the identity alone does not write this commit for the delegating database.
 3. To confirm the sync cutoff on a replica, check that the Verified target has recorded Identity history containing the revocation. A cut that still records the old grant remains eligible for a bounded pull, even if it contains writes made after the Identity revoked the key. Advancing the frontier does not change those earlier cuts or authorize disclosure beyond them.
 
