@@ -10,12 +10,11 @@ use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    Entry, Result,
+    Result,
     auth::crypto::PublicKey,
     crdt::Doc,
     store::Registered,
     sync::{
-        SyncError,
         handler::SyncHandler,
         peer_types::Address,
         protocol::{SyncRequest, SyncResponse},
@@ -155,7 +154,11 @@ pub trait SyncTransport: Send + Sync {
     /// A Result indicating success or failure of server shutdown.
     async fn stop_server(&self) -> Result<()>;
 
-    /// Send a sync request to a peer and receive a response.
+    /// Send a raw sync request to a peer and receive a raw response.
+    ///
+    /// For entry replication, use [`crate::sync::Sync::send_entries`] or
+    /// [`crate::sync::Sync::send_entries_to_peer`]. This transport primitive
+    /// does not check the protocol handshake, read authority, or push receipt.
     ///
     /// # Arguments
     /// * `address` - The address of the peer to connect to
@@ -175,30 +178,6 @@ pub trait SyncTransport: Send + Sync {
         _expected: &PublicKey,
     ) -> Result<Option<Box<dyn AuthenticatedSyncConnection>>> {
         Ok(None)
-    }
-
-    /// Send entries to a sync peer and ensure they are acknowledged.
-    ///
-    /// This is a convenience method that wraps send_request and validates the response.
-    ///
-    /// # Arguments
-    /// * `address` - The address of the peer to connect to
-    /// * `entries` - The entries to send
-    ///
-    /// # Returns
-    /// A Result indicating whether the entries were successfully acknowledged.
-    async fn send_entries(&self, address: &Address, entries: &[Entry]) -> Result<()> {
-        let request = SyncRequest::SendEntries(entries.to_vec());
-        let response = self.send_request(address, &request).await?;
-        match response {
-            SyncResponse::Ack | SyncResponse::Count(_) => Ok(()),
-            SyncResponse::Error(msg) => Err(SyncError::Network(msg).into()),
-            _ => Err(SyncError::UnexpectedResponse {
-                expected: "Ack or Count",
-                actual: format!("{response:?}"),
-            }
-            .into()),
-        }
     }
 
     /// Check if the server is currently running.
