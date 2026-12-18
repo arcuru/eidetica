@@ -506,6 +506,94 @@ mod tests {
         }
     }
 
+    struct HeldRequest {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        dropped: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl SyncHandler for HeldRequest {
+        async fn handle_request(&self, _: &SyncRequest, _: &RequestContext) -> SyncResponse {
+            struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+            impl Drop for NotifyOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+
+            let _active = NotifyOnDrop(&self.dropped);
+            self.entered.notify_one();
+            self.release.notified().await;
+            SyncResponse::Error("released".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn http_stop_drains_active_request_and_allows_immediate_rebind() {
+        check_http_stop(false).await;
+    }
+
+    #[tokio::test]
+    async fn http_stop_reports_stalled_request_and_joins_it_before_rebind() {
+        check_http_stop(true).await;
+    }
+
+    async fn check_http_stop(stall: bool) {
+        let handler = Arc::new(HeldRequest {
+            entered: Default::default(),
+            release: Default::default(),
+            dropped: Default::default(),
+        });
+        let server = HttpTransport::builder()
+            .bind("127.0.0.1:0")
+            .build_sync()
+            .unwrap();
+        server.start_server(handler.clone()).await.unwrap();
+        let address = Address::http(&server.get_server_address().unwrap());
+        let client_address = address.clone();
+        let request = tokio::spawn(async move {
+            loopback_transport()
+                .send_request(&client_address, &SyncRequest::SendEntries(Vec::new()))
+                .await
+        });
+        timeout(Duration::from_secs(5), handler.entered.notified())
+            .await
+            .unwrap();
+
+        let stop = async {
+            let mut stop = std::pin::pin!(server.stop_server());
+            std::future::poll_fn(|cx| {
+                assert!(stop.as_mut().poll(cx).is_pending(), "request is still active");
+                std::task::Poll::Ready(())
+            })
+            .await;
+            if !stall {
+                handler.release.notify_one();
+            }
+            stop.await
+        };
+        let result = timeout(Duration::from_secs(6), stop).await.unwrap();
+        assert_eq!(result.is_err(), stall, "{result:?}");
+        assert!(!server.is_server_running());
+        let rebound = TcpListener::bind(&address.address).await.unwrap();
+        std::future::poll_fn(|cx| {
+            let mut dropped = std::pin::pin!(handler.dropped.notified());
+            assert!(dropped.as_mut().poll(cx).is_ready(), "handler still alive");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(rebound);
+        let response = timeout(Duration::from_secs(5), request).await.unwrap().unwrap();
+        if stall {
+            assert!(response.is_err());
+        } else {
+            assert_eq!(response.unwrap(), SyncResponse::Error("released".into()));
+        }
+        server.start_server(handler).await.unwrap();
+        server.stop_server().await.unwrap();
+    }
+
     #[tokio::test]
     async fn plaintext_send_warns_and_does_not_follow_a_redirect() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
