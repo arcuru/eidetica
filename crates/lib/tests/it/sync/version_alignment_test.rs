@@ -73,22 +73,27 @@ async fn test_http_v0_endpoint_format() {
         .send()
         .await
         .unwrap();
-    assert!(!instance.has_entry(&id).await, "legacy push reached storage");
+    assert!(
+        !instance.has_entry(&id).await,
+        "legacy push reached storage"
+    );
     assert_eq!(legacy.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
 
-    let request = SyncRequest::SendEntries(vec![entry]);
-    let response = client
-        .post(endpoint)
-        .json(&request)
-        .send()
-        .await
-        .unwrap();
+    let request = SyncRequest::SendEntries(vec![entry.clone()]);
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        serde_json::json!({"SendEntriesV4": [entry]}),
+    );
+    let response = client.post(endpoint).json(&request).send().await.unwrap();
 
     assert!(response.status().is_success());
 
     let json: serde_json::Value = response.json().await.unwrap();
     assert_eq!(json, "Ack");
-    assert!(instance.has_entry(&id).await, "v4 push did not reach storage");
+    assert!(
+        instance.has_entry(&id).await,
+        "v4 push did not reach storage"
+    );
 
     transport.stop_server().await.unwrap();
 }

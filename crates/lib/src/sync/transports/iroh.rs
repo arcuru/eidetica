@@ -1201,6 +1201,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn iroh_rejects_bare_legacy_push_before_dispatch() -> Result<()> {
+        let recipient = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION),
+            delivered: AtomicUsize::new(0),
+        });
+        let receiver = IrohTransport::builder().loopback_for_tests(0).build()?;
+        receiver.start_server(recipient.clone()).await?;
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let connection = client
+            .open_connection(&Address::iroh(receiver.get_server_address()?))
+            .await?;
+        let entry = crate::Entry::root_builder().build()?;
+        let legacy = serde_json::to_vec(&serde_json::json!({"SendEntries": [&entry]})).unwrap();
+        // A malformed request closes the response stream without a receipt.
+        let response = connection
+            .exchange(&legacy, 1024, |e| SyncError::Network(e.to_string()))
+            .await?;
+        assert_eq!(recipient.delivered.load(Ordering::Relaxed), 0);
+        assert!(response.is_empty());
+        assert_eq!(
+            connection
+                .send_request(&SyncRequest::SendEntries(vec![entry]))
+                .await?,
+            SyncResponse::Ack,
+        );
+        assert_eq!(recipient.delivered.load(Ordering::Relaxed), 1);
+        receiver.stop_server().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn protected_iroh_send_requires_a_matching_version_for_queue_and_reverse() -> Result<()> {
         let (sender, _) = Instance::create_backend(
             Box::new(InMemory::new()),
