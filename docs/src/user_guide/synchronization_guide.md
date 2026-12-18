@@ -247,7 +247,7 @@ Later exchanges happen only when they are configured:
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
 | Explicit sync            | A call such as `sync_tree_with_peer_as`, `sync_with_ticket` or `sync_with_peer`                                                   |
 | Sync on commit           | A running background engine, a user preference with `sync_enabled` and `sync_on_commit`, and a peer relationship for the database |
-| Periodic sync            | A running background engine, an `Active` peer with a relationship for the database                                                |
+| Periodic sync            | A running background engine, `sync_enabled` and an `Active` peer with a relationship for the database                             |
 | Background authorization | The remote database authorizes this instance's device key (directly, by delegation or globally)                                   |
 
 A successful outgoing tree sync records a peer relationship. So does a successful incoming
@@ -261,15 +261,21 @@ Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
 - `enable_sync()` starts the engine; it sends nothing until a transport is registered.
 - Committed entries are queued for each related peer and sent in batches about every 5 seconds.
   Queued means not acknowledged; the queue is held in memory.
-- Periodic sync runs every 300 seconds by default, or at the smallest `interval_seconds`
-  among tracked databases (checked once a minute). Each round syncs every `Active` peer's
-  related databases in both directions.
+- Each database has a target interval (default 300 seconds, clamped to 5–3,600 seconds
+  before ±25% jitter). When a database is due, the receiver pulls from that `Active` peer
+  and can include other eligible databases shared with it. Unrelated peers do not wake.
+  Startup spread, concurrency limits and peer backoff mean this is not a delivery deadline.
+  A database disabled by all local users never triggers or joins an automatic round.
 - Failed sends enter an in-memory retry queue checked every 30 seconds, with exponential backoff
   from 2 to 64 seconds. A batch is dropped after 10 attempts. After a restart, periodic DAG
   comparison, not the queue, recovers unsent entries.
 - There is no connection health check or automatic reconnection beyond these rounds.
 
 These timers schedule attempts; they do not guarantee delivery, ordering or latency.
+
+A registered delegated dependency can use its tracked parents' sync settings
+without separate tracking. Settings tracked directly on the dependency take
+precedence. Registering a peer relationship alone does not supply sync settings.
 
 ### Sync Settings
 
@@ -312,8 +318,8 @@ Preferences describe intent; they do not register a peer or authorize a key.
 ### Declarative peer registration
 
 `register_sync_peer` records a peer, its address hints and a relationship for one database,
-then returns a `SyncHandle`. It performs no network exchange; the background engine syncs on its
-next periodic round, signing with the device key. The `auth` field is not stored.
+then returns a `SyncHandle`. It neither fetches data nor enables replication.
+Background pulls sign with the device key. The `auth` field is not stored.
 
 ```rust
 # extern crate eidetica;
@@ -354,6 +360,24 @@ assert!(status.last_sync.is_none());
 
 `has_local_data` is not convergence. `SyncHandle::wait_for_initial_sync` polls until any local
 data exists and has no timeout; wrap it in one if the peer may be unreachable.
+
+### Cold enrollment
+
+For a private database, use the two-peer `join` walkthrough above with `SyncSettings::enabled()`.
+For a public-read database, register a reachable peer on a configured transport as above,
+then use the returned handle to fetch the database before tracking it:
+
+```rust
+# use eidetica::{AccountSession, Result, account::SyncSettings, sync::{Sync, SyncHandle}};
+# async fn enroll(sync: &Sync, user: &mut AccountSession, handle: &SyncHandle) -> Result<()> {
+sync.sync_tree_with_peer(handle.peer_pubkey(), handle.tree_id()).await?;
+let key = user.get_default_key()?;
+user.track_database(handle.tree_id().clone(), &key, SyncSettings::enabled()).await?;
+# Ok(())
+# }
+```
+
+The peer must allow the device key to read the database for subsequent background pulls.
 
 ## Connection Architecture
 

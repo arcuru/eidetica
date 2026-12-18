@@ -69,7 +69,7 @@ The sync system builds on Merkle DAG and CRDT principles:
 
 ### 2. BackgroundSync Engine with Command Pattern
 
-**Decision:** Single background thread with command-channel communication
+**Decision:** One background engine with a command channel and bounded peer-round tasks
 
 **Rationale:**
 
@@ -94,7 +94,6 @@ The sync system uses a thin frontend that sends commands to a background thread:
 - ✅ Clear ownership model (transport in background, data in sync database)
 - ✅ Works in both async and sync contexts
 - ✅ Graceful startup/shutdown handling
-- ❌ All sync operations serialized through single thread
 
 ### 3. Internal Write Hook and Verified Checkpoints
 
@@ -111,14 +110,52 @@ frontier delta; concurrent hooks serialize checkpoint selection and advancement.
 A checkpoint advances only after the IDs have been queued, not when an
 application callback runs and not as an acknowledgment from the peer.
 
-The queue and these checkpoints are volatile. Periodic sync and explicit pulls
-compare Verified frontiers to recover missed queueing or process restarts.
+The queue and these checkpoints are volatile. Automatic reconciliation and
+explicit pulls compare Verified frontiers to recover lost updates or restart
+gaps. In v0 the automatic transfer is a pull: the receiver must run its own
+round against a reachable source to recover a lost final broadcast.
 Bootstrap and incremental responses serve only locally Verified entries.
 Explicit sends and retries recheck the complete payload batch before transport
 submission; an unheld, Unverified or Failed entry refuses the batch.
 
 Incoming entries remain Unverified until the receiver validates them locally.
 Peer authentication and a successful transfer never confer local trust.
+
+#### Automatic reconciliation
+
+The engine keeps one monotonic due-time per registered peer/database pair and
+waits on the earliest eligible peer deadline. A round selects a route once,
+then attempts each eligible database shared with that peer using the existing
+v0 per-database request. A success or database-specific error advances that
+pair to its normal interval, but only success updates the last-success time.
+A refused or failed tree cannot join another database's round before its next
+due-time. A transport failure leaves interrupted or unattempted pairs due and
+backs off the peer.
+Automatic rounds include only databases whose combined local settings enable
+sync. Opted-out databases neither schedule a round nor join another database's
+round. Eligibility is checked again at admission against current local state.
+Malformed settings are reported and exclude the database whose effective policy
+cannot be resolved; unrelated databases still run. A failed snapshot read retains
+the previous schedule and cannot authorize a dial.
+The registration matrix selects candidates; it does not confer authority.
+Live read checks still run when the peer serves each request.
+
+A registered delegated dependency without direct policy inherits the merged
+settings of its tracked ancestors. Direct policy takes precedence; malformed
+direct policy never falls back to inheritance. Registration without direct or
+inherited policy is not enough to schedule a poll.
+
+The target interval is per database, defaults to 300 seconds and is clamped to
+5–3,600 seconds before ±25% jitter. Startup spreads the first due-times across
+60 seconds. The schedule is not persisted. There is no catch-up burst for
+missed ticks and no new reconnect trigger.
+
+Only one automatic round per peer can run at a time, with at least one second
+between completion and the next start. The engine serves oldest eligible work
+first, with 16 concurrent rounds and a burst of up to 32 starts refilling at one
+per second. Route failure or a transport failure that ends the tree walk backs
+off that peer exponentially, capped at 3,600 seconds before jitter. An
+unreachable peer is not evicted. These limits do not change manual sync.
 
 ### 4. Connection Architecture: Outbound vs Inbound Separation
 
@@ -301,10 +338,11 @@ An authorized pull is not permission to send future writes to the requester.
 
 ### 7. Declarative Sync API
 
-**Decision:** Provide `register_sync_peer()` for declaring sync intent with `SyncHandle` for status tracking
+**Decision:** Provide `register_sync_peer()` for recording a route and database relationship, with `SyncHandle` for status tracking.
 
-`register_sync_peer()` records the peer, its address hints and a relationship in one local write; it performs no network exchange.
-Transfer happens on the background engine's next periodic round, signed with the device key; `SyncPeerInfo::auth` is not stored.
+`register_sync_peer()` records the peer, its address hints and a relationship in one local write; it performs no network exchange and does not enable replication.
+For [cold enrollment](../user_guide/synchronization_guide.md#cold-enrollment), pull in the foreground before tracking with sync enabled.
+Background pulls use the device key; `SyncPeerInfo::auth` is not stored.
 `SyncHandle::status()` (and `Sync::get_sync_status`) reports whether this instance holds any local entries for the database and when the last successful round with the peer finished.
 Neither is convergence: `has_local_data` is true for a locally created database, and `wait_for_initial_sync()` only polls until it is true.
 Status is polled; there are no async events.
@@ -444,7 +482,7 @@ committed entries reach the engine through the shared `SyncQueue`.
 **Timers** (in `sync/background/mod.rs`):
 
 - Commit queue drained about every 5 seconds, batching entries per peer
-- Periodic round every 300 seconds, or the smallest tracked `interval_seconds`, rechecked each minute
+- Periodic pulls follow the [automatic reconciliation schedule](#automatic-reconciliation)
 - Retry queue checked every 30 seconds
 - The connection health check is a placeholder; there is no automatic reconnection
 
@@ -468,7 +506,7 @@ committed entries reach the engine through the shared `SyncQueue`.
 - Authentication failures
 - Protocol incompatibilities
 
-**Recovery:** a failed periodic round is logged and retried on the next round.
+**Recovery:** periodic pulls back off on transport failure. A database-specific refusal waits for that database's next normal interval.
 Queue and retry state are not persisted and expose no metrics API.
 
 ### Transport Layer Design
