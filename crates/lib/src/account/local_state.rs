@@ -577,6 +577,8 @@ pub(crate) async fn update(
         // The locator is stable; a signer path prepared at login is not.
         // A more recent Account proof in another edit may advance the floor.
         let database = local_db::open_bound(instance, signer, bound.root_id()).await?;
+        #[cfg(all(test, unix, feature = "service"))]
+        tests::pause_edit(tests::EditPoint::FirstObservation).await;
         let snapshot = database.local_account_snapshot().await?;
         let public = local_db::WorkingSet::read_at(&database, &snapshot).await?;
         let mut state = compose(private.clone(), public.clone());
@@ -603,6 +605,8 @@ pub(crate) async fn update(
             continue;
         }
         if public_changed {
+            #[cfg(all(test, unix, feature = "service"))]
+            tests::pause_edit(tests::EditPoint::BeforePublicWrite).await;
             match next_public
                 .write_changes(&database, &snapshot, &public)
                 .await
@@ -677,6 +681,252 @@ mod tests {
         store::DocStore,
     };
     use std::os::unix::fs::PermissionsExt;
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(super) enum EditPoint {
+        FirstObservation,
+        BeforePublicWrite,
+    }
+
+    tokio::task_local! {
+        static EDIT_RACE: (std::cell::Cell<Option<EditPoint>>, Arc<Notify>, Arc<Notify>);
+    }
+
+    pub(super) async fn pause_edit(point: EditPoint) {
+        if EDIT_RACE
+            .try_with(|(pause, _, _)| pause.get() == Some(point) && pause.take().is_some())
+            .unwrap_or(false)
+        {
+            EDIT_RACE.with(|(_, entered, _)| entered.notify_one());
+            EDIT_RACE
+                .with(|(_, _, resume)| resume.clone())
+                .notified()
+                .await;
+        }
+    }
+
+    async fn race<T>(
+        point: EditPoint,
+        edit: impl std::future::Future<Output = Result<T>>,
+        competing_edit: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<T> {
+        let (result, competing_result) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let entered = Arc::new(Notify::new());
+                let resume = Arc::new(Notify::new());
+                tokio::join!(
+                    EDIT_RACE.scope(
+                        (
+                            std::cell::Cell::new(Some(point)),
+                            entered.clone(),
+                            resume.clone()
+                        ),
+                        edit
+                    ),
+                    async {
+                        entered.notified().await;
+                        let result = competing_edit.await;
+                        resume.notify_one();
+                        result
+                    }
+                )
+            })
+            .await
+            .expect("competing edit did not reach and release the pause");
+        competing_result?;
+        result
+    }
+
+    async fn managed_aliases()
+    -> Result<(Instance, AccountSigner, [crate::auth::crypto::PublicKey; 2])> {
+        use crate::backend::BackendImpl;
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, _) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let owner = instance.login_account("owner", "").await?;
+        let owner_key = owner.get_default_key()?;
+        let signer = owner.acting_as(&owner_key, None)?;
+        let mut keys = Vec::new();
+        for name in ["left", "right"] {
+            let (secret, key) = generate_keypair();
+            let tx = owner.account().database().new_transaction().await?;
+            tx.get_settings()?
+                .set_auth_key(&key, AuthKey::active(None, Permission::Write(5)))
+                .await?;
+            tx.commit().await?;
+            owner
+                .admin()
+                .await?
+                .register_account_login(
+                    owner.account().id(),
+                    secret,
+                    NewAccount::passwordless(name),
+                )
+                .await?;
+            keys.push(key);
+        }
+        Ok((instance, signer, keys.try_into().unwrap()))
+    }
+
+    async fn with_clients<T>(
+        server: &Instance,
+        connected: bool,
+        run: impl AsyncFnOnce(Instance, Instance) -> Result<T>,
+    ) -> Result<T> {
+        if !connected {
+            return run(server.clone(), server.clone()).await;
+        }
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join("edit-race.sock");
+        let service = ServiceServer::bind(server.clone(), &path).await?;
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(service.run(rx));
+        let endpoint = format!("unix://{}", path.display());
+        let result = async {
+            let left = Instance::connect(&endpoint).await?;
+            let right = Instance::connect(&endpoint).await?;
+            run(left, right).await
+        }
+        .await;
+        drop(shutdown);
+        task.await.unwrap()?;
+        result
+    }
+
+    #[tokio::test]
+    async fn managed_edit_race_first_logins_connected() -> Result<()> {
+        let (server, signer, [left_key, right_key]) = managed_aliases().await?;
+        with_clients(&server, true, async |left, right| {
+            let left_user = race(
+                EditPoint::BeforePublicWrite,
+                Box::pin(left.login_account("left", "")),
+                async {
+                    let right_user = Box::pin(right.login_account("right", "")).await?;
+                    assert_eq!(right_user.list_keys()?, [right_key.clone()]);
+                    Ok(())
+                },
+            )
+            .await?;
+            assert_eq!(left_user.list_keys()?, [left_key.clone()]);
+            let working = local_db::open_existing(&server, &signer).await?.unwrap();
+            let rows = local_db::WorkingSet::read(&working).await?;
+            for key in [left_key, right_key] {
+                assert_eq!(
+                    rows.keys[&key.to_string()].display_name.as_deref(),
+                    Some("Root Key")
+                );
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn racing_imports_keep_winner_metadata(connected: bool) -> Result<()> {
+        use crate::auth::SigKey;
+        let (server, signer, [left_key, right_key]) = managed_aliases().await?;
+        with_clients(&server, connected, async |left, right| {
+            let mut left_user = Box::pin(left.login_account("left", "")).await?;
+            let mut right_user = Box::pin(right.login_account("right", "")).await?;
+            let (secret, key) = generate_keypair();
+            let target = ID::from_bytes("imported-key-mapping");
+            let sigkey = SigKey::from_name("winner");
+            let imported = race(
+                EditPoint::BeforePublicWrite,
+                left_user.import_private_key(secret.clone(), Some("loser")),
+                async {
+                    right_user
+                        .import_private_key(secret, Some("winner"))
+                        .await?;
+                    right_user.map_key(&key, &target, sigkey.clone()).await
+                },
+            )
+            .await?;
+            assert_eq!(imported, key);
+            let working = local_db::open_existing(&server, &signer).await?.unwrap();
+            let rows = local_db::WorkingSet::read(&working).await?;
+            assert_eq!(
+                rows.keys[&key.to_string()].display_name.as_deref(),
+                Some("winner")
+            );
+            assert_eq!(
+                rows.mappings[&local_db::mapping_row_key(&target, &key)].sigkey,
+                Some(sigkey)
+            );
+            assert!(left_user.list_keys()?.contains(&key));
+            assert!(right_user.list_keys()?.contains(&key));
+            drop((left_user, right_user));
+            for (client, login, login_key) in
+                [(left, "left", left_key), (right, "right", right_key)]
+            {
+                let keys = Box::pin(client.login_account(login, ""))
+                    .await?
+                    .list_keys()?;
+                assert_eq!(keys.len(), 2);
+                assert!(keys.contains(&login_key) && keys.contains(&key));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn managed_edit_race_imports_embedded() -> Result<()> {
+        Box::pin(racing_imports_keep_winner_metadata(false)).await
+    }
+
+    #[tokio::test]
+    async fn managed_edit_race_imports_connected() -> Result<()> {
+        Box::pin(racing_imports_keep_winner_metadata(true)).await
+    }
+
+    #[tokio::test]
+    async fn managed_edit_race_advanced_proof_floor() -> Result<()> {
+        use crate::auth::SigKey;
+        let (instance, signer, [left_key, right_key]) = managed_aliases().await?;
+        let mut left = Box::pin(instance.login_account("left", "")).await?;
+        let mut right = Box::pin(instance.login_account("right", "")).await?;
+        let owner = Box::pin(instance.login_account("owner", "")).await?;
+        let mut floor = None;
+        let mut parent = None;
+        let left_target = ID::from_bytes("left-target");
+        let right_target = ID::from_bytes("right-target");
+        let working = local_db::open_existing(&instance, &signer).await?.unwrap();
+        race(
+            EditPoint::FirstObservation,
+            left.map_key(&left_key, &left_target, SigKey::from_pubkey(&left_key)),
+            async {
+                owner.set_reference("races", "floor", &right_target).await?;
+                floor = Some(owner.account().database().snapshot().await?);
+                right
+                    .map_key(&right_key, &right_target, SigKey::from_pubkey(&right_key))
+                    .await?;
+                parent = Some(working.snapshot().await?);
+                Ok(())
+            },
+        )
+        .await?;
+        let snapshot = working.snapshot().await?;
+        let [tip] = snapshot.tips() else {
+            panic!("expected one final tip")
+        };
+        let entry = working.get_entry(tip).await?;
+        assert_eq!(entry.parents()?, parent.unwrap().tips());
+        assert!(matches!(&entry.auth().key, SigKey::Delegation { path, .. }
+            if path[0].tips.as_slice() == floor.unwrap().tips()));
+        let rows = local_db::WorkingSet::read(&working).await?;
+        assert!(
+            rows.mappings
+                .contains_key(&local_db::mapping_row_key(&left_target, &left_key))
+        );
+        assert!(
+            rows.mappings
+                .contains_key(&local_db::mapping_row_key(&right_target, &right_key))
+        );
+        Ok(())
+    }
 
     async fn two_installations(connected: bool, managed: bool) -> Result<()> {
         use crate::backend::BackendImpl;
