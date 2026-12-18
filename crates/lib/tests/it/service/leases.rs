@@ -83,6 +83,50 @@ impl RawClient {
             .unwrap()
     }
 
+    async fn watch_runtime(&mut self, root: &ID, id: Uuid) -> eidetica::lease::LeaseStatus {
+        self.send(
+            root,
+            self.identity.clone(),
+            DatabaseOp::WatchLease {
+                name: "runtime".into(),
+                watch_id: id,
+            },
+        )
+        .await;
+        // The response and notification lanes are independently scheduled.
+        let (first, second) = timeout(Duration::from_secs(3), async {
+            let first = read_frame(&mut self.reader).await.unwrap().unwrap();
+            let second = read_frame(&mut self.reader).await.unwrap().unwrap();
+            (first, second)
+        })
+        .await
+        .unwrap();
+        match (first, second) {
+            (ServerFrame::Notification(notice), ServerFrame::Response(response))
+            | (ServerFrame::Response(response), ServerFrame::Notification(notice)) => {
+                match (notice, *response) {
+                    (
+                        Notification::LeaseChanged {
+                            root_id,
+                            name,
+                            watch_id,
+                            status,
+                        },
+                        ServiceResponse::LeaseStatus(initial),
+                    ) if &root_id == root
+                        && name == "runtime"
+                        && watch_id == id
+                        && status == initial =>
+                    {
+                        status
+                    }
+                    frames => panic!("initial lease watch frames do not match: {frames:?}"),
+                }
+            }
+            frames => panic!("expected initial notification and response, got {frames:?}"),
+        }
+    }
+
     async fn acquire(&mut self, root: &ID) -> Uuid {
         match self
             .op(
@@ -275,33 +319,9 @@ async fn test_lease_watch_initial_status_and_unwatch() {
     let mut watcher = RawClient::login(&path, &server, "admin").await;
     let mut owner = RawClient::login(&path, &server, "admin").await;
     let id = Uuid::new_v4();
-    watcher
-        .send(
-            db.root_id(),
-            watcher.identity.clone(),
-            DatabaseOp::WatchLease {
-                name: "runtime".into(),
-                watch_id: id,
-            },
-        )
-        .await;
-    // The response and notification lanes are independently scheduled.
-    let first = read_frame(&mut watcher.reader).await.unwrap().unwrap();
-    let second = read_frame(&mut watcher.reader).await.unwrap().unwrap();
-    let (notice, response) = match (first, second) {
-        (ServerFrame::Notification(notice), ServerFrame::Response(response))
-        | (ServerFrame::Response(response), ServerFrame::Notification(notice)) => {
-            (notice, response)
-        }
-        frames => panic!("expected initial notification and response, got {frames:?}"),
-    };
-    assert!(matches!(
-        notice,
-        Notification::LeaseChanged { root_id, name, watch_id, status }
-            if &root_id == db.root_id() && name == "runtime" && watch_id == id
-                && status.holder.is_none() && status.generation == 0
-                && matches!(*response, ServiceResponse::LeaseStatus(initial) if initial == status)
-    ));
+    let initial = watcher.watch_runtime(db.root_id(), id).await;
+    assert_eq!(initial.holder, None);
+    assert_eq!(initial.generation, 0);
     owner.acquire(db.root_id()).await;
     let frame: ServerFrame = read_frame(&mut watcher.reader).await.unwrap().unwrap();
     assert!(
@@ -608,7 +628,11 @@ async fn test_lease_release_and_unwatch_after_permission_revocation() {
             .await
             .unwrap(),
     );
-    let watcher = writer_db.local_lease("runtime").watch().await.unwrap();
+    let mut watcher = RawClient::login(&path, &server, "writer").await;
+    let watch_id = Uuid::new_v4();
+    let initial = watcher.watch_runtime(db.root_id(), watch_id).await;
+    assert!(initial.holder.is_some());
+    assert!(initial.generation > 0);
     let tx = db.new_transaction().await.unwrap();
     tx.get_settings()
         .unwrap()
@@ -618,12 +642,24 @@ async fn test_lease_release_and_unwatch_after_permission_revocation() {
     tx.commit().await.unwrap();
     assert!(writer_db.local_lease("runtime").status().await.is_err());
     assert!(!guard.is_lost()); // permission changes do not revoke advisory work
-    drop(watcher);
+    assert!(matches!(
+        watcher
+            .op(
+                db.root_id(),
+                DatabaseOp::UnwatchLease {
+                    name: "runtime".into(),
+                    watch_id,
+                },
+            )
+            .await,
+        ServiceResponse::Ok
+    ));
     guard.release().await.unwrap();
-    assert_eq!(
-        db.local_lease("runtime").status().await.unwrap().holder,
-        None
-    );
+    let status = db.local_lease("runtime").status().await.unwrap();
+    assert_eq!(status.holder, None);
+    // The watching socket is still connected. Only removal of its watch
+    // allows the now-idle key to be pruned and its generation to reset.
+    assert_eq!(status.generation, 0);
 }
 
 #[tokio::test]

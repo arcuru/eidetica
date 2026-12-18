@@ -5,7 +5,7 @@
 //! root. Leases do not fence database writes or external effects. There is no
 //! persistence, TTL, renewal, fairness or automatic reacquisition after loss.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -413,7 +413,7 @@ struct State {
     generation: u64,
     grant: Option<Grant>,
     // Internal nonblocking sends only, never a user callback or an await.
-    watchers: HashMap<(LeaseOwner, Uuid), WatchSender>,
+    watchers: HashMap<LeaseOwner, HashMap<Uuid, WatchSender>>,
 }
 
 impl State {
@@ -431,7 +431,7 @@ impl State {
     fn changed(&mut self) {
         self.generation += 1;
         let status = self.status();
-        for send in self.watchers.values() {
+        for send in self.watchers.values().flat_map(HashMap::values) {
             send(status.clone());
         }
     }
@@ -444,23 +444,59 @@ impl State {
     }
 }
 
+#[derive(Default)]
+struct RegistryState {
+    leases: HashMap<LeaseKey, State>,
+    // Index each key once per owner, regardless of the number of watch IDs.
+    keys_by_owner: HashMap<LeaseOwner, HashSet<LeaseKey>>,
+}
+
+impl RegistryState {
+    fn track(&mut self, owner: LeaseOwner, key: &LeaseKey) {
+        self.keys_by_owner
+            .entry(owner)
+            .or_default()
+            .insert(key.clone());
+    }
+
+    fn prune(&mut self, owner: LeaseOwner, key: &LeaseKey) {
+        let state = &self.leases[key];
+        if !state.watchers.contains_key(&owner)
+            && !state
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.owner == owner)
+            && let Some(keys) = self.keys_by_owner.get_mut(&owner)
+        {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.keys_by_owner.remove(&owner);
+            }
+        }
+        if state.is_empty() {
+            self.leases.remove(key);
+        }
+    }
+}
+
 /// One registry per shared Instance. All transitions and watch registration are
 /// synchronous under this lock; no CRDT data or per-tree write locks participate.
 #[derive(Default)]
 pub(crate) struct LeaseRegistry {
-    states: Mutex<HashMap<LeaseKey, State>>,
+    states: Mutex<RegistryState>,
     // Only the Instance owns this sender. Closing it wakes SDK waiters even
     // when a surviving Database keeps their transport alive.
     lifetime: watch::Sender<()>,
 }
 
 impl LeaseRegistry {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<LeaseKey, State>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RegistryState> {
         self.states.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn status(&self, key: &LeaseKey) -> LeaseStatus {
         self.lock()
+            .leases
             .get(key)
             .map(State::status)
             .unwrap_or(LeaseStatus {
@@ -475,7 +511,7 @@ impl LeaseRegistry {
         owner: LeaseOwner,
     ) -> (LeaseAcquireResponse, Option<watch::Receiver<bool>>) {
         let mut registry = self.lock();
-        let state = registry.entry(key.clone()).or_default();
+        let state = registry.leases.entry(key.clone()).or_default();
         if let Some(grant) = &state.grant {
             return (
                 if grant.owner == owner {
@@ -490,12 +526,13 @@ impl LeaseRegistry {
         let (loss, rx) = watch::channel(false);
         state.grant = Some(Grant { id, owner, loss });
         state.changed();
+        registry.track(owner, key);
         (LeaseAcquireResponse::Granted { grant_id: id }, Some(rx))
     }
 
     pub(crate) fn release(&self, key: &LeaseKey, owner: LeaseOwner, id: Uuid) -> bool {
         let mut registry = self.lock();
-        let Some(state) = registry.get_mut(key) else {
+        let Some(state) = registry.leases.get_mut(key) else {
             return false;
         };
         if !state
@@ -506,9 +543,7 @@ impl LeaseRegistry {
             return false;
         }
         state.release();
-        if state.is_empty() {
-            registry.remove(key);
-        }
+        registry.prune(owner, key);
         true
     }
 
@@ -520,36 +555,53 @@ impl LeaseRegistry {
         send: WatchSender,
     ) -> LeaseStatus {
         let mut registry = self.lock();
-        let state = registry.entry(key.clone()).or_default();
-        let send = state.watchers.entry((owner, id)).or_insert(send).clone();
+        let state = registry.leases.entry(key.clone()).or_default();
         let status = state.status();
+        let send = state
+            .watchers
+            .entry(owner)
+            .or_default()
+            .entry(id)
+            .or_insert(send);
         send(status.clone());
+        registry.track(owner, key);
         status
     }
 
     pub(crate) fn unwatch(&self, key: &LeaseKey, owner: LeaseOwner, id: Uuid) -> bool {
         let mut registry = self.lock();
-        let Some(state) = registry.get_mut(key) else {
+        let Some(state) = registry.leases.get_mut(key) else {
             return false;
         };
-        let removed = state.watchers.remove(&(owner, id)).is_some();
-        if state.is_empty() {
-            registry.remove(key);
+        let Some(watches) = state.watchers.get_mut(&owner) else {
+            return false;
+        };
+        if watches.remove(&id).is_none() {
+            return false;
         }
-        removed
+        if watches.is_empty() {
+            state.watchers.remove(&owner);
+        }
+        registry.prune(owner, key);
+        true
     }
 
     #[cfg(all(unix, feature = "service"))]
     pub(crate) fn disconnect(&self, owner: LeaseOwner) {
-        self.lock().retain(|_, state| {
-            state
-                .watchers
-                .retain(|(watch_owner, _), _| *watch_owner != owner);
+        let mut registry = self.lock();
+        let Some(keys) = registry.keys_by_owner.remove(&owner) else {
+            return;
+        };
+        for key in keys {
+            let state = registry.leases.get_mut(&key).expect("indexed lease key");
+            state.watchers.remove(&owner);
             if state.grant.as_ref().is_some_and(|g| g.owner == owner) {
                 state.release();
             }
-            !state.is_empty()
-        });
+            if state.is_empty() {
+                registry.leases.remove(&key);
+            }
+        }
     }
 }
 
@@ -590,13 +642,36 @@ mod tests {
         assert_eq!(rx.borrow().as_ref().unwrap().holder, Some(owner));
         #[cfg(all(unix, feature = "service"))]
         {
+            let other_key = LeaseKey {
+                name: "other".into(),
+                ..key.clone()
+            };
+            let (LeaseAcquireResponse::Granted { grant_id }, _) =
+                registry.acquire(&other_key, standby)
+            else {
+                panic!("missing unrelated grant");
+            };
+            let extra_watch = Uuid::new_v4();
+            registry.watch(&key, owner, extra_watch, Arc::new(|_| {}));
+            let surviving_watch = Uuid::new_v4();
+            registry.watch(&key, owner, surviving_watch, Arc::new(|_| {}));
+            assert!(registry.unwatch(&key, owner, extra_watch));
             registry.disconnect(owner);
             let mut loss = loss.unwrap();
             loss.changed().await.unwrap();
             assert!(*loss.borrow());
             assert_eq!(registry.status(&key).holder, None);
+            assert!(!registry.unwatch(&key, owner, surviving_watch));
+            assert!(!registry.lock().keys_by_owner.contains_key(&owner));
+            rx.changed().await.unwrap();
+            assert_eq!(rx.borrow_and_update().as_ref().unwrap().holder, None);
+            assert_eq!(registry.status(&other_key).holder, Some(standby));
+            assert!(registry.release(&other_key, standby, grant_id));
+            assert!(!registry.lock().keys_by_owner[&standby].contains(&other_key));
             registry.disconnect(standby);
-            assert!(registry.lock().is_empty());
+            let state = registry.lock();
+            assert!(state.leases.is_empty());
+            assert!(state.keys_by_owner.is_empty());
             assert!(rx.has_changed().is_err());
         }
         #[cfg(not(all(unix, feature = "service")))]
@@ -618,11 +693,14 @@ mod tests {
         let lease = db.local_lease("runtime");
         let watcher = lease.watch().await.unwrap();
         assert_eq!(
-            instance.lease_registry().lock()[&lease.key].watchers.len(),
+            instance.lease_registry().lock().leases[&lease.key].watchers[&LeaseOwner::Embedded]
+                .len(),
             1
         );
         drop(watcher);
-        assert!(instance.lease_registry().lock().is_empty());
+        let state = instance.lease_registry().lock();
+        assert!(state.leases.is_empty());
+        assert!(state.keys_by_owner.is_empty());
     }
 
     #[test]
@@ -637,6 +715,8 @@ mod tests {
             panic!("missing grant");
         };
         assert!(registry.release(&key, owner, grant_id));
-        assert!(registry.lock().is_empty());
+        let state = registry.lock();
+        assert!(state.leases.is_empty());
+        assert!(state.keys_by_owner.is_empty());
     }
 }
