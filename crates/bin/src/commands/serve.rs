@@ -4,7 +4,13 @@
 mod account_tests;
 pub(crate) mod accounts;
 
-use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::{Future, IntoFuture},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Form, Router,
@@ -102,9 +108,6 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let iroh_address = sync.get_server_address_for("iroh").await?;
     tracing::info!("Iroh server started: {}", iroh_address);
 
-    let app = web_router(instance.clone())
-        .merge(HttpTransport::create_router(http_sync_handler(&instance)));
-
     // Bind server
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -142,34 +145,56 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // Start server with graceful shutdown
+    serve_until(
+        &instance,
+        listener,
+        web_router(instance.clone()),
+        &data_dir,
+        shutdown_signal(),
+        Duration::from_secs(10),
+    )
+    .await?;
+
+    println!("Server shut down");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let mut sigterm = signal(SignalKind::terminate()).expect("failed to set up SIGTERM handler");
+    let mut sigint = signal(SignalKind::interrupt()).expect("failed to set up SIGINT handler");
+    tokio::select! {
+        _ = sigterm.recv() => tracing::info!("Received SIGTERM, initiating graceful shutdown..."),
+        _ = sigint.recv() => tracing::info!("Received SIGINT, initiating graceful shutdown..."),
+    }
+}
+
+async fn serve_until(
+    instance: &Instance,
+    listener: tokio::net::TcpListener,
+    browser: Router,
+    data_dir: &Path,
+    stop: impl Future<Output = ()> + Send + 'static,
+    flush_timeout: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let app = browser.merge(HttpTransport::create_router(http_sync_handler(instance)));
     let serving_instance = instance.clone();
+    let data_dir = data_dir.to_path_buf();
     let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
+        stop.await;
         let instance = serving_instance;
-        let mut sigterm =
-            signal(SignalKind::terminate()).expect("failed to set up SIGTERM handler");
-        let mut sigint =
-            signal(SignalKind::interrupt()).expect("failed to set up SIGINT handler");
-
-        tokio::select! {
-            _ = sigterm.recv() => tracing::info!("Received SIGTERM, initiating graceful shutdown..."),
-            _ = sigint.recv() => tracing::info!("Received SIGINT, initiating graceful shutdown..."),
-        }
-
-        // Flush pending sync operations with timeout
-        let flush_timeout = Duration::from_secs(10);
         if let Err(e) = tokio::time::timeout(flush_timeout, instance.flush_sync()).await {
             tracing::warn!("Sync flush timed out: {e}");
         }
 
         // Save database on shutdown (only needed for InMemory backend)
         let engine = instance.backend().local_engine();
-        if let Some(in_memory_backend) =
-            engine.as_ref().and_then(|e| e.as_any().downcast_ref::<InMemory>())
+        if let Some(in_memory_backend) = engine
+            .as_ref()
+            .and_then(|e| e.as_any().downcast_ref::<InMemory>())
         {
             let json_path = data_dir.join("eidetica.json");
             match in_memory_backend.save_to_file(&json_path) {
@@ -186,10 +211,8 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     });
     tokio::select! {
         result = server.into_future() => result?,
-        never = crate::backend::sqlite_maintenance(&instance) => match never {},
+        never = crate::backend::sqlite_maintenance(instance) => match never {},
     }
-
-    println!("Server shut down");
     Ok(())
 }
 
@@ -976,3 +999,6 @@ mod dashboard_tests;
 
 #[cfg(test)]
 mod test_helpers;
+
+#[cfg(test)]
+mod shutdown_tests;
