@@ -1072,7 +1072,13 @@ async fn dispatch_inner(
             let root = match candidate {
                 None => crate::account::local_db::local_bound_root(instance, &account).await?,
                 Some(candidate) => Some(
-                    crate::account::local_db::local_publish(instance, &account, &candidate).await?,
+                    crate::account::local_db::local_publish(
+                        instance,
+                        &account,
+                        &candidate,
+                        Some(&proved_key),
+                    )
+                    .await?,
                 ),
             };
             Ok(ServiceResponse::LocalAccountDatabase(

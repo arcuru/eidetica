@@ -782,35 +782,18 @@ impl AccountSession {
     }
 
     async fn open_with_key(&self, root_id: &ID, key: DatabaseKey) -> Result<Database> {
-        // Create Database with account-provided key using resolved SigKey identity.
-        //
-        // On a connected (remote) instance, the read path must travel as the
-        // account's per-DB identity so the daemon's per-tree gate sees a key the
-        // tree actually authorises. `Database::open` would clone the
-        // instance's session backend, which on a remote instance carries the
-        // connection's login pubkey — and the account's login key is not a member
-        // of every tree they hold a per-DB key for. Route through
-        // `Database::open_remote` with the per-DB
-        // identity instead, after proving possession of the per-DB key to
-        // the daemon so the identity sits in the connection's session
-        // keyset.
         // A SigKey mapping exists (resolved above), so the database is one this
         // account has requested access to. If its root entry isn't present, the
         // access is still pending — the bootstrap request hasn't been approved or
         // the database hasn't synced yet. Surface that explicitly instead of a
         // bare backend "not found", on both the remote and local open paths.
         #[cfg(all(unix, feature = "service"))]
-        if let Some(conn) = self.instance.remote_connection() {
-            conn.register_session_key(key.signing_key()).await?;
-            return match Database::open_remote(
-                &self.instance,
-                conn.with_signer(key.signing_key().clone()),
-                root_id,
-                key.identity().clone(),
-            )
-            .await
-            {
-                Ok(database) => Ok(self.with_local_account(database.with_key(key))),
+        if self.instance.remote_connection().is_some() {
+            // Bind the mapped identity to the actual selected signer before
+            // any probe; the connection login key is not a fallback.
+            let signer = super::AccountSigner::new(self.account.id().clone(), key);
+            return match signer.open_database(&self.instance, root_id).await {
+                Ok(database) => Ok(self.with_local_account(database)),
                 Err(e) if e.is_not_found() => {
                     Err(super::errors::AccountError::DatabaseAccessPending {
                         database_id: root_id.clone(),
