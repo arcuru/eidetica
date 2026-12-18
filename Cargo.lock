@@ -1349,6 +1349,7 @@ dependencies = [
  "base64ct",
  "clap",
  "eidetica",
+ "futures-util",
  "reqwest 0.12.28",
  "rpassword",
  "serde",

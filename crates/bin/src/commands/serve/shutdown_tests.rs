@@ -1,6 +1,16 @@
-use std::future::IntoFuture;
+use std::{
+    convert::Infallible,
+    future::IntoFuture,
+    sync::atomic::{AtomicBool, Ordering},
+    task::Poll,
+};
 
-use axum::{Json, routing::post};
+use axum::{
+    Json,
+    body::{Body, Bytes},
+    extract::ConnectInfo,
+    routing::{get, post},
+};
 use eidetica::{
     NewAccount,
     auth::AuthKey,
@@ -11,6 +21,7 @@ use eidetica::{
         protocol::{RequestContext, SyncRequest, SyncResponse},
     },
 };
+use futures_util::stream;
 use tokio::{
     net::TcpListener,
     sync::{Notify, oneshot},
@@ -46,6 +57,78 @@ async fn serve_shutdown_surfaces_flush_timeout_after_join_and_save() {
 #[tokio::test]
 async fn serve_shutdown_surfaces_dashboard_drain_timeout_after_join_and_save() {
     exercise_shutdown(Outcome::DrainTimeout).await;
+}
+
+#[tokio::test]
+async fn serve_shutdown_releases_stalled_http_body_before_save() {
+    LocalSet::new()
+        .run_until(timeout(Duration::from_secs(5), async {
+            let (instance, _) = new_instance().await;
+            let dir = tempfile::tempdir().unwrap();
+            let save_path = dir.path().join("eidetica.json");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let polling_body = Arc::new(Notify::new());
+            let released_before_save = Arc::new(AtomicBool::new(false));
+            let browser = Router::new().route(
+                "/stream",
+                get({
+                    let polling_body = polling_body.clone();
+                    let save_path = save_path.clone();
+                    let released_before_save = released_before_save.clone();
+                    move |ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+                        assert!(peer.ip().is_loopback());
+                        struct CheckBeforeSave(PathBuf, Arc<AtomicBool>);
+                        impl Drop for CheckBeforeSave {
+                            fn drop(&mut self) {
+                                self.1.store(!self.0.exists(), Ordering::Release);
+                            }
+                        }
+                        let before_save = CheckBeforeSave(save_path, released_before_save);
+                        Body::from_stream(stream::poll_fn(move |_| {
+                            let _keep_until_drop = &before_save;
+                            polling_body.notify_one();
+                            Poll::<Option<Result<Bytes, Infallible>>>::Pending
+                        }))
+                    }
+                }),
+            );
+            let (stop, stopping) = oneshot::channel();
+            let data_dir = dir.path().to_path_buf();
+            let server = spawn_local(async move {
+                serve_until(
+                    &instance,
+                    listener,
+                    browser,
+                    &data_dir,
+                    async { stopping.await.unwrap() },
+                    Duration::from_millis(250),
+                )
+                .await
+                .map_err(|error| error.to_string())
+            });
+            let request = tokio::spawn(async move {
+                reqwest::get(format!("http://{address}/stream"))
+                    .await?
+                    .bytes()
+                    .await
+            });
+            polling_body.notified().await;
+            stop.send(()).unwrap();
+            let result = server.await.unwrap();
+            assert!(result.unwrap_err().contains("shutdown timed out"));
+            assert!(
+                released_before_save.load(Ordering::Acquire),
+                "response body outlived save"
+            );
+            assert!(save_path.is_file());
+            assert!(
+                request.await.unwrap().is_err(),
+                "response survived shutdown"
+            );
+        }))
+        .await
+        .expect("stalled response and serve shutdown must be bounded");
 }
 
 async fn exercise_shutdown(outcome: Outcome) {

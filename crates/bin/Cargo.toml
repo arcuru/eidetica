@@ -37,5 +37,6 @@ rpassword = "7"
 zeroize = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["process", "test-util"] }
