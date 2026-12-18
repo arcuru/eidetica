@@ -224,3 +224,32 @@ pub enum Operation {
     /// Writing to _settings subtree (includes authentication modifications)
     WriteSettings,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_permission_doc_priority_range() {
+        for (kind, with_priority) in [
+            ("Admin", Permission::Admin as fn(u32) -> Permission),
+            ("Write", Permission::Write),
+        ] {
+            let mut doc = Doc::new();
+            doc.set("type", kind);
+            for priority in [0, u32::MAX] {
+                doc.set("priority", i64::from(priority));
+                let expected = with_priority(priority);
+                assert_eq!(Permission::try_from(&doc).unwrap(), expected);
+                assert_eq!(
+                    Doc::from(expected).get_as::<i64>("priority"),
+                    Some(i64::from(priority))
+                );
+            }
+            for priority in [-1, i64::from(u32::MAX) + 1] {
+                doc.set("priority", priority);
+                assert!(Permission::try_from(&doc).is_err(), "{kind}({priority})");
+            }
+        }
+    }
+}

@@ -500,7 +500,35 @@ impl Default for AuthSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crdt::CRDT;
+    use crate::{
+        auth::types::{PermissionBounds, TreeReference},
+        crdt::CRDT,
+    };
+
+    #[test]
+    fn test_scoped_policy_checks_delegation_bounds() {
+        let root = ID::from_bytes("delegated root");
+        let mut reference = DelegatedTreeRef {
+            permission_bounds: PermissionBounds {
+                max: Permission::Write(10),
+                min: Some(Permission::Write(20)),
+            },
+            tree: TreeReference {
+                root: root.clone(),
+                tips: vec![root],
+            },
+        };
+        let mut settings = AuthSettings::new();
+        settings.add_delegated_tree(reference.clone()).unwrap();
+        settings.validate_scoped_policy().unwrap();
+
+        reference.permission_bounds.min = Some(Permission::Write(5));
+        settings.add_delegated_tree(reference).unwrap();
+        assert!(matches!(
+            settings.validate_scoped_policy(),
+            Err(crate::Error::Auth(err)) if matches!(*err, AuthError::InvalidAuthConfiguration { .. })
+        ));
+    }
 
     #[test]
     fn test_auth_settings_basic_operations() {
