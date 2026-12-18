@@ -76,10 +76,12 @@ Existing database watches refresh it when the working state or its Account autho
 On Unix, passive delivery may lag a writer's reply; managed opens read the selected mappings directly without waiting for callbacks or refreshing the whole compatibility view.
 Embedded writes to either observed tree refresh the affected internal views after releasing the tree lock; arbitrary application callbacks are not awaited.
 
-An edit signs the verified parents at which its condition was evaluated.
+An edit captures its verified working-set parents before obtaining a fresh Account signer proof, so the proof is not older than a floor inherited from those parents.
 The owning engine compares those parents to the current verified and non-failed cuts and verifies the signed edit before inserting it.
 Admission also resolves the signing path against current Account authority under the proof trees' write locks. Historical verification still uses the original signed pins: a later revocation refuses new edits but does not invalidate earlier ones.
 Conflict rejects the submission without allocating a stale branch; ordinary application databases retain their normal CRDT behavior.
+If a login or key import already saved its private state and the public write conflicts, it retries only insertion of the missing key description at a fresh verified cut.
+It does not replay the private write or replace a description or mapping added by another login.
 If private custody persisted but a later description write failed, the key remains in its original login's bundle; a missing description does not select the key for a target.
 
 ### Native compatibility and offline boundary

@@ -302,41 +302,55 @@ pub(crate) async fn build_account_session(
         Some(_) => account_database.current_permission().await?.can_write(),
         None => true,
     };
-    let mut key_manager = None;
-    Box::pin(super::local_state::update(instance, &scope, |state| {
-        if state.credentials.is_none() {
-            state.credentials = Some(account_info.credentials.bundle.clone());
-        }
-        if can_describe {
-            state
-                .keys
-                .entry(account_info.credentials.root_key_id.to_string())
-                .or_insert_with(|| AccountKey {
-                    key_id: account_info.credentials.root_key_id.clone(),
-                    display_name: Some("Root Key".to_string()),
-                    created_at: account_info.created_at,
-                    last_used: None,
-                    is_default: true,
-                    database_sigkeys: std::collections::HashMap::new(),
-                });
-        }
+    let root_key = &account_info.credentials.root_key_id;
+    let description = can_describe.then(|| AccountKey {
+        key_id: root_key.clone(),
+        display_name: Some("Root Key".to_string()),
+        created_at: account_info.created_at,
+        last_used: None,
+        is_default: true,
+        database_sigkeys: std::collections::HashMap::new(),
+    });
+    let load_keys = |state: &super::local_state::LocalAccountState| {
         let current = unlocked.unlock_storage(
             state
                 .credentials
                 .as_ref()
                 .ok_or(AccountError::InvalidLocalState)?,
         )?;
-        current.signer(&account_info.credentials.root_key_id)?;
-        key_manager = Some(AccountKeyManager::from_state(
-            current,
-            state,
-            &account_info.credentials.root_key_id,
-        )?);
+        current.signer(root_key)?;
+        AccountKeyManager::from_state(current, state, root_key)
+    };
+    let mut key_manager = None;
+    let result = Box::pin(super::local_state::update(instance, &scope, |state| {
+        if state.credentials.is_none() {
+            state.credentials = Some(account_info.credentials.bundle.clone());
+        }
+        if let Some(description) = &description {
+            state
+                .keys
+                .entry(root_key.to_string())
+                .or_insert_with(|| description.clone());
+        }
+        key_manager = Some(load_keys(state)?);
         state.last_login = Some(instance.clock().now_secs());
         Ok(())
     }))
-    .await?;
-    let key_manager = key_manager.ok_or(AccountError::InvalidLocalState)?;
+    .await;
+    let key_manager = match (result, description) {
+        (Ok(_), _) => key_manager.ok_or(AccountError::InvalidLocalState)?,
+        (Err(error), Some(description)) => {
+            let state = Box::pin(super::local_state::recover_key_description(
+                instance,
+                &scope,
+                &description,
+                error,
+            ))
+            .await?;
+            load_keys(&state).map_err(super::local_state::partial_update)?
+        }
+        (Err(error), None) => return Err(error),
+    };
 
     // 3. First-login (and recovery) bootstrap on the account's own tree.
     // Idempotent: each check short-circuits on subsequent logins. Best

@@ -1164,7 +1164,7 @@ impl AccountSession {
             })
         };
         let revision = self.mapping_view.revision();
-        let state = self
+        let result = self
             .persist_local_state(|state| {
                 let storage = state
                     .credentials
@@ -1183,18 +1183,30 @@ impl AccountSession {
                     .or_insert_with(|| metadata.clone());
                 Ok(())
             })
-            .await
-            .map_err(|error| match &error {
-                Error::Account(account)
-                    if matches!(
-                        account.as_ref(),
-                        AccountError::LocalStatePartiallyUpdated { .. }
-                    ) =>
-                {
-                    incomplete(error)
-                }
-                _ => error,
-            })?;
+            .await;
+        let state = match result {
+            Err(error) => {
+                Box::pin(super::local_state::recover_key_description(
+                    &self.instance,
+                    self.scope()?,
+                    &metadata,
+                    error,
+                ))
+                .await
+            }
+            result => result,
+        }
+        .map_err(|error| match &error {
+            Error::Account(account)
+                if matches!(
+                    account.as_ref(),
+                    AccountError::LocalStatePartiallyUpdated { .. }
+                ) =>
+            {
+                incomplete(error)
+            }
+            _ => error,
+        })?;
         // Custody is now known durable. Neither publication nor installing
         // the manager may turn this into an apparent pre-persistence failure.
         self.publish_local_state(revision, &state)
