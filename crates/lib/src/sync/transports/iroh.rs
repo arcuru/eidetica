@@ -1127,7 +1127,7 @@ mod tests {
                 }),
                 SyncRequest::SendEntries(entries) => {
                     self.delivered.fetch_add(entries.len(), Ordering::Relaxed);
-                    SyncResponse::Ack
+                    SyncResponse::entries_ingested(entries.len())
                 }
                 _ => panic!("expected only a handshake or protected push"),
             }
@@ -1194,7 +1194,7 @@ mod tests {
             Some(&wrong.key.public_key()),
         )
         .await?;
-        assert!(matches!(result, SyncResponse::Ack));
+        assert_eq!(result, SyncResponse::Count(count));
         assert_eq!(wrong.delivered.load(Ordering::Relaxed), count);
         receiver.stop_server().await?;
         Ok(())
@@ -1267,7 +1267,7 @@ mod tests {
                 .unwrap();
             let result = result.await.unwrap();
             if matches_version {
-                assert!(matches!(result?, SyncResponse::Ack));
+                assert_eq!(result?, SyncResponse::Count(entries.len()));
             } else {
                 assert!(
                     matches!(&result, Err(Error::Sync(error)) if matches!(
