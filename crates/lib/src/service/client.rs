@@ -2700,6 +2700,48 @@ mod tests {
         assert!(conn.inner.lease_watches.lock().unwrap().is_empty());
     }
     #[tokio::test]
+    async fn test_lease_cleanup_progress_with_suspended_callers() {
+        let (conn, mut peer) = connect_peer().await;
+        let key = LeaseKey {
+            root: ID::from_bytes("db"),
+            name: "runtime".into(),
+        };
+        let explicit = Uuid::new_v4();
+        let dropped = Uuid::new_v4();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut status = Box::pin(conn.lease_status(&key, None));
+            tokio::select! {
+                result = &mut status => panic!("premature status: {result:?}"),
+                request = read_frame::<_, ServiceRequest>(&mut peer) => request.unwrap().unwrap(),
+            };
+            write_frame(&mut peer, &ServerFrame::Response(Box::new(ServiceResponse::LeaseStatus(
+                LeaseStatus { holder: None, generation: 0 },
+            )))).await.unwrap();
+            // On this single-thread runtime the reader sends the response in
+            // the same poll that removes its slot. Don't poll the caller yet.
+            while !conn.inner.pending_lock().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let mut release = Box::pin(conn.lease_release(&key, explicit));
+            let request = tokio::select! {
+                result = &mut release => panic!("premature release: {result:?}"),
+                request = read_frame::<_, ServiceRequest>(&mut peer) => request.unwrap().unwrap(),
+            };
+            assert!(matches!(request, ServiceRequest::AuthenticatedDb(req)
+                if matches!(req.op, DatabaseOp::ReleaseLease { grant_id, .. } if grant_id == explicit)));
+            write_frame(&mut peer, &ServerFrame::Response(Box::new(ServiceResponse::Ok))).await.unwrap();
+            // Leave both callers suspended while drop cleanup drains the FIFO.
+            conn.lease_cleanup(key.clone(), None, Some(dropped));
+            let request = read_frame::<_, ServiceRequest>(&mut peer).await.unwrap().unwrap();
+            assert!(matches!(request, ServiceRequest::AuthenticatedDb(req)
+                if matches!(req.op, DatabaseOp::ReleaseLease { grant_id, .. } if grant_id == dropped)));
+            write_frame(&mut peer, &ServerFrame::Response(Box::new(ServiceResponse::Ok))).await.unwrap();
+            release.await.unwrap();
+            status.await.unwrap();
+        }).await.expect("suspended caller blocked lease cleanup");
+    }
+
+    #[tokio::test]
     async fn test_lease_cancelled_after_response_delivery_releases_grant() {
         let (conn, mut peer) = test_conn();
         let key = LeaseKey {
