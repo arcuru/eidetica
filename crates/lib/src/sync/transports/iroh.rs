@@ -684,6 +684,14 @@ impl IrohTransport {
         endpoint.addr()
     }
 
+    #[cfg(test)]
+    pub(in crate::sync) async fn loopback_endpoint_for_test() -> Result<(Endpoint, Address)> {
+        let transport = Self::builder().loopback_for_tests(0).build()?;
+        let endpoint = transport.ensure_endpoint().await?;
+        let ticket = EndpointTicket::new(transport.advertised_endpoint_addr(&endpoint));
+        Ok((endpoint, Address::iroh(ticket.encode_string())))
+    }
+
     /// Start the server request handling loop.
     async fn start_server_loop(
         &self,
