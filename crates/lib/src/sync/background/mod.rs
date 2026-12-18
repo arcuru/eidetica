@@ -562,10 +562,7 @@ impl BackgroundSync {
                 // Do not wait for capacity on the command loop: slow peers
                 // must not prevent the engine from processing Shutdown.
                 if requests.len() >= MAX_CONCURRENT_REQUESTS {
-                    let _ = response.send(Err(SyncError::CommandSendError(
-                        "Too many in-flight sync requests".into(),
-                    )
-                    .into()));
+                    let _ = response.send(Err(SyncError::RequestOverloaded.into()));
                     return;
                 }
 
@@ -1244,7 +1241,7 @@ mod tests {
                         available_trees: Vec::new(),
                     }));
                 }
-                SyncRequest::SendEntries(_) => {}
+                SyncRequest::SendEntries(_) | SyncRequest::SyncTree(_) => {}
                 other => panic!("unexpected lifecycle request: {other:?}"),
             }
             let (_in_flight, dropped) = oneshot::channel();
@@ -1333,17 +1330,32 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_joins_and_cancels_bounded_reverse_sends() -> Result<()> {
-        let (_instance, sync, _, mut started) = start_stalled_engine().await?;
+        let (_instance, sync, peer, mut started) = start_stalled_engine().await?;
+        let address = Address::new("lifecycle-test", "stalled");
         let mut active = Vec::new();
-        for _ in 0..MAX_CONCURRENT_REQUESTS {
+        for _ in 0..16 {
             active.push((reverse_send(&sync).await, entered(&mut started).await));
         }
-        let overflow = timeout(LIFECYCLE_TIMEOUT, reverse_send(&sync).await)
+        let direct = timeout(LIFECYCLE_TIMEOUT, sync.send_entries([], &address))
             .await
-            .expect("saturated engine did not answer")
-            .unwrap();
+            .expect("saturated engine did not answer the direct send");
         assert!(
-            matches!(overflow, Err(Error::Sync(e)) if matches!(*e, SyncError::CommandSendError(_)))
+            matches!(&direct, Err(Error::Sync(e)) if matches!(**e, SyncError::RequestOverloaded)),
+            "expected overload, got {direct:?}"
+        );
+        let tree = timeout(
+            LIFECYCLE_TIMEOUT,
+            sync.sync_tree_with_peer(&peer, &ID::from_bytes(b"overload test")),
+        )
+        .await
+        .expect("saturated engine did not answer the tree request");
+        assert!(
+            matches!(&tree, Err(Error::Sync(e)) if matches!(**e, SyncError::RequestOverloaded)),
+            "expected overload, got {tree:?}"
+        );
+        assert_eq!(
+            started.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Empty
         );
 
         let (caller, transport) = active.pop().unwrap();
@@ -1360,6 +1372,17 @@ mod tests {
             .await
             .expect("Shutdown did not join the engine")?;
         assert!(sync.background_tx.get().unwrap().sender.is_closed());
+        assert_eq!(
+            started.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Disconnected
+        );
+        let closed = timeout(LIFECYCLE_TIMEOUT, sync.send_entries([], &address))
+            .await
+            .expect("closed engine did not answer");
+        assert!(
+            matches!(&closed, Err(Error::Sync(e)) if matches!(**e, SyncError::CommandSendError(_))),
+            "expected closed command channel, got {closed:?}"
+        );
         for (mut caller, mut transport) in active {
             assert_eq!(
                 caller.try_recv().unwrap_err(),
