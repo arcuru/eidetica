@@ -179,7 +179,7 @@ async fn exercise_reference_writes(
     let tx = identity.new_transaction().await.unwrap();
     tx.get_settings()
         .unwrap()
-        .set_auth_key(&member_id, AuthKey::active(None, Permission::Write(1)))
+        .set_auth_key(&member_id, AuthKey::active(None, Permission::Read))
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -292,6 +292,37 @@ async fn exercise_reference_writes(
         }],
         hint: KeyHint::from_pubkey(&member_id),
     };
+    let mut stale = AccountSession::from_signer(client, member.clone().with_identity(path.clone()))
+        .await
+        .unwrap();
+    let tx = identity.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_auth_key(&member_id, AuthKey::active(None, Permission::Write(1)))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // Live authority now permits Write (clamped by the delegation max bound),
+    // but the configured path still pins the Read grant. Neither
+    // reference-write check may refresh those tips.
+    if client.backend().local_engine().is_some() {
+        assert_eq!(
+            stale.account().database().current_permission().await.unwrap(),
+            Permission::Write(2)
+        );
+    }
+    assert_preallocation_failure(server, owner, &mut stale, permission_denied, "Read-era path")
+        .await;
+    let before = account.snapshot().await.unwrap();
+    let error = stale.set_reference(APP, ALIAS, &direct_root).await.unwrap_err();
+    assert!(permission_denied(&error), "Read-era link: {error:?}");
+    assert_eq!(account.snapshot().await.unwrap(), before);
+
+    let SigKey::Delegation { mut path, hint } = path else {
+        unreachable!();
+    };
+    path[0].tips = identity.snapshot().await.unwrap().into_tips();
+    let path = SigKey::Delegation { path, hint };
     let mut delegated = AccountSession::from_signer(client, member.with_identity(path.clone()))
         .await
         .unwrap();
