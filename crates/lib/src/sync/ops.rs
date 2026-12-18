@@ -52,6 +52,10 @@ impl Sync {
     /// key, which is right when the device itself holds the access (directly or
     /// through a delegated tree). A database that instead granted a *user* key —
     /// the usual outcome of bootstrapping with one — needs that key here.
+    ///
+    /// If the engine returns [`SyncError::RequestOverloaded`], retry with
+    /// backoff. A pull may already have completed before the reverse send was
+    /// rejected. Dependency failures can carry overload inside [`SyncError::PartialSync`].
     #[tracing::instrument(skip_all, fields(peer = %peer_pubkey, tree = %tree_id))]
     pub async fn sync_tree_with_peer_as(
         &self,
@@ -456,6 +460,8 @@ impl Sync {
     ///
     /// # Returns
     /// A Result indicating whether the entries were successfully acknowledged.
+    /// [`SyncError::RequestOverloaded`] means the engine did not start the send;
+    /// the caller can retry with backoff.
     pub async fn send_entries(
         &self,
         entries: impl AsRef<[Entry]>,
@@ -1515,6 +1521,7 @@ mod reverse_send_tests {
                 },
                 true,
             ),
+            (SyncError::RequestOverloaded, false),
             (SyncError::Network("proof stream reset".into()), false),
             (
                 SyncError::Timeout {

@@ -83,6 +83,14 @@ pub enum SyncError {
     #[error("Failed to send command to background sync: {0}")]
     CommandSendError(String),
 
+    /// The local sync engine is at its concurrent request limit.
+    ///
+    /// The rejected request did not reach the transport and will not be
+    /// replayed by the engine. Retry with backoff. A larger sync operation
+    /// may already have stored a pull before its reverse send was rejected.
+    #[error("Too many in-flight sync requests; retry with backoff")]
+    RequestOverloaded,
+
     /// Transport initialization error.
     #[error("Failed to initialize transport: {0}")]
     TransportInit(String),
