@@ -941,9 +941,8 @@ async fn sync_uses_target_adopted_identity_frontier() -> eidetica::Result<()> {
         );
     }
 
-    // Independent serving policy and local proof availability still gate an
-    // entitled request. The retained recursive retry test covers promotion
-    // when a previously unavailable child comes back.
+    // Demotion leaves the proof bytes present but no longer Verified on this
+    // replica. An otherwise entitled request cannot use or receive that proof.
     let replica_handler = helpers::create_test_sync_handler(&replica_sync);
     let replica_identity = Database::open(&replica, identity.root_id()).await?;
     let pinned_identity_tip = replica_identity.snapshot().await?[0].clone();

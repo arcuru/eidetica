@@ -720,7 +720,8 @@ impl SyncResponse {
 /// serialized type in this protocol (handshake, sync requests/responses) is a
 /// version bump, not a backward-compatible addition. See
 /// [`crate::instance::WriteSource`] for the same rule on the service wire.
-pub const PROTOCOL_VERSION: u32 = 3;
+// v4 requires SendEntries receipts to cover successful ingestion of the whole request.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Context information about the incoming request.
 ///
