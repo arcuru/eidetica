@@ -1294,6 +1294,8 @@ mod reverse_send_tests {
         },
     };
 
+    const LEGACY_RECEIPT_VERSION: u32 = 3;
+
     struct PublicPushPeer {
         key: PrivateKey,
         reply: Mutex<(u32, bool)>,
@@ -1323,6 +1325,11 @@ mod reverse_send_tests {
                 }
                 SyncRequest::SendEntries(entries) => {
                     self.requests.lock().unwrap().push("payload");
+                    if self.reply.lock().unwrap().0 == LEGACY_RECEIPT_VERSION {
+                        // Model failed ingestion on v3: a single-entry request still got Ack.
+                        assert_eq!(entries.len(), 1);
+                        return SyncResponse::Ack;
+                    }
                     SyncResponse::entries_ingested(entries.len())
                 }
                 other => panic!("unexpected request: {other:?}"),
@@ -1344,7 +1351,7 @@ mod reverse_send_tests {
         let root = instance.require_local_engine()?.get(db.root_id()).await?;
         let peer = Arc::new(PublicPushPeer {
             key: PrivateKey::generate(),
-            reply: Mutex::new((PROTOCOL_VERSION - 1, true)),
+            reply: Mutex::new((LEGACY_RECEIPT_VERSION, true)),
             requests: Mutex::default(),
         });
         let server = HttpTransport::builder().bind("127.0.0.1:0").build_sync()?;
@@ -1388,13 +1395,12 @@ mod reverse_send_tests {
         tx.commit().await?;
 
         for recipient in [None, Some(&expected)] {
-            *peer.reply.lock().unwrap() = (PROTOCOL_VERSION - 1, true);
+            *peer.reply.lock().unwrap() = (LEGACY_RECEIPT_VERSION, true);
             let result = send(recipient).await;
             let requests = take_requests();
             assert!(
                 matches!(&result, Err(Error::Sync(e)) if matches!(**e,
-                SyncError::ProtocolMismatch { expected: PROTOCOL_VERSION, received }
-                if received == PROTOCOL_VERSION - 1)),
+                SyncError::ProtocolMismatch { expected: PROTOCOL_VERSION, received: LEGACY_RECEIPT_VERSION })),
                 "{result:?}; requests: {requests:?}"
             );
             assert_eq!(requests, ["handshake"]);
