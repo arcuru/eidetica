@@ -95,11 +95,34 @@ async fn verified_sync_owns_per_peer_checkpoints_independently_of_application_vi
     let later = sync.queue.drain();
     assert_eq!(later.len(), 1);
     assert!(
-        later[&PeerId::new(later_peer)]
+        later[&PeerId::new(later_peer.clone())]
             .iter()
             .any(|(id, _)| id == db.root_id())
     );
     assert!(!sync.write_cursors.lock().await.is_empty());
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("test")
+        .await?
+        .set_string("value", "write racing shutdown")
+        .await?;
+    let id = tx.commit().await?;
+    let cursors = sync.write_cursors.lock().await;
+    let before_shutdown = cursors.clone();
+    let producer = sync.clone();
+    let mut write = std::pin::pin!(producer.on_local_write(&db));
+    // The in-memory write hook reaches the held cursor lock before shutdown.
+    std::future::poll_fn(|cx| {
+        assert!(write.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    sync.shutdown().await?;
+    drop(cursors);
+    assert!(write.await.is_err(), "late write was accepted");
+    assert_eq!(*sync.write_cursors.lock().await, before_shutdown);
+    assert!(sync.queue.is_empty());
+    assert!(producer.queue_entry_for_sync(&PeerId::new(later_peer), &id, db.root_id()).is_err());
+
     let resumed = Sync::load(instance.clone(), sync.sync_tree_root_id()).await?;
     assert!(
         resumed.write_cursors.lock().await.is_empty(),
