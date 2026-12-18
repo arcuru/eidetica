@@ -27,9 +27,9 @@ pub(crate) async fn cold_table<T: Serialize + DeserializeOwned + Clone + Send + 
         .await
 }
 
-pub(super) const STORE: &str = "rows";
+pub(crate) const STORE: &str = "rows";
 
-pub(super) struct TableFixture {
+pub(crate) struct TableFixture {
     pub before: ReadContext,
     fork: Snapshot,
 }
@@ -89,7 +89,7 @@ pub(super) fn pairs(rows: &[(String, String)]) -> Vec<(&str, &str)> {
 }
 
 // Compare complete tiny snapshots, including keys absent from the target.
-pub(super) fn changes<'a>(
+pub(crate) fn changes<'a>(
     before: &'a [(String, String)],
     after: &'a [(String, String)],
 ) -> Vec<(&'a str, Option<&'a str>, Option<&'a str>)> {

@@ -63,7 +63,6 @@ impl ReadServer {
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
                 work_timeout: WORK_TIMEOUT,
-                #[cfg(test)]
                 table_delivery: false,
             },
         })
@@ -82,8 +81,11 @@ impl ReadServer {
         self.service.reads.clone()
     }
 
-    #[cfg(test)]
-    pub(super) fn with_table_delivery(mut self) -> Self {
+    /// Advertise and serve bounded Table pages and deltas on this socket.
+    ///
+    /// Disabled by default. Enabling Table delivery does not change Capture,
+    /// State, or the signer and admission checks required for reads.
+    pub fn with_table_delivery(mut self) -> Self {
         self.service.table_delivery = true;
         self
     }
@@ -191,7 +193,6 @@ struct ReadService {
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
     work_timeout: Duration,
-    #[cfg(test)]
     table_delivery: bool,
 }
 
@@ -209,10 +210,7 @@ impl reads_server::Reads for ReadService {
             chunk_bytes: CHUNK_BYTES as u32,
             object_bytes: OBJECT_BYTES as u32,
             state_v1: true,
-            #[cfg(test)]
             table_v1: self.table_delivery,
-            #[cfg(not(test))]
-            table_v1: false,
         }))
     }
 
@@ -234,10 +232,7 @@ impl reads_server::Reads for ReadService {
         let producer = self.producer;
         let work_timeout = self.work_timeout;
         let (budget, timer) = watch::channel(Budget::proof());
-        #[cfg(test)]
         let table_delivery = self.table_delivery;
-        #[cfg(not(test))]
-        let table_delivery = false;
         let response = async_stream::try_stream! {
             let _permit = permit;
             let query = match next_input(&mut input).await? {
