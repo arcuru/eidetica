@@ -137,7 +137,7 @@ async fn v0_unknown_notification_does_not_consume_response_or_invoke_callback() 
     let root = db.root_id().clone();
     conn.attach_instance(instance.downgrade());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let id = instance.register_write_callback(db.clone(), move |snapshot, _db| {
+    let id = instance.register_write_callback(db.clone(), false, move |snapshot, _, _| {
         let tx = tx.clone();
         let snapshot = snapshot.clone();
         async move {
@@ -178,6 +178,7 @@ async fn v0_unknown_notification_does_not_consume_response_or_invoke_callback() 
             root_id: root,
             subscription_id: id.0,
             snapshot: db.snapshot().await.unwrap(),
+            unavailable: false,
         }),
     )
     .await

@@ -43,7 +43,10 @@ pub enum AccountError {
         source: Box<crate::Error>,
     },
 
-    #[error("Key {key_id} is held, but its working-state update did not complete: {source}")]
+    /// Custody is durable; log in again rather than replaying the import.
+    #[error(
+        "Key {key_id} is held, but its working state or session refresh is incomplete: {source}"
+    )]
     KeyMetadataIncomplete {
         key_id: String,
         source: Box<crate::Error>,

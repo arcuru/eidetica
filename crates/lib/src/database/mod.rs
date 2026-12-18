@@ -853,13 +853,30 @@ impl Database {
         F: Fn(&Snapshot, &Database) -> Fut + Send + std::marker::Sync + 'static,
         Fut: std::future::Future<Output = Result<()>> + Send + 'static,
     {
+        self.on_snapshot_observation(false, move |snapshot, database, _| {
+            callback(snapshot, database)
+        })
+        .await
+    }
+
+    /// Internal observers can receive an unavailable sample. Its cursor is
+    /// the previous successful sample, not a new selected frontier.
+    pub(crate) async fn on_snapshot_observation<F, Fut>(
+        &self,
+        observe_unavailable: bool,
+        callback: F,
+    ) -> Result<WriteCallback>
+    where
+        F: Fn(&Snapshot, &Database, bool) -> Fut + Send + std::marker::Sync + 'static,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
         let instance = self.instance()?;
         let mut database = self.clone();
         database.key = None;
         database.local_account = None;
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.ops().remote_connection() {
-            let id = instance.register_write_callback(database, callback);
+            let id = instance.register_write_callback(database, observe_unavailable, callback);
             let cb = WriteCallback::new_per_database(instance.downgrade(), self.root.clone(), id);
             let identity = self.ops().remote_identity();
             conn.subscribe_writes(id, self.root.clone(), identity, self.read_scope())
@@ -872,8 +889,8 @@ impl Database {
         let lock = instance.tree_lock(self.root_id());
         let _guard = lock.lock().await;
         let initial = self.selected_snapshot().await?;
-        let id = instance.register_write_callback(database, callback);
-        instance.deliver_snapshot(self.root_id(), id, initial);
+        let id = instance.register_write_callback(database, observe_unavailable, callback);
+        instance.deliver_snapshot(self.root_id(), id, initial, false);
         Ok(WriteCallback::new_per_database(
             instance.downgrade(),
             self.root.clone(),

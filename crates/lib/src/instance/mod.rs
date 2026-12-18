@@ -62,7 +62,7 @@ pub(crate) type AsyncWriteCallbackFuture =
     Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
 
 pub(crate) type AsyncWriteCallbackFn =
-    Arc<dyn Fn(&Snapshot, &Database) -> AsyncWriteCallbackFuture + Send + std::marker::Sync>;
+    Arc<dyn Fn(&Snapshot, &Database, bool) -> AsyncWriteCallbackFuture + Send + std::marker::Sync>;
 
 /// Opaque identifier, also used as the connection-local wire subscription ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1521,17 +1521,19 @@ impl Instance {
     pub(crate) fn register_write_callback<F, Fut>(
         &self,
         database: Database,
+        observe_unavailable: bool,
         callback: F,
     ) -> CallbackId
     where
-        F: Fn(&Snapshot, &Database) -> Fut + Send + std::marker::Sync + 'static,
+        F: Fn(&Snapshot, &Database, bool) -> Fut + Send + std::marker::Sync + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         let id = CallbackId(self.inner.next_callback_id.fetch_add(1, Ordering::Relaxed));
-        let cb: AsyncWriteCallbackFn =
-            Arc::new(move |snapshot, database| Box::pin(callback(snapshot, database)));
+        let cb: AsyncWriteCallbackFn = Arc::new(move |snapshot, database, unavailable| {
+            Box::pin(callback(snapshot, database, unavailable))
+        });
         let tree = database.root_id().clone();
-        let entry = PerDbCallbackEntry::new(id, database, cb);
+        let entry = PerDbCallbackEntry::new(id, database, observe_unavailable, cb);
         self.inner
             .write_callbacks
             .lock()
@@ -1590,7 +1592,13 @@ impl Instance {
 
     /// Target exactly one registration; never fan a remote view into other
     /// registrations for the same tree, identity, or visibility.
-    pub(crate) fn deliver_snapshot(&self, tree: &ID, id: CallbackId, snapshot: Snapshot) {
+    pub(crate) fn deliver_snapshot(
+        &self,
+        tree: &ID,
+        id: CallbackId,
+        snapshot: Snapshot,
+        unavailable: bool,
+    ) {
         let entries = self
             .inner
             .write_callbacks
@@ -1600,7 +1608,7 @@ impl Instance {
             .get(tree)
             .and_then(|entries| entries.iter().find(|entry| entry.id == id))
         {
-            entry.offer(snapshot);
+            entry.offer_observation(snapshot, unavailable);
         }
     }
 
@@ -1710,20 +1718,28 @@ impl Instance {
             }
             _ => None,
         };
-        self.backend()
+        let write = self
+            .backend()
             .write_entry(verification, entry, source)
-            .await?;
+            .await;
         drop(authority);
         // Connected writes are published only by the daemon. Locally even
         // Unverified/Failed insertion can change an opt-in selected frontier.
         if self.backend().local_engine().is_some() {
-            self.publish_write(
-                guard,
-                tree_id,
-                source,
-                verification == VerificationStatus::Verified,
-            )
-            .await?;
+            let publication = self
+                .publish_write(
+                    guard,
+                    tree_id,
+                    source,
+                    write.is_ok() && verification == VerificationStatus::Verified,
+                )
+                .await;
+            // Even an unsuccessful reply may follow a durable mutation.
+            // Observers sample storage; neither they nor the caller get a
+            // speculative success, and sync hooks only run on acknowledgement.
+            write.and(publication)?;
+        } else {
+            write?;
         }
         if let Some((account, entry_id)) = managed_edit
             && let Some(sync) = self.sync()
@@ -1905,26 +1921,35 @@ impl Instance {
             .cloned()
             .unwrap_or_default();
         let backend = self.require_local_engine()?;
-        let watch_result = async {
-            let mut verified = None;
-            let mut non_failed = None;
-            for entry in entries {
-                let selected = if entry.database.includes_unverified() {
-                    if non_failed.is_none() {
-                        non_failed = Some(backend.non_failed_snapshot(tree_id).await?);
-                    }
-                    non_failed.as_ref().unwrap()
-                } else {
-                    if verified.is_none() {
-                        verified = Some(backend.verified_snapshot(tree_id).await?);
-                    }
-                    verified.as_ref().unwrap()
-                };
-                entry.offer(selected.clone());
+        let mut watch_result = Ok(());
+        for include_unverified in [false, true] {
+            let watches = || {
+                entries
+                    .iter()
+                    .filter(|entry| entry.database.includes_unverified() == include_unverified)
+            };
+            if watches().next().is_none() {
+                continue;
             }
-            Ok(())
+            let selected = if include_unverified {
+                backend.non_failed_snapshot(tree_id).await
+            } else {
+                backend.verified_snapshot(tree_id).await
+            };
+            match selected {
+                Ok(snapshot) => {
+                    for entry in watches() {
+                        entry.offer(snapshot.clone());
+                    }
+                }
+                Err(error) => {
+                    for entry in watches() {
+                        entry.offer_unavailable();
+                    }
+                    watch_result = watch_result.and(Err(error));
+                }
+            }
         }
-        .await;
         drop(guard);
         for view in account_views {
             if let Err(error) = Box::pin(view.refresh()).await {

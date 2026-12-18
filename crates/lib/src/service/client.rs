@@ -1691,7 +1691,13 @@ fn route_notification(inner: &Arc<RemoteConnectionInner>, notification: Notifica
                 root_id,
                 subscription_id,
                 snapshot,
-            } => instance.deliver_snapshot(&root_id, CallbackId(subscription_id), snapshot),
+                unavailable,
+            } => instance.deliver_snapshot(
+                &root_id,
+                CallbackId(subscription_id),
+                snapshot,
+                unavailable,
+            ),
         }
     }
 }

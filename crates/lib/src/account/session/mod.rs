@@ -300,13 +300,22 @@ impl AccountSession {
         edit: impl FnMut(&mut super::local_state::LocalAccountState) -> Result<()>,
     ) -> Result<super::local_state::LocalAccountState> {
         let revision = self.mapping_view.revision();
-        let next = if let Some(state) = &self.caller_state {
+        let next = self.persist_local_state(edit).await?;
+        self.publish_local_state(revision, &next).await?;
+        Ok(next)
+    }
+
+    async fn persist_local_state(
+        &self,
+        edit: impl FnMut(&mut super::local_state::LocalAccountState) -> Result<()>,
+    ) -> Result<super::local_state::LocalAccountState> {
+        if let Some(state) = &self.caller_state {
             let mut state = state.lock().await;
             let mut next = state.clone();
             let mut edit = edit;
             edit(&mut next)?;
             *state = next.clone();
-            next
+            Ok(next)
         } else {
             // The managed edit nests signed transaction preparation in the
             // registered-session future. Keep that frame off the caller's stack.
@@ -315,13 +324,20 @@ impl AccountSession {
                 self.scope()?,
                 edit,
             ))
-            .await?
-        };
+            .await
+        }
+    }
+
+    async fn publish_local_state(
+        &self,
+        revision: u64,
+        next: &super::local_state::LocalAccountState,
+    ) -> Result<()> {
         // A completed edit is visible to this session's lookups on return.
         if !self.mapping_view.publish(revision, Some(next.keys.clone())) {
             self.read_local_state().await?;
         }
-        Ok(next)
+        Ok(())
     }
 
     async fn refresh_local_sync(&self) -> Result<()> {
@@ -1132,6 +1148,8 @@ impl AccountSession {
     /// fail without replacing metadata. This neither enrolls an Identity member
     /// nor creates target mappings; database Auth remains independent of custody.
     /// Caller-held sessions still require explicit external persistence.
+    /// If custody persisted but a later step fails, [`AccountError::KeyMetadataIncomplete`]
+    /// reports the key ID. Log in again to load that key; do not re-import it.
     pub async fn import_private_key(
         &mut self,
         private_key: crate::auth::crypto::PrivateKey,
@@ -1154,8 +1172,15 @@ impl AccountSession {
             state.keys.insert(public_key.to_string(), metadata);
             return Ok(public_key);
         }
+        let incomplete = |source| {
+            Error::from(AccountError::KeyMetadataIncomplete {
+                key_id: public_key.to_string(),
+                source: Box::new(source),
+            })
+        };
+        let revision = self.mapping_view.revision();
         let state = self
-            .update_local_state(|state| {
+            .persist_local_state(|state| {
                 let storage = state
                     .credentials
                     .as_ref()
@@ -1181,27 +1206,31 @@ impl AccountSession {
                         AccountError::LocalStatePartiallyUpdated { .. }
                     ) =>
                 {
-                    AccountError::KeyMetadataIncomplete {
-                        key_id: public_key.to_string(),
-                        source: Box::new(error),
-                    }
-                    .into()
+                    incomplete(error)
                 }
                 _ => error,
             })?;
-        let credentials = self.key_manager.unlock_storage(
-            state
-                .credentials
+        // Custody is now known durable. Neither publication nor installing
+        // the manager may turn this into an apparent pre-persistence failure.
+        self.publish_local_state(revision, &state)
+            .await
+            .map_err(incomplete)?;
+        self.key_manager = (|| {
+            let credentials = self.key_manager.unlock_storage(
+                state
+                    .credentials
+                    .as_ref()
+                    .ok_or(AccountError::InvalidLocalState)?,
+            )?;
+            let login_key = &self
+                .account_info
                 .as_ref()
-                .ok_or(AccountError::InvalidLocalState)?,
-        )?;
-        let login_key = &self
-            .account_info
-            .as_ref()
-            .ok_or(AccountError::InvalidLocalState)?
-            .credentials
-            .root_key_id;
-        self.key_manager = AccountKeyManager::from_state(credentials, &state, login_key)?;
+                .ok_or(AccountError::InvalidLocalState)?
+                .credentials
+                .root_key_id;
+            AccountKeyManager::from_state(credentials, &state, login_key)
+        })()
+        .map_err(incomplete)?;
 
         Ok(public_key)
     }

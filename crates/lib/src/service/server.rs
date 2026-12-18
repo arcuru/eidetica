@@ -1690,13 +1690,14 @@ async fn dispatch_database_op(
             let registration = lane.register();
             let key = registration.key;
             let callback = db
-                .on_write(move |snapshot, db| {
+                .on_snapshot_observation(true, move |snapshot, db, unavailable| {
                     lane.offer(
                         key,
                         Notification::DatabaseWrite {
                             root_id: db.root_id().clone(),
                             subscription_id,
                             snapshot: snapshot.clone(),
+                            unavailable,
                         },
                     );
                     async { Ok(()) }

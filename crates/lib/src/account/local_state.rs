@@ -84,10 +84,13 @@ impl MappingView {
     async fn watch(self: &Arc<Self>, database: &Database) -> Result<WriteCallback> {
         let view = Arc::downgrade(self);
         database
-            .on_write(move |_, _| {
+            .on_snapshot_observation(true, move |_, _, unavailable| {
                 let view = view.clone();
                 async move {
                     if let Some(view) = view.upgrade() {
+                        if unavailable {
+                            view.invalidate();
+                        }
                         view.refresh().await?;
                     }
                     Ok(())
