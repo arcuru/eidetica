@@ -156,6 +156,8 @@ async fn encrypted_one_then_zero_and_corrupt_ciphertext_is_atomic() {
     let mut tampered = entry.data("x").unwrap().to_vec();
     *tampered.last_mut().unwrap() ^= 1;
     let corrupt = Entry::builder(db.root_id().clone())
+        .set_parents(entry.parents().unwrap())
+        .set_height(entry.height())
         .set_subtree_data("x", tampered)
         .set_subtree_height("x", Some(entry.subtree_height("x").unwrap()))
         .set_subtree_parents("x", entry.subtree_parents("x").unwrap())
