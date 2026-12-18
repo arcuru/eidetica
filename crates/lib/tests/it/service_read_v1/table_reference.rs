@@ -1,6 +1,6 @@
 //! Tiny native oracle for comparing exact-cut Table reads, not a service implementation.
 
-mod fixture;
+pub(super) mod fixture;
 
 use ::eidetica;
 use eidetica::{
