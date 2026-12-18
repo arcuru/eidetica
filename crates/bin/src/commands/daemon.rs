@@ -26,7 +26,7 @@ use axum::{
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::RwLock,
+    sync::{RwLock, oneshot},
     task::JoinHandle,
 };
 use tracing_subscriber::EnvFilter;
@@ -170,22 +170,16 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut server =
         tokio::spawn(async move { server.run(shutdown_rx).await.map_err(|e| e.to_string()) });
-    let (web_shutdown_tx, web_shutdown) = tokio::sync::watch::channel(());
+    let drain = LISTENER_DRAIN;
+    let (web_shutdown_tx, web_shutdown) = oneshot::channel();
+    let mut web_shutdown_tx = Some(web_shutdown_tx);
     let mut web_server = tokio::spawn(async move {
         if let Some((listener, app)) = web {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let mut rx = web_shutdown;
-                let _ = rx.changed().await;
-            })
-            .await
-            .map_err(|e| e.to_string())
+            HttpTransport::serve_router(listener, app, web_shutdown, drain)
+                .await
+                .map_err(|e| e.to_string())
         } else {
-            let mut rx = web_shutdown;
-            let _ = rx.changed().await;
+            let _ = web_shutdown.await;
             Ok(())
         }
     });
@@ -201,12 +195,12 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         never = crate::backend::sqlite_maintenance(&instance) => match never {},
     };
     drop(shutdown_tx);
-    let drain = LISTENER_DRAIN;
-    // Stop browser writes and wait for admitted requests before flushing. The
-    // shared sync router stays served during the flush.
+    // Stop browser writes and wait for admitted requests before flushing. Keep
+    // shared peer HTTP open only if the dashboard drained and a flush can run.
     let dashboard_result = dashboard.close_and_drain(drain).await;
-    if !shared_http_sync {
-        let _ = web_shutdown_tx.send(());
+    let stop_web_before_flush = !shared_http_sync || dashboard_result.is_err();
+    if stop_web_before_flush {
+        drop(web_shutdown_tx.take());
     }
     let (service_result, web_result) = tokio::join!(
         async {
@@ -217,14 +211,14 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         async {
-            if shared_http_sync
+            if !stop_web_before_flush
                 || stopped
                     .as_ref()
                     .is_some_and(|(name, _)| *name == "dashboard")
             {
                 Ok(())
             } else {
-                drain_listener(&mut web_server, "dashboard", drain).await
+                join_web_listener(&mut web_server).await
             }
         }
     );
@@ -250,12 +244,12 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     drop(web_shutdown_tx);
-    let shared_web_result = if shared_http_sync
+    let shared_web_result = if !stop_web_before_flush
         && !stopped
             .as_ref()
             .is_some_and(|(name, _)| *name == "dashboard")
     {
-        drain_listener(&mut web_server, "dashboard", drain).await
+        join_web_listener(&mut web_server).await
     } else {
         Ok(())
     };
@@ -336,7 +330,6 @@ async fn run_read_v1(
 pub(super) struct DashboardAdmission {
     closed: AtomicBool,
     active: RwLock<()>,
-    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 impl DashboardAdmission {
@@ -355,10 +348,6 @@ impl DashboardAdmission {
             .map_err(|_| "dashboard requests did not drain before sync flush".to_string())?;
         Ok(())
     }
-
-    pub(super) fn cancel_active(&self) {
-        self.cancel.send_replace(true);
-    }
 }
 
 /// Hold a read guard until a browser handler finishes, so shutdown can quiesce
@@ -375,15 +364,16 @@ async fn dashboard_admission(
     if admission.closed.load(Ordering::Acquire) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    let mut cancel = admission.cancel.subscribe();
-    tokio::select! {
-        biased;
-        _ = cancel.wait_for(|cancelled| *cancelled) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        response = next.run(request) => response,
-    }
+    next.run(request).await
 }
 
-pub(super) async fn drain_listener(
+async fn join_web_listener(task: &mut JoinHandle<Result<(), String>>) -> Result<(), String> {
+    // The HTTP supervisor owns the drain timeout and joins all connections.
+    task.await
+        .map_err(|e| format!("dashboard listener task failed: {e}"))?
+}
+
+async fn drain_listener(
     task: &mut JoinHandle<Result<(), String>>,
     name: &str,
     timeout: Duration,
@@ -641,18 +631,13 @@ mod tests {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let (shutdown, rx) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async {
-                let _ = rx.await;
-            })
-            .await
-            .unwrap();
-        });
+        let (shutdown, rx) = oneshot::channel();
+        let task = tokio::spawn(HttpTransport::serve_router(
+            listener,
+            app,
+            rx,
+            Duration::from_secs(1),
+        ));
         tokio::time::timeout(Duration::from_secs(2), async {
             let http = reqwest::Client::new();
             let browser = {
@@ -719,7 +704,7 @@ mod tests {
                 StatusCode::OK
             );
             shutdown.send(()).unwrap();
-            task.await.unwrap();
+            task.await.unwrap().unwrap();
         })
         .await
         .expect("shared listener drain must remain bounded");

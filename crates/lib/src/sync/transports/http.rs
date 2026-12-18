@@ -280,11 +280,34 @@ impl HttpTransport {
     ///
     /// Requests require `ConnectInfo<SocketAddr>` for the peer address. When
     /// serving this router (including after merging it into another router),
-    /// use `Router::into_make_service_with_connect_info::<SocketAddr>()`.
+    /// use [`Self::serve_router`] or `Router::into_make_service_with_connect_info::<SocketAddr>()`.
     pub fn create_router(handler: Arc<dyn SyncHandler>) -> Router {
         Router::new()
             .route("/api/v0", post(handle_sync_request))
             .with_state(handler)
+    }
+
+    /// Serve a standalone or shared router with the HTTP transport's connection
+    /// and I/O limits, supplying `ConnectInfo<SocketAddr>` to each request.
+    ///
+    /// Sending or dropping `shutdown` closes admission. If `shutdown_grace`
+    /// expires, remaining connections are cancelled and joined before an error
+    /// is returned. Signal shutdown and await this future rather than aborting it.
+    pub async fn serve_router(
+        listener: TcpListener,
+        router: Router,
+        shutdown: oneshot::Receiver<()>,
+        shutdown_grace: Duration,
+    ) -> Result<()> {
+        serve_http(
+            listener,
+            router,
+            shutdown,
+            MAX_CONNECTIONS,
+            IO_IDLE_TIMEOUT,
+            shutdown_grace,
+        )
+        .await
     }
 }
 
@@ -313,7 +336,7 @@ impl WriteDeadline {
         deadline.as_mut().poll(cx).map(|()| {
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "HTTP sync response write stalled",
+                "HTTP response write stalled",
             ))
         })
     }
@@ -367,6 +390,7 @@ async fn serve_http(
     mut shutdown: oneshot::Receiver<()>,
     max_connections: usize,
     io_idle_timeout: Duration,
+    shutdown_grace: Duration,
 ) -> Result<()> {
     let router = router.layer(middleware::map_request(
         move |request: Request| async move {
@@ -382,7 +406,7 @@ async fn serve_http(
             _ = &mut shutdown => break,
             Some(result) = connections.join_next() => {
                 if let Err(error) = result {
-                    tracing::error!(%error, "HTTP sync connection task failed");
+                    tracing::error!(%error, "HTTP connection task failed");
                     connection_failure.get_or_insert(error);
                 }
             }
@@ -414,7 +438,7 @@ async fn serve_http(
                         result = &mut connection => result,
                     };
                     if let Err(error) = result {
-                        tracing::debug!(%error, "HTTP sync connection closed with an error");
+                        tracing::debug!(%error, "HTTP connection closed with an error");
                     }
                 });
             }
@@ -423,7 +447,7 @@ async fn serve_http(
     // Stop accepting and disable keep-alive before waiting for active requests.
     drop(listener);
     drop(drain);
-    let drained = timeout(SHUTDOWN_GRACE, async {
+    let drained = timeout(shutdown_grace, async {
         while let Some(result) = connections.join_next().await {
             if let Err(error) = result {
                 connection_failure.get_or_insert(error);
@@ -435,14 +459,12 @@ async fn serve_http(
         // A graceful drain alone cannot stop a request that never yields a response.
         connections.shutdown().await;
         return Err(SyncError::Network(format!(
-            "HTTP sync shutdown timed out after {SHUTDOWN_GRACE:?}"
+            "HTTP shutdown timed out after {shutdown_grace:?}"
         ))
         .into());
     }
     if let Some(error) = connection_failure {
-        return Err(
-            SyncError::Network(format!("HTTP sync connection task failed: {error}")).into(),
-        );
+        return Err(SyncError::Network(format!("HTTP connection task failed: {error}")).into());
     }
     Ok(())
 }
@@ -495,12 +517,11 @@ impl SyncTransport for HttpTransport {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let router = Self::create_router(handler);
-        *task = Some(tokio::spawn(serve_http(
+        *task = Some(tokio::spawn(Self::serve_router(
             listener,
             router,
             shutdown_rx,
-            MAX_CONNECTIONS,
-            IO_IDLE_TIMEOUT,
+            SHUTDOWN_GRACE,
         )));
         start.complete(actual_addr.to_string(), shutdown_tx);
 
@@ -647,6 +668,7 @@ mod tests {
             shutdown,
             max_connections,
             TEST_IDLE,
+            SHUTDOWN_GRACE,
         ));
         (addr, stop, server)
     }

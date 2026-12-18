@@ -4,9 +4,10 @@
 mod account_tests;
 pub(crate) mod accounts;
 
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::{
     future::Future,
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -41,7 +42,7 @@ use eidetica::{
     },
 };
 
-use super::daemon::{DashboardAdmission, drain_listener};
+use super::daemon::DashboardAdmission;
 use crate::backend::{create_backend, open_instance};
 use crate::cli::ServeArgs;
 use crate::forms::{
@@ -195,17 +196,7 @@ async fn serve_until(
         .protect(browser)
         .merge(HttpTransport::create_router(http_sync_handler(instance)));
     let (close, closing) = oneshot::channel::<()>();
-    let mut server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
-            let _ = closing.await;
-        })
-        .await
-        .map_err(|e| e.to_string())
-    });
+    let mut server = tokio::spawn(HttpTransport::serve_router(listener, app, closing, grace));
     let stopped = tokio::select! {
         _ = stop => None,
         result = &mut server => Some(result),
@@ -223,24 +214,27 @@ async fn serve_until(
             .into()),
         }
     } else {
-        // A graceful HTTP shutdown alone does not cancel a stuck request.
-        dashboard.cancel_active();
         Ok(())
     };
     drop(close);
+    // The HTTP supervisor owns the deadline and joins cancelled connections.
+    // Timing out this join externally would let handlers overlap the save.
     let listener_result = match stopped {
         Some(Ok(Ok(()))) => Err("serve listener stopped unexpectedly".into()),
         Some(Ok(Err(error))) => Err(format!("serve listener failed: {error}")),
         Some(Err(error)) => Err(format!("serve listener task failed: {error}")),
-        None => drain_listener(&mut server, "serve", grace).await,
+        None => server
+            .await
+            .map_err(|error| format!("serve listener task failed: {error}"))
+            .and_then(|result| result.map_err(|error| error.to_string())),
     };
     let shutdown_result = sync.shutdown().await;
     let save_result = save_in_memory(instance, data_dir);
 
     // Do not return before all cleanup has run, even on listener/flush failure.
     let results = [
-        listener_result.map_err(Into::into),
         dashboard_result.map_err(Into::into),
+        listener_result.map_err(Into::into),
         flush_result.map_err(Into::into),
         shutdown_result.map_err(Into::into),
         save_result,
