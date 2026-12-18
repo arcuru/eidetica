@@ -597,7 +597,10 @@ impl SyncHandler for SyncHandlerImpl {
 
                 let instance = match self.instance() {
                     Ok(i) => i,
-                    Err(e) => return SyncResponse::Error(format!("Instance dropped: {e}")),
+                    Err(e) => {
+                        error!(error = %e, "Cannot ingest entries");
+                        return SyncResponse::Error("Failed to ingest entries".into());
+                    }
                 };
 
                 // Group entries by tree_id so we can fire callbacks per-database.
@@ -615,7 +618,7 @@ impl SyncHandler for SyncHandlerImpl {
                     by_tree.entry(tree_id).or_default().push(entry.clone());
                 }
 
-                let mut stored_count = 0usize;
+                let mut failed = false;
                 for (tree_id, tree_entries) in by_tree {
                     let batch_size = tree_entries.len();
                     // Entries arrive over the wire without per-entry signature
@@ -624,24 +627,20 @@ impl SyncHandler for SyncHandlerImpl {
                     // them.
                     match instance.put_remote_entries(&tree_id, tree_entries).await {
                         Ok(_) => {
-                            stored_count += batch_size;
-                            debug!(tree_id = %tree_id, requested = batch_size, stored = batch_size, "Stored entries");
+                            debug!(tree_id = %tree_id, count = batch_size, "Ingested entries");
                         }
                         Err(e) => {
-                            error!(tree_id = %tree_id, error = %e, "Failed to store entries batch");
+                            failed = true;
+                            error!(tree_id = %tree_id, error = %e, "Failed to ingest entries batch");
                         }
                     }
                 }
 
-                debug!(
-                    received = count,
-                    stored = stored_count,
-                    "Completed entry synchronization"
-                );
-                if count <= 1 {
-                    SyncResponse::Ack
+                // Each tree can commit independently, but the receipt covers the entire request.
+                if failed {
+                    SyncResponse::Error("Failed to ingest entries".into())
                 } else {
-                    SyncResponse::Count(stored_count)
+                    SyncResponse::entries_ingested(count)
                 }
             }
         }

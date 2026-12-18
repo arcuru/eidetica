@@ -12,6 +12,23 @@ use super::{
     utils::require_verified_entries,
 };
 
+/// Check the whole-batch receipt. This does not certify entry verification.
+pub(super) fn validate_send_entries_receipt(response: SyncResponse, count: usize) -> Result<()> {
+    let actual = match response {
+        SyncResponse::Ack if count <= 1 => return Ok(()),
+        SyncResponse::Count(n) if count > 1 && n == count => return Ok(()),
+        SyncResponse::Error(message) => return Err(SyncError::SyncProtocolError(message).into()),
+        SyncResponse::Ack => "Ack".into(),
+        SyncResponse::Count(n) => format!("Count({n}) for {count} sent entries"),
+        _ => "non-receipt response".into(),
+    };
+    Err(SyncError::UnexpectedResponse {
+        expected: if count <= 1 { "Ack" } else { "exact Count" },
+        actual,
+    }
+    .into())
+}
+
 /// Check every represented database at its own locally adopted Verified cut.
 /// Returns whether a recipient proof is required before transmitting the batch.
 pub(super) async fn requires_recipient_proof(
