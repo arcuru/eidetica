@@ -46,6 +46,14 @@ async fn login_records(instance: &Instance) -> Result<Vec<(String, crate::accoun
     crate::account::local_logins::records(instance).await
 }
 
+async fn read_policy_presence(instance: &Instance, account: &ID) -> Result<Vec<ID>> {
+    #[cfg(test)]
+    if tests::presence_read_fails(account) {
+        return Err(std::io::Error::other("injected policy presence read failure").into());
+    }
+    Box::pin(local_db::direct_policy_targets(instance, account)).await
+}
+
 type TrackingRows = BTreeMap<String, TrackedDatabase>;
 
 enum Reconcile<'a> {
@@ -273,7 +281,7 @@ impl Sync {
                             .push(source.clone());
                     }
                 } else if managed {
-                    match Box::pin(local_db::direct_policy_targets(&instance, account)).await {
+                    match read_policy_presence(&instance, account).await {
                         Ok(targets) => {
                             for target in &targets {
                                 additions
@@ -420,6 +428,13 @@ mod tests {
     tokio::task_local! {
         pub(super) static LOGIN_SCANS: Cell<usize>;
         static TRACKING_READS: RefCell<TrackingReads>;
+        static FAIL_POLICY_PRESENCE: ID;
+    }
+
+    pub(super) fn presence_read_fails(account: &ID) -> bool {
+        FAIL_POLICY_PRESENCE
+            .try_with(|id| id == account)
+            .unwrap_or(false)
     }
 
     pub(super) fn fail_tracking_read(account: &ID) -> bool {
@@ -610,6 +625,11 @@ mod tests {
             linked().await?.is_empty(),
             "last alias is being removed even though still listed"
         );
+        sync.reconcile_account_settings().await?;
+        assert!(
+            linked().await?.is_empty(),
+            "unrelated reconciliation relinked the removed login"
+        );
 
         owner
             .admin()
@@ -683,9 +703,21 @@ mod tests {
                 .await
                 .is_err()
         );
-        child_owner
-            .track_database(child.root_id(), &child_key, SyncSettings::disabled())
-            .await?;
+        let (write, decision) = FAIL_POLICY_PRESENCE
+            .scope(account.root_id().clone(), async {
+                let write = child_owner
+                    .track_database(child.root_id(), &child_key, SyncSettings::disabled())
+                    .await;
+                (write, inherited().await)
+            })
+            .await;
+        assert!(
+            decision.is_err(),
+            "unknown direct policy permitted a decision: {decision:?}"
+        );
+        assert!(matches!(write, Err(crate::Error::Account(error))
+            if matches!(*error, crate::account::AccountError::LocalStateSyncPending { .. })));
+        sync.reconcile_account_settings().await?;
         assert_eq!(
             inherited().await?,
             Some(SyncSettings::disabled()),
@@ -718,6 +750,43 @@ mod tests {
                 .get_combined_settings(child.root_id())
                 .await?
                 .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_disabled_login_still_projects_direct_policy_at_startup() -> Result<()> {
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+                .await?;
+        let key = owner.get_default_key()?;
+        let target = owner.create_database(Doc::new(), &key).await?;
+        owner
+            .track_database(target.root_id(), &key, SyncSettings::disabled())
+            .await?;
+        let engine = instance.require_local_engine()?;
+        let name = "login:owner";
+        let original = engine.local_account_record(name).await?.unwrap();
+        let mut disabled: serde_json::Value = serde_json::from_slice(&original)?;
+        disabled["info"]["status"] = serde_json::to_value(AccountStatus::Disabled)?;
+        assert!(
+            engine
+                .compare_exchange_local_account_record(
+                    name,
+                    Some(&original),
+                    &serde_json::to_vec(&disabled)?
+                )
+                .await?
+        );
+        assert!(instance.login_account("owner", "").await.is_err());
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let tx = sync.sync_tree.new_transaction().await?;
+        assert_eq!(
+            AccountSyncManager::new(&tx)
+                .effective_settings(&instance, target.root_id())
+                .await?,
+            Some(SyncSettings::disabled())
         );
         Ok(())
     }
