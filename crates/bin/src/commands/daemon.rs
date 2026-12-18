@@ -141,10 +141,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let web = web_listener.map(|listener| {
         let addr = listener.local_addr().expect("bound listener");
         println!("Dashboard listening on http://{addr}");
-        let app = web_router(instance.clone()).route_layer(middleware::from_fn_with_state(
-            dashboard.clone(),
-            dashboard_admission,
-        ));
+        let app = dashboard.protect(web_router(instance.clone()));
         let app = if shared_http_sync {
             println!("HTTP sync listening on http://{addr} (shared dashboard listener)");
             app.merge(HttpTransport::create_router(http_sync_handler(&instance)))
@@ -287,19 +284,31 @@ fn http_sync_shares_dashboard(
 }
 
 #[derive(Default)]
-struct DashboardAdmission {
+pub(super) struct DashboardAdmission {
     closed: AtomicBool,
     active: RwLock<()>,
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 impl DashboardAdmission {
-    async fn close_and_drain(&self, drain: Duration) -> Result<(), String> {
+    pub(super) fn protect(self: &Arc<Self>, router: axum::Router) -> axum::Router {
+        router.route_layer(middleware::from_fn_with_state(
+            self.clone(),
+            dashboard_admission,
+        ))
+    }
+
+    pub(super) async fn close_and_drain(&self, drain: Duration) -> Result<(), String> {
         // Close admission independently of the cancellable wait for handlers.
         self.closed.store(true, Ordering::Release);
         let _drained = tokio::time::timeout(drain, self.active.write())
             .await
             .map_err(|_| "dashboard requests did not drain before sync flush".to_string())?;
         Ok(())
+    }
+
+    pub(super) fn cancel_active(&self) {
+        self.cancel.send_replace(true);
     }
 }
 
@@ -317,10 +326,15 @@ async fn dashboard_admission(
     if admission.closed.load(Ordering::Acquire) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    next.run(request).await
+    let mut cancel = admission.cancel.subscribe();
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|cancelled| *cancelled) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        response = next.run(request) => response,
+    }
 }
 
-async fn drain_listener(
+pub(super) async fn drain_listener(
     task: &mut JoinHandle<Result<(), String>>,
     name: &str,
     timeout: Duration,
