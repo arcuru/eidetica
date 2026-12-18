@@ -36,7 +36,7 @@ use eidetica::{
     backend::database::{DbKind, InMemory, SqlxBackend},
     entry::ID,
     sync::{
-        DatabaseTicket, SyncError,
+        DatabaseTicket, Sync, SyncError,
         handler::{SyncHandler, SyncHandlerImpl},
         transports::{http::HttpTransport, iroh::IrohTransport},
     },
@@ -108,8 +108,7 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
     let startup: eidetica::Result<String> = async {
         sync.register_transport("iroh", IrohTransport::builder())
             .await?;
-        sync.register_transport("http", HttpTransport::builder())
-            .await?;
+        register_http_sync(&sync, args).await?;
         sync.accept_connections().await?;
         sync.get_server_address_for("iroh").await
     }
@@ -169,6 +168,11 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Server shut down");
     Ok(())
+}
+
+pub(super) async fn register_http_sync(sync: &Sync, args: &ServeArgs) -> eidetica::Result<()> {
+    sync.register_transport("http", super::http_sync_builder(&args.http_sync))
+        .await
 }
 
 fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {

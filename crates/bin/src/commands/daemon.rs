@@ -36,9 +36,9 @@ use eidetica::NewAccount;
 use eidetica::instance::InstanceError;
 use eidetica::service::ServiceServer;
 use eidetica::service::default_socket_path;
-use eidetica::sync::DatabaseTicket;
 use eidetica::sync::transports::http::HttpTransport;
 use eidetica::sync::transports::iroh::IrohTransport;
+use eidetica::sync::{DatabaseTicket, Sync};
 
 use super::serve::{http_sync_handler, web_router};
 use crate::backend::{create_backend, open_instance};
@@ -108,13 +108,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let startup: eidetica::Result<String> = async {
         sync.register_transport("iroh", IrohTransport::builder())
             .await?;
-        let mut http = HttpTransport::builder();
-        if let Some(bind) = args.http_sync_bind
-            && !shared_http_sync
-        {
-            http = http.bind(bind.to_string());
-        }
-        sync.register_transport("http", http).await?;
+        register_http_sync(&sync, args, shared_http_sync).await?;
         // Start each required listener explicitly: accept_connections() allows
         // partial success, which would hide a failed HTTP bind behind Iroh.
         sync.accept_connections_on("iroh").await?;
@@ -269,6 +263,20 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Daemon shut down");
     Ok(())
+}
+
+pub(super) async fn register_http_sync(
+    sync: &Sync,
+    args: &DaemonArgs,
+    shared_http_sync: bool,
+) -> eidetica::Result<()> {
+    let mut http = super::http_sync_builder(&args.http_sync);
+    if let Some(bind) = args.http_sync_bind
+        && !shared_http_sync
+    {
+        http = http.bind(bind.to_string());
+    }
+    sync.register_transport("http", http).await
 }
 
 fn http_sync_shares_dashboard(
@@ -480,6 +488,7 @@ mod tests {
             read_v1: false,
             sync_tickets: Vec::new(),
             http_sync_bind: None,
+            http_sync: Default::default(),
             socket: Some(socket.to_path_buf()),
             dashboard: false,
             dashboard_host: "127.0.0.1".into(),

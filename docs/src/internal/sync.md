@@ -88,8 +88,11 @@ Bootstrap, passive reads and recovery after missed writes can each return a whol
 The default allows substantially more than Iroh's 1 MiB response limit and uses the same working budget as one local service JSON frame.
 That frame limit does not constrain peer history: previously accepted HTTP histories above 64 MiB will no longer fit by default.
 There is no pagination; repeating the same pull with unchanged tips will not help.
-For larger histories, register `HttpTransport::builder().max_response_bytes(limit)` on the receiving engine with a larger finite byte budget before syncing.
-The stock daemon and `serve` use the default. Allow additional memory for concurrent transfers, buffer capacity and decoded entries.
+For larger histories, set `--http-sync-max-response-bytes <BYTES>` on the receiving `eidetica daemon` or `eidetica serve` process before retrying via HTTP.
+Library applications can register `HttpTransport::builder().max_response_bytes(limit)` on the receiving engine instead.
+The CLI flag accepts only positive byte counts that fit in the platform's `usize`; it has no unlimited setting.
+It applies to outbound HTTP peer sync even with no HTTP listener or with a shared dashboard listener, and does not change inbound HTTP, Iroh or local service frame limits.
+This is a budget per successful response, not a process memory limit. Allow additional memory for concurrent transfers, buffer capacity and decoded entries.
 
 ## Delegated database dependencies
 
