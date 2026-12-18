@@ -696,7 +696,8 @@ where
         }
     }
     for key in before.keys().filter(|key| !after.contains_key(*key)) {
-        table.delete(key).await?;
+        // The verified before-state already established that this row exists.
+        table.stage_delete(key)?;
         changed = true;
     }
     Ok(changed)
