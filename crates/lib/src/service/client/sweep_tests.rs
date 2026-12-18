@@ -284,14 +284,21 @@ async fn retirement_releases_sweep_awaiting_admission() {
         op = next_op(&mut peer) => assert!(matches!(op, DatabaseOp::GetStoreEntries { .. })),
     }
     let sweep = tokio::spawn(sweep_expired(conn.inner.clone(), BUDGET));
-    tokio::time::sleep(BUDGET * 2).await;
+    // The read has released admission. Wait until the sweep owns it and
+    // is draining the read's FIFO slot, then retire without polling the read.
+    tokio::time::timeout(TIMEOUT, async {
+        while conn.inner.authentication.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sweep did not acquire admission");
     conn.retire();
-    // The read's owner keeps awaiting it; its failure releases admission.
-    let (read, alive) = tokio::time::timeout(TIMEOUT, async { tokio::join!(held, sweep) })
+    let alive = tokio::time::timeout(TIMEOUT, sweep)
         .await
         .expect("retirement stranded the sweep");
-    assert!(read.is_err());
     assert!(!alive.unwrap(), "sweep did not observe retirement");
+    assert!(tokio::time::timeout(TIMEOUT, held).await.unwrap().is_err());
     assert!(
         tokio::time::timeout(TIMEOUT, read_frame::<_, ServiceRequest>(&mut peer))
             .await

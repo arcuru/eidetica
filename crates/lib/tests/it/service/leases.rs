@@ -553,7 +553,11 @@ async fn test_lease_observed_contention_does_not_block_dispatch() {
 
     struct Contention(std::sync::Arc<tokio::sync::Notify>);
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Contention {
-        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
             if event.metadata().name() == "lease_contended" {
                 self.0.notify_one();
             }
@@ -568,14 +572,12 @@ async fn test_lease_observed_contention_does_not_block_dispatch() {
             use tracing::instrument::WithSubscriber;
             let held = std::sync::Arc::new(tokio::sync::Notify::new());
             let subscriber = tracing_subscriber::registry().with(Contention(held.clone()));
-            let (winner, ()) = tokio::join!(
-                lease.wait_acquire().with_subscriber(subscriber),
-                async {
+            let (winner, ()) =
+                tokio::join!(lease.wait_acquire().with_subscriber(subscriber), async {
                     held.notified().await;
                     db2.snapshot().await.unwrap();
                     holder.release().await.unwrap();
-                }
-            );
+                });
             winner.unwrap()
         })
         .await

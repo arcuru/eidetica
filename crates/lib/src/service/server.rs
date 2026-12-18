@@ -2406,7 +2406,10 @@ mod tests {
                 key.root
             );
             let err = result.unwrap_err();
-            assert!(err.to_string().contains("[auth::PermissionDenied]"), "{err}");
+            assert!(
+                err.to_string().contains("[auth::PermissionDenied]"),
+                "{err}"
+            );
         }
         drop(client);
         handler.await.unwrap().unwrap();
