@@ -140,7 +140,7 @@ impl PerDbCallbackEntry {
 /// An error or cancelled future can leave durable changes behind, so a
 /// stream must not survive an abandoned publication as if it were current.
 pub(crate) struct Publication {
-    pub(super) _guard: tokio::sync::OwnedMutexGuard<()>,
+    pub(super) lock: Arc<tokio::sync::OwnedMutexGuard<()>>,
     pub(super) entries: super::PerDbCallbackVec,
 }
 
@@ -155,6 +155,25 @@ impl Drop for Publication {
 }
 
 impl Publication {
+    /// Dropping a SQL future cannot recall a submitted COMMIT. Let the
+    /// in-flight mutation settle even if its caller disappears. Drop still
+    /// retires existing streams, and replacement registrations must wait for
+    /// the last lock owner even when there were no streams at write time.
+    pub(crate) async fn mutate(
+        &self,
+        mutation: impl Future<Output = crate::Result<()>> + Send + 'static,
+    ) -> crate::Result<()> {
+        let lock = self.lock.clone();
+        tokio::spawn(async move {
+            let _lock = lock;
+            mutation.await
+        })
+        .await
+        .map_err(|error| BackendError::StateInconsistency {
+            reason: format!("Tree mutation interrupted: {error}"),
+        })?
+    }
+
     pub(super) async fn publish(
         &mut self,
         backend: &dyn BackendImpl,

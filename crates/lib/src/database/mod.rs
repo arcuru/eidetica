@@ -2164,14 +2164,19 @@ impl Database {
                 //    logic as the legacy `get_tree`-walk verify, just
                 //    bounded to the Unverified region.
                 let mut dependencies: HashMap<ID, HashSet<ID>> = HashMap::new();
+                let update = |id: &ID, status| {
+                    let backend = backend.clone();
+                    let id = id.clone();
+                    guard.mutate(
+                        async move { backend.update_verification_status(&id, status).await },
+                    )
+                };
                 for id in &order {
                     let entry = unverified.get(id).expect("topo id is in set");
                     match self.get_historical_settings_for_entry(entry).await? {
                         PinnedSettings::Incomplete => report.still_unverified += 1,
                         PinnedSettings::Invalid => {
-                            backend
-                                .update_verification_status(id, VerificationStatus::Failed)
-                                .await?;
+                            update(id, VerificationStatus::Failed).await?;
                             report.failed += 1;
                         }
                         PinnedSettings::Complete(auth_settings) => {
@@ -2196,14 +2201,10 @@ impl Database {
                                 Err(e) => return Err(e),
                             };
                             if valid {
-                                backend
-                                    .update_verification_status(id, VerificationStatus::Verified)
-                                    .await?;
+                                update(id, VerificationStatus::Verified).await?;
                                 report.verified += 1;
                             } else {
-                                backend
-                                    .update_verification_status(id, VerificationStatus::Failed)
-                                    .await?;
+                                update(id, VerificationStatus::Failed).await?;
                                 report.failed += 1;
                             }
                         }

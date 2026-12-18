@@ -1964,13 +1964,11 @@ impl Transaction {
                 )
                 .await?;
         } else {
+            // Bootstrap uses a placeholder database until the signed genesis
+            // entry determines the real tree to lock and publish.
+            let tree = if is_genesis { &id } else { self.db.root_id() };
             instance
-                .put_entry(
-                    self.db.root_id(),
-                    verification_status,
-                    entry.clone(),
-                    WriteSource::Local,
-                )
+                .put_entry(tree, verification_status, entry, WriteSource::Local)
                 .await?;
         }
 

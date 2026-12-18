@@ -1637,6 +1637,18 @@ impl Instance {
             .await
     }
 
+    fn validate_entry_for_tree(tree_id: &ID, entry: &Entry) -> Result<()> {
+        // The backend indexes entries by their own root, not the caller's tree.
+        if entry.root().as_ref().unwrap_or_else(|| entry.id_ref()) != tree_id {
+            return Err(BackendError::EntryNotInTree {
+                entry_id: entry.id(),
+                tree_id: tree_id.clone(),
+            }
+            .into());
+        }
+        entry.validate()
+    }
+
     /// Write an entry while the caller holds this tree's write lock.
     pub(crate) async fn put_entry_under_tree_lock(
         &self,
@@ -1646,22 +1658,24 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
-        let guard = self.begin_publication(guard, tree_id);
-        self.backend()
-            .write_entry(verification, entry, source)
-            .await?;
-        // Connected writes are published only by the daemon. Locally even
-        // Unverified/Failed insertion can change an opt-in selected frontier.
-        if self.backend().local_engine().is_some() {
-            self.publish_write(
-                guard,
-                tree_id,
-                source,
-                verification == VerificationStatus::Verified,
-            )
-            .await?;
+        Self::validate_entry_for_tree(tree_id, &entry)?;
+        let backend = self.backend().clone();
+        // Connected writes are published only by the daemon.
+        if backend.local_engine().is_none() {
+            return backend.write_entry(verification, entry, source).await;
         }
-        Ok(())
+        let guard = self.begin_publication(guard, tree_id);
+        guard
+            .mutate(async move { backend.write_entry(verification, entry, source).await })
+            .await?;
+        // Even Unverified/Failed insertion can change an opt-in frontier.
+        self.publish_write(
+            guard,
+            tree_id,
+            source,
+            verification == VerificationStatus::Verified,
+        )
+        .await
     }
 
     /// Store a batch as Unverified, publish any opt-in frontier change, then
@@ -1689,16 +1703,9 @@ impl Instance {
         tree_id: &ID,
         entries: Vec<Entry>,
     ) -> Result<crate::database::VerifyReport> {
-        // Validate the entire envelope before the first write. The backend files
-        // entries under their own root, not under this caller-supplied tree.
+        // Reject invalid batches before any write or publication can begin.
         for entry in &entries {
-            if entry.root().unwrap_or_else(|| entry.id()) != *tree_id {
-                return Err(BackendError::EntryNotInTree {
-                    entry_id: entry.id(),
-                    tree_id: tree_id.clone(),
-                }
-                .into());
-            }
+            Self::validate_entry_for_tree(tree_id, entry)?;
         }
         if entries.is_empty() {
             return Ok(crate::database::VerifyReport::default());
@@ -1712,7 +1719,8 @@ impl Instance {
             let mut count = 0;
             let mut ingestion = Ok(());
             for entry in entries {
-                if let Err(error) = self.backend().put(entry).await {
+                let backend = self.backend().clone();
+                if let Err(error) = guard.mutate(async move { backend.put(entry).await }).await {
                     ingestion = Err(error);
                     break;
                 }
@@ -1800,7 +1808,7 @@ impl Instance {
             .cloned()
             .unwrap_or_default();
         watch::Publication {
-            _guard: guard,
+            lock: Arc::new(guard),
             entries,
         }
     }

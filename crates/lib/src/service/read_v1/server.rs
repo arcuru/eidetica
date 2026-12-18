@@ -615,11 +615,14 @@ fn check_watch_cut(snapshot: &Snapshot) -> Result<(), ReadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NewAccount, PrivateKey, backend::database::InMemory, crdt::Doc};
+    use crate::{
+        Entry, Error, ID, NewAccount, PrivateKey,
+        backend::{BackendError, VerificationStatus, database::InMemory},
+        crdt::Doc,
+        instance::WriteSource,
+    };
 
-    #[tokio::test]
-    async fn stalled_watch_releases_only_failed_scope_and_survives_slot_reuse() {
-        use crate::{Entry, ID, backend::VerificationStatus, instance::WriteSource};
+    async fn watch_database() -> (Instance, Database) {
         let (instance, _) =
             Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("watch"))
                 .await
@@ -627,6 +630,116 @@ mod tests {
         let db = Database::create(&instance, PrivateKey::generate(), Doc::new())
             .await
             .unwrap();
+        (instance, db)
+    }
+
+    fn watch_child(root: &ID, parent: ID) -> Entry {
+        Entry::builder(root.clone())
+            .add_parent(parent)
+            .set_height(1)
+            .set_subtree_data("data", [1])
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn wrong_tree_entry_is_not_stored() {
+        let (instance, db) = watch_database().await;
+        let other = Database::create(&instance, PrivateKey::generate(), Doc::new())
+            .await
+            .unwrap();
+        let root = db.root_id();
+        let other_root = other.root_id();
+        let wrong = watch_child(other_root, other_root.clone());
+        let id = wrong.id();
+        let backend = instance.require_local_engine().unwrap();
+
+        let single = instance
+            .put_entry(
+                root,
+                VerificationStatus::Unverified,
+                wrong.clone(),
+                WriteSource::Remote,
+            )
+            .await;
+        let batch = instance.put_remote_entries(root, vec![wrong]).await;
+        for error in [single.unwrap_err(), batch.unwrap_err()] {
+            assert!(matches!(
+                error,
+                Error::Backend(e) if matches!(e.as_ref(), BackendError::EntryNotInTree {
+                    entry_id, tree_id
+                } if entry_id == &id && tree_id == root)
+            ));
+        }
+        assert!(matches!(backend.get(&id).await, Err(e) if e.is_not_found()));
+    }
+
+    #[tokio::test]
+    async fn structurally_invalid_entry_does_not_invalidate_healthy_streams() {
+        let (instance, db) = watch_database().await;
+        let root = db.root_id();
+        let initial = db.snapshot().await.unwrap();
+        let owner = WatchOwner::new();
+        let verified = owner.0.reserve().unwrap().unwrap();
+        let diagnostic = owner.0.reserve().unwrap().unwrap();
+        let mut updates = verified
+            .install(&instance, db.clone(), initial.clone())
+            .unwrap();
+        let mut diagnostic_updates = diagnostic
+            .install(&instance, db.clone().allow_unverified(), initial.clone())
+            .unwrap();
+        assert_eq!(updates.next().await, Some(initial.clone()));
+        assert_eq!(diagnostic_updates.next().await, Some(initial));
+
+        let valid = watch_child(root, root.clone());
+        // Build via deserialization to bypass EntryBuilder's validation.
+        let mut raw = serde_json::to_value(&valid).unwrap();
+        raw["tree"]["parents"] = serde_json::json!([]);
+        let invalid: Entry = serde_json::from_value(raw).unwrap();
+        assert!(invalid.validate().is_err());
+        let invalid_id = invalid.id();
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Verified,
+                invalid.clone(),
+                WriteSource::Local,
+            )
+            .await
+            .unwrap_err();
+        instance
+            .put_remote_entries(root, vec![valid.clone(), invalid])
+            .await
+            .unwrap_err();
+        let backend = instance.require_local_engine().unwrap();
+        for id in [&invalid_id, valid.id_ref()] {
+            assert!(matches!(backend.get(id).await, Err(e) if e.is_not_found()));
+        }
+        assert_eq!(instance.write_callback_count(root), 2);
+
+        let cut = Snapshot::new(vec![valid.id()]);
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Verified,
+                valid,
+                WriteSource::Local,
+            )
+            .await
+            .unwrap();
+        for stream in [&mut updates, &mut diagnostic_updates] {
+            assert_eq!(
+                timeout(Duration::from_secs(2), stream.next())
+                    .await
+                    .unwrap(),
+                Some(cut.clone())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_watch_releases_only_failed_scope_and_survives_slot_reuse() {
+        let (instance, db) = watch_database().await;
         let root = db.root_id();
         let initial = db.snapshot().await.unwrap();
         let owner = WatchOwner::new();
@@ -648,15 +761,7 @@ mod tests {
             .unwrap()
             .fail_verified_read
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let child = |parent: ID| {
-            Entry::builder(root.clone())
-                .add_parent(parent)
-                .set_height(1)
-                .set_subtree_data("data", [1])
-                .build()
-                .unwrap()
-        };
-        let entry = child(root.clone());
+        let entry = watch_child(root, root.clone());
         let id = entry.id();
         instance
             .put_entry(
@@ -686,7 +791,7 @@ mod tests {
 
         // put succeeds, but a missing parent prevents promotion. No stream
         // may wait silently on a cut from before the partial commit.
-        let orphan = child(ID::from_bytes(b"missing"));
+        let orphan = watch_child(root, ID::from_bytes(b"missing"));
         let id = orphan.id();
         instance
             .put_entry(
@@ -713,15 +818,75 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn shutdown_releases_watch_resources_without_polling_consumer() {
-        let (instance, _) =
-            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("watch"))
-                .await
-                .unwrap();
-        let db = Database::create(&instance, PrivateKey::generate(), Doc::new())
+    async fn cancelled_write_orders_fresh_watch_after_sql_commit() {
+        use crate::{
+            auth::{KeyHint, SigKey},
+            backend::database::SqlxBackend,
+        };
+        use futures_util::FutureExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sql = SqlxBackend::open_sqlite(dir.path().join("watch.db"))
             .await
             .unwrap();
+        let (instance, _) =
+            Instance::create_backend(Box::new(sql), NewAccount::passwordless("watch"))
+                .await
+                .unwrap();
+        let key = PrivateKey::generate();
+        let public = key.public_key();
+        let db = Database::create(&instance, key, Doc::new()).await.unwrap();
+        let root = db.root_id();
+        let initial = db.snapshot().await.unwrap();
+        let entry = watch_child(root, root.clone());
+        let expected = Snapshot::new(vec![entry.id()]);
+        let backend = instance.require_local_engine().unwrap();
+        let sql = backend.as_any().downcast_ref::<SqlxBackend>().unwrap();
+        let (pause, ready) = tokio::sync::oneshot::channel();
+        *sql.pause_put_commit.lock().unwrap() = Some(pause);
+        let mut write = Box::pin(instance.put_entry(
+            root,
+            VerificationStatus::Unverified,
+            entry,
+            WriteSource::Remote,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let release = tokio::select! {
+            result = &mut write => panic!("write ended before commit gate: {result:?}"),
+            result = timeout_at(deadline, ready) => result.unwrap().unwrap(),
+        };
+        drop(write);
+
+        // A second WAL connection could read the old cut while COMMIT is pending.
+        // Registration must instead wait, even with no prior subscriptions.
+        let owner = WatchOwner::new();
+        let lease = owner.0.reserve().unwrap().unwrap();
+        let scope = ReadScope::AllowUnverified;
+        let plan = Plan {
+            database: root.clone(),
+            identity: SigKey::Direct {
+                hint: KeyHint::from_pubkey(&public),
+            },
+            key: public,
+            watch: Some(scope),
+        };
+        let mut registration =
+            Box::pin(register(&instance, &plan, scope, initial, deadline, &lease));
+        assert!(instance.tree_lock(root).try_lock().is_err());
+        assert!(registration.as_mut().now_or_never().is_none());
+        release.send(()).unwrap();
+        let mut snapshots = registration.await.unwrap();
+        assert_eq!(
+            timeout_at(deadline, snapshots.next()).await.unwrap(),
+            Some(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_watch_resources_without_polling_consumer() {
+        let (instance, db) = watch_database().await;
         let initial = db.snapshot().await.unwrap();
         for signal in [true, false] {
             let owner = WatchOwner::new();
