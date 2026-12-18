@@ -218,6 +218,9 @@ pub struct BackgroundSync {
 /// periodic sync can hold open. Bounds a large peer set; well above the point
 /// where the work stops being dominated by any single unreachable peer.
 const MAX_CONCURRENT_PEER_SYNCS: usize = 16;
+// Leave room for concurrent multi-address races without opening a socket for
+// every address supplied by arbitrarily many foreground callers.
+const MAX_CONCURRENT_DIALS: usize = 128;
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 
 /// Drop inline sync work before the engine starts its joined cleanup.
@@ -510,8 +513,22 @@ impl BackgroundSync {
                 span,
                 address,
                 cancel,
-                response,
+                mut response,
             } => {
+                if response.is_closed() || cancel.has_changed().is_err() {
+                    return;
+                }
+                while let Some(result) = dials.try_join_next() {
+                    if let Err(e) = result {
+                        tracing::error!("Background sync dial task failed: {e}");
+                    }
+                }
+                // Never wait for a slot on the command loop or spawn a waiter.
+                if dials.len() >= MAX_CONCURRENT_DIALS {
+                    let _ = response.send(Err(SyncError::RequestOverloaded.into()));
+                    return;
+                }
+
                 // Served off the loop, for the same reason as SendRequest
                 // below: a handshake is aimed at a peer this engine has never
                 // reached, which is precisely the peer most likely not to be
@@ -539,6 +556,7 @@ impl BackgroundSync {
                                             "Dial abandoned: another address won the race"
                                         );
                                     }
+                                    () = response.closed() => {}
                                     result = conn::run_handshake(ctx, address) => {
                                         let _ = response.send(result);
                                     }

@@ -54,8 +54,8 @@ impl Sync {
     /// the usual outcome of bootstrapping with one — needs that key here.
     ///
     /// If the engine returns [`SyncError::RequestOverloaded`], retry with
-    /// backoff. A pull may already have completed before the reverse send was
-    /// rejected. Dependency failures can carry overload inside [`SyncError::PartialSync`].
+    /// backoff. A pull may already have completed if it was the reverse send
+    /// that was rejected. Dependency failures can carry overload inside [`SyncError::PartialSync`].
     #[tracing::instrument(skip_all, fields(peer = %peer_pubkey, tree = %tree_id))]
     pub async fn sync_tree_with_peer_as(
         &self,

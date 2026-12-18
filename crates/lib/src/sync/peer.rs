@@ -306,6 +306,8 @@ impl Sync {
     ///
     /// This method initiates a connection to a peer, performs the handshake protocol,
     /// and automatically registers the peer if successful.
+    /// If the local engine returns [`SyncError::RequestOverloaded`], no handshake
+    /// was started for this dial; retry with backoff.
     ///
     /// # Arguments
     /// * `address` - The address of the peer to connect to
