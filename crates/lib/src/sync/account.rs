@@ -1,7 +1,6 @@
 //! AccountSession synchronization methods for the sync system.
 
-use std::collections::{BTreeMap, HashMap};
-use tracing::{debug, info};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Sync, SyncError, account_sync_manager::AccountSyncManager};
 use crate::{
@@ -22,6 +21,10 @@ async fn read_tracked(
     account_id: &ID,
     managed: bool,
 ) -> Result<Option<BTreeMap<String, TrackedDatabase>>> {
+    #[cfg(test)]
+    if tests::fail_tracking_read(account_id) {
+        return Ok(None);
+    }
     if !managed {
         let scope = local_state::LocalScope::background(login_id, account_id);
         return Ok(Some(local_state::read(instance, &scope).await?.databases));
@@ -33,6 +36,35 @@ async fn read_tracked(
             Ok(None)
         }
     }
+}
+
+async fn login_records(instance: &Instance) -> Result<Vec<(String, crate::account::AccountInfo)>> {
+    #[cfg(test)]
+    tests::LOGIN_SCANS
+        .try_with(|scans| scans.set(scans.get() + 1))
+        .ok();
+    crate::account::local_logins::records(instance).await
+}
+
+type TrackingRows = BTreeMap<String, TrackedDatabase>;
+
+enum Reconcile<'a> {
+    All,
+    Changed(&'a str, &'a ID),
+    Remove(&'a str),
+}
+
+fn activation_token(rows: &TrackingRows, managed: bool) -> Result<Snapshot> {
+    let tracked: Vec<_> = rows.values().collect();
+    let bytes = if managed {
+        // Canonicalize the settings' property maps as well as the row order.
+        serde_json::to_value(("consistent-direct-policy-v2", tracked))
+            .and_then(|value| serde_json::to_vec(&value))
+    } else {
+        serde_json::to_vec(&("direct-serving-policy-v1", tracked))
+    }
+    .map_err(|_| crate::account::AccountError::InvalidLocalState)?;
+    Ok(Snapshot::from(vec![ID::from_bytes(bytes)]))
 }
 
 fn source_id(managed: bool, login: &str, account: &ID) -> String {
@@ -47,7 +79,7 @@ async fn active_sources(
     instance: &Instance,
     managed: bool,
 ) -> Result<HashMap<String, (String, ID)>> {
-    Ok(crate::account::local_logins::records(instance)
+    Ok(login_records(instance)
         .await?
         .into_iter()
         .filter(|(_, info)| info.status == AccountStatus::Active)
@@ -166,17 +198,22 @@ impl Sync {
         login_id: impl AsRef<str>,
         preferences_db_id: &ID,
     ) -> Result<()> {
-        self.sync_preferences(login_id.as_ref(), preferences_db_id)
+        self.project_account_settings(Reconcile::Changed(login_id.as_ref(), preferences_db_id))
             .await
     }
 
     /// Reconcile a committed managed working set. The Account is taken from
     /// the validated local database binding, not from a client parameter.
     pub(crate) async fn sync_managed_account(&self, account_id: &ID) -> Result<()> {
-        self.sync_preferences("", account_id).await
+        self.project_account_settings(Reconcile::Changed("", account_id))
+            .await
     }
 
-    async fn sync_preferences(&self, login_id: &str, preferences_db_id: &ID) -> Result<()> {
+    pub(crate) async fn reconcile_account_settings(&self) -> Result<()> {
+        self.project_account_settings(Reconcile::All).await
+    }
+
+    async fn project_account_settings(&self, request: Reconcile<'_>) -> Result<()> {
         // Native CAS protects each login's inputs, not the shared scalar
         // linked-account lists derived from them. Serialize every entry point.
         let _guard = self.reconciliation.lock().await;
@@ -186,103 +223,146 @@ impl Sync {
             .local_account_state_format()
             .await?
             == LocalAccountStateFormat::Managed;
-        let source = source_id(managed, login_id, preferences_db_id);
-        let user_uuid_str = source.as_str();
-        let login_accounts = active_sources(&instance, managed).await?;
+        let mut active = active_sources(&instance, managed).await?;
+        // Managed notifications also retry previously unreadable Accounts. A
+        // removed login alias does not retire an exact Account still in use.
+        let all = managed || matches!(request, Reconcile::All);
+        let only = match request {
+            Reconcile::All => None,
+            Reconcile::Changed(login, account) => Some(source_id(managed, login, account)),
+            Reconcile::Remove(login) => {
+                if !managed {
+                    active.remove(login);
+                }
+                Some(login.to_owned())
+            }
+        };
+        let selected = |source: &str| all || only.as_deref() == Some(source);
 
-        // CRITICAL: Single transaction for all sync tree updates
         let tx = self.sync_tree.new_transaction().await?;
-        let user_mgr = AccountSyncManager::new(&tx);
+        let manager = AccountSyncManager::new(&tx);
+        let mut observations = HashMap::new();
+        let mut tokens = BTreeMap::new();
+        let mut unchanged_native = HashSet::new();
+        let mut additions = BTreeMap::<ID, Vec<String>>::new();
+        for (source, (login, account)) in active.iter().filter(|(source, _)| selected(source)) {
+            let rows = read_tracked(&instance, login, account, managed).await?;
+            let token = rows
+                .as_ref()
+                .map(|rows| activation_token(rows, managed))
+                .transpose()?;
+            let old = manager.get_tracked_account_state(source).await?;
+            // Native removals retain their last token so an unchanged login
+            // does not relink. Managed tokens from older builds are not proof
+            // that all contributors were read successfully.
+            if !managed
+                && old.as_ref().is_some_and(|(_, tips)| {
+                    token.as_ref().is_some_and(|token| token.tips() == tips)
+                })
+            {
+                unchanged_native.insert(source.clone());
+            } else {
+                if let Some(rows) = &rows {
+                    for row in rows.values() {
+                        additions
+                            .entry(row.database_id.clone())
+                            .or_default()
+                            .push(source.clone());
+                    }
+                }
+                tokens.insert(source.clone(), (account, old, token));
+            }
+            observations.insert(source.clone(), rows);
+        }
 
-        // Ensure user is tracked, get their current preferences state
-        let old_tips = match user_mgr.get_tracked_account_state(user_uuid_str).await? {
-            Some((_stored_prefs_db_id, tips)) => tips,
-            None => {
-                // AccountSession not yet tracked - register them
-                user_mgr
-                    .track_account_preferences(user_uuid_str, preferences_db_id)
-                    .await?;
-                Vec::new() // Empty tips means this is first sync
+        let mut changed = false;
+        let mut incomplete = HashSet::new();
+        let mut targets: BTreeMap<_, _> = manager.linked_databases().await?.into_iter().collect();
+        for target in additions.keys() {
+            targets.entry(target.clone()).or_default();
+        }
+        for (target, previous) in targets {
+            let added = additions.remove(&target).unwrap_or_default();
+            let updates = |source: &str| selected(source) && !unchanged_native.contains(source);
+            if added.is_empty() && !previous.iter().any(|source| updates(source)) {
+                continue;
             }
-        };
+            let key = target.to_string();
+            let mut sources = previous.clone();
+            sources.retain(|source| {
+                !updates(source)
+                    || match observations.get(source) {
+                        // An unreadable active source is still a direct policy;
+                        // an inactive source has no remaining contribution.
+                        Some(None) => true,
+                        Some(Some(rows)) => rows.contains_key(&key),
+                        None => false,
+                    }
+            });
+            let existing: HashSet<_> = sources.iter().cloned().collect();
+            let mut added = added;
+            added.sort();
+            sources.extend(
+                added
+                    .into_iter()
+                    .filter(|source| !existing.contains(source)),
+            );
+            if sources != previous {
+                manager.set_linked_accounts(&target, &sources).await?;
+                changed = true;
+            }
+            if sources.is_empty() {
+                continue;
+            }
+            let mut settings = Vec::new();
+            let mut complete = true;
+            for source in &sources {
+                let Some((login, account)) = active.get(source) else {
+                    continue;
+                };
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    observations.entry(source.clone())
+                {
+                    slot.insert(read_tracked(&instance, login, account, managed).await?);
+                }
+                match &observations[source] {
+                    Some(rows) => {
+                        settings.extend(rows.get(&key).map(|row| row.sync_settings.clone()))
+                    }
+                    None => complete = false,
+                }
+            }
+            if !complete {
+                incomplete.extend(sources);
+            }
+            if settings.iter().any(|policy| policy.sync_enabled) {
+                settings.retain(|policy| policy.sync_enabled);
+            }
+            let combined = merge_sync_settings(settings);
+            if manager.get_combined_settings(&target).await?.as_ref() != Some(&combined) {
+                manager.set_combined_settings(&target, &combined).await?;
+                changed = true;
+            }
+        }
 
-        let local = match login_accounts.get(user_uuid_str) {
-            Some((login, account)) => read_tracked(&instance, login, account, managed).await?,
-            None => Some(BTreeMap::new()),
-        };
-        let Some(local) = local else {
-            // Keep existing links as direct policies. Their own unreadable
-            // contributions are suppressed; other readable Accounts still count.
-            // A fresh read must reconcile even if its rows have not changed.
-            if old_tips.is_empty() {
-                return Ok(());
+        for (source, (account, old, token)) in tokens {
+            let tips = token
+                .as_ref()
+                .filter(|_| !incomplete.contains(&source))
+                .map_or(&[][..], Snapshot::tips);
+            match old {
+                Some((_, old_tips)) if old_tips != tips => {}
+                None if !tips.is_empty() => {
+                    manager.track_account_preferences(&source, account).await?
+                }
+                _ => continue,
             }
-            for target in user_mgr.get_linked_databases(user_uuid_str).await? {
-                refresh_combined_settings(&instance, &user_mgr, &target, managed, &login_accounts)
-                    .await?;
-            }
-            user_mgr.update_tracked_tips(user_uuid_str, &[]).await?;
+            manager.update_tracked_tips(&source, tips).await?;
+            changed = true;
+        }
+        if changed {
             tx.commit().await?;
-            return Ok(());
-        };
-        let mut all_tracked: Vec<_> = local.into_values().collect();
-        all_tracked.sort_by_key(|tracked| tracked.database_id.to_string());
-        // Version the observer-local token: old projections omitted disabled
-        // direct policies even when preferences have not changed.
-        let bytes = serde_json::to_vec(&("direct-serving-policy-v1", &all_tracked))
-            .map_err(|_| crate::account::AccountError::InvalidLocalState)?;
-        let current_snapshot = Snapshot::from(vec![ID::from_bytes(bytes)]);
-        if current_snapshot == Snapshot::from(old_tips) {
-            return Ok(());
         }
-
-        // Get databases user previously tracked
-        let old_databases = user_mgr.get_linked_databases(user_uuid_str).await?;
-
-        // Build set of current database IDs
-        let current_databases: std::collections::HashSet<_> =
-            all_tracked.iter().map(|t| t.database_id.clone()).collect();
-
-        // Track which databases need settings recomputation
-        let mut affected_databases = std::collections::HashSet::new();
-
-        // Remove user from databases they no longer track
-        for old_db in &old_databases {
-            if !current_databases.contains(old_db) {
-                user_mgr
-                    .unlink_account_from_database(old_db, user_uuid_str)
-                    .await?;
-                affected_databases.insert(old_db.clone());
-                debug!(login_id = %user_uuid_str, database_id = %old_db, "Removed user from database");
-            }
-        }
-
-        // Add/update user for current databases
-        // Disabled direct tracking is still an explicit policy. Dropping it
-        // would incorrectly restore inherited dependency serving settings.
-        for tracked in &all_tracked {
-            user_mgr
-                .link_account_to_database(&tracked.database_id, user_uuid_str)
-                .await?;
-            affected_databases.insert(tracked.database_id.clone());
-        }
-
-        // Recompute combined settings for all affected databases
-        let affected_count = affected_databases.len();
-        for db_id in affected_databases {
-            refresh_combined_settings(&instance, &user_mgr, &db_id, managed, &login_accounts)
-                .await?;
-        }
-
-        // Update stored tips to reflect processed state
-        user_mgr
-            .update_tracked_tips(user_uuid_str, current_snapshot.tips())
-            .await?;
-
-        // Commit all changes atomically
-        tx.commit().await?;
-
-        info!(login_id = %user_uuid_str, affected_count = affected_count, "Updated user database sync configuration");
         Ok(())
     }
 
@@ -297,84 +377,197 @@ impl Sync {
     /// # Returns
     /// A Result indicating success or an error.
     pub async fn remove_account(&self, login_id: impl AsRef<str>) -> Result<()> {
-        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-        if instance
-            .require_local_engine()?
-            .local_account_state_format()
-            .await?
-            == LocalAccountStateFormat::Managed
-        {
-            // The current login directory, not a single alias teardown,
-            // determines whether this source still has an active binding.
-            return self.reconcile_account_settings().await;
-        }
-        let _guard = self.reconciliation.lock().await;
-        let user_uuid_str = login_id.as_ref();
-        let tx = self.sync_tree.new_transaction().await?;
-        let user_mgr = AccountSyncManager::new(&tx);
-
-        // Get all databases this user was tracking
-        let databases = user_mgr.get_linked_databases(user_uuid_str).await?;
-
-        let login_accounts = active_sources(&instance, false).await?;
-        // Remove user from each database
-        for db_id in &databases {
-            user_mgr
-                .unlink_account_from_database(db_id, user_uuid_str)
-                .await?;
-
-            refresh_combined_settings(&instance, &user_mgr, db_id, false, &login_accounts).await?;
-        }
-
-        tx.commit().await?;
-
-        info!(login_id = %user_uuid_str, database_count = databases.len(), "Removed user from sync system");
-        Ok(())
+        self.project_account_settings(Reconcile::Remove(login_id.as_ref()))
+            .await
     }
-}
-
-/// Keep disabled direct preferences distinct from no tracking; otherwise a
-/// remaining disabled user would inherit another database's serving policy.
-async fn refresh_combined_settings(
-    instance: &Instance,
-    manager: &AccountSyncManager<'_>,
-    database: &ID,
-    managed: bool,
-    login_accounts: &HashMap<String, (String, ID)>,
-) -> Result<()> {
-    let mut settings = Vec::new();
-    let key = database.to_string();
-    let sources = manager.get_linked_accounts(database).await?;
-    if sources.is_empty() {
-        return Ok(());
-    } // The last unlink removed the record.
-    for source in sources {
-        let Some((login, account)) = login_accounts.get(&source) else {
-            continue;
-        };
-        if let Some(rows) = read_tracked(instance, login, account, managed).await?
-            && let Some(tracked) = rows.get(&key)
-        {
-            settings.push(tracked.sync_settings.clone());
-        }
-    }
-    if settings.iter().any(|policy| policy.sync_enabled) {
-        settings.retain(|policy| policy.sync_enabled);
-    }
-    manager
-        .set_combined_settings(database, &merge_sync_settings(settings))
-        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NewAccount, account::SyncSettings, backend::database::InMemory, crdt::Doc};
+    use crate::{
+        NewAccount,
+        account::SyncSettings,
+        backend::{BackendImpl, database::InMemory},
+        crdt::Doc,
+    };
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct TrackingReads {
+        counts: HashMap<ID, usize>,
+        fail: Option<(ID, usize)>,
+    }
+
+    tokio::task_local! {
+        pub(super) static LOGIN_SCANS: Cell<usize>;
+        static TRACKING_READS: RefCell<TrackingReads>;
+    }
+
+    pub(super) fn fail_tracking_read(account: &ID) -> bool {
+        TRACKING_READS
+            .try_with(|reads| {
+                let mut reads = reads.borrow_mut();
+                let count = reads.counts.entry(account.clone()).or_default();
+                *count += 1;
+                let count = *count;
+                reads
+                    .fail
+                    .as_ref()
+                    .is_some_and(|(id, at)| id == account && *at == count)
+            })
+            .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn startup_projection_uses_one_observation_per_source() -> Result<()> {
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let key = owner.get_default_key()?;
+        let mut targets = Vec::new();
+        for _ in 0..3 {
+            let target = owner.create_database(Doc::new(), &key).await?;
+            owner
+                .track_database(target.root_id(), &key, SyncSettings::enabled())
+                .await?;
+            targets.push(target.root_id().clone());
+        }
+        let account = owner.account().id().clone();
+        owner
+            .admin()
+            .await?
+            .register_account_login(
+                &account,
+                owner.get_signing_key(&key)?,
+                NewAccount::passwordless("alias"),
+            )
+            .await?;
+        TRACKING_READS
+            .scope(
+                RefCell::new(TrackingReads {
+                    fail: Some((account.clone(), 2)),
+                    ..TrackingReads::default()
+                }),
+                LOGIN_SCANS.scope(Cell::new(0), async {
+                    instance.enable_sync().await?;
+                    let sync = instance.sync().unwrap();
+                    // A second pass has unchanged rows, and must not bless a partial first pass.
+                    TRACKING_READS.with(|reads| reads.borrow_mut().fail = None);
+                    sync.initialize_account_settings().await?;
+                    let tx = sync.sync_tree.new_transaction().await?;
+                    let manager = AccountSyncManager::new(&tx);
+                    for target in targets {
+                        assert!(
+                            manager
+                                .get_combined_settings(&target)
+                                .await?
+                                .unwrap()
+                                .sync_enabled,
+                            "startup persisted a disabled policy despite unchanged enabled tracking"
+                        );
+                    }
+                    assert_eq!(
+                        LOGIN_SCANS.with(Cell::get),
+                        2,
+                        "one directory scan per startup pass"
+                    );
+                    assert_eq!(
+                        TRACKING_READS.with(|reads| reads.borrow().counts.clone()),
+                        HashMap::from([(account, 2)]),
+                        "one observation per exact Account per pass, including a failed read"
+                    );
+                    Ok(())
+                }),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn managed_projection_retries_unreadable_contributor_with_unchanged_rows() -> Result<()> {
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut first) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("first")).await?;
+        first
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("second"))
+            .await?;
+        let mut second = instance.login_account("second", "").await?;
+        let first_key = first.get_default_key()?;
+        let second_key = second.get_default_key()?;
+        let target = first.create_database(Doc::new(), &first_key).await?;
+        let target_id = target.root_id();
+        let tx = target.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(
+                &second_key,
+                crate::auth::AuthKey::active(None, crate::auth::Permission::Write(0)),
+            )
+            .await?;
+        tx.commit().await?;
+        first
+            .track_database(target_id, &first_key, SyncSettings::enabled())
+            .await?;
+        second
+            .track_database(target_id, &second_key, SyncSettings::on_commit())
+            .await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let read = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            let manager = AccountSyncManager::new(&tx);
+            let settings = manager.get_combined_settings(target_id).await?.unwrap();
+            assert_eq!(manager.get_linked_accounts(target_id).await?.len(), 2);
+            Ok::<_, crate::Error>(settings)
+        };
+        assert!(read().await?.sync_on_commit);
+
+        TRACKING_READS
+            .scope(
+                RefCell::new(TrackingReads {
+                    fail: Some((second.account().id().clone(), 1)),
+                    ..TrackingReads::default()
+                }),
+                async {
+                    sync.sync_managed_account(first.account().id()).await?;
+                    let partial = read().await?;
+                    assert!(partial.sync_enabled, "readable peer must still contribute");
+                    assert!(
+                        !partial.sync_on_commit,
+                        "unreadable contribution survived the pass"
+                    );
+                    assert_eq!(
+                        TRACKING_READS.with(|reads| reads.borrow().counts.clone()),
+                        HashMap::from([
+                            (first.account().id().clone(), 1),
+                            (second.account().id().clone(), 1)
+                        ])
+                    );
+                    Ok::<_, crate::Error>(())
+                },
+            )
+            .await?;
+
+        sync.sync_managed_account(first.account().id()).await?;
+        assert!(
+            read().await?.sync_on_commit,
+            "unchanged rows must restore the recovered contribution"
+        );
+        let before = sync.sync_tree.snapshot().await?;
+        sync.initialize_account_settings().await?;
+        let after = sync.sync_tree.snapshot().await?;
+        assert_eq!(
+            before, after,
+            "complete unchanged projection rewrote the sync tree"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn managed_activation_counts_an_account_once_and_requires_device_read() -> Result<()> {
-        use crate::backend::BackendImpl;
-
         let backend = InMemory::new();
         backend.activate_managed_local_account_state().await?;
         let (instance, mut owner) =
