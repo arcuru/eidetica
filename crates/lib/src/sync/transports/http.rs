@@ -189,6 +189,7 @@ impl TransportConfig for HttpTransportConfig {}
 #[derive(Debug, Clone, Default)]
 pub struct HttpTransportBuilder {
     bind_address: Option<String>,
+    max_response_bytes: Option<usize>,
 }
 
 impl HttpTransportBuilder {
@@ -213,6 +214,16 @@ impl HttpTransportBuilder {
         self
     }
 
+    /// Limit each successful HTTP response body before JSON decoding (default: 64 MiB).
+    ///
+    /// Bootstrap and recovery can return the entire authorized history in one
+    /// response. Size this for the largest expected JSON payload and available
+    /// memory across concurrent requests. Oversize responses fail without retry.
+    pub fn max_response_bytes(mut self, limit: usize) -> Self {
+        self.max_response_bytes = Some(limit);
+        self
+    }
+
     /// Build the transport synchronously (for backwards compatibility).
     ///
     /// Note: The bind address is stored but the server is not started.
@@ -223,7 +234,9 @@ impl HttpTransportBuilder {
             server_task: Mutex::new(None),
             bind_address: self.bind_address,
             client: build_client()?,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_response_bytes: self
+                .max_response_bytes
+                .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
         })
     }
 }
@@ -236,14 +249,7 @@ impl TransportBuilder for HttpTransportBuilder {
     ///
     /// HTTP transport doesn't require persisted state for identity.
     async fn build(self, _persisted: Doc) -> Result<(Self::Transport, Option<Doc>)> {
-        let transport = HttpTransport {
-            server_state: ServerState::new(),
-            server_task: Mutex::new(None),
-            bind_address: self.bind_address,
-            client: build_client()?,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-        };
-        Ok((transport, None))
+        Ok((self.build_sync()?, None))
     }
 }
 
@@ -258,8 +264,6 @@ pub struct HttpTransport {
     /// Outbound HTTP client, shared across requests so its connection pool
     /// survives between sends rather than being rebuilt per request.
     client: Client,
-    // Test seam until the response reader enforces the budget.
-    #[allow(dead_code)]
     max_response_bytes: usize,
 }
 
@@ -269,13 +273,7 @@ impl HttpTransport {
 
     /// Create a new HTTP transport instance.
     pub fn new() -> Result<Self> {
-        Ok(Self {
-            server_state: ServerState::new(),
-            server_task: Mutex::new(None),
-            bind_address: None,
-            client: build_client()?,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-        })
+        Self::builder().build_sync()
     }
 
     /// Create a builder for configuring the transport.
@@ -563,7 +561,7 @@ impl SyncTransport for HttpTransport {
             );
         }
 
-        let response = self
+        let mut response = self
             .client
             .post(url)
             .json(&request) // Send SyncRequest as JSON body
@@ -600,10 +598,25 @@ impl SyncTransport for HttpTransport {
 
         // Only decode once the body has arrived in full. A truncated or stalled
         // transfer is still a network failure, even if its prefix is invalid JSON.
-        let bytes = response.bytes().await.map_err(|e| {
+        let limit = self.max_response_bytes;
+        if response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+        {
+            return Err(SyncError::HttpResponseTooLarge { limit }.into());
+        }
+        // Content-Length is only an early rejection hint. Count the actual
+        // payload even for chunked or close-delimited responses.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
             timeout_error(&e, &address.address)
                 .unwrap_or_else(|| SyncError::Network(format!("Failed to read response: {e}")))
-        })?;
+        })? {
+            if chunk.len() > limit - bytes.len() {
+                return Err(SyncError::HttpResponseTooLarge { limit }.into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         JsonHandler::deserialize_response(&bytes).map_err(Into::into)
     }
 
@@ -1124,8 +1137,11 @@ mod tests {
             // The client must finish without relying on the peer closing the socket.
             pending::<()>().await;
         });
-        let mut transport = loopback_transport();
-        transport.max_response_bytes = limit;
+        let mut transport = HttpTransport::builder()
+            .max_response_bytes(limit)
+            .build_sync()
+            .unwrap();
+        transport.client = client_builder().no_proxy().build().unwrap();
         let request = SyncRequest::SendEntries(Vec::new());
         let result = timeout(TEST_WAIT, transport.send_request(&address, &request)).await;
         server.abort();
@@ -1148,7 +1164,8 @@ mod tests {
         let expected = SyncResponse::Error("test".into());
         let body = JsonHandler::serialize_response(&expected).unwrap();
         let limit = body.len();
-        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {limit}\r\n\r\n").into_bytes();
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {limit}\r\n\r\n").into_bytes();
         response.extend_from_slice(&body);
 
         assert_eq!(send_raw_response(response, limit).await.unwrap(), expected);
@@ -1164,7 +1181,14 @@ mod tests {
     async fn http_response_limit_rejects_cumulative_chunked_overflow() {
         // Four payload bytes reach the limit; the next chunk exceeds it by one.
         // There is no terminating chunk and neither chunk exceeds the limit alone.
-        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n1\r\ne\r\n";
+        let response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n1\r\ne\r\n";
+        assert_response_too_large(send_raw_response(response.to_vec(), 4).await, 4);
+    }
+
+    #[tokio::test]
+    async fn http_response_limit_rejects_overflow_without_length_or_chunking() {
+        let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcde";
         assert_response_too_large(send_raw_response(response.to_vec(), 4).await, 4);
     }
 

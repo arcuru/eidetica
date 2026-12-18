@@ -78,6 +78,19 @@ Supply HTTP through a ticket, `add_peer_address` or `register_sync_peer` to opt 
 `sync_with_ticket` remembers the ticket's explicit HTTP alternatives even when Iroh wins; later sync checks that the alternative answers as the same peer.
 Older saved addresses without local provenance remain visible but must be explicitly re-added to enable HTTP fallback.
 
+### HTTP response budget
+
+The HTTP client accepts up to 64 MiB of JSON per successful response by default, including chunked bodies.
+It rejects a larger declared length immediately or stops before buffering a chunk that would cross the limit.
+`SyncError::HttpResponseTooLarge` is not a network failure: it does not trigger queued retries or a second exchange on another route.
+
+Bootstrap, passive reads and recovery after missed writes can each return a whole authorized history, not just one push batch.
+The default allows substantially more than Iroh's 1 MiB response limit and uses the same working budget as one local service JSON frame.
+That frame limit does not constrain peer history: previously accepted HTTP histories above 64 MiB will no longer fit by default.
+There is no pagination; repeating the same pull with unchanged tips will not help.
+For larger histories, register `HttpTransport::builder().max_response_bytes(limit)` on the receiving engine with a larger finite byte budget before syncing.
+The stock daemon and `serve` use the default. Allow additional memory for concurrent transfers, buffer capacity and decoded entries.
+
 ## Delegated database dependencies
 
 Verification can discover that an entry's delegated authentication snapshot is missing or present but not locally Verified.
