@@ -5,19 +5,24 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    fs::File,
+    io::BufReader,
     path::Path,
     sync::{Mutex, RwLock},
 };
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::{InMemory, InMemoryInner, NonFailedState, TreeTipsCache, VerifiedState, storage};
 use crate::{
     Error, Result,
     backend::{
-        DerivedCachePolicy, InstanceMetadata, InstanceSecrets, VerificationStatus,
+        DEFAULT_MAX_BLOB_BYTES, DerivedCachePolicy, InstanceMetadata, InstanceSecrets,
+        VerificationStatus,
         database::{recency::RecencyState, verification::repair_plan},
         errors::BackendError,
+        validate_blob_size,
     },
     entry::{Entry, ID},
 };
@@ -97,7 +102,7 @@ struct SerializableDatabase {
     non_failed: Option<HashMap<ID, NonFailedState>>,
     /// Blob bytes cannot be rebuilt from Entries, so snapshots include them.
     /// Presence is tracked so experimental snapshots cannot masquerade as mainline.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_bounded_blobs")]
     blobs: Option<HashMap<ID, Vec<u8>>>,
     /// Per-blob last-access time (epoch ms) for LRU eviction.
     #[serde(default, deserialize_with = "present")]
@@ -115,6 +120,58 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+fn present_bounded_blobs<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<HashMap<ID, Vec<u8>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct BoundedBlob(#[serde(deserialize_with = "bounded_blob_bytes")] Vec<u8>);
+
+    // Deserialize the map, not Option<Map>, so an explicit null stays invalid.
+    let blobs = HashMap::<ID, BoundedBlob>::deserialize(deserializer)?;
+    Ok(Some(
+        blobs.into_iter().map(|(id, blob)| (id, blob.0)).collect(),
+    ))
+}
+
+fn bounded_blob_bytes<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedBytes;
+
+    impl<'de> de::Visitor<'de> for BoundedBytes {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a byte array of at most {DEFAULT_MAX_BLOB_BYTES} bytes")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Vec<u8>, A::Error> {
+            let mut bytes = Vec::new();
+            while let Some(byte) = seq.next_element::<u8>()? {
+                let len = bytes.len();
+                validate_blob_size(len + 1).map_err(de::Error::custom)?;
+                if len == bytes.capacity() {
+                    // Bound the requested capacity as well as the length.
+                    // Don't preallocate based on an untrusted size hint.
+                    bytes.reserve_exact(len.max(8).min(DEFAULT_MAX_BLOB_BYTES - len));
+                }
+                bytes.push(byte);
+            }
+            Ok(bytes)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedBytes)
 }
 
 impl Serialize for InMemory {
@@ -322,20 +379,26 @@ pub(crate) fn save_to_file<P: AsRef<Path>>(backend: &InMemory, path: P) -> Resul
 /// bootstrap). Other I/O errors and deserialisation errors surface
 /// directly.
 ///
-/// Reading the bytes and parsing happen in a single call so there's no
-/// TOCTOU window between an external "does this snapshot exist?" check
-/// and the actual read.
+/// Parse from one open file, without buffering the entire JSON document
+/// before applying the per-blob decode limit.
 pub(crate) fn try_load_from_file<P: AsRef<Path>>(path: P) -> Result<Option<InMemory>> {
-    match std::fs::read_to_string(path) {
-        Ok(json) => {
-            let database: InMemory = serde_json::from_str(&json).map_err(|e| -> Error {
-                BackendError::DeserializationFailed { source: e }.into()
-            })?;
-            Ok(Some(database))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(BackendError::FileIo { source: e }.into()),
-    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(BackendError::FileIo { source }.into()),
+    };
+    serde_json::from_reader(BufReader::new(file))
+        .map(Some)
+        .map_err(|source: serde_json::Error| {
+            if source.is_io() {
+                BackendError::FileIo {
+                    source: source.into(),
+                }
+                .into()
+            } else {
+                BackendError::DeserializationFailed { source }.into()
+            }
+        })
 }
 
 /// Loads the database state from a specified JSON file.

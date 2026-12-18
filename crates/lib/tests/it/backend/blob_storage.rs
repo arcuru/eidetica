@@ -6,11 +6,170 @@
 //! exercised across every storage engine.
 
 use eidetica::{
-    backend::errors::BackendError,
+    backend::{
+        BackendImpl, DEFAULT_MAX_BLOB_BYTES, SplitBackend, database::InMemory, errors::BackendError,
+    },
     entry::{Entry, ID},
 };
 
 use super::helpers::test_backend;
+
+async fn assert_blob_put_cap(backend: &dyn BackendImpl) {
+    let cap = DEFAULT_MAX_BLOB_BYTES;
+    let mut data = vec![0; cap + 1];
+    let oversized_cid = ID::from_bytes(&data);
+    let rejected = backend.put_blob(&oversized_cid, data.clone()).await;
+    assert!(
+        matches!(rejected, Err(eidetica::Error::Backend(err)) if matches!(*err,
+            BackendError::BlobTooLarge { size, max } if size == cap + 1 && max == cap)),
+        "a correctly addressed oversized put must fail with BlobTooLarge"
+    );
+    assert!(!backend.has_blob(&oversized_cid).await.unwrap());
+    assert!(backend.all_blob_meta().await.unwrap().is_empty());
+
+    data.pop();
+    let cid = ID::from_bytes(&data);
+    backend.put_blob(&cid, data.clone()).await.unwrap();
+    backend.pin_blob("owner", "db", &cid).await.unwrap();
+    backend.touch_blob_accessed(&cid, 1234).await.unwrap();
+    let metadata = backend.all_blob_meta().await.unwrap();
+    assert_eq!(metadata.len(), 1);
+    assert_eq!(metadata[0].size, cap as u64);
+
+    // Size must win over CID verification; a failed re-put cannot alter the
+    // existing bytes, row, recency, or pin.
+    let rejected = backend.put_blob(&cid, vec![1; cap + 1]).await;
+    assert!(
+        matches!(rejected, Err(eidetica::Error::Backend(err)) if matches!(*err,
+        BackendError::BlobTooLarge { size, max } if size == cap + 1 && max == cap))
+    );
+    assert_eq!(backend.all_blob_meta().await.unwrap(), metadata);
+    assert!(backend.pinned_cids().await.unwrap().contains(&cid));
+    assert!(backend.get_blob(&cid).await.unwrap() == Some(data));
+}
+
+#[tokio::test]
+async fn test_blob_backend_put_cap() {
+    assert_blob_put_cap(&*test_backend().await).await;
+}
+
+#[tokio::test]
+async fn test_blob_split_put_cap() {
+    let split = SplitBackend::new(test_backend().await, Box::new(InMemory::new()));
+    assert_blob_put_cap(&split).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_blob_disk_put_cap_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = eidetica::backend::database::Sqlite::open(dir.path().join("db"))
+        .await
+        .unwrap();
+    let blobs = dir.path().join("db.blobs");
+    let data = vec![0; DEFAULT_MAX_BLOB_BYTES + 1];
+    let cid = ID::from_bytes(&data);
+    let rejected = backend.put_blob(&cid, data).await;
+    assert!(
+        matches!(rejected, Err(eidetica::Error::Backend(err)) if matches!(*err,
+        BackendError::BlobTooLarge { size, max } if size == DEFAULT_MAX_BLOB_BYTES + 1 && max == DEFAULT_MAX_BLOB_BYTES))
+    );
+    assert!(!backend.has_blob(&cid).await.unwrap());
+    match std::fs::read_dir(blobs) {
+        Ok(mut files) => assert!(files.next().is_none()),
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+    }
+}
+
+#[tokio::test]
+async fn test_blob_snapshot_restore_cap() {
+    use std::io::{BufReader, BufWriter, Write};
+
+    let cap = DEFAULT_MAX_BLOB_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let backend = InMemory::new();
+    let data = vec![0; cap];
+    let cid = ID::from_bytes(&data);
+    backend.put_blob(&cid, data).await.unwrap();
+    backend.touch_blob_accessed(&cid, 1234).await.unwrap();
+    backend.pin_blob("owner", "db", &cid).await.unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer(&mut writer, &backend).unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    drop(backend);
+
+    let restored = InMemory::load_from_file(&path).await.unwrap();
+    assert_eq!(
+        restored.all_blob_meta().await.unwrap()[0].last_accessed,
+        1234
+    );
+    assert!(restored.pinned_cids().await.unwrap().contains(&cid));
+    let data = restored.get_blob(&cid).await.unwrap().unwrap();
+    assert_eq!(data.len(), cap); // get_blob verifies the CID
+    drop(restored);
+
+    let mut oversized = data;
+    oversized.push(1);
+    let oversized_cid = ID::from_bytes(&oversized);
+    let file = std::fs::File::create(&path).unwrap();
+    let mut writer = BufWriter::new(file);
+    write!(
+        writer,
+        "{{\"_v\":5,\"entries\":{{}},\"blobs\":{{\"{oversized_cid}\":"
+    )
+    .unwrap();
+    serde_json::to_writer(&mut writer, &oversized).unwrap();
+    // A duplicate key would hide the oversized value from post-load validation.
+    write!(
+        writer,
+        ",\"{oversized_cid}\":[]}},\"blob_accessed\":{{}},\"blob_pins\":[]}}"
+    )
+    .unwrap();
+    writer.flush().unwrap();
+    drop(writer);
+    drop(oversized);
+
+    let digest = || {
+        let mut hasher = blake3::Hasher::new();
+        std::io::copy(
+            &mut BufReader::new(std::fs::File::open(&path).unwrap()),
+            &mut hasher,
+        )
+        .unwrap();
+        hasher.finalize()
+    };
+    let before = digest();
+    let Err(err) = InMemory::load_from_file(&path).await else {
+        panic!("oversized snapshot blob must fail to load");
+    };
+    assert!(
+        matches!(err, eidetica::Error::Backend(err) if matches!(&*err,
+        BackendError::DeserializationFailed { source } if source.to_string().contains("Blob size 67108865 bytes exceeds maximum 67108864 bytes")))
+    );
+    assert_eq!(digest(), before);
+}
+
+#[test]
+fn test_blob_snapshot_field_rules() {
+    let current = serde_json::to_value(InMemory::new()).unwrap();
+    for field in ["blobs", "blob_accessed", "blob_pins"] {
+        let mut invalid = current.clone();
+        invalid[field] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<InMemory>(invalid.clone()).is_err());
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<InMemory>(invalid).is_err());
+    }
+    let mut legacy = current;
+    legacy["_v"] = 4.into();
+    assert!(serde_json::from_value::<InMemory>(legacy.clone()).is_err());
+    for field in ["blobs", "blob_accessed", "blob_pins"] {
+        legacy.as_object_mut().unwrap().remove(field);
+    }
+    assert!(serde_json::from_value::<InMemory>(legacy).is_ok());
+}
 
 #[tokio::test]
 async fn test_blob_put_get_roundtrip() {

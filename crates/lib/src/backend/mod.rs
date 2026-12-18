@@ -389,6 +389,16 @@ impl VerificationStatus {
 /// Treated as an internal default rather than a stable limit.
 pub const DEFAULT_MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
+pub(crate) fn validate_blob_size(size: usize) -> std::result::Result<(), BackendError> {
+    if size > DEFAULT_MAX_BLOB_BYTES {
+        return Err(BackendError::BlobTooLarge {
+            size,
+            max: DEFAULT_MAX_BLOB_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Metadata for one locally-held blob — the per-blob input to GC's LRU sweep
 ///. Carries no bytes; `size`/`last_accessed` are the cached columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1156,6 +1166,8 @@ pub trait BackendImpl: Send + Sync + Any {
     /// dedup keyed on `cid`). Implementations MUST reject bytes whose hash does
     /// not match `cid` ([`BackendError::BlobHashMismatch`]) so the
     /// self-verifying guarantee of [`get_blob`](Self::get_blob) holds.
+    /// Inputs larger than [`DEFAULT_MAX_BLOB_BYTES`] MUST be rejected with
+    /// [`BackendError::BlobTooLarge`] before hashing or changing storage.
     ///
     /// # Arguments
     /// * `cid` - The content address; must equal `ID::from_bytes(&data)`.
