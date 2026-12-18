@@ -368,12 +368,15 @@ The unreleased version-1 prefix-tracking format is **unsupported** and refused b
 SQL schema initialization; InMemory version-1 files are also refused.
 A trust reset does **not** convert that schema or file format.
 
-An earlier experimental build used SQL `6` for managed local Account state. That
-candidate is **unsupported**. Unlike current managed SQL `7`, it shares its
-version marker with mainline native SQL `6`, so the marker alone cannot tell them
-apart and the candidate is not automatically refused. If you used that
-experimental build, do not reopen, relabel or try to convert its managed store.
-Follow the backup and recovery steps below instead.
+Earlier managed Account candidates used SQL `7` without the required verified
+index ancestry layout. These stores are **unsupported** and refused before
+schema initialization. Do not use those candidate binaries on native SQL `7`
+stores: they assign a different meaning to the same marker.
+
+An earlier experimental build also used SQL `6` for managed local Account state.
+That candidate is **unsupported**, but its marker cannot distinguish it from
+mainline native SQL `6`, so it is not automatically refused. Do not reopen,
+relabel or try to convert either candidate. Follow the recovery steps below.
 
 For an old candidate instance, keep it stopped and retain an untouched offline
 backup (including SQLite WAL/SHM files when present, or a consistent PostgreSQL
@@ -391,7 +394,7 @@ in-place version-1 conversion or automatic deletion is provided.
 
 #### Upgrading a verification-only version-2 database
 
-Existing tips-only version-2 SQL databases migrate atomically to **version 5**,
+Existing tips-only version-2 SQL databases migrate atomically to **native version 7**,
 adding `size_bytes` and `last_access_tick` when absent and backfilling record
 sizes once. Version `3` adds empty native local-account storage without copying or
 deleting legacy keys. Versions `2`, `3` and `4` all add non-Failed tips without
@@ -405,8 +408,8 @@ separate disposable file and discards its legacy in-history cache rows. Exclusiv
 retired derived generations, seeds recency and enforces the configured budget
 before exposing storage. This does not require a trust reset.
 
-Older SQL constructors refuse the version-5 marker; older InMemory readers refuse
-version-4 files. Binary rollback
+SQL and InMemory readers that predate the stored revision refuse its marker.
+Binary rollback
 requires restoring a compatible pre-upgrade backup in a separate location, not
 lowering the marker or opening an unsupported layout with old software. Malformed,
 newer and unsupported version-1/prefix layouts are refused. No rollout or deployed

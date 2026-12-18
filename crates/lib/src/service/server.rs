@@ -2892,7 +2892,7 @@ mod tests {
             Some(vec![])
         );
 
-        let (_, reader, _) = client.trusted_login("reader", "").await.unwrap();
+        let (_, reader, _, _) = client.trusted_login("reader", "").await.unwrap();
         let err = backend
             .verified_index_parents(private_tree, private_tree)
             .await

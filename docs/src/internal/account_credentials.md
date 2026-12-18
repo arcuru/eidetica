@@ -49,7 +49,7 @@ A binary rollback does not roll back data; see the [format matrix](../design/ver
 ## Instance-local Account state database
 
 Applications can call `BackendImpl::activate_managed_local_account_state` before initializing a fresh primary.
-Managed storage (SQL `7`, InMemory `5`) then uses a signed Instance-local Account state database for each exact Account and a versioned native `account-credentials:<UUID>` record for each login.
+Managed storage (SQL `8`, InMemory `5`) then uses a signed Instance-local Account state database for each exact Account and a versioned native `account-credentials:<UUID>` record for each login.
 The login directory, encrypted bundle, wrapping data and login timestamp remain outside all Entries.
 Managed clients do not interpret `account-state:<UUID>` as a second authority; the daemon rejects the native state shape on managed storage.
 The exact service revision must match before any login (currently v0.3).
