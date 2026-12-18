@@ -244,8 +244,8 @@ struct RemoteConnectionInner {
     /// on this socket. Admission serializes rejection with draining the queue.
     authentication: Mutex<Vec<(ID, DatabaseOp)>>,
     subscriptions: std::sync::Mutex<HashMap<CallbackId, RemoteSubscription>>,
-    /// Set to `true` when the reader task exits (clean EOF, socket error,
-    /// or deserialization failure). Once set, [`RemoteConnection::request`]
+    /// Set to `true` on retirement or when the reader task exits (EOF, error,
+    /// or cancellation). Once set, [`RemoteConnection::request`]
     /// short-circuits with `ConnectionAborted` instead of pushing a fresh
     /// oneshot that would never be matched.
     ///
@@ -292,8 +292,8 @@ impl RemoteConnectionInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Mark this connection dead and drop all dependent state. Used by
-    /// the reader task on its own exit path and by the sweep when an
+    /// Mark this connection dead and drop all dependent state. Used on
+    /// reader future drop and by the sweep when an
     /// `UnsubscribeWrites` times out (a daemon that can't ack a trivial
     /// hashmap removal in seconds is broken; tear down and let the
     /// caller reconnect).
@@ -374,9 +374,8 @@ pub struct RemoteConnection {
     _live: Option<Arc<ConnLiveness>>,
 }
 
-/// Drop token wired to `RemoteConnection::_live`. Holds a strong `inner`
-/// so `mark_dead` is always callable; that `Arc` is released immediately
-/// after, as part of this drop.
+/// Independent teardown owners: the last user-facing handle and the reader
+/// future each retire the connection on drop, regardless of the other.
 struct ConnLiveness(Arc<RemoteConnectionInner>);
 
 /// Keeps the database's signer available without extending socket lifetime.
@@ -501,18 +500,7 @@ impl RemoteConnection {
             reader_abort: std::sync::Mutex::new(None),
         });
 
-        // Spawn the reader task. It holds an Arc clone of `inner` so the
-        // connection (and its pending queue) stay live as long as any
-        // request is in flight, and exits cleanly on EOF / read error /
-        // failure-to-deserialize, or on the abort the `live` token fires
-        // when the last user handle drops. On exit it drops the remaining oneshot
-        // senders (surfaces as `RecvError` on awaiting `request()`s) and
-        // also drops every per-tree worker channel, which causes those
-        // workers to exit. No separate dispatch task — per-tree workers
-        // are spawned lazily by the reader on first notification per
-        // tree.
-        let inner_for_reader = inner.clone();
-        let reader_handle = tokio::spawn(run_reader_task(reader, inner_for_reader));
+        let reader_handle = tokio::spawn(run_reader_task(reader, ConnLiveness(inner.clone())));
         *inner.reader_abort.lock().unwrap_or_else(|p| p.into_inner()) =
             Some(reader_handle.abort_handle());
 
@@ -1918,12 +1906,11 @@ fn connection_aborted() -> crate::Error {
 ///   notification is silently dropped — both are expected end-states,
 ///   not errors.
 ///
-/// Exit conditions: clean EOF (server closed), any read error, or any
-/// deserialisation error. On exit the task drops its `Arc<inner>`, which
-/// in turn drops every remaining oneshot sender in `pending`, surfacing
-/// as a `RecvError` on each awaiting `request()` (translated to a
-/// connection-closed `io::Error` there).
-async fn run_reader_task(mut reader: OwnedReadHalf, inner: Arc<RemoteConnectionInner>) {
+/// The caller supplies an independent liveness guard as a future argument,
+/// so even cancellation before the first poll shuts down the socket and
+/// wakes waiters. Normal EOF and read errors retire through the same guard.
+async fn run_reader_task(mut reader: OwnedReadHalf, liveness: ConnLiveness) {
+    let inner = &liveness.0;
     loop {
         let frame_result: crate::Result<Option<IncomingServerFrame>> =
             read_frame(&mut reader).await;
@@ -1994,18 +1981,11 @@ async fn run_reader_task(mut reader: OwnedReadHalf, inner: Arc<RemoteConnectionI
                 }
             }
             IncomingServerFrame::Notification(Some(notif)) => {
-                route_notification(&inner, notif);
+                route_notification(inner, notif);
             }
             IncomingServerFrame::Notification(None) => {}
         }
     }
-
-    // Mark the connection dead with `Release` ordering paired against
-    // `request()`'s `Acquire` load: any post-exit caller that observes
-    // `true` is guaranteed to also see the drained `pending` queue and
-    // bail with `ConnectionAborted` instead of pushing a sender no one
-    // will ever pop. The helper also cancels attached watch registrations.
-    inner.mark_dead();
 }
 
 /// The socket reader only offers a Snapshot to its exact mailbox; it never
@@ -2221,6 +2201,47 @@ mod tests {
             peer,
         )
     }
+
+    #[tokio::test]
+    async fn test_lease_reader_dropped_before_first_poll_retires_connection() {
+        let (conn, reader, mut peer) = test_conn_with_reader();
+        let mut loss = conn.lease_loss_receiver();
+        let reader = run_reader_task(reader, ConnLiveness(conn.inner.clone()));
+        let mut pending = std::pin::pin!(conn.get_instance_metadata());
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("request completed without a response: {result:?}"),
+                req = read_frame::<_, ServiceRequest>(&mut peer) => {
+                    assert!(matches!(req.unwrap().unwrap(), ServiceRequest::GetInstanceMetadata));
+                }
+            }
+        })
+        .await
+        .expect("pending request did not reach the peer");
+
+        assert!(!*loss.borrow());
+        drop(reader); // No poll, no EOF, and the connection is still retained.
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loss.changed().await.unwrap();
+            assert!(*loss.borrow());
+            for result in [pending.await, conn.get_instance_metadata().await] {
+                assert!(matches!(result, Err(crate::Error::Io(error))
+                    if error.kind() == std::io::ErrorKind::ConnectionAborted));
+            }
+            assert!(
+                read_frame::<_, ServiceRequest>(&mut peer)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        })
+        .await
+        .expect("unpolled reader drop did not retire the connection");
+    }
+
     #[tokio::test]
     async fn test_lease_notifications_reconcile_before_initial_response_and_drop() {
         let (conn, mut peer) = connect_peer().await;
@@ -2374,7 +2395,7 @@ mod tests {
     #[tokio::test]
     async fn test_lease_cancelled_acquisition_releases_owner_only_grant() {
         let (conn, reader, mut peer) = test_conn_with_reader();
-        let reader_task = tokio::spawn(run_reader_task(reader, conn.inner.clone()));
+        let reader_task = tokio::spawn(run_reader_task(reader, ConnLiveness(conn.inner.clone())));
         *conn.inner.reader_abort.lock().unwrap() = Some(reader_task.abort_handle());
         let key = LeaseKey {
             root: ID::from_bytes("db"),
