@@ -90,7 +90,10 @@ impl ReadClient {
             require: Vec::new(),
             operation: Some(wire::query::Operation::Capture(wire::Capture {})),
         };
-        let plan = Plan::parse(query.clone())?;
+        let plan = Plan::parse(query.clone()).map_err(|err| match err {
+            ReadError::Limit => ReadError::LocalLimit,
+            err => err,
+        })?;
         let deadline = Instant::now() + CALL_TIMEOUT;
         let (send, recv) = mpsc::channel(1);
         send.try_send(ReadInput {
@@ -137,7 +140,8 @@ impl ReadClient {
             }
             _ => return Err(ReadError::Incomplete),
         };
-        let at = wire::cut(start.at.as_ref())?;
+        let at = wire::cut(start.at.as_ref())
+            .map_err(|_| ReadError::InvalidData("invalid Start cut"))?;
         if start != plan.wire_context(self.producer, &at) {
             return Err(ReadError::InvalidData("result does not match request"));
         }
