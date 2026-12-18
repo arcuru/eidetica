@@ -689,6 +689,7 @@ impl BackgroundSync {
             let route = self
                 .select_route(&addresses, expected, proof, &mut operation)
                 .await?;
+            let count = entries.len();
             let response = outbound::send_entries(
                 &instance,
                 &self.settings_cache,
@@ -699,18 +700,7 @@ impl BackgroundSync {
             )
             .await?;
 
-            match response {
-                SyncResponse::Ack | SyncResponse::Count(_) => Ok(()),
-                SyncResponse::Error(msg) => Err(SyncError::SyncProtocolError(format!(
-                    "Peer {peer} returned error: {msg}"
-                ))
-                .into()),
-                _ => Err(SyncError::UnexpectedResponse {
-                    expected: "Ack or Count",
-                    actual: format!("{response:?}"),
-                }
-                .into()),
-            }
+            outbound::validate_send_entries_receipt(response, count)
         }
         .instrument(span)
         .await;

@@ -10,6 +10,7 @@ use super::{
     account_sync_manager::AccountSyncManager,
     background::SyncCommand,
     operation::SyncOperation,
+    outbound::validate_send_entries_receipt,
     peer_manager::PeerManager,
     peer_types,
     protocol::{self, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
@@ -378,7 +379,8 @@ impl Sync {
             "Sending missing entries back to peer for bidirectional sync"
         );
 
-        let request = protocol::SyncRequest::SendEntries(entries);
+        let count = entries.len();
+        let request = SyncRequest::SendEntries(entries);
 
         // Send via command channel
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -412,20 +414,9 @@ impl Sync {
             result => result?,
         };
 
-        match response {
-            protocol::SyncResponse::Ack | protocol::SyncResponse::Count(_) => {
-                tracing::debug!(tree_id = %tree_id, "Server acknowledged receipt of missing entries");
-                Ok(())
-            }
-            protocol::SyncResponse::Error(e) => {
-                Err(SyncError::Network(format!("Server error receiving entries: {e}")).into())
-            }
-            _ => Err(SyncError::UnexpectedResponse {
-                expected: "Ack or Count",
-                actual: format!("{response:?}"),
-            }
-            .into()),
-        }
+        validate_send_entries_receipt(response, count)?;
+        tracing::debug!(tree_id = %tree_id, "Server acknowledged receipt of missing entries");
+        Ok(())
     }
 
     /// Validate and store received entries from a peer, firing remote write callbacks.
@@ -466,23 +457,11 @@ impl Sync {
         entries: impl AsRef<[Entry]>,
         address: &Address,
     ) -> Result<()> {
-        let entries_vec = entries.as_ref().to_vec();
-        let request = SyncRequest::SendEntries(entries_vec);
+        let entries = entries.as_ref();
+        let count = entries.len();
+        let request = SyncRequest::SendEntries(entries.to_vec());
         let response = self.send_request(&request, address).await?;
-
-        match response {
-            SyncResponse::Ack | SyncResponse::Count(_) => Ok(()),
-            SyncResponse::Error(msg) => Err(SyncError::SyncProtocolError(format!(
-                "Peer {} returned error: {}",
-                address.address, msg
-            ))
-            .into()),
-            _ => Err(SyncError::UnexpectedResponse {
-                expected: "Ack or Count",
-                actual: format!("{response:?}"),
-            }
-            .into()),
-        }
+        validate_send_entries_receipt(response, count)
     }
 
     /// Send specific entries to a peer via the background sync engine.
@@ -1293,6 +1272,79 @@ impl Sync {
 mod reverse_send_tests {
     use super::*;
     use crate::{Instance, NewAccount, backend::database::InMemory};
+
+    #[tokio::test]
+    async fn send_entries_receipt_checked_by_direct_and_reverse_sends() -> Result<()> {
+        let (instance, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let sync = Sync::new(instance.clone()).await?;
+        let db = Database::create(&instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let root = instance.require_local_engine()?.get(db.root_id()).await?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        sync.background_tx
+            .set(super::super::BackgroundTask::command_stub(tx))
+            .unwrap();
+        let address = Address::http("unused by command stub");
+        let key = PublicKey::random();
+
+        for (count, receipt, accepted) in [
+            (0, SyncResponse::Ack, true),
+            (0, SyncResponse::Count(0), false),
+            (1, SyncResponse::Ack, true),
+            (1, SyncResponse::Count(1), false),
+            (2, SyncResponse::Count(2), true),
+            (2, SyncResponse::Count(1), false),
+            (2, SyncResponse::Count(3), false),
+            (2, SyncResponse::Ack, false),
+            (2, SyncResponse::Error("ingestion failed".into()), false),
+            (
+                2,
+                SyncResponse::BootstrapPending {
+                    request_id: "pending".into(),
+                    message: "pending".into(),
+                },
+                false,
+            ),
+        ] {
+            for reverse in [false, true] {
+                if reverse && count == 0 {
+                    continue;
+                }
+                let entries = vec![root.clone(); count];
+                let (result, ()) = tokio::join!(
+                    async {
+                        if reverse {
+                            sync.send_missing_entries_to_peer(&address, &key, db.root_id(), entries)
+                                .await
+                        } else {
+                            sync.send_entries(entries, &address).await
+                        }
+                    },
+                    async {
+                        let Some(SyncCommand::SendRequest {
+                            request, response, ..
+                        }) = rx.recv().await
+                        else {
+                            panic!("expected SendEntries command");
+                        };
+                        assert!(
+                            matches!(*request, SyncRequest::SendEntries(entries) if entries.len() == count)
+                        );
+                        response.send(Ok(receipt.clone())).unwrap();
+                    }
+                );
+                assert_eq!(
+                    result.is_ok(),
+                    accepted,
+                    "{count} entries, {receipt:?}, reverse={reverse}: {result:?}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reverse_send_skips_refusals_but_propagates_network_errors() -> Result<()> {

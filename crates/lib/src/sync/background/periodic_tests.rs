@@ -8,7 +8,7 @@ use crate::{
     auth::{AuthKey, Permission},
     backend::database::InMemory,
     crdt::Doc,
-    sync::{Sync, transports::http::HttpTransport},
+    sync::{Sync, handler::SyncHandler, protocol::RequestContext, transports::http::HttpTransport},
 };
 
 struct LocalPeer {
@@ -553,6 +553,78 @@ async fn verified_sync_queue_discards_pending_payload_without_retrying() -> Resu
     let error = flush(&mut sender.engine).await.unwrap_err();
     assert!(error.to_string().contains("1 discarded entries"), "{error}");
     flush(&mut sender.engine).await?;
+    recipient.engine.stop_server(None).await?;
+    Ok(())
+}
+
+struct PushReceipt {
+    inner: SyncHandlerImpl,
+    response: std::sync::Mutex<SyncResponse>,
+}
+
+#[async_trait::async_trait]
+impl SyncHandler for PushReceipt {
+    async fn handle_request(
+        &self,
+        request: &SyncRequest,
+        context: &RequestContext,
+    ) -> SyncResponse {
+        if let SyncRequest::SendEntries(entries) = request {
+            assert_eq!(entries.len(), 2);
+            return self.response.lock().unwrap().clone();
+        }
+        self.inner.handle_request(request, context).await
+    }
+}
+
+#[tokio::test]
+async fn send_entries_receipt_controls_queue_accounting() -> Result<()> {
+    let mut sender = LocalPeer::new().await?;
+    let mut recipient = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let second = write(&tree, "next Verified update").await?;
+    let handler = Arc::new(PushReceipt {
+        inner: SyncHandlerImpl::new(
+            recipient.instance.clone(),
+            recipient.sync.sync_tree_root_id().clone(),
+        ),
+        response: std::sync::Mutex::new(SyncResponse::Count(2)),
+    });
+    recipient
+        .engine
+        .transport_manager
+        .start_server("http", handler.clone())
+        .await?;
+    sender.follow(&recipient, &[&tree]).await?;
+    let peer = PeerId::new(recipient.instance.id());
+    let root = tree.root_id();
+    for (receipt, accepted) in [
+        (SyncResponse::Count(2), true),
+        (SyncResponse::Count(1), false),
+        (SyncResponse::Count(3), false),
+        (SyncResponse::Ack, false),
+        (SyncResponse::Error("ingestion failed".into()), false),
+    ] {
+        *handler.response.lock().unwrap() = receipt.clone();
+        sender.sync.queue.enqueue(&peer, root.clone(), root.clone());
+        sender
+            .sync
+            .queue
+            .enqueue(&peer, second.clone(), root.clone());
+        let result = flush(&mut sender.engine).await;
+        if accepted {
+            result?;
+        } else {
+            let error = result.expect_err("an incomplete receipt must not settle the queue");
+            assert!(
+                error.to_string().contains("2 discarded entries"),
+                "{receipt:?}: {error}"
+            );
+        }
+        assert!(sender.sync.queue.is_empty());
+        assert!(sender.engine.retry_queue.is_empty());
+        flush(&mut sender.engine).await?;
+    }
     recipient.engine.stop_server(None).await?;
     Ok(())
 }
