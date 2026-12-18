@@ -16,7 +16,7 @@
 //!   chaz gateway-redelivery bug class, fuzzed.
 //!
 //! Not modelled here: a *permanent* in-band drop. This fabric reports an
-//! optimistic `Ack` the moment it captures a push, so a dropped message is lost
+//! optimistic receipt the moment it captures a push, so a dropped message is lost
 //! with no resend — but real eidetica auto-sync retries failed sends from its
 //! retry queue, so a genuine network drop is redelivered, never permanently
 //! lost. Modelling drop as permanent loss would let a peer hold a child without

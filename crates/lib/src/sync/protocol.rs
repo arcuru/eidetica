@@ -692,14 +692,25 @@ pub enum SyncResponse {
         /// Human-readable rejection detail
         message: String,
     },
-    /// Acknowledgment that entries were received successfully
+    /// Successful `SendEntries` ingestion of zero or one entry, not a verification claim.
     Ack,
-    /// Number of entries received (for multiple entries)
+    /// Successful `SendEntries` ingestion of the entire batch when it has multiple entries.
+    /// Includes duplicates; not a count of new or Verified entries.
     Count(usize),
     /// Error response
     Error(String),
     /// Missing entries and frontier from a passive read's authorized snapshot.
     PassiveRead(IncrementalResponse),
+}
+
+impl SyncResponse {
+    pub(crate) fn entries_ingested(count: usize) -> Self {
+        if count <= 1 {
+            Self::Ack
+        } else {
+            Self::Count(count)
+        }
+    }
 }
 
 /// Current protocol version - 0 indicates unstable.

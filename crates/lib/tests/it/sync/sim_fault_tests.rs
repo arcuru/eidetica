@@ -3,7 +3,7 @@
 //!
 //! [`super::sim_schedule_tests`] fuzzes *delivery order* over captured pushes
 //! (`set_manual_delivery`), and deliberately does **not** model a real drop: with
-//! manual delivery the fabric optimistic-Acks, so a dropped message is gone with
+//! manual delivery the fabric acknowledges optimistically, so a dropped message is gone with
 //! no resend. This module models the drop *faithfully* instead — through the same
 //! path production uses. A [`SimNetwork`] partition makes a send fail like a
 //! connection error, so eidetica's auto-sync engine parks the entry in its retry

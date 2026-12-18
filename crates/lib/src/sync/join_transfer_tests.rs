@@ -12,7 +12,11 @@ use tokio::sync::mpsc;
 use super::{
     BackgroundTask, Sync,
     background::SyncCommand,
-    protocol::{BootstrapResponse, IncrementalResponse, SyncResponse, SyncTreeRequest},
+    handler::{SyncHandler, SyncHandlerImpl},
+    protocol::{
+        BootstrapResponse, IncrementalResponse, RequestContext, SyncRequest, SyncResponse,
+        SyncTreeRequest,
+    },
 };
 use crate::{
     Database, Entry, Error, Instance, NewAccount, Result, Snapshot, WriteCallback, WriteSource,
@@ -517,6 +521,61 @@ async fn next_frontier(rx: &mut mpsc::UnboundedReceiver<Snapshot>) -> Snapshot {
         .await
         .expect("watch missed a frontier change on a quiet tree")
         .expect("watch closed")
+}
+
+#[tokio::test]
+async fn send_entries_receipt_reports_ingestion_failure() -> Result<()> {
+    let (_a, a, a_entries) = source().await?;
+    let (_b, b, b_entries) = source().await?;
+    let mut roots = [
+        a_entries.iter().find(|e| e.id() == a).unwrap().clone(),
+        b_entries.iter().find(|e| e.id() == b).unwrap().clone(),
+    ];
+    roots.sort_by_key(Entry::id);
+    let [committed, blocked] = roots;
+    let (local, sync, fault) = destination(Arc::new(InMemory::new())).await?;
+    let handler = SyncHandlerImpl::new(local.clone(), sync.sync_tree_root_id().clone());
+    let send = |entries| async {
+        handler
+            .handle_request(
+                &SyncRequest::SendEntries(entries),
+                &RequestContext::default(),
+            )
+            .await
+    };
+    let (tx, mut writes) = mpsc::unbounded_channel();
+    local.register_global_write_callback(move |source, db| {
+        if source == WriteSource::Remote {
+            tx.send(db.root_id().clone()).unwrap();
+        }
+        async { Ok(()) }
+    });
+
+    *fault.lock().unwrap() = Some((Fault::Put, blocked.id()));
+    let singleton = send(vec![blocked.clone()]).await;
+    let partial = send(vec![blocked.clone(), committed.clone()]).await;
+    assert_eq!(writes.try_recv().unwrap(), committed.id());
+    assert!(!local.has_entry(&blocked.id()).await);
+    let backend = local.require_local_engine()?;
+    assert_eq!(
+        backend.get_verification_status(&committed.id()).await?,
+        VerificationStatus::Verified,
+    );
+    let failure = SyncResponse::Error("Failed to ingest entries".into());
+    assert_eq!((singleton, partial), (failure.clone(), failure));
+
+    *fault.lock().unwrap() = None;
+    assert_eq!(send(vec![]).await, SyncResponse::Ack);
+    assert_eq!(send(vec![committed.clone()]).await, SyncResponse::Ack);
+    assert_eq!(
+        send(vec![committed, blocked.clone(), blocked.clone()]).await,
+        SyncResponse::Count(3),
+    );
+    assert_eq!(
+        backend.get_verification_status(&blocked.id()).await?,
+        VerificationStatus::Verified,
+    );
+    Ok(())
 }
 
 #[tokio::test]

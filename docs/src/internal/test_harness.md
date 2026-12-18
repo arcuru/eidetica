@@ -103,8 +103,8 @@ families:
   nothing is lost — it is delayed until the link returns.
 - **Store-and-forward delivery** — `set_manual_delivery(true)` captures
   `SendEntries` pushes instead of delivering them inline; the sender gets an
-  optimistic `Ack` (it believes it sent; the receiver sees nothing yet) and the
-  test drives delivery: `pending()` lists in-flight handles, `deliver(seq)` /
+  optimistic receipt (`Ack` for zero or one entry, exact `Count` for multiple entries).
+  The test drives delivery: `pending()` lists in-flight handles, `deliver(seq)` /
   `deliver_one()` / `deliver_all()` release them in any order, `duplicate(seq)`
   redelivers, `drop_message(seq)` / `drop_all()` discard. Handshake and tree-sync
   stay inline (request/response), so bootstrap and `exchange` are unchanged — only
@@ -113,8 +113,8 @@ families:
 The two families probe different things and are intentionally distinct.
 Store-and-forward owns the _ordering_ of messages the network will definitely
 deliver; partition owns _whether and when_ a link carries them at all. A "drop"
-under store-and-forward is a synthetic loss the engine never learns about (it
-optimistic-Acked) — useful for idempotency/reorder, wrong for modelling a real
+under store-and-forward is a synthetic loss the engine never learns about (the
+fabric already acknowledged it) — useful for idempotency/reorder, wrong for modelling a real
 outage. A real outage is a partition, which routes through the engine's actual
 retry path.
 
