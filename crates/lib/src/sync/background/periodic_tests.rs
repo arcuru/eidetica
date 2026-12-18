@@ -653,7 +653,10 @@ async fn flush(engine: &mut BackgroundSync) -> Result<()> {
             &mut JoinSet::new(),
         )
         .await;
-    completion.await.expect("engine responds to flush")
+    completion
+        .await
+        .expect("engine responds to flush")
+        .into_result()
 }
 
 #[tokio::test]
@@ -661,13 +664,13 @@ async fn cancelled_flush_keeps_discard_counts_until_received() -> Result<()> {
     let mut sender = LocalPeer::new().await?;
     let tree = sender.shared_tree().await?;
     let peer = PeerId::new(PublicKey::random());
+    let pending = withheld(tree.root_id(), b"not Verified");
+    sender
+        .instance
+        .require_local_engine()?
+        .put(pending.clone())
+        .await?;
     for drop_before_reply in [true, false] {
-        let pending = withheld(tree.root_id(), b"not Verified");
-        sender
-            .instance
-            .require_local_engine()?
-            .put(pending.clone())
-            .await?;
         sender
             .sync
             .queue
@@ -785,7 +788,7 @@ async fn first_and_restarted_write_queue_overflow_recovers_by_pull() -> Result<(
 async fn bounded_queue_rotates_from_unreachable_to_healthy_peer() -> Result<()> {
     use crate::sync::queue::MAX_IDS_PER_BATCH;
 
-    let mut sender = LocalPeer::new().await?;
+    let sender = LocalPeer::new().await?;
     let mut dead = LocalPeer::new().await?;
     let mut healthy = LocalPeer::new().await?;
     let tree = sender.shared_tree().await?;
@@ -812,17 +815,16 @@ async fn bounded_queue_rotates_from_unreachable_to_healthy_peer() -> Result<()> 
             .unwrap();
     }
     let entry = sender.instance.require_local_engine()?.get(root).await?;
+    let (commands, _receiver) = mpsc::channel(1);
     sender
-        .engine
-        .handle_command(
-            SyncCommand::SendEntries {
-                peer: healthy_id.clone(),
-                entries: vec![entry],
-            },
-            &mut JoinSet::new(),
-            &mut JoinSet::new(),
-        )
-        .await;
+        .sync
+        .background_tx
+        .set(crate::sync::BackgroundTask::command_stub(commands))
+        .unwrap();
+    sender
+        .sync
+        .send_entries_to_peer(&healthy_id, vec![entry])
+        .await?;
 
     sender.engine.process_queue().await;
     assert!(
@@ -924,7 +926,7 @@ async fn protected_queue_retries_with_unusable_alternative(explicit_http: bool) 
             .await?;
 
         enqueue();
-        let error = sender.engine.flush_queues().await.unwrap_err();
+        let error = flush(&mut sender.engine).await.unwrap_err();
         assert!(
             error
                 .to_string()
@@ -964,7 +966,7 @@ async fn protected_queue_retries_with_unusable_alternative(explicit_http: bool) 
         .add_peer_address(peer.public_key(), unreachable.clone())
         .await?;
     enqueue();
-    let error = sender.engine.flush_queues().await.unwrap_err();
+    let error = flush(&mut sender.engine).await.unwrap_err();
     assert!(
         error
             .to_string()
@@ -986,7 +988,7 @@ async fn protected_queue_retries_with_unusable_alternative(explicit_http: bool) 
         .sync
         .add_peer_address(peer.public_key(), live)
         .await?;
-    sender.engine.flush_queues().await?;
+    flush(&mut sender.engine).await?;
     assert!(recipient.instance.has_entry(root).await);
     assert!(sender.engine.retry_queue.is_empty());
     assert!(log.take().is_empty(), "protected send used unbound HTTP");

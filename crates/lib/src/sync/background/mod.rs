@@ -22,7 +22,7 @@ use super::{
     peer_state::PeerStates,
     peer_types::{Address, PeerId, PeerStatus},
     protocol::{SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
-    queue::{Group, PendingId, SyncQueue},
+    queue::{Group, MAX_BATCH_BYTES, PendingId, SyncQueue},
     transport_manager::TransportManager,
     transports::SyncTransport,
 };
@@ -42,8 +42,6 @@ mod periodic_tests;
 /// Commands that can be sent to the background sync engine
 #[allow(clippy::large_enum_variant)]
 pub enum SyncCommand {
-    /// Send entries to a specific peer
-    SendEntries { peer: PeerId, entries: Vec<Entry> },
     /// Trigger immediate sync with a peer
     SyncWithPeer { peer: PeerId },
 
@@ -105,8 +103,39 @@ pub enum SyncCommand {
 
     /// Flush: process all queued entries and retry queue, then respond.
     Flush {
-        response: oneshot::Sender<Result<()>>,
+        response: oneshot::Sender<FlushReport>,
     },
+}
+
+/// Completed flush whose terminal discards are consumed only by the receiver.
+/// Dropping an unread report returns its discards for a later flush.
+pub struct FlushReport {
+    queue: Arc<SyncQueue>,
+    discarded: usize,
+    retrying: usize,
+}
+
+impl FlushReport {
+    /// Consume the report and acknowledge its terminal discard count.
+    pub fn into_result(mut self) -> Result<()> {
+        let discarded = std::mem::take(&mut self.discarded);
+        let retrying = self.retrying;
+        if discarded == 0 && retrying == 0 {
+            Ok(())
+        } else {
+            Err(SyncError::Network(format!(
+                "Flush incomplete: {discarded} discarded entries, {retrying} entries scheduled for retry"
+            )).into())
+        }
+    }
+}
+
+impl Drop for FlushReport {
+    fn drop(&mut self) {
+        if self.discarded != 0 {
+            self.queue.record_discarded(self.discarded);
+        }
+    }
 }
 
 // Manual Debug impl required because:
@@ -117,11 +146,6 @@ pub enum SyncCommand {
 impl std::fmt::Debug for SyncCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SendEntries { peer, entries } => f
-                .debug_struct("SendEntries")
-                .field("peer", peer)
-                .field("entries_count", &entries.len())
-                .finish(),
             Self::SyncWithPeer { peer } => {
                 f.debug_struct("SyncWithPeer").field("peer", peer).finish()
             }
@@ -167,8 +191,6 @@ struct SelectedRoute {
 
 const MAX_BATCHES_PER_TICK: usize = 4;
 const MAX_SEND_ATTEMPTS: u32 = 10;
-// Leave room for JSON expansion under Iroh's 1 MiB request limit.
-const MAX_BATCH_BYTES: usize = 128 * 1024;
 
 /// Background sync engine that owns all sync state and handles operations
 pub struct BackgroundSync {
@@ -441,25 +463,6 @@ impl BackgroundSync {
         requests: &mut JoinSet<()>,
     ) {
         match command {
-            SyncCommand::SendEntries { peer, entries } => {
-                // The frontend command still carries Entries; do not retain them in
-                // either queue or trust them as the source of the outgoing payload.
-                for entry in entries {
-                    if entry.bounded_canonical_len(MAX_BATCH_BYTES).is_none() {
-                        self.queue.record_discarded(1);
-                        continue;
-                    }
-                    let id = entry.id();
-                    if self
-                        .queue
-                        .enqueue(&peer, id.clone(), entry.root().unwrap_or(id))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-
             SyncCommand::SyncWithPeer { peer } => {
                 if let Err(e) = self.sync_with_peer(&peer).await {
                     // Log sync failure but don't crash the background engine
@@ -847,7 +850,7 @@ impl BackgroundSync {
         retrying
     }
 
-    async fn flush_queues(&self) -> Result<()> {
+    async fn flush_queues(&self) -> FlushReport {
         // Snapshot both queues once. Try old failures first (ignoring backoff),
         // and never reattempt work rescheduled by this flush.
         let mut queued = self.queue.snapshot();
@@ -862,12 +865,10 @@ impl BackgroundSync {
             discarded = discarded.saturating_add(source.take_discarded());
         }
         discarded = discarded.saturating_add(self.retry_queue.take_discarded());
-        if discarded == 0 && retrying == 0 {
-            Ok(())
-        } else {
-            Err(SyncError::Network(format!(
-                "Flush incomplete: {discarded} discarded entries, {retrying} entries scheduled for retry"
-            )).into())
+        FlushReport {
+            queue: Arc::clone(&self.queue),
+            discarded,
+            retrying,
         }
     }
 
