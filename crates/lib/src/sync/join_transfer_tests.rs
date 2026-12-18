@@ -1029,6 +1029,37 @@ async fn retry_managed_projection(backend: Arc<dyn BackendImpl>, connected: bool
         *fault.lock().unwrap() = None;
     }
 
+    *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree.root_id().clone()));
+    let error = user.untrack_database(target.root_id()).await.unwrap_err();
+    let removed = backend.verified_snapshot(&root).await?;
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::LocalStateSyncPending { entry_id, .. }
+            if removed.tips() == [entry_id.clone()])),
+        "{error}"
+    );
+    let is_not_tracked = |error| {
+        matches!(error, Error::Account(error)
+        if matches!(error.as_ref(), AccountError::DatabaseNotTracked { database_id }
+            if database_id == target.root_id()))
+    };
+    assert!(is_not_tracked(
+        user.database(target.root_id()).await.unwrap_err()
+    ));
+    assert!(projected().await?.is_some());
+    let retry_error = user.untrack_database(target.root_id()).await.unwrap_err();
+    assert!(
+        retry_error.to_string().contains("injected"),
+        "retry hid refresh failure: {retry_error}"
+    );
+
+    *fault.lock().unwrap() = None;
+    assert!(is_not_tracked(
+        user.untrack_database(target.root_id()).await.unwrap_err()
+    ));
+    assert!(projected().await?.is_none(), "retry left stale sync policy");
+    assert_eq!(backend.verified_snapshot(&root).await?, removed);
+
     drop(user);
     drop(client);
     #[cfg(all(unix, feature = "service"))]

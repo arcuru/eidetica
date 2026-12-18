@@ -567,6 +567,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_remove_excludes_listed_login_but_keeps_other_alias() -> Result<()> {
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let key = owner.get_default_key()?;
+        let target = owner.create_database(Doc::new(), &key).await?;
+        owner
+            .track_database(target.root_id(), &key, SyncSettings::enabled())
+            .await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let linked = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            AccountSyncManager::new(&tx)
+                .get_linked_accounts(target.root_id())
+                .await
+        };
+        let source = source_id(true, "", owner.account().id());
+        assert_eq!(linked().await?, [source.clone()]);
+        sync.remove_account(owner.login_id()).await?;
+        assert!(
+            linked().await?.is_empty(),
+            "last alias is being removed even though still listed"
+        );
+
+        owner
+            .admin()
+            .await?
+            .register_account_login(
+                owner.account().id(),
+                owner.get_signing_key(&key)?,
+                NewAccount::passwordless("alias"),
+            )
+            .await?;
+        sync.reconcile_account_settings().await?;
+        sync.remove_account(owner.login_id()).await?;
+        assert_eq!(
+            linked().await?,
+            [source],
+            "another active alias retains the exact Account"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_new_unreadable_direct_policy_blocks_inheritance() -> Result<()> {
+        use crate::auth::{AuthKey, Permission};
+
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut parent_owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("parent-owner"))
+                .await?;
+        parent_owner
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("child-owner"))
+            .await?;
+        let mut child_owner = instance.login_account("child-owner", "").await?;
+        let parent_key = parent_owner.get_default_key()?;
+        let child_key = child_owner.get_default_key()?;
+        let parent = parent_owner
+            .create_database(Doc::new(), &parent_key)
+            .await?;
+        let child = crate::Database::create(
+            &instance,
+            child_owner.get_signing_key(&child_key)?.clone(),
+            Doc::new(),
+        )
+        .await?;
+        parent_owner
+            .track_database(parent.root_id(), &parent_key, SyncSettings::on_commit())
+            .await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let tx = sync.sync_tree.new_transaction().await?;
+        super::super::peer_manager::PeerManager::new(&tx)
+            .add_dependency(parent.root_id(), child.root_id())
+            .await?;
+        tx.commit().await?;
+        let inherited = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            super::super::peer_manager::PeerManager::new(&tx)
+                .inherited_settings(&instance, child.root_id(), &AccountSyncManager::new(&tx))
+                .await
+        };
+        assert_eq!(inherited().await?, Some(SyncSettings::on_commit()));
+
+        let account = child_owner.account().database().clone();
+        let tx = account.new_transaction().await?;
+        tx.get_settings()?.revoke_auth_key(&instance.id()).await?;
+        tx.commit().await?;
+        assert!(
+            local_db::read_tracking(&instance, account.root_id())
+                .await
+                .is_err()
+        );
+        child_owner
+            .track_database(child.root_id(), &child_key, SyncSettings::disabled())
+            .await?;
+        assert_eq!(
+            inherited().await?,
+            Some(SyncSettings::disabled()),
+            "unreadable direct policy must not inherit enabled settings"
+        );
+
+        child_owner
+            .set_sync_preferences(child.root_id(), true, true, None)
+            .await?;
+        assert_eq!(
+            inherited().await?,
+            Some(SyncSettings::disabled()),
+            "policy existence is not authority to enable it"
+        );
+        let tx = account.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(&instance.id(), AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+        sync.reconcile_account_settings().await?;
+        assert_eq!(inherited().await?, Some(SyncSettings::on_commit()));
+        child_owner.untrack_database(child.root_id()).await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        assert!(
+            AccountSyncManager::new(&tx)
+                .get_combined_settings(child.root_id())
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn managed_activation_counts_an_account_once_and_requires_device_read() -> Result<()> {
         let backend = InMemory::new();
         backend.activate_managed_local_account_state().await?;
