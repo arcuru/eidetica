@@ -137,6 +137,8 @@ struct RemoteSubscription {
     idle_since: Option<std::time::Instant>,
 }
 
+type Admission<'a> = tokio::sync::MutexGuard<'a, Vec<(ID, DatabaseOp)>>;
+
 struct PendingRequest {
     response: oneshot::Sender<ServiceResponse>,
     // A cancelled acquisition must not leave an unobservable grant behind.
@@ -600,7 +602,7 @@ impl RemoteConnection {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(connection_aborted());
         }
-        self.request_locked(req, self.inner.writer.lock().await)
+        self.request_locked(req, self.inner.writer.lock().await, None)
             .await
     }
 
@@ -616,7 +618,7 @@ impl RemoteConnection {
         while !self.inner.pending_lock().is_empty() {
             self.inner.drained.notified().await;
         }
-        tokio::time::timeout(budget, self.request_locked(req, writer)).await
+        tokio::time::timeout(budget, self.request_locked(req, writer, None)).await
     }
 
     #[cfg(test)]
@@ -632,6 +634,7 @@ impl RemoteConnection {
         &self,
         req: ServiceRequest,
         mut writer: tokio::sync::MutexGuard<'_, Option<OwnedWriteHalf>>,
+        admission: Option<Admission<'_>>,
     ) -> crate::Result<ServiceResponse> {
         let registering_watch = match &req {
             ServiceRequest::AuthenticatedDb(request) => match &request.op {
@@ -691,6 +694,9 @@ impl RemoteConnection {
             frame.complete = true;
         }
         drop(writer);
+        // Dispatch is FIFO. A later login cannot overtake this frame, and
+        // cleanup must not need this caller to poll its response.
+        drop(admission);
         let response = rx.await.map_err(|_| connection_aborted())?;
         if let Some(acquisition) = &abandoned_grant {
             acquisition.accepted.store(true, Ordering::Release);
@@ -724,7 +730,7 @@ impl RemoteConnection {
         identity: impl Into<Option<SigKey>>,
         op: DatabaseOp,
     ) -> crate::Result<ServiceResponse> {
-        let _guard = self.inner.authentication.lock().await;
+        let admission = self.inner.authentication.lock().await;
         if let Some(signer) = &self.signer {
             self.register_session_key_locked(signer).await?;
         }
@@ -732,8 +738,19 @@ impl RemoteConnection {
             .into()
             .or_else(|| self.session_identity())
             .unwrap_or_default();
-        self.request_ok(Self::authenticated_db_request(root_id, identity, op))
-            .await
+        self.admitted_db_request(root_id, identity, op, admission).await
+    }
+
+    async fn admitted_db_request(
+        &self,
+        root: ID,
+        identity: SigKey,
+        op: DatabaseOp,
+        admission: Admission<'_>,
+    ) -> crate::Result<ServiceResponse> {
+        let request = Self::authenticated_db_request(root, identity, op);
+        let writer = self.inner.writer.lock().await;
+        Self::response_ok(self.request_locked(request, writer, Some(admission)).await?)
     }
 
     fn authenticated_db_request(root_id: ID, identity: SigKey, op: DatabaseOp) -> ServiceRequest {
@@ -802,10 +819,10 @@ impl RemoteConnection {
     async fn lease_cleanup_request(&self, root: ID, op: DatabaseOp) -> crate::Result<()> {
         // Cleanup needs the current authenticated session, not database
         // authority or database signer registration.
-        let _guard = self.inner.authentication.lock().await;
+        let admission = self.inner.authentication.lock().await;
         let identity = self.session_identity().unwrap_or_default();
         Self::expect_ok(
-            self.request_ok(Self::authenticated_db_request(root, identity, op))
+            self.admitted_db_request(root, identity, op, admission)
                 .await?,
         )
     }
@@ -2114,10 +2131,8 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         signer: None,
     };
     for (id, sub) in expired {
-        // Another authenticated request may hold admission for its whole
-        // round trip. That is local queueing, not evidence against the peer,
-        // so only time the cancellation itself. Admission cannot outlive
-        // retirement: draining `pending` releases the holder.
+        // Waiting for a login or another frame is local queueing, not
+        // evidence against the peer. Only time the cancellation itself.
         let _admission = conn.inner.authentication.lock().await;
         if conn.inner.closed.load(Ordering::Acquire) {
             return false;

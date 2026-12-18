@@ -506,7 +506,9 @@ Log in successfully on that connection to retry cleanup, or disconnect it.
 An immediate reacquire on the same connection may still see `AlreadyHeld` (`AlreadyExists` with `wait_acquire()`).
 Await `release()` instead of dropping the guard when reacquiring on the same connection.
 Server-observed disconnect and shutdown clean up that connection's grants and watches.
-`guard.lost()` signals transport loss; it never reconnects or reacquires.
+`guard.lost()` signals local Instance teardown or transport loss, not confirmation that the daemon has freed the grant.
+A retained `Database` can keep the socket open after the Instance is gone.
+Stop work on loss and drop the guard so cleanup can run; the guard never reconnects or reacquires.
 A still-connected stalled holder keeps its grant: there is no TTL or renewal.
 Embedded guards release synchronously on drop, and Instance teardown loses all grants.
 Restarting an Instance clears lease state.

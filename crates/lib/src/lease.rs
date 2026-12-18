@@ -203,6 +203,7 @@ impl Lease {
                     .into());
                 }
                 LeaseAcquire::Held(_) => {
+                    tracing::trace!(name: "lease_contended", "waiting for a local lease change");
                     watcher.changed().await?;
                 }
             }
