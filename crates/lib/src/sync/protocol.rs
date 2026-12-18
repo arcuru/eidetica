@@ -653,7 +653,9 @@ pub enum SyncRequest {
     Handshake(HandshakeRequest),
     /// Unified tree sync request (handles both bootstrap and incremental)
     SyncTree(SyncTreeRequest),
-    /// Send entries for synchronization (backward compatibility)
+    /// Push entries for ingestion under the v4 receipt contract.
+    // Reject the legacy tag at decoding, even when a sender skips the handshake.
+    #[serde(rename = "SendEntriesV4")]
     SendEntries(Vec<Entry>),
     /// Read an authorized snapshot without joining the tree or setting up a return route.
     PassiveRead {
@@ -720,7 +722,7 @@ impl SyncResponse {
 /// serialized type in this protocol (handshake, sync requests/responses) is a
 /// version bump, not a backward-compatible addition. See
 /// [`crate::instance::WriteSource`] for the same rule on the service wire.
-// v4 requires SendEntries receipts to cover successful ingestion of the whole request.
+// v4 changes the push wire tag and requires receipts for whole-request ingestion.
 pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Context information about the incoming request.
