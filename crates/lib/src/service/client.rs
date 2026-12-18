@@ -56,6 +56,12 @@ const IDLE_GRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60
 /// window's worth of clock time.
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+const OBSERVATION_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+tokio::task_local! {
+    static FINISH_OBSERVATION_FRAME: ();
+}
+
 /// Returns the idle grace window.
 ///
 /// Production callers get [`IDLE_GRACE_WINDOW`]. Under the `testing`
@@ -146,7 +152,7 @@ struct RemoteConnectionInner {
     /// duration of one frame's write plus the FIFO push into [`Self::pending`];
     /// the await on the response itself happens *after* the lock is released
     /// so concurrent callers don't serialise on read-side latency.
-    writer: Mutex<Option<OwnedWriteHalf>>,
+    writer: Arc<Mutex<Option<OwnedWriteHalf>>>,
     /// FIFO of awaiting response slots. `request()` pushes one before
     /// releasing the writer lock; the reader task pops the front on every
     /// `ServerFrame::Response` so request and response order line up. The
@@ -233,6 +239,46 @@ impl RemoteConnectionInner {
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The caller owns the writer lock, so the FIFO slot precedes its frame
+    /// and both are ordered before any subsequent request (including proof changes).
+    async fn send_frame(
+        &self,
+        writer: &mut Option<OwnedWriteHalf>,
+        req: ServiceRequest,
+        tx: oneshot::Sender<ServiceResponse>,
+    ) -> crate::Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(connection_aborted());
+        }
+        let mut frame = FrameWriteGuard {
+            inner: self,
+            writer,
+            complete: false,
+        };
+        self.pending_lock().push_back(tx);
+        // Reader teardown publishes closed before draining pending. The
+        // slot must exist before this last check or it can miss the drain.
+        if self.closed.load(Ordering::Acquire) {
+            return Err(connection_aborted());
+        }
+        let writer = frame.writer.as_mut().ok_or_else(connection_aborted)?;
+        #[cfg(test)]
+        let result = if let Some(stall) = frame_cancellation_tests::take_stall(self, &req) {
+            write_frame(
+                &mut frame_cancellation_tests::StalledWriter::new(writer, stall),
+                &req,
+            )
+            .await
+        } else {
+            write_frame(writer, &req).await
+        };
+        #[cfg(not(test))]
+        let result = write_frame(writer, &req).await;
+        result?;
+        frame.complete = true;
+        Ok(())
     }
 
     /// Mark this connection dead and drop all dependent state. Used by
@@ -390,7 +436,7 @@ impl RemoteConnection {
 
         let inner = Arc::new(RemoteConnectionInner {
             shutdown_socket,
-            writer: Mutex::new(Some(writer)),
+            writer: Arc::new(Mutex::new(Some(writer))),
             pending: std::sync::Mutex::new(VecDeque::new()),
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
@@ -480,6 +526,13 @@ impl RemoteConnection {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(weak);
     }
 
+    /// Opt only library-owned mapping refreshes into finishing an admitted
+    /// frame if their registration is retired. The refresh itself is still
+    /// cancelled, including queueing, awaiting the response, and publication.
+    pub(crate) async fn finish_observation_frames<F: std::future::Future>(refresh: F) -> F::Output {
+        FINISH_OBSERVATION_FRAME.scope((), refresh).await
+    }
+
     /// Send a request and await its response.
     ///
     /// Take the writer lock; push a oneshot into the pending FIFO; write
@@ -499,44 +552,26 @@ impl RemoteConnection {
             return Err(connection_aborted());
         }
         let (tx, rx) = oneshot::channel::<ServiceResponse>();
-        {
+        if FINISH_OBSERVATION_FRAME.try_with(|()| ()).is_ok() {
+            let mut writer = self.inner.writer.clone().lock_owned().await;
+            let inner = self.inner.clone();
+            // The detached portion owns only this admitted frame. It holds
+            // no connection liveness token and never waits for a response.
+            // A stalled/failed partial write still retires the connection.
+            tokio::spawn(async move {
+                tokio::time::timeout(
+                    OBSERVATION_FRAME_TIMEOUT,
+                    inner.send_frame(&mut writer, req, tx),
+                )
+                .await
+                .map_err(std::io::Error::from)??;
+                Ok::<_, crate::Error>(())
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+        } else {
             let mut writer = self.inner.writer.lock().await;
-            // Re-check under the writer lock to close the race where the
-            // reader exits and clears `pending` between our pre-check and
-            // this point. If we observe `closed` now, drop our oneshot on
-            // the floor without pushing — no reader means no response.
-            if self.inner.closed.load(Ordering::Acquire) {
-                return Err(connection_aborted());
-            }
-            // Cancellation/error while writing retires the whole connection:
-            // a partial frame cannot be completed by a subsequent request.
-            let mut frame = FrameWriteGuard {
-                inner: &self.inner,
-                writer: &mut writer,
-                complete: false,
-            };
-            self.inner.pending_lock().push_back(tx);
-            // Reader teardown publishes closed before draining pending. The
-            // slot must exist before this last check or it can miss the drain.
-            if self.inner.closed.load(Ordering::Acquire) {
-                return Err(connection_aborted());
-            }
-            let writer = frame.writer.as_mut().ok_or_else(connection_aborted)?;
-            #[cfg(test)]
-            let mut stalled;
-            #[cfg(test)]
-            let mut writer =
-                if let Some(stall) = frame_cancellation_tests::take_stall(&self.inner, &req) {
-                    stalled = frame_cancellation_tests::StalledWriter::new(writer, stall);
-                    &mut stalled as &mut (dyn tokio::io::AsyncWrite + Unpin + Send)
-                } else {
-                    writer
-                };
-            #[cfg(test)]
-            write_frame(&mut writer, &req).await?;
-            #[cfg(not(test))]
-            write_frame(writer, &req).await?;
-            frame.complete = true;
+            self.inner.send_frame(&mut writer, req, tx).await?;
         }
         rx.await.map_err(|_| connection_aborted())
     }
@@ -1866,7 +1901,7 @@ mod tests {
         let (_reader, writer) = client_side.into_split();
         let inner = Arc::new(RemoteConnectionInner {
             shutdown_socket,
-            writer: Mutex::new(Some(writer)),
+            writer: Arc::new(Mutex::new(Some(writer))),
             pending: std::sync::Mutex::new(VecDeque::new()),
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
