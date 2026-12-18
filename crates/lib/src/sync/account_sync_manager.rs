@@ -15,6 +15,7 @@ use crate::{
 /// AccountSession-aware sync subtree constants
 pub(super) const DATABASE_USERS_SUBTREE: &str = "database_users"; // Maps database_id -> {users, combined_settings}
 pub(super) const USER_TRACKING_SUBTREE: &str = "user_tracking"; // Maps login_id -> {preferences_db_id, preferences_tips}
+const INCOMPLETE_POLICY_PRESENCE: &str = "incomplete_policy_presence";
 
 /// Internal user sync manager for the sync module.
 ///
@@ -28,6 +29,27 @@ impl<'a> AccountSyncManager<'a> {
     /// Create a new AccountSyncManager that operates on the given Transaction.
     pub(super) fn new(txn: &'a Transaction) -> Self {
         Self { txn }
+    }
+
+    pub(super) async fn incomplete_policy_presence(&self) -> Result<bool> {
+        let store = self
+            .txn
+            .get_store::<DocStore>(USER_TRACKING_SUBTREE)
+            .await?;
+        match store.try_get(INCOMPLETE_POLICY_PRESENCE).await? {
+            None => Ok(false),
+            Some(value) => value.as_bool().ok_or_else(|| {
+                SyncError::SerializationError("invalid sync policy presence flag".into()).into()
+            }),
+        }
+    }
+
+    pub(super) async fn set_incomplete_policy_presence(&self, incomplete: bool) -> Result<()> {
+        self.txn
+            .get_store::<DocStore>(USER_TRACKING_SUBTREE)
+            .await?
+            .set(INCOMPLETE_POLICY_PRESENCE, incomplete)
+            .await
     }
 
     /// Clear the derived activation before rebuilding it in a detached restore

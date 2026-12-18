@@ -53,6 +53,11 @@ pub enum SyncError {
     #[error("Instance-local database {0} cannot be synchronized")]
     InstanceLocalDatabase(ID),
 
+    /// Direct Account policy presence could not be established. Retry after
+    /// reconciliation can read the managed working set or its verified keys.
+    #[error("Managed Account policy presence is unavailable; retry reconciliation")]
+    AccountPolicyPresenceUnavailable,
+
     /// Attempted to start a server when one is already running.
     #[error("Server already running on {address}")]
     ServerAlreadyRunning { address: String },
