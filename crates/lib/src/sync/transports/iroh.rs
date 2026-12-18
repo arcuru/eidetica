@@ -6,7 +6,11 @@
 #[cfg(any(test, feature = "testing"))]
 use std::net::{Ipv4Addr, SocketAddr};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    sync::Mutex,
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
 
 use async_trait::async_trait;
 use iroh::{
@@ -42,6 +46,7 @@ use crate::{
 };
 
 const SYNC_ALPN: &[u8] = b"eidetica/v0";
+const MAX_CONNECTIONS: usize = 128;
 // Not a JSON application request. Older peers cannot answer this probe.
 const RECIPIENT_PROBE: &[u8] = b"eidetica:push-recipient:v1";
 
@@ -394,6 +399,7 @@ impl IrohTransportBuilder {
         Ok(IrohTransport {
             endpoint: Arc::new(Mutex::new(None)),
             server_state: ServerState::new(),
+            server_task: Mutex::new(None),
             runtime_config: IrohRuntimeConfig {
                 relay_mode: self.relay_mode,
                 secret_key: self.secret_key,
@@ -529,6 +535,8 @@ pub struct IrohTransport {
     endpoint: Arc<Mutex<Option<Endpoint>>>,
     /// Shared server state management.
     server_state: ServerState,
+    /// Owns the accept loop and serializes startup against teardown.
+    server_task: Mutex<Option<JoinHandle<()>>>,
     /// Runtime configuration (relay mode, secret key, etc.)
     runtime_config: IrohRuntimeConfig,
 }
@@ -692,48 +700,40 @@ impl IrohTransport {
         Ok((endpoint, Address::iroh(ticket.encode_string())))
     }
 
-    /// Start the server request handling loop.
-    async fn start_server_loop(
-        &self,
+    /// Drive inbound work until shutdown. Return whether to close the endpoint:
+    /// explicitly stopping the server closes it, but dropping the transport only
+    /// stops inbound work (an existing outbound connection may still need it).
+    async fn serve(
         endpoint: Endpoint,
-        ready_tx: oneshot::Sender<()>,
-        shutdown_rx: oneshot::Receiver<()>,
+        mut shutdown: oneshot::Receiver<()>,
         handler: Arc<dyn SyncHandler>,
-    ) -> Result<()> {
-        let mut shutdown_rx = shutdown_rx;
-
-        // Signal that we're ready
-        let _ = ready_tx.send(());
-
-        // Accept incoming connections
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    // Check for shutdown signal
-                    _ = &mut shutdown_rx => {
-                        break;
-                    }
-                    // Accept incoming connections
-                    connection_result = endpoint.accept() => {
-                        match connection_result {
-                            Some(connecting) => {
-                                let handler_clone = handler.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(conn) = connecting.await {
-                                        Self::handle_connection(conn, handler_clone).await;
-                                    }
-                                });
-                            }
-                            None => break, // Endpoint closed
-                        }
+        max_connections: usize,
+    ) -> bool {
+        let mut connections = JoinSet::new();
+        let close_endpoint = loop {
+            tokio::select! {
+                biased;
+                signal = &mut shutdown => break signal.is_ok(),
+                Some(result) = connections.join_next() => {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "Iroh connection task failed");
                     }
                 }
+                // Count both pending handshakes and established connections.
+                incoming = endpoint.accept(), if connections.len() < max_connections => {
+                    let Some(incoming) = incoming else { break true };
+                    let handler = handler.clone();
+                    connections.spawn(async move {
+                        if let Ok(conn) = incoming.await {
+                            Self::handle_connection(conn, handler).await;
+                        }
+                    });
+                }
             }
-            // Server loop has exited - the shutdown was triggered by stop_server()
-            // which already marked the server as stopped, so no additional cleanup needed here
-        });
-
-        Ok(())
+        };
+        // Closing QUIC alone cannot cancel an already-running handler future.
+        connections.shutdown().await;
+        close_endpoint
     }
 
     /// Handle an incoming connection.
@@ -946,39 +946,43 @@ impl SyncTransport for IrohTransport {
     }
 
     async fn start_server(&self, handler: Arc<dyn SyncHandler>) -> Result<()> {
+        let mut task = self.server_task.lock().await;
         let start = self.server_state.begin_start("iroh-endpoint")?;
 
         let endpoint = self.ensure_endpoint().await?;
         let endpoint_addr = self.advertised_endpoint_addr(&endpoint);
         let endpoint_addr_str = EndpointTicket::new(endpoint_addr).encode_string();
 
-        // Create server coordination channels
-        let (ready_tx, ready_rx) = oneshot::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-
-        // Start server loop
-        self.start_server_loop(endpoint, ready_tx, shutdown_rx, handler)
-            .await?;
-
-        // Wait for server to be ready using shared utility
-        wait_for_ready(ready_rx, "iroh-endpoint").await?;
-
-        // Start server state with EndpointAddr string and shutdown sender
+        let endpoint_slot = self.endpoint.clone();
+        *task = Some(tokio::spawn(async move {
+            if Self::serve(endpoint, shutdown_rx, handler, MAX_CONNECTIONS).await {
+                // Retain the endpoint slot until close completes so outbound use
+                // cannot race rebinding a configured port during teardown.
+                let mut slot = endpoint_slot.lock().await;
+                if let Some(endpoint) = slot.as_ref() {
+                    endpoint.close().await;
+                }
+                *slot = None;
+            }
+        }));
         start.complete(endpoint_addr_str, shutdown_tx);
 
         Ok(())
     }
 
     async fn stop_server(&self) -> Result<()> {
-        if !self.server_state.is_running() {
+        let mut task = self.server_task.lock().await;
+        let Some(join) = task.as_mut() else {
             return Err(SyncError::ServerNotRunning.into());
-        }
-
+        };
+        self.server_state.signal_shutdown();
+        let result = join.await;
+        *task = None;
         self.server_state.stop_server();
-        if let Some(endpoint) = self.endpoint.lock().await.take() {
-            endpoint.close().await;
-        }
-
+        result.map_err(|error| {
+            SyncError::Network(format!("Iroh sync server task failed: {error}"))
+        })?;
         Ok(())
     }
 
@@ -1162,6 +1166,64 @@ mod tests {
             _ = handler.dropped.notified() => {}
             _ = std::future::ready(()) => panic!("handler outlived stop_server"),
         }
+
+        server.start_server(handler).await?;
+        let recipient = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION),
+            delivered: AtomicUsize::new(0),
+        });
+        // Poll stop first: start must wait for teardown rather than rejecting
+        // a still-running server or borrowing the old endpoint.
+        let (stopped, restarted) = timeout(CONNECT_TIMEOUT, async {
+            tokio::join!(biased; server.stop_server(), server.start_server(recipient))
+        })
+        .await
+        .expect("restart did not complete");
+        stopped?;
+        restarted?;
+        let address = Address::iroh(server.get_server_address()?);
+        assert_eq!(
+            client.send_request(&address, &request).await?,
+            SyncResponse::Ack
+        );
+        server.stop_server().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn iroh_admission_resumes_after_connection_exits() -> Result<()> {
+        let (endpoint, address) = IrohTransport::loopback_endpoint_for_test().await?;
+        let handler = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION),
+            delivered: AtomicUsize::new(0),
+        });
+        let (stop, shutdown) = oneshot::channel();
+        let task = tokio::spawn(IrohTransport::serve(endpoint, shutdown, handler, 1));
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let first = client.open_connection(&address).await?;
+        let request = SyncRequest::SendEntries(Vec::new());
+        assert_eq!(first.send_request(&request).await?, SyncResponse::Ack);
+
+        let second = client.open_connection(&address);
+        tokio::pin!(second);
+        assert!(
+            timeout(Duration::from_millis(200), &mut second)
+                .await
+                .is_err()
+        );
+        first.conn.close(0u32.into(), b"");
+        assert_eq!(
+            second.await?.send_request(&request).await?,
+            SyncResponse::Ack
+        );
+
+        stop.send(()).unwrap();
+        timeout(CONNECT_TIMEOUT, task)
+            .await
+            .expect("supervisor did not exit")
+            .unwrap();
         Ok(())
     }
 
