@@ -1270,13 +1270,8 @@ mod tests {
         for (version, matches_version) in [(PROTOCOL_VERSION - 1, false), (PROTOCOL_VERSION, true)]
         {
             recipient.version.store(version, Ordering::Relaxed);
-            engine
-                .send(SyncCommand::SendEntries {
-                    peer: PeerId::new(key.clone()),
-                    entries: entries.clone(),
-                })
-                .await
-                .unwrap();
+            sync.send_entries_to_peer(&PeerId::new(key.clone()), entries.clone())
+                .await?;
             let flush = sync.flush().await;
             assert_eq!(flush.is_ok(), matches_version, "{flush:?}");
             assert_eq!(
