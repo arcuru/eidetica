@@ -115,7 +115,9 @@ same 256-ID limit per peer/database as any later offer.
 
 Explicit background sends share this bounded ID queue and reload local entries
 before sending. Flush reports terminal discards (including overflow); cancelling
-the wait does not acknowledge that count. The queue and these checkpoints are
+the wait does not acknowledge that count. Permanent HTTP refusals and completely
+received malformed responses are terminal; interrupted transfers and temporary
+server failures can be retried. The queue and these checkpoints are
 volatile. An authorized recipient should pull from an eligible serving peer to
 recover gaps after overflow, terminal send failure, or restart. Periodic pulls
 can do this when configured on the recipient. They compare Verified frontiers

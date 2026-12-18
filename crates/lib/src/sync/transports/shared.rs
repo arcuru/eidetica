@@ -176,8 +176,7 @@ impl JsonHandler {
 
     /// Deserialize JSON bytes to a SyncResponse.
     pub fn deserialize_response(bytes: &[u8]) -> Result<SyncResponse, SyncError> {
-        serde_json::from_slice(bytes)
-            .map_err(|e| SyncError::Network(format!("Failed to deserialize response: {e}")))
+        serde_json::from_slice(bytes).map_err(SyncError::MalformedResponse)
     }
 }
 

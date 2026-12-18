@@ -64,6 +64,14 @@ pub enum SyncError {
         actual: String,
     },
 
+    /// A complete transport response could not be decoded as a sync message.
+    #[error("Malformed sync response: {0}")]
+    MalformedResponse(#[source] serde_json::Error),
+
+    /// The HTTP peer returned a non-success status not eligible for automatic retry.
+    #[error("HTTP sync request rejected with status {status}")]
+    HttpResponseRejected { status: u16 },
+
     /// Acquisition retained data and verification progress, but did not settle
     /// every scope. Original errors distinguish refusals/unavailability from
     /// operational failures; reports retain pending and proven-invalid counts.
@@ -314,9 +322,12 @@ impl SyncError {
         self.timeout_phase().is_some()
     }
 
-    /// Check if this is a protocol error (unexpected response).
+    /// Check if this is an unexpected or malformed response.
     pub fn is_protocol_error(&self) -> bool {
-        matches!(self, SyncError::UnexpectedResponse { .. })
+        matches!(
+            self,
+            SyncError::UnexpectedResponse { .. } | SyncError::MalformedResponse(_)
+        )
     }
 
     /// Check if this is a not found error.

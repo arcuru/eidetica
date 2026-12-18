@@ -18,7 +18,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use reqwest::{Client, ClientBuilder, Url, redirect::Policy};
+use reqwest::{Client, ClientBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -438,24 +438,35 @@ impl SyncTransport for HttpTransport {
                 })
             })?;
 
-        if !response.status().is_success() {
-            return Err(SyncError::Network(format!(
-                "Server returned error: {}",
-                response.status()
-            ))
+        let status = response.status();
+        if !status.is_success() {
+            // Most 5xx responses can be transient (including gateway failures).
+            // Retrying cannot fix an unsupported operation or HTTP version.
+            let retryable = matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            ) || (status.is_server_error()
+                && !matches!(
+                    status,
+                    StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED
+                ));
+            return Err(if retryable {
+                SyncError::Network(format!("Server returned error: {status}"))
+            } else {
+                SyncError::HttpResponseRejected {
+                    status: status.as_u16(),
+                }
+            }
             .into());
         }
 
-        // The response body is read here rather than above, so a peer that
-        // stops sending partway through one runs out of time here too. Without
-        // this the stall would be reported as a malformed response, which is a
-        // different fault with a different remedy.
-        let sync_response: SyncResponse = response.json().await.map_err(|e| {
+        // Only decode once the body has arrived in full. A truncated or stalled
+        // transfer is still a network failure, even if its prefix is invalid JSON.
+        let bytes = response.bytes().await.map_err(|e| {
             timeout_error(&e, &address.address)
-                .unwrap_or_else(|| SyncError::Network(format!("Failed to parse response: {e}")))
+                .unwrap_or_else(|| SyncError::Network(format!("Failed to read response: {e}")))
         })?;
-
-        Ok(sync_response)
+        JsonHandler::deserialize_response(&bytes).map_err(Into::into)
     }
 
     fn is_server_running(&self) -> bool {
@@ -684,7 +695,7 @@ mod tests {
         server.abort();
         let error = result.unwrap().unwrap_err();
         assert!(
-            matches!(&error, crate::Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(reason) if reason.contains("307"))),
+            matches!(&error, crate::Error::Sync(e) if matches!(e.as_ref(), SyncError::HttpResponseRejected { status: 307 })),
             "expected the original redirect status, got {error:?}"
         );
         assert!(trace.output().lines().any(|line| {
@@ -771,11 +782,12 @@ mod tests {
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{")
                     .await
                     .unwrap();
-                if stall {
-                    pending::<()>().await;
-                } else {
+                if !stall {
                     socket.shutdown().await.unwrap();
                 }
+                // Keep the read half alive so unread request bytes cannot turn
+                // the write-side EOF into a TCP reset.
+                pending::<()>().await;
             });
             let mut transport = loopback_transport();
             transport.client = client_builder()
