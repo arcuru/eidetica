@@ -3,12 +3,21 @@
 //! This module provides HTTP-based sync communication using a single
 //! JSON endpoint (/api/v0) with axum for the server and reqwest for the client.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io::{self, IoSlice},
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use axum::{
     Extension, Router,
-    extract::{ConnectInfo, Json as ExtractJson, State},
+    body::Body,
+    extract::{ConnectInfo, Json as ExtractJson, Request, State},
+    middleware,
     response::Json,
     routing::post,
     serve::Listener,
@@ -21,11 +30,13 @@ use hyper_util::{
 use reqwest::{Client, ClientBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    net::TcpListener,
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
     sync::{Mutex, oneshot, watch},
     task::{JoinHandle, JoinSet},
-    time::timeout,
+    time::{Sleep, sleep, timeout},
 };
+use tower_http::timeout::TimeoutBody;
 
 use super::{SyncTransport, TransportBuilder, TransportConfig, shared::*};
 use crate::{
@@ -62,6 +73,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const MAX_CONNECTIONS: usize = 128;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn client_builder() -> ClientBuilder {
     Client::builder()
@@ -274,13 +288,91 @@ impl HttpTransport {
     }
 }
 
+/// Enforce a deadline only when TCP cannot accept response bytes. Hyper can
+/// poll reads just to detect a disconnect while a handler is still running,
+/// so request-body timeouts must be applied at the body consumer instead.
+struct WriteDeadline {
+    stream: TcpStream,
+    idle_timeout: Duration,
+    blocked: Option<Pin<Box<Sleep>>>,
+}
+
+impl WriteDeadline {
+    fn check_progress(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if result.is_ready() {
+            self.blocked = None;
+            return result;
+        }
+        let deadline = self
+            .blocked
+            .get_or_insert_with(|| Box::pin(sleep(self.idle_timeout)));
+        deadline.as_mut().poll(cx).map(|()| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP sync response write stalled",
+            ))
+        })
+    }
+}
+
+impl AsyncRead for WriteDeadline {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WriteDeadline {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.check_progress(cx, result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.check_progress(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 async fn serve_http(
     mut listener: TcpListener,
     router: Router,
     mut shutdown: oneshot::Receiver<()>,
-    _max_connections: usize,
-    _io_idle_timeout: Duration,
+    max_connections: usize,
+    io_idle_timeout: Duration,
 ) -> Result<()> {
+    let router = router.layer(middleware::map_request(
+        move |request: Request| async move {
+            request.map(|body| Body::new(TimeoutBody::new(io_idle_timeout, body)))
+        },
+    ));
     let (drain, _) = watch::channel(());
     let mut connections = JoinSet::new();
     let mut connection_failure = None;
@@ -294,14 +386,24 @@ async fn serve_http(
                     connection_failure.get_or_insert(error);
                 }
             }
-            (stream, addr) = Listener::accept(&mut listener) => {
+            // Leave excess connections in the TCP backlog, without spawning
+            // tasks to wait for capacity. Completed tasks are reaped above.
+            (stream, addr) = Listener::accept(&mut listener), if connections.len() < max_connections => {
                 let service = router.clone().layer(Extension(ConnectInfo(addr)));
                 let mut stop = drain.subscribe();
                 connections.spawn(async move {
-                    let connection = http1::Builder::new().timer(TokioTimer::new()).serve_connection(
-                        TokioIo::new(stream),
-                        TowerToHyperService::new(service),
-                    );
+                    let connection = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        // This also bounds waiting for the next request on keep-alive.
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .serve_connection(
+                            TokioIo::new(WriteDeadline {
+                                stream,
+                                idle_timeout: io_idle_timeout,
+                                blocked: None,
+                            }),
+                            TowerToHyperService::new(service),
+                        );
                     let mut connection = std::pin::pin!(connection);
                     let result = tokio::select! {
                         biased;
@@ -397,8 +499,8 @@ impl SyncTransport for HttpTransport {
             listener,
             router,
             shutdown_rx,
-            128,
-            Duration::from_secs(30),
+            MAX_CONNECTIONS,
+            IO_IDLE_TIMEOUT,
         )));
         start.complete(actual_addr.to_string(), shutdown_tx);
 
