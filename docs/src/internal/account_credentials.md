@@ -72,8 +72,8 @@ Target Auth still decides access, and an existing keyed handle is not rebound by
 A managed target handle retains its own signer, not a second login key; its separate sharing capability ends when the originating login goes away.
 Synchronous lookups use the session's public compatibility view.
 Existing database watches refresh it when the working state or its Account authority changes; an observed read denial retires it.
-`AccountSession::databases()` reads tracking and installs mappings from the same verified cut before returning.
-On Unix, passive delivery may lag a writer's reply; direct opens do not wait for callbacks.
+`AccountSession::databases()` and `tracked_database()` read tracking and install mappings from the same verified cut before returning.
+On Unix, passive delivery may lag a writer's reply; managed opens read the selected mappings directly without waiting for callbacks or refreshing the whole compatibility view.
 Embedded writes to either observed tree refresh the affected internal views after releasing the tree lock; arbitrary application callbacks are not awaited.
 
 An edit signs the verified parents at which its condition was evaluated.
@@ -164,8 +164,8 @@ Mapping and preference edits there are one atomic replacement, so concurrent ses
 After a lost acknowledgement, mapping caches are refreshed from persisted local state before the original error is reported.
 
 Native sessions sharing a login see each other's mappings without logging in again. Managed sessions share mappings across authorized logins for the exact (Instance, Account) pair.
-`open_database`, `open_database_with_key` and `open_reference` read current local state before selecting a signer.
-The synchronous `find_key` and `key_mapping` answer from the session's latest completed read: any async local-state read, such as `databases()` or `tracked_database()`, and the session's own edits install a fresh view before returning.
+`open_database`, `open_database_with_key` and `open_reference` read current mappings before selecting a signer. On native storage this read also refreshes the synchronous view; on managed storage a successful targeted open is not a refresh barrier for `find_key` or `key_mapping`.
+The synchronous `find_key` and `key_mapping` answer from the latest published view. Successful full-state reads through `databases()` or `tracked_database()` and successful session-local mapping edits publish before returning. A managed watch can also publish, and an observed failure to read can invalidate the view.
 A read publishes only if no other publication happened since it began, so an older read never replaces a newer view; under sustained contention a barrier fails with a retryable error rather than returning stale mappings.
 On native storage the next such read picks up another session's edit; managed sessions also refresh through database watches.
 Mappings select only keys this session holds and never change an existing handle.

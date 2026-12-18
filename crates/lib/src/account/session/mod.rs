@@ -584,8 +584,10 @@ impl AccountSession {
     /// [`Database::create_with_init`] for details on the atomicity guarantee.
     ///
     /// After the genesis entry commits, this method performs the standard
-    /// installation-local tracking write (key mapping and `TrackedDatabase`)
-    /// in one atomic native record replacement, separate from genesis.
+    /// installation-local tracking write (key mapping and `TrackedDatabase`),
+    /// separate from genesis. Native storage replaces one per-login state record;
+    /// managed storage commits one signed edit to the Instance-local Account
+    /// state database. Caller-held sessions update only their in-memory state.
     ///
     /// # Errors
     /// After genesis succeeds, failures in session-key registration, local
@@ -1860,8 +1862,9 @@ impl AccountSession {
     /// storage read and decoding failures are returned unchanged, not treated as
     /// an untracked database or a disabled sync preference.
     ///
-    /// Reads the native login record (or caller-held session state), never a
-    /// replicated Table. Does not open the target database, track/join it, or
+    /// Reads native per-login state, the managed Instance-local Account state
+    /// database, or caller-held session state. This also refreshes the session's
+    /// synchronous mapping view. Does not open the target database, track/join it, or
     /// change keys or sync settings. The returned settings are this account's
     /// local preference, not combined sync state or proof of target access.
     pub async fn tracked_database(&self, database_id: &ID) -> Result<Option<TrackedDatabase>> {
