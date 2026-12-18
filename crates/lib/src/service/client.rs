@@ -240,6 +240,8 @@ struct RemoteConnectionInner {
     /// per-request wire chatter for the common case where a single per-DB
     /// key is reused across many ops.
     registered_keys: Mutex<HashSet<PublicKey>>,
+    #[cfg(test)]
+    login_proof_checkpoints: std::sync::Mutex<Option<LoginProofCheckpoints>>,
     /// Keep compound possession proofs and database requests outside a racing
     /// login handshake, which replaces the server's connection keyset.
     /// Cleanup rejected during failed login waits here until the next proof
@@ -415,6 +417,12 @@ impl Drop for FrameWriteGuard<'_> {
     }
 }
 
+#[cfg(test)]
+struct LoginProofCheckpoints {
+    ready: oneshot::Sender<std::time::Instant>,
+    accepted: oneshot::Sender<std::time::Instant>,
+}
+
 /// A submitted login proof can replace the server session before the client
 /// observes success. If completion is ambiguous, disconnect owns cleanup.
 struct LoginProofGuard<'a> {
@@ -502,6 +510,8 @@ impl RemoteConnection {
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
             registered_keys: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            login_proof_checkpoints: std::sync::Mutex::new(None),
             authentication: Mutex::new(Vec::new()),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
@@ -977,6 +987,17 @@ impl RemoteConnection {
         pubkey: PublicKey,
         deferred: &mut Vec<(ID, DatabaseOp)>,
     ) -> crate::Result<()> {
+        #[cfg(test)]
+        let accepted = self
+            .inner
+            .login_proof_checkpoints
+            .lock()
+            .unwrap()
+            .take()
+            .map(|checkpoints| {
+                let _ = checkpoints.ready.send(std::time::Instant::now());
+                checkpoints.accepted
+            });
         let mut proof = LoginProofGuard {
             inner: &self.inner,
             complete: false,
@@ -986,6 +1007,13 @@ impl RemoteConnection {
             .await?;
         match response {
             ServiceResponse::TrustedLoginOk => {
+                #[cfg(test)]
+                if let Some(accepted) = accepted {
+                    // The fixture holds the lock across this poll, so the keyset
+                    // update below will park with the proof guard still armed.
+                    assert!(self.inner.registered_keys.try_lock().is_err());
+                    let _ = accepted.send(std::time::Instant::now());
+                }
                 self.record_authenticated_key(pubkey, deferred).await;
                 proof.complete = true;
                 Ok(())
@@ -2280,6 +2308,7 @@ mod tests {
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
             registered_keys: Mutex::new(HashSet::new()),
+            login_proof_checkpoints: std::sync::Mutex::new(None),
             authentication: Mutex::new(Vec::new()),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
@@ -2604,7 +2633,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_lease_cancelled_login_proof_releases_deferred_grant() {
-        use std::{future::Future, task::Poll};
+        use std::{future::Future, task::Poll, time::Instant};
 
         use crate::{Database, Instance, NewAccount, crdt::Doc, service::server::ServiceServer};
 
@@ -2623,6 +2652,7 @@ mod tests {
         let local_lease = db.local_lease("runtime");
 
         for signer_login in [false, true] {
+            let mode = if signer_login { "signer" } else { "account" };
             let client = Instance::connect(&format!("unix://{}", path.display()))
                 .await
                 .unwrap();
@@ -2638,6 +2668,7 @@ mod tests {
                 panic!("expected a grant");
             };
             assert!(conn.trusted_login("missing", "").await.is_err());
+            let start = Instant::now();
             assert!(guard.release().await.is_err());
             tokio::time::timeout(Duration::from_secs(3), async {
                 while conn.inner.authentication.lock().await.is_empty() {
@@ -2645,10 +2676,14 @@ mod tests {
                 }
             })
             .await
-            .expect("release retry did not enter the deferred queue");
+            .unwrap_or_else(|_| panic!("{mode}: release retry did not enter the deferred queue"));
             assert!(local_lease.status().await.unwrap().holder.is_some());
+            eprintln!("{mode} failed release and deferral: {:?}", start.elapsed());
 
-            let old_cache = conn.writer_cache();
+            let (ready, proof_ready) = oneshot::channel();
+            let (accepted, proof_accepted) = oneshot::channel();
+            *conn.inner.login_proof_checkpoints.lock().unwrap() =
+                Some(LoginProofCheckpoints { ready, accepted });
             let writer = conn.inner.writer.lock().await;
             let mut login = Box::pin(async {
                 if signer_login {
@@ -2665,15 +2700,28 @@ mod tests {
             // The challenge is blocked on the writer, after the initial cache
             // clear. Block the later keyset update without delaying the proof.
             let keys = conn.inner.registered_keys.try_lock().unwrap();
+            let start = Instant::now();
             drop(writer);
-            tokio::select! {
-                () = &mut login => panic!("proof completed without updating the keyset"),
-                result = tokio::time::timeout(Duration::from_secs(3), async {
-                    while Arc::ptr_eq(&old_cache, &conn.writer_cache()) {
-                        tokio::task::yield_now().await;
-                    }
-                }) => result.expect("daemon did not accept proof"),
-            }
+            let ready_at = tokio::select! {
+                biased;
+                result = tokio::time::timeout(Duration::from_secs(3), proof_ready) => result
+                    .unwrap_or_else(|_| panic!("{mode}: challenge/signing (including account unlock) timed out"))
+                    .unwrap(),
+                () = &mut login => panic!("{mode}: login completed before proof checkpoint"),
+            };
+            eprintln!("{mode} challenge and signing: {:?}", ready_at - start);
+            let accepted_at = tokio::select! {
+                biased;
+                result = tokio::time::timeout(Duration::from_secs(3), proof_accepted) => result
+                    .unwrap_or_else(|_| panic!("{mode}: daemon did not accept proof"))
+                    .unwrap(),
+                () = &mut login => panic!("{mode}: proof completed without updating the keyset"),
+            };
+            eprintln!(
+                "{mode} proof accepted with keyset blocked: {:?}",
+                accepted_at - ready_at
+            );
+            let start = Instant::now();
             drop(login);
             drop(keys);
 
@@ -2682,9 +2730,13 @@ mod tests {
             let replacement =
                 tokio::time::timeout(Duration::from_secs(3), local_lease.wait_acquire())
                     .await
-                    .expect("cancelled login stranded a grant on a live connection")
+                    .unwrap_or_else(|_| panic!("{mode}: cancelled login stranded a grant"))
                     .unwrap();
             assert!(conn.is_closed());
+            eprintln!(
+                "{mode} proof cancellation and successor acquisition: {:?}",
+                start.elapsed()
+            );
             replacement.release().await.unwrap();
         }
     }

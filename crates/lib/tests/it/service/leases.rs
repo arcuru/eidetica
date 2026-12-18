@@ -8,6 +8,7 @@ use eidetica::auth::types::AuthKey;
 use eidetica::service::protocol::{AuthenticatedDbRequest, DatabaseOp, Notification};
 use eidetica::{
     Database, ID,
+    account::AccountSigner,
     lease::{LeaseAcquire, LeaseAcquireResponse, MAX_LEASE_NAME_BYTES},
 };
 use tokio::time::timeout;
@@ -459,32 +460,59 @@ async fn test_lease_instance_teardown_wakes_waiters_with_database_retained() {
 #[tokio::test]
 async fn test_lease_client_reader_runtime_shutdown_with_retained_handles() {
     let (path, _shutdown, server, _dir) = start_test_server().await;
-    let local = admin_db(&server).await;
+    use std::{future::Future, time::Instant};
+
+    use tokio::sync::oneshot;
+
+    async fn owner_stage<T>(stage: &str, future: impl Future<Output = eidetica::Result<T>>) -> T {
+        let start = Instant::now();
+        let value = timeout(Duration::from_secs(3), future)
+            .await
+            .unwrap_or_else(|_| panic!("owner {stage} timed out"))
+            .unwrap_or_else(|error| panic!("owner {stage} failed: {error}"));
+        eprintln!("owner {stage}: {:?}", start.elapsed());
+        value
+    }
+
+    // Use the same authorized key without password unlock on the owner runtime.
+    let mut admin = server.login_account("admin", "").await.unwrap();
+    let key = admin.get_default_key().unwrap();
+    let signer = AccountSigner::new(
+        admin.account().id().clone(),
+        admin.get_signing_key(&key).unwrap(),
+    );
+    let local = admin.create_database(Doc::new(), &key).await.unwrap();
     let peer = login_client(&path, "admin").await;
     let peer_db = Database::open(&peer, local.root_id()).await.unwrap();
     let peer_lease = peer_db.local_lease("runtime");
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
+    let (setup, ready) = oneshot::channel();
+    let (shutdown, stop) = oneshot::channel();
     let root = local.root_id().clone();
-    let (_owner, owner_db, mut guard, mut watch) = timeout(
-        Duration::from_secs(3),
-        runtime.spawn(async move {
-            let owner = login_client(&path, "admin").await;
-            let db = Database::open(&owner, &root).await.unwrap();
+    // Own the runtime on a blocking thread so it can also be dropped on setup failure.
+    let runtime = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let owner = owner_stage(
+                "connect and prove signer",
+                signer.connect(format!("unix://{}", path.display())),
+            )
+            .await;
+            let db = owner_stage("open database", signer.open_database(&owner, &root)).await;
             let lease = db.local_lease("runtime");
             // These replies prove the owner reader has already run.
-            let guard = granted(lease.try_acquire().await.unwrap());
-            let watch = lease.watch().await.unwrap();
-            (owner, db, guard, watch)
-        }),
-    )
-    .await
-    .expect("owner setup timed out")
-    .unwrap();
+            let guard = granted(owner_stage("acquire", lease.try_acquire()).await);
+            let watch = owner_stage("watch", lease.watch()).await;
+            if setup.send((owner, db, guard, watch)).is_ok() {
+                let _ = stop.await;
+            }
+        });
+    });
+    let (_owner, owner_db, mut guard, mut watch) = ready.await.expect("owner setup failed");
     assert!(peer_lease.status().await.unwrap().holder.is_some());
 
     timeout(Duration::from_secs(3), async {
@@ -497,13 +525,16 @@ async fn test_lease_client_reader_runtime_shutdown_with_retained_handles() {
             () = std::future::ready(()) => {}
         }
         // Shut down only the client runtime; keep the owner handles and daemon alive.
-        tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+        let start = Instant::now();
+        shutdown.send(()).unwrap();
+        runtime.await.unwrap();
         let ((), changed, next) = tokio::join!(lost, changed, peer_lease.wait_acquire());
         assert!(matches!(changed, Err(eidetica::Error::Io(error))
             if error.kind() == std::io::ErrorKind::ConnectionAborted));
         let _successor = next.unwrap();
         assert!(matches!(owner_db.local_lease("runtime").status().await,
             Err(eidetica::Error::Io(error)) if error.kind() == std::io::ErrorKind::ConnectionAborted));
+        eprintln!("owner runtime shutdown and peer acquisition: {:?}", start.elapsed());
     })
     .await
     .expect("client runtime shutdown did not retire the connection and release its lease");
