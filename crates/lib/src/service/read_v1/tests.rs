@@ -14,7 +14,9 @@ use tonic::{
 
 use crate::{
     Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
-    backend::database::InMemory, crdt::Doc,
+    auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
+    backend::database::InMemory,
+    crdt::Doc,
 };
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
@@ -47,6 +49,9 @@ fn query(key: &DatabaseKey, database: &ID) -> Query {
 enum Script {
     Complete,
     ChangedProducer,
+    OversizedStart,
+    EmptyStart,
+    MissingStartCut,
     EarlyLimit,
     EarlyLimitLostTrailers,
     MissingTerminal,
@@ -102,7 +107,15 @@ impl reads_server::Reads for Script {
             assert_eq!(hex::encode(proof), CAPTURE_PROOF);
             let tail = input.message().await?;
             assert!(tail.is_none());
-            let context = plan.wire_context(PRODUCER, &Cut::from([plan.database.clone()]));
+            let mut context = plan.wire_context(PRODUCER, &Cut::from([plan.database.clone()]));
+            match script {
+                Script::OversizedStart => {
+                    context.at.as_mut().unwrap().tips = vec![plan.database.to_string(); MAX_TIPS + 1];
+                }
+                Script::EmptyStart => context.at.as_mut().unwrap().tips.clear(),
+                Script::MissingStartCut => context.at = None,
+                _ => {}
+            }
             yield frame(Frame::Start(context.clone()));
             if matches!(script, Script::MissingTerminal) {
                 return;
@@ -118,6 +131,13 @@ impl reads_server::Reads for Script {
 }
 
 async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
+    scripted_capture_with(script, key()).await
+}
+
+async fn scripted_capture_with(
+    script: Script,
+    key: DatabaseKey,
+) -> Result<super::Source, ReadError> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -131,7 +151,7 @@ async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
     );
     let client = ReadClient::connect(path).await.unwrap();
     let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), client.capture(&key(), &db))
+    let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
         .await
         .unwrap();
     drop((client, stop));
@@ -141,6 +161,51 @@ async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
         .unwrap()
         .unwrap();
     result
+}
+
+#[tokio::test]
+async fn local_query_limit_is_not_a_server_limit() {
+    let signing_key = key().signing_key().clone();
+    let identity = SigKey::Delegation {
+        hint: KeyHint::from_pubkey(&key().public_key()),
+        path: vec![
+            DelegationStep {
+                tree: ID::parse(FIXTURE_DB).unwrap(),
+                tips: Vec::new(),
+            };
+            MAX_DELEGATION_STEPS + 1
+        ],
+    };
+    let key = DatabaseKey::with_identity(signing_key, identity);
+    let result = scripted_capture_with(Script::Complete, key).await;
+    assert!(matches!(result, Err(ReadError::LocalLimit)), "{result:?}");
+}
+
+#[tokio::test]
+async fn oversized_start_is_not_a_server_limit() {
+    let result = scripted_capture(Script::OversizedStart).await;
+    assert!(
+        matches!(result, Err(ReadError::InvalidData(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn empty_start_cut_is_invalid_data() {
+    let result = scripted_capture(Script::EmptyStart).await;
+    assert!(
+        matches!(result, Err(ReadError::InvalidData(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn missing_start_cut_is_invalid_data() {
+    let result = scripted_capture(Script::MissingStartCut).await;
+    assert!(
+        matches!(result, Err(ReadError::InvalidData(_))),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]

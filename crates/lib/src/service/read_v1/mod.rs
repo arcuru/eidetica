@@ -37,6 +37,8 @@ pub enum ReadError {
     UnavailableHistory,
     #[error("unsupported read request or service revision")]
     Unsupported,
+    #[error("local read limit exceeded")]
+    LocalLimit,
     #[error("read resource limit exceeded")]
     Limit,
     #[error("invalid service read data: {0}")]

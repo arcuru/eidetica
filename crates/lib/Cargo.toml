@@ -81,7 +81,7 @@ hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 prost = { version = "0.14", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
 tokio-stream = { version = "0.1", features = ["net"], optional = true }
-tonic = { version = "0.14", optional = true }
+tonic = { version = "0.14.9", optional = true }
 tonic-prost = { version = "0.14", optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 

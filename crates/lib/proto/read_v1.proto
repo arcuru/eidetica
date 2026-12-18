@@ -20,7 +20,7 @@ message Capabilities {
 message ReadInput {
   oneof frame {
     Query query = 1;
-    bytes signature = 2; // 64 raw Ed25519 signature bytes.
+    bytes signature = 2; // Raw signature bytes for the algorithm in Query.public_key.
   }
 }
 
@@ -31,7 +31,7 @@ message Capture {}
 message Query {
   uint32 revision = 1;
   string database = 2;
-  string public_key = 3; // ed25519:<standard padded base64>.
+  string public_key = 3; // <algorithm>:<standard padded base64 of raw public key bytes>.
   SignerIdentity identity = 4;
   repeated string require = 5; // Baseline supports no required extensions.
   oneof operation {
