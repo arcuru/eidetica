@@ -7,11 +7,13 @@ use std::{
 };
 
 use super::{error::SyncError, peer_types::PeerId};
-use crate::entry::ID;
+use crate::entry::{Entry, ID};
 
 pub(super) const MAX_GROUPS: usize = 128;
 pub(super) const MAX_IDS_PER_GROUP: usize = 256;
 pub(super) const MAX_IDS_PER_BATCH: usize = 32;
+// Leave room for JSON expansion under Iroh's 1 MiB request limit.
+pub(super) const MAX_BATCH_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingId {
@@ -58,21 +60,38 @@ impl SyncQueue {
         tree: &ID,
         ids: impl IntoIterator<Item = ID>,
     ) -> Result<(), SyncError> {
+        self.admit(|state| {
+            for id in ids {
+                state.offer(peer, tree, id);
+            }
+        })
+    }
+
+    pub(super) fn enqueue_entries(
+        &self,
+        peer: &PeerId,
+        entries: &[Entry],
+    ) -> Result<(), SyncError> {
+        self.admit(|state| {
+            for entry in entries {
+                // Bound encoding before deriving an ID from a caller's Entry.
+                if entry.bounded_canonical_len(MAX_BATCH_BYTES).is_none() {
+                    state.discarded = state.discarded.saturating_add(1);
+                    continue;
+                }
+                let id = entry.id();
+                let tree = entry.root().unwrap_or_else(|| id.clone());
+                state.offer(peer, &tree, id);
+            }
+        })
+    }
+
+    fn admit(&self, offer: impl FnOnce(&mut State)) -> Result<(), SyncError> {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return Err(SyncError::EngineClosed);
         }
-        for id in ids {
-            state.push(
-                peer,
-                tree,
-                PendingId {
-                    id,
-                    attempts: 0,
-                    ready_at_ms: 0,
-                },
-            );
-        }
+        offer(&mut state);
         Ok(())
     }
 
@@ -188,6 +207,18 @@ impl SyncQueue {
 }
 
 impl State {
+    fn offer(&mut self, peer: &PeerId, tree: &ID, id: ID) {
+        self.push(
+            peer,
+            tree,
+            PendingId {
+                id,
+                attempts: 0,
+                ready_at_ms: 0,
+            },
+        );
+    }
+
     fn push(&mut self, peer: &PeerId, tree: &ID, pending: PendingId) -> bool {
         if let Some(group) = self
             .groups

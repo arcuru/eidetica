@@ -476,7 +476,8 @@ impl Sync {
 
     /// Send specific entries to a peer via the background sync engine.
     ///
-    /// Pending IDs are coalesced by peer and database. This does not compare
+    /// Pending IDs share the bounded sync-on-commit queue and are coalesced by
+    /// peer and database. Admission does not wait for the engine or compare
     /// remote tips. The engine reloads entries from local storage before sending.
     ///
     /// # Arguments
@@ -485,16 +486,14 @@ impl Sync {
     ///   not acknowledgment: the send/retry path rechecks local verification.
     ///
     /// # Returns
-    /// A Result indicating whether the command was successfully queued for background processing.
+    /// An error if sync has not started or queue admission is closed. Oversize
+    /// entries and capacity overflow are reported by [`Self::flush`]; an
+    /// authorized recipient can pull to recover missed pushes.
     pub async fn send_entries_to_peer(&self, peer_id: &PeerId, entries: Vec<Entry>) -> Result<()> {
         self.background_tx
             .get()
-            .ok_or(SyncError::NoTransportEnabled)?
-            .send(SyncCommand::SendEntries {
-                peer: peer_id.clone(),
-                entries,
-            })
-            .await?;
+            .ok_or(SyncError::NoTransportEnabled)?;
+        self.queue.enqueue_entries(peer_id, &entries)?;
         Ok(())
     }
 
@@ -1186,7 +1185,8 @@ impl Sync {
     /// 2. Processes all entries in the sync queue (batched by peer)
     ///
     /// This covers work pending when the engine processes the command. It reports
-    /// discarded work since the previous flush as well as failed attempts.
+    /// discarded work not yet reported to a caller as well as failed attempts.
+    /// Cancelling the wait does not acknowledge terminal discards.
     ///
     /// # Returns
     /// `Ok(())` if all operations completed successfully, or an error
@@ -1202,6 +1202,7 @@ impl Sync {
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
+            .into_result()
     }
 
     /// Addresses eligible for automatic outbound selection to `peer_pubkey`.

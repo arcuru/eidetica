@@ -37,10 +37,10 @@ async fn explicit_queue_admission_does_not_wait_for_the_engine() -> Result<()> {
     let first = entries[0].id();
     let overflow = entries[MAX_IDS_PER_GROUP].id();
     entries.push(entries[0].clone());
+    // An oversize root has its own group; it must not be rejected merely
+    // because the other group is already full.
     entries.push(
-        Entry::builder(tree.clone())
-            .add_parent(tree.clone())
-            .set_height(1)
+        Entry::root_builder()
             .set_subtree_data("test", vec![b'x'; 128 * 1024])
             .build()?,
     );
@@ -58,6 +58,7 @@ async fn explicit_queue_admission_does_not_wait_for_the_engine() -> Result<()> {
     ));
     assert!(receiver.try_recv().is_err());
     assert_eq!(sync.queue.take_discarded(), 2);
+    assert_eq!(sync.queue.group_count(), 1);
     let admitted = sync.queue.drain();
     assert_eq!(admitted[&peer].len(), MAX_IDS_PER_GROUP);
     assert_eq!(admitted[&peer][0], (first, tree));
