@@ -19,6 +19,9 @@ path = "src/main.rs"
 name = "eidetica-dashboard"
 path = "src/dashboard_main.rs"
 
+[features]
+service-read-v1 = ["eidetica/service-read-v1"]
+
 [dependencies]
 eidetica = { path = "../lib" }
 clap = { workspace = true }
