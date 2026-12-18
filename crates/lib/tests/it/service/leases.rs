@@ -549,26 +549,33 @@ async fn test_lease_observed_contention_does_not_block_dispatch() {
     let second = login_client(&path, "admin").await;
     let db1 = Database::open(&first, local.root_id()).await.unwrap();
     let db2 = Database::open(&second, local.root_id()).await.unwrap();
+    use tracing_subscriber::prelude::*;
+
+    struct Contention(std::sync::Arc<tokio::sync::Notify>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Contention {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            if event.metadata().name() == "lease_contended" {
+                self.0.notify_one();
+            }
+        }
+    }
+
     for _ in 0..16 {
         let holder = granted(db1.local_lease("runtime").try_acquire().await.unwrap());
         let lease = db2.local_lease("runtime");
         let winner = timeout(Duration::from_secs(3), async {
-            // Drive the wait loop explicitly so the unrelated RPC runs only
-            // after the contender has observed Held, not just been spawned.
-            let mut watch = lease.watch().await.unwrap();
-            assert!(matches!(
-                lease.try_acquire().await.unwrap(),
-                LeaseAcquire::Held(_)
-            ));
-            let mut changed = pin!(watch.changed());
-            tokio::select! {
-                biased;
-                result = &mut changed => panic!("change before release: {result:?}"),
-                result = db2.snapshot() => { result.unwrap(); }
-            }
-            // Also race the public wait loop against release as before.
-            let (winner, released) = tokio::join!(biased; lease.wait_acquire(), holder.release());
-            released.unwrap();
+            // Only observe this wait future, not other calls on the runtime.
+            use tracing::instrument::WithSubscriber;
+            let held = std::sync::Arc::new(tokio::sync::Notify::new());
+            let subscriber = tracing_subscriber::registry().with(Contention(held.clone()));
+            let (winner, ()) = tokio::join!(
+                lease.wait_acquire().with_subscriber(subscriber),
+                async {
+                    held.notified().await;
+                    db2.snapshot().await.unwrap();
+                    holder.release().await.unwrap();
+                }
+            );
             winner.unwrap()
         })
         .await

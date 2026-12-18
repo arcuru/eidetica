@@ -163,6 +163,9 @@ the client drops its write half, marks the connection dead, and clears pending
 waiters. A subsequent request cannot append bytes to an incomplete JSON frame.
 Callers must reconnect rather than reuse that stream.
 
+Ordinary authenticated database calls hold login admission through the frame
+write, not through the response wait. The daemon processes frames in order, so
+a later login cannot change the session used for an earlier frame.
 Once the frame is completely written, dropping only the response wait leaves its
 FIFO slot in place. The reader consumes that response even when its caller is gone,
 so the next response cannot be delivered to the wrong request. Other requests can
@@ -692,9 +695,10 @@ user callbacks do not block that reader.
 Dropped watches remove local routing synchronously. Background release and
 unwatch run on the connection runtime. They reserve the next frame and wait for
 all earlier replies (including abandoned calls) before starting the cleanup timeout.
+A silent peer can stall this drain indefinitely. The timeout covers only the
+cleanup exchange, not the wait for earlier replies.
 A cancelled watch sends an unwatch only if the daemon confirms registration.
-If a failed
-login left the socket unauthenticated, the client retries the exact cleanup ID
+If a failed login left the socket unauthenticated, the client retries the exact cleanup ID
 after the next successful proof on that socket. A timeout or unexpected reply
 retires the socket so the daemon can run disconnect cleanup.
 Cancelled acquisitions retain a cleanup token until their response is consumed,
