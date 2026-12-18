@@ -18,10 +18,7 @@ async fn verified_sync_owns_per_peer_checkpoints_independently_of_application_vi
     // Install only the command sender: the test owns queue draining; no timer races.
     let (commands, _receiver) = mpsc::channel(1);
     sync.background_tx
-        .set(BackgroundTask {
-            sender: commands,
-            join: Mutex::new(None),
-        })
+        .set(BackgroundTask::command_stub(commands))
         .unwrap();
     owner
         .track_database(
@@ -111,10 +108,7 @@ async fn verified_sync_owns_per_peer_checkpoints_independently_of_application_vi
     let (commands, _receiver) = mpsc::channel(1);
     resumed
         .background_tx
-        .set(BackgroundTask {
-            sender: commands,
-            join: Mutex::new(None),
-        })
+        .set(BackgroundTask::command_stub(commands))
         .unwrap();
     resumed.on_local_write(&opt_in).await?;
     let replay = resumed.queue.drain();

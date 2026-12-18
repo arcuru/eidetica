@@ -292,7 +292,7 @@ pub struct SyncStatus {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Sync {
-    /// Command channel and join handle for the background sync engine, shared by all clones.
+    /// Command channel, shutdown signal and join handle, shared by all clones.
     background_tx: Arc<OnceLock<BackgroundTask>>,
     /// The instance for read operations and tree management
     instance: WeakInstance,
@@ -313,10 +313,20 @@ pub struct Sync {
 #[derive(Debug)]
 struct BackgroundTask {
     sender: mpsc::Sender<SyncCommand>,
+    shutdown: tokio::sync::watch::Sender<()>,
     join: Mutex<Option<JoinHandle<Result<()>>>>,
 }
 
 impl BackgroundTask {
+    #[cfg(test)]
+    fn command_stub(sender: mpsc::Sender<SyncCommand>) -> Self {
+        Self {
+            sender,
+            shutdown: tokio::sync::watch::channel(()).0,
+            join: Mutex::new(None),
+        }
+    }
+
     async fn send(&self, command: SyncCommand) -> Result<(), SyncError> {
         self.sender
             .send(command)

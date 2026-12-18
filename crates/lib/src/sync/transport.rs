@@ -1,7 +1,7 @@
 //! Network transport management for the sync system.
 
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::info;
 
 use super::{
@@ -23,7 +23,7 @@ impl Sync {
 
     /// Permanently shut down this sync engine and wait for its task to exit.
     ///
-    /// This stops sync servers and cancels in-flight background request tasks.
+    /// This stops sync servers and cancels in-flight background sync work.
     /// It does not flush queued entries; flush separately if needed. All clones
     /// of this Sync share the engine and cannot restart it after shutdown. If no
     /// engine has been started, this does nothing.
@@ -31,12 +31,12 @@ impl Sync {
         let Some(background) = self.background_tx.get() else {
             return Ok(());
         };
+        // Signal before waiting on the join lock, without using the command queue.
+        background.shutdown.send_replace(());
         let mut task = background.join.lock().await;
         let Some(join) = task.as_mut() else {
             return Ok(());
         };
-        // If the receiver already closed, joining still reports its outcome.
-        let _ = background.send(SyncCommand::Shutdown).await;
         // Keep the handle stored if this caller is cancelled while waiting.
         let result = join.await;
         *task = None;
@@ -283,14 +283,17 @@ impl Sync {
         let instance = self.instance()?;
 
         self.background_tx.get_or_init(|| {
+            let (shutdown, cancel) = watch::channel(());
             let (sender, join) = BackgroundSync::start(
                 instance,
                 sync_tree_id,
                 Arc::clone(&self.queue),
                 Arc::clone(&self.peer_state),
+                cancel,
             );
             BackgroundTask {
                 sender,
+                shutdown,
                 join: tokio::sync::Mutex::new(Some(join)),
             }
         });
