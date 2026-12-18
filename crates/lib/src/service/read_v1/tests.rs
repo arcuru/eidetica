@@ -32,6 +32,12 @@ use crate::{
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
 
+#[cfg(feature = "sqlite")]
+use crate as eidetica;
+#[cfg(feature = "sqlite")]
+#[path = "../../../tests/it/service_read_v1/table_reference/fixture.rs"]
+mod table_fixture;
+
 const FIXTURE_DB: &str = "bafyr4iac6a3ogzhcoaxeyretr36jxbzuulsmniwbgqh34livdmfphskawq";
 const FIXTURE_TIP: &str = "bafyr4ibjn2smxkt2elzmt77eyz7ghe2xularxakepduwve3rml5kgjc4nu";
 const PRODUCER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -2190,5 +2196,199 @@ async fn table_sdk_resumes_pinned_page_and_delta_after_sqlite_restart() -> crate
         })
         .collect::<Vec<_>>();
     assert_eq!(completed, [page, delta]);
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn table_sdk_late_sibling_requires_complete_base_predicate()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    use crate::{backend::database::Sqlite, state::StateReader};
+
+    use super::{TableBudget, TableDisposition, TableRow};
+    use table_fixture::{STORE, TableFixture, changes, cold_table, pairs};
+
+    fn predicate(rows: &[(String, String)]) -> (usize, bool) {
+        (
+            rows.iter()
+                .filter(|(key, value)| key.ends_with("-final") && value == "match")
+                .count(),
+            rows.iter()
+                .any(|(key, value)| key == "z-receipt" && value == "recorded"),
+        )
+    }
+
+    // Test-only consumer evidence. A Page builds it from no position; a
+    // Delta may update a private copy only from the exact complete base.
+    fn apply(evidence: &mut (usize, bool), rows: &[TableRow]) {
+        for row in rows {
+            if row.key.ends_with("-final") {
+                evidence.0 -= usize::from(row.old_json.as_deref() == Some(b"\"match\""));
+                evidence.0 += usize::from(row.new_json.as_deref() == Some(b"\"match\""));
+            }
+            if row.key == "z-receipt" {
+                evidence.1 = row.new_json.as_deref() == Some(b"\"recorded\"");
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("read.sock");
+    let (instance, _) = Instance::create_backend(
+        Box::new(Sqlite::open(dir.path().join("table.db")).await?),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await?;
+    let remaining = Arc::new(AtomicUsize::new(usize::MAX));
+    let admissions = remaining.clone();
+    let server = ReadServer::bind(instance.clone(), &socket)
+        .await?
+        .with_table_delivery()
+        .with_state_admission(Arc::new(move |_, _| admissions.fetch_sub(1, Relaxed) != 0));
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let key = key();
+    let reader = StateReader::new(&instance, &key);
+    let engine = instance.require_local_engine()?;
+    let budget = TableBudget {
+        rows: 2,
+        bytes: 128,
+    };
+
+    for (duplicate, receipt) in [(false, false), (false, true), (true, false), (true, true)] {
+        let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+        let fixture = TableFixture::seed(&db, &reader, duplicate, receipt).await?;
+        let a = &fixture.before;
+        let sdk = ReadClient::connect(&socket).await?;
+        let head_a = sdk.capture(&key, db.root_id()).await?;
+        assert_eq!(&head_a.at, a);
+        engine.clear_derived_store_state().await?;
+        let first = sdk.read_table(&key, a, STORE, None, budget, None).await?;
+        assert_eq!(first.source, head_a);
+        let mut first = Some(first);
+        let b = fixture.add_late_sibling(&db, &reader).await?;
+        let cold_a = cold_table::<String>(&instance, &db, a, STORE)
+            .await?
+            .search(|_| true)
+            .await?;
+        let cold_b = cold_table::<String>(&instance, &db, &b, STORE)
+            .await?
+            .search(|_| true)
+            .await?;
+        let head_b = sdk.capture(&key, db.root_id()).await?;
+        assert_eq!(head_b.at, b);
+        drop(sdk);
+        let sdk = ReadClient::connect(&socket).await?;
+
+        let mut base_evidence = (0, false);
+        for (at, expected) in [(a, &cold_a), (&b, &cold_b)] {
+            let mut cursor = None;
+            let mut evidence = (0, false);
+            for (i, expected_rows) in expected.chunks(2).enumerate() {
+                engine.clear_derived_store_state().await?;
+                let page = if at == a && i == 0 {
+                    // Compare the saved A prefix before resuming it on B's live history.
+                    first.take().unwrap()
+                } else {
+                    sdk.read_table(&key, at, STORE, None, budget, cursor.as_ref())
+                        .await?
+                };
+                assert_eq!(&page.source.at, at);
+                assert_eq!(page.source.producer, head_b.producer);
+                assert!(page.base.is_none());
+                assert_eq!(
+                    page.rows,
+                    expected_rows
+                        .iter()
+                        .map(|(key, value)| TableRow {
+                            key: key.clone(),
+                            old_json: None,
+                            new_json: Some(serde_json::to_vec(value).unwrap()),
+                        })
+                        .collect::<Vec<_>>()
+                );
+                apply(&mut evidence, &page.rows);
+                cursor = match page.disposition {
+                    TableDisposition::More(next) => Some(next),
+                    TableDisposition::Exhausted => None,
+                };
+                assert_eq!(cursor.is_some(), (i + 1) * 2 < expected.len());
+            }
+            assert_eq!(evidence, predicate(expected));
+            if at == a {
+                base_evidence = evidence;
+            }
+        }
+
+        let mut checkpoint = (a, base_evidence);
+        let mut staged = checkpoint.1;
+        assert_eq!(staged, (usize::from(duplicate), receipt));
+        assert_eq!(
+            pairs(&cold_a)[..2],
+            [("m-update", "old"), ("n-delete", "remove me")]
+        );
+        let net = changes(&cold_a, &cold_b);
+        assert_eq!(
+            net,
+            [
+                ("a-input", None, Some("input")),
+                ("b-final", None, Some("match")),
+                ("m-update", Some("old"), Some("new")),
+                ("n-delete", Some("remove me"), None),
+            ]
+        );
+        let expected_delta = net
+            .iter()
+            .map(|(key, old, new)| TableRow {
+                key: (*key).into(),
+                old_json: old.map(|value| serde_json::to_vec(value).unwrap()),
+                new_json: new.map(|value| serde_json::to_vec(value).unwrap()),
+            })
+            .collect::<Vec<_>>();
+        engine.clear_derived_store_state().await?;
+        let prefix = sdk
+            .read_table(&key, &b, STORE, Some(a), budget, None)
+            .await?;
+        assert_eq!(prefix.source, head_b);
+        assert_eq!(prefix.base.as_ref(), Some(checkpoint.0));
+        assert_eq!(prefix.rows, expected_delta[..2]);
+        let TableDisposition::More(delta_position) = prefix.disposition else {
+            panic!("expected Delta continuation");
+        };
+        apply(&mut staged, &prefix.rows);
+        assert_ne!(staged, checkpoint.1);
+        drop(sdk);
+        let sdk = ReadClient::connect(&socket).await?;
+
+        // Refuse just before Complete, after the suffix's provisional Data.
+        engine.clear_derived_store_state().await?;
+        remaining.store(4, Relaxed);
+        assert!(matches!(
+            sdk.read_table(&key, &b, STORE, Some(a), budget, Some(&delta_position))
+                .await,
+            Err(ReadError::Refused)
+        ));
+        assert_eq!(checkpoint, (a, predicate(&cold_a)));
+
+        engine.clear_derived_store_state().await?;
+        let suffix = sdk
+            .read_table(&key, &b, STORE, Some(a), budget, Some(&delta_position))
+            .await?;
+        assert_eq!(suffix.source, head_b);
+        assert_eq!(suffix.base.as_ref(), Some(checkpoint.0));
+        assert_eq!(suffix.rows, expected_delta[2..]);
+        assert!(matches!(suffix.disposition, TableDisposition::Exhausted));
+        apply(&mut staged, &suffix.rows);
+        checkpoint = (&b, staged);
+        assert_eq!(checkpoint, (&b, predicate(&cold_b)));
+        assert_eq!(checkpoint.1, (1 + usize::from(duplicate), receipt));
+    }
+    drop(stop);
+    timeout(Duration::from_secs(5), task).await???;
     Ok(())
 }
