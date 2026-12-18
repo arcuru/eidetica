@@ -153,3 +153,55 @@ where
     }
     Err(failure.map_or_else(|| no_route.into(), |(_, error)| error))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::pending};
+    use tokio::{sync::Notify, time::timeout};
+
+    #[tokio::test]
+    async fn route_window_refills_to_find_a_later_winner() -> Result<()> {
+        let addresses: Vec<_> = (0..9)
+            .map(|index| Address::new("window-test", index.to_string()))
+            .collect();
+        let peer = crate::auth::crypto::PrivateKey::generate().public_key();
+        let launched = Cell::new(0);
+        let release = Notify::new();
+        let mut operation = SyncOperation::new("window-test");
+        let race = race_routes(
+            &addresses,
+            Some(&peer),
+            &mut operation,
+            |address| {
+                let index = launched.get();
+                launched.set(index + 1);
+                let (release, peer) = (&release, &peer);
+                Some(async move {
+                    match index {
+                        0 => {
+                            release.notified().await;
+                            Err(SyncError::NoTransportForAddress { address }.into())
+                        }
+                        8 => Ok(((), peer.clone())),
+                        _ => pending().await,
+                    }
+                })
+            },
+            SyncError::InvalidAddress("no test addresses".into()),
+        );
+        tokio::pin!(race);
+        assert!(
+            futures_util::poll!(&mut race).is_pending(),
+            "later address started before the first slot opened"
+        );
+        assert_eq!(launched.get(), 8);
+        release.notify_one();
+        let ((), address, answered) = timeout(Duration::from_secs(5), race)
+            .await
+            .expect("later address was not tried")?;
+        assert_eq!(address, addresses[8]);
+        assert_eq!(answered, peer);
+        Ok(())
+    }
+}
