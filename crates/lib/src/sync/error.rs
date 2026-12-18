@@ -95,7 +95,7 @@ pub enum SyncError {
     #[error("Sync engine is closed")]
     EngineClosed,
 
-    /// The local sync engine is at its concurrent request limit.
+    /// The local sync engine is at its concurrent dial or request limit.
     ///
     /// The rejected request did not reach the transport and will not be
     /// replayed by the engine. Retry with backoff. A larger sync operation
