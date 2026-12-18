@@ -2449,6 +2449,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_lease_cancelled_release_retries_original_grant() {
+        use crate::{Database, Instance, NewAccount, lease::LeaseAcquire};
+
+        let (instance, _) =
+            Instance::connect_or_create("memory://", NewAccount::passwordless("admin"))
+                .await
+                .unwrap();
+        let (conn, mut peer) = connect_peer().await;
+        let entry = Entry::root_builder().build().unwrap();
+        let root = entry.id();
+        let grant = Uuid::new_v4();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (guard, ()) = tokio::join!(
+                async {
+                    let db = Database::open_remote(&instance, conn.clone(), &root, SigKey::default())
+                        .await
+                        .unwrap();
+                    let LeaseAcquire::Granted(guard) =
+                        db.local_lease("runtime").try_acquire().await.unwrap()
+                    else {
+                        panic!("expected a grant");
+                    };
+                    guard
+                },
+                async {
+                    let request = read_frame::<_, ServiceRequest>(&mut peer).await.unwrap().unwrap();
+                    assert!(matches!(request, ServiceRequest::AuthenticatedDb(req)
+                        if matches!(req.op, DatabaseOp::GetEntry { ref id } if *id == root)));
+                    write_frame(&mut peer, &ServerFrame::Response(Box::new(ServiceResponse::Entry(entry))))
+                        .await
+                        .unwrap();
+                    let request = read_frame::<_, ServiceRequest>(&mut peer).await.unwrap().unwrap();
+                    assert!(matches!(request, ServiceRequest::AuthenticatedDb(req)
+                        if req.root_id == root && matches!(req.op, DatabaseOp::TryAcquireLease { ref name } if name == "runtime")));
+                    write_frame(&mut peer, &ServerFrame::Response(Box::new(ServiceResponse::LeaseAcquired(
+                        LeaseAcquireResponse::Granted { grant_id: grant },
+                    ))))
+                    .await
+                    .unwrap();
+                }
+            );
+
+            let mut release = Box::pin(guard.release());
+            let original = tokio::select! {
+                result = &mut release => panic!("release completed before acknowledgment: {result:?}"),
+                request = read_frame::<_, ServiceRequest>(&mut peer) => request.unwrap().unwrap(),
+            };
+            let assert_release = |request| {
+                assert!(matches!(request, ServiceRequest::AuthenticatedDb(req)
+                    if req.root_id == root && matches!(req.op, DatabaseOp::ReleaseLease { ref name, grant_id }
+                        if name == "runtime" && grant_id == grant)));
+            };
+            assert_release(original);
+            drop(release); // The peer has the complete frame but has not acknowledged it.
+            write_frame(&mut peer, &ServerFrame::Response(Box::new(ServiceResponse::Ok)))
+                .await
+                .unwrap();
+            let retry = read_frame::<_, ServiceRequest>(&mut peer).await.unwrap().unwrap();
+            // The real-daemon stale-ID fixture checks this replay against a successor.
+            assert_release(retry);
+        })
+        .await
+        .expect("cancelled explicit release did not retry the original grant");
+    }
+
+    #[tokio::test]
     async fn test_lease_cancelled_login_proof_releases_deferred_grant() {
         use std::{future::Future, task::Poll};
 

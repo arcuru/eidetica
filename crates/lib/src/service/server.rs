@@ -2410,10 +2410,15 @@ mod tests {
             let queued = [owner.clone(), owner.clone()]
                 .map(|client| tokio::spawn(async move { client.get_instance_metadata().await }));
             owner.wait_for_written_requests(3).await;
-            assert!(matches!(
-                standby.lease_acquire(&key, None).await.unwrap(),
-                Held(_)
-            ));
+            // Leave the full queue and unread frame in place across several
+            // readiness rechecks. No further traffic comes from the holder.
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(125)).await;
+                assert!(matches!(
+                    standby.lease_acquire(&key, None).await.unwrap(),
+                    Held(_)
+                ));
+            }
             owner.retire();
             for request in queued {
                 assert!(request.await.unwrap().is_err());

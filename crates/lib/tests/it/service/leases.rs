@@ -253,6 +253,8 @@ async fn test_lease_stale_and_foreign_grant_cannot_release_successor() {
     ));
     let successor = owner.acquire(db.root_id()).await;
     assert_ne!(old, successor);
+    // A cancelled SDK release can retry the old ID after its first frame
+    // succeeded. Even from the same socket, that retry cannot clear this grant.
     denied(
         owner
             .op(
@@ -366,14 +368,28 @@ async fn test_lease_disconnect_and_guard_drop_release() {
     let guard = granted(first_db.local_lease("runtime").try_acquire().await.unwrap());
     let lease = second_db.local_lease("runtime");
     let mut observer = lease.watch().await.unwrap();
-    assert!(observer.status().holder.is_some());
+    let initial = observer.status();
+    assert!(initial.holder.is_some());
+    // Leave the holder socket genuinely idle. Only the standby sends probes.
+    timeout(Duration::from_secs(3), async {
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(125)).await;
+            match lease.try_acquire().await.unwrap() {
+                LeaseAcquire::Held(status) => assert_eq!(status, initial),
+                other => panic!("idle connected holder lost its lease: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("standby could not check the idle holder");
     // SDK guards/watches do not keep the connection alive by themselves.
     drop(first_db);
     drop(first);
-    timeout(Duration::from_secs(3), observer.changed())
+    let released = timeout(Duration::from_secs(3), observer.changed())
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(released.holder, None);
     assert!(guard.is_lost());
     let next = timeout(Duration::from_secs(3), lease.wait_acquire())
         .await
@@ -787,11 +803,28 @@ async fn test_lease_cleanup_after_failed_relogin() {
     let db = Database::open(&client, local.root_id()).await.unwrap();
     let lease = db.local_lease("runtime");
     let guard = granted(lease.try_acquire().await.unwrap());
+    // Observe a separate lease so a different connection can change it while
+    // this socket still holds its own grant and has no authenticated session.
+    let other = login_client(&path, "admin").await;
+    let other_db = Database::open(&other, local.root_id()).await.unwrap();
+    let other_guard = granted(other_db.local_lease("other").try_acquire().await.unwrap());
+    let observed = db.local_lease("other");
+    let mut watch = observed.watch().await.unwrap();
+    let initial = watch.status();
+    assert!(initial.holder.is_some());
+
     assert!(client.login_account("missing", "").await.is_err());
     assert!(guard.release().await.is_err());
-    // Give Drop's retry a turn, then round-trip on the still unauthenticated socket.
-    tokio::task::yield_now().await;
-    assert!(lease.status().await.is_err());
+    timeout(Duration::from_secs(3), async {
+        assert!(observed.status().await.is_err());
+        assert!(observed.watch().await.is_err());
+        other_guard.release().await.unwrap();
+        let changed = watch.changed().await.unwrap();
+        assert_eq!(changed.holder, None);
+        assert!(changed.generation > initial.generation);
+    })
+    .await
+    .expect("existing watch did not receive the other owner's release after failed login");
     assert!(
         local
             .local_lease("runtime")
@@ -863,18 +896,11 @@ async fn test_lease_per_database_identity_and_shutdown_loss() {
     assert!(keyless.auth_identity().is_none());
     let mut guard = granted(keyless.local_lease("runtime").try_acquire().await.unwrap());
     let mut watch = keyless.local_lease("runtime").watch().await.unwrap();
-    for _ in 0..8 {
-        assert_eq!(
-            keyless
-                .local_lease("runtime")
-                .status()
-                .await
-                .unwrap()
-                .generation,
-            1
-        );
-        assert!(!guard.is_lost()); // no TTL or automatic eviction
-    }
+    assert_eq!(
+        keyless.local_lease("runtime").status().await.unwrap(),
+        watch.status()
+    );
+    assert!(!guard.is_lost());
     drop(shutdown);
     timeout(Duration::from_secs(3), guard.lost()).await.unwrap();
     assert!(guard.is_lost());
