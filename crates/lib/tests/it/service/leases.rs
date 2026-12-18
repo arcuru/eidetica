@@ -441,6 +441,60 @@ async fn test_lease_instance_teardown_wakes_waiters_with_database_retained() {
 }
 
 #[tokio::test]
+async fn test_lease_client_reader_runtime_shutdown_with_retained_handles() {
+    let (path, _shutdown, server, _dir) = start_test_server().await;
+    let local = admin_db(&server).await;
+    let peer = login_client(&path, "admin").await;
+    let peer_db = Database::open(&peer, local.root_id()).await.unwrap();
+    let peer_lease = peer_db.local_lease("runtime");
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let root = local.root_id().clone();
+    let (_owner, owner_db, mut guard, mut watch) = timeout(
+        Duration::from_secs(3),
+        runtime.spawn(async move {
+            let owner = login_client(&path, "admin").await;
+            let db = Database::open(&owner, &root).await.unwrap();
+            let lease = db.local_lease("runtime");
+            // These replies prove the owner reader has already run.
+            let guard = granted(lease.try_acquire().await.unwrap());
+            let watch = lease.watch().await.unwrap();
+            (owner, db, guard, watch)
+        }),
+    )
+    .await
+    .expect("owner setup timed out")
+    .unwrap();
+    assert!(peer_lease.status().await.unwrap().holder.is_some());
+
+    timeout(Duration::from_secs(3), async {
+        let mut lost = pin!(guard.lost());
+        let mut changed = pin!(watch.changed());
+        tokio::select! {
+            biased;
+            () = &mut lost => panic!("guard lost before reader shutdown"),
+            result = &mut changed => panic!("unexpected change: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        // Shut down only the client runtime; keep the owner handles and daemon alive.
+        tokio::task::spawn_blocking(move || drop(runtime)).await.unwrap();
+        let ((), changed, next) = tokio::join!(lost, changed, peer_lease.wait_acquire());
+        assert!(matches!(changed, Err(eidetica::Error::Io(error))
+            if error.kind() == std::io::ErrorKind::ConnectionAborted));
+        let _successor = next.unwrap();
+        assert!(matches!(owner_db.local_lease("runtime").status().await,
+            Err(eidetica::Error::Io(error)) if error.kind() == std::io::ErrorKind::ConnectionAborted));
+    })
+    .await
+    .expect("client runtime shutdown did not retire the connection and release its lease");
+    assert!(guard.is_lost());
+}
+
+#[tokio::test]
 async fn test_lease_observed_contention_does_not_block_dispatch() {
     let (path, _shutdown, server, _dir) = start_test_server().await;
     let local = admin_db(&server).await;
