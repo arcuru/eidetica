@@ -1146,6 +1146,56 @@ async fn managed_working_set_reports_unacknowledged_cid() -> Result<()> {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
+async fn managed_edit_race_active_identity_keeps_commit_error() -> Result<()> {
+    use crate::{
+        account::{AccountError, SyncSettings, local_db},
+        sync::DatabaseTicket,
+    };
+
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
+    backend.activate_managed_local_account_state().await?;
+    let (instance, _, fault) = destination(backend.clone()).await?;
+    let mut user = instance.login_account("client", "").await?;
+    let key = user.get_default_key()?;
+    let identity = user.create_identity("active", &key).await?;
+    let target = identity.root_id();
+    user.untrack_database(target).await?;
+    let root = local_db::local_bound_root(&instance, user.account().id())
+        .await?
+        .unwrap();
+    let before = backend.verified_snapshot(&root).await?;
+
+    *fault.lock().unwrap() = Some((Fault::AckThenUnreadableTree, root.clone()));
+    let error = Box::pin(user.register_identity(
+        "active",
+        &DatabaseTicket::new(target.clone()),
+        &key,
+        Permission::Admin(0),
+        SyncSettings::disabled(),
+    ))
+    .await
+    .expect_err("injected commit and reread failures");
+    assert!(matches!(
+        fault.lock().unwrap().take(),
+        Some((Fault::ReadVerifiedTree, _))
+    ));
+    let cut = backend.verified_snapshot(&root).await?;
+    let [entry_id] = cut.tips() else {
+        panic!("expected one committed tip")
+    };
+    assert_eq!(backend.get(entry_id).await?.parents()?, before.tips());
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { entry_id: reported, .. }
+            if reported == entry_id)),
+        "{error}"
+    );
+    assert!(user.tracked_database(target).await?.is_some());
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
 async fn managed_key_import_reports_failed_postcommit_reread() -> Result<()> {
     use crate::account::AccountError;
 
