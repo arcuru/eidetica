@@ -1,7 +1,10 @@
 //! Bounded in-memory queues for outgoing sync. Recipients can recover
 //! dropped work or restart gaps by pulling from an eligible serving peer.
 
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Mutex,
+};
 
 use super::peer_types::PeerId;
 use crate::entry::ID;
@@ -158,6 +161,23 @@ impl SyncQueue {
             state: Mutex::new(std::mem::take(&mut *self.state.lock().unwrap())),
         }
     }
+
+    /// A fresh offer has zero attempts, so keep the retry copy when both
+    /// snapshots contain the same work. Filter in place to preserve each
+    /// snapshot's capacity, ordering, and discard totals.
+    pub(super) fn remove_retried_from_snapshot(&mut self, retries: &mut Self) {
+        let retries = &retries.state.get_mut().unwrap().groups;
+        self.state.get_mut().unwrap().groups.retain_mut(|fresh| {
+            if let Some(retry) = retries
+                .iter()
+                .find(|retry| retry.peer == fresh.peer && retry.tree == fresh.tree)
+            {
+                let retried: HashSet<_> = retry.ids.iter().map(|pending| &pending.id).collect();
+                fresh.ids.retain(|pending| !retried.contains(&pending.id));
+            }
+            !fresh.ids.is_empty()
+        });
+    }
 }
 
 #[cfg(test)]
@@ -191,5 +211,55 @@ mod tests {
         );
         assert!(queue.is_empty());
         assert_eq!(queue.take_discarded(), 0);
+    }
+
+    #[test]
+    fn queue_flush_snapshots_keep_combined_capacity_and_discard_counts() {
+        let queued = SyncQueue::new();
+        let retries = SyncQueue::new();
+        let peer = PeerId::new(PublicKey::random());
+        let other_peer = PeerId::new(PublicKey::random());
+        let tree = ID::from_bytes("shared tree");
+        let duplicate = ID::from_bytes(0usize.to_le_bytes());
+        for i in 0..MAX_IDS_PER_GROUP {
+            queued.enqueue(&peer, ID::from_bytes(i.to_le_bytes()), tree.clone());
+            assert!(retries.push(
+                &peer,
+                &tree,
+                PendingId {
+                    id: ID::from_bytes((i * 2 * MAX_IDS_PER_GROUP).to_le_bytes()),
+                    attempts: 1,
+                    ready_at_ms: u64::MAX,
+                },
+            ));
+        }
+        for i in 1..MAX_GROUPS {
+            // The same ID at another tree or peer is separate work.
+            queued.enqueue(&peer, duplicate.clone(), ID::from_bytes(i.to_le_bytes()));
+            retries.enqueue(
+                &other_peer,
+                duplicate.clone(),
+                ID::from_bytes(i.to_le_bytes()),
+            );
+        }
+        queued.enqueue(&other_peer, duplicate.clone(), tree.clone());
+        retries.enqueue(&other_peer, duplicate.clone(), tree.clone());
+
+        let mut fresh = queued.snapshot();
+        let mut retry = retries.snapshot();
+        fresh.remove_retried_from_snapshot(&mut retry);
+
+        assert_eq!(fresh.group_count(), MAX_GROUPS);
+        assert_eq!(retry.group_count(), MAX_GROUPS);
+        assert_eq!(fresh.take_discarded(), 1);
+        assert_eq!(retry.take_discarded(), 1);
+        let fresh = fresh.state.into_inner().unwrap().groups;
+        let retry = retry.state.into_inner().unwrap().groups;
+        assert_eq!(fresh[0].ids.len(), MAX_IDS_PER_GROUP - 1);
+        assert_eq!(fresh[0].ids[0].id, ID::from_bytes(1usize.to_le_bytes()));
+        assert_eq!(retry[0].ids.len(), MAX_IDS_PER_GROUP);
+        assert_eq!(retry[0].ids[0].id, duplicate);
+        assert_eq!(retry[0].ids[0].attempts, 1);
+        assert_eq!(retry[0].ids[0].ready_at_ms, u64::MAX);
     }
 }

@@ -560,6 +560,7 @@ async fn verified_sync_queue_discards_pending_payload_without_retrying() -> Resu
 struct PushReceipt {
     inner: SyncHandlerImpl,
     response: std::sync::Mutex<SyncResponse>,
+    batches: std::sync::Mutex<Vec<Vec<ID>>>,
 }
 
 #[async_trait::async_trait]
@@ -570,7 +571,10 @@ impl SyncHandler for PushReceipt {
         context: &RequestContext,
     ) -> SyncResponse {
         if let SyncRequest::SendEntries(entries) = request {
-            assert_eq!(entries.len(), 2);
+            self.batches
+                .lock()
+                .unwrap()
+                .push(entries.iter().map(|entry| entry.id_ref().clone()).collect());
             return self.response.lock().unwrap().clone();
         }
         self.inner.handle_request(request, context).await
@@ -589,6 +593,7 @@ async fn send_entries_receipt_controls_queue_accounting() -> Result<()> {
             recipient.sync.sync_tree_root_id().clone(),
         ),
         response: std::sync::Mutex::new(SyncResponse::Count(2)),
+        batches: Default::default(),
     });
     recipient
         .engine
@@ -612,6 +617,10 @@ async fn send_entries_receipt_controls_queue_accounting() -> Result<()> {
             .queue
             .enqueue(&peer, second.clone(), root.clone());
         let result = flush(&mut sender.engine).await;
+        assert_eq!(
+            std::mem::take(&mut *handler.batches.lock().unwrap()),
+            [vec![root.clone(), second.clone()]]
+        );
         if accepted {
             result?;
         } else {
@@ -1004,14 +1013,31 @@ async fn mixed_queue_ticks_deliver_public_writes_and_reuse_settings_folds() -> R
 
 #[tokio::test]
 async fn flush_reports_final_network_failure_even_after_retry_was_discarded() -> Result<()> {
+    use crate::sync::route_preference_tests::{Fixture, RouteLog};
+
     let mut sender = LocalPeer::new().await?;
-    let mut dead = LocalPeer::new().await?;
+    let dead = LocalPeer::new().await?;
     let tree = sender.shared_tree().await?;
-    dead.engine.start_server(None).await?;
-    sender.follow(&dead, &[&tree]).await?;
-    dead.engine.stop_server(None).await?;
     let peer = PeerId::new(dead.instance.id());
     let root = tree.root_id();
+    let log = RouteLog::default();
+    sender.engine.transport_manager.add(
+        "offline",
+        Arc::new(Fixture {
+            kind: "offline",
+            log: log.clone(),
+            source: Arc::new(SyncHandlerImpl::new(
+                dead.instance.clone(),
+                dead.sync.sync_tree_root_id().clone(),
+            )),
+            down: Arc::new(true.into()),
+        }),
+    );
+    sender.sync.register_peer(peer.public_key(), None).await?;
+    sender
+        .sync
+        .add_peer_address(peer.public_key(), Address::new("offline", "unreachable"))
+        .await?;
 
     for on_tick in [false, true] {
         assert!(sender.engine.retry_queue.push(
@@ -1026,12 +1052,67 @@ async fn flush_reports_final_network_failure_even_after_retry_was_discarded() ->
         if on_tick {
             sender.engine.process_retry_queue().await;
             assert!(sender.engine.retry_queue.is_empty());
+        } else {
+            sender.sync.queue.enqueue(&peer, root.clone(), root.clone());
         }
         let error = flush(&mut sender.engine).await.unwrap_err();
-        assert!(error.to_string().contains("1 discarded entries"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("1 discarded entries, 0 entries scheduled for retry"),
+            "{error}"
+        );
+        assert_eq!(log.take(), [("offline", "handshake")]);
         assert!(sender.engine.retry_queue.is_empty());
         flush(&mut sender.engine).await?;
+        assert!(log.take().is_empty());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_sends_cross_snapshot_duplicate_once_and_keeps_distinct_work() -> Result<()> {
+    let mut sender = LocalPeer::new().await?;
+    let mut recipient = LocalPeer::new().await?;
+    let tree = sender.shared_tree().await?;
+    let second = write(&tree, "distinct Verified update").await?;
+    let handler = Arc::new(PushReceipt {
+        inner: SyncHandlerImpl::new(
+            recipient.instance.clone(),
+            recipient.sync.sync_tree_root_id().clone(),
+        ),
+        response: std::sync::Mutex::new(SyncResponse::Ack),
+        batches: Default::default(),
+    });
+    recipient
+        .engine
+        .transport_manager
+        .start_server("http", handler.clone())
+        .await?;
+    sender.follow(&recipient, &[&tree]).await?;
+    let peer = PeerId::new(recipient.instance.id());
+    let root = tree.root_id();
+    sender
+        .sync
+        .queue
+        .enqueue(&peer, second.clone(), root.clone());
+    sender.sync.queue.enqueue(&peer, root.clone(), root.clone());
+    assert!(sender.engine.retry_queue.push(
+        &peer,
+        root,
+        PendingId {
+            id: root.clone(),
+            attempts: 1,
+            ready_at_ms: u64::MAX,
+        },
+    ));
+    flush(&mut sender.engine).await?;
+    flush(&mut sender.engine).await?;
+    assert_eq!(
+        *handler.batches.lock().unwrap(),
+        [vec![root.clone()], vec![second]]
+    );
+    recipient.engine.stop_server(None).await?;
     Ok(())
 }
 
