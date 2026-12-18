@@ -57,21 +57,6 @@ impl<'a> AccountSyncManager<'a> {
         Ok(changed)
     }
 
-    /// Exact Account IDs for previously reconciled managed preference owners.
-    pub(super) async fn managed_accounts(&self) -> Result<Vec<ID>> {
-        let sources = self
-            .txn
-            .get_store::<DocStore>(USER_TRACKING_SUBTREE)
-            .await?
-            .get_all()
-            .await?;
-        sources
-            .keys()
-            .filter_map(|key| key.strip_prefix("account:"))
-            .map(ID::parse)
-            .collect()
-    }
-
     /// Track a user's preferences database for sync monitoring.
     ///
     /// This establishes the connection between the user and their preferences database
@@ -258,57 +243,6 @@ impl<'a> AccountSyncManager<'a> {
         Ok(())
     }
 
-    /// Unlink a user from a database's sync tracking.
-    ///
-    /// # Arguments
-    /// * `database_id` - The ID of the database
-    /// * `login_id` - The user's unique identifier
-    ///
-    /// # Returns
-    /// A Result indicating success or an error.
-    pub(super) async fn unlink_account_from_database(
-        &self,
-        database_id: &ID,
-        login_id: impl AsRef<str>,
-    ) -> Result<()> {
-        let database_users = self
-            .txn
-            .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
-            .await?;
-        let db_id_str = database_id.to_string();
-
-        // Get existing users list
-        let users_path = path!(&db_id_str, "users");
-        if let Ok(users_json) = database_users.get_path_as::<String>(&users_path).await
-            && let Ok(mut users) = serde_json::from_str::<Vec<serde_json::Value>>(&users_json)
-        {
-            let initial_len = users.len();
-
-            // Remove the user
-            users.retain(|u| {
-                u.get("user_uuid")
-                    .and_then(|v| v.as_str())
-                    .map(|uuid| uuid != login_id.as_ref())
-                    .unwrap_or(true)
-            });
-
-            if users.len() != initial_len {
-                if users.is_empty() {
-                    // Remove entire database record if no users left
-                    database_users.delete(&db_id_str).await?;
-                } else {
-                    // Update users list
-                    let updated_json = serde_json::to_string(&users).unwrap();
-                    database_users.set_path(&users_path, updated_json).await?;
-                }
-
-                debug!(database_id = %database_id, login_id = %login_id.as_ref(), "Unlinked user from database sync tracking");
-            }
-        }
-
-        Ok(())
-    }
-
     /// Get all users linked to a specific database.
     ///
     /// Returns a list of user UUIDs for each user who has this database
@@ -347,14 +281,9 @@ impl<'a> AccountSyncManager<'a> {
         Ok(result)
     }
 
-    /// Get all databases linked to a user.
-    ///
-    /// # Arguments
-    /// * `login_id` - The user's unique identifier
-    ///
-    /// # Returns
-    /// A vector of database IDs
-    pub(super) async fn get_linked_databases(&self, login_id: impl AsRef<str>) -> Result<Vec<ID>> {
+    /// Enumerate the existing direct policies once, including those seeded
+    /// by offline restore before a source has a tracking token.
+    pub(super) async fn linked_databases(&self) -> Result<Vec<(ID, Vec<String>)>> {
         let database_users = self
             .txn
             .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
@@ -362,26 +291,40 @@ impl<'a> AccountSyncManager<'a> {
         let all_databases = database_users.get_all().await?;
         let mut result = Vec::new();
 
-        for db_id_str in all_databases.keys() {
-            let users_path = path!(db_id_str, "users");
-            if let Ok(users_json) = database_users.get_path_as::<String>(&users_path).await
-                && let Ok(users) = serde_json::from_str::<Vec<serde_json::Value>>(&users_json)
-            {
-                // Check if this user is in the list
-                let has_user = users.iter().any(|u| {
-                    u.get("user_uuid")
-                        .and_then(|v| v.as_str())
-                        .map(|uuid| uuid == login_id.as_ref())
-                        .unwrap_or(false)
-                });
-
-                if has_user {
-                    result.push(ID::parse(db_id_str)?);
-                }
+        for key in all_databases.keys() {
+            let id = ID::parse(key)?;
+            let sources = self.get_linked_accounts(&id).await?;
+            if !sources.is_empty() {
+                result.push((id, sources));
             }
         }
 
         Ok(result)
+    }
+
+    /// Replace an activation's direct sources after projecting all contributors.
+    pub(super) async fn set_linked_accounts(
+        &self,
+        database: &ID,
+        sources: &[String],
+    ) -> Result<()> {
+        let store = self
+            .txn
+            .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
+            .await?;
+        let key = database.to_string();
+        if sources.is_empty() {
+            store.delete(&key).await?;
+        } else {
+            let users: Vec<_> = sources
+                .iter()
+                .map(|id| serde_json::json!({"user_uuid": id}))
+                .collect();
+            store
+                .set_path(path!(&key, "users"), serde_json::to_string(&users)?)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Set the combined sync settings for a database.
