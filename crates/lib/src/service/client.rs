@@ -414,6 +414,21 @@ impl Drop for FrameWriteGuard<'_> {
     }
 }
 
+/// A submitted login proof can replace the server session before the client
+/// observes success. If completion is ambiguous, disconnect owns cleanup.
+struct LoginProofGuard<'a> {
+    inner: &'a RemoteConnectionInner,
+    complete: bool,
+}
+
+impl Drop for LoginProofGuard<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.inner.mark_dead();
+        }
+    }
+}
+
 impl Drop for ConnLiveness {
     fn drop(&mut self) {
         self.0.mark_dead();
@@ -678,7 +693,10 @@ impl RemoteConnection {
 
     /// Send a request and convert error responses to `crate::Error`.
     pub(crate) async fn request_ok(&self, req: ServiceRequest) -> crate::Result<ServiceResponse> {
-        let resp = self.request(req).await?;
+        Self::response_ok(self.request(req).await?)
+    }
+
+    fn response_ok(resp: ServiceResponse) -> crate::Result<ServiceResponse> {
         match resp {
             ServiceResponse::Error(e) => Err(service_error_to_eidetica_error(e)),
             ServiceResponse::Unsupported => Err(crate::Error::Io(std::io::Error::new(
@@ -940,14 +958,34 @@ impl RemoteConnection {
             other => return Err(unexpected_response("SignerChallenge", &other)),
         };
         let signature = signer.try_sign(&challenge)?;
-        match self
-            .request_ok(ServiceRequest::TrustedLoginProve { signature })
-            .await?
-        {
+        self.complete_login_proof(signature, signer.public_key(), &mut deferred)
+            .await
+    }
+
+    async fn complete_login_proof(
+        &self,
+        signature: Vec<u8>,
+        pubkey: PublicKey,
+        deferred: &mut Vec<(ID, DatabaseOp)>,
+    ) -> crate::Result<()> {
+        let mut proof = LoginProofGuard {
+            inner: &self.inner,
+            complete: false,
+        };
+        let response = self
+            .request(ServiceRequest::TrustedLoginProve { signature })
+            .await?;
+        match response {
             ServiceResponse::TrustedLoginOk => {
-                self.record_authenticated_key(signer.public_key(), &mut deferred)
-                    .await;
+                self.record_authenticated_key(pubkey, deferred).await;
+                proof.complete = true;
                 Ok(())
+            }
+            ServiceResponse::Error(_) | ServiceResponse::Unsupported => {
+                // The peer definitively rejected the proof. Keep the socket
+                // available for a retry, with cleanup still deferred.
+                proof.complete = true;
+                Self::response_ok(response).map(|_| ())
             }
             other => Err(unexpected_response("TrustedLoginOk", &other)),
         }
@@ -1078,17 +1116,9 @@ impl RemoteConnection {
 
         // Step 3: sign the challenge and send the proof.
         let signature = signing_key.try_sign(&challenge)?;
-        let resp = self
-            .request_ok(ServiceRequest::TrustedLoginProve { signature })
+        self.complete_login_proof(signature, credentials.root_key_id.clone(), &mut deferred)
             .await?;
-        match resp {
-            ServiceResponse::TrustedLoginOk => {
-                self.record_authenticated_key(credentials.root_key_id.clone(), &mut deferred)
-                    .await;
-                Ok((login_id, account_info, unlocked))
-            }
-            other => Err(unexpected_response("TrustedLoginOk", &other)),
-        }
+        Ok((login_id, account_info, unlocked))
     }
 
     /// Prove possession of `signing_key` and add its public key to the
@@ -2386,6 +2416,93 @@ mod tests {
         .unwrap();
         conn.inner.mark_dead();
         let _ = reader_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_lease_cancelled_login_proof_releases_deferred_grant() {
+        use std::{future::Future, task::Poll};
+
+        use crate::{Database, Instance, NewAccount, crdt::Doc, service::server::ServiceServer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let (local, admin) =
+            Instance::connect_or_create("memory://", NewAccount::passwordless("admin"))
+                .await
+                .unwrap();
+        let mut admin = admin.unwrap();
+        let key = admin.get_default_key().unwrap();
+        let signer = admin.get_signing_key(&key).unwrap();
+        let db = admin.create_database(Doc::new(), &key).await.unwrap();
+        let (_shutdown, stop) = watch::channel(());
+        tokio::spawn(ServiceServer::bind(local, &path).await.unwrap().run(stop));
+        let local_lease = db.local_lease("runtime");
+
+        for signer_login in [false, true] {
+            let client = Instance::connect(&format!("unix://{}", path.display()))
+                .await
+                .unwrap();
+            client.login_account("admin", "").await.unwrap();
+            let conn = client.remote_connection().unwrap();
+            let remote_db = Database::open(&client, db.root_id()).await.unwrap();
+            let crate::lease::LeaseAcquire::Granted(guard) = remote_db
+                .local_lease("runtime")
+                .try_acquire()
+                .await
+                .unwrap()
+            else {
+                panic!("expected a grant");
+            };
+            assert!(conn.trusted_login("missing", "").await.is_err());
+            assert!(guard.release().await.is_err());
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while conn.inner.authentication.lock().await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("release retry did not enter the deferred queue");
+            assert!(local_lease.status().await.unwrap().holder.is_some());
+
+            let old_cache = conn.writer_cache();
+            let writer = conn.inner.writer.lock().await;
+            let mut login = Box::pin(async {
+                if signer_login {
+                    conn.authenticate_signer(&signer).await.unwrap();
+                } else {
+                    conn.trusted_login("admin", "").await.unwrap();
+                }
+            });
+            std::future::poll_fn(|cx| {
+                assert!(login.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            // The challenge is blocked on the writer, after the initial cache
+            // clear. Block the later keyset update without delaying the proof.
+            let keys = conn.inner.registered_keys.try_lock().unwrap();
+            drop(writer);
+            tokio::select! {
+                () = &mut login => panic!("proof completed without updating the keyset"),
+                result = tokio::time::timeout(Duration::from_secs(3), async {
+                    while Arc::ptr_eq(&old_cache, &conn.writer_cache()) {
+                        tokio::task::yield_now().await;
+                    }
+                }) => result.expect("daemon did not accept proof"),
+            }
+            drop(login);
+            drop(keys);
+
+            // Keep the old client and database alive: only retirement, not
+            // dropping the last handle, can make the daemon release this grant.
+            let replacement =
+                tokio::time::timeout(Duration::from_secs(3), local_lease.wait_acquire())
+                    .await
+                    .expect("cancelled login stranded a grant on a live connection")
+                    .unwrap();
+            assert!(conn.is_closed());
+            replacement.release().await.unwrap();
+        }
     }
 
     #[tokio::test]

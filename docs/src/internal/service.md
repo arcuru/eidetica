@@ -166,9 +166,15 @@ Callers must reconnect rather than reuse that stream.
 Once the frame is completely written, dropping only the response wait leaves its
 FIFO slot in place. The reader consumes that response even when its caller is gone,
 so the next response cannot be delivered to the wrong request. Other requests can
-continue using the connection. Neither case rolls back already-dispatched server
-work or proves that a remote operation did not commit; retry must reconcile
-persisted state rather than assume cancellation undid it.
+normally continue using the connection. Login proof is an exception: cancellation
+during proof or before the client finishes installing the session and scheduling
+deferred lease cleanup retires the connection. The daemon may already have
+accepted the proof, so disconnect is the fallback for abandoned grants and watches.
+A definitive proof rejection leaves the connection available for retry.
+
+Neither cancellation case rolls back already-dispatched server work or proves
+that a remote operation did not commit; retry must reconcile persisted state
+rather than assume cancellation undid it.
 
 ## Security Model
 
