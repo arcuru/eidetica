@@ -546,7 +546,8 @@ async fn verified_sync_queue_discards_pending_payload_without_retrying() -> Resu
     sender
         .sync
         .queue
-        .enqueue(&peer, pending.id(), tree.root_id().clone());
+        .enqueue(&peer, pending.id(), tree.root_id().clone())
+        .unwrap();
     sender.engine.process_queue().await;
     assert!(sender.engine.retry_queue.is_empty());
     assert!(!recipient.instance.has_entry(&pending.id()).await);
@@ -611,11 +612,16 @@ async fn send_entries_receipt_controls_queue_accounting() -> Result<()> {
         (SyncResponse::Error("ingestion failed".into()), false),
     ] {
         *handler.response.lock().unwrap() = receipt.clone();
-        sender.sync.queue.enqueue(&peer, root.clone(), root.clone());
         sender
             .sync
             .queue
-            .enqueue(&peer, second.clone(), root.clone());
+            .enqueue(&peer, root.clone(), root.clone())
+            .unwrap();
+        sender
+            .sync
+            .queue
+            .enqueue(&peer, second.clone(), root.clone())
+            .unwrap();
         let result = flush(&mut sender.engine).await;
         assert_eq!(
             std::mem::take(&mut *handler.batches.lock().unwrap()),
@@ -667,14 +673,18 @@ async fn bounded_queue_rotates_from_unreachable_to_healthy_peer() -> Result<()> 
     let dead_id = PeerId::new(dead.instance.id());
     let healthy_id = PeerId::new(healthy.instance.id());
     let queue = &sender.sync.queue;
-    queue.enqueue(&dead_id, root.clone(), root.clone());
+    queue.enqueue(&dead_id, root.clone(), root.clone()).unwrap();
     // Keep the first group nonempty after its turn, then fill the rest of
     // this tick with wrong-tree hints. Loading the real root must reject them.
     for i in 0..MAX_IDS_PER_BATCH {
-        queue.enqueue(&dead_id, ID::from_bytes(i.to_le_bytes()), root.clone());
+        queue
+            .enqueue(&dead_id, ID::from_bytes(i.to_le_bytes()), root.clone())
+            .unwrap();
     }
     for i in 1..MAX_BATCHES_PER_TICK {
-        queue.enqueue(&dead_id, root.clone(), ID::from_bytes(i.to_le_bytes()));
+        queue
+            .enqueue(&dead_id, root.clone(), ID::from_bytes(i.to_le_bytes()))
+            .unwrap();
     }
     let entry = sender.instance.require_local_engine()?.get(root).await?;
     sender
@@ -763,7 +773,13 @@ async fn protected_queue_retries_with_unusable_alternative(explicit_http: bool) 
         .await?;
     tx.commit().await?;
     let root = db.root_id();
-    let enqueue = || sender.sync.queue.enqueue(&peer, root.clone(), root.clone());
+    let enqueue = || {
+        sender
+            .sync
+            .queue
+            .enqueue(&peer, root.clone(), root.clone())
+            .unwrap()
+    };
     let log = RouteLog::default();
     let alternative = if explicit_http {
         sender.engine.transport_manager.add(
@@ -912,13 +928,19 @@ async fn mixed_queue_ticks_deliver_public_writes_and_reuse_settings_folds() -> R
     let scans = || sender.engine.settings_cache.scans.load(Ordering::Relaxed);
     let tick = async |public_ids: &[ID], protected_ids: &[ID]| -> Result<()> {
         let last = public_ids.last().unwrap();
-        queue.enqueue(&dead, last.clone(), public.root_id().clone());
+        queue
+            .enqueue(&dead, last.clone(), public.root_id().clone())
+            .unwrap();
         for id in protected_ids {
-            queue.enqueue(&refused_id, id.clone(), protected.root_id().clone());
+            queue
+                .enqueue(&refused_id, id.clone(), protected.root_id().clone())
+                .unwrap();
         }
         for id in public_ids {
             assert!(!healthy.instance.has_entry(id).await);
-            queue.enqueue(&healthy_id, id.clone(), public.root_id().clone());
+            queue
+                .enqueue(&healthy_id, id.clone(), public.root_id().clone())
+                .unwrap();
         }
         sender.engine.process_queue().await;
         assert!(queue.is_empty(), "all three groups get a turn in one tick");
@@ -1053,7 +1075,11 @@ async fn flush_reports_final_network_failure_even_after_retry_was_discarded() ->
             sender.engine.process_retry_queue().await;
             assert!(sender.engine.retry_queue.is_empty());
         } else {
-            sender.sync.queue.enqueue(&peer, root.clone(), root.clone());
+            sender
+                .sync
+                .queue
+                .enqueue(&peer, root.clone(), root.clone())
+                .unwrap();
         }
         let error = flush(&mut sender.engine).await.unwrap_err();
         assert!(
@@ -1095,8 +1121,13 @@ async fn flush_sends_cross_snapshot_duplicate_once_and_keeps_distinct_work() -> 
     sender
         .sync
         .queue
-        .enqueue(&peer, second.clone(), root.clone());
-    sender.sync.queue.enqueue(&peer, root.clone(), root.clone());
+        .enqueue(&peer, second.clone(), root.clone())
+        .unwrap();
+    sender
+        .sync
+        .queue
+        .enqueue(&peer, root.clone(), root.clone())
+        .unwrap();
     assert!(sender.engine.retry_queue.push(
         &peer,
         root,

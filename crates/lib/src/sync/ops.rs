@@ -16,7 +16,7 @@ use super::{
     protocol::{self, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
 };
 use crate::{
-    Database, Entry, Error, Result,
+    Database, Entry, Error, Result, Snapshot,
     auth::Permission,
     auth::crypto::{PrivateKey, PublicKey},
     crdt::Doc,
@@ -500,9 +500,7 @@ impl Sync {
 
     /// Queue an entry for sync to a peer (non-blocking, for use in callbacks).
     ///
-    /// This method is designed for use in write callbacks where async operations
-    /// are not possible. It uses try_send to avoid blocking, and logs errors
-    /// rather than failing the callback.
+    /// This method does not wait for network I/O or a free queue slot.
     ///
     /// # Arguments
     /// * `peer_pubkey` - The public key of the peer to sync with
@@ -510,8 +508,8 @@ impl Sync {
     /// * `tree_id` - The tree ID where the entry belongs
     ///
     /// # Returns
-    /// Ok(()) if the entry was successfully queued.
-    /// Only returns Err if transport is not enabled.
+    /// Returns an error if sync has not started or no longer accepts queued work.
+    /// Capacity overflow is recorded for the next flush, not returned here.
     pub fn queue_entry_for_sync(
         &self,
         peer_id: &PeerId,
@@ -525,7 +523,7 @@ impl Sync {
 
         // Add to queue - BackgroundSync will process and send
         self.queue
-            .enqueue(peer_id, entry_id.clone(), tree_id.clone());
+            .enqueue(peer_id, entry_id.clone(), tree_id.clone())?;
 
         Ok(())
     }
@@ -596,15 +594,15 @@ impl Sync {
             .require_local_engine()?
             .verified_snapshot(tree_id)
             .await?;
+        let empty = Snapshot::EMPTY;
         for peer in peers {
-            let cursor = cursors.entry((peer.clone(), tree_id.clone())).or_default();
+            let scope = (peer.clone(), tree_id.clone());
+            let cursor = cursors.get(&scope).unwrap_or(&empty);
             let new_ids = database.ids_added(cursor, &latest).await?;
-            for entry_id in new_ids {
-                self.queue_entry_for_sync(&peer, &entry_id, tree_id)?;
-            }
+            self.queue.enqueue_batch(&peer, tree_id, new_ids)?;
             // Queued, not acknowledged. A recipient can pull to repair gaps
             // after queue overflow, terminal failure or restart.
-            *cursor = latest.clone();
+            cursors.insert(scope, latest.clone());
         }
 
         Ok(())

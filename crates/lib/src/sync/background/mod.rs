@@ -422,6 +422,7 @@ impl BackgroundSync {
             }
 
             info!("Background sync engine shutting down");
+            self.queue.close();
             drop(self.command_rx);
             dials.abort_all();
             requests.shutdown().await;
@@ -449,8 +450,13 @@ impl BackgroundSync {
                         continue;
                     }
                     let id = entry.id();
-                    self.queue
-                        .enqueue(&peer, id.clone(), entry.root().unwrap_or(id));
+                    if self
+                        .queue
+                        .enqueue(&peer, id.clone(), entry.root().unwrap_or(id))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -1438,7 +1444,7 @@ mod tests {
             &PeerId::new(peer),
             db.root_id().clone(),
             db.root_id().clone(),
-        );
+        )?;
         Ok(())
     }
 
