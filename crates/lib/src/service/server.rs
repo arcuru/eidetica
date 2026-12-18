@@ -30,7 +30,7 @@ use crate::backend::{
 use crate::database::{Database, store_tips::StoreTipObservation};
 use crate::entry::ID;
 use crate::instance::{WriteCallback, WriteSource};
-use crate::lease::{LeaseKey, LeaseOwner, invalid_grant, validate_name};
+use crate::lease::{LeaseKey, LeaseOwner, invalid_grant, is_database_root, validate_name};
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
     AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MergeState, Notification,
@@ -1149,6 +1149,12 @@ async fn dispatch_inner(
                 && !lease_cleanup
                 && !matches!(op, DatabaseOp::UnsubscribeWrites { .. })
             {
+                // Check the root before the permission gate's snapshot lookup:
+                // even an absent tree can populate the tip cache.
+                let required = op.required_permission();
+                if is_lease && !is_database_root(instance, &root_id).await {
+                    return Err(tree_permission_denied(&root_id, &acting_pubkey, required));
+                }
                 let require_existing = is_lease
                     || matches!(
                         &op,
@@ -1164,7 +1170,7 @@ async fn dispatch_inner(
                     &acting_pubkey,
                     &identity,
                     &root_id,
-                    op.required_permission(),
+                    required,
                     require_existing,
                 )
                 .await?;
@@ -2142,6 +2148,18 @@ async fn handle_ticket_bootstrap(
     Ok(ServiceResponse::TicketBootstrapOutcome(outcome))
 }
 
+fn tree_permission_denied(tree_id: &ID, pubkey: &PublicKey, required: Permission) -> crate::Error {
+    let role = match required {
+        Permission::Read => "Read",
+        Permission::Write(_) => "Write",
+        Permission::Admin(_) => "Admin",
+    };
+    AuthError::PermissionDenied {
+        reason: format!("tree {tree_id}: pubkey {pubkey} not permitted for {role}"),
+    }
+    .into()
+}
+
 /// Resolve `pubkey`'s permission against `tree_id`'s `auth_settings` and reject
 /// the request if the resolved level doesn't cover `required`.
 ///
@@ -2181,16 +2199,7 @@ async fn gate_tree_permission(
     required: Permission,
     require_existing: bool,
 ) -> crate::Result<()> {
-    let role = match required {
-        Permission::Read => "Read",
-        Permission::Write(_) => "Write",
-        Permission::Admin(_) => "Admin",
-    };
-    let denied = || {
-        crate::Error::Auth(Box::new(AuthError::PermissionDenied {
-            reason: format!("tree {tree_id}: pubkey {pubkey} not permitted for {role}"),
-        }))
-    };
+    let denied = || tree_permission_denied(tree_id, pubkey, required);
 
     if !instance.has_database(tree_id).await {
         return if require_existing {
