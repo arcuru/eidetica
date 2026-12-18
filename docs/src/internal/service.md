@@ -651,12 +651,21 @@ registration; it is never held across an await.
 This registry is separate from CRDT storage and per-tree write locks. A key's
 state is discarded once it has neither a grant nor a watch, so its generation
 can reset between watches.
+The trusted-local service has no quota on active grants or watches. Memory
+grows with both, even though each watch's pending frames are bounded. Lease
+changes fan out synchronously under the registry mutex; disconnect cleanup
+also holds it while reclaiming that connection's watches and grants and
+notifying surviving watchers. These costs are not bounded against untrusted
+clients.
 
 `DatabaseOp::{LeaseStatus, WatchLease, TryAcquireLease}` use the authenticated
 wrapper and session-keyset identity resolution.
 Unlike creation flows, their permission gate requires an existing root.
 Status/watch require Read; acquisition requires Write.
-Read is checked when the watch is registered; a revoked watcher can still receive lease changes until it unregisters or disconnects.
+Read is checked when the watch is registered, not when each change is delivered.
+Existing watches continue to receive lease changes after permission revocation
+or failed re-login until they are removed or the connection closes. Fresh status
+and watch requests still require a valid session with Read permission.
 `ReleaseLease` checks the same connection's active random grant ID instead of
 current database permission.
 `UnwatchLease` likewise checks a connection-owned watch, so revocation cannot
@@ -665,6 +674,12 @@ The client uses the connection's current session identity for cleanup; logging
 in again does not change the owner or strand a grant bound to the previous login.
 `ConnectionGuard` removes that connection's watches and releases its grants on every exit.
 Connection owners are random IDs, not usernames or counters shared by separate servers.
+The reader can retire grants while an earlier request is still being dispatched.
+If unread requests fill the read-ahead queue, early retirement relies on the
+Unix readiness backend reporting read-close separately from readability. This
+case is tested on Linux; if a backend delays that indication, cleanup can wait
+until the reader drains queued input and observes EOF. The readiness recheck
+interval is not a disconnect deadline or a lease timeout.
 
 Watch registration queues its initial `Notification::LeaseChanged` and returns
 status under the same registry lock.
