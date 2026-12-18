@@ -638,6 +638,27 @@ pub(crate) async fn read_tracking(
     rows(&device_tracking_tx(instance, account).await?, TRACKED).await
 }
 
+/// Daemon-only policy presence for fail-closed sync projection. The verified
+/// working set supplies only target IDs here, never preference values or Read
+/// authority. Calling this does not authorize opening the bound database.
+pub(crate) async fn direct_policy_targets(instance: &Instance, account: &ID) -> Result<Vec<ID>> {
+    let engine = instance.require_local_engine()?;
+    let Some(root) = local_bound_root(instance, account).await? else {
+        return Ok(Vec::new());
+    };
+    validate_genesis(&engine.get(&root).await?, account, &instance.id())?;
+    let cut = engine.verified_snapshot(&root).await?;
+    if cut.is_empty() {
+        return Err(invalid("bound root has no verified state"));
+    }
+    let tx = Database::open(instance, &root)
+        .await?
+        .new_transaction_at(&cut)
+        .await?;
+    let tracked: Doc = tx.get_full_state(TRACKED).await?;
+    tracked.keys().map(|id| ID::parse(id)).collect()
+}
+
 /// Read one linked target at use time: the durable combined settings were
 /// computed at reconciliation, not at the current Account authority frontier.
 pub(crate) async fn device_preference(

@@ -78,11 +78,14 @@ fn source_id(managed: bool, login: &str, account: &ID) -> String {
 async fn active_sources(
     instance: &Instance,
     managed: bool,
+    removed_login: Option<&str>,
 ) -> Result<HashMap<String, (String, ID)>> {
     Ok(login_records(instance)
         .await?
         .into_iter()
-        .filter(|(_, info)| info.status == AccountStatus::Active)
+        .filter(|(login, info)| {
+            info.status == AccountStatus::Active && removed_login != Some(login.as_str())
+        })
         .map(|(login, info)| {
             (
                 source_id(managed, &login, &info.account_id),
@@ -223,19 +226,18 @@ impl Sync {
             .local_account_state_format()
             .await?
             == LocalAccountStateFormat::Managed;
-        let mut active = active_sources(&instance, managed).await?;
         // Managed notifications also retry previously unreadable Accounts. A
-        // removed login alias does not retire an exact Account still in use.
+        // removed login alias must be excluded before grouping exact Accounts.
+        let removed_login = match request {
+            Reconcile::Remove(login) => Some(login),
+            _ => None,
+        };
+        let active = active_sources(&instance, managed, removed_login).await?;
         let all = managed || matches!(request, Reconcile::All);
         let only = match request {
             Reconcile::All => None,
             Reconcile::Changed(login, account) => Some(source_id(managed, login, account)),
-            Reconcile::Remove(login) => {
-                if !managed {
-                    active.remove(login);
-                }
-                Some(login.to_owned())
-            }
+            Reconcile::Remove(login) => Some(login.to_owned()),
         };
         let selected = |source: &str| all || only.as_deref() == Some(source);
 
@@ -244,6 +246,7 @@ impl Sync {
         let mut observations = HashMap::new();
         let mut tokens = BTreeMap::new();
         let mut unchanged_native = HashSet::new();
+        let mut presence = HashMap::<String, HashSet<ID>>::new();
         let mut additions = BTreeMap::<ID, Vec<String>>::new();
         for (source, (login, account)) in active.iter().filter(|(source, _)| selected(source)) {
             let rows = read_tracked(&instance, login, account, managed).await?;
@@ -269,6 +272,21 @@ impl Sync {
                             .or_default()
                             .push(source.clone());
                     }
+                } else if managed {
+                    match Box::pin(local_db::direct_policy_targets(&instance, account)).await {
+                        Ok(targets) => {
+                            for target in &targets {
+                                additions
+                                    .entry(target.clone())
+                                    .or_default()
+                                    .push(source.clone());
+                            }
+                            presence.insert(source.clone(), targets.into_iter().collect());
+                        }
+                        Err(error) => {
+                            tracing::warn!(%account, %error, "local sync policy presence unavailable")
+                        }
+                    }
                 }
                 tokens.insert(source.clone(), (account, old, token));
             }
@@ -292,9 +310,9 @@ impl Sync {
             sources.retain(|source| {
                 !updates(source)
                     || match observations.get(source) {
-                        // An unreadable active source is still a direct policy;
-                        // an inactive source has no remaining contribution.
-                        Some(None) => true,
+                        // Preserve prior presence if even the verified local
+                        // key set is unavailable; never use it to enable sync.
+                        Some(None) => presence.get(source).is_none_or(|ids| ids.contains(&target)),
                         Some(Some(rows)) => rows.contains_key(&key),
                         None => false,
                     }
@@ -675,7 +693,7 @@ mod tests {
         );
 
         child_owner
-            .set_sync_preferences(child.root_id(), true, true, None)
+            .set_sync_preferences(child.root_id(), true, true, Some(43))
             .await?;
         assert_eq!(
             inherited().await?,
@@ -688,7 +706,11 @@ mod tests {
             .await?;
         tx.commit().await?;
         sync.reconcile_account_settings().await?;
-        assert_eq!(inherited().await?, Some(SyncSettings::on_commit()));
+        assert_eq!(
+            inherited().await?,
+            Some(SyncSettings::on_commit().with_interval(43)),
+            "recovered direct policy must replace inheritance"
+        );
         child_owner.untrack_database(child.root_id()).await?;
         let tx = sync.sync_tree.new_transaction().await?;
         assert!(

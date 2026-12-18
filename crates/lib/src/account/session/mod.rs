@@ -2066,18 +2066,26 @@ impl AccountSession {
     ///
     /// # Errors
     /// Returns `DatabaseNotTracked` if the database is not in the account's list
+    /// and sync reconciliation succeeds. Retrying after a committed removal
+    /// can repair sync policy even though the database is already untracked.
     pub async fn untrack_database(&mut self, database_id: &ID) -> Result<()> {
-        self.update_local_state(|state| {
-            state
-                .databases
-                .remove(&database_id.to_string())
-                .ok_or_else(|| AccountError::DatabaseNotTracked {
-                    database_id: database_id.clone(),
-                })?;
-            Ok(())
-        })
-        .await?;
-        self.refresh_local_sync().await?;
-        Ok(())
+        let result = self
+            .update_local_state(|state| {
+                state
+                    .databases
+                    .remove(&database_id.to_string())
+                    .ok_or_else(|| AccountError::DatabaseNotTracked {
+                        database_id: database_id.clone(),
+                    })?;
+                Ok(())
+            })
+            .await;
+        if result.is_ok()
+            || matches!(&result, Err(Error::Account(error))
+                if matches!(error.as_ref(), AccountError::DatabaseNotTracked { .. }))
+        {
+            self.refresh_local_sync().await?;
+        }
+        result.map(|_| ())
     }
 }
