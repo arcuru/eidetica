@@ -369,12 +369,15 @@ version `1` and any SQL layout containing `verified_prefix` are refused before
 schema initialization. InMemory version `1` is also refused. A trust reset does
 not convert unsupported formats.
 
-An earlier experimental build used SQL `6` for managed local Account state. That
-candidate is **unsupported**. Unlike current managed SQL `7`, it shares its
-version marker with mainline native SQL `6`, so the marker alone cannot tell them
-apart and the candidate is not automatically refused. If you used that
-experimental build, do not reopen, relabel or try to convert its managed store.
-Follow the backup and recovery steps below instead.
+Earlier managed Account candidates used SQL `7` without the required verified
+index ancestry layout. These stores are **unsupported** and refused before
+schema initialization. Do not use those candidate binaries on native SQL `7`
+stores: they assign a different meaning to the same marker.
+
+An earlier experimental build also used SQL `6` for managed local Account state.
+That candidate is **unsupported**, but its marker cannot distinguish it from
+mainline native SQL `6`, so it is not automatically refused. Do not reopen,
+relabel or try to convert either candidate. Follow the recovery steps below.
 
 For an old candidate instance, keep it stopped and retain an untouched offline
 backup (including SQLite WAL/SHM files when present, or a consistent PostgreSQL
@@ -394,9 +397,11 @@ in-place version-1 conversion or automatic deletion is provided.
 
 Stop all users of the backend and retain a consistent offline backup before
 upgrading. Existing tips-only SQL version `2` databases migrate atomically to the
-current schema (`7`). The upgrade adds `size_bytes` and `last_access_tick` when
+native schema (`7`). The upgrade adds `size_bytes` and `last_access_tick` when
 absent and backfills record sizes once. It does not change trust labels or
-Verified tips and does not require a trust reset.
+Verified tips and does not require a trust reset. Version `3` adds empty native
+local-account storage without copying or deleting legacy keys. See the migration
+matrix above for the effects of each older format.
 
 Snapshot digest keys miss old-key cache rows and rebuild from immutable Entries;
 old keys are never relabelled. SQLite moves only Derived storage to a separate

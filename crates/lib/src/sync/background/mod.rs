@@ -527,13 +527,16 @@ impl BackgroundSync {
                                             )
                                             .await?;
                                         }
-                                        SyncRequest::SyncTree(request) => {
+                                        SyncRequest::SyncTree(SyncTreeRequest {
+                                            tree_id, ..
+                                        })
+                                        | SyncRequest::PassiveRead { tree_id, .. } => {
                                             let instance = instance
                                                 .upgrade()
                                                 .ok_or(SyncError::InstanceDropped)?;
                                             super::utils::require_network_root(
                                                 instance.require_local_engine()?.as_ref(),
-                                                &request.tree_id,
+                                                tree_id,
                                             )
                                             .await?;
                                         }

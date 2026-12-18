@@ -1032,6 +1032,11 @@ async fn v6_backfills_verified_index_parents_without_inventing_closure() {
         .execute("UPDATE schema_version SET version = 6")
         .await
         .unwrap();
+    sqlx::query("INSERT INTO local_accounts (name, data) VALUES ('legacy-login', $1)")
+        .bind(b"opaque account record".as_slice())
+        .execute(&db.pool)
+        .await
+        .unwrap();
     // Simulate an inconsistent legacy trust label: backfill cannot prove the
     // orphan or its child, even though the orphan itself touches INDEX.
     for id in [orphan.id(), descendant.id()] {
@@ -1044,7 +1049,19 @@ async fn v6_backfills_verified_index_parents_without_inventing_closure() {
     }
     let before = db.content().await;
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    assert_eq!(db.versions().await, [(7,)]);
+    assert_eq!(
+        backend.local_account_state_format().await.unwrap(),
+        crate::backend::LocalAccountStateFormat::Native
+    );
+    assert_eq!(
+        backend
+            .local_account_record("legacy-login")
+            .await
+            .unwrap()
+            .unwrap(),
+        b"opaque account record"
+    );
     assert_eq!(db.content().await, before);
     assert_eq!(
         backend.verified_index_parents(&tree, &tree).await.unwrap(),
@@ -2000,6 +2017,57 @@ async fn non_failed_hot_path_uses_retained_and_direct_edge_indexes() {
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn candidate_v7_without_ancestry_is_refused_before_writes() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    let record = b"opaque candidate account record";
+    assert!(
+        backend
+            .compare_exchange_local_account_record("account-credentials:candidate", None, record)
+            .await
+            .unwrap()
+    );
+    db.close_backend(backend).await;
+
+    assert_eq!(db.versions().await, [(7,)]);
+    db.pool
+        .execute("DROP TABLE verified_index_parents")
+        .await
+        .unwrap();
+    // Make any accidental initialization DDL observable, independently of the missing table.
+    db.pool
+        .execute("DROP INDEX idx_entries_tree_id")
+        .await
+        .unwrap();
+    let catalog = db.catalog().await;
+    let content = db.content().await;
+    let Err(error) = db.open().await else {
+        panic!("candidate SQL v7 was accepted");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("missing columns in verified_index_parents"),
+        "{error}"
+    );
+    assert_eq!(db.versions().await, [(7,)]);
+    assert_eq!(db.catalog().await, catalog);
+    assert_eq!(db.content().await, content);
+    let accounts: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT name, data FROM local_accounts")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        accounts,
+        [("account-credentials:candidate".to_owned(), record.to_vec())]
+    );
+    db.cleanup().await;
+}
+
 fn is_fresh_storage_refusal(error: &crate::Error) -> bool {
     matches!(
         error,
@@ -2027,7 +2095,7 @@ async fn managed_format_starts_fresh_and_survives_reopen() {
         .activate_managed_local_account_state()
         .await
         .unwrap();
-    assert_eq!(db.versions().await, vec![(MANAGED_SCHEMA_VERSION,)]);
+    assert_eq!(db.versions().await, [(8,)]);
     db.populate(&backend).await;
     db.close_backend(backend).await;
     let catalog = db.catalog().await;
@@ -2040,7 +2108,7 @@ async fn managed_format_starts_fresh_and_survives_reopen() {
     );
     assert_eq!(catalog, db.catalog().await, "no migration DDL on reopen");
     assert_eq!(content, db.content().await);
-    assert_eq!(db.versions().await, vec![(MANAGED_SCHEMA_VERSION,)]);
+    assert_eq!(db.versions().await, [(8,)]);
     db.close_backend(reopened).await;
     db.cleanup().await;
 }
@@ -2062,7 +2130,7 @@ async fn native_schema_refuses_activation_without_conversion() {
         .await
         .unwrap_err();
     assert!(is_fresh_storage_refusal(&error), "{error:?}");
-    assert_eq!(db.versions().await, vec![(SCHEMA_VERSION,)]);
+    assert_eq!(db.versions().await, [(7,)]);
     assert_eq!(catalog, db.catalog().await);
     assert_eq!(content, db.content().await);
     db.close_backend(backend).await;
