@@ -813,7 +813,7 @@ async fn protected_queue_retries_with_unusable_alternative(explicit_http: bool) 
             PeerManager::new(&txn)
                 .get_addresses(peer.public_key(), None)
                 .await?,
-            [raw.clone()]
+            std::slice::from_ref(&raw)
         );
         raw
     };
