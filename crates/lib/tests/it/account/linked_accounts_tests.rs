@@ -759,6 +759,101 @@ fn test_owned_app_service() -> Result<()> {
     run_two_installations(exercise_owned_app_service)
 }
 
+async fn managed_enrollment_instance() -> Result<(Instance, AccountSession)> {
+    let backend = crate::helpers::test_backend().await;
+    backend.activate_managed_local_account_state().await?;
+    Instance::create_backend(backend, NewAccount::passwordless("instance-admin")).await
+}
+
+async fn exercise_managed_write_login(
+    instance: &Instance,
+    admin: &AccountSession,
+    client: &Instance,
+) -> Result<()> {
+    let owner_key = PrivateKey::generate();
+    let writer_key = PrivateKey::generate();
+    let writer_id = writer_key.public_key();
+    let permission = Permission::Write(30);
+    let mut auth = direct_auth(&owner_key.public_key())?;
+    auth.add_key(&writer_id, grant(permission))?;
+    let account = Account::create(instance, owner_key.clone(), "Notes", auth).await?;
+    let root = account.id();
+    let registrations = admin.admin().await?;
+    registrations
+        .register_account_login(root, owner_key, NewAccount::passwordless("notes-owner"))
+        .await?;
+    registrations
+        .register_account_login(
+            root,
+            writer_key.clone(),
+            NewAccount::passwordless("notes-here"),
+        )
+        .await?;
+
+    // The key already has Write on this exact Account. Registration alone
+    // doesn't give that key permission to create its managed working database.
+    let portable = AccountSigner::new(root.clone(), writer_key)
+        .open_account(instance)
+        .await?;
+    assert_eq!(portable.database().current_permission().await?, permission);
+    assert!(client.login_account("notes-here", "").await.is_err());
+
+    // Provision from an existing Account Admin without changing the writer's
+    // grant or re-registering the login. Provisioning, not ordinary login, needs Admin.
+    let owner = instance.login_account("notes-owner", "").await?;
+    assert_eq!(owner.account().id(), root);
+    let mut writer = client.login_account("notes-here", "").await?;
+    assert_eq!(writer.account().id(), root);
+    assert_eq!(writer.list_keys()?, vec![writer_id.clone()]);
+    let db = writer.account().database();
+    assert_eq!(db.current_permission().await?, permission);
+    write(db, "ordinary Account write").await?;
+    let tx = db.new_transaction().await?;
+    let auth_edit = async {
+        tx.get_settings()?
+            .set_auth_key(&writer_id, grant(Permission::Admin(0)))
+            .await?;
+        tx.commit().await?;
+        Ok::<_, Error>(())
+    };
+    assert!(
+        auth_edit.await.is_err(),
+        "Write must not change Account Auth"
+    );
+    assert_eq!(db.current_permission().await?, permission);
+
+    let target = writer.create_database(Doc::new(), &writer_id).await?;
+    let tracked = owner.tracked_database(target.root_id()).await?.unwrap();
+    assert_eq!(tracked.key_id, writer_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_managed_write_login_requires_existing_binding_embedded() -> Result<()> {
+    let (instance, admin) = managed_enrollment_instance().await?;
+    exercise_managed_write_login(&instance, &admin, &instance).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn test_managed_write_login_requires_existing_binding_service() -> Result<()> {
+    use eidetica::service::ServiceServer;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (instance, admin) = managed_enrollment_instance().await?;
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let path = dir.path().join("enrollment.sock");
+    let server = ServiceServer::bind(instance.clone(), &path).await?;
+    let (shutdown, rx) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = Instance::connect(&format!("unix://{}", path.display())).await?;
+    let result = exercise_managed_write_login(&instance, &admin, &client).await;
+    drop(shutdown);
+    task.await.unwrap()?;
+    result
+}
+
 #[cfg(all(unix, feature = "service"))]
 async fn exercise_owned_app_service() -> Result<()> {
     use eidetica::service::ServiceServer;

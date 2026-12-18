@@ -541,6 +541,7 @@ async fn service_client_rejects_legacy_and_wrong_revision_ack() {
     for ack in [
         r#"{"protocol_version":0}"#,
         r#"{"protocol_version":0,"protocol_revision":0}"#,
+        r#"{"protocol_version":0,"protocol_revision":1}"#,
         r#"{"protocol_version":0,"protocol_revision":2}"#,
     ] {
         let dir = tempfile::tempdir().unwrap();

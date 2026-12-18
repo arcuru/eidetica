@@ -1856,15 +1856,21 @@ async fn cancelled_sqlite_memory_checkout_preserves_primary() {
     let pool = backend.pool();
     let mut conn = pool.acquire().await.unwrap();
     conn.return_to_pool().await;
+    assert_eq!(pool.num_idle(), 1);
     // Dropping a session can cancel a mapping callback at its first await.
-    // Start from an idle connection, then drop the checkout at its first yield.
+    // Poll once with an idle connection. The fixed path returns Ready without
+    // yielding to a ping; dropping that returned PoolConnection hands it back
+    // to the pool. Dropping a pending ping instead can destroy the primary.
     let mut checkout = Box::pin(pool.acquire());
-    drop(futures_util::poll!(checkout.as_mut()));
+    let outcome = futures_util::poll!(checkout.as_mut());
+    let ready = matches!(&outcome, std::task::Poll::Ready(Ok(_)));
     drop(checkout);
+    drop(outcome);
     backend
         .get_instance_metadata()
         .await
         .expect("primary schema survives a cancelled read");
+    assert!(ready, "idle SQLite checkout yielded or failed");
 }
 
 /// A publish carrying a token whose target does not match the namespace it

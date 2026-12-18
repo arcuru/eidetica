@@ -210,6 +210,8 @@ pub(crate) async fn local_publish(
     if let Some(root) = local_bound_root(instance, account_id).await? {
         return Ok(root);
     }
+    #[cfg(test)]
+    tests::wait_for_publication_race(candidate).await;
     let engine = instance.require_local_engine()?;
     let guard = instance.tree_lock(candidate).lock_owned().await;
     let genesis = engine
@@ -729,6 +731,21 @@ mod tests {
         auth::{AuthKey, crypto::PrivateKey},
         backend::database::InMemory,
     };
+    use std::sync::{Arc, OnceLock};
+    use tokio::sync::Barrier;
+
+    tokio::task_local! {
+        static PUBLICATION_RACE: (Arc<Barrier>, Arc<OnceLock<ID>>);
+    }
+
+    pub(super) async fn wait_for_publication_race(candidate: &ID) {
+        if let Ok(gate) = PUBLICATION_RACE.try_with(|(gate, observed)| {
+            observed.set(candidate.clone()).unwrap();
+            gate.clone()
+        }) {
+            gate.wait().await;
+        }
+    }
 
     /// A fresh managed Instance and an Account without a local locator yet.
     async fn managed_instance() -> (Instance, AccountSigner, Database) {
@@ -785,43 +802,58 @@ mod tests {
         grant(&account, &other_key, Permission::Admin(5)).await;
         let second = AccountSigner::new(account.root_id().clone(), other_key);
 
-        // Concurrent first provisions publish exactly one root.
-        let (a, b) = tokio::join!(
-            open_or_provision(&instance, &first),
-            open_or_provision(&instance, &second)
-        );
+        // Force both distinct candidates past the unlocked absent read before
+        // either enters the proof-locked check and CAS. Waiting inside that
+        // critical section would deadlock on the shared Account proof lock.
+        let gate = Arc::new(Barrier::new(2));
+        let first_candidate = Arc::new(OnceLock::new());
+        let second_candidate = Arc::new(OnceLock::new());
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                PUBLICATION_RACE.scope(
+                    (gate.clone(), first_candidate.clone()),
+                    open_or_provision(&instance, &first)
+                ),
+                PUBLICATION_RACE.scope(
+                    (gate, second_candidate.clone()),
+                    open_or_provision(&instance, &second)
+                ),
+            )
+        })
+        .await
+        .expect("both contenders must observe an absent binding");
         let (a, b) = (a.unwrap(), b.unwrap());
+        let first_candidate = first_candidate.get().unwrap();
+        let second_candidate = second_candidate.get().unwrap();
+        assert_ne!(first_candidate, second_candidate);
         assert_eq!(a.root_id(), b.root_id());
-        let again = open_or_provision(&instance, &second).await.unwrap();
-        assert_eq!(again.root_id(), a.root_id());
-
-        // Deterministic lost publication: a candidate prepared before the
-        // winner published opens the winner, and the binding is unchanged.
-        let late = provision_candidate(&instance, &second).await.unwrap();
-        assert_ne!(late.root_id(), a.root_id());
-        let opened = publish(&instance, second.account_id(), late.root_id())
-            .await
-            .unwrap();
-        assert_eq!(&opened, a.root_id());
+        let orphan = if a.root_id() == first_candidate {
+            second_candidate
+        } else {
+            assert_eq!(a.root_id(), second_candidate);
+            first_candidate
+        };
         let engine = instance.require_local_engine().unwrap();
-        let bound: Locator = serde_json::from_slice(
-            &engine
-                .local_account_record(&locator_name(account.root_id()))
+        assert_eq!(
+            local_bound_root(&instance, account.root_id())
                 .await
                 .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(&bound.root_id, a.root_id());
+                .as_ref(),
+            Some(a.root_id())
+        );
+        assert_eq!(
+            engine.snapshot(orphan).await.unwrap(),
+            Snapshot::from(vec![orphan.clone()])
+        );
         assert!(
-            crate::sync::utils::require_network_root(engine.as_ref(), late.root_id())
+            crate::sync::utils::require_network_root(engine.as_ref(), orphan)
                 .await
                 .is_err(),
             "an unpublished orphan is still excluded from network sync"
         );
 
         // Each signer writes through its own delegated path.
-        for (database, signer) in [(&a, &first), (&again, &second)] {
+        for (database, signer) in [(&a, &first), (&b, &second)] {
             let tx = database.new_transaction().await.unwrap();
             let row = key_row(signer.signing_key(), "login key");
             tx.get_store::<Table<KeyRow>>(KEYS)
