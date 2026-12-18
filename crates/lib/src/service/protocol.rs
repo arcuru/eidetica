@@ -48,7 +48,7 @@ use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
 
 /// Protocol version. Version 0 indicates an unstable protocol that may change
 /// without notice between releases. The required revision below makes this
-/// managed Account state boundary v0.2; clients and daemons upgrade together.
+/// managed Account reconciliation boundary v0.3; clients and daemons upgrade together.
 ///
 /// Updated peers reject unknown operations with [`ServiceResponse::Unsupported`],
 /// fail one call for unknown responses, and ignore unknown optional notification
@@ -58,9 +58,9 @@ use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
 /// `#[non_exhaustive]` protects Rust source compatibility, not the wire.
 pub const PROTOCOL_VERSION: u32 = 0;
 
-/// Breaking revision within unstable v0. Both peers must speak v0.2;
-/// no legacy watch payload or visibility fallback is supported.
-pub const PROTOCOL_REVISION: u32 = 2;
+/// Breaking revision within unstable v0. Both peers must speak v0.3;
+/// no fallback to the older commit acknowledgement or watch payloads is supported.
+pub const PROTOCOL_REVISION: u32 = 3;
 
 /// Maximum frame size: 64 MiB.
 pub const MAX_FRAME_SIZE: u32 = 64 * 1024 * 1024;
@@ -425,6 +425,8 @@ pub enum ServiceRequest {
     /// requests absent->ready publication of that stored genesis; the daemon
     /// derives the Account from the proved login, never from the request.
     LocalAccountDatabase { candidate: Option<ID> },
+    /// Refresh daemon-owned sync policy from the proved login's durable managed state.
+    ReconcileLocalAccountSync { login_id: String },
 
     /// Select a route and disclose only a readable Verified frontier.
     PassiveReadPrepare {
@@ -618,6 +620,7 @@ const REQUEST_VARIANTS: &[&str] = &[
     "LocalAccountState",
     "ExchangeLocalAccountState",
     "LocalAccountDatabase",
+    "ReconcileLocalAccountSync",
     "SignerChallenge",
     "TrustedLoginUser",
     "TrustedLoginProve",
@@ -951,14 +954,14 @@ mod tests {
     }
 
     #[test]
-    fn v0_1_known_wire_fixtures_are_pinned() {
+    fn service_v0_3_known_wire_fixtures_are_pinned() {
         assert_eq!(
             serde_json::to_string(&Handshake {
                 protocol_version: 0,
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":2}"#
+            r#"{"protocol_version":0,"protocol_revision":3}"#
         );
         assert_eq!(
             serde_json::to_string(&HandshakeAck {
@@ -966,9 +969,10 @@ mod tests {
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":2}"#
+            r#"{"protocol_version":0,"protocol_revision":3}"#
         );
         for fixture in [
+            r#"{"ReconcileLocalAccountSync":{"login_id":"login"}}"#,
             r#""GetInstanceMetadata""#,
             r#"{"TrustedLoginUser":{"username":"alice"}}"#,
             r#"{"TrustedLoginProve":{"signature":[1,2,3]}}"#,
@@ -1138,6 +1142,7 @@ mod tests {
             module: "backend".to_string(),
             kind: "EntryNotFound".to_string(),
             message: "Entry not found: abc".to_string(),
+            committed_entry_id: None,
         };
         let resp = ServiceResponse::Error(se);
         let json = serde_json::to_string(&resp).unwrap();
@@ -1403,7 +1408,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_complete_then_clean_eof() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":2}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":3}"#;
         let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(payload);
         let mut reader = frame.as_slice();
@@ -1419,7 +1424,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_truncated_body() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":2}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":3}"#;
         for received in 0..payload.len() {
             let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
             frame.extend_from_slice(&payload[..received]);

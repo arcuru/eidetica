@@ -806,6 +806,159 @@ async fn wildcard_database(instance: &Instance) -> Result<Database> {
     Ok(db)
 }
 
+#[cfg(any(feature = "sqlite", all(unix, feature = "service")))]
+async fn retry_managed_projection(backend: Arc<dyn BackendImpl>, connected: bool) -> Result<()> {
+    use super::account_sync_manager::AccountSyncManager;
+    use crate::account::{AccountError, SyncSettings, local_db};
+
+    let (server, _, fault) = destination(backend.clone()).await?;
+    server.enable_sync().await?;
+    let sync = server.sync().unwrap();
+    #[cfg(all(unix, feature = "service"))]
+    let dir = tempfile::tempdir()?;
+    #[cfg(all(unix, feature = "service"))]
+    let (client, service) = if connected {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join("retry.sock");
+        let service = crate::service::ServiceServer::bind(server.clone(), &path).await?;
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(service.run(rx));
+        let client = Instance::connect(format!("unix://{}", path.display())).await?;
+        assert!(client.sync().is_none());
+        let connection = client.remote_connection().unwrap();
+        assert!(
+            connection
+                .request_ok(
+                    crate::service::protocol::ServiceRequest::ReconcileLocalAccountSync {
+                        login_id: "not-proved".into(),
+                    }
+                )
+                .await
+                .is_err()
+        );
+        (client, Some((shutdown, task)))
+    } else {
+        (server.clone(), None)
+    };
+    #[cfg(not(all(unix, feature = "service")))]
+    let client = {
+        assert!(!connected);
+        server.clone()
+    };
+    let mut user = client.login_account("client", "").await?;
+    let key = user.get_default_key()?;
+    let target = wildcard_database(&server).await?;
+    let account = user.account().id();
+    let root = local_db::local_bound_root(&server, account).await?.unwrap();
+    let before = backend.verified_snapshot(&root).await?;
+    let projected = || async {
+        let tx = sync.sync_tree.new_transaction().await?;
+        AccountSyncManager::new(&tx)
+            .get_combined_settings(target.root_id())
+            .await
+    };
+    assert!(projected().await?.is_none());
+    *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree.root_id().clone()));
+    let settings = SyncSettings::enabled().with_interval(43);
+    let error = user
+        .track_database(target.root_id(), &key, settings.clone())
+        .await
+        .unwrap_err();
+    *fault.lock().unwrap() = None;
+    let committed = backend.verified_snapshot(&root).await?;
+    let [entry_id] = committed.tips() else {
+        panic!("expected one committed working-set tip, got {committed:?}");
+    };
+    assert_eq!(backend.get(entry_id).await?.parents()?, before.tips());
+    assert!(user.is_sync_enabled(target.root_id()).await?);
+    assert!(
+        projected().await?.is_none(),
+        "projection should have failed"
+    );
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(connection) = client.remote_connection() {
+        assert!(
+            connection
+                .request_ok(
+                    crate::service::protocol::ServiceRequest::ReconcileLocalAccountSync {
+                        login_id: "not-proved".into(),
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            projected().await?.is_none(),
+            "unproved request must not reconcile"
+        );
+    }
+    let history_len = backend.get_tree(&root).await?.len();
+
+    user.track_database(target.root_id(), &key, settings.clone())
+        .await?;
+    assert_eq!(backend.verified_snapshot(&root).await?, committed);
+    assert_eq!(backend.get_tree(&root).await?.len(), history_len);
+    assert_eq!(
+        projected().await?,
+        Some(settings),
+        "retry must repair daemon policy; first result: {error}"
+    );
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::LocalStateSyncPending { entry_id: reported, .. }
+            if reported == entry_id)),
+        "{error}"
+    );
+
+    // The same submit path must not claim a confirmed commit if the backend
+    // lost its acknowledgement before the daemon started reconciliation.
+    if connected {
+        *fault.lock().unwrap() = Some((Fault::AckTree, root.clone()));
+        let error = user
+            .track_database(target.root_id(), &key, SyncSettings::disabled())
+            .await
+            .unwrap_err();
+        *fault.lock().unwrap() = None;
+        let cut = backend.verified_snapshot(&root).await?;
+        let [entry_id] = cut.tips() else {
+            panic!("expected one working-set tip after acknowledgement loss, got {cut:?}");
+        };
+        assert_eq!(backend.get(entry_id).await?.parents()?, committed.tips());
+        assert!(
+            matches!(error, Error::Account(ref error)
+            if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { entry_id: reported, .. }
+                if reported == entry_id)),
+            "{error}"
+        );
+    }
+
+    drop(user);
+    drop(client);
+    #[cfg(all(unix, feature = "service"))]
+    if let Some((shutdown, task)) = service {
+        drop(shutdown);
+        task.await.unwrap()?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_projection_retry_embedded_sqlite() -> Result<()> {
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
+    backend.activate_managed_local_account_state().await?;
+    retry_managed_projection(backend, false).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn managed_projection_retry_connected() -> Result<()> {
+    let backend = Arc::new(InMemory::new());
+    backend.activate_managed_local_account_state().await?;
+    retry_managed_projection(backend, true).await
+}
+
 #[tokio::test]
 async fn managed_working_set_reports_unacknowledged_cid() -> Result<()> {
     use crate::account::{AccountError, SyncSettings, TrackedDatabase, local_db};

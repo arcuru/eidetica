@@ -3552,6 +3552,7 @@ async fn creation_registration_failure_retains_committed_root() {
                             module: "io".into(),
                             kind: "Io".into(),
                             message: "fixture registration refusal".into(),
+                            committed_entry_id: None,
                         })));
                     write_frame(&mut client, &response).await.unwrap();
                     continue;

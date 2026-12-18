@@ -326,8 +326,7 @@ impl AccountSession {
 
     async fn refresh_local_sync(&self) -> Result<()> {
         if self.caller_state.is_none() {
-            super::local_state::refresh_sync(&self.instance, &self.login_id, self.account.id())
-                .await?;
+            Box::pin(self.scope()?.refresh_sync(&self.instance)).await?;
         }
         Ok(())
     }

@@ -709,6 +709,31 @@ impl RemoteConnection {
         }
     }
 
+    pub(crate) async fn reconcile_local_account_sync(
+        &self,
+        login_id: &str,
+        proof_epoch: u64,
+    ) -> crate::Result<()> {
+        // Order this request against reauthentication, including a new proof
+        // for the same login. It must not use a replacement session's authority.
+        let _guard = self.inner.authentication.lock().await;
+        if self.proof_epoch() != Some(proof_epoch) {
+            return Err(crate::account::AccountError::LocalStateUnavailable {
+                reason: "registered login proof has ended".to_owned(),
+            }
+            .into());
+        }
+        match self
+            .request_ok(ServiceRequest::ReconcileLocalAccountSync {
+                login_id: login_id.to_owned(),
+            })
+            .await?
+        {
+            ServiceResponse::Ok => Ok(()),
+            other => Err(unexpected_response("Ok", &other)),
+        }
+    }
+
     /// The daemon's local Account state storage for the proved login.
     pub(crate) async fn local_account_storage(
         &self,

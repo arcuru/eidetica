@@ -283,10 +283,10 @@ async fn v0_server_rejects_malformed_and_required_unknown_messages() {
 }
 
 #[tokio::test]
-async fn v0_2_handshake_advertises_revision_and_rejects_old_peers() {
+async fn v0_3_handshake_advertises_revision_and_rejects_old_peers() {
     let (path, _shutdown, _server, _dir) = start_test_server().await;
     assert_eq!(PROTOCOL_VERSION, 0);
-    for (version, revision) in [(0, 2), (0, 1), (1, 2), (u32::MAX, 2)] {
+    for (version, revision) in [(0, 3), (0, 2), (0, 1), (1, 3), (u32::MAX, 3)] {
         let mut stream = UnixStream::connect(&path).await.unwrap();
         write_frame(
             &mut stream,
@@ -295,8 +295,8 @@ async fn v0_2_handshake_advertises_revision_and_rejects_old_peers() {
         .await
         .unwrap();
         let ack: serde_json::Value = read_frame(&mut stream).await.unwrap().unwrap();
-        assert_eq!(ack, json!({"protocol_version": 0, "protocol_revision": 2}));
-        if (version, revision) == (0, 2) {
+        assert_eq!(ack, json!({"protocol_version": 0, "protocol_revision": 3}));
+        if (version, revision) == (0, 3) {
             write_frame(&mut stream, &ServiceRequest::GetInstanceMetadata)
                 .await
                 .unwrap();

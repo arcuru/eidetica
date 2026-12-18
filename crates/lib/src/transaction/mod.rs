@@ -1996,7 +1996,8 @@ impl Transaction {
                 Err(Error::Transaction(error))
             }
             Err(Error::Account(error))
-                if matches!(*error, AccountError::LocalStateSyncPending { .. }) =>
+                if matches!(error.as_ref(), AccountError::LocalStateSyncPending { entry_id, .. }
+                    if entry_id == &id) =>
             {
                 Err(Error::Account(error))
             }
