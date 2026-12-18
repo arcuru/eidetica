@@ -152,12 +152,16 @@ graph LR
 
 `Instance::enable_sync` creates the Sync module and starts its background engine with no transports.
 The Sync module queues operations for that engine, which uses a `TransportManager` to route requests to the appropriate transport based on address type.
-Failed sends are retried from an in-memory queue with exponential backoff (2–64 seconds, 10 attempts).
+
+The engine runs at most 16 foreground request exchanges at a time. This applies to checked `Sync::send_entries`, foreground tree pulls (including ticket and snapshot sync), bootstrap and membership requests, and incremental send-back. A rejected exchange returns `SyncError::RequestOverloaded` before that request reaches the transport. This is local saturation, not a peer error or a closed engine. Route negotiation may already have happened. Retry the operation with backoff; the engine does not queue or replay the rejected request. A pull may already have stored entries before its reverse send is rejected, and dependency acquisition can retain the overload in `SyncError::PartialSync` alongside progress reports.
+
+Queued background sends have a separate retry path with exponential backoff (2–64 seconds, 10 attempts).
 Periodic rounds (300 seconds by default, or the smallest tracked `interval_seconds`) sync every `Active` peer's related trees.
 The connection health check is a placeholder.
 
 A process that connects to a service daemon (`Instance::connect`) runs no Sync module of its own;
 the daemon's instance owns transports, queues and rounds, and the client signs only the request proofs it is asked for.
+Daemon-backed `AccountSession` bootstrap calls also return `SyncError::RequestOverloaded` when the daemon rejects the foreground request for lack of capacity.
 See [Service](service.md).
 
 ### Multi-Transport Support

@@ -163,6 +163,7 @@ impl Sync {
     /// # Errors
     /// Returns [`SyncError::InvalidAddress`] if the ticket has no address hints.
     /// A handshake failure unrelated to connectivity prevents HTTP fallback.
+    /// If the local engine returns [`SyncError::RequestOverloaded`], retry with backoff.
     #[tracing::instrument(skip_all, fields(tree = %ticket.database_id()))]
     pub async fn bootstrap_with_ticket(
         &self,
