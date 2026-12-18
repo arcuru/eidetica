@@ -3,11 +3,14 @@
 use std::time::Duration;
 
 use eidetica::{
-    Database, Instance,
+    Database, Instance, NewAccount,
     crdt::Doc,
     lease::{LeaseAcquire, LeaseGuard, MAX_LEASE_NAME_BYTES},
+    store::DocStore,
 };
 use tokio::time::timeout;
+
+use crate::helpers::test_backend;
 
 async fn setup() -> (Instance, Database) {
     let instance = crate::helpers::test_local_instance().await;
@@ -22,6 +25,51 @@ pub(super) fn granted(result: LeaseAcquire) -> LeaseGuard {
         LeaseAcquire::Granted(guard) => guard,
         other => panic!("expected grant, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn test_lease_embedded_requires_database_root() {
+    let (instance, mut admin) =
+        Instance::create_backend(test_backend().await, NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let key = admin.get_default_key().unwrap();
+    let db = admin.create_database(Doc::new(), &key).await.unwrap();
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("data")
+        .await
+        .unwrap()
+        .set("key", "value")
+        .await
+        .unwrap();
+    let child = tx.commit().await.unwrap();
+    assert!(!db.get_entry(&child).await.unwrap().is_root());
+
+    let lease = db.local_lease("runtime");
+    assert_eq!(lease.status().await.unwrap().holder, None);
+    let mut watch = lease.watch().await.unwrap();
+    let guard = granted(lease.try_acquire().await.unwrap());
+    assert!(
+        timeout(Duration::from_secs(2), watch.changed())
+            .await
+            .unwrap()
+            .unwrap()
+            .holder
+            .is_some()
+    );
+    guard.release().await.unwrap();
+
+    let non_root = Database::open(&instance, &child).await.unwrap();
+    let lease = non_root.local_lease("runtime");
+    let accepted = [
+        lease.status().await.is_ok(),
+        lease.watch().await.is_ok(),
+        lease.try_acquire().await.is_ok(),
+    ];
+    assert_eq!(
+        accepted, [false; 3],
+        "non-root status/watch/acquire accepted"
+    );
 }
 
 #[tokio::test]

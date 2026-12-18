@@ -370,7 +370,13 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
 }
 
 async fn require_database(instance: &Instance, root: &ID) -> Result<()> {
-    if !instance.has_database(root).await {
+    // A nonempty snapshot alone can include a non-root entry queried by its own ID.
+    let is_root = instance
+        .backend()
+        .get(root)
+        .await
+        .is_ok_and(|entry| entry.is_root());
+    if !is_root || !instance.has_database(root).await {
         return Err(crate::instance::InstanceError::DatabaseNotFound {
             name: root.to_string(),
         }

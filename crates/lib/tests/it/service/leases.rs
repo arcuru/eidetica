@@ -490,7 +490,8 @@ async fn test_lease_permissions_unknown_roots_and_name_limit() {
         .set_auth_key(&reader_key, AuthKey::active(None, Permission::Read))
         .await
         .unwrap();
-    tx.commit().await.unwrap();
+    let child = tx.commit().await.unwrap();
+    assert!(!db.get_entry(&child).await.unwrap().is_root());
     let client = login_client(&path, "reader").await;
     let reader_db = Database::open(&client, db.root_id()).await.unwrap();
     reader_db.local_lease("runtime").status().await.unwrap();
@@ -540,37 +541,25 @@ async fn test_lease_permissions_unknown_roots_and_name_limit() {
         }
     }
     let mut admin = RawClient::login(&path, &server, "admin").await;
-    denied(
-        admin
-            .op(
-                &missing,
-                DatabaseOp::TryAcquireLease {
-                    name: "runtime".into(),
-                },
-            )
-            .await,
-    );
-    denied(
-        admin
-            .op(
-                &missing,
-                DatabaseOp::WatchLease {
-                    name: "runtime".into(),
-                    watch_id: Uuid::new_v4(),
-                },
-            )
-            .await,
-    );
-    denied(
-        admin
-            .op(
-                &missing,
-                DatabaseOp::LeaseStatus {
-                    name: "runtime".into(),
-                },
-            )
-            .await,
-    );
+    for root in [&missing, &child] {
+        for op in [
+            DatabaseOp::LeaseStatus {
+                name: "runtime".into(),
+            },
+            DatabaseOp::WatchLease {
+                name: "runtime".into(),
+                watch_id: Uuid::new_v4(),
+            },
+            DatabaseOp::TryAcquireLease {
+                name: "runtime".into(),
+            },
+        ] {
+            assert_eq!(
+                denied(admin.op(root, op).await),
+                ("auth".into(), "PermissionDenied".into())
+            );
+        }
+    }
     // A database-authorized identity not proven on this connection is refused.
     admin
         .send(
