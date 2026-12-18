@@ -1798,7 +1798,7 @@ async fn table_delivery_completes_signed_bounded_suffixes() -> crate::Result<()>
         .await
         .unwrap();
     assert_eq!(first.source.at, at);
-    assert_eq!(first.rows[0].key, "");
+    assert_eq!(first.rows.len(), 1);
     let super::TableDisposition::More(position) = first.disposition else {
         panic!("expected continuation at empty key");
     };
@@ -1806,12 +1806,80 @@ async fn table_delivery_completes_signed_bounded_suffixes() -> crate::Result<()>
         .read_table(&key, &at, "rows", None, budget, Some(&position))
         .await
         .unwrap();
+    assert_eq!(last.source.at, at);
+    assert_eq!(last.rows.len(), 1);
     assert!(matches!(
         last.disposition,
         super::TableDisposition::Exhausted
     ));
-    assert_eq!(last.rows[0].key, "a");
-    assert_eq!(last.rows[0].new_json.as_deref(), Some(b"\"x\"".as_slice()));
+    let cold_before = first.rows.into_iter().chain(last.rows);
+
+    let target = verified(db.root_id().clone(), after.clone());
+    let cold_after = sdk
+        .read_table(
+            &key,
+            &target,
+            "rows",
+            None,
+            super::TableBudget { rows: 2, bytes: 32 },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cold_after.source.at, target);
+    assert!(matches!(
+        cold_after.disposition,
+        super::TableDisposition::Exhausted
+    ));
+
+    let first = sdk
+        .read_table(
+            &key,
+            &target,
+            "rows",
+            Some(&at),
+            super::TableBudget { rows: 2, bytes: 14 },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.source.at, target);
+    assert_eq!(first.base.as_ref(), Some(&at));
+    assert_eq!(first.rows.len(), 1);
+    let super::TableDisposition::More(position) = first.disposition else {
+        panic!("expected Delta continuation at empty key");
+    };
+    drop(sdk);
+    let sdk = ReadClient::connect(&path).await.unwrap();
+    let last = sdk
+        .read_table(
+            &key,
+            &target,
+            "rows",
+            Some(&at),
+            super::TableBudget { rows: 1, bytes: 32 },
+            Some(&position),
+        )
+        .await
+        .unwrap();
+    assert_eq!(last.source.at, target);
+    assert_eq!(last.base.as_ref(), Some(&at));
+    assert_eq!(last.rows.len(), 1);
+    assert!(matches!(
+        last.disposition,
+        super::TableDisposition::Exhausted
+    ));
+    let delta = first.rows.into_iter().chain(last.rows);
+    assert_eq!(cold_after.rows.len(), 2);
+    for (((change, old), new), name) in delta.zip(cold_before).zip(cold_after.rows).zip(["", "a"]) {
+        assert_eq!(change.key, name);
+        assert_eq!(old.key, name);
+        assert_eq!(new.key, name);
+        assert_eq!(change.old_json, old.new_json);
+        assert_eq!(change.new_json, new.new_json);
+        assert_eq!(change.old_json.as_deref(), Some(b"\"x\"".as_slice()));
+        assert_eq!(change.new_json.as_deref(), Some(b"\"y\"".as_slice()));
+    }
     drop(sdk);
     let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
         .unwrap()
