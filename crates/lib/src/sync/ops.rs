@@ -1273,7 +1273,142 @@ impl Sync {
 #[cfg(test)]
 mod reverse_send_tests {
     use super::*;
-    use crate::{Instance, NewAccount, backend::database::InMemory};
+    use std::sync::{Arc, Mutex};
+
+    use crate::{
+        Instance, NewAccount,
+        auth::{AuthKey, crypto::create_challenge_response},
+        backend::database::InMemory,
+        sync::{
+            handler::SyncHandler,
+            protocol::{HandshakeResponse, PROTOCOL_VERSION, RequestContext},
+            transports::{SyncTransport, http::HttpTransport},
+        },
+    };
+
+    struct PublicPushPeer {
+        key: PrivateKey,
+        reply: Mutex<(u32, bool)>,
+        requests: Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SyncHandler for PublicPushPeer {
+        async fn handle_request(&self, request: &SyncRequest, _: &RequestContext) -> SyncResponse {
+            match request {
+                SyncRequest::Handshake(request) => {
+                    self.requests.lock().unwrap().push("handshake");
+                    let (protocol_version, valid_signature) = *self.reply.lock().unwrap();
+                    SyncResponse::Handshake(HandshakeResponse {
+                        device_id: self.key.public_key(),
+                        public_key: self.key.public_key(),
+                        display_name: None,
+                        protocol_version,
+                        challenge_response: if valid_signature {
+                            create_challenge_response(&request.challenge, &self.key)
+                        } else {
+                            Vec::new()
+                        },
+                        new_challenge: Vec::new(),
+                        available_trees: Vec::new(),
+                    })
+                }
+                SyncRequest::SendEntries(entries) => {
+                    self.requests.lock().unwrap().push("payload");
+                    SyncResponse::entries_ingested(entries.len())
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_public_send_requires_compatible_handshake() -> Result<()> {
+        let (instance, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let sync = Sync::new(instance.clone()).await?;
+        sync.register_transport("http", HttpTransport::builder())
+            .await?;
+        let db = Database::create(&instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let root = instance.require_local_engine()?.get(db.root_id()).await?;
+        let peer = Arc::new(PublicPushPeer {
+            key: PrivateKey::generate(),
+            reply: Mutex::new((PROTOCOL_VERSION - 1, true)),
+            requests: Mutex::default(),
+        });
+        let server = HttpTransport::builder().bind("127.0.0.1:0").build_sync()?;
+        server.start_server(peer.clone()).await?;
+        let address = Address::http(server.get_server_address()?);
+        let expected = peer.key.public_key();
+        let entries = vec![root];
+        let send = |recipient: Option<&PublicKey>| {
+            let recipient = recipient.cloned();
+            let (sync, address, db, entries) = (&sync, &address, &db, &entries);
+            async move {
+                match recipient {
+                    Some(key) => {
+                        sync.send_missing_entries_to_peer(
+                            address,
+                            &key,
+                            db.root_id(),
+                            entries.clone(),
+                        )
+                        .await
+                    }
+                    None => sync.send_entries(entries, address).await,
+                }
+            }
+        };
+        let take_requests = || std::mem::take(&mut *peer.requests.lock().unwrap());
+
+        assert!(
+            matches!(send(None).await, Err(Error::Sync(e)) if matches!(*e, SyncError::PermissionDenied(_)))
+        );
+        send(Some(&expected)).await?; // A denied reverse send is skipped.
+        assert!(
+            take_requests().is_empty(),
+            "check local access before dialing"
+        );
+
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?
+            .set_global_auth_key(AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+
+        for recipient in [None, Some(&expected)] {
+            *peer.reply.lock().unwrap() = (PROTOCOL_VERSION - 1, true);
+            let result = send(recipient).await;
+            let requests = take_requests();
+            assert!(
+                matches!(&result, Err(Error::Sync(e)) if matches!(**e,
+                SyncError::ProtocolMismatch { expected: PROTOCOL_VERSION, received }
+                if received == PROTOCOL_VERSION - 1)),
+                "{result:?}; requests: {requests:?}"
+            );
+            assert_eq!(requests, ["handshake"]);
+
+            *peer.reply.lock().unwrap() = (PROTOCOL_VERSION, false);
+            assert!(
+                matches!(send(recipient).await, Err(Error::Sync(e)) if matches!(*e, SyncError::HandshakeFailed(_)))
+            );
+            assert_eq!(take_requests(), ["handshake"]);
+
+            *peer.reply.lock().unwrap() = (PROTOCOL_VERSION, true);
+            send(recipient).await?;
+            assert_eq!(take_requests(), ["handshake", "payload"]);
+        }
+        assert!(
+            matches!(send(Some(&PublicKey::random())).await, Err(Error::Sync(e)) if matches!(*e, SyncError::HandshakeFailed(_)))
+        );
+        assert_eq!(take_requests(), ["handshake"]);
+        assert!(sync.list_peers().await?.is_empty());
+        server.stop_server().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn send_entries_receipt_checked_by_direct_and_reverse_sends() -> Result<()> {
