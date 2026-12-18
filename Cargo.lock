@@ -1307,6 +1307,8 @@ dependencies = [
  "getrandom 0.4.3",
  "handle_trait",
  "hex",
+ "hyper",
+ "hyper-util",
  "instability",
  "ipld-core",
  "iroh",

@@ -24,13 +24,14 @@ impl Sync {
     /// Permanently shut down this sync engine and wait for its task to exit.
     ///
     /// This stops sync servers and cancels in-flight background sync work.
-    /// It does not flush queued entries; flush separately if needed. All clones
+    /// It closes queue admission without flushing; flush separately if needed. All clones
     /// of this Sync share the engine and cannot restart it after shutdown. If no
     /// engine has been started, this does nothing.
     pub async fn shutdown(&self) -> Result<()> {
         let Some(background) = self.background_tx.get() else {
             return Ok(());
         };
+        self.queue.close();
         // Signal before waiting on the join lock, without using the command queue.
         background.shutdown.send_replace(());
         let mut task = background.join.lock().await;

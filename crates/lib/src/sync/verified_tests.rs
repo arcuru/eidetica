@@ -118,10 +118,13 @@ async fn verified_sync_owns_per_peer_checkpoints_independently_of_application_vi
     .await;
     sync.shutdown().await?;
     drop(cursors);
-    assert!(write.await.is_err(), "late write was accepted");
+    assert!(
+        matches!(write.await, Err(crate::Error::Sync(e)) if matches!(*e, SyncError::EngineClosed))
+    );
     assert_eq!(*sync.write_cursors.lock().await, before_shutdown);
     assert!(sync.queue.is_empty());
-    assert!(producer.queue_entry_for_sync(&PeerId::new(later_peer), &id, db.root_id()).is_err());
+    let late = producer.queue_entry_for_sync(&PeerId::new(later_peer), &id, db.root_id());
+    assert!(matches!(late, Err(crate::Error::Sync(e)) if matches!(*e, SyncError::EngineClosed)));
 
     let resumed = Sync::load(instance.clone(), sync.sync_tree_root_id()).await?;
     assert!(
@@ -138,6 +141,7 @@ async fn verified_sync_owns_per_peer_checkpoints_independently_of_application_vi
     assert_eq!(replay.len(), 2);
     for entries in replay.values() {
         assert!(entries.iter().any(|(id, _)| id == db.root_id()));
+        assert!(entries.iter().any(|(offered, _)| offered == &id));
         assert!(!entries.iter().any(|(id, _)| id == &failed.id()));
     }
     Ok(())
