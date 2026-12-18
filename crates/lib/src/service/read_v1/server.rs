@@ -21,7 +21,7 @@ use crate::{
     state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
 };
 
-use super::{ReadError, client::framing::CheckedBody, wire::*};
+use super::{ReadError, client::framing::CheckedBody, submit::SubmitService, wire::*};
 
 #[cfg(test)]
 mod tests;
@@ -39,6 +39,7 @@ const CAPTURE_EDGES: usize = 8192;
 pub struct ReadServer {
     socket: BoundSocket,
     service: ReadService,
+    pub(super) submissions: Option<SubmitService>,
 }
 
 impl ReadServer {
@@ -48,6 +49,7 @@ impl ReadServer {
         Ok(Self {
             socket: BoundSocket::bind(path.into()).await?,
             service: ReadService::new(instance, *uuid::Uuid::new_v4().as_bytes(), false),
+            submissions: None,
         })
     }
 
@@ -60,13 +62,17 @@ impl ReadServer {
     /// Enable transport of signed Entries. The daemon verifies the Entry's
     /// own authority independently of the transport signer and Capture policy.
     pub fn with_signed_submission(mut self) -> Self {
-        self.service.submissions = true;
+        self.submissions = Some(SubmitService::new(
+            self.service.instance.clone(),
+            self.service.producer,
+        ));
         self
     }
 
-    /// Serve until the shutdown watch changes or is dropped.
+    /// Serve until the shutdown watch changes or is dropped. After a graceful
+    /// transport shutdown, wait for any started Submit admissions and their hooks.
     pub async fn run(
-        self,
+        mut self,
         mut shutdown: watch::Receiver<()>,
     ) -> Result<(), tonic::transport::Error> {
         let incoming = async_stream::stream! {
@@ -74,6 +80,8 @@ impl ReadServer {
                 yield self.socket.listener.accept().await.map(|(socket, _)| socket);
             }
         };
+        let slots = self.submissions.as_ref().map(SubmitService::slots);
+        self.service.submissions = slots.is_some();
         Server::builder()
             .max_concurrent_streams(16)
             .max_connection_age(Duration::from_secs(300))
@@ -81,18 +89,16 @@ impl ReadServer {
             .layer(MapRequestLayer::new(|request: http::Request<Body>| {
                 request.map(checked_request_body)
             }))
-            .add_optional_service(self.service.submissions.then(|| {
-                super::submit::SubmitService::new(
-                    self.service.instance.clone(),
-                    self.service.producer,
-                )
-                .rpc()
-            }))
+            .add_optional_service(self.submissions.map(SubmitService::rpc))
             .add_service(self.service.rpc())
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown.changed().await;
             })
-            .await
+            .await?;
+        if let Some(slots) = slots {
+            SubmitService::drain(slots).await;
+        }
+        Ok(())
     }
 }
 

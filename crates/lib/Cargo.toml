@@ -97,6 +97,9 @@ criterion = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 ctor = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+h2 = "0.4"
+
 # The integration suite reaches for hooks that only exist under `testing`, so it
 # is declared explicitly rather than auto-discovered: without the feature cargo
 # skips the target instead of failing to compile it.

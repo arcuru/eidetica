@@ -72,6 +72,20 @@ impl SubmitService {
         }
     }
 
+    pub(super) fn slots(&self) -> Arc<Semaphore> {
+        self.active.clone()
+    }
+
+    pub(super) async fn drain(slots: Arc<Semaphore>) {
+        // Only called after the transport stops serving RPCs. Detached admission
+        // still owns its permit; do not close the pool until all permits return.
+        let _all = slots
+            .acquire_many(ACTIVE_SUBMITS as u32)
+            .await
+            .expect("only the shutdown drain closes submission slots");
+        slots.close();
+    }
+
     pub(super) fn rpc(self) -> writes_server::WritesServer<Self> {
         writes_server::WritesServer::new(self)
             .max_decoding_message_size(MESSAGE_BYTES)
