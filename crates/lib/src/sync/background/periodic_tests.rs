@@ -659,6 +659,156 @@ async fn flush(engine: &mut BackgroundSync) -> Result<()> {
         .into_result()
 }
 
+async fn queue_public_root(sender: &LocalPeer, peer: &PeerId, address: Address) -> Result<ID> {
+    let root = sender.shared_tree().await?.root_id().clone();
+    sender.sync.register_peer(peer.public_key(), None).await?;
+    sender
+        .sync
+        .add_peer_address(peer.public_key(), address)
+        .await?;
+    sender
+        .sync
+        .queue
+        .enqueue(peer, root.clone(), root.clone())
+        .unwrap();
+    Ok(root)
+}
+
+#[tokio::test]
+async fn flush_discards_a_complete_malformed_http_response_once() -> Result<()> {
+    flush_http_response(200, false).await
+}
+
+#[tokio::test]
+async fn flush_discards_an_http_refusal_once() -> Result<()> {
+    flush_http_response(403, false).await
+}
+
+#[tokio::test]
+async fn flush_discards_an_http_size_refusal_once() -> Result<()> {
+    flush_http_response(413, false).await
+}
+
+#[tokio::test]
+async fn flush_retries_temporary_http_responses() -> Result<()> {
+    for status in [408, 429, 503] {
+        flush_http_response(status, true).await?;
+    }
+    Ok(())
+}
+
+async fn flush_http_response(status: u16, retry: bool) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    use tokio::net::TcpListener;
+
+    let mut sender = LocalPeer::new().await?;
+    let recipient = LocalPeer::new().await?;
+    let peer = PeerId::new(recipient.instance.id());
+    let handler = Arc::new(SyncHandlerImpl::new(
+        recipient.instance.clone(),
+        recipient.sync.sync_tree_root_id().clone(),
+    ));
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let count = pushes.clone();
+    let router = Router::new().route(
+        "/api/v0",
+        post(move |Json(request): Json<SyncRequest>| {
+            let handler = handler.clone();
+            let count = count.clone();
+            async move {
+                match request {
+                    SyncRequest::Handshake(_) => Json(
+                        handler
+                            .handle_request(&request, &RequestContext::default())
+                            .await,
+                    )
+                    .into_response(),
+                    SyncRequest::SendEntries(entries) => {
+                        assert_eq!(entries.len(), 1);
+                        if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                            (StatusCode::from_u16(status).unwrap(), "{incomplete JSON")
+                                .into_response()
+                        } else {
+                            Json(SyncResponse::Ack).into_response()
+                        }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = Address::http(listener.local_addr().unwrap().to_string());
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = queue_public_root(&sender, &peer, address).await?;
+
+    let error = flush(&mut sender.engine).await.unwrap_err();
+    let counts = if retry {
+        "0 discarded entries, 1 entries scheduled for retry"
+    } else {
+        "1 discarded entries, 0 entries scheduled for retry"
+    };
+    assert!(error.to_string().contains(counts), "HTTP {status}: {error}");
+    assert_eq!(
+        sender.engine.retry_queue.contains(&peer, &root, &root),
+        retry
+    );
+    assert_eq!(pushes.load(Ordering::Relaxed), 1);
+    flush(&mut sender.engine).await?;
+    assert_eq!(pushes.load(Ordering::Relaxed), if retry { 2 } else { 1 });
+    assert!(sender.engine.retry_queue.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_discards_a_complete_malformed_iroh_response_once() -> Result<()> {
+    use crate::sync::transports::iroh::IrohTransport;
+
+    let mut sender = LocalPeer::new().await?;
+    let (endpoint, address) = IrohTransport::loopback_endpoint_for_test().await?;
+    sender.engine.transport_manager.add(
+        "iroh",
+        Arc::new(IrohTransport::builder().loopback_for_tests(0).build()?),
+    );
+    let peer = PeerId::new(PublicKey::random());
+    queue_public_root(&sender, &peer, address).await?;
+    let exchange = async {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let bytes = recv.read_to_end(4096).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&bytes),
+            Ok(SyncRequest::Handshake(_))
+        ));
+        send.write_all(b"{incomplete JSON").await.unwrap();
+        send.finish().unwrap();
+        // Keep the connection alive until the client observes the stream finish.
+        conn
+    };
+    let (result, _conn) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(flush(&mut sender.engine), exchange)
+    })
+    .await
+    .expect("fixture did not complete the handshake exchange");
+
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("1 discarded entries, 0 entries scheduled for retry"),
+        "{error}"
+    );
+    assert!(sender.engine.retry_queue.is_empty());
+    tokio::time::timeout(Duration::from_secs(1), flush(&mut sender.engine))
+        .await
+        .expect("second flush must not open another connection")?;
+    endpoint.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancelled_flush_keeps_discard_counts_until_received() -> Result<()> {
     let mut sender = LocalPeer::new().await?;

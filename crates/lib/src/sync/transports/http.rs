@@ -499,7 +499,11 @@ mod tests {
     use std::future::pending;
 
     use axum::response::Redirect;
-    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
 
     use super::*;
     use crate::sync::operation_tests::Trace;
@@ -751,6 +755,48 @@ mod tests {
         match timeout_error(&error, &address) {
             Some(SyncError::Timeout { phase, .. }) => assert_eq!(phase, TimeoutPhase::Request),
             other => panic!("expected a request-phase timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_http_body_preserves_network_errors_and_request_timeout() {
+        for stall in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = Address::http(listener.local_addr().unwrap().to_string());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{")
+                    .await
+                    .unwrap();
+                if stall {
+                    pending::<()>().await;
+                } else {
+                    socket.shutdown().await.unwrap();
+                }
+            });
+            let mut transport = loopback_transport();
+            transport.client = client_builder()
+                .read_timeout(Duration::from_millis(200))
+                .build()
+                .unwrap();
+            let result = timeout(
+                Duration::from_secs(5),
+                transport.send_request(&address, &SyncRequest::SendEntries(Vec::new())),
+            )
+            .await
+            .unwrap();
+            server.abort();
+            let Err(crate::Error::Sync(error)) = result else {
+                panic!("expected a sync error, got {result:?}");
+            };
+            if stall {
+                assert_eq!(error.timeout_phase(), Some(TimeoutPhase::Request));
+            } else {
+                assert!(matches!(*error, SyncError::Network(_)), "{error}");
+            }
         }
     }
 
