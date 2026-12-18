@@ -59,6 +59,11 @@ pub(crate) fn compute_outboard(data: &[u8]) -> Vec<u8> {
     PreOrderMemOutboard::create(data, BLOCK_SIZE).data
 }
 
+/// Length of a persisted pre-order outboard, excluding any wire framing.
+pub(crate) fn outboard_size(size: u64) -> u64 {
+    BaoTree::new(size, BLOCK_SIZE).outboard_size()
+}
+
 /// The chunk-group-aligned byte window of `data` that
 /// [`encode_range_with_outboard`] must be given to serve `range`.
 ///

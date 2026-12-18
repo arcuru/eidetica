@@ -2400,6 +2400,258 @@ async fn disk_blob_reads_enforce_size_bounds() {
 }
 
 #[tokio::test]
+async fn sql_inline_blob_reads_enforce_size_bounds() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    let cap = crate::backend::DEFAULT_MAX_BLOB_BYTES;
+    let mut bytes = vec![0; cap + 1];
+    bytes[cap - 1] = 7;
+    let cid = crate::ID::from_bytes(&bytes[..cap]);
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), None);
+    assert_eq!(backend.get_blob_range(&cid, 0..1).await.unwrap(), None);
+    backend.put_blob(&cid, bytes[..cap].to_vec()).await.unwrap();
+    assert_eq!(
+        backend.get_blob(&cid).await.unwrap().unwrap(),
+        &bytes[..cap]
+    );
+    let end = cap as u64;
+    for (range, expected) in [
+        (end - 1..u64::MAX, vec![7]),
+        (u64::MAX - 1..u64::MAX, vec![]),
+        (std::ops::Range { start: end, end: 0 }, vec![]),
+        (0..0, vec![]),
+    ] {
+        assert_eq!(
+            backend.get_blob_range(&cid, range).await.unwrap(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        backend
+            .get_blob_range(&cid, 0..u64::MAX)
+            .await
+            .unwrap()
+            .unwrap(),
+        &bytes[..cap]
+    );
+
+    let set_size = async |size: i64| {
+        sqlx::query("UPDATE blobs SET size = $1 WHERE cid = $2")
+            .bind(size)
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    let reads = async || {
+        [
+            backend.get_blob(&cid).await,
+            backend.get_blob_range(&cid, 0..1).await,
+            backend.get_blob_range(&cid, 0..0).await,
+            backend.get_blob_range(&cid, 0..u64::MAX).await,
+        ]
+    };
+    set_size(0).await;
+    for result in reads().await {
+        assert!(
+            matches!(result, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::BlobSizeMismatch { declared: 0, actual, .. } if actual == end))
+        );
+    }
+    set_size(-1).await;
+    for result in reads().await {
+        assert!(
+            matches!(result, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::StateInconsistency { .. }))
+        );
+    }
+    let assert_too_large = |result| {
+        assert!(
+            matches!(result, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::BlobTooLarge { size, max } if size == cap + 1 && max == cap))
+        );
+    };
+    set_size(end as i64 + 1).await;
+    for result in reads().await {
+        assert_too_large(result);
+    }
+    set_size(end as i64).await;
+    sqlx::query("UPDATE blobs SET data = $1 WHERE cid = $2")
+        .bind(bytes)
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for result in reads().await {
+        assert_too_large(result);
+    }
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_header_enforces_outboard_size() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    let bytes = vec![7; 16_385];
+    let cid = crate::ID::from_bytes(&bytes);
+    let outboard = crate::blob::bao::compute_outboard(&bytes);
+    assert_eq!(backend.get_blob_header(&cid).await.unwrap(), None);
+    backend.put_blob(&cid, bytes.clone()).await.unwrap();
+    assert_eq!(
+        backend.get_blob_header(&cid).await.unwrap(),
+        Some((bytes.len() as u64, outboard.clone()))
+    );
+    let cap = crate::backend::DEFAULT_MAX_BLOB_BYTES;
+    for actual in [outboard.len() + 1, outboard.len() - 1, cap / 256] {
+        sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+            .bind(vec![0u8; actual])
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            matches!(backend.get_blob_header(&cid).await, Err(crate::Error::Backend(e))
+            if matches!(*e, BackendError::BlobStreamInvalid { .. })),
+            "outboard length {actual}"
+        );
+    }
+    for size in [i64::MIN, cap as i64 + 1] {
+        sqlx::query("UPDATE blobs SET size = $1, outboard = $2 WHERE cid = $3")
+            .bind(size)
+            .bind(Vec::<u8>::new())
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(backend.get_blob_header(&cid).await.is_err());
+    }
+    let empty = crate::ID::from_bytes(&[]);
+    backend.put_blob(&empty, Vec::new()).await.unwrap();
+    assert_eq!(
+        backend.get_blob_header(&empty).await.unwrap(),
+        Some((0, Vec::new()))
+    );
+    assert_eq!(
+        backend.get_blob_range(&empty, 0..u64::MAX).await.unwrap(),
+        Some(Vec::new())
+    );
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sqlite_blob_reads_reject_non_blob_values() {
+    if std::env::var("TEST_BACKEND").as_deref() != Ok("sqlite") {
+        return;
+    }
+    let db = TestDatabase::new().await.expect("SQLite fixture");
+    let backend = db.open().await.expect("open SQLite backend");
+    assert!(backend.is_sqlite());
+    let bytes = b"a\0b".to_vec();
+    let size = bytes.len() as i64;
+    let cid = crate::ID::from_bytes(&bytes);
+    let outboard = crate::blob::bao::compute_outboard(&bytes);
+    assert!(outboard.is_empty());
+    backend.put_blob(&cid, bytes.clone()).await.unwrap();
+    assert_eq!(
+        backend.get_blob_range(&cid, 0..1).await.unwrap(),
+        Some(vec![b'a'])
+    );
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(bytes.clone()));
+    assert_eq!(
+        backend.get_blob_header(&cid).await.unwrap(),
+        Some((size as u64, outboard))
+    );
+
+    let row_shape = async || {
+        sqlx::query_as::<_, (i64, String, i64, i64, String, i64)>(
+            "SELECT size, typeof(data), length(data), length(CAST(data AS BLOB)), \
+             typeof(outboard), length(outboard) FROM blobs WHERE cid = $1",
+        )
+        .bind(cid.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        row_shape().await,
+        (size, "blob".into(), size, size, "blob".into(), 0)
+    );
+
+    // SQLite length(TEXT) ignores the bytes from the NUL onward, so a character
+    // count can match the declared size even though the value is not a BLOB.
+    let updated =
+        sqlx::query("UPDATE blobs SET size = 1, data = CAST(data AS TEXT) WHERE cid = $1")
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    assert_eq!(
+        row_shape().await,
+        (1, "text".into(), 1, size, "blob".into(), 0)
+    );
+    let range = backend.get_blob_range(&cid, 0..1).await;
+    let full = backend.get_blob(&cid).await;
+
+    let updated = sqlx::query("UPDATE blobs SET size = $1, data = $2 WHERE cid = $3")
+        .bind(size)
+        .bind(bytes)
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    let updated = sqlx::query("UPDATE blobs SET outboard = '' WHERE cid = $1")
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    assert_eq!(
+        row_shape().await,
+        (size, "blob".into(), size, size, "text".into(), 0)
+    );
+    let header = backend.get_blob_header(&cid).await;
+
+    db.close_backend(backend).await;
+    db.cleanup().await;
+
+    let outcomes = [
+        ("range", range.map(|value| value.is_some())),
+        ("full", full.map(|value| value.is_some())),
+        ("header", header.map(|value| value.is_some())),
+    ]
+    .map(|(read, result)| {
+        let variant = match result {
+            Err(crate::Error::Backend(err)) => match *err {
+                BackendError::BlobStreamInvalid { cid: rejected } if rejected == cid => {
+                    "BlobStreamInvalid (matching CID)"
+                }
+                BackendError::BlobStreamInvalid { .. } => "BlobStreamInvalid (wrong CID)",
+                BackendError::SqlxError { .. } => "SqlxError",
+                BackendError::BlobSizeMismatch { .. } => "BlobSizeMismatch",
+                BackendError::StateInconsistency { .. } => "StateInconsistency",
+                _ => "other BackendError",
+            },
+            Err(_) => "non-backend error",
+            Ok(true) => "Ok(Some)",
+            Ok(false) => "Ok(None)",
+        };
+        (read, variant)
+    });
+    assert_eq!(
+        outcomes,
+        ["range", "full", "header"].map(|read| (read, "BlobStreamInvalid (matching CID)"))
+    );
+}
+
+#[tokio::test]
 async fn blob_retry_repairs_existing_tier_after_reopen() {
     let Some(db) = TestDatabase::new().await else {
         return;

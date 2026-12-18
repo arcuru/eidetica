@@ -10,9 +10,9 @@ use uuid::Uuid;
 use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
-    BlobMeta, CacheScope, InstanceMetadata, InstanceSecrets, RecordMutations, RecordPage,
-    RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-    VerificationStatus, private_cache,
+    BlobMeta, CacheScope, DEFAULT_MAX_BLOB_BYTES, InstanceMetadata, InstanceSecrets,
+    RecordMutations, RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle,
+    StoreStateRequest, VerificationStatus, private_cache,
 };
 use crate::entry::{Entry, ID};
 
@@ -1366,35 +1366,52 @@ pub async fn put_blob(backend: &SqlxBackend, cid: &ID, data: Vec<u8>) -> Result<
 /// empty/past-the-end range yields empty bytes. Returns `Ok(None)` only if the
 /// blob is not held.
 ///
-/// Offsets are bound as `i32`, the native width of both dialects' substring
-/// arguments — the `DEFAULT_MAX_BLOB_BYTES` cap keeps every offset well inside
-/// 32 bits, so the saturating casts never actually clamp. Raising the cap past
-/// ~2 GiB would require widening this (and moving to a disk tier for the data
-/// anyway, since a >2 GiB SQL BLOB column is its own problem).
 pub async fn get_blob_range(
     backend: &SqlxBackend,
     cid: &ID,
     range: std::ops::Range<u64>,
 ) -> Result<Option<Vec<u8>>> {
-    let pool = backend.pool();
-    // 1-indexed start for both dialects; length is the half-open span. Bound as
-    // i32 so each dialect hits its native substring(_, int, int) signature.
-    let start = range.start.saturating_add(1).min(i32::MAX as u64) as i32;
-    let len = range.end.saturating_sub(range.start).min(i32::MAX as u64) as i32;
+    // Clamp both ends before converting to the native i32 substring arguments.
+    let cap = DEFAULT_MAX_BLOB_BYTES as u64;
+    let start = range.start.min(cap);
+    let end = range.end.clamp(start, cap);
 
-    // Check the backing length even when metadata selected an empty window.
-    // For inline data the length and substring come from the same row.
+    // Return lengths even for corrupt rows or empty windows, but let only a
+    // validated payload reach the driver. SQLite's -1 marks non-BLOB data
+    // (distinct from NULL); length(TEXT) is not a byte count.
     let sql = if backend.is_sqlite() {
-        "SELECT size, file_id, CAST(length(data) AS BIGINT), substr(data, $2, $3) FROM blobs WHERE cid = $1"
+        "WITH candidate AS (
+             SELECT size, file_id, data, CASE
+                 WHEN file_id IS NOT NULL OR data IS NULL THEN NULL
+                 WHEN typeof(data) = 'blob' THEN CAST(length(data) AS BIGINT)
+                 ELSE -1 END AS inline_size
+             FROM blobs WHERE cid = $1
+         )
+         SELECT size, file_id, inline_size,
+             CASE WHEN size BETWEEN 0 AND $2 AND inline_size = size THEN
+                 CASE WHEN $3 = 1 AND $4 >= size THEN data ELSE substr(data, $3, $4) END
+             END
+         FROM candidate"
     } else {
-        "SELECT size, file_id, CAST(octet_length(data) AS BIGINT), substring(data FROM $2 FOR $3) FROM blobs WHERE cid = $1"
+        "WITH candidate AS (
+             SELECT size, file_id, data,
+                 CASE WHEN file_id IS NULL THEN CAST(octet_length(data) AS BIGINT) END AS inline_size
+             FROM blobs WHERE cid = $1
+         )
+         SELECT size, file_id, inline_size,
+             CASE WHEN size BETWEEN 0 AND $2 AND inline_size = size THEN
+                 CASE WHEN $3 = 1 AND CAST($4 AS INT) >= size THEN data
+                      ELSE substring(data FROM $3 FOR $4) END
+             END
+         FROM candidate"
     };
 
     let row = sqlx::query_as::<_, (i64, Option<String>, Option<i64>, Option<Vec<u8>>)>(sql)
         .bind(cid.to_string())
-        .bind(start)
-        .bind(len)
-        .fetch_optional(pool)
+        .bind(cap as i64)
+        .bind((start + 1) as i32)
+        .bind((end - start) as i32)
+        .fetch_optional(backend.pool())
         .await
         .sql_context("Failed to read blob range")?;
 
@@ -1410,21 +1427,28 @@ pub async fn get_blob_range(
             .ok_or_else(|| blob_file_missing(cid));
     }
     let inline_size = inline_size.ok_or_else(|| blob_inline_missing(cid))?;
+    if inline_size == -1 {
+        return Err(BackendError::BlobStreamInvalid { cid: cid.clone() }.into());
+    }
     verify_blob_size(cid, size, blob_size(cid, inline_size)?)?;
-    // SQLite substr() of an empty BLOB returns NULL even though length() is 0.
-    if size == 0 {
+    if start >= size || start == end {
         return Ok(Some(Vec::new()));
     }
     bytes.map(Some).ok_or_else(|| blob_inline_missing(cid))
 }
 
 fn blob_size(cid: &ID, size: i64) -> Result<u64> {
-    u64::try_from(size).map_err(|_| {
-        BackendError::StateInconsistency {
-            reason: format!("negative size for blob {cid}"),
+    let size = u64::try_from(size).map_err(|_| BackendError::StateInconsistency {
+        reason: format!("negative size for blob {cid}"),
+    })?;
+    if size > DEFAULT_MAX_BLOB_BYTES as u64 {
+        return Err(BackendError::BlobTooLarge {
+            size: usize::try_from(size).unwrap_or(usize::MAX),
+            max: DEFAULT_MAX_BLOB_BYTES,
         }
-        .into()
-    })
+        .into());
+    }
+    Ok(size)
 }
 
 pub(super) fn verify_blob_size(cid: &ID, declared: u64, actual: u64) -> Result<()> {
@@ -1471,37 +1495,37 @@ fn blob_file_missing(cid: &ID) -> crate::Error {
 /// the input a verified range serve needs before reading the window.
 /// Returns `Ok(None)` if the blob is not held.
 pub async fn get_blob_header(backend: &SqlxBackend, cid: &ID) -> Result<Option<(u64, Vec<u8>)>> {
-    let pool = backend.pool();
-    let row: Option<(i64, Vec<u8>)> =
-        sqlx::query_as("SELECT size, outboard FROM blobs WHERE cid = $1")
-            .bind(cid.to_string())
-            .fetch_optional(pool)
-            .await
-            .sql_context("Failed to read blob header")?;
-    row.map(|(size, outboard)| Ok((blob_size(cid, size)?, outboard)))
-        .transpose()
+    // Cap the driver projection at the maximum Bao outboard length, then
+    // validate the exact geometry for the declared size in Rust.
+    let sql = if backend.is_sqlite() {
+        "SELECT size, CASE WHEN size BETWEEN 0 AND $2 AND typeof(outboard) = 'blob' THEN
+             CASE WHEN length(outboard) <= $3 THEN outboard END
+         END FROM blobs WHERE cid = $1"
+    } else {
+        "SELECT size, CASE WHEN size BETWEEN 0 AND $2 AND octet_length(outboard) <= $3
+             THEN outboard END FROM blobs WHERE cid = $1"
+    };
+    let cap = DEFAULT_MAX_BLOB_BYTES as i64;
+    let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(sql)
+        .bind(cid.to_string())
+        .bind(cap)
+        .bind(crate::blob::bao::outboard_size(cap as u64) as i32)
+        .fetch_optional(backend.pool())
+        .await
+        .sql_context("Failed to read blob header")?;
+    let Some((size, outboard)) = row else {
+        return Ok(None);
+    };
+    let size = blob_size(cid, size)?;
+    let outboard = outboard
+        .filter(|bytes| bytes.len() as u64 == crate::blob::bao::outboard_size(size))
+        .ok_or_else(|| BackendError::BlobStreamInvalid { cid: cid.clone() })?;
+    Ok(Some((size, outboard)))
 }
 
 /// Fetch a blob's bytes by content address, or `None` if not held locally.
 pub async fn get_blob(backend: &SqlxBackend, cid: &ID) -> Result<Option<Vec<u8>>> {
-    let row: Option<(i64, Option<String>, Option<Vec<u8>>)> =
-        sqlx::query_as("SELECT size, file_id, data FROM blobs WHERE cid = $1")
-            .bind(cid.to_string())
-            .fetch_optional(backend.pool())
-            .await
-            .sql_context("Failed to get blob")?;
-    let Some((size, file_id, data)) = row else {
-        return Ok(None);
-    };
-    if let Some(file_id) = parse_file_id(file_id)? {
-        let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
-        let size = blob_size(cid, size)?;
-        return super::blob_disk::read_range(dir, file_id, cid, size, 0..size)
-            .await?
-            .map(Some)
-            .ok_or_else(|| blob_file_missing(cid));
-    }
-    data.map(Some).ok_or_else(|| blob_inline_missing(cid))
+    get_blob_range(backend, cid, 0..u64::MAX).await
 }
 
 /// Cheap existence check for a blob, without materializing its bytes.
