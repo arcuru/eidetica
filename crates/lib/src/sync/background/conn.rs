@@ -12,11 +12,16 @@ use super::BackgroundSync;
 use crate::sync::{
     error::SyncError,
     handshake,
+    ops::validate_bootstrap_response_tree,
     peer_manager::PeerManager,
     peer_types::Address,
     protocol::{BootstrapResponse, IncrementalResponse, SyncRequest},
 };
-use crate::{Error, Result, auth::crypto::PublicKey, entry::Entry};
+use crate::{
+    Error, Result,
+    auth::crypto::PublicKey,
+    entry::{Entry, ID},
+};
 
 /// Everything a handshake needs, in a form that can leave the engine.
 ///
@@ -109,21 +114,11 @@ impl BackgroundSync {
     /// Handle bootstrap response by storing root and all entries
     pub(super) async fn handle_bootstrap_response(
         &self,
+        requested: &ID,
         response: BootstrapResponse,
     ) -> Result<crate::database::VerifyReport> {
+        validate_bootstrap_response_tree(requested, &response)?;
         trace!(tree_id = %response.tree_id, "Processing bootstrap response");
-
-        // Integrity check: the root entry's content must hash to the declared
-        // tree_id. Cross-algorithm bootstraps fail loudly here; supporting them
-        // requires multi-CID-per-entry storage (see issue #37).
-        let derived = response.root_entry.id();
-        if derived != response.tree_id {
-            return Err(SyncError::InvalidEntry(format!(
-                "root entry content hashes to {} but bootstrap response declares tree_id {}",
-                derived, response.tree_id
-            ))
-            .into());
-        }
 
         // Combine root entry with all other entries into a single batch
         let mut all_entries = Vec::with_capacity(1 + response.all_entries.len());
@@ -177,7 +172,7 @@ impl BackgroundSync {
         // derives locally. Substitution of individual entries would fail the
         // parent-existence check below (a forged entry's children wouldn't
         // connect to genuine parents). Root-level integrity is verified against
-        // the declared tree_id in the bootstrap handler.
+        // the requested tree ID in the bootstrap handler.
         //
         // Parents may be either already-stored or earlier in this same batch
         // (bootstrap ships chains of new entries together), so we accept both.
