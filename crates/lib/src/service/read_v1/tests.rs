@@ -1057,7 +1057,7 @@ async fn scripted_read_with(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
-    with_script_with_status(script, initial_ok, omit_trailers, |client| async move {
+    with_script_with_status(script, initial_ok, omit_trailers, |client: ReadClient| async move {
         let db = ID::parse(FIXTURE_DB).unwrap();
         if let Some(max_bytes) = state_max_bytes {
             let at = crate::state::ReadContext::at(
@@ -1147,7 +1147,7 @@ fn table_cuts() -> (crate::state::ReadContext, crate::state::ReadContext) {
 }
 
 async fn scripted_table(script: Script) -> Result<super::TablePage, ReadError> {
-    with_script(script, |client| async move {
+    with_script(script, |client: ReadClient| async move {
         let (base, target) = table_cuts();
         client
             .read_table(&key(), &target, "rows", Some(&base), TABLE_BUDGET, None)
@@ -1176,49 +1176,52 @@ async fn table_sdk_resumes_exact_delta_with_changed_budget() {
     let More(position) = first.disposition else {
         panic!("expected More at empty key")
     };
-    with_script(Script::Table(TableScript::Complete), |client| async move {
-        let signer = key();
-        let other = DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x54; 32]).unwrap());
-        for (signer, target, store, base) in [
-            (&signer, &target, "other", Some(&base)),
-            (&signer, &target, "rows", None),
-            (&signer, &base, "rows", Some(&base)),
-            (&signer, &target, "rows", Some(&target)),
-            (&other, &target, "rows", Some(&base)),
-        ] {
-            assert!(matches!(
-                client
-                    .read_table(signer, target, store, base, TABLE_BUDGET, Some(&position))
-                    .await,
-                Err(ReadError::InvalidData("Table position scope mismatch"))
-            ));
-        }
-        let budget = super::TableBudget { rows: 2, bytes: 10 };
-        let page = client
-            .read_table(
-                &signer,
-                &target,
-                "rows",
-                Some(&base),
-                budget,
-                Some(&position),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(page.disposition, Exhausted));
-        let [row] = page.rows.as_slice() else {
-            panic!("expected one deletion")
-        };
-        assert_eq!(row.key, "z");
-        assert_eq!(row.old_json.as_deref(), Some(b"null".as_slice()));
-        assert_eq!(row.new_json, None);
-        let empty = client
-            .read_table(&signer, &target, "rows", Some(&target), budget, None)
-            .await
-            .unwrap();
-        assert!(matches!(empty.disposition, Exhausted));
-        assert!(empty.rows.is_empty());
-    })
+    with_script(
+        Script::Table(TableScript::Complete),
+        |client: ReadClient| async move {
+            let signer = key();
+            let other = DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x54; 32]).unwrap());
+            for (signer, target, store, base) in [
+                (&signer, &target, "other", Some(&base)),
+                (&signer, &target, "rows", None),
+                (&signer, &base, "rows", Some(&base)),
+                (&signer, &target, "rows", Some(&target)),
+                (&other, &target, "rows", Some(&base)),
+            ] {
+                assert!(matches!(
+                    client
+                        .read_table(signer, target, store, base, TABLE_BUDGET, Some(&position))
+                        .await,
+                    Err(ReadError::InvalidData("Table position scope mismatch"))
+                ));
+            }
+            let budget = super::TableBudget { rows: 2, bytes: 10 };
+            let page = client
+                .read_table(
+                    &signer,
+                    &target,
+                    "rows",
+                    Some(&base),
+                    budget,
+                    Some(&position),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(page.disposition, Exhausted));
+            let [row] = page.rows.as_slice() else {
+                panic!("expected one deletion")
+            };
+            assert_eq!(row.key, "z");
+            assert_eq!(row.old_json.as_deref(), Some(b"null".as_slice()));
+            assert_eq!(row.new_json, None);
+            let empty = client
+                .read_table(&signer, &target, "rows", Some(&target), budget, None)
+                .await
+                .unwrap();
+            assert!(matches!(empty.disposition, Exhausted));
+            assert!(empty.rows.is_empty());
+        },
+    )
     .await;
 }
 
