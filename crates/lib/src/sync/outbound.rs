@@ -99,11 +99,21 @@ pub(super) async fn send_to_address(
     entries: Vec<Entry>,
     recipient: Option<&PublicKey>,
 ) -> Result<SyncResponse> {
-    let channel = match recipient {
-        Some(key) if requires_recipient_proof(instance, cache, &entries, Some(key)).await? => {
-            Some(connect_recipient(transport, address, instance.id(), key).await?)
-        }
-        _ => None,
+    let channel = if requires_recipient_proof(instance, cache, &entries, recipient).await? {
+        let key = recipient.ok_or_else(|| {
+            SyncError::PermissionDenied("protected entries require a named recipient".into())
+        })?;
+        Some(connect_recipient(transport, address, instance.id(), key).await?)
+    } else {
+        // Unlike a selected route, a direct address has not negotiated the
+        // application version. Check it without registering a local peer.
+        let request = handshake::request(instance.id(), Vec::new());
+        let challenge = request.challenge.clone();
+        let response = transport
+            .send_request(address, &SyncRequest::Handshake(request))
+            .await?;
+        handshake::verify_response(&challenge, response, recipient)?;
+        None
     };
     send_entries(
         instance,

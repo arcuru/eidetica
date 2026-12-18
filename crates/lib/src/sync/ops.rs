@@ -446,6 +446,8 @@ impl Sync {
 
     /// Send a batch of entries to a sync peer (async version).
     ///
+    /// Checks the peer's handshake and protocol version before sending entries.
+    ///
     /// # Arguments
     /// * `entries` - Locally held, Verified entries from publicly readable databases.
     ///   An address alone cannot authorize private data; use
