@@ -1,6 +1,6 @@
 //! CLI argument definitions for the Eidetica binary.
 
-use std::path::PathBuf;
+use std::{num::NonZeroUsize, path::PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -101,6 +101,18 @@ pub struct BackendConfig {
     pub cache_namespaces: usize,
 }
 
+/// Outbound HTTP peer sync configuration shared by daemon and serve.
+#[derive(clap::Args, Debug, Default)]
+pub struct HttpSyncArgs {
+    /// Maximum response body received by outbound HTTP peer sync, in bytes (default: 64 MiB).
+    ///
+    /// Set a larger positive value on the receiving process to retry a large
+    /// history pull. Larger responses use more memory per concurrent transfer.
+    /// This does not change inbound HTTP, Iroh, or local service limits.
+    #[arg(long, value_name = "BYTES")]
+    pub http_sync_max_response_bytes: Option<NonZeroUsize>,
+}
+
 /// Arguments for the serve command
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
@@ -111,6 +123,9 @@ pub struct ServeArgs {
     /// Bind address
     #[arg(long, default_value = "0.0.0.0", env = "EIDETICA_HOST")]
     pub host: String,
+
+    #[command(flatten)]
+    pub http_sync: HttpSyncArgs,
 
     #[command(flatten)]
     pub backend_config: BackendConfig,
@@ -170,6 +185,9 @@ pub struct DaemonArgs {
     /// Shares the dashboard listener when both bind addresses are equal.
     #[arg(long, env = "EIDETICA_HTTP_SYNC_BIND")]
     pub http_sync_bind: Option<std::net::SocketAddr>,
+
+    #[command(flatten)]
+    pub http_sync: HttpSyncArgs,
 
     /// Also host the web dashboard (disabled by default).
     #[arg(long, env = "EIDETICA_DASHBOARD", default_value_t = false)]

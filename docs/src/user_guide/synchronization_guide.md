@@ -406,6 +406,8 @@ Eidetica supports multiple transports simultaneously, allowing peers to be reach
 
 Simple request/response sync. Good for development, loopback and fixed-address deployments.
 
+If an HTTP pull or bootstrap fails because the response exceeds the default 64 MiB, restarting the receiving process with a higher limit and retrying over HTTP can recover the history. For example, add `--http-sync-max-response-bytes 134217728` to `eidetica daemon` or `eidetica serve` to allow 128 MiB per response. Keep your usual options and use the smallest limit that fits the history and available memory. Concurrent responses and decoded entries can consume more memory than this limit. Remove the option at the next restart if you no longer need it. It does not enable a listener or change inbound HTTP, Iroh, or local service limits.
+
 <!-- Code block ignored: binds a fixed port; the walkthrough above binds 127.0.0.1:0 and runs -->
 
 ```rust,ignore
