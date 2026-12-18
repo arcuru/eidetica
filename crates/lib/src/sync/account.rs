@@ -83,26 +83,6 @@ fn source_id(managed: bool, login: &str, account: &ID) -> String {
     }
 }
 
-async fn active_sources(
-    instance: &Instance,
-    managed: bool,
-    removed_login: Option<&str>,
-) -> Result<HashMap<String, (String, ID)>> {
-    Ok(login_records(instance)
-        .await?
-        .into_iter()
-        .filter(|(login, info)| {
-            info.status == AccountStatus::Active && removed_login != Some(login.as_str())
-        })
-        .map(|(login, info)| {
-            (
-                source_id(managed, &login, &info.account_id),
-                (login, info.account_id),
-            )
-        })
-        .collect())
-}
-
 impl AccountSyncManager<'_> {
     /// On managed storage links only identify candidate contributors. Recheck
     /// each linked Account's preference with current device Read; never let a
@@ -113,14 +93,25 @@ impl AccountSyncManager<'_> {
         target: &ID,
     ) -> Result<Option<SyncSettings>> {
         let stored = self.get_combined_settings(target).await?;
-        if !stored.as_ref().is_some_and(|s| s.sync_enabled)
-            || instance
-                .require_local_engine()?
-                .local_account_state_format()
-                .await?
-                == LocalAccountStateFormat::Native
+        if instance
+            .require_local_engine()?
+            .local_account_state_format()
+            .await?
+            == LocalAccountStateFormat::Native
         {
             return Ok(stored);
+        }
+        // A missing row cannot prove the absence of a direct opt-out when
+        // reconciliation could not verify one of the Accounts' policy keys.
+        let Some(policy) = stored else {
+            return if self.incomplete_policy_presence().await? {
+                Err(SyncError::AccountPolicyPresenceUnavailable.into())
+            } else {
+                Ok(None)
+            };
+        };
+        if !policy.sync_enabled {
+            return Ok(Some(policy));
         }
         let mut settings = Vec::new();
         for source in self.get_linked_accounts(target).await? {
@@ -227,7 +218,7 @@ impl Sync {
     async fn project_account_settings(&self, request: Reconcile<'_>) -> Result<()> {
         // Native CAS protects each login's inputs, not the shared scalar
         // linked-account lists derived from them. Serialize every entry point.
-        let _guard = self.reconciliation.lock().await;
+        let mut removed_aliases = self.reconciliation.lock().await;
         let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
         let managed = instance
             .require_local_engine()?
@@ -240,7 +231,40 @@ impl Sync {
             Reconcile::Remove(login) => Some(login),
             _ => None,
         };
-        let active = active_sources(&instance, managed, removed_login).await?;
+        let records = login_records(&instance).await?;
+        if managed {
+            removed_aliases.retain(|login| records.iter().any(|(id, _)| id == login));
+            if let Some(login) = removed_login
+                && records.iter().any(|(id, _)| id == login)
+            {
+                removed_aliases.insert(login.to_owned());
+            }
+            if let Reconcile::Changed(login, account) = request
+                && records.iter().any(|(id, info)| {
+                    id == login
+                        && &info.account_id == account
+                        && info.status == AccountStatus::Active
+                })
+            {
+                removed_aliases.remove(login);
+            }
+        }
+        let active: HashMap<_, _> = records
+            .into_iter()
+            .filter(|(login, info)| {
+                if managed {
+                    info.status == AccountStatus::Active && !removed_aliases.contains(login)
+                } else {
+                    removed_login != Some(login.as_str())
+                }
+            })
+            .map(|(login, info)| {
+                (
+                    source_id(managed, &login, &info.account_id),
+                    (login, info.account_id),
+                )
+            })
+            .collect();
         let all = managed || matches!(request, Reconcile::All);
         let only = match request {
             Reconcile::All => None,
@@ -255,6 +279,7 @@ impl Sync {
         let mut tokens = BTreeMap::new();
         let mut unchanged_native = HashSet::new();
         let mut presence = HashMap::<String, HashSet<ID>>::new();
+        let mut unknown_presence = false;
         let mut additions = BTreeMap::<ID, Vec<String>>::new();
         for (source, (login, account)) in active.iter().filter(|(source, _)| selected(source)) {
             let rows = read_tracked(&instance, login, account, managed).await?;
@@ -292,7 +317,8 @@ impl Sync {
                             presence.insert(source.clone(), targets.into_iter().collect());
                         }
                         Err(error) => {
-                            tracing::warn!(%account, %error, "local sync policy presence unavailable")
+                            unknown_presence = true;
+                            tracing::warn!(%account, %error, "local sync policy presence unavailable");
                         }
                     }
                 }
@@ -301,7 +327,13 @@ impl Sync {
             observations.insert(source.clone(), rows);
         }
 
-        let mut changed = false;
+        let mut changed =
+            managed && manager.incomplete_policy_presence().await? != unknown_presence;
+        if changed {
+            manager
+                .set_incomplete_policy_presence(unknown_presence)
+                .await?;
+        }
         let mut incomplete = HashSet::new();
         let mut targets: BTreeMap<_, _> = manager.linked_databases().await?.into_iter().collect();
         for target in additions.keys() {
@@ -389,13 +421,19 @@ impl Sync {
         if changed {
             tx.commit().await?;
         }
+        if unknown_presence {
+            return Err(SyncError::AccountPolicyPresenceUnavailable.into());
+        }
         Ok(())
     }
 
     /// Remove a user from the sync system.
     ///
-    /// Removes all tracking for this user and updates affected databases'
-    /// combined settings. This should be called when a user is deleted.
+    /// Removes this login's contribution to combined sync settings. Other
+    /// active aliases of the same managed Account still contribute. For a
+    /// still-listed managed login, removal lasts for this Sync instance until
+    /// explicitly synced again with [`Self::sync_account`]. Delete or disable
+    /// the login in the directory to keep it inactive across restart.
     ///
     /// # Arguments
     /// * `login_id` - The user's unique identifier
@@ -717,6 +755,18 @@ mod tests {
         );
         assert!(matches!(write, Err(crate::Error::Account(error))
             if matches!(*error, crate::account::AccountError::LocalStateSyncPending { .. })));
+        // Restoring reads alone does not certify the last projection. The
+        // verified retry must publish the direct policy before fallback resumes.
+        assert!(matches!(inherited().await, Err(crate::Error::Sync(error))
+            if matches!(*error, SyncError::AccountPolicyPresenceUnavailable)));
+        let tx = sync.sync_tree.new_transaction().await?;
+        assert_eq!(
+            AccountSyncManager::new(&tx)
+                .effective_settings(&instance, parent.root_id())
+                .await?,
+            Some(SyncSettings::on_commit()),
+            "a known enabled contributor remains usable"
+        );
         sync.reconcile_account_settings().await?;
         assert_eq!(
             inherited().await?,
@@ -744,6 +794,7 @@ mod tests {
             "recovered direct policy must replace inheritance"
         );
         child_owner.untrack_database(child.root_id()).await?;
+        assert_eq!(inherited().await?, Some(SyncSettings::on_commit()));
         let tx = sync.sync_tree.new_transaction().await?;
         assert!(
             AccountSyncManager::new(&tx)
