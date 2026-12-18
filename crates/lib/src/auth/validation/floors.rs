@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Entry, Error, Result, Snapshot,
+    Database, Entry, Error, Result, Snapshot,
     auth::{
         errors::AuthError,
         settings::AuthSettings,
@@ -27,6 +27,33 @@ struct State {
     // through deeper paths survive even when the same root is also direct.
     direct: HashMap<ID, Snapshot>,
     nested: HashMap<ID, Snapshot>,
+}
+
+impl State {
+    fn observations(&self, root: &ID, removed: Option<&Snapshot>) -> Snapshot {
+        Snapshot::from(
+            self.direct
+                .get(root)
+                .into_iter()
+                .chain(removed)
+                .chain(self.nested.get(root))
+                .flat_map(|snapshot| snapshot.iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn apply_settings(&mut self, active: HashMap<ID, DelegatedTreeRef>, records_pointers: bool) {
+        // Effective absence resets only direct observations of a root.
+        self.direct.retain(|root, _| active.contains_key(root));
+        if records_pointers {
+            for (root, reference) in active {
+                let mut tips = self.direct.remove(&root).unwrap_or_default().into_tips();
+                tips.extend(reference.tree.tips);
+                self.direct.insert(root, Snapshot::from(tips));
+            }
+        }
+    }
 }
 
 pub(crate) struct DerivedFloors {
@@ -139,8 +166,73 @@ impl DerivedFloors {
         for tip in cut {
             tips.push(floors.parent_state(tip).await?);
         }
-        floors.state = floors.join(tips.iter());
+        floors.state = Self::join(tips.iter());
         Ok(floors)
+    }
+
+    /// Floor for an ordinary data write through a direct declaration read at `cut`.
+    /// Include both the effective pointer and observations on every parent.
+    pub(crate) async fn at_verified_frontier(
+        db: &Database,
+        cut: &Snapshot,
+        declaration: &DelegatedTreeRef,
+    ) -> Result<Snapshot> {
+        let root = &declaration.tree.root;
+        let inherited = if let Some(engine) = db.ops().local_engine() {
+            Self::at_verified_cut(engine, db.root_id(), cut)
+                .await?
+                .floor_for(root)
+        } else {
+            let state = Self::remote_state(db, cut).await?;
+            state.observations(root, None)
+        };
+        let mut tips = inherited.into_tips();
+        tips.extend_from_slice(&declaration.tree.tips);
+        Ok(Snapshot::from(tips))
+    }
+
+    // Connected clients cannot access the daemon's floor cache. Replay only
+    // ancestors of its Verified cut, using the handle's Read-gated operations.
+    // Keep this walk out of the validator and its local async call graph.
+    async fn remote_state(db: &Database, cut: &Snapshot) -> Result<State> {
+        let (order, entries) = db.added_history(&Snapshot::EMPTY, cut).await?;
+        let mut states = HashMap::new();
+        let join = |states: &HashMap<ID, State>, ids: &[ID]| -> Result<State> {
+            let parents = ids
+                .iter()
+                .map(|id| states.get(id))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| AuthError::DelegatedTreeUnsynced {
+                    tree_id: db.root_id().clone(),
+                    missing: ids
+                        .iter()
+                        .filter(|id| !states.contains_key(*id))
+                        .cloned()
+                        .collect(),
+                })?;
+            Ok(Self::join(parents.into_iter()))
+        };
+        for id in order {
+            let entry = &entries[&id];
+            if !entry.in_tree(db.root_id()) {
+                return Err(BackendError::EntryNotInTree {
+                    entry_id: id,
+                    tree_id: db.root_id().clone(),
+                }
+                .into());
+            }
+            let parents = entry.parents()?;
+            let mut state = join(&states, &parents)?;
+            let records_pointers = entry.in_subtree(SETTINGS) || parents.is_empty();
+            // A single-parent data entry inherits its parent's active declarations.
+            if records_pointers || parents.len() != 1 {
+                let settings = db.auth_settings_at(&Snapshot::from([id.clone()])).await?;
+                state.apply_settings(Self::active(&settings)?, records_pointers);
+            }
+            Self::apply_claims(entry, &mut state);
+            states.insert(id, state);
+        }
+        join(&states, cut.tips())
     }
 
     fn request(&self, id: &ID) -> StoreStateRequest {
@@ -437,35 +529,22 @@ impl DerivedFloors {
     ) -> Result<State> {
         let settings = self.settings_at(entry).await?;
         let active = Self::active(&settings)?;
-        // Only the direct component is reset by effective absence. A nested
-        // observation of that same root is independent of the direct grant.
-        state.direct.retain(|root, _| active.contains_key(root));
-        if entry.in_subtree(SETTINGS) || entry.parents()?.is_empty() {
+        let records_pointers = entry.in_subtree(SETTINGS) || entry.parents()?.is_empty();
+        if check_pointer && records_pointers {
             for (root, reference) in &active {
                 let pointer = Snapshot::from(reference.tree.tips.clone());
-                if check_pointer {
-                    if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
-                        return Err(AuthError::DelegationTipsTooMany {
-                            tree_id: root.clone(),
-                            len: pointer.len(),
-                            max: super::delegation::MAX_DELEGATION_TIPS,
-                        }
-                        .into());
+                if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
+                    return Err(AuthError::DelegationTipsTooMany {
+                        tree_id: root.clone(),
+                        len: pointer.len(),
+                        max: super::delegation::MAX_DELEGATION_TIPS,
                     }
-                    Self::proof_on(self.backend.as_ref(), root, &pointer).await?;
+                    .into());
                 }
-                let old = state.direct.remove(root).unwrap_or_default();
-                state.direct.insert(
-                    root.clone(),
-                    Snapshot::from(
-                        old.iter()
-                            .chain(pointer.iter())
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                    ),
-                );
+                Self::proof_on(self.backend.as_ref(), root, &pointer).await?;
             }
         }
+        state.apply_settings(active, records_pointers);
         // Cold Verified parents already passed their signature gate. For the
         // entry being validated, keep inherited tips until its claim is checked.
         if !check_pointer {
@@ -512,7 +591,7 @@ impl DerivedFloors {
                 }
                 continue;
             }
-            let state = self.join(
+            let state = Self::join(
                 parents
                     .iter()
                     .map(|p| built.get(p).expect("verified parent was built")),
@@ -526,7 +605,7 @@ impl DerivedFloors {
             .ok_or_else(|| self.unsynced(vec![id.clone()]))
     }
 
-    fn join<'b>(&self, parents: impl Iterator<Item = &'b State>) -> State {
+    fn join<'b>(parents: impl Iterator<Item = &'b State>) -> State {
         let mut state = State::default();
         for parent in parents {
             for (ours, theirs) in [
@@ -552,7 +631,7 @@ impl DerivedFloors {
         for parent in entry.parents()? {
             parents.push(self.parent_state(&parent).await?);
         }
-        let inherited = self.join(parents.iter());
+        let inherited = Self::join(parents.iter());
         let inherited_direct = inherited.direct.clone();
         self.state = self.transition(entry, inherited, true).await?;
         self.removed_direct = inherited_direct
@@ -563,17 +642,7 @@ impl DerivedFloors {
     }
 
     pub(crate) fn floor_for(&self, root: &ID) -> Snapshot {
-        Snapshot::from(
-            self.state
-                .direct
-                .get(root)
-                .into_iter()
-                .chain(self.removed_direct.get(root))
-                .chain(self.state.nested.get(root))
-                .flat_map(|snapshot| snapshot.iter())
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
+        self.state.observations(root, self.removed_direct.get(root))
     }
 
     /// Called only after the entry passed signature and permission checks.
