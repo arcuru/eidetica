@@ -1276,6 +1276,70 @@ impl Sync {
 }
 
 #[cfg(test)]
+mod response_tree_tests {
+    use super::*;
+    use protocol::{BootstrapResponse, IncrementalResponse};
+
+    #[test]
+    fn bootstrap_response_requires_requested_root() -> Result<()> {
+        // Unsigned metadata-only fixtures exercise tree binding, not ingestion.
+        let root_entry = Entry::root_builder().set_metadata("selected").build()?;
+        let other_root = Entry::root_builder().set_metadata("other").build()?;
+        let requested = root_entry.id();
+        let mut response = BootstrapResponse {
+            tree_id: requested.clone(),
+            root_entry,
+            all_entries: Vec::new(),
+            key_approved: false,
+            granted_permission: None,
+        };
+        validate_bootstrap_response_tree(&requested, &response)?;
+
+        response.root_entry = other_root;
+        assert!(matches!(
+            validate_bootstrap_response_tree(&requested, &response),
+            Err(Error::Sync(e)) if matches!(*e, SyncError::InvalidEntry(_))
+        ));
+
+        // Internal agreement between the envelope and root is not sufficient.
+        response.tree_id = response.root_entry.id();
+        assert!(matches!(
+            validate_bootstrap_response_tree(&requested, &response),
+            Err(Error::Sync(e)) if matches!(*e, SyncError::InvalidEntry(_))
+        ));
+
+        let child = Entry::builder(requested.clone())
+            .add_parent(requested)
+            .build()?;
+        response.tree_id = child.id();
+        response.root_entry = child;
+        assert!(matches!(
+            validate_bootstrap_response_tree(&response.tree_id, &response),
+            Err(Error::Sync(e)) if matches!(*e, SyncError::InvalidEntry(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_response_requires_requested_tree() -> Result<()> {
+        let requested = ID::from_bytes("selected");
+        let mut response = IncrementalResponse {
+            tree_id: requested.clone(),
+            their_tips: Vec::new(),
+            missing_entries: Vec::new(),
+        };
+        validate_incremental_response_tree(&requested, &response)?;
+
+        response.tree_id = ID::from_bytes("other");
+        assert!(matches!(
+            validate_incremental_response_tree(&requested, &response),
+            Err(Error::Sync(e)) if matches!(*e, SyncError::InvalidEntry(_))
+        ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod reverse_send_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
