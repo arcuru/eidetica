@@ -17,6 +17,7 @@ use super::{
     error::SyncError,
     handler::SyncHandlerImpl,
     operation::SyncOperation,
+    ops::validate_incremental_response_tree,
     outbound,
     peer_manager::PeerManager,
     peer_state::PeerStates,
@@ -1130,9 +1131,10 @@ impl BackgroundSync {
             let report = match response {
                 SyncResponse::Bootstrap(bootstrap_response) => {
                     info!(peer = %peer_id, tree = %tree_id, entry_count = bootstrap_response.all_entries.len() + 1, "Received bootstrap response");
-                    self.handle_bootstrap_response(bootstrap_response).await?
+                    self.handle_bootstrap_response(tree_id, bootstrap_response).await?
                 }
                 SyncResponse::Incremental(incremental_response) => {
+                    validate_incremental_response_tree(tree_id, &incremental_response)?;
                     debug!(peer = %peer_id, tree = %tree_id,
                            their_tips = incremental_response.their_tips.len(),
                            missing_count = incremental_response.missing_entries.len(),

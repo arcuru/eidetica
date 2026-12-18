@@ -25,6 +25,34 @@ use crate::{
 
 use super::utils::collect_ancestors_to_send;
 
+pub(super) fn validate_bootstrap_response_tree(
+    requested: &ID,
+    response: &protocol::BootstrapResponse,
+) -> Result<()> {
+    // Check the locally derived CID as well as the envelope. Cross-algorithm
+    // bootstrap is unsupported without multi-CID-per-entry storage.
+    if &response.tree_id != requested
+        || !response.root_entry.is_root()
+        || &response.root_entry.id() != requested
+    {
+        return Err(SyncError::InvalidEntry(
+            "bootstrap response does not contain the requested root".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_incremental_response_tree(
+    requested: &ID,
+    response: &protocol::IncrementalResponse,
+) -> Result<()> {
+    if &response.tree_id != requested {
+        return Err(SyncError::InvalidEntry("incremental response for another tree".into()).into());
+    }
+    Ok(())
+}
+
 impl Sync {
     // === Core Sync Methods ===
 
@@ -226,26 +254,20 @@ impl Sync {
 
         let report = match response {
             SyncResponse::Bootstrap(bootstrap_response) => {
-                self.handle_bootstrap_response(bootstrap_response).await?
-            }
-            SyncResponse::Incremental(ref response) if &response.tree_id != tree_id => {
-                return Err(SyncError::InvalidEntry(
-                    "incremental response for another tree".into(),
-                )
-                .into());
-            }
-            SyncResponse::Incremental(incremental_response) if bounds.is_some() => {
-                // A bounded pull cannot push unrelated/newer local tips back
-                // through the full-replica bidirectional path.
-                self.store_received_entries(
-                    &incremental_response.tree_id,
-                    incremental_response.missing_entries,
-                )
-                .await?
+                self.handle_bootstrap_response(tree_id, bootstrap_response)
+                    .await?
             }
             SyncResponse::Incremental(incremental_response) => {
-                self.handle_incremental_response(incremental_response, address, peer_pubkey)
-                    .await?
+                validate_incremental_response_tree(tree_id, &incremental_response)?;
+                if bounds.is_some() {
+                    // A bounded pull cannot push unrelated/newer local tips back
+                    // through the full-replica bidirectional path.
+                    self.store_received_entries(tree_id, incremental_response.missing_entries)
+                        .await?
+                } else {
+                    self.handle_incremental_response(incremental_response, address, peer_pubkey)
+                        .await?
+                }
             }
             SyncResponse::Error(msg) => {
                 return Err(SyncError::SyncProtocolError(format!("Sync error: {msg}")).into());
@@ -270,24 +292,11 @@ impl Sync {
     /// Handle bootstrap response by storing root and all entries
     pub(super) async fn handle_bootstrap_response(
         &self,
+        requested: &ID,
         response: protocol::BootstrapResponse,
     ) -> Result<crate::database::VerifyReport> {
+        validate_bootstrap_response_tree(requested, &response)?;
         tracing::info!(tree_id = %response.tree_id, "Processing bootstrap response");
-
-        // Integrity check: the root entry's content must hash to the declared
-        // tree_id. Rejects peers serving substituted content. A mismatch here
-        // also covers the cross-algorithm bootstrap case (e.g. a SHA-256 tree
-        // advertised to a BLAKE3-default node) — those are unsupported until
-        // the backend gains multi-CID-per-entry storage, so failing loudly is
-        // better than silently re-keying the DAG under the wrong algorithm.
-        let derived = response.root_entry.id();
-        if derived != response.tree_id {
-            return Err(SyncError::InvalidEntry(format!(
-                "root entry content hashes to {} but bootstrap response declares tree_id {}",
-                derived, response.tree_id
-            ))
-            .into());
-        }
 
         // Combine root entry with all other entries into a single batch
         let mut all_entries = Vec::with_capacity(1 + response.all_entries.len());
@@ -979,16 +988,7 @@ impl Sync {
             SyncResponse::Bootstrap(bootstrap_response) => {
                 info!(peer = %peer_pubkey, tree = %tree_id, entry_count = bootstrap_response.all_entries.len() + 1, "Received bootstrap response");
 
-                // Neither the envelope nor the root may substitute another tree.
-                if bootstrap_response.tree_id != tree_id
-                    || !bootstrap_response.root_entry.is_root()
-                    || bootstrap_response.root_entry.id() != tree_id
-                {
-                    return Err(SyncError::InvalidEntry(
-                        "bootstrap response does not contain the requested root".to_string(),
-                    )
-                    .into());
-                }
+                validate_bootstrap_response_tree(&tree_id, &bootstrap_response)?;
                 let mut all_entries = Vec::with_capacity(1 + bootstrap_response.all_entries.len());
                 all_entries.push(bootstrap_response.root_entry);
                 all_entries.extend(bootstrap_response.all_entries);
@@ -1013,8 +1013,6 @@ impl Sync {
                     .into());
                 }
                 info!(peer = %peer_pubkey, tree = %tree_id, missing_count = incremental_response.missing_entries.len(), "Received incremental sync response");
-                // The response handler stores into, and sends back from, the
-                // tree the response names; it must be the one requested.
                 if incremental_response.tree_id != tree_id {
                     return Err(SyncError::SyncProtocolError(format!(
                         "incremental response for tree {} does not match requested tree {tree_id}",
