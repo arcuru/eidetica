@@ -433,6 +433,8 @@ pub enum ServiceRequest {
     /// storage, its Account's bound local state database. A `candidate`
     /// requests absent->ready publication of that stored genesis; the daemon
     /// derives the Account from the proved login, never from the request.
+    /// Lookup requires live Account Read; publication also requires live
+    /// Account Admin for that proved login, independently of the genesis signer.
     LocalAccountDatabase { candidate: Option<ID> },
     /// Refresh daemon-owned sync policy from the proved login's durable managed state.
     ReconcileLocalAccountSync { login_id: String },

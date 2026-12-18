@@ -376,7 +376,7 @@ The handle constructors that need per-DB identities register on the caller's beh
 
 - `Database::create(instance, signing_key, settings)` registers `signing_key` before constructing the returned `RemoteBackend`-backed handle.
 - `Database::open_remote(.., identity)` is paired by `Instance::open_system_db_for_session(root, signing_key)`, which registers `signing_key` before opening.
-- `AccountSession::open_database_with_key(root, key_id)` registers the user-held signing key for `key_id` before routing through `Database::open_remote` on a connected instance.
+- Both `AccountSession::open_database` and `open_database_with_key` bind the mapped identity to the selected signer before registering it and opening the target. Name-only hints are narrowed to that key; conflicting public-key hints are rejected.
 
 ## Access Control: the three gates
 
@@ -387,6 +387,8 @@ Authenticated requests pass three gates before dispatch:
 3. **Gate 3 — cross-tree admin**: `SetInstanceMetadata` rewrites daemon-global pointers, so its gate ignores the request's `root_id` and is applied against `_databases.auth_settings` requiring `Admin`. The dispatcher special-cases this variant; it fails closed if `_databases` is unreadable (D8).
 
 Authorization for entry-id-keyed writes is being hardened separately (tracked as D1); see V1 Limitations.
+
+On managed storage, `LocalAccountDatabase` resolves the Account from the active proved login. Locator lookup requires live Account Read. Publication requires live Account Admin for that login in addition to validating the candidate's Account-scoped genesis and its signer's authority.
 
 ### Verification-gated submit
 

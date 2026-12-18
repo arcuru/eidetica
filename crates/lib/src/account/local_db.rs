@@ -16,9 +16,11 @@ use crate::{
     Database, Entry, ID, Instance, Result, Snapshot,
     auth::{
         AuthSettings,
+        crypto::PublicKey,
         types::{
             DelegatedTreeRef, DelegationStep, Permission, PermissionBounds, SigKey, TreeReference,
         },
+        validation::permissions::resolve_identity_permission,
     },
     backend::{BackendError, BackendImpl, LocalAccountStateFormat},
     constants::{INDEX, LOCAL_ACCOUNT_STATE, ROOT, SETTINGS},
@@ -181,7 +183,7 @@ async fn publish(instance: &Instance, account_id: &ID, candidate: &ID) -> Result
             .await?
             .ok_or_else(|| invalid("the daemon published no binding"));
     }
-    local_publish(instance, account_id, candidate).await
+    local_publish(instance, account_id, candidate, None).await
 }
 
 /// Embedded/daemon-side read of the directory slot for `account_id`.
@@ -202,12 +204,20 @@ pub(crate) async fn local_bound_root(instance: &Instance, account_id: &ID) -> Re
 /// Embedded/daemon-side absent->ready publication. The candidate must be a
 /// stored, marked genesis for exactly this Account and Instance, owned by the
 /// Account alone; anything else is refused before the slot is touched.
+/// Service requests must additionally prove a current Account Admin, which
+/// need not be the genesis signer.
 pub(crate) async fn local_publish(
     instance: &Instance,
     account_id: &ID,
     candidate: &ID,
+    proved_login_key: Option<&PublicKey>,
 ) -> Result<ID> {
     if let Some(root) = local_bound_root(instance, account_id).await? {
+        if let Some(key) = proved_login_key {
+            let lock = instance.tree_lock(account_id);
+            let _guard = lock.lock().await;
+            require_publisher_admin(instance, account_id, key).await?;
+        }
         return Ok(root);
     }
     #[cfg(test)]
@@ -220,6 +230,11 @@ pub(crate) async fn local_publish(
         .map_err(|_| invalid("candidate root is unavailable"))?;
     let auth = validate_genesis(&genesis, account_id, &instance.id())?;
     let _guards = current_authority(instance, candidate, guard, true, &genesis, &auth).await?;
+    if let Some(key) = proved_login_key {
+        // Genesis validation requires its path to include the Account. Its
+        // proof lock also fences changes to the caller's direct grant until CAS.
+        require_publisher_admin(instance, account_id, key).await?;
+    }
     if let Some(winner) = local_bound_root(instance, account_id).await? {
         return Ok(winner);
     }
@@ -247,6 +262,30 @@ pub(crate) async fn local_publish(
         .await?
         .ok_or_else(|| invalid("locator vanished after a lost publication"))?;
     parse_locator(&winner, account_id)
+}
+
+/// Called with the Account tree lock held; use accepted settings without
+/// triggering opportunistic verification under that lock.
+async fn require_publisher_admin(
+    instance: &Instance,
+    account_id: &ID,
+    key: &PublicKey,
+) -> Result<()> {
+    let snapshot = instance
+        .require_local_engine()?
+        .verified_snapshot(account_id)
+        .await?;
+    let settings = Database::open(instance, account_id)
+        .await?
+        .auth_settings_at(&snapshot)
+        .await?;
+    if !resolve_identity_permission(key, &SigKey::from_pubkey(key), &settings, None)
+        .await
+        .is_ok_and(|permission| permission.can_admin())
+    {
+        return Err(AccountError::InsufficientPermissions.into());
+    }
+    Ok(())
 }
 
 /// A local Account state genesis for exactly `(instance_id, account_id)`,

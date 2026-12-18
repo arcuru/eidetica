@@ -769,6 +769,7 @@ async fn exercise_managed_write_login(
     instance: &Instance,
     admin: &AccountSession,
     client: &Instance,
+    provisioner: &Instance,
 ) -> Result<()> {
     let owner_key = PrivateKey::generate();
     let writer_key = PrivateKey::generate();
@@ -800,7 +801,7 @@ async fn exercise_managed_write_login(
 
     // Provision from an existing Account Admin without changing the writer's
     // grant or re-registering the login. Provisioning, not ordinary login, needs Admin.
-    let owner = instance.login_account("notes-owner", "").await?;
+    let owner = provisioner.login_account("notes-owner", "").await?;
     assert_eq!(owner.account().id(), root);
     let mut writer = client.login_account("notes-here", "").await?;
     assert_eq!(writer.account().id(), root);
@@ -831,7 +832,7 @@ async fn exercise_managed_write_login(
 #[tokio::test]
 async fn test_managed_write_login_requires_existing_binding_embedded() -> Result<()> {
     let (instance, admin) = managed_enrollment_instance().await?;
-    exercise_managed_write_login(&instance, &admin, &instance).await
+    exercise_managed_write_login(&instance, &admin, &instance, &instance).await
 }
 
 #[cfg(all(unix, feature = "service"))]
@@ -847,8 +848,10 @@ async fn test_managed_write_login_requires_existing_binding_service() -> Result<
     let server = ServiceServer::bind(instance.clone(), &path).await?;
     let (shutdown, rx) = tokio::sync::watch::channel(());
     let task = tokio::spawn(server.run(rx));
-    let client = Instance::connect(&format!("unix://{}", path.display())).await?;
-    let result = exercise_managed_write_login(&instance, &admin, &client).await;
+    let url = format!("unix://{}", path.display());
+    let client = Instance::connect(&url).await?;
+    let provisioner = Instance::connect(&url).await?;
+    let result = exercise_managed_write_login(&instance, &admin, &client, &provisioner).await;
     drop(shutdown);
     task.await.unwrap()?;
     result
