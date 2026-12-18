@@ -1232,9 +1232,13 @@ mod tests {
             address.transport_type == self.transport_type()
         }
 
-        async fn send_request(&self, _: &Address, request: &SyncRequest) -> Result<SyncResponse> {
+        async fn send_request(
+            &self,
+            address: &Address,
+            request: &SyncRequest,
+        ) -> Result<SyncResponse> {
             match request {
-                SyncRequest::Handshake(request) => {
+                SyncRequest::Handshake(request) if address.address != "stalled-dial" => {
                     return Ok(SyncResponse::Handshake(HandshakeResponse {
                         device_id: self.key.public_key(),
                         public_key: self.key.public_key(),
@@ -1248,7 +1252,9 @@ mod tests {
                         available_trees: Vec::new(),
                     }));
                 }
-                SyncRequest::SendEntries(_) | SyncRequest::SyncTree(_) => {}
+                SyncRequest::Handshake(_)
+                | SyncRequest::SendEntries(_)
+                | SyncRequest::SyncTree(_) => {}
                 other => panic!("unexpected lifecycle request: {other:?}"),
             }
             let (_in_flight, dropped) = oneshot::channel();
@@ -1333,6 +1339,108 @@ mod tests {
             .await
             .expect("sync request did not reach transport")
             .unwrap()
+    }
+
+    async fn stalled_dial(
+        sync: &Sync,
+    ) -> (watch::Sender<()>, oneshot::Receiver<Result<PublicKey>>) {
+        let (race, cancel) = watch::channel(());
+        let (response, caller) = oneshot::channel();
+        timeout(
+            LIFECYCLE_TIMEOUT,
+            sync.background_tx
+                .get()
+                .unwrap()
+                .send(SyncCommand::ConnectToPeer {
+                    span: tracing::Span::none(),
+                    address: Address::new("lifecycle-test", "stalled-dial"),
+                    cancel,
+                    response,
+                }),
+        )
+        .await
+        .expect("engine stopped receiving commands")
+        .unwrap();
+        (race, caller)
+    }
+
+    async fn dial_stopped(transport: oneshot::Receiver<()>) {
+        assert!(
+            timeout(LIFECYCLE_TIMEOUT, transport)
+                .await
+                .expect("dial did not release its transport I/O")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_and_cancels_bounded_foreground_dials() -> Result<()> {
+        let (_instance, sync, peer, mut started) = start_stalled_engine().await?;
+        let mut active = Vec::new();
+        for _ in 0..128 {
+            let (race, caller) = stalled_dial(&sync).await;
+            active.push((race, caller, entered(&mut started).await));
+        }
+
+        assert!(
+            timeout(LIFECYCLE_TIMEOUT, sync.get_all_server_addresses())
+                .await
+                .expect("saturated dials blocked the engine")?
+                .is_empty()
+        );
+        let address = Address::new("lifecycle-test", "stalled");
+        let extra = timeout(LIFECYCLE_TIMEOUT, sync.connect_to_peer(&address))
+            .await
+            .expect("saturated engine did not answer the dial");
+        assert!(
+            matches!(&extra, Err(Error::Sync(e)) if matches!(**e, SyncError::RequestOverloaded)),
+            "expected dial overload, got {extra:?}"
+        );
+
+        let (race, caller, transport) = active.pop().unwrap();
+        drop(caller);
+        dial_stopped(transport).await;
+        drop(race);
+
+        // The first handshake takes the released slot and must free it on
+        // completion for the next one, with all other dials still stalled.
+        for _ in 0..2 {
+            assert_eq!(
+                timeout(LIFECYCLE_TIMEOUT, sync.connect_to_peer(&address))
+                    .await
+                    .expect("dial did not complete after capacity recovered")?,
+                peer
+            );
+        }
+        let (race, caller) = stalled_dial(&sync).await;
+        active.push((race, caller, entered(&mut started).await));
+
+        let (race, caller, transport) = active.pop().unwrap();
+        drop(race);
+        dial_stopped(transport).await;
+        assert!(
+            timeout(LIFECYCLE_TIMEOUT, caller)
+                .await
+                .expect("abandoned dial did not close its response")
+                .is_err()
+        );
+        let (race, caller) = stalled_dial(&sync).await;
+        active.push((race, caller, entered(&mut started).await));
+
+        timeout(LIFECYCLE_TIMEOUT, sync.clone().shutdown())
+            .await
+            .expect("shutdown did not join the engine")?;
+        for (_race, mut caller, mut transport) in active {
+            assert_eq!(
+                caller.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Closed
+            );
+            assert_eq!(
+                transport.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Closed
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
