@@ -38,6 +38,7 @@ enum Fault {
     AckTree,
     AckThenUnreadableTree,
     ReadVerifiedTree,
+    ReadRecord,
     LocalState,
     AckLocalState,
     ReadAfterLocalState,
@@ -277,6 +278,15 @@ impl BackendImpl for FaultBackend {
         view: &RecordView,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        if self
+            .fault
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(op, id)| matches!(op, Fault::ReadRecord) && *id == ID::from_bytes(key))
+        {
+            return Err(std::io::Error::other("injected point record read failure").into());
+        }
         self.inner.store_state_record_get(view, key).await
     }
     async fn store_state_record_scan(
@@ -1085,6 +1095,53 @@ async fn managed_projection_retry_connected() -> Result<()> {
     let backend = Arc::new(InMemory::new());
     backend.activate_managed_local_account_state().await?;
     retry_managed_projection(backend, true).await
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_untrack_persists_without_point_record_read() -> Result<()> {
+    use super::account_sync_manager::AccountSyncManager;
+    use crate::{account::SyncSettings, backend::database::Sqlite};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("untrack.sqlite");
+    let backend = Sqlite::open(&path).await?;
+    backend.activate_managed_local_account_state().await?;
+    let (target, projection_removed) = {
+        let (instance, _, fault) = destination(Arc::new(backend)).await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let mut user = instance.login_account("client", "").await?;
+        let key = user.get_default_key()?;
+        let target = wildcard_database(&instance).await?.root_id().clone();
+        let settings = SyncSettings::enabled().with_interval(43);
+        user.track_database(&target, &key, settings.clone()).await?;
+        let projected = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            AccountSyncManager::new(&tx)
+                .get_combined_settings(&target)
+                .await
+        };
+        assert!(user.tracked_database(&target).await?.is_some());
+        assert_eq!(projected().await?, Some(settings));
+
+        // The before-state scan still returns the row. Only the redundant
+        // point lookup of its primary key fails during the untrack.
+        *fault.lock().unwrap() = Some((Fault::ReadRecord, ID::from_bytes(target.to_string())));
+        user.untrack_database(&target).await?;
+        *fault.lock().unwrap() = None;
+        let projection_removed = projected().await?.is_none();
+        (target, projection_removed)
+    };
+
+    let reopened = Instance::open_backend(Box::new(Sqlite::open(&path).await?)).await?;
+    let user = reopened.login_account("client", "").await?;
+    let durable_row_removed = user.tracked_database(&target).await?.is_none();
+    assert!(
+        durable_row_removed && projection_removed,
+        "untrack must remove both the durable row ({durable_row_removed}) and its sync projection ({projection_removed})"
+    );
+    Ok(())
 }
 
 #[cfg(feature = "sqlite")]
