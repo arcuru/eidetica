@@ -327,8 +327,7 @@ impl Sync {
                 cancel,
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
