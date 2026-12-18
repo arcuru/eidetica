@@ -4,8 +4,11 @@
 //! computation, path finding, and deterministic ordering in diamond and merge patterns.
 
 use eidetica::{
-    Snapshot,
-    backend::{CacheScope, ProjectionDescriptor, StoreStateLifecycle, StoreStateRequest},
+    Database, Error, Instance, NewAccount, Snapshot,
+    backend::{
+        BackendError, CacheScope, ProjectionDescriptor, StoreStateLifecycle, StoreStateRequest,
+        database::InMemory,
+    },
     crdt::{Codec, Doc},
     entry::ID,
     store::{DocStore, OPAQUE_STATE_KEY},
@@ -27,6 +30,115 @@ fn opaque_cache_request(database: &ID, store: &str, snapshot: &Snapshot) -> Stor
         },
         source_key: snapshot.store_cache_key_bytes(),
     }
+}
+
+#[tokio::test]
+async fn test_deep_store_gap_below_merge_base_is_not_cached() -> eidetica::Result<()> {
+    let (_instance, author, _) = setup_tree_with_user_key_local().await;
+    let root = author.root_id();
+    let gap = create_simple_operation(&author, "data", "oldest", "late").await;
+    let mut present = vec![root.clone()];
+    // Put the missing ancestor 101 Store-parent edges from either tip, one
+    // past SQL's first batch. Both tips reach the dominator in one edge.
+    for step in 1..100 {
+        present.push(create_simple_operation(&author, "data", "step", &step.to_string()).await);
+    }
+    let diamond = create_diamond_pattern(&author).await;
+    present.extend([
+        diamond.base.clone(),
+        diamond.left.clone(),
+        diamond.right.clone(),
+    ]);
+
+    // Consume the root independently of the missing entry without adding a
+    // tip to `data`. Inserting the gap will not change either raw frontier.
+    let anchor = author
+        .new_transaction_at(&Snapshot::from([root.clone()]))
+        .await?;
+    anchor
+        .get_store::<DocStore>("other")
+        .await?
+        .set("anchor", "present")
+        .await?;
+    let anchor = anchor.commit().await?;
+    present.push(anchor.clone());
+
+    // Join the main branches in `other` only. A singleton current main cut
+    // avoids tip-order dependence without changing either `data` tip.
+    let tips = [diamond.left, diamond.right];
+    let join = author
+        .new_transaction_at(&Snapshot::from([tips[0].clone(), tips[1].clone(), anchor]))
+        .await?;
+    join.get_store::<DocStore>("other")
+        .await?
+        .set("joined", "present")
+        .await?;
+    let join = join.commit().await?;
+    let cut = Snapshot::from([join.clone()]);
+    present.push(join);
+
+    let (replica, _) =
+        Instance::create_backend(test_backend().await, NewAccount::passwordless("admin")).await?;
+    let backend = replica.backend();
+    for id in &present {
+        backend.put(author.get_entry(id).await?).await?;
+    }
+    let store_cut = Snapshot::from(tips.clone());
+    assert_eq!(backend.snapshot(root).await?, cut);
+    assert_eq!(
+        backend.store_snapshot_at(root, "data", &cut).await?,
+        store_cut
+    );
+
+    let engine = backend.engine();
+    let is_gap = |err: &Error| {
+        matches!(err, Error::Backend(err)
+            if matches!(err.as_ref(), BackendError::EntryNotFound { id } if id == &gap))
+    };
+    let base = engine.find_merge_base(root, "data", &tips).await;
+    if engine.as_any().is::<InMemory>() {
+        assert!(is_gap(&base.expect_err("InMemory walks past the base")));
+    } else {
+        assert_eq!(base?, Some(diamond.base));
+    }
+
+    let db = Database::open(&replica, root).await?;
+    let tx = db.new_transaction_at(&cut).await?;
+    let store = tx.get_store::<DocStore>("data").await?;
+    let request = opaque_cache_request(root, "data", &store_cut);
+    let err = store
+        .get_all()
+        .await
+        .expect_err("a base cannot hide an older gap");
+    assert!(
+        is_gap(&err),
+        "expected missing Store parent {gap}, got {err:?}"
+    );
+    assert!(backend.resolve_store_state(&request).await?.is_none());
+
+    backend.put(author.get_entry(&gap).await?).await?;
+    assert_eq!(backend.snapshot(root).await?, cut);
+    assert_eq!(
+        backend.store_snapshot_at(root, "data", &cut).await?,
+        store_cut
+    );
+    let state = store.get_all().await?;
+    assert_eq!(state.len(), 6);
+    for (key, value) in [
+        ("oldest", "late"),
+        ("step", "99"),
+        ("base", "initial"),
+        ("left", "left_value"),
+        ("right", "right_value"),
+    ] {
+        assert_eq!(
+            state.get(key).and_then(|v| v.as_text()),
+            Some(value),
+            "{key}"
+        );
+    }
+    assert!(backend.resolve_store_state(&request).await?.is_some());
+    Ok(())
 }
 
 #[tokio::test]

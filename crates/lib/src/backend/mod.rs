@@ -818,8 +818,13 @@ pub trait BackendImpl: Send + Sync + Any {
     /// first write has a store parent in common — has two roots and no shared
     /// ancestor. Those histories merge from the empty base, the same way the
     /// main tree already merges two disjoint roots into a diamond. Callers
-    /// materialize from a default state and fold the full ancestry. A missing
-    /// Entry encountered while finding a base is an error, not disjointness.
+    /// materialize from a default state and fold the full ancestry.
+    ///
+    /// Seeds and reached parents must exist and belong to this tree and Store.
+    /// Missing entries return `BackendError::EntryNotFound`, entries in another
+    /// tree return `BackendError::EntryNotInTree`, and same-tree nonmembers return
+    /// `BackendError::EntryNotInSubtree`. A returned base is a fold boundary,
+    /// not a completeness check for its older ancestry.
     async fn find_merge_base(&self, tree: &ID, store: &str, entry_ids: &[ID])
     -> Result<Option<ID>>;
 
@@ -1024,9 +1029,12 @@ pub trait BackendImpl: Send + Sync + Any {
     /// Retrieves all entries belonging to a specific store at the given snapshot, sorted topologically.
     ///
     /// Follow explicit Store parents, including the tips themselves. Ignore
-    /// known tips outside this tree or Store. A missing tip or reached parent
-    /// must return `BackendError::EntryNotFound`, never a partial result:
-    /// callers may publish the result under the immutable Snapshot key.
+    /// known seed tips outside this tree or Store, but do not ignore an invalid
+    /// parent reached from a valid tip. A missing tip or parent returns
+    /// `BackendError::EntryNotFound`; a reached parent in another tree returns
+    /// `BackendError::EntryNotInTree`; a reached same-tree parent outside the
+    /// Store returns `BackendError::EntryNotInSubtree`. Never return a partial
+    /// fold input: callers may publish the result under the immutable Snapshot key.
     ///
     /// # Arguments
     /// * `tree` - The root ID of the parent tree.
