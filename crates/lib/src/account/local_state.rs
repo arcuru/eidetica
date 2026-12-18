@@ -95,7 +95,11 @@ impl MappingView {
                         if unavailable {
                             view.invalidate();
                         }
-                        view.refresh().await?;
+                        let refresh = view.refresh();
+                        #[cfg(all(unix, feature = "service"))]
+                        let refresh =
+                            crate::service::RemoteConnection::finish_observation_frames(refresh);
+                        refresh.await?;
                     }
                     Ok(())
                 }

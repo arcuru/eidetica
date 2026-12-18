@@ -604,7 +604,7 @@ mod tests {
                 .await
         };
         let source = source_id(true, "", owner.account().id());
-        assert_eq!(linked().await?, [source.clone()]);
+        assert_eq!(linked().await?, std::slice::from_ref(&source));
         sync.remove_account(owner.login_id()).await?;
         assert!(
             linked().await?.is_empty(),
