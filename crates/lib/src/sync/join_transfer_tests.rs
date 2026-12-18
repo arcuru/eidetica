@@ -319,10 +319,7 @@ async fn exchange_with_access(
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1);
     let mut sync = sync.clone();
-    sync.background_tx = Arc::new(std::sync::OnceLock::from(BackgroundTask {
-        sender: tx,
-        join: tokio::sync::Mutex::new(None),
-    }));
+    sync.background_tx = Arc::new(std::sync::OnceLock::from(BackgroundTask::command_stub(tx)));
     let task = tokio::spawn(async move {
         let SyncCommand::SendRequest {
             response: reply, ..

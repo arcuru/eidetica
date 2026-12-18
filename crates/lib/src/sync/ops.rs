@@ -1307,10 +1307,7 @@ mod reverse_send_tests {
         assert!(!entries.is_empty());
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         sync.background_tx
-            .set(super::super::BackgroundTask {
-                sender: tx,
-                join: tokio::sync::Mutex::new(None),
-            })
+            .set(super::super::BackgroundTask::command_stub(tx))
             .unwrap();
         let address = Address::iroh("unused by command stub");
         let key = PublicKey::random();
