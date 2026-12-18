@@ -59,8 +59,7 @@ impl Sync {
                 name: None, // Stop all transports
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
@@ -104,8 +103,7 @@ impl Sync {
                 name: None, // Start all
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))??;
@@ -150,8 +148,7 @@ impl Sync {
                 name: Some(name.clone()),
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))??;
@@ -187,8 +184,7 @@ impl Sync {
                 transport,
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
@@ -339,8 +335,7 @@ impl Sync {
                 name: name.to_string(),
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
@@ -357,8 +352,7 @@ impl Sync {
             .get()
             .ok_or(SyncError::NoTransportEnabled)?
             .send(SyncCommand::GetAllServerAddresses { response: tx })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?

@@ -317,8 +317,11 @@ struct BackgroundTask {
 }
 
 impl BackgroundTask {
-    async fn send(&self, command: SyncCommand) -> Result<(), mpsc::error::SendError<SyncCommand>> {
-        self.sender.send(command).await
+    async fn send(&self, command: SyncCommand) -> Result<(), SyncError> {
+        self.sender
+            .send(command)
+            .await
+            .map_err(|e| SyncError::CommandSendError(e.to_string()))
     }
 }
 

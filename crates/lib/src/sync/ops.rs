@@ -213,8 +213,7 @@ impl Sync {
                 recipient: None,
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         let response = rx
             .await
@@ -393,8 +392,7 @@ impl Sync {
                 recipient: Some(recipient.clone()),
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         // A successful pull need not imply a reverse grant or a confidential
         // channel to a device. Suppressing that send does not undo the pull.
@@ -507,8 +505,7 @@ impl Sync {
                 peer: peer_id.clone(),
                 entries,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
         Ok(())
     }
 
@@ -670,8 +667,7 @@ impl Sync {
                 recipient: None,
                 response: tx,
             })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
@@ -1215,8 +1211,7 @@ impl Sync {
             .get()
             .ok_or(SyncError::NoTransportEnabled)?
             .send(SyncCommand::Flush { response: tx })
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            .await?;
 
         rx.await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
