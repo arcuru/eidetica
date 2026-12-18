@@ -405,7 +405,9 @@ impl Sync {
             Err(Error::Sync(e))
                 if matches!(
                     *e,
-                    SyncError::PermissionDenied(_) | SyncError::AuthenticationFailed(_)
+                    SyncError::PermissionDenied(_)
+                        | SyncError::AuthenticationFailed(_)
+                        | SyncError::RecipientProofUnsupported { .. }
                 ) =>
             {
                 tracing::debug!(tree_id = %tree_id, "Skipping unauthorized incremental reverse send");
@@ -1347,7 +1349,7 @@ mod reverse_send_tests {
     }
 
     #[tokio::test]
-    async fn reverse_send_skips_refusals_but_propagates_network_errors() -> Result<()> {
+    async fn reverse_send_skips_refusals_but_propagates_operational_errors() -> Result<()> {
         let (instance, _) = Instance::create_backend(
             Box::new(InMemory::new()),
             NewAccount::passwordless("sender"),
@@ -1364,12 +1366,36 @@ mod reverse_send_tests {
         let address = Address::iroh("unused by command stub");
         let key = PublicKey::random();
 
-        for error in [
-            SyncError::PermissionDenied("no Read grant".into()),
-            SyncError::AuthenticationFailed("invalid recipient proof".into()),
-            SyncError::Network("proof stream reset".into()),
+        for (error, skipped) in [
+            (SyncError::PermissionDenied("no Read grant".into()), true),
+            (
+                SyncError::AuthenticationFailed("invalid recipient proof".into()),
+                true,
+            ),
+            (
+                SyncError::RecipientProofUnsupported {
+                    transport_type: "http".into(),
+                },
+                true,
+            ),
+            (SyncError::Network("proof stream reset".into()), false),
+            (
+                SyncError::Timeout {
+                    address: "peer".into(),
+                    phase: crate::sync::TimeoutPhase::Request,
+                    elapsed: std::time::Duration::from_secs(1),
+                },
+                false,
+            ),
+            (
+                SyncError::ProtocolMismatch {
+                    expected: 2,
+                    received: 1,
+                },
+                false,
+            ),
         ] {
-            let network = matches!(&error, SyncError::Network(_));
+            let expected = error.to_string();
             let (result, ()) = tokio::join!(
                 sync.send_missing_entries_to_peer(&address, &key, db.root_id(), entries.clone()),
                 async {
@@ -1383,13 +1409,15 @@ mod reverse_send_tests {
                     assert!(response.send(Err(error.into())).is_ok());
                 }
             );
-            if network {
-                assert!(matches!(result, Err(Error::Sync(e))
-                    if matches!(*e, SyncError::Network(ref message) if message == "proof stream reset")));
-            } else {
+            if skipped {
                 assert!(
                     result.is_ok(),
                     "reverse refusal should be skipped: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(Error::Sync(e)) if e.to_string() == expected),
+                    "expected {expected}, got {result:?}"
                 );
             }
         }
