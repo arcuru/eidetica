@@ -180,6 +180,9 @@ impl BackendImpl for FaultBackend {
         }
         self.inner.verified_snapshot(tree).await
     }
+    async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {
+        self.inner.verified_index_parents(tree, id).await
+    }
     async fn store_snapshot(&self, tree: &ID, store: &str) -> Result<Snapshot> {
         self.inner.store_snapshot(tree, store).await
     }
@@ -903,7 +906,11 @@ async fn retry_managed_projection(backend: Arc<dyn BackendImpl>, connected: bool
     let [entry_id] = committed.tips() else {
         panic!("expected one committed working-set tip, got {committed:?}");
     };
-    assert_eq!(backend.get(entry_id).await?.parents()?, before.tips());
+    assert_eq!(
+        backend.get(entry_id).await?.parents()?,
+        before.tips(),
+        "tracking did not append directly to the captured frontier; first result: {error}"
+    );
     assert!(user.is_sync_enabled(target.root_id()).await?);
     assert!(
         projected().await?.is_none(),
