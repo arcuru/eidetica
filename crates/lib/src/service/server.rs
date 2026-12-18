@@ -2362,6 +2362,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_invalid_lease_roots_do_not_populate_tip_cache() {
+        use crate::{crdt::Doc, store::DocStore};
+
+        let (instance, mut admin) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            crate::NewAccount::passwordless("admin"),
+        )
+        .await
+        .unwrap();
+        let signer = admin.get_default_key().unwrap();
+        let db = admin.create_database(Doc::new(), &signer).await.unwrap();
+        let tx = db.new_transaction().await.unwrap();
+        tx.get_store::<DocStore>("content")
+            .await
+            .unwrap()
+            .set("value", 1_i64)
+            .await
+            .unwrap();
+        let child = tx.commit().await.unwrap();
+        let engine = instance.require_local_engine().unwrap();
+        let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        let is_cached = |root: &ID| memory.inner.read().unwrap().tips.contains_key(root);
+        let (client, handler) = sdk_connection(instance, None).await;
+        client.trusted_login("admin", "").await.unwrap();
+
+        for root in [ID::from_bytes("missing lease root"), child] {
+            assert!(!is_cached(&root), "fixture must start uncached: {root}");
+            let key = LeaseKey {
+                root,
+                name: "runtime".into(),
+            };
+            let result = client.lease_status(&key, None).await;
+            assert!(
+                !is_cached(&key.root),
+                "cached invalid lease root: {}",
+                key.root
+            );
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("[auth::PermissionDenied]"), "{err}");
+        }
+        drop(client);
+        handler.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn test_lease_disconnect_during_blocked_dispatch() {
         use crate::crdt::Doc;
         use crate::lease::LeaseAcquireResponse::{Granted, Held};
