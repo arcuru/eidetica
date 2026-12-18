@@ -83,6 +83,10 @@ pub enum SyncError {
     #[error("Failed to send command to background sync: {0}")]
     CommandSendError(String),
 
+    /// The local engine has stopped accepting queued writes.
+    #[error("Sync engine is closed")]
+    EngineClosed,
+
     /// The local sync engine is at its concurrent request limit.
     ///
     /// The rejected request did not reach the transport and will not be

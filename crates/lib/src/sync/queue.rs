@@ -6,7 +6,7 @@ use std::{
     sync::Mutex,
 };
 
-use super::peer_types::PeerId;
+use super::{error::SyncError, peer_types::PeerId};
 use crate::entry::ID;
 
 pub(super) const MAX_GROUPS: usize = 128;
@@ -31,6 +31,7 @@ pub(super) struct Group {
 struct State {
     groups: VecDeque<Group>,
     discarded: usize,
+    closed: bool,
 }
 
 /// FIFO of peer/tree groups, with FIFO ordering and deduplication within a group.
@@ -45,43 +46,44 @@ impl SyncQueue {
         Self::default()
     }
 
-    pub fn enqueue(&self, peer: &PeerId, id: ID, tree: ID) {
-        self.push(
-            peer,
-            &tree,
-            PendingId {
-                id,
-                attempts: 0,
-                ready_at_ms: 0,
-            },
-        );
+    pub fn enqueue(&self, peer: &PeerId, id: ID, tree: ID) -> Result<(), SyncError> {
+        self.enqueue_batch(peer, &tree, [id])
+    }
+
+    /// A write frontier is admitted as one batch relative to shutdown.
+    /// Overflow remains a recorded discard, not an admission error.
+    pub(super) fn enqueue_batch(
+        &self,
+        peer: &PeerId,
+        tree: &ID,
+        ids: impl IntoIterator<Item = ID>,
+    ) -> Result<(), SyncError> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err(SyncError::EngineClosed);
+        }
+        for id in ids {
+            state.push(
+                peer,
+                tree,
+                PendingId {
+                    id,
+                    attempts: 0,
+                    ready_at_ms: 0,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn close(&self) {
+        self.state.lock().unwrap().closed = true;
     }
 
     /// Returns false on overflow, which is also recorded for the next flush.
     pub(super) fn push(&self, peer: &PeerId, tree: &ID, pending: PendingId) -> bool {
         let mut state = self.state.lock().unwrap();
-        if let Some(group) = state
-            .groups
-            .iter_mut()
-            .find(|group| &group.peer == peer && &group.tree == tree)
-        {
-            if group.ids.iter().any(|queued| queued.id == pending.id) {
-                return true;
-            }
-            if group.ids.len() < MAX_IDS_PER_GROUP {
-                group.ids.push(pending);
-                return true;
-            }
-        } else if state.groups.len() < MAX_GROUPS {
-            state.groups.push_back(Group {
-                peer: peer.clone(),
-                tree: tree.clone(),
-                ids: vec![pending],
-            });
-            return true;
-        }
-        state.discarded = state.discarded.saturating_add(1);
-        false
+        !state.closed && state.push(peer, tree, pending)
     }
 
     pub(super) fn contains(&self, peer: &PeerId, tree: &ID, id: &ID) -> bool {
@@ -157,8 +159,13 @@ impl SyncQueue {
     /// Atomically capture pending work and losses for an explicit flush. Writes
     /// arriving during the flush are left for the next tick or flush.
     pub(super) fn snapshot(&self) -> Self {
+        let mut state = self.state.lock().unwrap();
         Self {
-            state: Mutex::new(std::mem::take(&mut *self.state.lock().unwrap())),
+            state: Mutex::new(State {
+                groups: std::mem::take(&mut state.groups),
+                discarded: std::mem::take(&mut state.discarded),
+                closed: state.closed,
+            }),
         }
     }
 
@@ -180,6 +187,33 @@ impl SyncQueue {
     }
 }
 
+impl State {
+    fn push(&mut self, peer: &PeerId, tree: &ID, pending: PendingId) -> bool {
+        if let Some(group) = self
+            .groups
+            .iter_mut()
+            .find(|group| &group.peer == peer && &group.tree == tree)
+        {
+            if group.ids.iter().any(|queued| queued.id == pending.id) {
+                return true;
+            }
+            if group.ids.len() < MAX_IDS_PER_GROUP {
+                group.ids.push(pending);
+                return true;
+            }
+        } else if self.groups.len() < MAX_GROUPS {
+            self.groups.push_back(Group {
+                peer: peer.clone(),
+                tree: tree.clone(),
+                ids: vec![pending],
+            });
+            return true;
+        }
+        self.discarded = self.discarded.saturating_add(1);
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,16 +225,24 @@ mod tests {
         let peer = PeerId::new(PublicKey::random());
         let tree = ID::from_bytes("first tree");
         for i in 0..MAX_IDS_PER_GROUP {
-            queue.enqueue(&peer, ID::from_bytes(i.to_le_bytes()), tree.clone());
+            queue
+                .enqueue(&peer, ID::from_bytes(i.to_le_bytes()), tree.clone())
+                .unwrap();
         }
-        queue.enqueue(&peer, ID::from_bytes(0usize.to_le_bytes()), tree.clone());
-        queue.enqueue(&peer, ID::from_bytes("overflowing ID"), tree);
+        queue
+            .enqueue(&peer, ID::from_bytes(0usize.to_le_bytes()), tree.clone())
+            .unwrap();
+        queue
+            .enqueue(&peer, ID::from_bytes("overflowing ID"), tree)
+            .unwrap();
         for i in 1..=MAX_GROUPS {
-            queue.enqueue(
-                &peer,
-                ID::from_bytes("entry"),
-                ID::from_bytes(i.to_le_bytes()),
-            );
+            queue
+                .enqueue(
+                    &peer,
+                    ID::from_bytes("entry"),
+                    ID::from_bytes(i.to_le_bytes()),
+                )
+                .unwrap();
         }
         assert_eq!(queue.group_count(), MAX_GROUPS);
         let snapshot = queue.snapshot();
@@ -222,7 +264,9 @@ mod tests {
         let tree = ID::from_bytes("shared tree");
         let duplicate = ID::from_bytes(0usize.to_le_bytes());
         for i in 0..MAX_IDS_PER_GROUP {
-            queued.enqueue(&peer, ID::from_bytes(i.to_le_bytes()), tree.clone());
+            queued
+                .enqueue(&peer, ID::from_bytes(i.to_le_bytes()), tree.clone())
+                .unwrap();
             assert!(retries.push(
                 &peer,
                 &tree,
@@ -235,15 +279,23 @@ mod tests {
         }
         for i in 1..MAX_GROUPS {
             // The same ID at another tree or peer is separate work.
-            queued.enqueue(&peer, duplicate.clone(), ID::from_bytes(i.to_le_bytes()));
-            retries.enqueue(
-                &other_peer,
-                duplicate.clone(),
-                ID::from_bytes(i.to_le_bytes()),
-            );
+            queued
+                .enqueue(&peer, duplicate.clone(), ID::from_bytes(i.to_le_bytes()))
+                .unwrap();
+            retries
+                .enqueue(
+                    &other_peer,
+                    duplicate.clone(),
+                    ID::from_bytes(i.to_le_bytes()),
+                )
+                .unwrap();
         }
-        queued.enqueue(&other_peer, duplicate.clone(), tree.clone());
-        retries.enqueue(&other_peer, duplicate.clone(), tree.clone());
+        queued
+            .enqueue(&other_peer, duplicate.clone(), tree.clone())
+            .unwrap();
+        retries
+            .enqueue(&other_peer, duplicate.clone(), tree.clone())
+            .unwrap();
 
         let mut fresh = queued.snapshot();
         let mut retry = retries.snapshot();
