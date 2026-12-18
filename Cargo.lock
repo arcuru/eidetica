@@ -1331,6 +1331,7 @@ dependencies = [
  "handle_trait",
  "hex",
  "http-body",
+ "hyper",
  "hyper-util",
  "instability",
  "ipld-core",
