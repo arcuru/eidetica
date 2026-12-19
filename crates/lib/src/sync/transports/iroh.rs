@@ -1297,6 +1297,7 @@ mod tests {
         receiver.start_server(wrong.clone()).await?;
         let address = Address::iroh(receiver.get_server_address()?);
         let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
         let result = outbound::send_to_address(
             &sender,
             &Default::default(),
@@ -1304,6 +1305,7 @@ mod tests {
             &address,
             entries.clone(),
             Some(&expected),
+            || Ok(Arc::clone(&budget).try_acquire_owned().unwrap()),
         )
         .await;
         assert!(
@@ -1323,6 +1325,7 @@ mod tests {
             &address,
             entries,
             Some(&wrong.key.public_key()),
+            || Ok(Arc::clone(&budget).try_acquire_owned().unwrap()),
         )
         .await?;
         assert_eq!(result, SyncResponse::Count(count));
