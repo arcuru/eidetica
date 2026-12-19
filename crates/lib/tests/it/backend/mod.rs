@@ -21,4 +21,6 @@ mod tree_operations;
 mod verification;
 mod verified_snapshot;
 
+#[cfg(feature = "sqlite")]
+mod local_account_provision;
 mod local_accounts;
