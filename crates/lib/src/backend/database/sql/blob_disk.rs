@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::Result;
-use crate::backend::{DEFAULT_MAX_BLOB_BYTES, errors::BackendError};
+use crate::backend::{DEFAULT_MAX_BLOB_BYTES, errors::BackendError, verify_blob_size};
 use crate::entry::ID;
 
 /// Map an I/O failure to a backend error, preserving the source.
@@ -106,7 +106,7 @@ pub async fn read_range(
 async fn check_file_size(file: &tokio::fs::File, cid: &ID, size: u64) -> Result<()> {
     let actual = file.metadata().await.map_err(io_err)?.len();
     check_size_limit(actual)?;
-    super::storage::verify_blob_size(cid, size, actual)
+    verify_blob_size(cid, size, actual)
 }
 
 async fn read_window(

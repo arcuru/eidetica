@@ -3870,7 +3870,17 @@ async fn test_blob_round_trip_over_service() {
     // Known-CID reads also work for bytes put directly on the daemon.
     let local_data = b"stored on the daemon first".to_vec();
     let local_cid = server.put_blob(local_data.clone()).await.unwrap();
-    assert_eq!(client.get_blob(&local_cid).await.unwrap(), Some(local_data));
+    assert_eq!(
+        client.get_blob(&local_cid).await.unwrap().as_deref(),
+        Some(local_data.as_slice())
+    );
+    crate::instance::blob_storage::assert_blob_ref_recency(
+        &client,
+        &server,
+        &local_cid,
+        &local_data,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -3903,6 +3913,13 @@ async fn test_blob_ops_require_authentication() {
             .to_string()
             .contains("requires an authenticated connection"),
         "expected an auth error, got: {get_err}"
+    );
+    let reference = eidetica::BlobRef::new(missing.clone(), 1);
+    let ref_err = client.get_blob_ref(&reference).await.unwrap_err();
+    assert!(
+        ref_err
+            .to_string()
+            .contains("requires an authenticated connection")
     );
     let range_err = client.get_blob_range(&missing, 0..1).await.unwrap_err();
     assert!(
@@ -4033,6 +4050,16 @@ async fn test_blob_too_large_for_one_frame_is_refused_not_hung() {
     let after_whole_refusal = accessed(&cid).await;
     engine.touch_blob_accessed(&cid, old).await.unwrap();
 
+    let reference = eidetica::BlobRef::new(cid.clone(), data.len() as u64);
+    let err = tokio::time::timeout(Duration::from_secs(30), client.get_blob_ref(&reference))
+        .await
+        .expect("an oversized checked blob response must not hang the client")
+        .expect_err("an oversized checked blob response must be refused");
+    assert!(matches!(err, eidetica::Error::Backend(e)
+        if matches!(*e, eidetica::backend::BackendError::BlobResponseTooLarge { .. })));
+    let after_ref_refusal = accessed(&cid).await;
+    engine.touch_blob_accessed(&cid, old).await.unwrap();
+
     let err = tokio::time::timeout(
         Duration::from_secs(30),
         client.get_blob_range(&cid, 0..u64::MAX),
@@ -4064,9 +4091,9 @@ async fn test_blob_too_large_for_one_frame_is_refused_not_hung() {
     );
 
     assert_eq!(
-        (after_whole_refusal, after_range_refusal),
-        (old, old),
-        "refused responses (whole, range) must not refresh recency"
+        (after_whole_refusal, after_ref_refusal, after_range_refusal),
+        (old, old, old),
+        "refused responses (whole, reference, range) must not refresh recency"
     );
 }
 

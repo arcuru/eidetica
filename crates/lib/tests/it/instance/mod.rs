@@ -14,4 +14,4 @@ mod settings_operations;
 mod sync_integration;
 
 mod blob_gc;
-mod blob_storage;
+pub(crate) mod blob_storage;

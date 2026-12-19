@@ -400,6 +400,18 @@ pub(crate) fn validate_blob_size(size: usize) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn verify_blob_size(cid: &ID, declared: u64, actual: u64) -> Result<()> {
+    if declared != actual {
+        return Err(BackendError::BlobSizeMismatch {
+            cid: cid.clone(),
+            declared,
+            actual,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Metadata for one locally-held blob — the per-blob input to GC's LRU sweep
 ///. Carries no bytes; `size`/`last_accessed` are the cached columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
