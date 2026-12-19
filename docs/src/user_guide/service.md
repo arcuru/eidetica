@@ -467,6 +467,57 @@ See [Write Callbacks](transactions.md#write-callbacks).
 The service protocol is v0.1; clients and daemon must upgrade together.
 Legacy v0 connections are rejected rather than falling back to bracket events.
 
+## Advisory leases
+
+`Database::local_lease(name)` coordinates cooperative work only among clients
+connected to the same live daemon or handles on the same live embedded Instance.
+An embedded Instance and its clones share one implicit client.
+Lease state is in memory and is not replicated: separate Instances or daemons
+can each grant a lease for the same database root and name.
+Names are opaque strings of at most 256 UTF-8 bytes; the key includes the database root.
+
+```rust,no_run
+# use eidetica::{Database, Result};
+# async fn example(database: &Database) -> Result<()> {
+let lease = database.local_lease("runtime");
+let guard = lease.wait_acquire().await?;
+// Run cooperative work only while the guard and transport remain healthy.
+// Select guard.lost() alongside long-running work and stop on loss.
+if !guard.is_lost() {
+    // Perform an idempotent unit of work, recording progress in the database.
+}
+guard.release().await?;
+# Ok(()) }
+```
+
+`try_acquire()` returns `LeaseAcquire::Granted`, `Held`, or `AlreadyHeld`.
+A client cannot obtain a second independently releasable grant for the same key.
+`wait_acquire()` watches and retries on the client; contenders race without FIFO guarantees.
+`status()` and `watch()` expose a holder and an observation generation that can reset between watches.
+Neither is an authorization token or a durable fencing term.
+A watch may coalesce transitions; dropping it unregisters it.
+
+Remote status/watch require Read permission; acquisition requires Write.
+Release requires the active grant on the same connection, including after database
+permission revocation.
+Dropping a remote guard sends a best-effort release; `release().await` waits for acknowledgment.
+After a failed login or between a concurrent login challenge and proof, release can return an authentication error and leave the grant held.
+Log in successfully on that connection to retry cleanup, or disconnect it.
+An immediate reacquire on the same connection may still see `AlreadyHeld` (`AlreadyExists` with `wait_acquire()`).
+Await `release()` instead of dropping the guard when reacquiring on the same connection.
+Server-observed disconnect and shutdown clean up that connection's grants and watches.
+`guard.lost()` signals local Instance teardown or transport loss, not confirmation that the daemon has freed the grant.
+A retained `Database` can keep the socket open after the Instance is gone.
+Stop work on loss and drop the guard so cleanup can run; the guard never reconnects or reacquires.
+A still-connected stalled holder keeps its grant: there is no TTL or renewal.
+Embedded guards release synchronously on drop, and Instance teardown loses all grants.
+Restarting an Instance clears lease state.
+
+These leases are advisory, not external exactly-once guarantees.
+A paused or disconnected old holder can still finish an already-started effect.
+Use idempotency keys and persist progress; stop voluntarily on loss.
+Ordinary database writes and replication are not fenced by leases.
+
 ## Dashboard access requests
 
 An authenticated dashboard session can open **Manage pending database access requests**

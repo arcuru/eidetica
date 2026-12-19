@@ -907,6 +907,21 @@ impl Database {
         }
     }
 
+    /// A named advisory lease in the in-memory registry of one live Instance.
+    ///
+    /// Handles on the same embedded Instance or clients connected to the same
+    /// daemon share the registry. Lease state is not replicated, so separate
+    /// Instances or daemons do not coordinate even for the same database root.
+    /// Neither the lease nor its guard fences ordinary writes or external
+    /// effects. Names are opaque, up to 256 UTF-8 bytes.
+    pub fn local_lease(&self, name: impl Into<String>) -> crate::lease::Lease {
+        crate::lease::Lease::new(self, name.into())
+    }
+
+    pub(crate) fn weak_instance(&self) -> WeakInstance {
+        self.instance.clone()
+    }
+
     /// Get the ID of the root entry
     pub fn root_id(&self) -> &ID {
         &self.root
