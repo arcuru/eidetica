@@ -4,16 +4,121 @@
 use std::time::Duration;
 
 use eidetica::{
-    Database,
+    Clock, Database, Error, FixedClock, Snapshot,
     auth::{Permission, types::AuthKey},
     entry::Entry,
     store::DocStore,
-    sync::{peer_types::Address, transports::iroh::IrohTransport},
+    sync::{
+        Address, SyncError,
+        handler::SyncHandler,
+        protocol::{RequestContext, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
+        transports::{http::HttpTransport, iroh::IrohTransport, shared::JsonHandler},
+    },
 };
 use iroh::{EndpointAddr, RelayMode, endpoint::PortmapperConfig};
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 
 use super::helpers;
+
+#[tokio::test]
+async fn test_iroh_oversized_cold_pull_recovers_via_explicit_http() -> eidetica::Result<()> {
+    const IROH_LIMIT: usize = 1024 * 1024;
+    let (server, _, _, database, tree, server_sync) =
+        helpers::setup_sync_enabled_server("owner", "owner_key", "large_history").await;
+    let (client, reader, reader_key, client_sync) =
+        helpers::setup_sync_enabled_client("reader", "reader_key").await;
+    crate::helpers::add_auth_key(
+        &database,
+        &reader_key,
+        AuthKey::active(None, Permission::Read),
+    )
+    .await;
+    let signing_key = reader.get_signing_key(&reader_key)?;
+    let payloads = ["a".repeat(600 * 1024), "b".repeat(600 * 1024)];
+    for (name, payload) in ["first", "second"].into_iter().zip(&payloads) {
+        let tx = database.new_transaction().await?;
+        tx.get_store::<DocStore>("messages")
+            .await?
+            .set_string(name, payload)
+            .await?;
+        tx.commit().await?;
+    }
+
+    for sync in [&server_sync, &client_sync] {
+        sync.register_transport("iroh", IrohTransport::builder().loopback_for_tests(0))
+            .await?;
+        sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+            .await?;
+    }
+    server_sync.accept_connections().await?;
+    let iroh = Address::iroh(server_sync.get_server_address_for("iroh").await?);
+    let http = Address::http(server_sync.get_server_address_for("http").await?);
+    let owner = server.id();
+
+    // Measure the server's production encoding for an authorized, proof-only cold pull.
+    let request = SyncRequest::SyncTree(SyncTreeRequest {
+        tree_id: tree.clone(),
+        our_tips: Snapshot::EMPTY,
+        peer_pubkey: Some(client.id()),
+        requesting_key: None,
+        requesting_key_name: None,
+        requested_permission: None,
+        metadata: None,
+        auth: Some(SyncRequestAuth::try_sign(
+            &signing_key,
+            &owner,
+            &tree,
+            &Snapshot::EMPTY,
+            &[],
+            FixedClock::default().now_millis(),
+        )?),
+        dependency_path: vec![],
+        bounds: None,
+    });
+    let response = helpers::create_test_sync_handler(&server_sync)
+        .handle_request(&request, &RequestContext::default())
+        .await;
+    assert!(matches!(&response, SyncResponse::Bootstrap(reply) if reply.tree_id == tree));
+    let encoded_bytes = JsonHandler::serialize_response(&response)?.len();
+    assert!(encoded_bytes > IROH_LIMIT, "{encoded_bytes} encoded bytes");
+    println!("Authorized cold response: {encoded_bytes} encoded bytes (Iroh limit: {IROH_LIMIT})");
+
+    assert_eq!(client_sync.connect_to_peer(&iroh).await?, owner);
+    client_sync.add_peer_address(&owner, iroh.clone()).await?;
+    client_sync.add_peer_address(&owner, http.clone()).await?;
+    assert!(!client.has_database(&tree).await);
+    let err = client_sync
+        .sync_tree_with_peer_as(&owner, &tree, Some(&signing_key))
+        .await
+        .expect_err("Iroh transfer failure must not fall back to HTTP");
+    assert!(
+        matches!(&err, Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(msg) if msg.contains("stream too long"))),
+        "expected Iroh response size rejection, got {err:?}"
+    );
+    assert!(!client.has_database(&tree).await);
+
+    // Keep the peer binding and Read signer; change only the configured route.
+    assert!(client_sync.remove_peer_address(&owner, &iroh).await?);
+    assert_eq!(client_sync.get_peer_addresses(&owner, None).await?, [http]);
+    let recovered = client_sync
+        .sync_tree_with_peer_as(&owner, &tree, Some(&signing_key))
+        .await;
+    client_sync.add_peer_address(&owner, iroh).await?;
+    recovered?;
+
+    let replica = Database::open(&client, &tree).await?.with_key(signing_key);
+    assert_eq!(replica.snapshot().await?, database.snapshot().await?);
+    let messages = replica.get_store_viewer::<DocStore>("messages").await?;
+    for (name, payload) in ["first", "second"].into_iter().zip(payloads) {
+        assert!(
+            messages.get_string(name).await? == payload,
+            "incorrect {name} payload"
+        );
+    }
+    client_sync.shutdown().await?;
+    server_sync.shutdown().await?;
+    Ok(())
+}
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
@@ -23,7 +128,7 @@ async fn test_iroh_loopback_ticket_survives_restart() -> eidetica::Result<()> {
         sync::Arc,
     };
 
-    use eidetica::{FixedClock, Instance, NewAccount, backend::database::Sqlite, crdt::Doc};
+    use eidetica::{Instance, NewAccount, backend::database::Sqlite, crdt::Doc};
     use iroh::TransportAddr;
 
     fn decode_loopback_ticket(encoded: &str) -> EndpointAddr {
