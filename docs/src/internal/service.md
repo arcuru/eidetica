@@ -50,6 +50,12 @@ The engine folds only the requested supported plaintext Doc projection, looking 
 
 The legacy `GetStoreState` JSON operation still requires live Read, resolved at the current Verified frontier of each delegated database. It computes the projection at one captured Verified cut but omits context from the response. `BeginTransaction` remains a legacy write-preparation bundle. Neither defines a new State wire protocol.
 
+### Opt-in v1 Database blob receive
+
+The separate Unix endpoint provided by the `service-read-v1` library feature advertises `FetchBlobRange` in its capabilities. The SDK does not fall back to the JSON service when that capability is absent. The RPC challenges the caller to sign the Database root, blob CID and exact range together with the signer identity and RPC challenge. The daemon checks current Read on that existing root before looking at local bytes or contacting a peer. There is no caller-supplied peer address.
+
+The daemon tries verified local bytes first, then uses only the Database's associated peers and the existing Bao-verified transfer. The SDK accepts one bounded result with clean completion; it trusts the local daemon's verification rather than independently checking a proof from the socket. A verified empty or past-EOF range is distinct from absence. Absence means all queried providers answered absent; missing providers, mixed failures and corrupt data are errors. Large replies must fit the v1 message cap and can be read in smaller ranges. A refused local reply does not refresh recency, and receiving even an entire blob from a peer does not publish it or declare retention or readiness.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.

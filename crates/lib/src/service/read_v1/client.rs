@@ -1,4 +1,4 @@
-use std::{io, path::Path, time::Duration};
+use std::{io, ops::Range, path::Path, time::Duration};
 
 use hyper_util::rt::TokioIo;
 use tokio::{
@@ -25,7 +25,7 @@ use super::{
 
 pub(super) mod framing;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(35);
+pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 
 /// Client of a read-only v1 Unix endpoint. No login, credential bundle or
@@ -34,6 +34,7 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
+    fetch_blob_range: bool,
 }
 
 impl ReadClient {
@@ -76,7 +77,31 @@ impl ReadClient {
             .producer
             .try_into()
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
-        Ok(Self { rpc, producer })
+        Ok(Self {
+            rpc,
+            producer,
+            fetch_blob_range: capabilities.fetch_blob_range,
+        })
+    }
+
+    /// Read a verified blob range using current Read on an existing Database.
+    ///
+    /// The daemon tries local bytes first, then only the Database's associated
+    /// peers. `None` means the queried peers all answered absent. An empty
+    /// verified range is `Some(vec![])`, including at or beyond EOF. Received
+    /// bytes are not published on the daemon. Large replies must be read in
+    /// windows that fit the v1 message limit; there is no fallback to v0.
+    pub async fn fetch_blob_range(
+        &self,
+        key: &DatabaseKey,
+        database: &ID,
+        cid: &ID,
+        range: Range<u64>,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        if !self.fetch_blob_range {
+            return Err(ReadError::Unsupported);
+        }
+        super::blob::call(self.rpc.clone(), self.producer, key, database, cid, range).await
     }
 
     /// Acquire one Verified database-root cut. Current Read is required.

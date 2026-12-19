@@ -120,6 +120,144 @@ async fn link(sync: &Sync, peer: &PublicKey, address: Address, database: Option<
     }
 }
 
+#[cfg(all(unix, feature = "service-read-v1"))]
+#[tokio::test]
+async fn v1_blob_range_uses_associated_peers_and_never_publishes() {
+    use eidetica::{
+        DatabaseKey,
+        service::read_v1::{ReadClient, ReadError, ReadServer},
+    };
+    use tokio::{sync::watch, time::timeout};
+
+    let receiver = Node::new("receiver", Transport::Http).await;
+    let holder = Node::new("holder", Transport::Http).await;
+    let signer = DatabaseKey::new(eidetica::PrivateKey::generate());
+    let database = Database::create(&receiver.instance, signer.clone(), Doc::new())
+        .await
+        .unwrap();
+    let root = database.root_id();
+    let bytes = b"only held by the peer".to_vec();
+    let cid = holder.instance.put_blob(bytes.clone()).await.unwrap();
+    let refused_route = fake_peer(StatusCode::SERVICE_UNAVAILABLE, Vec::new()).await;
+    link(
+        &receiver.sync,
+        &holder.pubkey(),
+        Address::new("unsupported", "opaque"),
+        None,
+    )
+    .await;
+    receiver
+        .sync
+        .add_peer_address(&holder.pubkey(), refused_route.address.clone())
+        .await
+        .unwrap();
+    receiver
+        .sync
+        .add_peer_address(&holder.pubkey(), holder.address.clone())
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(receiver.instance.clone(), &path)
+        .await
+        .unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let fetch = async |cid: &ID, range| {
+        timeout(WAIT, client.fetch_blob_range(&signer, root, cid, range))
+            .await
+            .unwrap()
+    };
+    assert!(
+        matches!(fetch(&cid, 0..u64::MAX).await, Err(ReadError::BlobUnavailable { cid: failed, attempt }) if failed == cid && attempt.had_no_providers())
+    );
+    let absent = fake_peer(StatusCode::NOT_FOUND, Vec::new()).await;
+    let absent_key = generate_keypair().1;
+    link(
+        &receiver.sync,
+        &absent_key,
+        absent.address.clone(),
+        Some(root),
+    )
+    .await;
+    assert_eq!(
+        fetch(&cid, 0..u64::MAX).await.unwrap(),
+        None,
+        "unassociated holder cannot satisfy a read"
+    );
+    assert_eq!(refused_route.hits.load(Ordering::SeqCst), 0);
+
+    receiver
+        .sync
+        .add_tree_sync(&holder.pubkey(), root)
+        .await
+        .unwrap();
+    assert_eq!(fetch(&cid, 0..u64::MAX).await.unwrap(), Some(bytes.clone()));
+    assert_eq!(
+        refused_route.hits.load(Ordering::SeqCst),
+        1,
+        "verified bytes used the fallback address"
+    );
+    assert_eq!(fetch(&cid, 3..6).await.unwrap(), Some(bytes[3..6].to_vec()));
+    assert_eq!(fetch(&cid, 100..105).await.unwrap(), Some(Vec::new()));
+    assert_eq!(fetch(&cid, 3..3).await.unwrap(), Some(Vec::new()));
+    let empty = holder.instance.put_blob(Vec::new()).await.unwrap();
+    assert_eq!(fetch(&empty, 0..u64::MAX).await.unwrap(), Some(Vec::new()));
+    assert!(receiver.instance.get_blob(&cid).await.unwrap().is_none());
+    assert!(receiver.instance.get_blob(&empty).await.unwrap().is_none());
+
+    let corrupt = fake_peer(StatusCode::OK, vec![0xAB; 4096]).await;
+    for address in [corrupt.address.clone(), unreachable().await] {
+        link(&receiver.sync, &generate_keypair().1, address, Some(root)).await;
+    }
+    let missing = ID::from_bytes(b"missing blob");
+    let Err(ReadError::BlobUnavailable {
+        cid: failed,
+        attempt,
+    }) = fetch(&missing, 0..5).await
+    else {
+        panic!("mixed failure cannot be a negative answer");
+    };
+    assert_eq!(failed, missing);
+    assert_eq!(
+        (
+            attempt.providers,
+            attempt.absent,
+            attempt.invalid,
+            attempt.unreachable
+        ),
+        (4, 2, 1, 1)
+    );
+
+    // One eligible peer answers absent, but the bounded route scan cannot
+    // complete. The SDK must preserve the typed failure, not return None.
+    let mut entries = vec!["not a peer key".to_string(); 255];
+    entries.extend([absent_key.to_string(), "uninspected".into()]);
+    let txn = receiver.sync.sync_tree().new_transaction().await.unwrap();
+    txn.get_store::<DocStore>("trees")
+        .await
+        .unwrap()
+        .set_path(
+            path!(root.to_string(), "peer_pubkeys"),
+            serde_json::to_string(&entries).unwrap(),
+        )
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert!(matches!(
+        fetch(&missing, 0..5).await,
+        Err(ReadError::BlobUnavailable { cid, attempt })
+            if cid == missing && attempt.absent_from_all_queried()
+    ));
+
+    drop((client, stop));
+    timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+    receiver.sync.stop_server().await.unwrap();
+    holder.sync.stop_server().await.unwrap();
+}
+
 #[cfg(all(unix, feature = "service"))]
 struct Daemon {
     client: Instance,

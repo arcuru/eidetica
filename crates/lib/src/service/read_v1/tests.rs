@@ -27,7 +27,7 @@ use crate::{
     crdt::Doc,
 };
 
-use super::{ReadClient, ReadError, ReadServer, wire::*};
+use super::{ReadClient, ReadError, ReadServer, blob, wire::*};
 
 const FIXTURE_DB: &str = "bafyr4iac6a3ogzhcoaxeyretr36jxbzuulsmniwbgqh34livdmfphskawq";
 const PRODUCER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -66,6 +66,15 @@ enum Script {
     LimitAfterStart,
     MissingTerminal,
     LostTrailers,
+    NoBlobCapability,
+    BlobNoResult,
+    BlobEmpty,
+    BlobAbsent,
+    BlobUnknownResult,
+    BlobInvalidAttempt,
+    BlobTooLong,
+    BlobLostTrailers,
+    BlobExtraResult,
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +184,7 @@ impl HttpBody for FramedBody {
 #[tonic::async_trait]
 impl reads_server::Reads for Script {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
+    type FetchBlobRangeStream = blob::BlobFrames;
 
     async fn get_capabilities(
         &self,
@@ -183,6 +193,7 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
+            fetch_blob_range: !matches!(self, Script::NoBlobCapability),
         }))
     }
 
@@ -253,6 +264,54 @@ impl reads_server::Reads for Script {
         response.extensions_mut().insert(ScriptedRead);
         Ok(response)
     }
+
+    async fn fetch_blob_range(
+        &self,
+        request: Request<Streaming<FetchBlobRangeInput>>,
+    ) -> Result<Response<Self::FetchBlobRangeStream>, Status> {
+        use fetch_blob_range_frame::Frame as Output;
+        use fetch_blob_range_input::Frame as Input;
+        use fetch_blob_range_result::Value;
+
+        let script = *self;
+        let mut input = request.into_inner();
+        let stream: Self::FetchBlobRangeStream = Box::pin(async_stream::try_stream! {
+            let Some(Input::Request(request)) = input.message().await?.and_then(|m| m.frame) else {
+                Err(Status::invalid_argument("expected request"))?;
+                return;
+            };
+            let plan = blob::FetchPlan::parse(request).unwrap();
+            let challenge = Challenge { producer: PRODUCER.to_vec(), nonce: (16..48).collect() };
+            yield FetchBlobRangeFrame { frame: Some(Output::Challenge(challenge.clone())) };
+            let Some(Input::Signature(proof)) = input.message().await?.and_then(|m| m.frame) else {
+                Err(Status::invalid_argument("expected proof"))?;
+                return;
+            };
+            key().public_key().verify(&plan.transcript(&challenge), &proof).unwrap();
+            let tail = input.message().await?;
+            assert!(tail.is_none());
+            let value = match script {
+                Script::BlobNoResult => return,
+                Script::BlobUnknownResult => None,
+                Script::BlobEmpty => Some(Value::Data(Vec::new())),
+                Script::BlobAbsent | Script::BlobLostTrailers | Script::BlobExtraResult => Some(Value::Absent(BlobAbsent {})),
+                Script::BlobInvalidAttempt => Some(Value::Unavailable(BlobFetchAttempt { providers: 2, absent: 1, ..Default::default() })),
+                Script::BlobTooLong => Some(Value::Data(vec![0; 2])),
+                _ => panic!("unexpected blob RPC"),
+            };
+            let result = FetchBlobRangeFrame { frame: Some(Output::Result(FetchBlobRangeResult { value })) };
+            yield result.clone();
+            if matches!(script, Script::BlobLostTrailers) {
+                tokio::task::yield_now().await;
+                Err(Status::unavailable("injected loss after absence"))?;
+            } else if matches!(script, Script::BlobExtraResult) {
+                yield result;
+            }
+        });
+        let mut response = Response::new(stream);
+        response.extensions_mut().insert(ScriptedRead);
+        Ok(response)
+    }
 }
 
 async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
@@ -280,6 +339,31 @@ async fn scripted_capture_response(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
+    let (client, stop, task, _dir) = scripted_socket(script, initial, completion, framing).await;
+    let db = ID::parse(FIXTURE_DB).unwrap();
+    let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
+        .await
+        .unwrap();
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    result
+}
+
+async fn scripted_socket(
+    script: Script,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
+    framing: ResponseFraming,
+) -> (
+    ReadClient,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    tempfile::TempDir,
+) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -317,10 +401,24 @@ async fn scripted_capture_response(
             }),
     );
     let client = ReadClient::connect(path).await.unwrap();
+    (client, stop, task, dir)
+}
+
+async fn scripted_blob_response(
+    script: Script,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
+    framing: ResponseFraming,
+) -> Result<Option<Vec<u8>>, ReadError> {
+    let (client, stop, task, _dir) = scripted_socket(script, initial, completion, framing).await;
     let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
-        .await
-        .unwrap();
+    let cid = ID::from_bytes(b"blob");
+    let result = timeout(
+        Duration::from_secs(5),
+        client.fetch_blob_range(&key(), &db, &cid, 0..1),
+    )
+    .await
+    .unwrap();
     drop((client, stop));
     timeout(Duration::from_secs(5), task)
         .await
@@ -328,6 +426,227 @@ async fn scripted_capture_response(
         .unwrap()
         .unwrap();
     result
+}
+
+#[tokio::test]
+async fn v1_blob_client_only_accepts_one_complete_typed_result() {
+    for script in [
+        Script::NoBlobCapability,
+        Script::BlobEmpty,
+        Script::BlobAbsent,
+        Script::BlobNoResult,
+        Script::BlobUnknownResult,
+        Script::BlobInvalidAttempt,
+        Script::BlobTooLong,
+        Script::BlobLostTrailers,
+        Script::BlobExtraResult,
+    ] {
+        let result = scripted_blob_response(
+            script,
+            ResponseStatus::Original,
+            ResponseStatus::Original,
+            ResponseFraming::Original,
+        )
+        .await;
+        match script {
+            Script::NoBlobCapability => assert!(matches!(result, Err(ReadError::Unsupported))),
+            Script::BlobEmpty => assert_eq!(result.unwrap(), Some(Vec::new())),
+            Script::BlobAbsent => assert_eq!(result.unwrap(), None),
+            Script::BlobNoResult | Script::BlobLostTrailers => {
+                assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}")
+            }
+            _ => assert!(
+                matches!(result, Err(ReadError::InvalidData(_))),
+                "{result:?}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn v1_blob_valid_result_requires_clean_response_framing() {
+    use ResponseFraming::{Chunked, Original as Unchanged, PartialHeader, PartialPayload};
+    use ResponseStatus::{Conflicting, MissingTrailers, Original, SingleOk};
+
+    assert_eq!(
+        scripted_blob_response(Script::BlobEmpty, Original, SingleOk, Chunked)
+            .await
+            .unwrap(),
+        Some(Vec::new())
+    );
+    for (completion, framing) in [
+        (SingleOk, PartialHeader),
+        (SingleOk, PartialPayload),
+        (MissingTrailers, Unchanged),
+        (Conflicting, Unchanged),
+    ] {
+        let result = scripted_blob_response(Script::BlobEmpty, Original, completion, framing).await;
+        assert!(
+            matches!(result, Err(ReadError::Incomplete)),
+            "{completion:?} / {framing:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn v1_blob_capability_cross_decodes_with_capture_only_layout() {
+    use prost::Message;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct CaptureCapabilities {
+        #[prost(uint32, tag = "1")]
+        revision: u32,
+        #[prost(bytes, tag = "2")]
+        producer: Vec<u8>,
+    }
+    let old = CaptureCapabilities {
+        revision: REVISION,
+        producer: PRODUCER.to_vec(),
+    };
+    let new = Capabilities {
+        revision: old.revision,
+        producer: old.producer.clone(),
+        fetch_blob_range: true,
+    };
+    let raw = new.encode_to_vec();
+    assert_eq!(
+        raw.as_slice(),
+        [old.encode_to_vec(), vec![0xf0, 0x01, 1]].concat()
+    );
+    assert_eq!(CaptureCapabilities::decode(raw.as_slice()).unwrap(), old);
+    assert!(
+        !Capabilities::decode(old.encode_to_vec().as_slice())
+            .unwrap()
+            .fetch_blob_range
+    );
+}
+
+#[tokio::test]
+async fn v1_blob_proof_binds_cid_range_root_and_rpc() {
+    use fetch_blob_range_frame::Frame as Output;
+    use fetch_blob_range_input::Frame as Input;
+    use fetch_blob_range_result::Value;
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let key = key();
+    let database = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    let mut other_settings = Doc::new();
+    other_settings.set("name", "other");
+    let other = Database::create(&instance, key.clone(), other_settings)
+        .await
+        .unwrap();
+    assert_ne!(database.root_id(), other.root_id());
+    let cid = instance.put_blob(b"test blob".to_vec()).await.unwrap();
+    let other_cid = instance.put_blob(b"other blob".to_vec()).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path).await.unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut rpc = reads_client::ReadsClient::new(channel);
+    let capture = query(&key, database.root_id());
+    let original = FetchBlobRangeRequest {
+        revision: REVISION,
+        database: capture.database.clone(),
+        public_key: capture.public_key.clone(),
+        identity: capture.identity.clone(),
+        cid: cid.to_string(),
+        start: 1,
+        end: 4,
+    };
+    let original_plan = blob::FetchPlan::parse(original.clone()).unwrap();
+    let capture_plan = Plan::parse(capture).unwrap();
+    for (sent, capture_proof, succeeds) in [
+        (original.clone(), false, true),
+        (
+            FetchBlobRangeRequest {
+                database: other.root_id().to_string(),
+                ..original.clone()
+            },
+            false,
+            false,
+        ),
+        (
+            FetchBlobRangeRequest {
+                cid: other_cid.to_string(),
+                ..original.clone()
+            },
+            false,
+            false,
+        ),
+        (
+            FetchBlobRangeRequest {
+                start: 0,
+                ..original.clone()
+            },
+            false,
+            false,
+        ),
+        (
+            FetchBlobRangeRequest {
+                end: 5,
+                ..original.clone()
+            },
+            false,
+            false,
+        ),
+        (original, true, false),
+    ] {
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(FetchBlobRangeInput {
+            frame: Some(Input::Request(sent)),
+        })
+        .unwrap();
+        let mut request = Request::new(ReceiverStream::new(recv));
+        request.set_timeout(Duration::from_secs(5));
+        let mut body = rpc.fetch_blob_range(request).await.unwrap().into_inner();
+        let Some(Output::Challenge(challenge)) = body.message().await.unwrap().unwrap().frame
+        else {
+            panic!("expected blob challenge");
+        };
+        let transcript = if capture_proof {
+            capture_plan.transcript(&challenge)
+        } else {
+            original_plan.transcript(&challenge)
+        };
+        let proof = key.signing_key().sign(&transcript);
+        send.send(FetchBlobRangeInput {
+            frame: Some(Input::Signature(proof)),
+        })
+        .await
+        .unwrap();
+        drop(send);
+        if succeeds {
+            let frame = body.message().await.unwrap().unwrap().frame;
+            assert!(
+                matches!(frame, Some(Output::Result(FetchBlobRangeResult { value: Some(Value::Data(bytes)) })) if bytes == b"est")
+            );
+            assert!(body.message().await.unwrap().is_none());
+        } else {
+            assert_eq!(
+                body.message().await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+    }
+    drop((rpc, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
