@@ -551,6 +551,115 @@ fn named(name: &str, tip: ID) -> Selection {
 }
 
 #[tokio::test]
+#[cfg(feature = "testing")]
+async fn test_scoped_cold_chain_and_mixed_live_work() {
+    use eidetica::backend::database::InMemory;
+    for n in [16, 32] {
+        let f = Fixture::with_backend(Box::new(InMemory::new())).await;
+        let engine = f.instance.backend().local_engine().unwrap();
+        let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        let mut tip = f.db.root_id().clone();
+        for h in 1..=n {
+            let parent = std::slice::from_ref(&tip);
+            let entry = f.entry(parent, "data", if h == 1 { &[] } else { parent }, h, None);
+            tip = entry.id();
+            engine.put(entry).await.unwrap();
+        }
+        let (loads, walks) = memory.main_history_read_counts();
+        let reads = memory.store_history_read_count();
+        let cut = Snapshot::from([tip.clone()]);
+        let report = f.db.verify_scoped(&cut, Selection::All).await.unwrap();
+        assert_eq!(report.accepted_tips["data"], cut);
+        let (after, traversals) = memory.main_history_read_counts();
+        assert!(after - loads <= n as usize + 1);
+        assert_eq!(traversals, walks);
+        assert!(memory.store_history_read_count() - reads <= 1);
+
+        // Legacy is one entry ahead. Rechecking a captured permission must
+        // refresh the suffix decisions without reloading immutable history.
+        let parent = std::slice::from_ref(&tip);
+        let next = f.entry(parent, "data", parent, n + 1, None);
+        f.ingest(&next, VerificationStatus::Verified).await;
+        let (_, walks) = memory.main_history_read_counts();
+        assert!(f.db.current_permission().await.unwrap().can_admin());
+        assert!(memory.main_history_read_counts().1 - walks <= 2);
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_scoped_named_reads_wide_store_frontier() {
+    let f = Fixture::new().await;
+    let tx = f.db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("data")
+        .await
+        .unwrap()
+        .set("entry_1", "present")
+        .await
+        .unwrap();
+    let parent = [tx.commit().await.unwrap()];
+    // Each sibling contributes a separate Store tip, above SQLite's 500-term
+    // compound SELECT limit. They all share the same Store ancestor.
+    let mut tips = Vec::new();
+    for height in 2..=502 {
+        let entry = f.entry(&parent, "data", &parent, height, Some(2));
+        tips.push(entry.id());
+        f.instance.backend().put(entry).await.unwrap();
+    }
+    let selected = Snapshot::from(&tips);
+    let unselected = f.entry(&parent, "data", &parent, 503, Some(2));
+    tips.push(unselected.id());
+    f.instance.backend().put(unselected).await.unwrap();
+    let cut = Snapshot::from(tips);
+    let selection = Selection::Named([("data".into(), selected.clone())].into());
+
+    let view = f.db.snapshot_scoped(&cut, selection).await.unwrap();
+    assert_eq!(view.report().outcome, ScopedOutcome::NamedSatisfied);
+    assert_eq!(view.store_snapshot("data").await.unwrap(), selected);
+    let engine = f.instance.backend().engine();
+    let main = engine
+        .get_tree_from_tips(f.db.root_id(), &cut)
+        .await
+        .unwrap();
+    assert_eq!(main.len(), cut.len() + 2); // genesis and the common parent
+    assert_eq!(
+        engine
+            .store_snapshot_at(f.db.root_id(), "data", &cut)
+            .await
+            .unwrap(),
+        cut
+    );
+    let tx = f.db.transaction_scoped(&view).await.unwrap();
+    let doc = tx
+        .get_store::<DocStore>("data")
+        .await
+        .unwrap()
+        .get_all()
+        .await
+        .unwrap();
+    let present = Value::Text("present".into());
+    for height in 1..=502 {
+        assert_eq!(doc.get(format!("entry_{height}")), Some(&present));
+    }
+    assert!(doc.get("entry_503").is_none());
+
+    // A Doc merge can hide duplicate inputs. Check the traversal also returns
+    // the shared ancestor once, followed by the equal-height tips in CID order.
+    let entries = f
+        .instance
+        .backend()
+        .store_at(f.db.root_id(), "data", &selected)
+        .await
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .map(Entry::id)
+            .eq(parent.into_iter().chain(selected.into_tips()))
+    );
+}
+
+#[tokio::test]
 async fn test_scoped_rejection_does_not_consume_tips_or_poison_other_stores() {
     let f = Fixture::new().await;
     let a = f.first().await;
