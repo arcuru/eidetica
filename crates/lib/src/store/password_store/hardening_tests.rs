@@ -344,7 +344,7 @@ async fn open_with<S: Store>(db: &crate::Database, password: String) -> Result<(
 async fn password_store_kdf_upgrade_rejects_overlap_and_retries_after_release() {
     let (_instance, db) = database().await;
     let config = crafted_config(
-        &valid_wrapped(DocStore::type_id()),
+        &valid_wrapped(<DocStore as Registered>::type_id()),
         SALT,
         vec![7; AES_GCM_NONCE_SIZE],
     );
