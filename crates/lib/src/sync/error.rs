@@ -76,6 +76,10 @@ pub enum SyncError {
     #[error("HTTP sync response exceeds the {limit}-byte limit")]
     HttpResponseTooLarge { limit: usize },
 
+    /// The Iroh sync response exceeded the transport's byte limit.
+    #[error("Iroh sync response exceeds the {limit}-byte limit")]
+    IrohResponseTooLarge { limit: usize },
+
     /// Acquisition retained data and verification progress, but did not settle
     /// every scope. Original errors distinguish refusals/unavailability from
     /// operational failures; reports retain pending and proven-invalid counts.

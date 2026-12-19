@@ -77,6 +77,10 @@ HTTP hints learned during handshakes are not used for automatic outbound sync.
 Supply HTTP through a ticket, `add_peer_address` or `register_sync_peer` to opt in.
 `sync_with_ticket` remembers the ticket's explicit HTTP alternatives even when Iroh wins; later sync checks that the alternative answers as the same peer.
 Older saved addresses without local provenance remain visible but must be explicitly re-added to enable HTTP fallback.
+`Sync::sync_tree_with_peer_over_http_as` takes one caller-supplied origin and expected peer key, and uses that origin for the tree and its delegated proofs without changing stored routes or their eligibility.
+
+An Iroh response that exceeds 1 MiB returns `SyncError::IrohResponseTooLarge`.
+It is a transfer failure, not a lost connection: periodic sync still attempts the peer's remaining trees. It does not trigger HTTP fallback.
 
 ### HTTP response budget
 

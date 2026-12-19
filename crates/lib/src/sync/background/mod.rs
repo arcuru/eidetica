@@ -1007,37 +1007,9 @@ impl BackgroundSync {
 
             info!(peer = %peer_id, tree_count = sync_trees.len(), "Synchronizing trees with peer");
 
-            let tree_count = sync_trees.len();
-            let mut synced_any = false;
-            for (index, tree_id) in sync_trees.iter().enumerate() {
-                let result = self.sync_tree_with_peer(peer_id, tree_id, &address).await;
-                operation.tree_result(&result);
-                let Err(e) = result else {
-                    synced_any = true;
-                    continue;
-                };
-
-                tracing::error!("Failed to sync tree {tree_id} with peer {peer_id}: {e}");
-
-                // A failure that is about the peer rather than about this tree
-                // ends the walk. Every remaining tree would fail the same way,
-                // each paying a full deadline to establish what this one just
-                // established, so a peer that is down costs one round trip
-                // rather than one per tree registered against it.
-                //
-                // Any other failure is about this tree alone: the peer answered,
-                // so the trees behind it are still worth attempting. Keeping
-                // that distinction is what lets the walk stop early without a
-                // single broken tree stalling every tree behind it.
-                if e.is_network_error() {
-                    debug!(
-                        peer = %peer_id,
-                        skipped = tree_count - index - 1,
-                        "Peer stopped answering; ending the tree walk"
-                    );
-                    break;
-                }
-            }
+            let synced_any = self
+                .sync_peer_trees(peer_id, &address, &sync_trees, &mut operation)
+                .await;
 
             // A round that moved at least one tree is the peer answering, which
             // is the fact `SyncStatus.last_sync` reports. A round in which every
@@ -1054,6 +1026,38 @@ impl BackgroundSync {
         .await;
         operation.finish(&result);
         result
+    }
+
+    async fn sync_peer_trees(
+        &self,
+        peer_id: &PeerId,
+        address: &Address,
+        trees: &[ID],
+        operation: &mut SyncOperation,
+    ) -> bool {
+        let mut synced_any = false;
+        for (index, tree_id) in trees.iter().enumerate() {
+            let result = self.sync_tree_with_peer(peer_id, tree_id, address).await;
+            operation.tree_result(&result);
+            let Err(e) = result else {
+                synced_any = true;
+                continue;
+            };
+            tracing::error!("Failed to sync tree {tree_id} with peer {peer_id}: {e}");
+
+            // Stop paying per-tree deadlines once the peer stops answering.
+            // A tree-local rejection (including an oversized response) does
+            // not tell us anything about the remaining trees.
+            if e.is_network_error() {
+                debug!(
+                    peer = %peer_id,
+                    skipped = trees.len() - index - 1,
+                    "Peer stopped answering; ending the tree walk"
+                );
+                break;
+            }
+        }
+        synced_any
     }
 
     /// Sync a specific tree with a peer using smart duplicate prevention.

@@ -47,6 +47,7 @@ use crate::{
 
 const SYNC_ALPN: &[u8] = b"eidetica/v0";
 const MAX_CONNECTIONS: usize = 128;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 // Not a JSON application request. Older peers cannot answer this probe.
 const RECIPIENT_PROBE: &[u8] = b"eidetica:push-recipient:v1";
 
@@ -927,8 +928,13 @@ impl AuthenticatedSyncConnection for IrohConnection {
     async fn send_request(&self, request: &SyncRequest) -> Result<SyncResponse> {
         let request_bytes = JsonHandler::serialize_request(request)?;
         let response = self
-            .exchange(&request_bytes, 1024 * 1024, |e| {
-                SyncError::Network(format!("Failed to read response: {e}"))
+            .exchange(&request_bytes, MAX_RESPONSE_BYTES, |e| match e {
+                ReadToEndError::TooLong => SyncError::IrohResponseTooLarge {
+                    limit: MAX_RESPONSE_BYTES,
+                },
+                ReadToEndError::Read(_) => {
+                    SyncError::Network(format!("Failed to read response: {e}"))
+                }
             })
             .await?;
         JsonHandler::deserialize_response(&response).map_err(Into::into)
