@@ -279,10 +279,12 @@ Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
   among tracked databases (checked once a minute). Each round attempts to pull each `Active` peer's
   related databases. These rounds only receive data. To recover missed pushes or restart gaps
   in both directions, configure both peers to serve and to make authorized pulls from each other.
-- Only network failures enter the bounded in-memory retry queue, checked every 30 seconds
-  with exponential backoff from 2 to 64 seconds. After 10 attempts the sender drops the entry.
-  `flush()` reports incomplete delivery, including discarded work. A refusal or an unsupported
-  recipient proof requires a change of access or route, or an authorized pull.
+- Network failures (including retryable HTTP statuses) and local request overload can enter the
+  bounded in-memory retry queue, checked every 30 seconds with exponential backoff from 2 to 64
+  seconds. Application errors in sync replies are not network failures. After 10 attempts the
+  sender drops the entry. `flush()` reports incomplete delivery, including discarded work.
+  A refusal or an unsupported recipient proof requires a change of access or route, or an
+  authorized pull.
 - There is no connection health check or automatic reconnection beyond these rounds.
 
 These timers schedule attempts; they do not guarantee delivery, ordering or latency.
@@ -493,9 +495,10 @@ See [internal transport options](../internal/sync.md#transport-options) for deta
 ### Recover a large history over HTTP
 
 An authorized cold pull can exceed Iroh's 1 MiB encoded response limit. The
-request fails with a response read error (`stream too long`); even a configured
-HTTP alternative is not tried after a transfer starts. Retrying the same pull
-over Iroh with unchanged tips won't make the response smaller.
+request fails with `SyncError::IrohResponseTooLarge`; even a configured HTTP
+alternative is not tried after a transfer starts. Periodic sync can still pull
+other databases from the peer. Retrying the same pull over Iroh with unchanged
+tips won't make the response smaller.
 
 To pull from the **same peer** without changing access grants:
 
@@ -508,19 +511,14 @@ To pull from the **same peer** without changing access grants:
    as an authenticated encrypted tunnel. Otherwise use a trusted HTTPS origin.
    Request signatures do not encrypt the history or authenticate a plaintext
    HTTP server.
-2. On the receiver, register `HttpTransport` (no listener required). When no
-   other sync is running for this peer, save its original routes with
-   `get_peer_addresses(&owner, None)`, where `owner` is the already-known
-   Instance public key. Add the trusted route with
-   `sync.add_peer_address(&owner, Address::http(origin)).await?`, then use
-   `remove_peer_address(&owner, &address)` to leave only that route for the
-   retry. Leaving an Iroh address in the list still prefers Iroh.
-3. Call `sync.sync_tree_with_peer_as(&owner, &database_id, signing_key).await`
-   with the same authorized key as before (`None` for the enrolled device key).
-   This checks the handshake against `owner` before the tree exchange; don't
-   substitute an address-only pull that discovers whichever peer answers.
-   Restore the saved addresses with `add_peer_address` after the attempt, even
-   on error. Remove the HTTP address if it was added only for recovery.
+2. On the receiver, register `HttpTransport` (no listener required). Leave the
+   peer's stored routes alone.
+3. Call `sync.sync_tree_with_peer_over_http_as(&owner, origin, &database_id, signing_key).await?`,
+   where `owner` is the already-known Instance public key, `origin` is the trusted HTTP(S)
+   origin, and `signing_key` is the same authorized key as before (`None` for the enrolled
+   device key). The handshake must prove `owner` before the tree exchange. The tree and any
+   delegated proofs use only that origin for this call; no route is added, removed, or opted
+   into automatic fallback.
 4. Check the replica's Verified snapshot and read the expected data. HTTP can
    pull protected history but does not perform protected pushes. If the
    response exceeds HTTP's default 64 MiB budget, follow the receiver-side

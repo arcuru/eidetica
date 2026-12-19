@@ -102,6 +102,45 @@ impl Sync {
         result
     }
 
+    /// Synchronize a tree using one caller-supplied HTTP(S) origin, for example
+    /// to recover a history larger than Iroh's response limit.
+    ///
+    /// The handshake must prove `peer_pubkey` before any tree request. Use a
+    /// trusted HTTPS origin or a separately protected link: a peer handshake
+    /// does not make plaintext HTTP confidential or bind its subsequent requests.
+    /// The tree and its dependencies use only this origin, without changing
+    /// stored routes or their eligibility for automatic selection. As with
+    /// ordinary sync, this can record the tree relationship and send public
+    /// entries back, but HTTP cannot send protected entries back.
+    ///
+    /// See [`Self::sync_tree_with_peer_as`] for signing-key selection.
+    #[tracing::instrument(skip_all, fields(peer = %peer_pubkey, tree = %tree_id))]
+    pub async fn sync_tree_with_peer_over_http_as(
+        &self,
+        peer_pubkey: &PublicKey,
+        origin: &str,
+        tree_id: &ID,
+        signing_key: Option<&PrivateKey>,
+    ) -> Result<()> {
+        let address = Address::http(origin);
+        let mut operation = SyncOperation::new("sync_tree_http");
+        let span = operation.span();
+        let result = self
+            .with_selected_address(
+                &[address],
+                peer_pubkey,
+                &mut operation,
+                |address| async move {
+                    self.sync_tree_with_peer_at(&address, peer_pubkey, tree_id, signing_key, None)
+                        .await
+                },
+            )
+            .instrument(span)
+            .await;
+        operation.finish(&result);
+        result
+    }
+
     /// Continue a caller-owned diagnostic operation through route selection.
     pub(super) async fn sync_tree_with_peer_as_in_operation(
         &self,
