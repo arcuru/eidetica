@@ -7,9 +7,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use eidetica::Entry;
-use eidetica::Instance;
-use eidetica::NewAccount;
 use eidetica::auth::crypto::{PrivateKey, create_challenge_response, generate_keypair, sign_entry};
 use eidetica::auth::types::{
     DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey, TreeReference,
@@ -23,6 +20,7 @@ use eidetica::service::protocol::{
     ServiceResponse, read_frame, write_frame,
 };
 use eidetica::store::{DocStore, PasswordStore, Table};
+use eidetica::{Database, Entry, Error, Instance, NewAccount, Snapshot, WriteSource};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -926,6 +924,123 @@ async fn test_database_submit_signed_entry() {
         .await
         .unwrap();
     assert_eq!(fetched.id(), entries[0].id());
+}
+
+#[tokio::test]
+async fn test_entry_import_embedded() {
+    check_entry_import(false).await;
+}
+
+#[tokio::test]
+async fn test_entry_import_connected() {
+    check_entry_import(true).await;
+}
+
+async fn check_entry_import(connected: bool) {
+    for insert_raw in [true, false] {
+        let (socket_path, _shutdown, server, _dir) = start_test_server().await;
+        let (client, root, identity) = setup_db(&server, &socket_path, "alice").await;
+        let local_db = Database::open(&server, &root).await.unwrap();
+        let (instance, db) = if connected {
+            let db = Database::open_remote(&client, remote_conn(&client), &root, identity.clone())
+                .await
+                .unwrap();
+            (&client, db)
+        } else {
+            (&server, local_db.clone())
+        };
+
+        let ctx = remote_conn(&client)
+            .begin_transaction(root.clone(), identity.clone(), vec![], ReadScope::Verified)
+            .await
+            .unwrap();
+        let user = client.login_account("alice", "").await.unwrap();
+        let key = user
+            .get_signing_key(&user.get_default_key().unwrap())
+            .unwrap();
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "settings_tips": ctx.settings_tips,
+            "entropy": null,
+        }))
+        .unwrap();
+        let signed_entry = |parent: &Entry| {
+            Entry::builder(root.clone())
+                .set_parents(vec![parent.id()])
+                .set_height(parent.height() + 1)
+                .set_metadata(metadata.clone())
+                .build()
+                .unwrap()
+                .with_auth(|auth| auth.key = identity.clone())
+                .sign(&key)
+                .unwrap()
+        };
+        let genesis = local_db.get_entry(&root).await.unwrap();
+        let parent = signed_entry(&genesis);
+        let child = signed_entry(&parent);
+        let invalid = signed_entry(&child).with_auth(|auth| auth.signature = None);
+
+        let write = async |entry: Entry| {
+            let id = entry.id();
+            if insert_raw {
+                assert_eq!(db.insert_raw(entry).await?, id);
+            } else {
+                instance
+                    .put_entry(
+                        &root,
+                        VerificationStatus::Unverified,
+                        entry,
+                        WriteSource::Local,
+                    )
+                    .await?;
+            }
+            Ok::<_, Error>(())
+        };
+        let check_unaccepted = |result: eidetica::Result<()>| {
+            if connected {
+                let error = result.expect_err("the daemon must not acknowledge unaccepted entries");
+                assert!(matches!(error, Error::Transaction(error)
+                    if matches!(*error, eidetica::transaction::TransactionError::EntryValidationFailed)));
+            } else {
+                result.expect("embedded staging does not validate entries");
+            }
+        };
+
+        // The child is well signed but cannot be verified until its parent arrives.
+        let before = db.snapshot().await.unwrap();
+        check_unaccepted(write(child.clone()).await);
+        assert_eq!(server.backend().get(&child.id()).await.unwrap(), child);
+        assert_eq!(db.snapshot().await.unwrap(), before);
+        assert!(
+            db.clone()
+                .allow_unverified()
+                .snapshot()
+                .await
+                .unwrap()
+                .contains(&child.id())
+        );
+        if !connected {
+            assert_eq!(db.verify().await.unwrap().still_unverified, 1);
+        }
+
+        write(parent).await.unwrap();
+        if !connected {
+            assert_eq!(db.verify().await.unwrap().verified, 2);
+        }
+        let accepted = Snapshot::new(vec![child.id()]);
+        assert_eq!(db.snapshot().await.unwrap(), accepted);
+
+        // The same socket error also covers a definitive rejection.
+        check_unaccepted(write(invalid.clone()).await);
+        assert_eq!(server.backend().get(&invalid.id()).await.unwrap(), invalid);
+        if !connected {
+            assert_eq!(db.verify().await.unwrap().failed, 1);
+        }
+        assert_eq!(db.snapshot().await.unwrap(), accepted);
+        assert_eq!(
+            db.clone().allow_unverified().snapshot().await.unwrap(),
+            accepted
+        );
+    }
 }
 
 /// Exercise encrypted store roundtrip.
