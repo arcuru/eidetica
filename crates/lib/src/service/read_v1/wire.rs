@@ -57,7 +57,8 @@ pub(super) fn identity(value: &SigKey, pubkey: &PublicKey) -> Result<SignerIdent
     }
     let hint = match (&hint.pubkey, &hint.name, hint.is_global) {
         (_, None, true) => Hint::Global(true),
-        (Some(key), None, false) => Hint::Key(key.to_prefixed_string()),
+        // Native lookup prefers a public key over a name when both are set.
+        (Some(key), _, false) => Hint::Key(key.to_prefixed_string()),
         (None, Some(name), false) => Hint::Name(name.clone()),
         _ => return Err(ReadError::InvalidData("invalid signer hint")),
     };
