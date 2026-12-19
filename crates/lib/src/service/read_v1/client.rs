@@ -10,7 +10,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Endpoint};
 
 use crate::{
-    ID,
+    Entry, ID,
     database::DatabaseKey,
     state::{ReadContext, ReadScope},
 };
@@ -18,7 +18,8 @@ use crate::{
 use super::{
     ReadError, Source,
     wire::{
-        self, Challenge, End, Outcome, Plan, ReadFrame, ReadInput, read_frame, read_input,
+        self, Challenge, End, EntryFrame, EntryInput, EntryQuery, EntryResult, Outcome, Plan,
+        ReadFrame, ReadInput, entry_frame, entry_input, entry_result, read_frame, read_input,
         reads_client::ReadsClient,
     },
 };
@@ -34,6 +35,7 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
+    get_entry: bool,
 }
 
 impl ReadClient {
@@ -76,7 +78,85 @@ impl ReadClient {
             .producer
             .try_into()
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
-        Ok(Self { rpc, producer })
+        Ok(Self {
+            rpc,
+            producer,
+            get_entry: capabilities.get_entry,
+        })
+    }
+
+    /// Look up a stored Entry under current Read. `None` means the ID was
+    /// absent, not that access was denied. A hit is not evidence of Verified
+    /// status or signature validity. No history or legacy fallback is used.
+    pub async fn get_entry(
+        &self,
+        key: &DatabaseKey,
+        database: &ID,
+        id: &ID,
+    ) -> Result<Option<Entry>, ReadError> {
+        use entry_frame::Frame;
+        if !self.get_entry {
+            return Err(ReadError::Unsupported);
+        }
+        let public = key.public_key();
+        let query = EntryQuery {
+            revision: wire::REVISION,
+            database: database.to_string(),
+            public_key: public.to_prefixed_string(),
+            identity: Some(wire::identity(key.identity(), &public)?),
+            id: id.to_string(),
+        };
+        let (plan, id) = Plan::entry(query.clone()).map_err(local_error)?;
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(EntryInput {
+            frame: Some(entry_input::Frame::Query(query)),
+        })
+        .map_err(|_| ReadError::Incomplete)?;
+        let mut request = tonic::Request::new(ReceiverStream::new(recv));
+        request.set_timeout(CALL_TIMEOUT);
+        let mut body = timeout_at(deadline, self.rpc.clone().get_entry(request))
+            .await
+            .map_err(|_| ReadError::Incomplete)?
+            .map_err(|_| ReadError::Incomplete)?
+            .into_inner();
+        let challenge = match entry_frame(&mut body, deadline).await? {
+            Frame::Challenge(challenge) => challenge,
+            Frame::Result(result) => {
+                drop(send);
+                clean_end(&mut body, deadline).await?;
+                return Err(match result.outcome {
+                    Some(entry_result::Outcome::Failure(code)) => failure_code(code),
+                    _ => ReadError::InvalidData("Entry result before proof"),
+                });
+            }
+        };
+        self.check_challenge(&challenge)?;
+        let proof = key
+            .signing_key()
+            .sign(&plan.entry_transcript(&challenge, &id));
+        timeout_at(
+            deadline,
+            send.send(EntryInput {
+                frame: Some(entry_input::Frame::Signature(proof)),
+            }),
+        )
+        .await
+        .map_err(|_| ReadError::Incomplete)?
+        .map_err(|_| ReadError::Incomplete)?;
+        drop(send);
+        let Frame::Result(result) = entry_frame(&mut body, deadline).await? else {
+            return Err(ReadError::InvalidData("duplicate challenge"));
+        };
+        clean_end(&mut body, deadline).await?;
+        decode_entry(result, database, &id)
+    }
+
+    fn check_challenge(&self, challenge: &Challenge) -> Result<(), ReadError> {
+        if challenge.producer.as_slice() != self.producer || challenge.nonce.len() != 32 {
+            return Err(ReadError::InvalidData("unrecognized producer or challenge"));
+        }
+        Ok(())
     }
 
     /// Acquire one Verified database-root cut. Current Read is required.
@@ -90,10 +170,7 @@ impl ReadClient {
             require: Vec::new(),
             operation: Some(wire::query::Operation::Capture(wire::Capture {})),
         };
-        let plan = Plan::parse(query.clone()).map_err(|err| match err {
-            ReadError::Limit => ReadError::LocalLimit,
-            err => err,
-        })?;
+        let plan = Plan::parse(query.clone()).map_err(local_error)?;
         let deadline = Instant::now() + CALL_TIMEOUT;
         let (send, recv) = mpsc::channel(1);
         send.try_send(ReadInput {
@@ -123,10 +200,7 @@ impl ReadClient {
             }
             _ => return Err(ReadError::Incomplete),
         };
-        let Challenge { producer, nonce } = &challenge;
-        if producer.as_slice() != self.producer || nonce.len() != 32 {
-            return Err(ReadError::InvalidData("unrecognized producer or challenge"));
-        }
+        self.check_challenge(&challenge)?;
         let proof = key.signing_key().sign(&plan.transcript(&challenge));
         timeout_at(
             deadline,
@@ -169,20 +243,65 @@ impl ReadClient {
     }
 }
 
+fn local_error(error: ReadError) -> ReadError {
+    match error {
+        ReadError::Limit => ReadError::LocalLimit,
+        other => other,
+    }
+}
+
+fn decode_entry(result: EntryResult, database: &ID, id: &ID) -> Result<Option<Entry>, ReadError> {
+    use entry_result::Outcome::*;
+    let bytes = match result.outcome {
+        Some(Miss(_)) => return Ok(None),
+        Some(Failure(code)) => return Err(failure_code(code)),
+        Some(Data(bytes)) if bytes.len() <= wire::ENTRY_BYTES => bytes,
+        _ => return Err(ReadError::InvalidData("invalid Entry result")),
+    };
+    let entry: Entry = serde_ipld_dagcbor::from_slice(&bytes)
+        .map_err(|_| ReadError::InvalidData("invalid Entry"))?;
+    if entry
+        .canonical_bytes()
+        .map_err(|_| ReadError::InvalidData("invalid Entry"))?
+        != bytes
+        || entry.id_ref() != id
+        || entry.root().as_ref().unwrap_or(id) != database
+    {
+        return Err(ReadError::InvalidData("Entry does not match request"));
+    }
+    Ok(Some(entry))
+}
+
+async fn entry_frame(
+    body: &mut Streaming<EntryFrame>,
+    deadline: Instant,
+) -> Result<entry_frame::Frame, ReadError> {
+    message(body, deadline)
+        .await?
+        .ok_or(ReadError::Incomplete)?
+        .frame
+        .ok_or(ReadError::InvalidData("unknown Entry frame"))
+}
+
+async fn message<T>(body: &mut Streaming<T>, deadline: Instant) -> Result<Option<T>, ReadError> {
+    timeout_at(deadline, body.message())
+        .await
+        .map_err(|_| ReadError::Incomplete)?
+        .map_err(|_| ReadError::Incomplete)
+}
+
 async fn receive(
     body: &mut Streaming<ReadFrame>,
     deadline: Instant,
 ) -> Result<Option<read_frame::Frame>, ReadError> {
-    timeout_at(deadline, body.message())
-        .await
-        .map_err(|_| ReadError::Incomplete)?
-        .map_err(|_| ReadError::Incomplete)?
+    message(body, deadline)
+        .await?
         .map(|m| m.frame.ok_or(ReadError::InvalidData("unknown frame")))
         .transpose()
 }
 
-async fn clean_end(body: &mut Streaming<ReadFrame>, deadline: Instant) -> Result<(), ReadError> {
-    match receive(body, deadline).await {
+async fn clean_end<T>(body: &mut Streaming<T>, deadline: Instant) -> Result<(), ReadError> {
+    match message(body, deadline).await {
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(ReadError::InvalidData("frame after terminal")),
         Err(_) => Err(ReadError::Incomplete),
@@ -193,14 +312,18 @@ fn failure(end: End) -> ReadError {
     if end.context.is_some() {
         return ReadError::InvalidData("failure with success context");
     }
-    match Outcome::try_from(end.outcome) {
+    failure_code(end.outcome)
+}
+
+fn failure_code(code: i32) -> ReadError {
+    match Outcome::try_from(code) {
         Ok(Outcome::Refused) => ReadError::Refused,
         Ok(Outcome::Denied) => ReadError::Denied,
         Ok(Outcome::InvalidBoundary) => ReadError::InvalidBoundary,
         Ok(Outcome::UnavailableHistory) => ReadError::UnavailableHistory,
         Ok(Outcome::Unsupported) => ReadError::Unsupported,
         Ok(Outcome::Limit) => ReadError::Limit,
-        _ => ReadError::InvalidData("missing Start or unknown terminal outcome"),
+        _ => ReadError::InvalidData("invalid failure outcome"),
     }
 }
 

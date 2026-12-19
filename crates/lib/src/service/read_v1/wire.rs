@@ -19,6 +19,8 @@ pub(super) use pb::*;
 
 pub(super) const REVISION: u32 = 1;
 pub(super) const MESSAGE_BYTES: usize = 128 * 1024;
+// Leave room for the nested frame/result/bytes tags and lengths.
+pub(super) const ENTRY_BYTES: usize = MESSAGE_BYTES - 12;
 pub(super) const MAX_TIPS: usize = 64;
 pub(super) const ACTIVE_READS: usize = 4;
 
@@ -118,19 +120,36 @@ impl Plan {
         {
             return Err(ReadError::Unsupported);
         }
-        let database = id(&request.database)?;
-        let key =
-            PublicKey::from_prefixed_string(&request.public_key).map_err(|_| ReadError::Denied)?;
-        if key.to_prefixed_string() != request.public_key {
+        Self::signer(&request.database, &request.public_key, request.identity)
+    }
+
+    pub fn entry(request: EntryQuery) -> Result<(Self, ID), ReadError> {
+        if request.revision != REVISION {
+            return Err(ReadError::Unsupported);
+        }
+        Ok((
+            Self::signer(&request.database, &request.public_key, request.identity)?,
+            id(&request.id)?,
+        ))
+    }
+
+    fn signer(
+        database: &str,
+        public_key: &str,
+        identity: Option<SignerIdentity>,
+    ) -> Result<Self, ReadError> {
+        let database = id(database)?;
+        let key = PublicKey::from_prefixed_string(public_key).map_err(|_| ReadError::Denied)?;
+        if key.to_prefixed_string() != public_key {
             return Err(ReadError::Denied);
         }
-        let identity = request.identity.ok_or(ReadError::Denied)?;
+        let identity = identity.ok_or(ReadError::Denied)?;
         if identity.delegation.len() > MAX_DELEGATION_STEPS {
             return Err(ReadError::Limit);
         }
         use signer_identity::Hint;
         let hint = match identity.hint {
-            Some(Hint::Key(k)) if k == request.public_key => KeyHint::from_pubkey(&key),
+            Some(Hint::Key(k)) if k == public_key => KeyHint::from_pubkey(&key),
             Some(Hint::Name(name)) => KeyHint::from_name(name),
             Some(Hint::Global(true)) if identity.delegation.is_empty() => KeyHint::global(&key),
             _ => return Err(ReadError::Denied),
@@ -159,11 +178,23 @@ impl Plan {
 
     // A canonical, length-delimited semantic transcript; not Protobuf bytes.
     pub fn transcript(&self, challenge: &Challenge) -> Vec<u8> {
+        self.proof(challenge, None)
+    }
+
+    pub fn entry_transcript(&self, challenge: &Challenge, id: &ID) -> Vec<u8> {
+        self.proof(challenge, Some(id))
+    }
+
+    fn proof(&self, challenge: &Challenge, entry: Option<&ID>) -> Vec<u8> {
         fn field(dst: &mut Vec<u8>, data: &[u8]) {
             dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
             dst.extend_from_slice(data);
         }
-        let mut dst = b"eidetica.service.v1/Reads/Read\0".to_vec();
+        let mut dst = if entry.is_some() {
+            b"eidetica.service.v1/Reads/GetEntry\0".to_vec()
+        } else {
+            b"eidetica.service.v1/Reads/Read\0".to_vec()
+        };
         dst.extend_from_slice(&REVISION.to_be_bytes());
         field(&mut dst, &challenge.producer);
         field(&mut dst, &challenge.nonce);
@@ -186,7 +217,11 @@ impl Plan {
         for step in path {
             field(&mut dst, step.tree.to_string().as_bytes());
         }
-        dst.push(1); // Capture has no caller-supplied fields.
+        if let Some(id) = entry {
+            field(&mut dst, id.to_string().as_bytes());
+        } else {
+            dst.push(1); // Capture has no caller-supplied fields.
+        }
         dst
     }
 

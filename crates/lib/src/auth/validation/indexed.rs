@@ -44,7 +44,7 @@ impl<'a> IndexedAuthority<'a> {
     }
 
     /// Bound the cuts and cumulative Entry evidence for one point request.
-    #[cfg(all(test, unix, feature = "service-read-v1"))]
+    #[cfg(all(unix, feature = "service-read-v1"))]
     pub(crate) fn for_point(instance: &'a Instance, max_evidence_bytes: usize) -> Result<Self> {
         let mut authority = Self::new(instance)?;
         authority.remaining_evidence_bytes = Some(max_evidence_bytes);

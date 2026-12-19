@@ -6,8 +6,6 @@
 //! independently authenticated remote or an independently verified replica.
 
 mod client;
-// Keep native point reads off the wire until the operation is negotiated.
-#[cfg(test)]
 mod point;
 mod server;
 mod wire;
@@ -30,7 +28,7 @@ pub struct Source {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReadError {
-    #[error("daemon refused bounded Capture")]
+    #[error("daemon refused bounded read")]
     Refused,
     #[error("read permission or signer proof denied")]
     Denied,

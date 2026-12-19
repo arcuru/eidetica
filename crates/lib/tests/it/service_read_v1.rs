@@ -3,11 +3,12 @@
 use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use eidetica::{
-    Database, DatabaseKey, Error, Instance, NewAccount,
+    Database, DatabaseKey, Error, ID, Instance, NewAccount,
     auth::{AuthKey, KeyHint, Permission, PrivateKey, SigKey},
     crdt::Doc,
     service::read_v1::{ReadClient, ReadError, ReadServer},
     state::{ReadScope, StateError, StateReader},
+    store::DocStore,
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -39,7 +40,17 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
         Err(ReadError::Refused)
     ));
     assert!(matches!(
+        client
+            .get_entry(&owner, blocked.root_id(), blocked.root_id())
+            .await,
+        Err(ReadError::Refused)
+    ));
+    assert!(matches!(
         client.capture(&member, root).await,
+        Err(ReadError::Denied)
+    ));
+    assert!(matches!(
+        client.get_entry(&member, root, root).await,
         Err(ReadError::Denied)
     ));
     let admin = DatabaseKey::new(session.get_signing_key(&session.get_default_key()?)?);
@@ -64,6 +75,12 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
             .await
     })
     .await?;
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("content")
+        .await?
+        .set("value", "tip payload")
+        .await?;
+    let tip = tx.commit().await?;
     let native = StateReader::new(&instance, &member)
         .capture(root, ReadScope::Verified)
         .await?;
@@ -99,6 +116,21 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
         Err(ReadError::Denied)
     ));
 
+    for id in [root, &tip] {
+        let expected = db.get_entry(id).await?;
+        let entry = client
+            .get_entry(&member, root, id)
+            .await?
+            .expect("authorized entry should exist");
+        assert_eq!(entry.canonical_bytes()?, expected.canonical_bytes()?);
+    }
+    let missing = ID::from_dagcbor_bytes(b"missing read-v1 entry");
+    assert!(client.get_entry(&member, root, &missing).await?.is_none());
+    // Read on the requested database does not expose an Entry owned by the users DB.
+    assert!(matches!(
+        client.get_entry(&member, root, &users).await,
+        Err(ReadError::Denied)
+    ));
     let key = member.public_key();
     db.with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&key).await })
         .await?;
@@ -109,6 +141,21 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
     assert!(matches!(
         client.capture(&member, root).await,
         Err(ReadError::Denied)
+    ));
+    assert!(matches!(
+        client.get_entry(&member, root, root).await,
+        Err(ReadError::Denied)
+    ));
+
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("content")
+        .await?
+        .set("value", "x".repeat(128 * 1024 + 1))
+        .await?;
+    let oversized = tx.commit().await?;
+    assert!(matches!(
+        client.get_entry(&owner, root, &oversized).await,
+        Err(ReadError::Limit)
     ));
     drop((client, stop));
     timeout(Duration::from_secs(5), task).await???;
