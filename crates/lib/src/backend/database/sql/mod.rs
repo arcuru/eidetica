@@ -1616,6 +1616,10 @@ impl BackendImpl for SqlxBackend {
         storage::replace_blob_pins(self, user_id, database_id, wanted).await
     }
 
+    async fn blob_pins_for(&self, user_id: &str, database_id: &str) -> Result<BTreeSet<ID>> {
+        storage::blob_pins_for(self.pool(), user_id, database_id).await
+    }
+
     async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
         storage::has_blob_pin(self, user_id, database_id, blob_cid).await
     }

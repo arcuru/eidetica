@@ -1,6 +1,6 @@
 //! Core storage operations for InMemory database
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry as MapEntry};
 
 use super::{InMemoryInner, NonFailedState, VerifiedState};
 use crate::{
@@ -824,11 +824,11 @@ pub(crate) fn all_blob_meta(inner: &InMemoryInner) -> Vec<crate::backend::BlobMe
 
 /// Pin a blob for `(user, database)`. Idempotent.
 pub(crate) fn pin_blob(inner: &mut InMemoryInner, user_id: &str, database_id: &str, blob_cid: &ID) {
-    inner.blob_pins.insert((
-        user_id.to_string(),
-        database_id.to_string(),
-        blob_cid.clone(),
-    ));
+    inner
+        .blob_pins
+        .entry((user_id.to_owned(), database_id.to_owned()))
+        .or_default()
+        .insert(blob_cid.clone());
 }
 
 /// Remove a `(user, database, blob)` pin. Returns whether it existed.
@@ -838,20 +838,42 @@ pub(crate) fn unpin_blob(
     database_id: &str,
     blob_cid: &ID,
 ) -> bool {
-    inner.blob_pins.remove(&(
-        user_id.to_string(),
-        database_id.to_string(),
-        blob_cid.clone(),
-    ))
+    let MapEntry::Occupied(mut pins) = inner
+        .blob_pins
+        .entry((user_id.to_owned(), database_id.to_owned()))
+    else {
+        return false;
+    };
+    let removed = pins.get_mut().remove(blob_cid);
+    if pins.get().is_empty() {
+        pins.remove();
+    }
+    removed
+}
+
+pub(crate) fn blob_pins_for<'a>(
+    inner: &'a InMemoryInner,
+    user_id: &str,
+    database_id: &str,
+) -> Option<&'a BTreeSet<ID>> {
+    inner
+        .blob_pins
+        .get(&(user_id.to_owned(), database_id.to_owned()))
+}
+
+/// Flatten the grouped roots for the engine inventory and the v5 snapshot format.
+pub(crate) fn all_blob_pins(
+    inner: &InMemoryInner,
+) -> impl Iterator<Item = (String, String, ID)> + '_ {
+    inner.blob_pins.iter().flat_map(|((user, database), pins)| {
+        pins.iter()
+            .map(move |cid| (user.clone(), database.clone(), cid.clone()))
+    })
 }
 
 /// The GC root set: every distinct blob CID with at least one live pin.
-pub(crate) fn pinned_cids(inner: &InMemoryInner) -> std::collections::HashSet<ID> {
-    inner
-        .blob_pins
-        .iter()
-        .map(|(_, _, cid)| cid.clone())
-        .collect()
+pub(crate) fn pinned_cids(inner: &InMemoryInner) -> HashSet<ID> {
+    inner.blob_pins.values().flatten().cloned().collect()
 }
 
 /// Total bytes of the distinct blobs pinned by `user_id` (a blob counts once
@@ -860,10 +882,10 @@ pub(crate) fn pinned_size_by_user(inner: &InMemoryInner, user_id: &str) -> u64 {
     inner
         .blob_pins
         .iter()
-        .filter(|(u, _, _)| u == user_id)
-        .map(|(_, _, cid)| cid.clone())
-        .collect::<std::collections::HashSet<_>>()
-        .iter()
+        .filter(|((user, _), _)| user == user_id)
+        .flat_map(|(_, pins)| pins)
+        .collect::<HashSet<_>>()
+        .into_iter()
         .filter_map(|cid| inner.blobs.get(cid).map(|d| d.len() as u64))
         .sum()
 }
