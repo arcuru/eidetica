@@ -706,9 +706,26 @@ async fn scoped_mixed_revocation_rejects_descendant_with_old_settings_pin() {
         member_db.current_permission().await.is_err(),
         "losing scoped proofs must not resurrect a revoked live grant"
     );
-    assert!(
-        fx.target.current_permission().await.is_err(),
-        "a missing current authority cut fails closed"
+    assert!(fx.target.current_permission().await.unwrap().can_admin());
+    // The target borrowed scoped proof from the Identity, unlike the
+    // unrelated tree. Its old shared cut must now be rebuilt as well.
+    fx.instance
+        .demote_to_unverified(fx.identity.root_id(), fx.identity.root_id())
+        .await
+        .unwrap();
+    assert!(fx.target.current_permission().await.is_err());
+    let backend = fx.instance.require_local_engine().unwrap();
+    backend.reset_local_verification().await.unwrap();
+    assert!(member_db.current_permission().await.is_err());
+    assert_eq!(
+        backend
+            .scoped_required_snapshot(
+                fx.target.root_id(),
+                backend.scoped_generation().await.unwrap()
+            )
+            .await
+            .unwrap(),
+        Snapshot::from([revocation.id()])
     );
     fx.identity
         .verify_scoped(&Snapshot::from(&fx.i1), Selection::All)
@@ -732,6 +749,16 @@ async fn scoped_mixed_revocation_rejects_descendant_with_old_settings_pin() {
     );
     assert!(fx.target.current_permission().await.unwrap().can_admin());
     assert!(member_db.current_permission().await.is_err());
+    assert!(
+        backend
+            .scoped_required_snapshot(
+                fx.target.root_id(),
+                backend.scoped_generation().await.unwrap()
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     assert_eq!(
         fx.target

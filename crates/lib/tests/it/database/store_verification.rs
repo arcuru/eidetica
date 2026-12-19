@@ -694,10 +694,24 @@ async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
     assert!(f.db.transaction_scoped(&named_view).await.is_err());
     assert!(
         engine
+            .publish_scoped_decisions(all_view.report().generation, &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        engine
             .scoped_decision(&c.id(), engine.scoped_generation().await.unwrap())
             .await
             .unwrap()
             .is_none()
+    );
+    f.db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert!(
+        engine
+            .scoped_required_snapshot(f.db.root_id(), engine.scoped_generation().await.unwrap())
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 

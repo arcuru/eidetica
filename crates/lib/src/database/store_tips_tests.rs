@@ -664,6 +664,38 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
         assert_observation_reads(memory, label, &selected, 6);
     }
 
+    // Rebuilding only legacy labels must not clear a delegated trust debt.
+    let cut = authority.snapshot().await?;
+    authority
+        .verify_scoped(&cut, super::scoped::Selection::All)
+        .await?;
+    instance
+        .demote_to_unverified(authority.root_id(), &history[0])
+        .await?;
+    authority.verify().await?;
+    memory.start_read_trace();
+    assert_eq!(
+        session
+            .try_verified_store_tips(db.root_id(), "content")
+            .await?,
+        None
+    );
+    assert_observation_reads(
+        memory,
+        "delegated rebuild pending",
+        &[db.root_id(), &delegate],
+        2,
+    );
+    authority
+        .verify_scoped(&cut, super::scoped::Selection::All)
+        .await?;
+    assert!(
+        session
+            .try_verified_store_tips(db.root_id(), "content")
+            .await?
+            .is_some()
+    );
+
     // While the delegated tree has an unsettled update, stale authority is
     // insufficient. In particular this must not promote the pending update.
     let revoke = authority.new_transaction().await?;
@@ -690,6 +722,9 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
         VerificationStatus::Unverified
     );
     authority.verify().await?;
+    authority
+        .verify_scoped(&cut, super::scoped::Selection::All)
+        .await?;
     for observer in [&instance, &remote] {
         assert!(
             signer
@@ -737,6 +772,11 @@ pub(super) async fn pause_after_tip_selection(tree: &ID) {
 async fn verified_store_tips_discard_boundary_changed_during_selection() -> Result<()> {
     let (instance, db, signer) = fixture(Box::new(InMemory::new())).await?;
     let tip = append(&db, 1).await?;
+    db.verify_scoped(
+        &crate::Snapshot::from([tip.clone()]),
+        super::scoped::Selection::All,
+    )
+    .await?;
     let (selected, selected_at) = tokio::sync::oneshot::channel();
     let (resume, resume_at) = tokio::sync::oneshot::channel();
     *AFTER_TIP_SELECTION.lock().unwrap() = Some((db.root_id().clone(), selected, resume_at));
@@ -754,6 +794,11 @@ async fn verified_store_tips_discard_boundary_changed_during_selection() -> Resu
     // Exercise backend-side status maintenance, which does not participate in
     // Instance locking. The selected Entry was already loaded and checked.
     instance.demote_to_unverified(db.root_id(), &tip).await?;
+    // The legacy frontier is identical again; only scoped debt changed.
+    instance
+        .require_local_engine()?
+        .update_verification_status(&tip, VerificationStatus::Verified)
+        .await?;
     resume.send(()).unwrap();
     assert_eq!(read.await.unwrap()?, None);
     Ok(())
