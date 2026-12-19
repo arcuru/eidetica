@@ -1220,16 +1220,13 @@ async fn dispatch_database_op(
         }
         DatabaseOp::BeginStoreStateStaging { request } => {
             let request = session_store_state_request(request, login_id, &root_id)?;
-            if !instance
+            let engine = instance
                 .backend()
                 .local_engine()
-                .is_some_and(|engine| engine.supports_private_cache_admission())
-            {
-                return Err(BackendError::StoreStateStorageUnsupported.into());
-            }
-            let backend = instance
-                .backend()
-                .begin_store_state_staging(request.clone())
+                .filter(|engine| engine.supports_private_cache_admission())
+                .ok_or(BackendError::StoreStateStorageUnsupported)?;
+            let backend = engine
+                .begin_service_store_state_staging(request.clone())
                 .await?;
             let token = random_token();
             ctx.staging.lock().unwrap().insert(

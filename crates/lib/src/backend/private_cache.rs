@@ -68,6 +68,10 @@ pub(super) fn check(
     Ok(())
 }
 
+pub(super) fn check_retention(count: usize, bytes: u64) -> crate::Result<()> {
+    check(RETAINED, count, bytes, "private cache retention budget")
+}
+
 fn refused(reason: &str) -> BackendError {
     BackendError::StoreStateNotRetained {
         reason: reason.into(),

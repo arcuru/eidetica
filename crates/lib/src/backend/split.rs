@@ -40,6 +40,13 @@ pub trait DerivedCacheStorage: Send + Sync {
 
     async fn resolve_store_state(&self, request: &StoreStateRequest) -> Result<Option<RecordView>>;
     async fn begin_store_state_staging(&self, request: StoreStateRequest) -> Result<StagingToken>;
+    /// See [`BackendImpl::begin_service_store_state_staging`].
+    async fn begin_service_store_state_staging(
+        &self,
+        request: StoreStateRequest,
+    ) -> Result<StagingToken> {
+        self.begin_store_state_staging(request).await
+    }
     async fn stage_store_state_records(
         &self,
         token: &StagingToken,
@@ -92,6 +99,14 @@ macro_rules! derived_cache_storage_via {
             ) -> $crate::Result<$crate::backend::StagingToken> {
                 let $this = self;
                 $crate::backend::BackendImpl::begin_store_state_staging($inner, request).await
+            }
+            async fn begin_service_store_state_staging(
+                &self,
+                request: $crate::backend::StoreStateRequest,
+            ) -> $crate::Result<$crate::backend::StagingToken> {
+                let $this = self;
+                $crate::backend::BackendImpl::begin_service_store_state_staging($inner, request)
+                    .await
             }
             async fn stage_store_state_records(
                 &self,
@@ -292,6 +307,21 @@ impl BackendImpl for SplitBackend {
         } else {
             let token = self.primary.begin_store_state_staging(request).await?;
             Ok(tag_token(Owner::Primary, token))
+        }
+    }
+
+    async fn begin_service_store_state_staging(
+        &self,
+        request: StoreStateRequest,
+    ) -> Result<StagingToken> {
+        if request.lifecycle == StoreStateLifecycle::Derived {
+            let token = self
+                .cache
+                .begin_service_store_state_staging(request)
+                .await?;
+            Ok(tag_token(Owner::Cache, token))
+        } else {
+            self.begin_store_state_staging(request).await
         }
     }
 

@@ -1288,7 +1288,14 @@ impl BackendImpl for SqlxBackend {
     }
 
     async fn begin_store_state_staging(&self, request: StoreStateRequest) -> Result<StagingToken> {
-        storage::begin_store_state_staging(self, request).await
+        storage::begin_store_state_staging(self, request, false).await
+    }
+
+    async fn begin_service_store_state_staging(
+        &self,
+        request: StoreStateRequest,
+    ) -> Result<StagingToken> {
+        storage::begin_store_state_staging(self, request, true).await
     }
 
     async fn stage_store_state_records(

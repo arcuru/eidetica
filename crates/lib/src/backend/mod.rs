@@ -442,6 +442,17 @@ pub trait BackendImpl: Send + Sync + Any {
         Err(BackendError::StoreStateStorageUnsupported.into())
     }
 
+    /// Start a service build after the daemon has authorized and bound its
+    /// private Derived target. Storage may refuse a new target at the live
+    /// retention count limit. This is not a reservation; Publish still checks
+    /// admission and adopts an exact winner.
+    async fn begin_service_store_state_staging(
+        &self,
+        request: StoreStateRequest,
+    ) -> Result<StagingToken> {
+        self.begin_store_state_staging(request).await
+    }
+
     /// Add a chunk of records to a private build.
     async fn stage_store_state_records(
         &self,

@@ -15,7 +15,7 @@ use eidetica::auth::types::{
     DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey, TreeReference,
 };
 use eidetica::backend::database::InMemory;
-use eidetica::backend::{ProjectionDescriptor, StoreStateRequest, VerificationStatus};
+use eidetica::backend::{BackendImpl, ProjectionDescriptor, StoreStateRequest, VerificationStatus};
 use eidetica::crdt::Doc;
 use eidetica::service::ServiceServer;
 use eidetica::service::protocol::{
@@ -65,15 +65,21 @@ async fn start_test_server_with_token_ttls(
     staging_ttl: Duration,
     published_view_ttl: Duration,
 ) -> (PathBuf, watch::Sender<()>, Instance, TempDir) {
+    start_test_server_with_backend(Box::new(InMemory::new()), staging_ttl, published_view_ttl).await
+}
+
+async fn start_test_server_with_backend(
+    backend: Box<dyn BackendImpl>,
+    staging_ttl: Duration,
+    published_view_ttl: Duration,
+) -> (PathBuf, watch::Sender<()>, Instance, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket_path = dir.path().join("test.sock");
-    let (instance, _admin) = Instance::create_backend(
-        Box::new(InMemory::new()),
-        eidetica::NewAccount::passwordless("admin"),
-    )
-    .await
-    .unwrap();
+    let (instance, _admin) =
+        Instance::create_backend(backend, eidetica::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
     let (tx, rx) = watch::channel(());
     let server = ServiceServer::bind_with_token_idle_ttl_for_test(
         instance.clone(),

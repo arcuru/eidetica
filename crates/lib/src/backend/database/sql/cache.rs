@@ -210,18 +210,20 @@ pub(super) async fn check_private_staging(
     )
 }
 
+pub(super) async fn private_retained_usage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    login: &str,
+) -> Result<(usize, u64)> {
+    private_usage(tx, StoreStateLifecycle::Derived, 1, Some(login)).await
+}
+
 pub(super) async fn check_private_retention(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     login: &str,
     size: u64,
 ) -> Result<()> {
-    let (count, bytes) = private_usage(tx, StoreStateLifecycle::Derived, 1, Some(login)).await?;
-    private_cache::check(
-        private_cache::RETAINED,
-        count + 1,
-        bytes + size,
-        "private cache retention budget",
-    )
+    let (count, bytes) = private_retained_usage(tx, login).await?;
+    private_cache::check_retention(count + 1, bytes + size)
 }
 
 /// Copied recency and reclaimed IDs to acknowledge only after commit.

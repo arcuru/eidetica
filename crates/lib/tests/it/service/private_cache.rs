@@ -186,6 +186,179 @@ fn assert_invalid_token(error: eidetica::Error) {
 }
 
 #[tokio::test]
+async fn private_cache_retained_capacity_in_memory() {
+    check_retained_capacity(Box::new(InMemory::new()), false).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn private_cache_retained_capacity_sqlite() {
+    use eidetica::backend::database::Sqlite;
+    check_retained_capacity(Box::new(Sqlite::in_memory().await.unwrap()), false).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn private_cache_retained_capacity_split_sqlite() {
+    use eidetica::backend::{SplitBackend, database::SqliteCache};
+    let cache = SqliteCache::in_memory(DerivedCachePolicy::default())
+        .await
+        .unwrap();
+    check_retained_capacity(
+        Box::new(SplitBackend::new(
+            Box::new(InMemory::new()),
+            Box::new(cache),
+        )),
+        true,
+    )
+    .await;
+}
+
+async fn check_retained_capacity(backend: Box<dyn BackendImpl>, proof_only: bool) {
+    use eidetica::account::AccountSigner;
+
+    let ttl = Duration::from_secs(5 * 60);
+    let (socket, _tx, server, _dir) = start_test_server_with_backend(backend, ttl, ttl).await;
+    let mut owner = server.login_account("admin", "").await.unwrap();
+    let key = owner.get_default_key().unwrap();
+    let db = owner.create_database(Doc::new(), &key).await.unwrap();
+    let root = db.root_id();
+    let (private, reader) = generate_keypair();
+    let (reader, signer) = if proof_only {
+        (reader, Some(AccountSigner::new(root.clone(), private)))
+    } else {
+        (new_reader(&server, "reader").await, None)
+    };
+    set_permission(&db, &reader, Permission::Read).await;
+    let identity = SigKey::from_pubkey(&reader);
+    let url = format!("unix://{}", socket.display());
+    let client = match &signer {
+        Some(signer) => signer.connect(&url).await.unwrap(),
+        None => login_client(&socket, "reader").await,
+    };
+    let conn = remote_conn(&client);
+
+    for n in 0..127 {
+        publish_remote_state(
+            &conn,
+            &identity,
+            derived_request(root, &format!("fill-{n}")),
+            vec![],
+        )
+        .await;
+    }
+    let exact = derived_request(root, "last-slot");
+    // Same-target and different-target builds can start before the last slot
+    // is consumed. Begin is advisory; Publish must still arbitrate both races.
+    let new_target = StoreStateRequest {
+        source_key: b"other tips".to_vec(),
+        ..exact.clone()
+    };
+    let race = conn
+        .begin_store_state_staging(identity.clone(), exact.clone())
+        .await
+        .unwrap();
+    let different = conn
+        .begin_store_state_staging(identity.clone(), new_target.clone())
+        .await
+        .unwrap();
+    publish_remote_state(&conn, &identity, exact.clone(), b"winner".to_vec()).await;
+
+    let error = conn
+        .begin_store_state_staging(identity.clone(), new_target.clone())
+        .await
+        .unwrap_err();
+    assert!(error.is_store_state_not_retained(), "{error}");
+    assert!(
+        error.to_string().contains("private cache retention budget"),
+        "{error}"
+    );
+    let error = conn
+        .publish_store_state(root.clone(), identity.clone(), different)
+        .await
+        .unwrap_err();
+    assert!(error.is_store_state_not_retained(), "{error}");
+
+    let late = conn
+        .begin_store_state_staging(identity.clone(), exact.clone())
+        .await
+        .unwrap();
+    for token in [race, late] {
+        let view = conn
+            .publish_store_state(root.clone(), identity.clone(), token)
+            .await
+            .unwrap();
+        assert_eq!(
+            conn.store_state_record_get(root.clone(), identity.clone(), view, vec![0])
+                .await
+                .unwrap(),
+            Some(b"winner".to_vec())
+        );
+    }
+
+    if let Some(signer) = signer {
+        // Reconnecting with the same proof key neither exposes the previous
+        // connection's winner nor grants a new retention bucket.
+        let fresh = signer.connect(&url).await.unwrap();
+        let fresh_conn = remote_conn(&fresh);
+        assert!(
+            fresh_conn
+                .resolve_store_state(identity.clone(), exact.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let error = fresh_conn
+            .begin_store_state_staging(identity.clone(), exact.clone())
+            .await
+            .unwrap_err();
+        assert!(error.is_store_state_not_retained(), "{error}");
+    }
+
+    let other = new_reader(&server, "other").await;
+    set_permission(&db, &other, Permission::Read).await;
+    let other_client = login_client(&socket, "other").await;
+    let other_conn = remote_conn(&other_client);
+    let other_identity = SigKey::from_pubkey(&other);
+    assert!(
+        other_conn
+            .resolve_store_state(other_identity.clone(), exact)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    publish_remote_state(
+        &other_conn,
+        &other_identity,
+        new_target.clone(),
+        b"other".to_vec(),
+    )
+    .await;
+
+    server
+        .backend()
+        .local_engine()
+        .unwrap()
+        .clear_derived_store_state()
+        .await
+        .unwrap();
+    publish_remote_state(&conn, &identity, new_target.clone(), b"recovered".to_vec()).await;
+
+    let txn = db.new_transaction().await.unwrap();
+    txn.get_settings()
+        .unwrap()
+        .revoke_auth_key(&reader)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_denied(
+        conn.begin_store_state_staging(identity, new_target)
+            .await
+            .unwrap_err(),
+    );
+}
+
+#[tokio::test]
 async fn private_cache_staging_uses_live_read_and_exact_session_binding() {
     let (socket, _tx, server, _dir) = start_test_server().await;
     let mut owner = server.login_account("admin", "").await.unwrap();

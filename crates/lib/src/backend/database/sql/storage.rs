@@ -64,10 +64,10 @@ async fn lock_store_state_namespace(
     Ok(())
 }
 
-pub async fn resolve_store_state(
-    backend: &SqlxBackend,
+async fn ready_namespace_id<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
     request: &StoreStateRequest,
-) -> Result<Option<RecordView>> {
+) -> Result<Option<String>> {
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT namespace_id FROM store_state_namespaces
          WHERE database_id = $1 AND store_name = $2 AND lifecycle = $3 AND status = 1
@@ -81,10 +81,19 @@ pub async fn resolve_store_state(
     .bind(&request.projection.name)
     .bind(i64::from(request.projection.version))
     .bind(&request.source_key)
-    .fetch_optional(backend.state_pool(request.lifecycle)?)
+    .fetch_optional(executor)
     .await
     .sql_context("Failed to resolve Store-state namespace")?;
-    let view = row.map(|(namespace_id,)| RecordView { namespace_id });
+    Ok(row.map(|(namespace_id,)| namespace_id))
+}
+
+pub async fn resolve_store_state(
+    backend: &SqlxBackend,
+    request: &StoreStateRequest,
+) -> Result<Option<RecordView>> {
+    let view = ready_namespace_id(backend.state_pool(request.lifecycle)?, request)
+        .await?
+        .map(|namespace_id| RecordView { namespace_id });
     if let Some(view) = &view
         && request.lifecycle == StoreStateLifecycle::Derived
     {
@@ -96,6 +105,7 @@ pub async fn resolve_store_state(
 pub async fn begin_store_state_staging(
     backend: &SqlxBackend,
     request: StoreStateRequest,
+    preflight_retention: bool,
 ) -> Result<StagingToken> {
     if request.lifecycle == StoreStateLifecycle::Staging {
         return Err(BackendError::InvalidStoreStateStagingToken.into());
@@ -127,6 +137,14 @@ pub async fn begin_store_state_staging(
                 .sql_context("Failed to lock private staging transaction")?;
         }
         super::cache::lock_maintenance(backend, &mut tx).await?;
+        if preflight_retention {
+            let (count, _) = super::cache::private_retained_usage(&mut tx, login).await?;
+            if count >= private_cache::RETAINED.max_namespaces
+                && ready_namespace_id(&mut *tx, &request).await?.is_none()
+            {
+                private_cache::check_retention(count + 1, 0)?;
+            }
+        }
         super::cache::check_private_staging(&mut tx, login, 1, 0).await?;
         insert_staging(&mut *tx, &request, &namespace_id).await?;
         tx.commit()
@@ -340,23 +358,7 @@ pub(super) async fn prepare_publication(
     if valid.is_none() {
         return Err(BackendError::InvalidStoreStateStagingToken.into());
     }
-    let winner: Option<(String,)> = sqlx::query_as(
-        "SELECT namespace_id FROM store_state_namespaces
-         WHERE database_id = $1 AND store_name = $2 AND lifecycle = $3 AND status = 1
-           AND scope_user_uuid = $4 AND projection_name = $5
-           AND projection_version = $6 AND source_key = $7",
-    )
-    .bind(token.target.database.to_string())
-    .bind(&token.target.store)
-    .bind(token.target.lifecycle.as_db_int())
-    .bind(store_state_scope(&token.target.scope))
-    .bind(&token.target.projection.name)
-    .bind(i64::from(token.target.projection.version))
-    .bind(&token.target.source_key)
-    .fetch_optional(&mut **tx)
-    .await
-    .sql_context("Failed to inspect Store-state publication winner")?;
-    if let Some((namespace_id,)) = winner {
+    if let Some(namespace_id) = ready_namespace_id(&mut **tx, &token.target).await? {
         sqlx::query("DELETE FROM store_state_namespaces WHERE namespace_id = $1 AND status = 0")
             .bind(&token.namespace_id)
             .execute(&mut **tx)

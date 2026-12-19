@@ -523,6 +523,69 @@ fn check_private_staging(
     )
 }
 
+fn live_private_namespaces<'a>(
+    inner: &'a InMemoryInner,
+    login: &str,
+) -> impl Iterator<Item = &'a RecordNamespace> {
+    inner.store_state_namespaces.values().filter(move |ns| {
+        ns.ready && !ns.unlinked && !ns.evicted && private_cache::login(&ns.request) == Some(login)
+    })
+}
+
+impl InMemory {
+    fn begin_staging(
+        &self,
+        mut request: StoreStateRequest,
+        preflight_retention: bool,
+    ) -> Result<StagingToken> {
+        if request.lifecycle == StoreStateLifecycle::Staging {
+            return Err(BackendError::InvalidStoreStateStagingToken.into());
+        }
+        if request.lifecycle == StoreStateLifecycle::Derived
+            && !self.derived_cache_policy.read().unwrap().admits(0)
+        {
+            return Err(BackendError::StoreStateNotRetained {
+                reason: "derived retention disabled".into(),
+            }
+            .into());
+        }
+        let mut inner = self.inner.write().unwrap();
+        if let Some(login) = private_cache::login(&request) {
+            private_cache::check_target(&request)?;
+            if preflight_retention {
+                // An exact live target (not merely one in the same admission
+                // bucket) can still be adopted at Publish.
+                let (count, exact) = live_private_namespaces(&inner, login)
+                    .fold((0, false), |(count, exact), ns| {
+                        (count + 1, exact || ns.request == request)
+                    });
+                if !exact {
+                    private_cache::check_retention(count + 1, 0)?;
+                }
+            }
+            check_private_staging(&inner, login, 1, 0)?;
+        }
+        let target = request.clone();
+        request.lifecycle = StoreStateLifecycle::Staging;
+        let namespace_id = uuid::Uuid::new_v4().to_string();
+        inner.store_state_namespaces.insert(
+            namespace_id.clone(),
+            RecordNamespace {
+                request,
+                ready: false,
+                unlinked: false,
+                evicted: false,
+                records: BTreeMap::new(),
+                size_bytes: 0,
+            },
+        );
+        Ok(StagingToken {
+            namespace_id,
+            target,
+        })
+    }
+}
+
 #[async_trait]
 impl BackendImpl for InMemory {
     fn supports_private_cache_admission(&self) -> bool {
@@ -553,44 +616,15 @@ impl BackendImpl for InMemory {
         Ok(view)
     }
 
-    async fn begin_store_state_staging(
+    async fn begin_store_state_staging(&self, request: StoreStateRequest) -> Result<StagingToken> {
+        self.begin_staging(request, false)
+    }
+
+    async fn begin_service_store_state_staging(
         &self,
-        mut request: StoreStateRequest,
+        request: StoreStateRequest,
     ) -> Result<StagingToken> {
-        if request.lifecycle == StoreStateLifecycle::Staging {
-            return Err(BackendError::InvalidStoreStateStagingToken.into());
-        }
-        if request.lifecycle == StoreStateLifecycle::Derived
-            && !self.derived_cache_policy.read().unwrap().admits(0)
-        {
-            return Err(BackendError::StoreStateNotRetained {
-                reason: "derived retention disabled".into(),
-            }
-            .into());
-        }
-        let mut inner = self.inner.write().unwrap();
-        if let Some(login) = private_cache::login(&request) {
-            private_cache::check_target(&request)?;
-            check_private_staging(&inner, login, 1, 0)?;
-        }
-        let target = request.clone();
-        request.lifecycle = StoreStateLifecycle::Staging;
-        let namespace_id = uuid::Uuid::new_v4().to_string();
-        inner.store_state_namespaces.insert(
-            namespace_id.clone(),
-            RecordNamespace {
-                request,
-                ready: false,
-                unlinked: false,
-                evicted: false,
-                records: BTreeMap::new(),
-                size_bytes: 0,
-            },
-        );
-        Ok(StagingToken {
-            namespace_id,
-            target,
-        })
+        self.begin_staging(request, true)
     }
 
     async fn stage_store_state_records(
@@ -691,24 +725,11 @@ impl BackendImpl for InMemory {
             .into());
         }
         if let Some(login) = private_cache::login(&namespace.request) {
-            let (count, bytes) = inner
-                .store_state_namespaces
-                .values()
-                .filter(|ns| {
-                    ns.ready
-                        && !ns.unlinked
-                        && !ns.evicted
-                        && private_cache::login(&ns.request) == Some(login)
-                })
+            let (count, bytes) = live_private_namespaces(&inner, login)
                 .fold((1, namespace.size_bytes), |(count, bytes), ns| {
                     (count + 1, bytes + ns.size_bytes)
                 });
-            private_cache::check(
-                private_cache::RETAINED,
-                count,
-                bytes,
-                "private cache retention budget",
-            )?;
+            private_cache::check_retention(count, bytes)?;
         }
         let namespace_id = token.namespace_id.clone();
         inner
