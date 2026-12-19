@@ -315,10 +315,15 @@ async fn snapshot_watch_service_v1_rechecks_the_connected_member()
     let revoke = owner.new_transaction().await?;
     revoke.get_settings()?.revoke_auth_key(&member).await?;
     let (tx, mut events) = mpsc::unbounded_channel();
-    let mut driver = std::pin::pin!(db.on_write_v1(&reads, |wake| {
+    // Downstream callers must be able to drive a Send callback on a thread pool.
+    fn require_send<T: Send>(future: T) -> T {
+        future
+    }
+    let driver = require_send(db.on_write_v1(&reads, |wake| {
         tx.send(wake).unwrap();
-        async { Ok(()) }
+        std::future::ready(Ok(()))
     }));
+    let mut driver = std::pin::pin!(driver);
     let budget = Duration::from_secs(5);
     let check = async {
         let initial = events.recv().await.unwrap();

@@ -2,7 +2,7 @@ use std::future::Future;
 
 use super::Database;
 use crate::{
-    service::read_v1::{ReadClient, ReadError, Source},
+    service::read_v1::{ReadClient, ReadError, Source, WatchStream},
     state::ReadScope,
 };
 
@@ -36,7 +36,7 @@ impl Database {
     pub async fn on_write_v1<F, Fut>(
         &self,
         client: &ReadClient,
-        mut callback: F,
+        callback: F,
     ) -> Result<(), ReadError>
     where
         F: FnMut(WriteWake) -> Fut,
@@ -55,36 +55,54 @@ impl Database {
         } else {
             ReadScope::Verified
         };
-        let mut stream = client.watch_snapshot(key, self.root_id(), scope).await?;
+        let stream = client.watch_snapshot(key, self.root_id(), scope).await?;
         drive_wakes(
             stream.initial().clone(),
-            async || stream.next_snapshot().await,
-            async |source| {
-                let current = client.capture(key, self.root_id()).await?;
-                callback(WriteWake { source, current }).await
-            },
+            stream,
+            || client.capture(key, self.root_id()),
+            callback,
         )
         .await
     }
 }
 
-async fn drive_wakes(
+// Avoid lending async closures here: downstream callers otherwise need a
+// higher-ranked Send proof even for a Send stream, callback and future.
+trait WakeStream {
+    async fn next(&mut self) -> Result<Source, ReadError>;
+}
+
+impl WakeStream for WatchStream {
+    async fn next(&mut self) -> Result<Source, ReadError> {
+        self.next_snapshot().await
+    }
+}
+
+async fn drive_wakes<Capture, Fut>(
     mut source: Source,
-    mut next: impl AsyncFnMut() -> Result<Source, ReadError>,
-    mut apply: impl AsyncFnMut(Source) -> Result<(), ReadError>,
-) -> Result<(), ReadError> {
+    mut stream: impl WakeStream,
+    mut capture: impl FnMut() -> Capture,
+    mut callback: impl FnMut(WriteWake) -> Fut,
+) -> Result<(), ReadError>
+where
+    Capture: Future<Output = Result<Source, ReadError>>,
+    Fut: Future<Output = Result<(), ReadError>>,
+{
     loop {
         let mut pending = None;
-        let mut applying = std::pin::pin!(apply(source));
+        let mut applying = std::pin::pin!(async {
+            let current = capture().await?;
+            callback(WriteWake { source, current }).await
+        });
         loop {
             tokio::select! {
                 result = &mut applying => break result?,
-                update = next() => pending = Some(update?),
+                update = stream.next() => pending = Some(update?),
             }
         }
         source = match pending {
             Some(latest) => latest,
-            None => next().await?,
+            None => stream.next().await?,
         };
     }
 }
@@ -99,6 +117,19 @@ mod tests {
     use super::*;
     use crate::{ID, Snapshot, state::ReadContext};
 
+    struct TestStream<'a> {
+        incoming: mpsc::UnboundedReceiver<Source>,
+        drained: &'a Cell<usize>,
+    }
+
+    impl WakeStream for TestStream<'_> {
+        async fn next(&mut self) -> Result<Source, ReadError> {
+            let update = self.incoming.recv().await.ok_or(ReadError::Incomplete)?;
+            self.drained.set(self.drained.get() + 1);
+            Ok(update)
+        }
+    }
+
     #[tokio::test]
     async fn snapshot_watch_service_v1_coalesces_while_callback_is_parked() {
         let source = |tip| Source {
@@ -110,24 +141,27 @@ mod tests {
             ),
         };
         let (initial, intermediate, latest) = (source(0), source(1), source(2));
-        let (updates, mut incoming) = mpsc::unbounded_channel();
+        let (updates, incoming) = mpsc::unbounded_channel();
         let (applied, mut callbacks) = mpsc::unbounded_channel();
         let (release, parked) = oneshot::channel();
         let mut first = Some(parked);
         let drained = Cell::new(0);
         let mut driver = std::pin::pin!(drive_wakes(
             initial.clone(),
-            async || {
-                let update = incoming.recv().await.ok_or(ReadError::Incomplete)?;
-                drained.set(drained.get() + 1);
-                Ok(update)
+            TestStream {
+                incoming,
+                drained: &drained,
             },
-            async |wake| {
-                applied.send(wake).unwrap();
-                if let Some(parked) = first.take() {
-                    parked.await.unwrap();
+            || std::future::ready(Ok(initial.clone())),
+            |wake| {
+                applied.send(wake.source).unwrap();
+                let parked = first.take();
+                async move {
+                    if let Some(parked) = parked {
+                        parked.await.unwrap();
+                    }
+                    Ok(())
                 }
-                Ok(())
             },
         ));
 
