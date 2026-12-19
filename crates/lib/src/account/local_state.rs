@@ -33,6 +33,31 @@ pub(crate) struct MappingView {
     state: RwLock<MappingObservation>,
     source: OnceLock<(Database, Weak<LocalScope>)>,
     registration: OnceLock<ManagedAccountViewRegistration>,
+    #[cfg(test)]
+    pub(crate) sample_steps: std::sync::Mutex<std::collections::VecDeque<MappingSampleStep>>,
+}
+
+#[cfg(test)]
+pub(crate) enum MappingSampleStep {
+    Fail,
+    Pause(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>),
+}
+
+#[cfg(test)]
+impl MappingSampleStep {
+    fn before_read(&self) -> Result<()> {
+        if matches!(self, Self::Fail) {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
+        Ok(())
+    }
+
+    async fn after_read(self) {
+        if let Self::Pause(entered, resume) = self {
+            entered.notify_one();
+            resume.notified().await;
+        }
+    }
 }
 
 struct MappingObservation {
@@ -49,6 +74,8 @@ impl MappingView {
             }),
             source: OnceLock::new(),
             registration: OnceLock::new(),
+            #[cfg(test)]
+            sample_steps: Default::default(),
         })
     }
 
@@ -152,13 +179,23 @@ impl MappingView {
         let instance = database.instance()?;
         for _ in 0..MAPPING_VIEW_ATTEMPTS {
             let revision = self.revision();
+            #[cfg(test)]
+            let step = self.sample_steps.lock().unwrap().pop_front();
             let result = async {
+                #[cfg(test)]
+                if let Some(step) = &step {
+                    step.before_read()?;
+                }
                 scope.require_live(&instance)?;
                 let public = local_db::WorkingSet::read(database).await?;
                 scope.require_live(&instance)?;
                 Ok(public)
             }
             .await;
+            #[cfg(test)]
+            if let Some(step) = step {
+                step.after_read().await;
+            }
             match result {
                 Ok(public) => {
                     if self.publish(

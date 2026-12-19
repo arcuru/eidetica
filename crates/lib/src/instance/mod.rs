@@ -1930,6 +1930,8 @@ impl Instance {
         for view in &account_views {
             view.invalidate();
         }
+        #[cfg(test)]
+        mapping_publication_tests::pause_publication().await;
         let entries = self
             .inner
             .write_callbacks
@@ -2047,6 +2049,241 @@ impl WeakInstance {
     /// ```
     pub fn upgrade(&self) -> Option<Instance> {
         self.inner.upgrade().map(|inner| Instance { inner })
+    }
+}
+
+#[cfg(test)]
+mod mapping_publication_tests {
+    use super::*;
+    use crate::{
+        account::local_db,
+        auth::{AuthKey, Permission, SigKey, crypto::generate_keypair},
+        backend::database::InMemory,
+        crdt::Doc,
+    };
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    tokio::task_local! {
+        static PUBLICATION_PAUSE: (Arc<Notify>, Arc<Notify>);
+    }
+
+    pub(super) async fn pause_publication() {
+        if let Ok((entered, resume)) = PUBLICATION_PAUSE.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
+    }
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    async fn at_pause(entered: &Notify, writer: Pin<&mut impl Future>) {
+        tokio::select! {
+            () = entered.notified() => {},
+            _ = writer => panic!("writer completed before the publication pause"),
+            () = tokio::time::sleep(DEADLINE) => panic!("writer did not reach the pause"),
+        }
+    }
+
+    async fn fixture() -> Result<(Instance, AccountSession, PublicKey, ID, [AccountSession; 2])> {
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let key = owner.get_default_key()?;
+        let target = owner.create_database(Doc::new(), &key).await?;
+        let readers = [
+            Box::pin(instance.login_account("owner", "")).await?,
+            Box::pin(instance.login_account("owner", "")).await?,
+        ];
+        Ok((instance, owner, key, target.root_id().clone(), readers))
+    }
+
+    async fn expect_mapping(
+        readers: &[AccountSession],
+        key: &PublicKey,
+        target: &ID,
+        expected: &SigKey,
+    ) {
+        // Only synchronous lookups: nothing here can trigger a refresh.
+        tokio::time::timeout(DEADLINE, async {
+            while !readers.iter().all(|reader| {
+                reader
+                    .key_mapping(key, target)
+                    .is_ok_and(|value| value.as_ref() == Some(expected))
+            }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("retained sessions did not passively observe the committed mapping");
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_recovers_cancelled_writer() -> Result<()> {
+        let (instance, mut owner, key, target, readers) = fixture().await?;
+        let working = local_db::local_bound_root(&instance, owner.account().id())
+            .await?
+            .unwrap();
+        let before = instance
+            .require_local_engine()?
+            .verified_snapshot(&working)
+            .await?;
+        let entered = Arc::new(Notify::new());
+        let expected = SigKey::from_name("cancelled-writer");
+        let mut writer = Box::pin(PUBLICATION_PAUSE.scope(
+            (entered.clone(), Arc::new(Notify::new())),
+            owner.map_key(&key, &target, expected.clone()),
+        ));
+        at_pause(&entered, writer.as_mut()).await;
+        assert_ne!(
+            instance
+                .require_local_engine()?
+                .verified_snapshot(&working)
+                .await?,
+            before
+        );
+        drop(writer);
+
+        expect_mapping(&readers, &key, &target, &expected).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_keeps_benign_lookup_available() -> Result<()> {
+        let (_, mut owner, key, target, readers) = fixture().await?;
+        let previous = SigKey::from_pubkey(&key);
+        let expected = SigKey::from_name("next");
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let mut writer = Box::pin(PUBLICATION_PAUSE.scope(
+            (entered.clone(), resume.clone()),
+            owner.map_key(&key, &target, expected.clone()),
+        ));
+        at_pause(&entered, writer.as_mut()).await;
+        for reader in &readers {
+            assert_eq!(reader.key_mapping(&key, &target)?, Some(previous.clone()));
+        }
+        resume.notify_one();
+        tokio::time::timeout(DEADLINE, writer)
+            .await
+            .expect("writer stalled")?;
+        for reader in &readers {
+            assert_eq!(reader.key_mapping(&key, &target)?, Some(expected.clone()));
+            // A compatibility mapping is not authority to open the target.
+            assert!(reader.open_database(&target).await.is_err());
+        }
+        Ok(())
+    }
+
+    fn view_for(instance: &Instance, account: &ID) -> Arc<MappingView> {
+        let view = instance.inner.managed_account_views.lock().unwrap()[account]
+            .last()
+            .unwrap()
+            .clone();
+        view.upgrade().unwrap()
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_retries_transient_read() -> Result<()> {
+        use crate::account::local_state::MappingSampleStep;
+
+        let (instance, mut owner, key, target, readers) = fixture().await?;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        view_for(&instance, owner.account().id())
+            .sample_steps
+            .lock()
+            .unwrap()
+            .extend([
+                MappingSampleStep::Fail,
+                MappingSampleStep::Pause(entered.clone(), resume.clone()),
+            ]);
+        let expected = SigKey::from_name("after-retry");
+        tokio::time::timeout(DEADLINE, owner.map_key(&key, &target, expected.clone()))
+            .await
+            .expect("writer waited for the retry")?;
+        assert!(
+            readers[1].key_mapping(&key, &target).is_err(),
+            "unknown read must retire keys"
+        );
+        tokio::time::timeout(DEADLINE, entered.notified())
+            .await
+            .expect("no passive retry");
+        resume.notify_one();
+        expect_mapping(&readers, &key, &target, &expected).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_fences_stale_read_on_revocation() -> Result<()> {
+        use crate::account::local_state::MappingSampleStep;
+
+        let (instance, mut owner, _, target, _) = fixture().await?;
+        let (secret, member) = generate_keypair();
+        let account = owner.account().database().clone();
+        let grant = account.new_transaction().await?;
+        grant
+            .get_settings()?
+            .set_auth_key(&member, AuthKey::active(None, Permission::Write(5)))
+            .await?;
+        grant.commit().await?;
+        owner
+            .admin()
+            .await?
+            .register_account_login(
+                account.root_id(),
+                secret,
+                NewAccount::passwordless("member"),
+            )
+            .await?;
+        let mut editor = Box::pin(instance.login_account("member", "")).await?;
+        let observer = Box::pin(instance.login_account("member", "")).await?;
+        let previous = SigKey::from_pubkey(&member);
+        editor.map_key(&member, &target, previous.clone()).await?;
+        assert_eq!(observer.key_mapping(&member, &target)?, Some(previous));
+
+        let sampled = Arc::new(Notify::new());
+        let finish_sample = Arc::new(Notify::new());
+        let resampled = Arc::new(Notify::new());
+        let finish_resample = Arc::new(Notify::new());
+        view_for(&instance, account.root_id())
+            .sample_steps
+            .lock()
+            .unwrap()
+            .extend([
+                MappingSampleStep::Pause(sampled.clone(), finish_sample.clone()),
+                MappingSampleStep::Pause(resampled.clone(), finish_resample.clone()),
+            ]);
+        let owner_key = owner.get_default_key()?;
+        let mut edit =
+            Box::pin(owner.map_key(&owner_key, &target, SigKey::from_name("concurrent")));
+        at_pause(&sampled, edit.as_mut()).await;
+
+        let revoke = account.new_transaction().await?;
+        revoke.get_settings()?.revoke_auth_key(&member).await?;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let mut writer =
+            Box::pin(PUBLICATION_PAUSE.scope((entered.clone(), resume.clone()), revoke.commit()));
+        at_pause(&entered, writer.as_mut()).await;
+        assert!(observer.key_mapping(&member, &target).is_err());
+        finish_sample.notify_one();
+        resume.notify_one();
+        let mut both = Box::pin(async { tokio::join!(writer, edit) });
+        at_pause(&resampled, both.as_mut()).await;
+        assert!(
+            observer.key_mapping(&member, &target).is_err(),
+            "stale sample restored revoked keys"
+        );
+        finish_resample.notify_one();
+        let (revoked, edited) = tokio::time::timeout(DEADLINE, both)
+            .await
+            .expect("publication did not settle");
+        revoked?;
+        edited?;
+        assert!(observer.key_mapping(&member, &target).is_err());
+        Ok(())
     }
 }
 
