@@ -6,16 +6,17 @@ See [Accounts](accounts.md) for the portable organization and [local record form
 
 ## Stored credentials
 
-Ordinary login registration and key metadata use native installation-local records, outside the immutable Entry DAG and Store-state caches.
-A login identifies an Account root and that installation's explicitly configured keys.
+Login registration and encrypted bundles use native per-login records, outside the Entry DAG and Store-state caches.
+On native storage, key metadata and preferences are also per login. Opt-in managed storage instead puts that nonsecret working state in a signed Instance-local Account state database shared by authorized logins for the same exact (Instance, Account) pair.
+A login identifies an Account root and unlocks only that login's explicitly configured keys.
 A second installation must obtain independently authorized keys; syncing AccountDB does not transfer private credentials or activation choices.
 App credentials must be scoped separately from the owner's personal credentials.
 The library does not infer key custody from an Identity reference.
 
 Persisted convenience logins and caller-sealed bundles share the `CredentialBundle` format. A caller can also open a session directly with an `AccountSigner`, without a bundle, salt or wrapping key.
 The bundle authenticates the Account locator and the complete explicit key list together under AES-GCM.
-`AccountCredentials` holds the login key ID and the initial bundle; the native account-state record holds the current complete bundle and separate non-key-bearing metadata.
-Additional-key updates merge into that observed bundle atomically with their metadata.
+`AccountCredentials` holds the login key ID and the initial bundle. The current complete bundle stays in the login's native `account-state:<UUID>` record on native storage or `account-credentials:<UUID>` on managed storage.
+Additional-key updates merge into the observed bundle. Native storage saves the bundle and key metadata atomically; managed storage saves private custody first and writes any missing shared key description separately.
 One password unlocks all of its keys; no per-key encryption format is used.
 `NewAccount::passwordless(name)` is sugar for `with_password(name, "")`.
 Every string, including empty, uses the same encrypted format and KDF without length/complexity restrictions or an insecure-use acknowledgement.
@@ -29,7 +30,7 @@ The authenticated bundle uses fixed domain/version AAD in both convenience and c
 PasswordStore's separately owned KDF/AAD formats and upgrades are not changed here.
 There is no separate password-verification hash: decryption verifies the password.
 
-No existing live records, private keys or historical Entries are migrated or deleted.
+No live records are converted, and no historical Entries are scrubbed. The [detached offline restore](../internal/account_credentials.md#native-compatibility-and-offline-boundary) can merge only nonsecret working rows into a separate managed image; it preserves each login's separate bundle.
 An old Account history can still contain credentials even if current fields are removed.
 A binary rollback does not restore an earlier storage format.
 Old plaintext credential records are refused, not converted.

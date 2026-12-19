@@ -648,14 +648,10 @@ async fn sqlite_pool(normalized_url: &str, is_in_memory: bool) -> Result<AnyPool
             .min_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
-            .after_connect(|conn, _meta| {
-                Box::pin(async move {
-                    // In-memory databases don't need WAL mode (all in RAM)
-                    // but still need busy_timeout for lock contention
-                    conn.execute("PRAGMA busy_timeout = 5000;").await?;
-                    Ok(())
-                })
-            })
+            // Cancellation during SQLx's checkout ping drops the reserved
+            // connection. Here it is the database's only owner. Do not
+            // yield after checkout; SQLite already defaults to a 5s busy timeout.
+            .test_before_acquire(false)
             .connect(normalized_url)
             .await
             .sql_context("Failed to connect to SQLite")?
@@ -1500,6 +1496,14 @@ impl BackendImpl for SqlxBackend {
         Ok(rows.into_iter().map(|(name,)| name).collect())
     }
 
+    async fn local_account_state_format(&self) -> Result<crate::backend::LocalAccountStateFormat> {
+        schema::local_account_state_format(self).await
+    }
+
+    async fn activate_managed_local_account_state(&self) -> Result<()> {
+        schema::activate_managed_local_account_state(self).await
+    }
+
     async fn get_instance_metadata(&self) -> Result<Option<InstanceMetadata>> {
         storage::get_instance_metadata(self).await
     }
@@ -1843,6 +1847,30 @@ mod tests {
             .unwrap();
         setup.close().await;
     }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[tokio::test]
+async fn cancelled_sqlite_memory_checkout_preserves_primary() {
+    let backend = Sqlite::in_memory().await.unwrap();
+    let pool = backend.pool();
+    let mut conn = pool.acquire().await.unwrap();
+    conn.return_to_pool().await;
+    assert_eq!(pool.num_idle(), 1);
+    // Dropping a session can cancel a mapping callback at its first await.
+    // Poll once with an idle connection. The fixed path returns Ready without
+    // yielding to a ping; dropping that returned PoolConnection hands it back
+    // to the pool. Dropping a pending ping instead can destroy the primary.
+    let mut checkout = Box::pin(pool.acquire());
+    let outcome = futures_util::poll!(checkout.as_mut());
+    let ready = matches!(&outcome, std::task::Poll::Ready(Ok(_)));
+    drop(checkout);
+    drop(outcome);
+    backend
+        .get_instance_metadata()
+        .await
+        .expect("primary schema survives a cancelled read");
+    assert!(ready, "idle SQLite checkout yielded or failed");
 }
 
 /// A publish carrying a token whose target does not match the namespace it

@@ -1,15 +1,15 @@
 //! Exercise the private periodic round against local engines and real HTTP
-//! transports. No event loops or write callbacks run, so only an explicit
-//! periodic round can move data or update liveness.
+//! transports. Round tests drive rounds directly; timer tests run the event
+//! loop with paused Tokio time.
 
 use super::*;
 use crate::{
-    NewAccount,
+    AccountSession, NewAccount,
     account::types::SyncSettings,
     auth::{AuthKey, Permission},
-    backend::database::InMemory,
+    backend::{BackendImpl, database::InMemory},
     crdt::Doc,
-    sync::{Sync, transports::http::HttpTransport},
+    sync::{Sync, operation_tests::Trace, transports::http::HttpTransport},
 };
 
 struct LocalPeer {
@@ -20,10 +20,13 @@ struct LocalPeer {
 
 impl LocalPeer {
     async fn new() -> Result<Self> {
+        Self::with_backend(InMemory::new()).await
+    }
+
+    async fn with_backend(backend: InMemory) -> Result<Self> {
         // Always local, including when the wider suite selects the service backend.
         let (instance, _) =
-            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
-                .await?;
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
         let sync = Sync::new(instance.clone()).await?;
         let (_, command_rx) = mpsc::channel(1);
         let mut engine = BackgroundSync {
@@ -78,6 +81,257 @@ impl LocalPeer {
         }
         Ok(())
     }
+}
+
+async fn start_timer(
+    mut engine: BackgroundSync,
+    sync: &Sync,
+) -> Result<tokio::task::JoinHandle<()>> {
+    // A registered peer with no trees makes each round observable without
+    // network I/O or an on-commit send.
+    let peer = crate::auth::crypto::PrivateKey::generate().public_key();
+    sync.register_peer(&peer, None).await?;
+    tokio::time::pause();
+    let (commands, rx) = mpsc::channel(1);
+    engine.command_rx = rx;
+    let task = tokio::spawn(engine.run());
+    let (response, ready) = oneshot::channel();
+    commands
+        .send(SyncCommand::GetAllServerAddresses { response })
+        .await
+        .expect("engine receives commands");
+    ready.await.expect("engine started its timers")?;
+    Ok(task)
+}
+
+async fn expect_rounds(trace: &Trace, seconds: u64, count: usize) {
+    // Sleep with paused time so the event loop processes intervening timer
+    // deadlines in order, not all at once as with a single large advance.
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    let output = trace.output();
+    assert_eq!(
+        output.matches("Starting peer synchronization").count(),
+        count,
+        "unexpected periodic rounds after {seconds}s: {output}"
+    );
+    trace.clear();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_returns_to_default_after_last_interval_is_removed() -> Result<()> {
+    let LocalPeer {
+        instance,
+        sync,
+        engine,
+    } = LocalPeer::new().await?;
+    let mut owner = instance.login_account("owner", "").await?;
+    let key = owner.get_default_key()?;
+    let target = owner.create_database(Doc::new(), &key).await?;
+    owner
+        .track_database(
+            target.root_id(),
+            &key,
+            SyncSettings::enabled().with_interval(90),
+        )
+        .await?;
+    sync.sync_account(owner.login_id(), owner.account().id())
+        .await?;
+
+    let trace = Trace::default();
+    let _guard = trace.capture();
+    let task = start_timer(engine, &sync).await?;
+    expect_rounds(&trace, 91, 1).await;
+
+    owner.untrack_database(target.root_id()).await?;
+    sync.sync_account(owner.login_id(), owner.account().id())
+        .await?;
+    // Settings refresh at t=120. The new timer must skip its initial tick
+    // and wait the entire default period, rather than keep firing every 90s.
+    expect_rounds(&trace, 328, 0).await; // t=419
+    expect_rounds(&trace, 2, 1).await; // t=421
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_revalidates_disabled_managed_interval_and_recovers() -> Result<()> {
+    let backend = InMemory::new();
+    backend.activate_managed_local_account_state().await?;
+    let LocalPeer {
+        instance,
+        sync,
+        engine,
+    } = LocalPeer::with_backend(backend).await?;
+    let mut owner = instance.login_account("owner", "").await?;
+    let key = owner.get_default_key()?;
+    let target = owner.create_database(Doc::new(), &key).await?;
+    let disabled = SyncSettings::disabled().with_interval(90);
+    owner
+        .track_database(target.root_id(), &key, disabled.clone())
+        .await?;
+    sync.sync_account(owner.login_id(), owner.account().id())
+        .await?;
+    let account = owner.account().database();
+    let device = instance.id();
+
+    let trace = Trace::default();
+    let _guard = trace.capture();
+    let task = start_timer(engine, &sync).await?;
+    let old_projection = sync.sync_tree.snapshot().await?;
+    expect_rounds(&trace, 91, 1).await;
+
+    let tx = account.new_transaction().await?;
+    let settings = tx.get_settings()?;
+    let grant = settings.get_auth_key(&device).await?;
+    settings.revoke_auth_key(&device).await?;
+    tx.commit().await?;
+    // Leave the disabled row (and its cached interval) untouched, so the
+    // settings refresh must reject the stale interval on current Read alone.
+    assert!(
+        crate::account::local_db::device_preference(&instance, account.root_id(), target.root_id())
+            .await
+            .is_err()
+    );
+    expect_rounds(&trace, 328, 0).await; // t=419
+    expect_rounds(&trace, 2, 1).await; // t=421
+
+    let tx = account.new_transaction().await?;
+    tx.get_settings()?.set_auth_key(&device, grant).await?;
+    tx.commit().await?;
+    assert_eq!(
+        crate::account::local_db::device_preference(&instance, account.root_id(), target.root_id())
+            .await?,
+        disabled
+    );
+    // Recovery also needs no reconciliation. Refresh at t=480 should reset
+    // the timer to 90s, well before the default timer would fire again.
+    expect_rounds(&trace, 148, 0).await; // t=569
+    expect_rounds(&trace, 2, 1).await; // t=571
+    assert_eq!(sync.sync_tree.snapshot().await?, old_projection);
+    task.abort();
+    Ok(())
+}
+
+async fn persist_legacy_zero(
+    instance: &Instance,
+    owner: &AccountSession,
+    target: &ID,
+) -> Result<()> {
+    // Write a legacy row directly, without going through preference admission.
+    let signer = owner.acting_as(&owner.get_default_key()?, None)?;
+    let db = local_db::open_existing(instance, &signer).await?.unwrap();
+    let cut = db.local_account_snapshot().await?;
+    let before = local_db::WorkingSet::read_at(&db, &cut).await?;
+    let mut next = before.clone();
+    let row = next.databases.get_mut(&target.to_string()).unwrap();
+    assert!(!row.sync_settings.sync_enabled);
+    row.sync_settings.interval_seconds = Some(0);
+    next.write_changes(&db, &cut, &before).await?;
+    assert_eq!(
+        local_db::device_preference(instance, owner.account().id(), target).await?,
+        SyncSettings::disabled().with_interval(0)
+    );
+    Ok(())
+}
+
+async fn managed_timer_with_zero_cadence(zero_at_startup: bool) -> Result<()> {
+    let backend = InMemory::new();
+    backend.activate_managed_local_account_state().await?;
+    let LocalPeer {
+        instance,
+        sync,
+        engine,
+    } = LocalPeer::with_backend(backend).await?;
+    let mut owner = instance.login_account("owner", "").await?;
+    owner
+        .admin()
+        .await?
+        .create_account(NewAccount::passwordless("second"))
+        .await?;
+    let mut second = instance.login_account("second", "").await?;
+    let key = owner.get_default_key()?;
+    let other_key = second.get_default_key()?;
+    let target = owner.create_database(Doc::new(), &key).await?;
+    let tx = target.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&other_key, AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    let target = target.root_id();
+    owner
+        .track_database(target, &key, SyncSettings::disabled().with_interval(45))
+        .await?;
+    second
+        .track_database(
+            target,
+            &other_key,
+            SyncSettings::disabled().with_interval(90),
+        )
+        .await?;
+    sync.sync_account(owner.login_id(), owner.account().id())
+        .await?;
+    sync.sync_account(second.login_id(), second.account().id())
+        .await?;
+    if zero_at_startup {
+        persist_legacy_zero(&instance, &owner, target).await?;
+    }
+
+    let trace = Trace::default();
+    let _guard = trace.capture();
+    let task = start_timer(engine, &sync).await?;
+    let first_positive_tick = if zero_at_startup {
+        90
+    } else {
+        expect_rounds(&trace, 46, 1).await;
+        persist_legacy_zero(&instance, &owner, target).await?;
+        // At t=60 the settings check must re-arm for the other Account's 90s.
+        104
+    };
+    expect_rounds(&trace, first_positive_tick - 1, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+
+    // With both contributions now invalid, the next settings check must
+    // re-arm for 300s. Neither the 45s nor 90s cached cadence may survive.
+    persist_legacy_zero(&instance, &second, target).await?;
+    expect_rounds(&trace, 328, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_starts_with_persisted_zero_cadence() -> Result<()> {
+    managed_timer_with_zero_cadence(true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_reschedules_with_persisted_zero_cadence() -> Result<()> {
+    managed_timer_with_zero_cadence(false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_ignores_persisted_native_zero_projection() -> Result<()> {
+    let LocalPeer {
+        instance: _instance,
+        sync,
+        engine,
+    } = LocalPeer::new().await?;
+    let tx = sync.sync_tree.new_transaction().await?;
+    AccountSyncManager::new(&tx)
+        .set_combined_settings(
+            &ID::from_bytes("legacy-target"),
+            &SyncSettings::disabled().with_interval(0),
+        )
+        .await?;
+    tx.commit().await?;
+
+    let trace = Trace::default();
+    let _guard = trace.capture();
+    let task = start_timer(engine, &sync).await?;
+    expect_rounds(&trace, 299, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+    task.abort();
+    Ok(())
 }
 
 async fn write(database: &Database, message: &str) -> Result<ID> {

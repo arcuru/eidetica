@@ -137,7 +137,7 @@ async fn v0_unknown_notification_does_not_consume_response_or_invoke_callback() 
     let root = db.root_id().clone();
     conn.attach_instance(instance.downgrade());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let id = instance.register_write_callback(db.clone(), move |snapshot, _db| {
+    let id = instance.register_write_callback(db.clone(), false, move |snapshot, _, _| {
         let tx = tx.clone();
         let snapshot = snapshot.clone();
         async move {
@@ -178,6 +178,7 @@ async fn v0_unknown_notification_does_not_consume_response_or_invoke_callback() 
             root_id: root,
             subscription_id: id.0,
             snapshot: db.snapshot().await.unwrap(),
+            unavailable: false,
         }),
     )
     .await
@@ -402,7 +403,7 @@ async fn v0_unsupported_key_registration_preserves_session_and_retries() {
             let login = tokio::spawn(async move { login_conn.trusted_login("alice", "").await });
             send_login_challenge_and_check_proof(&mut peer, &login_key).await;
             send_raw(&mut peer, r#"{"Response":"TrustedLoginOk"}"#).await;
-            let (uuid, info, key) = tokio::time::timeout(TIMEOUT, login)
+            let (uuid, info, key, proof_epoch) = tokio::time::timeout(TIMEOUT, login)
                 .await
                 .unwrap()
                 .unwrap()
@@ -410,6 +411,7 @@ async fn v0_unsupported_key_registration_preserves_session_and_retries() {
             assert_eq!(uuid, "uuid-alice");
             assert_eq!(info.credentials.root_key_id, login_key.public_key());
             assert_eq!(key.key_ids(), [login_key.public_key()]);
+            assert_eq!(conn.proof_epoch(), Some(proof_epoch));
             let original_cache = conn.inner.registered_keys.lock().await.clone();
             assert_eq!(original_cache, HashSet::from([login_key.public_key()]));
 
@@ -535,10 +537,12 @@ async fn v0_unknown_required_login_enums_retire_connection() {
 }
 
 #[tokio::test]
-async fn snapshot_watch_v0_1_client_rejects_legacy_and_wrong_revision_ack() {
+async fn service_client_rejects_legacy_and_wrong_revision_ack() {
     for ack in [
         r#"{"protocol_version":0}"#,
         r#"{"protocol_version":0,"protocol_revision":0}"#,
+        r#"{"protocol_version":0,"protocol_revision":1}"#,
+        r#"{"protocol_version":0,"protocol_revision":2}"#,
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.sock");

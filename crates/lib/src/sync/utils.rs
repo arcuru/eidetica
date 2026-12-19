@@ -12,6 +12,24 @@ use crate::{
     sync::error::SyncError,
 };
 
+/// Read the canonical genesis rather than trusting discovery, preferences, or
+/// the peer's tips. An absent root is allowed for a new import or pull, but a
+/// store failure is not evidence that a root is eligible.
+pub(crate) async fn require_network_root(backend: &dyn BackendImpl, root: &ID) -> Result<()> {
+    match backend.get(root).await {
+        Ok(genesis) => require_network_genesis(&genesis),
+        Err(error) if error.is_not_found() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn require_network_genesis(entry: &Entry) -> Result<()> {
+    if entry.is_instance_local_root() {
+        return Err(SyncError::InstanceLocalDatabase(entry.id()).into());
+    }
+    Ok(())
+}
+
 /// Collect all missing ancestors for given entry IDs using DAG traversal.
 ///
 /// This function performs a breadth-first traversal of the DAG to find
@@ -124,6 +142,7 @@ pub async fn collect_ancestors_to_send(
     their_tips: &[ID],
 ) -> Result<Vec<Entry>> {
     let mut entries_to_send = HashMap::new();
+    let mut roots = HashSet::new();
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     let their_tips_set: HashSet<&ID> = their_tips.iter().collect();
@@ -147,6 +166,7 @@ pub async fn collect_ancestors_to_send(
 
         match backend.get(&entry_id).await {
             Ok(entry) => {
+                require_network_entry(backend, &mut roots, &entry).await?;
                 entries_to_send.insert(entry_id.clone(), entry.clone());
 
                 // Add parents to queue if peer might not have them
@@ -182,6 +202,7 @@ pub(super) async fn require_verified_entries(
     backend: &dyn BackendImpl,
     entries: &[Entry],
 ) -> Result<()> {
+    let mut roots = HashSet::new();
     for entry in entries {
         let status = backend.get_verification_status(&entry.id()).await?;
         if status != VerificationStatus::Verified {
@@ -191,6 +212,25 @@ pub(super) async fn require_verified_entries(
             ))
             .into());
         }
+        require_network_entry(backend, &mut roots, entry).await?;
+    }
+    Ok(())
+}
+
+/// Outgoing data must have a present, eligible genesis, including when a
+/// peer already knows the genesis and only descendants are being sent.
+async fn require_network_entry(
+    backend: &dyn BackendImpl,
+    checked: &mut HashSet<ID>,
+    entry: &Entry,
+) -> Result<()> {
+    if let Some(root) = entry.root() {
+        if checked.insert(root.clone()) {
+            require_network_genesis(&backend.get(&root).await?)?;
+        }
+    } else {
+        require_network_genesis(entry)?;
+        checked.insert(entry.id());
     }
     Ok(())
 }

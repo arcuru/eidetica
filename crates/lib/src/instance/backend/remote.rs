@@ -1,19 +1,15 @@
 //! [`RemoteBackend`]: the seam backed by a service connection.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
-
 use async_trait::async_trait;
+use uuid::Uuid;
 
 use super::{Backend, MergeSlice};
 use crate::{
     Result,
     auth::SigKey,
     backend::{
-        InstanceMetadata, RecordMutations, RecordPage, RecordRange, RecordView, StagingToken,
-        StoreStateRequest, VerificationStatus,
+        BackendError, InstanceMetadata, RecordMutations, RecordPage, RecordRange, RecordView,
+        StagingToken, StoreStateRequest, VerificationStatus,
     },
     entry::{Entry, ID},
     instance::WriteSource,
@@ -24,9 +20,9 @@ use crate::{
 /// A [`Backend`] that translates every storage operation to a wire RPC over a
 /// shared [`RemoteConnection`].
 ///
-/// The only per-handle state is the acting identity: `None` means "use the
-/// connection's current session identity" (the instance-level backend), and
-/// `Some(k)` means "act as `k`" (a `Database` handle opened with key `k`).
+/// The acting identity is optional: `None` uses the connection's current session
+/// identity (the instance-level backend), and `Some(k)` acts as `k` (a `Database`
+/// handle opened with key `k`).
 /// Every clone shares the same socket and session. Keyed handles retain their
 /// own client-side signer to renew possession when reauthentication replaces
 /// the connection keyset, without retaining the login's entire bundle.
@@ -36,14 +32,14 @@ use crate::{
 /// `get` derives its gating tree server-side from the fetched entry, so it
 /// passes `ID::default()` as the (waved-through) request root.
 ///
-/// Views onto published record sets are server-issued opaque tokens that carry no database of
-/// their own, so `views` remembers which database each token was resolved
-/// against and every later record read is routed back to it.
+/// Published views carry their database and opaque daemon token in a client-only
+/// envelope scoped to this backend and its clones. The daemon still authorizes
+/// each read using the original token and database.
 #[derive(Debug, Clone)]
 pub struct RemoteBackend {
     conn: RemoteConnection,
     identity: Option<SigKey>,
-    views: Arc<Mutex<BTreeMap<String, ID>>>,
+    view_scope: Uuid,
 }
 
 impl RemoteBackend {
@@ -51,7 +47,7 @@ impl RemoteBackend {
         Self {
             conn,
             identity,
-            views: Arc::new(Mutex::new(BTreeMap::new())),
+            view_scope: Uuid::new_v4(),
         }
     }
 
@@ -63,22 +59,33 @@ impl RemoteBackend {
             .or_else(|| self.conn.session_identity())
             .unwrap_or_default()
     }
+
+    fn record_view(&self, database: &ID, token: &str) -> Result<RecordView> {
+        Ok(RecordView {
+            namespace_id: serde_json::to_string(&(self.view_scope, database, token))?,
+        })
+    }
+
+    fn record_view_route(&self, view: &RecordView) -> Result<(ID, String)> {
+        let (scope, database, token): (Uuid, ID, String) = serde_json::from_str(&view.namespace_id)
+            .map_err(|_| BackendError::InvalidStoreStateView)?;
+        if scope != self.view_scope || database.is_empty() || token.is_empty() {
+            return Err(BackendError::InvalidStoreStateView.into());
+        }
+        Ok((database, token))
+    }
 }
 
 #[async_trait]
 impl Backend for RemoteBackend {
     async fn resolve_store_state(&self, request: &StoreStateRequest) -> Result<Option<RecordView>> {
-        let view = self
+        let token = self
             .conn
             .resolve_store_state(self.identity(), request.clone())
             .await?;
-        if let Some(token) = &view {
-            self.views
-                .lock()
-                .unwrap()
-                .insert(token.clone(), request.database.clone());
-        }
-        Ok(view.map(|namespace_id| RecordView { namespace_id }))
+        token
+            .map(|token| self.record_view(&request.database, &token))
+            .transpose()
     }
 
     async fn begin_store_state_staging(&self, request: StoreStateRequest) -> Result<StagingToken> {
@@ -103,7 +110,7 @@ impl Backend for RemoteBackend {
         for (key, value) in records {
             let size = serde_json::to_vec(&(key.clone(), value.clone()))?.len();
             if size > crate::service::protocol::MAX_RECORD_CHUNK_BYTES as usize {
-                return Err(crate::backend::BackendError::RecordTooLarge {
+                return Err(BackendError::RecordTooLarge {
                     encoded_bytes: size,
                 }
                 .into());
@@ -141,16 +148,12 @@ impl Backend for RemoteBackend {
     }
 
     async fn publish_store_state(&self, token: StagingToken) -> Result<RecordView> {
-        let database = token.target.database.clone();
-        let namespace_id = self
+        let database = token.target.database;
+        let view_token = self
             .conn
-            .publish_store_state(token.target.database, self.identity(), token.namespace_id)
+            .publish_store_state(database.clone(), self.identity(), token.namespace_id)
             .await?;
-        self.views
-            .lock()
-            .unwrap()
-            .insert(namespace_id.clone(), database);
-        Ok(RecordView { namespace_id })
+        self.record_view(&database, &view_token)
     }
 
     async fn abort_store_state(&self, token: StagingToken) -> Result<()> {
@@ -164,20 +167,9 @@ impl Backend for RemoteBackend {
         view: &RecordView,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        let database = self
-            .views
-            .lock()
-            .unwrap()
-            .get(&view.namespace_id)
-            .cloned()
-            .ok_or(crate::backend::BackendError::InvalidStoreStateView)?;
+        let (database, token) = self.record_view_route(view)?;
         self.conn
-            .store_state_record_get(
-                database,
-                self.identity(),
-                view.namespace_id.clone(),
-                key.to_vec(),
-            )
+            .store_state_record_get(database, self.identity(), token, key.to_vec())
             .await
     }
 
@@ -188,18 +180,12 @@ impl Backend for RemoteBackend {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<RecordPage> {
-        let database = self
-            .views
-            .lock()
-            .unwrap()
-            .get(&view.namespace_id)
-            .cloned()
-            .ok_or(crate::backend::BackendError::InvalidStoreStateView)?;
+        let (database, token) = self.record_view_route(view)?;
         self.conn
             .store_state_record_scan(
                 database,
                 self.identity(),
-                view.namespace_id.clone(),
+                token,
                 range.clone(),
                 after.map(ToOwned::to_owned),
                 u32::try_from(limit).unwrap_or(u32::MAX),
@@ -370,5 +356,58 @@ impl Backend for RemoteBackend {
 
     fn remote_connection(&self) -> Option<RemoteConnection> {
         Some(self.conn.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)] // Unix sockets
+    async fn record_view_routes_survive_cloning_and_reject_invalid_views() {
+        let (conn, _peer) = crate::service::client::connect_peer().await;
+        let backend = RemoteBackend::new(conn.clone(), None);
+        let retained = backend.clone();
+        let database = ID::from_bytes(b"retained database");
+        let token = "opaque:\"daemon token";
+        let view = backend.record_view(&database, token).unwrap();
+        for i in 0u32..4096 {
+            let database = ID::from_bytes(i.to_le_bytes());
+            backend.record_view(&database, &i.to_string()).unwrap();
+        }
+        drop(backend);
+        assert_eq!(
+            retained.record_view_route(&view).unwrap(),
+            (database, token.to_owned())
+        );
+
+        // Invalid views must fail locally, even on a retired connection.
+        conn.retire();
+        let foreign = RemoteBackend::new(conn, None);
+        let malformed = RecordView {
+            namespace_id: token.to_owned(),
+        };
+        let empty_database = retained.record_view(&ID::default(), token).unwrap();
+        for (backend, view) in [
+            (&foreign, &view),
+            (&retained, &malformed),
+            (&retained, &empty_database),
+        ] {
+            assert!(
+                backend
+                    .store_state_record_get(view, b"key")
+                    .await
+                    .unwrap_err()
+                    .is_invalid_store_state_view()
+            );
+            assert!(
+                backend
+                    .store_state_record_scan(view, &RecordRange::default(), None, 1)
+                    .await
+                    .unwrap_err()
+                    .is_invalid_store_state_view()
+            );
+        }
     }
 }

@@ -35,8 +35,13 @@ enum Fault {
     PutTree,
     PromoteTree,
     AckTree,
+    AckThenUnreadableTree,
+    ReadVerifiedTree,
+    ReadRecord,
     LocalState,
     AckLocalState,
+    ReadAfterLocalState,
+    ReadLocalState,
 }
 
 /// Only the named operation fails; all other operations use the real backend.
@@ -47,7 +52,15 @@ struct FaultBackend {
 
 #[async_trait]
 impl BackendImpl for FaultBackend {
+    async fn local_account_state_format(&self) -> Result<crate::backend::LocalAccountStateFormat> {
+        self.inner.local_account_state_format().await
+    }
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        if self.fault.lock().unwrap().as_ref().is_some_and(|(op, id)| {
+            matches!(op, Fault::ReadLocalState) && *id == ID::from_bytes(name)
+        }) {
+            return Err(std::io::Error::other("injected private record reread failure").into());
+        }
         self.inner.local_account_record(name).await
     }
     async fn local_account_names(&self) -> Result<Vec<String>> {
@@ -71,6 +84,13 @@ impl BackendImpl for FaultBackend {
             .inner
             .compare_exchange_local_account_record(name, expected, replacement)
             .await?;
+        if exchanged
+            && fault
+                .as_ref()
+                .is_some_and(|(op, id)| matches!(op, Fault::ReadAfterLocalState) && id == &target)
+        {
+            *self.fault.lock().unwrap() = Some((Fault::ReadLocalState, target.clone()));
+        }
         if exchanged
             && fault
                 .as_ref()
@@ -108,6 +128,12 @@ impl BackendImpl for FaultBackend {
             return Err(std::io::Error::other("injected promotion failure").into());
         }
         self.inner.update_verification_status(id, status).await?;
+        if fault.as_ref().is_some_and(|(op, target)| {
+            matches!(op, Fault::AckThenUnreadableTree) && *target == root
+        }) {
+            *self.fault.lock().unwrap() = Some((Fault::ReadVerifiedTree, root));
+            return Err(std::io::Error::other("injected lost commit acknowledgement").into());
+        }
         if fault
             .as_ref()
             .is_some_and(|(op, target)| matches!(op, Fault::AckTree) && *target == root)
@@ -142,6 +168,21 @@ impl BackendImpl for FaultBackend {
     }
     async fn snapshot(&self, tree: &ID) -> Result<Snapshot> {
         self.inner.snapshot(tree).await
+    }
+    async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
+        if self
+            .fault
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(op, id)| matches!(op, Fault::ReadVerifiedTree) && id == tree)
+        {
+            return Err(std::io::Error::other("injected verified snapshot read failure").into());
+        }
+        self.inner.verified_snapshot(tree).await
+    }
+    async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {
+        self.inner.verified_index_parents(tree, id).await
     }
     async fn store_snapshot(&self, tree: &ID, store: &str) -> Result<Snapshot> {
         self.inner.store_snapshot(tree, store).await
@@ -236,6 +277,15 @@ impl BackendImpl for FaultBackend {
         view: &RecordView,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        if self
+            .fault
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(op, id)| matches!(op, Fault::ReadRecord) && *id == ID::from_bytes(key))
+        {
+            return Err(std::io::Error::other("injected point record read failure").into());
+        }
         self.inner.store_state_record_get(view, key).await
     }
     async fn store_state_record_scan(
@@ -800,6 +850,601 @@ async fn wildcard_database(instance: &Instance) -> Result<Database> {
     })
     .await?;
     Ok(db)
+}
+
+#[cfg(any(feature = "sqlite", all(unix, feature = "service")))]
+async fn retry_managed_projection(backend: Arc<dyn BackendImpl>, connected: bool) -> Result<()> {
+    use super::account_sync_manager::AccountSyncManager;
+    use crate::account::{AccountError, SyncSettings, local_db};
+
+    let (server, _, fault) = destination(backend.clone()).await?;
+    server.enable_sync().await?;
+    let sync = server.sync().unwrap();
+    #[cfg(all(unix, feature = "service"))]
+    let dir = tempfile::tempdir()?;
+    #[cfg(all(unix, feature = "service"))]
+    let (client, service) = if connected {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join("retry.sock");
+        let service = crate::service::ServiceServer::bind(server.clone(), &path).await?;
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let task = tokio::spawn(service.run(rx));
+        let client = Instance::connect(format!("unix://{}", path.display())).await?;
+        assert!(client.sync().is_none());
+        let connection = client.remote_connection().unwrap();
+        assert!(
+            connection
+                .request_ok(
+                    crate::service::protocol::ServiceRequest::ReconcileLocalAccountSync {
+                        login_id: "not-proved".into(),
+                    }
+                )
+                .await
+                .is_err()
+        );
+        (client, Some((shutdown, task)))
+    } else {
+        (server.clone(), None)
+    };
+    #[cfg(not(all(unix, feature = "service")))]
+    let client = {
+        assert!(!connected);
+        server.clone()
+    };
+    let mut user = client.login_account("client", "").await?;
+    let key = user.get_default_key()?;
+    let target = wildcard_database(&server).await?;
+    let account = user.account().id();
+    let root = local_db::local_bound_root(&server, account).await?.unwrap();
+    let before = backend.verified_snapshot(&root).await?;
+    let projected = || async {
+        let tx = sync.sync_tree.new_transaction().await?;
+        AccountSyncManager::new(&tx)
+            .get_combined_settings(target.root_id())
+            .await
+    };
+    assert!(projected().await?.is_none());
+    *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree.root_id().clone()));
+    let settings = SyncSettings::enabled().with_interval(43);
+    let error = user
+        .track_database(target.root_id(), &key, settings.clone())
+        .await
+        .unwrap_err();
+    *fault.lock().unwrap() = None;
+    let committed = backend.verified_snapshot(&root).await?;
+    let [entry_id] = committed.tips() else {
+        panic!("expected one committed working-set tip, got {committed:?}");
+    };
+    assert_eq!(
+        backend.get(entry_id).await?.parents()?,
+        before.tips(),
+        "tracking did not append directly to the captured frontier; first result: {error}"
+    );
+    assert!(user.is_sync_enabled(target.root_id()).await?);
+    assert!(
+        projected().await?.is_none(),
+        "projection should have failed"
+    );
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(connection) = client.remote_connection() {
+        assert!(
+            connection
+                .request_ok(
+                    crate::service::protocol::ServiceRequest::ReconcileLocalAccountSync {
+                        login_id: "not-proved".into(),
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            projected().await?.is_none(),
+            "unproved request must not reconcile"
+        );
+    }
+    let history_len = backend.get_tree(&root).await?.len();
+
+    user.track_database(target.root_id(), &key, settings.clone())
+        .await?;
+    assert_eq!(backend.verified_snapshot(&root).await?, committed);
+    assert_eq!(backend.get_tree(&root).await?.len(), history_len);
+    assert_eq!(
+        projected().await?,
+        Some(settings),
+        "retry must repair daemon policy; first result: {error}"
+    );
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::LocalStateSyncPending { entry_id: reported, .. }
+            if reported == entry_id)),
+        "{error}"
+    );
+
+    // The same submit path must not claim a confirmed commit if the backend
+    // lost its acknowledgement before the daemon started reconciliation.
+    #[cfg(all(unix, feature = "service"))]
+    if connected {
+        // A different connection must observe the persisted mapping without
+        // an async lookup, another write, or a new login.
+        let peer = Instance::connect(format!(
+            "unix://{}",
+            dir.path().join("retry.sock").display()
+        ))
+        .await?
+        .login_account("client", "")
+        .await?;
+        let alternate = crate::auth::SigKey::from_name("new-identity");
+        assert_eq!(
+            peer.key_mapping(&key, target.root_id())?,
+            Some(crate::auth::SigKey::global(&key))
+        );
+        *fault.lock().unwrap() = Some((Fault::AckTree, root.clone()));
+        let error = user
+            .map_key(&key, target.root_id(), alternate.clone())
+            .await
+            .unwrap_err();
+        *fault.lock().unwrap() = None;
+        let cut = backend.verified_snapshot(&root).await?;
+        let [entry_id] = cut.tips() else {
+            panic!("expected one working-set tip after acknowledgement loss, got {cut:?}");
+        };
+        assert_eq!(backend.get(entry_id).await?.parents()?, committed.tips());
+        assert!(
+            matches!(error, Error::Account(ref error)
+            if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { entry_id: reported, .. }
+                if reported == entry_id)),
+            "{error}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if peer
+                    .key_mapping(&key, target.root_id())
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(&alternate)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retained connected login did not observe the persisted mapping");
+
+        let wait_unavailable = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if matches!(peer.key_mapping(&key, target.root_id()), Err(Error::Account(error))
+                        if matches!(error.as_ref(), AccountError::LocalStateUnavailable { .. }))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+        };
+        let recovered = crate::auth::SigKey::from_pubkey(&key);
+        *fault.lock().unwrap() = Some((Fault::AckThenUnreadableTree, root.clone()));
+        let error = user
+            .map_key(&key, target.root_id(), recovered.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Account(ref error)
+            if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { .. })));
+        wait_unavailable()
+            .await
+            .expect("first unavailable publication was lost");
+        *fault.lock().unwrap() = None;
+
+        // An explicit read repairs the view without a successful publication
+        // to either the server watch or the client's subscription mailbox.
+        peer.databases().await?;
+        assert_eq!(peer.key_mapping(&key, target.root_id())?, Some(recovered));
+        *fault.lock().unwrap() = Some((Fault::AckThenUnreadableTree, root.clone()));
+        let error = user
+            .map_key(&key, target.root_id(), alternate)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Account(ref error)
+            if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { .. })));
+        wait_unavailable()
+            .await
+            .expect("second unavailable publication left a stale connected mapping");
+        *fault.lock().unwrap() = None;
+    }
+
+    *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree.root_id().clone()));
+    let error = user.untrack_database(target.root_id()).await.unwrap_err();
+    let removed = backend.verified_snapshot(&root).await?;
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::LocalStateSyncPending { entry_id, .. }
+            if removed.tips() == [entry_id.clone()])),
+        "{error}"
+    );
+    let is_not_tracked = |error| {
+        matches!(error, Error::Account(error)
+        if matches!(error.as_ref(), AccountError::DatabaseNotTracked { database_id }
+            if database_id == target.root_id()))
+    };
+    assert!(is_not_tracked(
+        user.database(target.root_id()).await.unwrap_err()
+    ));
+    assert!(projected().await?.is_some());
+    let retry_error = user.untrack_database(target.root_id()).await.unwrap_err();
+    assert!(
+        retry_error.to_string().contains("injected"),
+        "retry hid refresh failure: {retry_error}"
+    );
+
+    *fault.lock().unwrap() = None;
+    assert!(is_not_tracked(
+        user.untrack_database(target.root_id()).await.unwrap_err()
+    ));
+    assert!(projected().await?.is_none(), "retry left stale sync policy");
+    assert_eq!(backend.verified_snapshot(&root).await?, removed);
+
+    drop(user);
+    drop(client);
+    #[cfg(all(unix, feature = "service"))]
+    if let Some((shutdown, task)) = service {
+        drop(shutdown);
+        task.await.unwrap()?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_projection_retry_embedded_sqlite() -> Result<()> {
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
+    backend.activate_managed_local_account_state().await?;
+    retry_managed_projection(backend, false).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn managed_projection_retry_connected() -> Result<()> {
+    let backend = Arc::new(InMemory::new());
+    backend.activate_managed_local_account_state().await?;
+    retry_managed_projection(backend, true).await
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_pending_opt_out_blocks_inheritance() -> Result<()> {
+    use super::{account_sync_manager::AccountSyncManager, peer_manager::PeerManager};
+    use crate::{
+        account::{AccountError, SyncSettings, local_db},
+        backend::database::Sqlite,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pending.sqlite");
+    let backend = Arc::new(Sqlite::open(&path).await?);
+    backend.activate_managed_local_account_state().await?;
+    let child = {
+        let (instance, _, fault) = destination(backend.clone()).await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let mut user = instance.login_account("client", "").await?;
+        let key = user.get_default_key()?;
+        let parent = wildcard_database(&instance).await?;
+        let child = wildcard_database(&instance).await?.root_id().clone();
+        user.track_database(parent.root_id(), &key, SyncSettings::on_commit())
+            .await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        PeerManager::new(&tx)
+            .add_dependency(parent.root_id(), &child)
+            .await?;
+        tx.commit().await?;
+        let decision = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            PeerManager::new(&tx)
+                .inherited_settings(&instance, &child, &AccountSyncManager::new(&tx))
+                .await
+        };
+        assert_eq!(decision().await?, Some(SyncSettings::on_commit()));
+        let root = local_db::local_bound_root(&instance, user.account().id())
+            .await?
+            .unwrap();
+        let before = backend.verified_snapshot(&root).await?;
+        let guard = sync.reconciliation.lock().await;
+        *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree.root_id().clone()));
+        let (write, during) = tokio::join!(
+            user.track_database(&child, &key, SyncSettings::disabled()),
+            async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while backend.verified_snapshot(&root).await.unwrap() == before {
+                        tokio::task::yield_now().await;
+                    }
+                    let during = decision().await;
+                    drop(guard);
+                    during
+                })
+                .await
+                .expect("committed working set must be observable before reconciliation")
+            }
+        );
+        assert!(
+            matches!(write, Err(Error::Account(error)) if matches!(*error, AccountError::LocalStateSyncPending { .. }))
+        );
+        *fault.lock().unwrap() = None;
+        let after = decision().await;
+        for result in [during, after] {
+            assert!(
+                matches!(result, Ok(Some(ref policy)) if !policy.sync_enabled),
+                "pending decision: {result:?}"
+            );
+        }
+        let committed = backend.verified_snapshot(&root).await?;
+        user.track_database(&child, &key, SyncSettings::disabled())
+            .await?;
+        assert_eq!(backend.verified_snapshot(&root).await?, committed);
+        assert_eq!(decision().await?, Some(SyncSettings::disabled()));
+        // Leave a second first opt-out pending across a real reopen.
+        user.untrack_database(&child).await?;
+        assert_eq!(decision().await?, Some(SyncSettings::on_commit()));
+        *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree.root_id().clone()));
+        assert!(
+            matches!(user.track_database(&child, &key, SyncSettings::disabled()).await, Err(Error::Account(error)) if matches!(*error, AccountError::LocalStateSyncPending { .. }))
+        );
+        child
+    };
+    drop(backend);
+    let reopened = Instance::open_backend(Box::new(Sqlite::open(&path).await?)).await?;
+    reopened.enable_sync().await?;
+    let sync = reopened.sync().unwrap();
+    let tx = sync.sync_tree.new_transaction().await?;
+    assert_eq!(
+        PeerManager::new(&tx)
+            .inherited_settings(&reopened, &child, &AccountSyncManager::new(&tx))
+            .await?,
+        Some(SyncSettings::disabled())
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_untrack_persists_without_point_record_read() -> Result<()> {
+    use super::account_sync_manager::AccountSyncManager;
+    use crate::{account::SyncSettings, backend::database::Sqlite};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("untrack.sqlite");
+    let backend = Sqlite::open(&path).await?;
+    backend.activate_managed_local_account_state().await?;
+    let (target, projection_removed) = {
+        let (instance, _, fault) = destination(Arc::new(backend)).await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let mut user = instance.login_account("client", "").await?;
+        let key = user.get_default_key()?;
+        let target = wildcard_database(&instance).await?.root_id().clone();
+        let settings = SyncSettings::enabled().with_interval(43);
+        user.track_database(&target, &key, settings.clone()).await?;
+        let projected = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            AccountSyncManager::new(&tx)
+                .get_combined_settings(&target)
+                .await
+        };
+        assert!(user.tracked_database(&target).await?.is_some());
+        assert_eq!(projected().await?, Some(settings));
+
+        // The before-state scan still returns the row. Only the redundant
+        // point lookup of its primary key fails during the untrack.
+        *fault.lock().unwrap() = Some((Fault::ReadRecord, ID::from_bytes(target.to_string())));
+        user.untrack_database(&target).await?;
+        *fault.lock().unwrap() = None;
+        let projection_removed = projected().await?.is_none();
+        (target, projection_removed)
+    };
+
+    let reopened = Instance::open_backend(Box::new(Sqlite::open(&path).await?)).await?;
+    let user = reopened.login_account("client", "").await?;
+    let durable_row_removed = user.tracked_database(&target).await?.is_none();
+    assert!(
+        durable_row_removed && projection_removed,
+        "untrack must remove both the durable row ({durable_row_removed}) and its sync projection ({projection_removed})"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_working_set_reports_unacknowledged_cid() -> Result<()> {
+    use crate::account::{AccountError, SyncSettings, TrackedDatabase, local_db};
+
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
+    backend.activate_managed_local_account_state().await?;
+    let (instance, _sync, fault) = destination(backend.clone()).await?;
+    let mut user = instance.login_account("client", "").await?;
+    let peer = instance.login_account("client", "").await?;
+    let key = user.get_default_key()?;
+    let target = wildcard_database(&instance).await?;
+    let root = local_db::local_bound_root(&instance, user.account().id())
+        .await?
+        .expect("managed login provisions its working set");
+    let previous = backend.verified_snapshot(&root).await?;
+    assert_eq!(peer.key_mapping(&key, target.root_id())?, None);
+    *fault.lock().unwrap() = Some((Fault::AckTree, root.clone()));
+    let settings = SyncSettings::disabled().with_interval(43);
+    let error = user
+        .track_database(target.root_id(), &key, settings.clone())
+        .await
+        .unwrap_err();
+    *fault.lock().unwrap() = None;
+
+    let cut = backend.verified_snapshot(&root).await?;
+    let [entry_id] = cut.tips() else {
+        panic!("expected one verified working-set tip, got {cut:?}");
+    };
+    assert!(
+        matches!(error, Error::Account(ref error)
+            if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { entry_id: reported, .. }
+                if reported == entry_id)),
+        "{error}"
+    );
+    assert_eq!(
+        backend.get_verification_status(entry_id).await?,
+        VerificationStatus::Verified
+    );
+    assert_eq!(backend.get(entry_id).await?.parents()?, previous.tips());
+    let working = Database::open(&instance, &root).await?;
+    let rows = local_db::WorkingSet::read_at(&working, &cut).await?;
+    assert_eq!(
+        peer.key_mapping(&key, target.root_id())?,
+        Some(crate::auth::SigKey::global(&key)),
+        "retained embedded login did not observe the persisted mapping"
+    );
+    assert_eq!(
+        rows.databases.get(&target.root_id().to_string()),
+        Some(&TrackedDatabase {
+            database_id: target.root_id().clone(),
+            key_id: key,
+            sync_settings: settings,
+        })
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_edit_race_active_identity_keeps_commit_error() -> Result<()> {
+    use crate::{
+        account::{AccountError, SyncSettings, local_db},
+        sync::DatabaseTicket,
+    };
+
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
+    backend.activate_managed_local_account_state().await?;
+    let (instance, _, fault) = destination(backend.clone()).await?;
+    let mut user = instance.login_account("client", "").await?;
+    let key = user.get_default_key()?;
+    let identity = user.create_identity("active", &key).await?;
+    let target = identity.root_id();
+    user.untrack_database(target).await?;
+    let root = local_db::local_bound_root(&instance, user.account().id())
+        .await?
+        .unwrap();
+    let before = backend.verified_snapshot(&root).await?;
+
+    *fault.lock().unwrap() = Some((Fault::AckThenUnreadableTree, root.clone()));
+    let error = Box::pin(user.register_identity(
+        "active",
+        &DatabaseTicket::new(target.clone()),
+        &key,
+        Permission::Admin(0),
+        SyncSettings::disabled(),
+    ))
+    .await
+    .expect_err("injected commit and reread failures");
+    assert!(matches!(
+        fault.lock().unwrap().take(),
+        Some((Fault::ReadVerifiedTree, _))
+    ));
+    let cut = backend.verified_snapshot(&root).await?;
+    let [entry_id] = cut.tips() else {
+        panic!("expected one committed tip")
+    };
+    assert_eq!(backend.get(entry_id).await?.parents()?, before.tips());
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::LocalStateCommitUnacknowledged { entry_id: reported, .. }
+            if reported == entry_id)),
+        "{error}"
+    );
+    assert!(user.tracked_database(target).await?.is_some());
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_key_import_reports_failed_postcommit_reread() -> Result<()> {
+    use crate::account::AccountError;
+
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
+    backend.activate_managed_local_account_state().await?;
+    let (instance, _, fault) = destination(backend).await?;
+    let mut user = instance.login_account("client", "").await?;
+    let (private, key) = generate_keypair();
+    let name = ID::from_bytes(format!("account-credentials:{}", user.login_id()));
+    *fault.lock().unwrap() = Some((Fault::LocalState, name.clone()));
+    let error = user
+        .import_private_key(private.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected local state persistence failure")
+    );
+    assert!(!matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::KeyMetadataIncomplete { .. })));
+
+    *fault.lock().unwrap() = Some((Fault::ReadAfterLocalState, name));
+    let error = user
+        .import_private_key(private.clone(), Some("persisted"))
+        .await
+        .unwrap_err();
+    *fault.lock().unwrap() = None;
+    let recovered = instance.login_account("client", "").await?;
+    assert_eq!(
+        recovered.get_signing_key(&key)?.to_bytes(),
+        private.to_bytes()
+    );
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::KeyMetadataIncomplete { key_id, source }
+            if key_id == &key.to_string()
+                && source.to_string().contains("injected private record reread failure"))),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(feature = "sqlite")]
+async fn managed_key_import_reports_uncommitted_description_as_incomplete() -> Result<()> {
+    use crate::account::{AccountError, local_db};
+
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
+    backend.activate_managed_local_account_state().await?;
+    let (instance, _, fault) = destination(backend.clone()).await?;
+    let mut user = instance.login_account("client", "").await?;
+    let root = local_db::local_bound_root(&instance, user.account().id())
+        .await?
+        .unwrap();
+    let before = backend.verified_snapshot(&root).await?;
+    let (private, key) = generate_keypair();
+    *fault.lock().unwrap() = Some((Fault::PutTree, root.clone()));
+    let error = user
+        .import_private_key(private, Some("not committed"))
+        .await
+        .unwrap_err();
+    *fault.lock().unwrap() = None;
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::KeyMetadataIncomplete { key_id, .. }
+            if key_id == &key.to_string())),
+        "{error}"
+    );
+    assert_eq!(backend.verified_snapshot(&root).await?, before);
+    let working = Database::open(&instance, &root).await?;
+    assert!(
+        !local_db::WorkingSet::read_at(&working, &before)
+            .await?
+            .keys
+            .contains_key(&key.to_string())
+    );
+    let recovered = instance.login_account("client", "").await?;
+    assert!(recovered.list_keys()?.contains(&key));
+    Ok(())
 }
 
 #[tokio::test]

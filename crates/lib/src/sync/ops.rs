@@ -548,13 +548,22 @@ impl Sync {
             return Ok(());
         }
 
+        let engine = self.instance()?.require_local_engine()?;
+        if engine
+            .get(database.root_id())
+            .await?
+            .is_instance_local_root()
+        {
+            return Ok(());
+        }
+
         // Look up combined settings for this database
         let tx = self.sync_tree.new_transaction().await?;
         let user_mgr = AccountSyncManager::new(&tx);
         let peer_mgr = PeerManager::new(&tx);
 
         let combined_settings = match peer_mgr
-            .inherited_settings(database.root_id(), &user_mgr)
+            .inherited_settings(&self.instance()?, database.root_id(), &user_mgr)
             .await?
         {
             Some(settings) => settings,
@@ -615,18 +624,6 @@ impl Sync {
     /// sync trees (loaded), it updates combined settings for already-tracked users.
     pub(super) async fn initialize_account_settings(&self) -> Result<()> {
         self.reconcile_account_settings().await
-    }
-
-    /// Reconcile native installation logins at startup. Subsequent supported
-    /// preference writes call `sync_account` for their exact login directly.
-    /// Activation tokens suppress unchanged combined-setting writes.
-    pub(crate) async fn reconcile_account_settings(&self) -> Result<()> {
-        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-        for (login_id, account_info) in crate::account::local_logins::records(&instance).await? {
-            self.sync_account(&login_id, &account_info.account_id)
-                .await?;
-        }
-        Ok(())
     }
 
     /// Send a sync request to a peer and get a response (async version).

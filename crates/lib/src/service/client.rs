@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use tokio::net::{
@@ -26,7 +26,7 @@ use tokio::net::{
 use tokio::sync::mpsc;
 use tokio::sync::{Mutex, oneshot};
 
-use crate::account::types::AccountInfo;
+use crate::account::{local_state::MappingWatches, types::AccountInfo};
 use crate::auth::crypto::{PrivateKey, PublicKey};
 use crate::auth::types::SigKey;
 use crate::backend::{
@@ -55,6 +55,12 @@ const IDLE_GRACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60
 /// after a sweep tick still gets unsubscribed within roughly one grace
 /// window's worth of clock time.
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+const OBSERVATION_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+tokio::task_local! {
+    static FINISH_OBSERVATION_FRAME: ();
+}
 
 /// Returns the idle grace window.
 ///
@@ -123,6 +129,7 @@ pub fn set_sweep_interval_for_test(d: std::time::Duration) {
 /// `login_id` (for chunk 6's cache scoping); the client doesn't need it.
 #[derive(Clone, Debug)]
 struct SessionState {
+    mapping_watches: Weak<MappingWatches>,
     session_pubkey: PublicKey,
     writer_cache: Arc<crate::transaction::WriterCache>,
 }
@@ -145,7 +152,7 @@ struct RemoteConnectionInner {
     /// duration of one frame's write plus the FIFO push into [`Self::pending`];
     /// the await on the response itself happens *after* the lock is released
     /// so concurrent callers don't serialise on read-side latency.
-    writer: Mutex<Option<OwnedWriteHalf>>,
+    writer: Arc<Mutex<Option<OwnedWriteHalf>>>,
     /// FIFO of awaiting response slots. `request()` pushes one before
     /// releasing the writer lock; the reader task pops the front on every
     /// `ServerFrame::Response` so request and response order line up. The
@@ -172,6 +179,7 @@ struct RemoteConnectionInner {
     /// the caller already treats as "unauthenticated" (`session_identity`
     /// returns `None` and the per-tree gate rejects the op).
     session: RwLock<Option<SessionState>>,
+    proof_epoch: AtomicU64,
     /// Pubkeys this client has already proven possession of on this
     /// connection (via `SessionKeyChallenge`/`SessionKeyRegister`), plus the
     /// login pubkey added in `trusted_login`. Lets `register_session_key`
@@ -203,6 +211,8 @@ struct RemoteConnectionInner {
     closed: AtomicBool,
     /// Reader task cancellation, used when the connection is retired.
     reader_abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    #[cfg(test)]
+    frame_stall: std::sync::Mutex<Option<frame_cancellation_tests::FrameStall>>,
 }
 
 impl RemoteConnectionInner {
@@ -229,6 +239,46 @@ impl RemoteConnectionInner {
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The caller owns the writer lock, so the FIFO slot precedes its frame
+    /// and both are ordered before any subsequent request (including proof changes).
+    async fn send_frame(
+        &self,
+        writer: &mut Option<OwnedWriteHalf>,
+        req: ServiceRequest,
+        tx: oneshot::Sender<ServiceResponse>,
+    ) -> crate::Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(connection_aborted());
+        }
+        let mut frame = FrameWriteGuard {
+            inner: self,
+            writer,
+            complete: false,
+        };
+        self.pending_lock().push_back(tx);
+        // Reader teardown publishes closed before draining pending. The
+        // slot must exist before this last check or it can miss the drain.
+        if self.closed.load(Ordering::Acquire) {
+            return Err(connection_aborted());
+        }
+        let writer = frame.writer.as_mut().ok_or_else(connection_aborted)?;
+        #[cfg(test)]
+        let result = if let Some(stall) = frame_cancellation_tests::take_stall(self, &req) {
+            write_frame(
+                &mut frame_cancellation_tests::StalledWriter::new(writer, stall),
+                &req,
+            )
+            .await
+        } else {
+            write_frame(writer, &req).await
+        };
+        #[cfg(not(test))]
+        let result = write_frame(writer, &req).await;
+        result?;
+        frame.complete = true;
+        Ok(())
     }
 
     /// Mark this connection dead and drop all dependent state. Used by
@@ -386,15 +436,18 @@ impl RemoteConnection {
 
         let inner = Arc::new(RemoteConnectionInner {
             shutdown_socket,
-            writer: Mutex::new(Some(writer)),
+            writer: Arc::new(Mutex::new(Some(writer))),
             pending: std::sync::Mutex::new(VecDeque::new()),
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
+            proof_epoch: AtomicU64::new(0),
             registered_keys: Mutex::new(HashSet::new()),
             authentication: Mutex::new(()),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             reader_abort: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            frame_stall: Default::default(),
         });
 
         // Spawn the reader task. It holds an Arc clone of `inner` so the
@@ -473,6 +526,13 @@ impl RemoteConnection {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(weak);
     }
 
+    /// Opt only library-owned mapping refreshes into finishing an admitted
+    /// frame if their registration is retired. The refresh itself is still
+    /// cancelled, including queueing, awaiting the response, and publication.
+    pub(crate) async fn finish_observation_frames<F: std::future::Future>(refresh: F) -> F::Output {
+        FINISH_OBSERVATION_FRAME.scope((), refresh).await
+    }
+
     /// Send a request and await its response.
     ///
     /// Take the writer lock; push a oneshot into the pending FIFO; write
@@ -492,30 +552,26 @@ impl RemoteConnection {
             return Err(connection_aborted());
         }
         let (tx, rx) = oneshot::channel::<ServiceResponse>();
-        {
+        if FINISH_OBSERVATION_FRAME.try_with(|()| ()).is_ok() {
+            let mut writer = self.inner.writer.clone().lock_owned().await;
+            let inner = self.inner.clone();
+            // The detached portion owns only this admitted frame. It holds
+            // no connection liveness token and never waits for a response.
+            // A stalled/failed partial write still retires the connection.
+            tokio::spawn(async move {
+                tokio::time::timeout(
+                    OBSERVATION_FRAME_TIMEOUT,
+                    inner.send_frame(&mut writer, req, tx),
+                )
+                .await
+                .map_err(std::io::Error::from)??;
+                Ok::<_, crate::Error>(())
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+        } else {
             let mut writer = self.inner.writer.lock().await;
-            // Re-check under the writer lock to close the race where the
-            // reader exits and clears `pending` between our pre-check and
-            // this point. If we observe `closed` now, drop our oneshot on
-            // the floor without pushing — no reader means no response.
-            if self.inner.closed.load(Ordering::Acquire) {
-                return Err(connection_aborted());
-            }
-            // Cancellation/error while writing retires the whole connection:
-            // a partial frame cannot be completed by a subsequent request.
-            let mut frame = FrameWriteGuard {
-                inner: &self.inner,
-                writer: &mut writer,
-                complete: false,
-            };
-            self.inner.pending_lock().push_back(tx);
-            // Reader teardown publishes closed before draining pending. The
-            // slot must exist before this last check or it can miss the drain.
-            if self.inner.closed.load(Ordering::Acquire) {
-                return Err(connection_aborted());
-            }
-            write_frame(frame.writer.as_mut().ok_or_else(connection_aborted)?, &req).await?;
-            frame.complete = true;
+            self.inner.send_frame(&mut writer, req, tx).await?;
         }
         rx.await.map_err(|_| connection_aborted())
     }
@@ -562,6 +618,7 @@ impl RemoteConnection {
     /// Prove a caller-owned signer, with no daemon credential-store dependency.
     pub(crate) async fn authenticate_signer(&self, signer: &PrivateKey) -> crate::Result<()> {
         let _guard = self.inner.authentication.lock().await;
+        self.invalidate_proof();
         self.inner.registered_keys.lock().await.clear();
         let response = self
             .request_ok(ServiceRequest::SignerChallenge {
@@ -587,6 +644,7 @@ impl RemoteConnection {
 
     async fn record_authenticated_key(&self, pubkey: PublicKey) {
         *self.inner.session_write() = Some(SessionState {
+            mapping_watches: Weak::new(),
             session_pubkey: pubkey.clone(),
             writer_cache: Arc::default(),
         });
@@ -595,6 +653,44 @@ impl RemoteConnection {
         let mut keys = self.inner.registered_keys.lock().await;
         keys.clear();
         keys.insert(pubkey);
+    }
+
+    pub(crate) fn bind_mapping_watches(
+        &self,
+        epoch: u64,
+        watches: &Arc<MappingWatches>,
+    ) -> crate::Result<()> {
+        // Serialize installation with proof invalidation. A late login must
+        // never replace the next proof's registrations.
+        let mut session = self.inner.session_write();
+        let current = session
+            .as_mut()
+            .filter(|_| {
+                self.inner.proof_epoch.load(Ordering::Acquire) == epoch
+                    && !self.inner.closed.load(Ordering::Acquire)
+            })
+            .ok_or_else(|| crate::account::AccountError::LocalStateUnavailable {
+                reason: "registered login proof has ended".to_owned(),
+            })?;
+        current.mapping_watches = Arc::downgrade(watches);
+        Ok(())
+    }
+
+    fn invalidate_proof(&self) -> u64 {
+        let old = self.inner.session_write().take();
+        if let Some(watches) = old.and_then(|s| s.mapping_watches.upgrade()) {
+            watches.lock().unwrap().take();
+        }
+        self.inner
+            .proof_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub(crate) fn proof_epoch(&self) -> Option<u64> {
+        let session = self.inner.session_read();
+        (session.is_some() && !self.inner.closed.load(Ordering::Acquire))
+            .then(|| self.inner.proof_epoch.load(Ordering::Acquire))
     }
 
     pub(crate) async fn register_local_account(
@@ -654,6 +750,67 @@ impl RemoteConnection {
         }
     }
 
+    pub(crate) async fn reconcile_local_account_sync(
+        &self,
+        login_id: &str,
+        proof_epoch: u64,
+    ) -> crate::Result<()> {
+        // Order this request against reauthentication, including a new proof
+        // for the same login. It must not use a replacement session's authority.
+        let _guard = self.inner.authentication.lock().await;
+        if self.proof_epoch() != Some(proof_epoch) {
+            return Err(crate::account::AccountError::LocalStateUnavailable {
+                reason: "registered login proof has ended".to_owned(),
+            }
+            .into());
+        }
+        match self
+            .request_ok(ServiceRequest::ReconcileLocalAccountSync {
+                login_id: login_id.to_owned(),
+            })
+            .await?
+        {
+            ServiceResponse::Ok => Ok(()),
+            other => Err(unexpected_response("Ok", &other)),
+        }
+    }
+
+    /// The daemon's local Account state storage for the proved login.
+    pub(crate) async fn local_account_storage(
+        &self,
+    ) -> crate::Result<super::protocol::LocalAccountStateStorage> {
+        match self
+            .request_ok(ServiceRequest::LocalAccountDatabase { candidate: None })
+            .await?
+        {
+            ServiceResponse::LocalAccountDatabase(storage) => Ok(storage),
+            other => Err(unexpected_response("LocalAccountDatabase", &other)),
+        }
+    }
+
+    /// The proved login's bound local Account state database, publishing
+    /// `candidate` first if no binding exists. Requires managed storage.
+    pub(crate) async fn local_account_database(
+        &self,
+        candidate: Option<ID>,
+    ) -> crate::Result<Option<ID>> {
+        match self
+            .request_ok(ServiceRequest::LocalAccountDatabase { candidate })
+            .await?
+        {
+            ServiceResponse::LocalAccountDatabase(
+                super::protocol::LocalAccountStateStorage::Managed { root },
+            ) => Ok(root),
+            ServiceResponse::LocalAccountDatabase(_) => {
+                Err(crate::account::AccountError::LocalStateUnavailable {
+                    reason: "the daemon does not use managed local Account state".to_owned(),
+                }
+                .into())
+            }
+            other => Err(unexpected_response("LocalAccountDatabase", &other)),
+        }
+    }
+
     /// Authenticate this connection as `username` by completing the
     /// `TrustedLogin*` handshake against the daemon.
     ///
@@ -668,8 +825,10 @@ impl RemoteConnection {
     /// in the Service Architecture doc § Trusted login threat model.
     ///
     /// On success the connection's server-side state is `Authenticated`. The
-    /// caller receives the record and its unlocked credential owner so it can
-    /// build the `AccountSession` without a second login-directory lookup —
+    /// caller receives the record, its unlocked credentials and the epoch of
+    /// this proof. The epoch binds the managed Account scope even if another
+    /// login starts before session construction finishes. The supplied record
+    /// lets the caller build the `AccountSession` without a second lookup —
     /// reads through the wire always travel as the authenticated user, which
     /// with the per-tree gate means a fresh user without permissions on
     /// `_users` would not be able to re-fetch it.
@@ -677,8 +836,14 @@ impl RemoteConnection {
         &self,
         username: &str,
         password: &str,
-    ) -> crate::Result<(String, AccountInfo, crate::account::UnlockedCredentials)> {
+    ) -> crate::Result<(
+        String,
+        AccountInfo,
+        crate::account::UnlockedCredentials,
+        u64,
+    )> {
         let _guard = self.inner.authentication.lock().await;
+        let proof_epoch = self.invalidate_proof();
         // A failed/abandoned attempt also invalidates the server keyset.
         self.inner.registered_keys.lock().await.clear();
         // Step 1: name the user, receive challenge + user record.
@@ -710,7 +875,7 @@ impl RemoteConnection {
             ServiceResponse::TrustedLoginOk => {
                 self.record_authenticated_key(credentials.root_key_id.clone())
                     .await;
-                Ok((login_id, account_info, unlocked))
+                Ok((login_id, account_info, unlocked, proof_epoch))
             }
             other => Err(unexpected_response("TrustedLoginOk", &other)),
         }
@@ -1579,7 +1744,13 @@ fn route_notification(inner: &Arc<RemoteConnectionInner>, notification: Notifica
                 root_id,
                 subscription_id,
                 snapshot,
-            } => instance.deliver_snapshot(&root_id, CallbackId(subscription_id), snapshot),
+                unavailable,
+            } => instance.deliver_snapshot(
+                &root_id,
+                CallbackId(subscription_id),
+                snapshot,
+                unavailable,
+            ),
         }
     }
 }
@@ -1606,21 +1777,18 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         return false;
     }
     let expired = {
-        let mut subscriptions = inner
+        let subscriptions = inner
             .subscriptions
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let now = std::time::Instant::now();
-        let ids: Vec<_> = subscriptions
+        subscriptions
             .iter()
             .filter_map(|(id, sub)| {
                 sub.idle_since
                     .filter(|since| now.duration_since(*since) >= idle_grace_window())
-                    .map(|_| *id)
+                    .map(|_| (*id, sub.tree.clone(), sub.identity.clone()))
             })
-            .collect();
-        ids.into_iter()
-            .map(|id| (id, subscriptions.remove(&id).unwrap()))
             .collect::<Vec<_>>()
     };
     let conn = RemoteConnection {
@@ -1628,7 +1796,7 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         _live: None,
         signer: None,
     };
-    for (id, sub) in expired {
+    for (id, tree, identity) in expired {
         // Another authenticated request may hold admission for its whole
         // round trip. That is local queueing, not evidence against the peer,
         // so only time the cancellation itself. Admission cannot outlive
@@ -1640,8 +1808,8 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         // The sweep has no signer to register; use the same request envelope
         // without adding another async frame to ordinary database requests.
         let request = RemoteConnection::authenticated_db_request(
-            sub.tree,
-            sub.identity,
+            tree,
+            identity,
             DatabaseOp::UnsubscribeWrites {
                 subscription_id: id.0,
             },
@@ -1649,7 +1817,13 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         match tokio::time::timeout(rtt_budget, conn.request_ok(request)).await {
             Ok(response) => {
                 if let Err(error) = response.and_then(RemoteConnection::expect_ok) {
-                    tracing::debug!(%error, "Unsubscribe failed");
+                    tracing::debug!(%error, "Unsubscribe failed; retry on next sweep");
+                } else {
+                    conn.inner
+                        .subscriptions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
                 }
             }
             Err(_) => {
@@ -1669,12 +1843,15 @@ mod retirement_tests;
 mod sweep_tests;
 
 #[cfg(test)]
+pub(crate) use tests::connect_peer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
     /// Exercise the real connect/handshake/background-reader path, not a mock FIFO.
-    pub(super) async fn connect_peer() -> (RemoteConnection, UnixStream) {
+    pub(crate) async fn connect_peer() -> (RemoteConnection, UnixStream) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("peer.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -1724,15 +1901,17 @@ mod tests {
         let (_reader, writer) = client_side.into_split();
         let inner = Arc::new(RemoteConnectionInner {
             shutdown_socket,
-            writer: Mutex::new(Some(writer)),
+            writer: Arc::new(Mutex::new(Some(writer))),
             pending: std::sync::Mutex::new(VecDeque::new()),
             weak_instance: std::sync::Mutex::new(None),
             session: RwLock::new(None),
+            proof_epoch: AtomicU64::new(0),
             registered_keys: Mutex::new(HashSet::new()),
             authentication: Mutex::new(()),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             reader_abort: std::sync::Mutex::new(None),
+            frame_stall: Default::default(),
         });
         (
             RemoteConnection {
@@ -1748,8 +1927,184 @@ mod tests {
 #[cfg(test)]
 mod frame_cancellation_tests {
     use super::*;
-    use std::time::Duration;
-    use tokio::io::AsyncReadExt;
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+        time::{Duration, Instant},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWrite};
+
+    pub(super) struct FrameStall {
+        tree: ID,
+        started: Option<oneshot::Sender<()>>,
+        resume: oneshot::Receiver<()>,
+    }
+
+    pub(super) fn take_stall(
+        inner: &RemoteConnectionInner,
+        req: &ServiceRequest,
+    ) -> Option<FrameStall> {
+        let ServiceRequest::AuthenticatedDb(req) = req else {
+            return None;
+        };
+        if !matches!(req.op, DatabaseOp::GetSnapshot { .. }) {
+            return None;
+        }
+        let mut stall = inner.frame_stall.lock().unwrap();
+        if stall
+            .as_ref()
+            .is_some_and(|stall| stall.tree == req.root_id)
+        {
+            stall.take()
+        } else {
+            None
+        }
+    }
+
+    /// Apply deterministic backpressure after writing the length prefix to the real socket.
+    pub(super) struct StalledWriter<'a> {
+        writer: &'a mut OwnedWriteHalf,
+        started: Option<oneshot::Sender<()>>,
+        resume: Option<oneshot::Receiver<()>>,
+    }
+
+    impl<'a> StalledWriter<'a> {
+        pub(super) fn new(writer: &'a mut OwnedWriteHalf, stall: FrameStall) -> Self {
+            Self {
+                writer,
+                started: stall.started,
+                resume: Some(stall.resume),
+            }
+        }
+    }
+
+    impl AsyncWrite for StalledWriter<'_> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.started.is_none()
+                && let Some(resume) = &mut self.resume
+            {
+                let _ = std::task::ready!(Pin::new(resume).poll(cx));
+                self.resume = None;
+            }
+            let n = std::task::ready!(Pin::new(&mut *self.writer).poll_write(cx, buf))?;
+            if n != 0
+                && let Some(started) = self.started.take()
+            {
+                let _ = started.send(());
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut *self.writer).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut *self.writer).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_watch_drop_during_frame_keeps_connected_fifo() -> crate::Result<()> {
+        use crate::{
+            Instance, NewAccount,
+            backend::{BackendImpl, database::InMemory},
+            crdt::Doc,
+            service::ServiceServer,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let backend = InMemory::new();
+            backend.activate_managed_local_account_state().await?;
+            let (server, mut admin) =
+                Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner"))
+                    .await?;
+            let account = admin.account().id().clone();
+            let dir = tempfile::tempdir()?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            let path = dir.path().join("watch.sock");
+            let service = ServiceServer::bind(server.clone(), &path).await?;
+            let (shutdown, rx) = tokio::sync::watch::channel(());
+            let task = tokio::spawn(service.run(rx));
+            let client = Instance::connect(format!("unix://{}", path.display())).await?;
+            let conn = client.remote_connection().unwrap();
+            let session = client.login_account("owner", "").await?;
+            let working = conn
+                .inner
+                .subscriptions
+                .lock()
+                .unwrap()
+                .values()
+                .find(|sub| sub.tree != account)
+                .unwrap()
+                .tree
+                .clone();
+            let counts = |instance: &Instance| {
+                [
+                    instance.write_callback_count(&account),
+                    instance.write_callback_count(&working),
+                ]
+            };
+            assert_eq!(counts(&server), [1, 1]);
+
+            let (started, offered) = oneshot::channel();
+            let (resume, gate) = oneshot::channel();
+            *conn.inner.frame_stall.lock().unwrap() = Some(FrameStall {
+                tree: working.clone(),
+                started: Some(started),
+                resume: gate,
+            });
+            let key = admin.get_default_key()?;
+            admin.create_database(Doc::new(), &key).await?;
+            offered.await.unwrap();
+            assert!(
+                conn.inner.authentication.try_lock().is_err(),
+                "no observation in flight"
+            );
+
+            drop(session);
+            assert_eq!(counts(&client), [0, 0]);
+            // Cross the callback's admission guard before releasing backpressure.
+            // This proves the refresh was cancelled, not merely queued for abortion.
+            drop(conn.inner.authentication.lock().await);
+            let _ = resume.send(());
+            let metadata = conn
+                .get_instance_metadata()
+                .await
+                .expect("watch cancellation broke an unrelated request on the same connection");
+            // The stalled GetSnapshot's response must not be delivered as metadata.
+            assert!(metadata.is_some());
+            assert!(conn.inner.pending_lock().is_empty());
+
+            // Exercise the ordinary unsubscribe sweep without waiting for wall-clock grace.
+            {
+                let mut subscriptions = conn.inner.subscriptions.lock().unwrap();
+                assert_eq!(subscriptions.len(), 2);
+                for sub in subscriptions.values_mut() {
+                    assert!(sub.idle_since.is_some());
+                    sub.idle_since = Some(Instant::now() - idle_grace_window());
+                }
+            }
+            assert!(sweep_expired(conn.inner.clone(), UNSUBSCRIBE_RTT_TIMEOUT).await);
+            assert_eq!(counts(&server), [0, 0]);
+            assert!(conn.inner.subscriptions.lock().unwrap().is_empty());
+            assert!(!conn.is_closed());
+            drop(shutdown);
+            task.await.unwrap()?;
+            Ok(())
+        })
+        .await
+        .expect("timed out waiting for managed watch frame or cleanup")
+    }
 
     #[tokio::test]
     async fn cancelled_partial_service_frame_retires_connection() {

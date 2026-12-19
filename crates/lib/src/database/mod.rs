@@ -54,6 +54,11 @@ tokio::task_local! {
     static IN_VERIFY: bool;
 }
 
+#[cfg(test)]
+pub(crate) async fn without_auto_verify<F: std::future::Future>(f: F) -> F::Output {
+    IN_VERIFY.scope(true, f).await
+}
+
 fn auto_verify_suppressed() -> bool {
     IN_VERIFY.try_with(|v| *v).unwrap_or(false)
 }
@@ -213,7 +218,7 @@ pub struct Database {
     /// Private user context carried only by handles opened or created through
     /// an [`AccountSession`](crate::account::AccountSession) session. This owns caller-local sharing
     /// preferences; ordinary database handles remain context-free.
-    local_account: Option<(String, ID)>,
+    local_account: Option<crate::account::local_state::LocalShareScope>,
     /// When `false` (default), reads expose only the maximal all-`Verified`
     /// prefix of the DAG (the "Verified frontier"). When `true`, reads also
     /// include `Unverified` entries. `Failed` entries are dropped regardless.
@@ -553,9 +558,12 @@ impl Database {
         }
     }
 
-    pub(crate) fn with_local_account(self, login_id: &str, account_id: &ID) -> Self {
+    pub(crate) fn with_local_account(
+        self,
+        scope: crate::account::local_state::LocalShareScope,
+    ) -> Self {
         Self {
-            local_account: Some((login_id.to_owned(), account_id.clone())),
+            local_account: Some(scope),
             ..self
         }
     }
@@ -615,6 +623,14 @@ impl Database {
     /// [`current_permission`](Self::current_permission), which wraps this.
     async fn validate_key(&self, key: &DatabaseKey) -> Result<Permission> {
         let auth_settings = self.live_auth_settings().await?;
+        self.validate_key_with_settings(key, &auth_settings).await
+    }
+
+    async fn validate_key_with_settings(
+        &self,
+        key: &DatabaseKey,
+        auth_settings: &AuthSettings,
+    ) -> Result<Permission> {
         let actual_pubkey = key.public_key();
         let instance = match key.identity() {
             // Delegation resolution needs an Instance for cross-tree lookups;
@@ -625,7 +641,7 @@ impl Database {
         crate::auth::validation::permissions::resolve_identity_permission(
             &actual_pubkey,
             key.identity(),
-            &auth_settings,
+            auth_settings,
             instance.as_ref(),
         )
         .await
@@ -842,13 +858,30 @@ impl Database {
         F: Fn(&Snapshot, &Database) -> Fut + Send + std::marker::Sync + 'static,
         Fut: std::future::Future<Output = Result<()>> + Send + 'static,
     {
+        self.on_snapshot_observation(false, move |snapshot, database, _| {
+            callback(snapshot, database)
+        })
+        .await
+    }
+
+    /// Internal observers can receive an unavailable sample. Its cursor is
+    /// the previous successful sample, not a new selected frontier.
+    pub(crate) async fn on_snapshot_observation<F, Fut>(
+        &self,
+        observe_unavailable: bool,
+        callback: F,
+    ) -> Result<WriteCallback>
+    where
+        F: Fn(&Snapshot, &Database, bool) -> Fut + Send + std::marker::Sync + 'static,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
         let instance = self.instance()?;
         let mut database = self.clone();
         database.key = None;
         database.local_account = None;
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.ops().remote_connection() {
-            let id = instance.register_write_callback(database, callback);
+            let id = instance.register_write_callback(database, observe_unavailable, callback);
             let cb = WriteCallback::new_per_database(instance.downgrade(), self.root.clone(), id);
             let identity = self.ops().remote_identity();
             conn.subscribe_writes(id, self.root.clone(), identity, self.read_scope())
@@ -861,8 +894,8 @@ impl Database {
         let lock = instance.tree_lock(self.root_id());
         let _guard = lock.lock().await;
         let initial = self.selected_snapshot().await?;
-        let id = instance.register_write_callback(database, callback);
-        instance.deliver_snapshot(self.root_id(), id, initial);
+        let id = instance.register_write_callback(database, observe_unavailable, callback);
+        instance.deliver_snapshot(self.root_id(), id, initial, false);
         Ok(WriteCallback::new_per_database(
             instance.downgrade(),
             self.root.clone(),
@@ -977,10 +1010,11 @@ impl Database {
     /// Read this handle owner's private synchronization preferences.
     ///
     /// Database settings belong to the replicated database. Synchronization
-    /// preferences instead live in the owning login's native local record, so only
+    /// preferences instead live in the owning Account's working state, so only
     /// handles returned by [`AccountSession::create_database`](crate::account::AccountSession::create_database)
     /// or [`AccountSession::open_database`](crate::account::AccountSession::open_database) carry this
-    /// capability.
+    /// capability. The managed capability needs the live originating login;
+    /// dropping that login does not revoke the handle's separate target Auth.
     pub async fn sync_settings(&self) -> Result<SyncSettings> {
         self.authorize_sharing().await?;
         Ok(self.tracked_database().await?.sync_settings)
@@ -998,9 +1032,14 @@ impl Database {
     /// [`Self::sync_settings`] again.
     pub async fn set_shared(&self, shared: bool) -> Result<()> {
         self.authorize_sharing().await?;
-        let (login_id, account_id) = self.account()?;
+        let scope = self.account()?;
         let instance = self.instance()?;
-        crate::account::local_state::update(&instance, login_id, |state| {
+        if shared {
+            crate::sync::utils::require_network_genesis(
+                &self.get_entry(self.root_id().clone()).await?,
+            )?;
+        }
+        crate::account::local_state::update(&instance, &scope, |state| {
             let tracked = state
                 .databases
                 .get_mut(&self.root_id().to_string())
@@ -1011,7 +1050,7 @@ impl Database {
             Ok(())
         })
         .await?;
-        crate::account::local_state::refresh_sync(&instance, login_id, account_id).await?;
+        Box::pin(scope.refresh_sync(&instance)).await?;
         Ok(())
     }
 
@@ -1057,10 +1096,10 @@ impl Database {
         crate::account::ticket_locator(&self.instance()?, self.root_id()).await
     }
 
-    fn account(&self) -> Result<(&str, &ID)> {
+    fn account(&self) -> Result<Arc<crate::account::local_state::LocalScope>> {
         self.local_account
             .as_ref()
-            .map(|(login, account)| (login.as_str(), account))
+            .and_then(|scope| scope.upgrade())
             .ok_or_else(|| {
                 AccountError::MissingDatabaseCapability {
                     database_id: self.root_id().clone(),
@@ -1070,8 +1109,8 @@ impl Database {
     }
 
     async fn tracked_database(&self) -> Result<TrackedDatabase> {
-        let (login_id, _) = self.account()?;
-        crate::account::local_state::read(&self.instance()?, login_id)
+        let account = self.account()?;
+        crate::account::local_state::read(&self.instance()?, &account)
             .await?
             .databases
             .get(&self.root_id().to_string())
@@ -1472,6 +1511,31 @@ impl Database {
         backend.non_failed_snapshot(self.root_id()).await
     }
 
+    /// An authorized boundary for local Account working-state reads. The
+    /// embedded observer never opportunistically verifies under an append.
+    pub(crate) async fn local_account_snapshot(&self) -> Result<Snapshot> {
+        let instance = self.instance()?;
+        let Some(engine) = instance.backend().local_engine() else {
+            return self.snapshot().await;
+        };
+        let key = self
+            .key
+            .as_ref()
+            .ok_or(AuthError::InvalidAuthConfiguration {
+                reason: "Local Account state requires an acting key".to_owned(),
+            })?;
+        // Pin the working rows, not Account membership. Unlike StateReader's
+        // snapshot reads, the service tree gate and embedded sessions must
+        // observe grants and revocations made after the local root's genesis.
+        let cut = engine.verified_snapshot(self.root_id()).await?;
+        if cut.is_empty() {
+            return Err(crate::state::StateError::Denied.into());
+        }
+        let settings = self.auth_settings_at(&cut).await?;
+        self.validate_key_with_settings(key, &settings).await?;
+        Ok(cut)
+    }
+
     /// Keep every tip except `Failed` ones.
     pub(crate) async fn drop_failed(&self, tips: &[ID]) -> Result<Snapshot> {
         let instance = self.instance()?;
@@ -1758,6 +1822,26 @@ impl Database {
                 reason: "No signing key configured for this database".to_string(),
             })?;
         self.validate_key(key).await
+    }
+
+    /// Managed writes cannot leave a reservation behind on a failed proof.
+    /// At this point the caller holds the root lock and already checked the
+    /// accepted main parents. Reuse the verifier without first storing bytes.
+    pub(crate) async fn validate_managed_append(&self, entry: &Entry) -> Result<bool> {
+        let instance = self.instance()?;
+        IN_VERIFY
+            .scope(true, async {
+                entry.validate()?;
+                let PinnedSettings::Complete(auth) =
+                    self.get_historical_settings_for_entry(entry).await?
+                else {
+                    return Ok(false);
+                };
+                AuthValidator::new()
+                    .validate_entry(entry, &auth, Some(&instance))
+                    .await
+            })
+            .await
     }
 
     /// Reconstruct the `_settings` auth config an entry's signature is pinned
@@ -2055,17 +2139,35 @@ impl Database {
         self.verify_with_source(WriteSource::Remote).await
     }
 
-    pub(crate) async fn verify_with_source(&self, source: WriteSource) -> Result<VerifyReport> {
+    pub(crate) fn verify_with_source(
+        &self,
+        source: WriteSource,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<VerifyReport>> + Send + '_>> {
+        // Erase the recursive snapshot -> verify -> validation -> snapshot future.
+        Box::pin(async move {
+            let instance = self.instance()?;
+
+            // Hold the per-tree write lock through frontier publication so the
+            // pass is ordered with concurrent writes. Callers must not hold this
+            // lock when calling `verify`. (The two main callers,
+            // `put_remote_entries` and the service `SubmitSignedEntry`
+            // handler, release their own lock before calling verify.)
+            let guard = instance.tree_lock(self.root_id()).lock_owned().await;
+            let database = self.clone();
+            crate::instance::own_mutation(async move {
+                database.verify_locked(instance, guard, source).await
+            })
+            .await
+        })
+    }
+
+    async fn verify_locked(
+        &self,
+        instance: Instance,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        source: WriteSource,
+    ) -> Result<VerifyReport> {
         use std::collections::{HashMap, HashSet, VecDeque};
-
-        let instance = self.instance()?;
-
-        // Hold the per-tree write lock through frontier publication so the
-        // pass is ordered with concurrent writes. Callers must not hold this
-        // lock when calling `verify`. (The two main callers,
-        // `put_remote_entries` and the service `SubmitSignedEntry`
-        // handler, release their own lock before calling verify.)
-        let guard = instance.tree_lock(self.root_id()).lock_owned().await;
 
         // Suppress the access-time auto-verify hook for the whole pass:
         // validation reads the database (delegation → settings → tips) and
@@ -2190,6 +2292,8 @@ impl Database {
                                 backend
                                     .update_verification_status(id, VerificationStatus::Verified)
                                     .await?;
+                                #[cfg(test)]
+                                crate::instance::mapping_publication_tests::pause_durable().await;
                                 report.verified += 1;
                             } else {
                                 backend
@@ -2223,13 +2327,10 @@ impl Database {
         // Status updates commit individually. Publish any earlier promotions
         // or rejections even if the pass hit a later error. Rejections can
         // move the opt-in frontier, but only promotions trigger sync hooks.
-        let publication = if verification.is_ok() || report.verified > 0 || report.failed > 0 {
-            instance
-                .publish_write(guard, self.root_id(), source, report.verified > 0)
-                .await
-        } else {
-            Ok(())
-        };
+        // Even the first failed status reply may follow a durable change.
+        let publication = instance
+            .publish_write(guard, self.root_id(), source, report.verified > 0)
+            .await;
         verification.and(publication)?;
 
         Ok(report)

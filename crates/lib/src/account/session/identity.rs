@@ -105,6 +105,9 @@ impl AccountSession {
             }
             .into());
         }
+        if active.is_none() {
+            SyncSettings::validate_interval(sync_settings.interval_seconds)?;
+        }
         // Keep the embedded exchange off the caller's stack while polling
         // verified history and routing.
         let bootstrap =
@@ -211,8 +214,8 @@ impl AccountSession {
             })
             .await;
         // As with generic tracking, re-read the mapping even if its write was not acknowledged.
-        self.refresh_key_metadata(key_id).await?;
-        result?;
+        let refreshed = self.refresh_key_metadata(key_id).await;
+        result.and(refreshed)?;
         self.refresh_local_sync().await?;
         Ok(identity)
     }

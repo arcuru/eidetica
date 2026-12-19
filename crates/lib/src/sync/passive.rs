@@ -68,6 +68,9 @@ mod daemon {
         key: &PublicKey,
     ) -> Result<Snapshot> {
         let backend = instance.require_local_engine()?;
+        crate::sync::utils::require_network_root(backend.as_ref(), tree)
+            .await
+            .map_err(|_| denied())?;
         if backend.snapshot(tree).await?.is_empty() {
             match backend.get(tree).await {
                 Err(e) if e.is_not_found() => return Ok(Snapshot::EMPTY),
