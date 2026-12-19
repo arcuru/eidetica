@@ -86,6 +86,91 @@ async fn assert_cleanup_progress(conn: &RemoteConnection, peer: &mut UnixStream,
 }
 
 #[tokio::test]
+async fn lease_cleanup_behind_suspended_writer() {
+    let (conn, mut peer) = connect_peer().await;
+    let old = PrivateKey::generate();
+    let identity = SigKey::from_pubkey(&old.public_key());
+    conn.record_authenticated_key(old.public_key()).await;
+    let key = LeaseKey {
+        root: ID::default(),
+        name: "runtime".into(),
+    };
+    let mut slow = Box::pin(conn.get_instance_metadata());
+    tokio::select! {
+        result = &mut slow => panic!("premature metadata: {result:?}"),
+        _ = next_request(&mut peer) => (),
+    }
+    let first = Uuid::new_v4();
+    conn.lease_cleanup(key.clone(), None, Some(first));
+    tokio::time::timeout(TIMEOUT, async {
+        while conn.inner.writer.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Queue behind the draining cleanup, then stop polling this caller.
+    let mut queued = Box::pin(conn.submit_signed_entry(
+        key.root.clone(),
+        identity.clone(),
+        Entry::root_builder().build().unwrap(),
+    ));
+    let new = PrivateKey::generate();
+    let mut login = Box::pin(conn.authenticate_signer(&new));
+    std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        assert!(login.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    respond(&mut peer, ServiceResponse::Unsupported).await;
+    assert!(
+        matches!(next_op(&mut peer).await, DatabaseOp::ReleaseLease { grant_id, .. } if grant_id == first)
+    );
+    respond(&mut peer, ServiceResponse::Ok).await;
+    // Login must follow the old-session write, but not wait for its reply.
+    tokio::time::timeout(TIMEOUT, async {
+        let (result, ()) = tokio::join!(&mut login, async {
+            assert!(matches!(next_request(&mut peer).await, ServiceRequest::AuthenticatedDb(req)
+                if req.identity == identity && matches!(req.op, DatabaseOp::SubmitSignedEntry { .. })));
+            assert!(matches!(next_request(&mut peer).await, ServiceRequest::SignerChallenge { pubkey } if pubkey == new.public_key()));
+            respond(&mut peer, ServiceResponse::Ok).await;
+            respond(&mut peer, ServiceResponse::SignerChallenge { challenge: vec![1] }).await;
+            assert!(matches!(next_request(&mut peer).await, ServiceRequest::TrustedLoginProve { .. }));
+            respond(&mut peer, ServiceResponse::TrustedLoginOk).await;
+        });
+        result.unwrap();
+    }).await.unwrap();
+    assert_eq!(
+        conn.session_identity(),
+        Some(SigKey::from_pubkey(&new.public_key()))
+    );
+    tokio::time::timeout(TIMEOUT, assert_cleanup_progress(&conn, &mut peer, &key))
+        .await
+        .unwrap();
+    assert!(!conn.is_closed());
+    queued.await.unwrap();
+}
+
+#[tokio::test]
+async fn lease_retirement_clears_and_fences_deferred_cleanup() {
+    let (conn, _peer) = connect_peer().await;
+    let cleanup = || PendingCleanup {
+        root: ID::default(),
+        op: DatabaseOp::ReleaseLease {
+            name: "runtime".into(),
+            grant_id: Uuid::new_v4(),
+        },
+        claimed: None,
+    };
+    conn.defer_cleanup(cleanup());
+    assert_eq!(conn.inner.deferred.lock().unwrap().len(), 1);
+    conn.retire();
+    conn.defer_cleanup(cleanup());
+    assert!(conn.inner.deferred.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn lease_cleanup_during_suspended_key_registration() {
     let (conn, mut peer) = connect_peer().await;
     let (signer, pubkey) = crate::auth::crypto::generate_keypair();
@@ -96,7 +181,6 @@ async fn lease_cleanup_during_suspended_key_registration() {
         .await
         .insert(pubkey.clone());
     let (other, _) = crate::auth::crypto::generate_keypair();
-    let before_login = conn.inner.deferred.lock().unwrap().proofs;
     let (result, ()) = tokio::join!(conn.authenticate_signer(&other), async {
         assert!(matches!(
             next_request(&mut peer).await,
@@ -118,20 +202,6 @@ async fn lease_cleanup_during_suspended_key_registration() {
         root: ID::default(),
         name: "runtime".into(),
     };
-    // A rejected cleanup task resumes only after the reader drained retries.
-    let late = Uuid::new_v4();
-    conn.defer_cleanup(
-        before_login,
-        key.root.clone(),
-        DatabaseOp::ReleaseLease {
-            name: key.name.clone(),
-            grant_id: late,
-        },
-    );
-    assert!(
-        matches!(next_op(&mut peer).await, DatabaseOp::ReleaseLease { grant_id, .. } if grant_id == late)
-    );
-    respond(&mut peer, ServiceResponse::Ok).await;
     let mut status = Box::pin(keyed.lease_status(&key, Some(SigKey::from_pubkey(&pubkey))));
     for registering in [false, true] {
         let request = tokio::select! {

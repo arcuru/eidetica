@@ -210,12 +210,8 @@ impl Lease {
         }
     }
 
-    async fn release(&self, grant_id: Uuid) -> Result<()> {
+    fn release_embedded(&self, grant_id: Uuid) -> Result<()> {
         let instance = self.instance()?;
-        #[cfg(all(unix, feature = "service"))]
-        if let Some((conn, _)) = &self.remote {
-            return conn.upgrade()?.lease_release(&self.key, grant_id).await;
-        }
         if instance
             .lease_registry()
             .release(&self.key, LeaseOwner::Embedded, grant_id)
@@ -276,7 +272,16 @@ impl LeaseGuard {
     /// Release this exact grant and await acknowledgment. A revoked database
     /// permission does not prevent the owning connection from releasing it.
     pub async fn release(mut self) -> Result<()> {
-        self.lease.release(self.grant_id).await?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some((conn, _)) = &self.lease.remote {
+            let _instance = self.lease.instance()?;
+            let conn = conn.upgrade()?;
+            // Transfer cancellation cleanup to the explicit request before
+            // its first await so the reader can claim a rejected release.
+            self.active = false;
+            return conn.lease_release(&self.lease.key, self.grant_id).await;
+        }
+        self.lease.release_embedded(self.grant_id)?;
         self.active = false;
         Ok(())
     }

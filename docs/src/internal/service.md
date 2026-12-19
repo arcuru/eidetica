@@ -163,6 +163,9 @@ the client drops its write half, marks the connection dead, and clears pending
 waiters. A subsequent request cannot append bytes to an incomplete JSON frame.
 Callers must reconnect rather than reuse that stream.
 
+When the writer is busy, a connection-runtime task waits for it and writes
+the frame so a suspended caller cannot reserve the next turn indefinitely.
+Cancellation while queued withdraws the request before submission.
 Ordinary authenticated database calls hold login admission through the frame
 write, not through the response wait. The daemon processes frames in order, so
 a later login cannot change the session used for an earlier frame.
@@ -700,9 +703,10 @@ A silent peer can stall this drain and all later writes indefinitely because
 cleanup holds the writer while draining. The timeout covers only the
 cleanup exchange, not the wait for earlier replies.
 A cancelled watch sends an unwatch only if the daemon confirms registration.
-If a failed login left the socket unauthenticated, the client retries the exact cleanup ID
-when the reader observes the next successful proof on that socket, even if the
-login caller has not resumed. A timeout or unexpected reply
+If a login failed or a challenge is awaiting proof, the reader records rejected
+cleanup before delivering the authentication error. It retries the exact ID
+on the next successful proof on that socket, even if neither the explicit
+release nor the login caller has resumed. A timeout or unexpected reply
 retires the socket so the daemon can run disconnect cleanup.
 Cancelled acquisitions retain a cleanup token until their response is consumed,
 so an abandoned grant is released even if its response had already been delivered.

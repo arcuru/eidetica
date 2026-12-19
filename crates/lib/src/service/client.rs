@@ -137,12 +137,44 @@ struct RemoteSubscription {
     idle_since: Option<std::time::Instant>,
 }
 
-type Admission<'a> = tokio::sync::MutexGuard<'a, ()>;
+type Admission = tokio::sync::OwnedMutexGuard<()>;
 
-#[derive(Default)]
-struct DeferredCleanup {
-    proofs: u64,
-    requests: Vec<(ID, DatabaseOp)>,
+struct ResponseWait {
+    response: oneshot::Receiver<ServiceResponse>,
+    acquisition: Option<Arc<PendingLeaseAcquire>>,
+}
+
+impl ResponseWait {
+    async fn receive(self) -> crate::Result<ServiceResponse> {
+        let response = self.response.await.map_err(|_| connection_aborted())?;
+        if let Some(acquisition) = self.acquisition {
+            acquisition.accepted.store(true, Ordering::Release);
+        }
+        Ok(response)
+    }
+}
+
+// The reader and a cancelled explicit release race to own the single retry.
+struct ReleaseRetry<'a> {
+    conn: &'a RemoteConnection,
+    key: &'a LeaseKey,
+    grant: Uuid,
+    claimed: Arc<AtomicBool>,
+}
+
+impl Drop for ReleaseRetry<'_> {
+    fn drop(&mut self) {
+        if !self.claimed.swap(true, Ordering::AcqRel) {
+            self.conn
+                .lease_cleanup(self.key.clone(), None, Some(self.grant));
+        }
+    }
+}
+
+struct PendingCleanup {
+    root: ID,
+    op: DatabaseOp,
+    claimed: Option<Arc<AtomicBool>>,
 }
 
 struct PendingRequest {
@@ -150,6 +182,7 @@ struct PendingRequest {
     // A cancelled acquisition must not leave an unobservable grant behind.
     abandoned_grant: Option<Arc<PendingLeaseAcquire>>,
     registering_watch: Option<(LeaseKey, Uuid)>,
+    cleanup: Option<PendingCleanup>,
 }
 
 // The request future and its pending FIFO slot each own this token. If the
@@ -252,10 +285,10 @@ struct RemoteConnectionInner {
     login_proof_checkpoints: std::sync::Mutex<Option<LoginProofCheckpoints>>,
     /// Keep compound possession proofs and database requests outside a racing
     /// login handshake, which replaces the server's connection keyset.
-    authentication: Mutex<()>,
+    authentication: Arc<Mutex<()>>,
     /// Serialize rejection with reader-observed login success, never with
     /// caller progress through a compound authentication exchange.
-    deferred: std::sync::Mutex<DeferredCleanup>,
+    deferred: std::sync::Mutex<Vec<(ID, DatabaseOp)>>,
     subscriptions: std::sync::Mutex<HashMap<CallbackId, RemoteSubscription>>,
     /// Set to `true` on retirement or when the reader task exits (EOF, error,
     /// or cancellation). Once set, [`RemoteConnection::request`]
@@ -331,6 +364,10 @@ impl RemoteConnectionInner {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         self.pending_lock().clear();
+        self.deferred
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.drained.notify_one();
         let subscriptions =
             std::mem::take(&mut *self.subscriptions.lock().unwrap_or_else(|p| p.into_inner()));
@@ -521,7 +558,7 @@ impl RemoteConnection {
             registered_keys: Mutex::new(HashSet::new()),
             #[cfg(test)]
             login_proof_checkpoints: std::sync::Mutex::new(None),
-            authentication: Mutex::new(()),
+            authentication: Arc::default(),
             deferred: Default::default(),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
@@ -620,8 +657,42 @@ impl RemoteConnection {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(connection_aborted());
         }
-        self.request_locked(req, self.inner.writer.lock().await, None)
-            .await
+        self.submit(req, None, None).await
+    }
+
+    async fn submit(
+        &self,
+        req: ServiceRequest,
+        admission: Option<Admission>,
+        retry: Option<Arc<AtomicBool>>,
+    ) -> crate::Result<ServiceResponse> {
+        let wait = if let Ok(writer) = self.inner.writer.try_lock() {
+            self.write_locked(req, writer, admission, retry).await?
+        } else {
+            // Tokio reserves a released mutex for its next waiter. Never let
+            // a suspended caller park that reservation. Keep only one write
+            // per outstanding call and cancel it when the receiver goes away.
+            let conn = Self {
+                inner: self.inner.clone(),
+                _live: None,
+                signer: None,
+            };
+            let (mut tx, rx) = oneshot::channel();
+            self.inner.runtime.spawn(async move {
+                let writer = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    writer = conn.inner.writer.lock() => writer,
+                };
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => (),
+                    result = conn.write_locked(req, writer, admission, retry) => { let _ = tx.send(result); }
+                }
+            });
+            rx.await.map_err(|_| connection_aborted())??
+        };
+        wait.receive().await
     }
 
     // The daemon dispatches serially. Even a cancelled caller leaves a FIFO
@@ -636,7 +707,13 @@ impl RemoteConnection {
         while !self.inner.pending_lock().is_empty() {
             self.inner.drained.notified().await;
         }
-        tokio::time::timeout(budget, self.request_locked(req, writer, None)).await
+        tokio::time::timeout(budget, async {
+            self.write_locked(req, writer, None, None)
+                .await?
+                .receive()
+                .await
+        })
+        .await
     }
 
     #[cfg(test)]
@@ -648,12 +725,28 @@ impl RemoteConnection {
         let _writer = self.inner.writer.lock().await;
     }
 
-    async fn request_locked(
+    async fn write_locked(
         &self,
         req: ServiceRequest,
         mut writer: tokio::sync::MutexGuard<'_, Option<OwnedWriteHalf>>,
-        admission: Option<Admission<'_>>,
-    ) -> crate::Result<ServiceResponse> {
+        admission: Option<Admission>,
+        retry: Option<Arc<AtomicBool>>,
+    ) -> crate::Result<ResponseWait> {
+        let cleanup = match &req {
+            ServiceRequest::AuthenticatedDb(request)
+                if matches!(
+                    request.op,
+                    DatabaseOp::ReleaseLease { .. } | DatabaseOp::UnwatchLease { .. }
+                ) =>
+            {
+                Some(PendingCleanup {
+                    root: request.root_id.clone(),
+                    op: request.op.clone(),
+                    claimed: retry,
+                })
+            }
+            _ => None,
+        };
         let registering_watch = match &req {
             ServiceRequest::AuthenticatedDb(request) => match &request.op {
                 DatabaseOp::WatchLease { name, watch_id } => Some((
@@ -702,6 +795,7 @@ impl RemoteConnection {
                 response: tx,
                 abandoned_grant: abandoned_grant.clone(),
                 registering_watch,
+                cleanup,
             });
             // Reader teardown publishes closed before draining pending. The
             // slot must exist before this last check or it can miss the drain.
@@ -717,11 +811,10 @@ impl RemoteConnection {
         // Dispatch is FIFO. A later login cannot overtake this frame, and
         // cleanup must not need this caller to poll its response.
         drop(admission);
-        let response = rx.await.map_err(|_| connection_aborted())?;
-        if let Some(acquisition) = &abandoned_grant {
-            acquisition.accepted.store(true, Ordering::Release);
-        }
-        Ok(response)
+        Ok(ResponseWait {
+            response: rx,
+            acquisition: abandoned_grant,
+        })
     }
 
     /// Send a request and convert error responses to `crate::Error`.
@@ -750,7 +843,7 @@ impl RemoteConnection {
         identity: impl Into<Option<SigKey>>,
         op: DatabaseOp,
     ) -> crate::Result<ServiceResponse> {
-        let admission = self.inner.authentication.lock().await;
+        let admission = self.inner.authentication.clone().lock_owned().await;
         if let Some(signer) = &self.signer {
             self.register_session_key_locked(signer).await?;
         }
@@ -759,11 +852,7 @@ impl RemoteConnection {
             .or_else(|| self.session_identity())
             .unwrap_or_default();
         let request = Self::authenticated_db_request(root_id, identity, op);
-        let writer = self.inner.writer.lock().await;
-        Self::response_ok(
-            self.request_locked(request, writer, Some(admission))
-                .await?,
-        )
+        Self::response_ok(self.submit(request, Some(admission), None).await?)
     }
 
     fn authenticated_db_request(root_id: ID, identity: SigKey, op: DatabaseOp) -> ServiceRequest {
@@ -819,21 +908,28 @@ impl RemoteConnection {
     }
 
     pub(crate) async fn lease_release(&self, key: &LeaseKey, grant_id: Uuid) -> crate::Result<()> {
-        self.lease_cleanup_request(
+        let retry = ReleaseRetry {
+            conn: self,
+            key,
+            grant: grant_id,
+            claimed: Arc::default(),
+        };
+        // No hint: use the authenticated session at dispatch, even if a
+        // concurrent proof has replaced the client's cached identity.
+        let request = Self::authenticated_db_request(
             key.root.clone(),
+            SigKey::default(),
             DatabaseOp::ReleaseLease {
                 name: key.name.clone(),
                 grant_id,
             },
-        )
-        .await
-    }
-
-    async fn lease_cleanup_request(&self, root: ID, op: DatabaseOp) -> crate::Result<()> {
-        // No hint: use the authenticated session at dispatch, even if a
-        // concurrent proof has replaced the client's cached identity.
-        let request = Self::authenticated_db_request(root, SigKey::default(), op);
-        Self::expect_ok(self.request_ok(request).await?)
+        );
+        let response = self
+            .submit(request, None, Some(retry.claimed.clone()))
+            .await?;
+        Self::expect_ok(Self::response_ok(response)?)?;
+        retry.claimed.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) async fn lease_watch(
@@ -951,18 +1047,16 @@ impl RemoteConnection {
             signer: None,
         };
         self.inner.runtime.spawn(async move {
-            let proofs = conn.inner.deferred.lock().unwrap().proofs;
             if conn.inner.closed.load(Ordering::Acquire) {
                 return;
             }
-            let request =
-                Self::authenticated_db_request(root.clone(), SigKey::default(), op.clone());
+            let request = Self::authenticated_db_request(root, SigKey::default(), op);
             match conn.timed_cleanup(request, budget).await {
                 Ok(Ok(ServiceResponse::Ok)) => {}
                 Ok(Ok(ServiceResponse::Error(e)))
                     if e.module == "auth" && e.kind == "InvalidAuthConfiguration" =>
                 {
-                    conn.defer_cleanup(proofs, root, op);
+                    // The reader queued this before delivering the rejection.
                 }
                 Ok(Ok(ServiceResponse::Error(e)))
                     if e.module == "auth" && e.kind == "PermissionDenied" =>
@@ -975,23 +1069,29 @@ impl RemoteConnection {
         });
     }
 
-    fn defer_cleanup(&self, proofs: u64, root: ID, op: DatabaseOp) {
-        let mut deferred = self.inner.deferred.lock().unwrap();
-        if deferred.proofs == proofs {
-            deferred.requests.push((root, op));
-        } else {
-            // The reader already drained the queue while we were awaiting
-            // or processing the rejection. Retry against the new session.
-            drop(deferred);
-            self.spawn_lease_cleanup(root, op, UNSUBSCRIBE_RTT_TIMEOUT);
+    fn defer_cleanup(&self, cleanup: PendingCleanup) {
+        let mut deferred = self
+            .inner
+            .deferred
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !self.is_closed()
+            && !cleanup
+                .claimed
+                .is_some_and(|flag| flag.swap(true, Ordering::AcqRel))
+        {
+            deferred.push((cleanup.root, cleanup.op));
         }
     }
 
     fn replay_cleanup(&self) {
         let requests = {
-            let mut deferred = self.inner.deferred.lock().unwrap();
-            deferred.proofs = deferred.proofs.wrapping_add(1);
-            std::mem::take(&mut deferred.requests)
+            let mut deferred = self
+                .inner
+                .deferred
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *deferred)
         };
         for (root, op) in requests {
             self.spawn_lease_cleanup(root, op, UNSUBSCRIBE_RTT_TIMEOUT);
@@ -2011,6 +2111,18 @@ async fn run_reader_task(mut reader: OwnedReadHalf, liveness: ConnLiveness) {
                 };
                 match next {
                     Some(pending) => {
+                        // Rejections and proof success are ordered by the reader,
+                        // not by when the respective callers next get polled.
+                        if let Some(cleanup) = pending.cleanup
+                            && matches!(&*resp, ServiceResponse::Error(e) if e.module == "auth" && e.kind == "InvalidAuthConfiguration")
+                        {
+                            RemoteConnection {
+                                inner: inner.clone(),
+                                _live: None,
+                                signer: None,
+                            }
+                            .defer_cleanup(cleanup);
+                        }
                         if matches!(&*resp, ServiceResponse::TrustedLoginOk) {
                             RemoteConnection {
                                 inner: inner.clone(),
@@ -2344,7 +2456,7 @@ mod tests {
             session: RwLock::new(None),
             registered_keys: Mutex::new(HashSet::new()),
             login_proof_checkpoints: std::sync::Mutex::new(None),
-            authentication: Mutex::new(()),
+            authentication: Arc::default(),
             deferred: Default::default(),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
@@ -2705,14 +2817,22 @@ mod tests {
             };
             assert!(conn.trusted_login("missing", "").await.is_err());
             let start = Instant::now();
-            assert!(guard.release().await.is_err());
+            let mut release = Box::pin(guard.release());
+            // On this current-thread runtime, submit once and stop polling
+            // before the daemon can respond.
+            std::future::poll_fn(|cx| {
+                assert!(release.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(conn.inner.pending_lock().len(), 1);
             tokio::time::timeout(Duration::from_secs(3), async {
-                while conn.inner.deferred.lock().unwrap().requests.is_empty() {
+                while !conn.inner.pending_lock().is_empty() {
                     tokio::task::yield_now().await;
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("{mode}: release retry did not enter the deferred queue"));
+            .unwrap();
             assert!(local_lease.status().await.unwrap().holder.is_some());
             eprintln!("{mode} failed release and deferral: {:?}", start.elapsed());
 
@@ -2766,9 +2886,17 @@ mod tests {
                     .unwrap_or_else(|_| panic!("{mode}: suspended login stranded a grant"))
                     .unwrap();
             assert!(!conn.is_closed());
-            drop(login);
-            drop(keys);
-            assert!(conn.is_closed());
+            if signer_login {
+                drop(login);
+                drop(keys);
+                assert!(conn.is_closed());
+            } else {
+                drop(keys);
+                login.await;
+                conn.get_instance_metadata().await.unwrap();
+            }
+            assert!(release.await.is_err());
+            assert!(conn.inner.deferred.lock().unwrap().is_empty());
             eprintln!(
                 "{mode} successor acquisition and proof cancellation: {:?}",
                 start.elapsed()

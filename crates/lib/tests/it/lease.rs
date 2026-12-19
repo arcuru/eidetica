@@ -113,8 +113,8 @@ async fn test_lease_distinct_instances_and_restart_clear_state() {
     let (instance, db) = setup().await;
     let dir = tempfile::tempdir().unwrap();
     let snapshot = dir.path().join("db.json");
-    instance.snapshot_to_path(&snapshot).unwrap();
     let guard = granted(db.local_lease("runtime").try_acquire().await.unwrap());
+    instance.snapshot_to_path(&snapshot).unwrap();
     // Loading the same persisted database does not recover or coordinate leases.
     let reopened = Instance::connect(format!("memory://{}", snapshot.display()))
         .await
