@@ -130,7 +130,7 @@ impl TestDatabase {
                 0,
                 "preflight must not create SQLite cache files"
             );
-            return result;
+            result
         }
         #[cfg(not(feature = "sqlite"))]
         unreachable!("only PostgreSQL fixtures are enabled");
