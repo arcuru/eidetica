@@ -13,14 +13,18 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::{AccountError, AccountSigner};
 use crate::{
-    Database, Entry, ID, Instance, Result, Snapshot,
+    Database, Entry, Error, ID, Instance, Result, Snapshot,
     auth::{
-        AuthSettings,
+        AuthError, AuthSettings,
         crypto::PublicKey,
         types::{
-            DelegatedTreeRef, DelegationStep, Permission, PermissionBounds, SigKey, TreeReference,
+            DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey,
+            TreeReference,
         },
-        validation::permissions::resolve_identity_permission,
+        validation::{
+            delegation::DelegationResolver,
+            permissions::{resolve_identity_permission, select_effective_permission},
+        },
     },
     backend::{BackendError, BackendImpl, LocalAccountStateFormat},
     constants::{INDEX, LOCAL_ACCOUNT_STATE, ROOT, SETTINGS},
@@ -612,30 +616,51 @@ where
 /// A background read never provisions a root, opens a login bundle or drives
 /// verification from inside a sync hook. Capture current device Read on the
 /// locator's validated root before consulting any preference row.
-async fn device_tracking_tx(instance: &Instance, account: &ID) -> Result<crate::Transaction> {
+async fn device_tracking_tx(
+    instance: &Instance,
+    account: &ID,
+) -> Result<Option<crate::Transaction>> {
     let engine = instance.require_local_engine()?;
-    let root = local_bound_root(instance, account)
-        .await?
-        .ok_or_else(|| invalid("missing binding"))?;
+    let Some(root) = local_bound_root(instance, account).await? else {
+        return Ok(None);
+    };
     validate_genesis(&engine.get(&root).await?, account, &instance.id())?;
-    let device = AccountSigner::new(account.clone(), instance.signing_key()?.clone());
-    let key = DatabaseKey::with_identity(
-        device.signing_key().clone(),
-        local_identity(
-            &device,
-            engine.verified_snapshot(account).await?.into_tips(),
-        ),
-    );
-    let database = Database::open(instance, &root).await?.with_key(key);
-    let cut = database.local_account_snapshot().await?;
-    database.new_transaction_at(&cut).await
+    let database = Database::open(instance, &root).await?;
+    let cut = engine.verified_snapshot(&root).await?;
+    if cut.is_empty() {
+        return Err(invalid("bound root has no verified state"));
+    }
+    let settings = database.auth_settings_at(&cut).await?;
+    let device = instance.signing_key()?.public_key();
+    // Resolve the same one-hop device grant without the general live-key
+    // adapter, which flattens delegation errors into InvalidAuthConfiguration.
+    let step = DelegationStep {
+        tree: account.clone(),
+        tips: Vec::new(), // Live resolution selects the accepted Account frontier.
+    };
+    match DelegationResolver::new()
+        .resolve_live_delegation_path(&[step], &KeyHint::from_pubkey(&device), &settings, instance)
+        .await
+    {
+        Ok(grants) if select_effective_permission(&grants, &device).is_some() => {
+            Ok(Some(database.new_transaction_at(&cut).await?))
+        }
+        Ok(_) => Ok(None), // The device grant exists but is not active.
+        Err(Error::Auth(error)) if matches!(*error, AuthError::KeyNotFound { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
+/// `None` means no binding or no device Read; an unverified or failed read is
+/// not evidence of denial.
 pub(crate) async fn read_tracking(
     instance: &Instance,
     account: &ID,
-) -> Result<BTreeMap<String, super::TrackedDatabase>> {
-    rows(&device_tracking_tx(instance, account).await?, TRACKED).await
+) -> Result<Option<BTreeMap<String, super::TrackedDatabase>>> {
+    let Some(tx) = device_tracking_tx(instance, account).await? else {
+        return Ok(None);
+    };
+    Ok(Some(rows(&tx, TRACKED).await?))
 }
 
 /// Daemon-only policy presence for fail-closed sync projection. The verified
@@ -666,7 +691,9 @@ pub(crate) async fn device_preference(
     account: &ID,
     target: &ID,
 ) -> Result<super::SyncSettings> {
-    let tx = device_tracking_tx(instance, account).await?;
+    let tx = device_tracking_tx(instance, account)
+        .await?
+        .ok_or(crate::state::StateError::Denied)?;
     let row = tx
         .get_store::<Table<super::TrackedDatabase>>(TRACKED)
         .await?

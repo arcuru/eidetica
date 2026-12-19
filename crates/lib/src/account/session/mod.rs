@@ -1133,8 +1133,11 @@ impl AccountSession {
     /// fail without replacing metadata. This neither enrolls an Identity member
     /// nor creates target mappings; database Auth remains independent of custody.
     /// Caller-held sessions still require explicit external persistence.
-    /// If custody persisted but a later step fails, [`AccountError::KeyMetadataIncomplete`]
-    /// reports the key ID. Log in again to load that key; do not re-import it.
+    /// If the description committed but sync reconciliation failed, returns
+    /// [`AccountError::LocalStateSyncPending`]. If the working state or session
+    /// refresh is incomplete, [`AccountError::KeyMetadataIncomplete`] reports
+    /// the held key ID. In either case, log in again to load the key; do not
+    /// re-import it.
     pub async fn import_private_key(
         &mut self,
         private_key: crate::auth::crypto::PrivateKey,
