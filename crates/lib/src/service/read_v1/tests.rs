@@ -25,6 +25,8 @@ use crate::{
     auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
     backend::database::InMemory,
     crdt::Doc,
+    state::ComputedDoc,
+    store::DocStore,
 };
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
@@ -51,6 +53,213 @@ pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
         require: Vec::new(),
         operation: Some(query::Operation::Capture(Capture {})),
     }
+}
+
+async fn prove(
+    client: &mut reads_client::ReadsClient<tonic::transport::Channel>,
+    key: &DatabaseKey,
+    query: Query,
+) -> Streaming<ReadFrame> {
+    let plan = Plan::parse(query.clone()).unwrap();
+    let (send, recv) = mpsc::channel(1);
+    send.try_send(ReadInput {
+        frame: Some(read_input::Frame::Query(query)),
+    })
+    .unwrap();
+    let mut response = client
+        .read(ReceiverStream::new(recv))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(read_frame::Frame::Challenge(challenge)) =
+        response.message().await.unwrap().unwrap().frame
+    else {
+        panic!("expected proof challenge");
+    };
+    send.send(ReadInput {
+        frame: Some(read_input::Frame::Signature(
+            key.signing_key().sign(&plan.transcript(&challenge)),
+        )),
+    })
+    .await
+    .unwrap();
+    drop(send);
+    assert!(matches!(
+        response.message().await.unwrap().unwrap().frame,
+        Some(read_frame::Frame::Start(_))
+    ));
+    response
+}
+
+#[tokio::test]
+async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
+    const WORK: Duration = Duration::from_secs(3);
+    const TEST_WAIT: Duration = Duration::from_secs(10);
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("large")
+            .await?
+            .set("value", "x".repeat(16 * CHUNK_BYTES))
+            .await
+    })
+    .await
+    .unwrap();
+    let mut state = query(&key, db.root_id());
+    state.require.push(STATE.into());
+    state.operation = Some(query::Operation::State(State {
+        at: Some(snapshot(&db.snapshot().await.unwrap())),
+        store: "large".into(),
+        projection: ComputedDoc::PROJECTION.into(),
+    }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let mut server = ReadServer::bind(instance, &path).await.unwrap();
+    let reads = server.test_read_budget(WORK);
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .initial_stream_window_size(Some(MESSAGE_BYTES as u32))
+        .initial_connection_window_size(Some(4 * MESSAGE_BYTES as u32))
+        .connect()
+        .await
+        .unwrap();
+    let mut client = reads_client::ReadsClient::new(channel);
+
+    let mut stalled = timeout(TEST_WAIT, prove(&mut client, &key, state.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(TEST_WAIT, stalled.message()).await.unwrap().unwrap().unwrap().frame,
+        Some(read_frame::Frame::Data(data)) if data.len() == CHUNK_BYTES
+    ));
+    // Leave a second read awaiting proof. Both phases must return their
+    // permits without the client closing either side of the pending proof.
+    let (unsigned, pending) = mpsc::channel(1);
+    unsigned
+        .try_send(ReadInput {
+            frame: Some(read_input::Frame::Query(query(&key, db.root_id()))),
+        })
+        .unwrap();
+    let mut proof = timeout(TEST_WAIT, client.read(ReceiverStream::new(pending)))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        timeout(TEST_WAIT, proof.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .frame,
+        Some(read_frame::Frame::Challenge(_))
+    ));
+    assert_eq!(reads.available_permits(), ACTIVE_READS - 2);
+    let all_slots = timeout(
+        WORK + Duration::from_secs(1),
+        reads.acquire_many(ACTIVE_READS as u32),
+    )
+    .await
+    .expect("stalled response retained the read permit past its deadline")
+    .unwrap();
+    drop(all_slots);
+    assert_eq!(
+        timeout(TEST_WAIT, proof.message())
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code(),
+        tonic::Code::DeadlineExceeded
+    );
+    drop(unsigned);
+
+    // The original HTTP/2 stream stays open, but the same channel can now
+    // complete another signed read without draining or resetting that stream.
+    let mut capture = timeout(
+        TEST_WAIT,
+        prove(&mut client, &key, query(&key, db.root_id())),
+    )
+    .await
+    .unwrap();
+    timeout(TEST_WAIT, async {
+        assert!(matches!(
+            capture.message().await.unwrap().unwrap().frame,
+            Some(read_frame::Frame::End(end)) if end.outcome == i32::from(Outcome::Complete)
+        ));
+        assert!(capture.message().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+
+    timeout(TEST_WAIT, async {
+        loop {
+            match stalled.message().await.unwrap().unwrap().frame.unwrap() {
+                read_frame::Frame::Data(_) => continue,
+                read_frame::Frame::End(end) => {
+                    assert_eq!(end.outcome, i32::from(Outcome::Limit));
+                    assert!(end.context.is_none());
+                    break;
+                }
+                frame => panic!("unexpected frame after Start: {frame:?}"),
+            }
+        }
+        assert!(stalled.message().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+
+    let dropped = timeout(TEST_WAIT, prove(&mut client, &key, state.clone()))
+        .await
+        .unwrap();
+    assert_eq!(reads.available_permits(), ACTIVE_READS - 1);
+    drop(dropped);
+    drop(
+        timeout(
+            Duration::from_secs(1),
+            reads.acquire_many(ACTIVE_READS as u32),
+        )
+        .await
+        .expect("peer reset did not promptly release the read permit")
+        .unwrap(),
+    );
+
+    let mut stalled = timeout(TEST_WAIT, prove(&mut client, &key, state))
+        .await
+        .unwrap();
+    assert_eq!(reads.available_permits(), ACTIVE_READS - 1);
+    drop(stop);
+    timeout(Duration::from_secs(1), task)
+        .await
+        .expect("shutdown waited on a backpressured connection")
+        .unwrap()
+        .unwrap();
+    assert!(!path.exists());
+    timeout(Duration::from_secs(1), async {
+        let _all = reads.acquire_many(ACTIVE_READS as u32).await.unwrap();
+        loop {
+            match stalled.message().await {
+                Err(_) => break,
+                Ok(Some(ReadFrame {
+                    frame: Some(read_frame::Frame::Data(_)),
+                })) => continue,
+                other => panic!("expected connection termination, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("shutdown left connection or read permit live");
 }
 
 #[test]
