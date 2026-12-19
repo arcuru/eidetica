@@ -221,6 +221,131 @@ async fn ingest_child(instance: &Instance, db: &Database, entry: Entry) -> Verif
         .unwrap()
 }
 
+#[tokio::test]
+async fn unsigned_first_delegation_requires_independent_source_proof() {
+    use eidetica::{
+        Snapshot,
+        database::scoped::{Decision, Selection},
+    };
+    let (instance, _) = Instance::create_backend(
+        crate::helpers::test_backend().await,
+        eidetica::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let source = Database::create(&instance, PrivateKey::generate(), Doc::new())
+        .await
+        .unwrap();
+    let root = raw_genesis(AuthSettings::new(), None);
+    let id = root.id();
+    assert_eq!(ingest(&instance, root).await, VerificationStatus::Verified);
+    let db = Database::open(&instance, &id).await.unwrap();
+    let first = |tip: ID| {
+        let mut auth = AuthSettings::new();
+        auth.add_delegated_tree(delegation(source.root_id(), vec![tip]))
+            .unwrap();
+        Entry::builder(id.clone())
+            .add_parent(id.clone())
+            .set_height(1)
+            .set_metadata(
+                serde_json::to_vec(&serde_json::json!({"settings_tips": [id], "entropy": null}))
+                    .unwrap(),
+            )
+            .set_subtree_parents(SETTINGS, vec![id.clone()])
+            .set_subtree_data(SETTINGS, settings(auth).encode().unwrap())
+            .build()
+            .unwrap()
+    };
+    let valid = first(source.root_id().clone());
+    let foreign = first(id.clone());
+    let missing = first(ID::from_bytes("missing"));
+    for entry in [&valid, &foreign, &missing] {
+        instance.backend().put(entry.clone()).await.unwrap();
+    }
+    let cut = Snapshot::from([valid.id(), foreign.id(), missing.id()]);
+    let before = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert!(
+        matches!(before.entries[&valid.id()].shared, Decision::Pending(_)),
+        "unexpected verdict: {:?}",
+        before.entries[&valid.id()].shared
+    );
+    source
+        .verify_scoped(&source.snapshot().await.unwrap(), Selection::All)
+        .await
+        .unwrap();
+    let after = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert_eq!(after.entries[&valid.id()].shared, Decision::Accepted);
+    assert!(matches!(
+        after.entries[&foreign.id()].shared,
+        Decision::Invalid(_)
+    ));
+    assert!(matches!(
+        after.entries[&missing.id()].shared,
+        Decision::Pending(_)
+    ));
+    db.verify().await.unwrap();
+    for (entry, expected) in [
+        (valid, VerificationStatus::Verified),
+        (foreign, VerificationStatus::Failed),
+        (missing, VerificationStatus::Unverified),
+    ] {
+        assert_eq!(
+            instance
+                .backend()
+                .get_verification_status(&entry.id())
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_verified_genesis_cannot_override_shared_rejection() {
+    use eidetica::database::scoped::{Decision, Selection};
+    let (instance, account) = Instance::create_backend(
+        crate::helpers::test_backend().await,
+        eidetica::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let owner = PrivateKey::generate();
+    let signer =
+        eidetica::account::AccountSigner::new(account.account().id().clone(), owner.clone());
+    let mut auth = AuthSettings::new();
+    auth.add_key(
+        &owner.public_key(),
+        AuthKey::active(None, Permission::Admin(0)),
+    )
+    .unwrap();
+    // Native lookup ignores a malformed optional name; scoped policy rejects it.
+    auth.as_doc_mut()
+        .set(format!("keys.{}.name", owner.public_key()), 42i64);
+    let root = raw_genesis(
+        auth,
+        Some((&owner, SigKey::from_pubkey(&owner.public_key()))),
+    );
+    let id = root.id();
+    assert_eq!(ingest(&instance, root).await, VerificationStatus::Verified);
+    let db = Database::open(&instance, &id)
+        .await
+        .unwrap()
+        .with_key(owner);
+    let legacy = db.snapshot().await.unwrap();
+    let report = db.verify_scoped(&legacy, Selection::All).await.unwrap();
+    assert!(matches!(report.entries[&id].shared, Decision::Invalid(_)));
+    assert_eq!(db.snapshot().await.unwrap(), legacy);
+    let indexed = signer
+        .try_verified_store_tips(&instance, &id, SETTINGS)
+        .await
+        .unwrap();
+    let live = db.current_permission().await;
+    assert!(
+        indexed.is_none() && live.is_err(),
+        "indexed={indexed:?}, live={live:?}"
+    );
+}
+
 /// The same tests use a genuinely connected instance under TEST_BACKEND=service.
 #[tokio::test]
 async fn explicit_delegation_only_uses_actual_lower_priority_signer() {
