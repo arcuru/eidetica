@@ -2170,10 +2170,15 @@ mod tests {
     enum GateDrift {
         AdvanceAt(usize),
         RevokeAtResolve,
+        DemoteAtResolve,
         AdvanceAlways,
     }
 
-    async fn gate_drift(drift: GateDrift) -> usize {
+    async fn gate_drift(drift: GateDrift, delegated: bool) -> usize {
+        use crate::auth::types::{
+            DelegatedTreeRef, DelegationStep, KeyHint, PermissionBounds, TreeReference,
+        };
+
         let (instance, _) = Instance::create_backend(
             Box::new(InMemory::new()),
             crate::NewAccount::passwordless("admin"),
@@ -2184,16 +2189,48 @@ mod tests {
             .await
             .unwrap();
         let member = PublicKey::random();
-        let identity = SigKey::from_pubkey(&member);
         let tx = db.new_transaction().await.unwrap();
         tx.get_settings()
             .unwrap()
             .set_auth_key(&member, AuthKey::active(None, Permission::Read))
             .await
             .unwrap();
-        tx.commit().await.unwrap();
+        let grant = tx.commit().await.unwrap();
 
-        let tree = db.root_id();
+        // With delegation the second check fences the source, not the target.
+        let (target, identity) = if delegated {
+            let target = Database::create(&instance, PrivateKey::generate(), Doc::new())
+                .await
+                .unwrap();
+            let tx = target.new_transaction().await.unwrap();
+            let root = db.root_id().clone();
+            let tips = vec![grant.clone()];
+            tx.get_settings()
+                .unwrap()
+                .add_delegated_tree(DelegatedTreeRef {
+                    permission_bounds: PermissionBounds {
+                        max: Permission::Read,
+                        min: None,
+                    },
+                    tree: TreeReference {
+                        root: root.clone(),
+                        tips: tips.clone(),
+                    },
+                })
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            (
+                target,
+                SigKey::Delegation {
+                    path: vec![DelegationStep { tree: root, tips }],
+                    hint: KeyHint::from_pubkey(&member),
+                },
+            )
+        } else {
+            (db.clone(), SigKey::from_pubkey(&member))
+        };
+        let tree = target.root_id();
         let gate =
             || gate_tree_permission(&instance, &member, &identity, tree, Permission::Read, true);
         gate().await.unwrap();
@@ -2206,6 +2243,17 @@ mod tests {
                 let mutate = match drift {
                     GateDrift::AdvanceAt(at) => checks == at,
                     GateDrift::RevokeAtResolve => checks == 2,
+                    GateDrift::DemoteAtResolve => {
+                        if checks == 2 {
+                            instance
+                                .require_local_engine()
+                                .unwrap()
+                                .update_verification_status(&grant, VerificationStatus::Failed)
+                                .await
+                                .unwrap();
+                        }
+                        false
+                    }
                     GateDrift::AdvanceAlways => true,
                 };
                 if mutate {
@@ -2243,7 +2291,7 @@ mod tests {
                 assert!(checks >= at, "scheduled advance must run");
                 result.unwrap();
             }
-            GateDrift::RevokeAtResolve | GateDrift::AdvanceAlways => {
+            GateDrift::RevokeAtResolve | GateDrift::DemoteAtResolve | GateDrift::AdvanceAlways => {
                 let expected = format!("tree {tree}: pubkey {member} not permitted for Read");
                 assert!(matches!(
                     result.unwrap_err(),
@@ -2257,22 +2305,37 @@ mod tests {
 
     #[tokio::test]
     async fn gate_drift_advance_during_capture() {
-        gate_drift(GateDrift::AdvanceAt(1)).await;
+        assert_eq!(gate_drift(GateDrift::AdvanceAt(1), false).await, 3);
     }
 
     #[tokio::test]
     async fn gate_drift_advance_during_resolve() {
-        gate_drift(GateDrift::AdvanceAt(2)).await;
+        assert_eq!(gate_drift(GateDrift::AdvanceAt(2), false).await, 4);
+    }
+
+    #[tokio::test]
+    async fn gate_drift_delegated_advance() {
+        assert_eq!(gate_drift(GateDrift::AdvanceAt(2), true).await, 5);
+    }
+
+    #[tokio::test]
+    async fn gate_drift_delegated_revocation() {
+        assert!(gate_drift(GateDrift::RevokeAtResolve, true).await >= 3);
+    }
+
+    #[tokio::test]
+    async fn gate_drift_demotion_stops_without_retry() {
+        assert_eq!(gate_drift(GateDrift::DemoteAtResolve, false).await, 2);
     }
 
     #[tokio::test]
     async fn gate_drift_revoke_during_resolve() {
-        assert_eq!(gate_drift(GateDrift::RevokeAtResolve).await, 3);
+        assert_eq!(gate_drift(GateDrift::RevokeAtResolve, false).await, 3);
     }
 
     #[tokio::test]
     async fn gate_drift_exhausts_four_attempts() {
-        assert_eq!(gate_drift(GateDrift::AdvanceAlways).await, 4);
+        assert_eq!(gate_drift(GateDrift::AdvanceAlways, false).await, 4);
     }
 
     // Fail the first ordinary reply write, without closing the underlying socket.
