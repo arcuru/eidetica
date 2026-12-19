@@ -91,7 +91,10 @@ use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinHandle,
+};
 
 use crate::{
     Database, Instance, Result, Snapshot, WeakInstance,
@@ -107,6 +110,7 @@ pub mod background;
 pub mod error;
 pub mod handler;
 mod handler_tree_ops;
+mod handshake;
 mod history;
 pub mod peer_manager;
 pub mod peer_types;
@@ -129,6 +133,7 @@ mod operation;
 #[cfg(test)]
 mod operation_tests;
 mod ops;
+mod outbound;
 pub(crate) mod passive;
 mod peer;
 mod peer_state;
@@ -285,11 +290,10 @@ pub struct SyncStatus {
 /// // Get all server addresses
 /// let addresses = sync.get_all_server_addresses().await?;
 /// ```
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Sync {
-    /// Communication channel to the background sync engine.
-    /// Initialized when the first transport is enabled via `enable_*_transport()` or `add_transport()`.
-    background_tx: OnceLock<mpsc::Sender<SyncCommand>>,
+    /// Command channel, shutdown signal and join handle, shared by all clones.
+    background_tx: Arc<OnceLock<BackgroundTask>>,
     /// The instance for read operations and tree management
     instance: WeakInstance,
     /// The tree containing synchronization settings
@@ -306,21 +310,28 @@ pub struct Sync {
     write_cursors: Arc<tokio::sync::Mutex<HashMap<(PeerId, ID), Snapshot>>>,
 }
 
-impl Clone for Sync {
-    fn clone(&self) -> Self {
-        let background_tx = OnceLock::new();
-        if let Some(tx) = self.background_tx.get() {
-            let _ = background_tx.set(tx.clone());
-        }
+#[derive(Debug)]
+struct BackgroundTask {
+    sender: mpsc::Sender<SyncCommand>,
+    shutdown: tokio::sync::watch::Sender<()>,
+    join: Mutex<Option<JoinHandle<Result<()>>>>,
+}
+
+impl BackgroundTask {
+    #[cfg(test)]
+    fn command_stub(sender: mpsc::Sender<SyncCommand>) -> Self {
         Self {
-            background_tx,
-            instance: self.instance.clone(),
-            sync_tree: self.sync_tree.clone(),
-            queue: Arc::clone(&self.queue),
-            reconciliation: Arc::clone(&self.reconciliation),
-            peer_state: Arc::clone(&self.peer_state),
-            write_cursors: Arc::clone(&self.write_cursors),
+            sender,
+            shutdown: tokio::sync::watch::channel(()).0,
+            join: Mutex::new(None),
         }
+    }
+
+    async fn send(&self, command: SyncCommand) -> Result<(), SyncError> {
+        self.sender
+            .send(command)
+            .await
+            .map_err(|e| SyncError::CommandSendError(e.to_string()))
     }
 }
 
@@ -343,7 +354,7 @@ impl Sync {
         let sync_tree = Database::create(&instance, signing_key, sync_settings).await?;
 
         let sync = Self {
-            background_tx: OnceLock::new(),
+            background_tx: Arc::new(OnceLock::new()),
             instance: instance.downgrade(),
             sync_tree,
             queue: Arc::new(SyncQueue::new()),
@@ -374,7 +385,7 @@ impl Sync {
             .with_key(device_key);
 
         let sync = Self {
-            background_tx: OnceLock::new(),
+            background_tx: Arc::new(OnceLock::new()),
             instance: instance.downgrade(),
             sync_tree,
             queue: Arc::new(SyncQueue::new()),

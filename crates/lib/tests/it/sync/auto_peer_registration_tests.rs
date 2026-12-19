@@ -545,9 +545,9 @@ async fn test_multiple_trees_tracked_with_same_peer() {
     assert!(peer_trees.contains(&tree_id2));
 }
 
-/// Only v3 handshakes succeed, without changing persistent HTTP routing state.
+/// Only matching handshakes succeed, without changing persistent HTTP routing state.
 #[tokio::test]
-async fn test_http_handshake_rejects_v2_and_accepts_v3_without_registering_a_route() {
+async fn test_http_handshake_rejects_v3_and_accepts_v4_without_registering_a_route() {
     let (_base_db, sync) = setup().await;
     let instance = sync.instance().expect("Failed to get instance");
     let sync_tree_id = sync.sync_tree_root_id().clone();
@@ -573,7 +573,7 @@ async fn test_http_handshake_rejects_v2_and_accepts_v3_without_registering_a_rou
         device_id: peer_verifying_key.clone(),
         public_key: peer_verifying_key.clone(),
         display_name: Some("HTTP Test Peer".to_string()),
-        protocol_version: 2,
+        protocol_version: 3,
         challenge: challenge.clone(),
         listen_addresses: vec![],
     };
@@ -588,11 +588,11 @@ async fn test_http_handshake_rejects_v2_and_accepts_v3_without_registering_a_rou
 
     assert_eq!(
         response,
-        SyncResponse::Error("Protocol version mismatch: expected 3, got 2".into())
+        SyncResponse::Error("Protocol version mismatch: expected 4, got 3".into())
     );
 
     let request = SyncRequest::Handshake(HandshakeRequest {
-        protocol_version: 3,
+        protocol_version: 4,
         ..handshake_request
     });
     let response = transport
@@ -600,9 +600,9 @@ async fn test_http_handshake_rejects_v2_and_accepts_v3_without_registering_a_rou
         .await
         .unwrap();
     let SyncResponse::Handshake(response) = response else {
-        panic!("expected a v3 handshake response, got {response:?}");
+        panic!("expected a v4 handshake response, got {response:?}");
     };
-    assert_eq!(response.protocol_version, 3);
+    assert_eq!(response.protocol_version, 4);
 
     assert!(
         sync.get_peer_info(&peer_verifying_key)

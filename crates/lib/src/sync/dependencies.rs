@@ -1,12 +1,12 @@
 //! Local dependency settlement shared by immediate and periodic sync.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     future::Future,
 };
 
 use super::{MAX_DEPENDENCY_DEPTH, SyncError, peer_manager::PeerManager};
-use crate::{Database, Instance, Result, database::VerifyReport, entry::ID};
+use crate::{Database, Instance, Result, Snapshot, database::VerifyReport, entry::ID};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Scope {
@@ -110,18 +110,13 @@ where
                 });
         }
         if !required.is_empty() {
-            let txn = sync_tree.new_transaction().await?;
-            let peers = PeerManager::new(&txn);
-            for dependency in &discovered.direct {
-                peers.add_dependency(&scope.tree, dependency).await?;
-            }
+            persist_direct_dependencies(sync_tree, &scope.tree, &discovered.direct).await?;
             for dependency in required.keys() {
                 waiting
                     .entry(dependency.clone())
                     .or_default()
                     .insert(scope.clone());
             }
-            txn.commit().await?;
         }
         let mut scopes = Vec::new();
         for (tree, snapshots) in discovered.required.into_iter().rev() {
@@ -205,12 +200,46 @@ where
     }
 }
 
+async fn persist_direct_dependencies(
+    sync_tree: &Database,
+    parent: &ID,
+    direct: &BTreeSet<ID>,
+) -> Result<()> {
+    if direct.is_empty() {
+        return Ok(());
+    }
+
+    // Warm verification before locking, then read the current frontier under
+    // the lock: each dependency list is replaced as a whole JSON value.
+    sync_tree.snapshot().await?;
+    let guard = sync_tree
+        .instance()?
+        .tree_lock(sync_tree.root_id())
+        .lock_owned()
+        .await;
+    let snapshot = Snapshot::from(sync_tree.verified_frontier().await?);
+    let txn = sync_tree.new_transaction_at(&snapshot).await?;
+    let peers = PeerManager::new(&txn);
+    let mut changed = false;
+    for dependency in direct {
+        changed |= peers.add_dependency(parent, dependency).await?;
+    }
+    if changed {
+        txn.commit_under_tree_lock(guard).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        NewAccount, auth::crypto::PrivateKey, backend::database::InMemory, crdt::Doc,
-        database::VerificationDependency, sync::Sync,
+        NewAccount,
+        auth::crypto::PrivateKey,
+        backend::database::InMemory,
+        crdt::Doc,
+        database::VerificationDependency,
+        sync::{PeerId, Sync},
     };
 
     async fn graph(size: usize) -> Result<(Instance, Sync, Vec<ID>)> {
@@ -228,6 +257,72 @@ mod tests {
             );
         }
         Ok((instance, sync, roots))
+    }
+
+    #[tokio::test]
+    async fn concurrent_direct_dependencies_keep_both_edges() -> Result<()> {
+        let (instance, sync, roots) = graph(3).await?;
+        let [parent, first, second] = roots.as_slice() else {
+            unreachable!();
+        };
+        let first_set = [first.clone()].into();
+        let second_set = [second.clone()].into();
+        // Poll both writers while writes are blocked. A writer that reads before
+        // taking the lock stages its replacement against the old frontier.
+        let guard = instance
+            .tree_lock(sync.sync_tree.root_id())
+            .lock_owned()
+            .await;
+        let a = persist_direct_dependencies(&sync.sync_tree, parent, &first_set);
+        let b = persist_direct_dependencies(&sync.sync_tree, parent, &second_set);
+        tokio::pin!(a, b);
+        assert!(futures_util::poll!(&mut a).is_pending());
+        assert!(futures_util::poll!(&mut b).is_pending());
+        drop(guard);
+        let (a, b) = tokio::join!(a, b);
+        a?;
+        b?;
+
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort_by_key(ID::to_string);
+        assert_eq!(sync.database_dependencies(parent).await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_direct_dependency_repairs_peer_link_without_redundant_commits() -> Result<()>
+    {
+        let (_instance, sync, roots) = graph(3).await?;
+        let [parent, dependency, later_dependency] = roots.as_slice() else {
+            unreachable!();
+        };
+        let direct = [dependency.clone()].into();
+        persist_direct_dependencies(&sync.sync_tree, parent, &direct).await?;
+
+        // A relationship added after the edge was recorded still needs to be
+        // inherited on the next acquisition of that same edge.
+        let peer = PrivateKey::generate().public_key();
+        sync.register_peer(&peer, None).await?;
+        sync.add_tree_sync(&peer, parent).await?;
+        assert!(sync.get_tree_peers(dependency).await?.is_empty());
+        let before_repair = sync.sync_tree.snapshot().await?;
+        persist_direct_dependencies(&sync.sync_tree, parent, &direct).await?;
+        let after_repair = sync.sync_tree.snapshot().await?;
+        assert_ne!(after_repair, before_repair);
+
+        persist_direct_dependencies(&sync.sync_tree, parent, &[later_dependency.clone()].into())
+            .await?;
+        for child in [dependency, later_dependency] {
+            assert_eq!(sync.get_tree_peers(child).await?, vec![PeerId::from(&peer)]);
+            assert!(sync.get_peer_trees(&peer).await?.contains(child));
+        }
+
+        let settled = sync.sync_tree.snapshot().await?;
+        persist_direct_dependencies(&sync.sync_tree, parent, &direct).await?;
+        assert_eq!(sync.sync_tree.snapshot().await?, settled, "redundant edge");
+        persist_direct_dependencies(&sync.sync_tree, parent, &Default::default()).await?;
+        assert_eq!(sync.sync_tree.snapshot().await?, settled, "no direct edges");
+        Ok(())
     }
 
     fn blocked(roots: Vec<ID>) -> VerifyReport {

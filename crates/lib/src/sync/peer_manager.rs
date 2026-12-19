@@ -9,6 +9,7 @@ use super::{
     error::SyncError,
     peer_types::{Address, ConnectionState, PeerInfo, PeerStatus},
     route::is_http,
+    transports::iroh::IrohTransport,
 };
 use crate::{
     Error, Result, Transaction, auth::crypto::PublicKey, crdt::doc::path, entry::ID,
@@ -416,12 +417,12 @@ impl<'a> PeerManager<'a> {
     /// * `tree_root_id` - The root ID of the tree to sync
     ///
     /// # Returns
-    /// A Result indicating success or an error.
+    /// Whether the relationship was added.
     pub(super) async fn add_tree_sync(
         &self,
         peer_pubkey: &PublicKey,
         tree_root_id: &ID,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let pk_str = peer_pubkey.to_string();
         let tree_root_str = tree_root_id.to_string();
 
@@ -453,17 +454,17 @@ impl<'a> PeerManager<'a> {
             trees
                 .set_path(path!(&tree_root_str, "tree_id"), tree_root_str.clone())
                 .await?;
-        } else {
-            debug!(peer = %pk_str, tree = %tree_root_str, "Peer already syncing with tree");
+            return Ok(true);
         }
-
-        Ok(())
+        debug!(peer = %pk_str, tree = %tree_root_str, "Peer already syncing with tree");
+        Ok(false)
     }
 
     /// Persist a delegated-database dependency and inherit the parent's peer
     /// relationships onto it. The edge remains after the immediate acquisition
     /// so serving policy and future periodic sync continue to follow the parent.
-    pub(super) async fn add_dependency(&self, parent: &ID, dependency: &ID) -> Result<()> {
+    /// Returns whether the edge or any inherited peer relationship was added.
+    pub(super) async fn add_dependency(&self, parent: &ID, dependency: &ID) -> Result<bool> {
         let dependencies = self.txn.get_store::<DocStore>(DEPENDENCIES_SUBTREE).await?;
         let parent_str = parent.to_string();
         let dependency_str = dependency.to_string();
@@ -474,7 +475,8 @@ impl<'a> PeerManager<'a> {
             .ok()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
-        if !database_ids.contains(&dependency_str) {
+        let mut changed = !database_ids.contains(&dependency_str);
+        if changed {
             database_ids.push(dependency_str);
             database_ids.sort();
             dependencies
@@ -483,9 +485,9 @@ impl<'a> PeerManager<'a> {
         }
 
         for peer in self.get_tree_peers(parent).await? {
-            self.add_tree_sync(peer.public_key(), dependency).await?;
+            changed |= self.add_tree_sync(peer.public_key(), dependency).await?;
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Get the direct delegated-database dependencies of a database.
@@ -680,6 +682,10 @@ impl<'a> PeerManager<'a> {
             .get_peer_info(peer_pubkey)
             .await?
             .ok_or_else(|| SyncError::PeerNotFound(peer_pubkey.to_string()))?;
+        // Inbound Iroh connections record the remote endpoint ID for context,
+        // but the dialer requires an EndpointTicket, even for ID-only lookup.
+        info.addresses
+            .retain(|address| !IrohTransport::is_raw_endpoint_id(address));
         if info.addresses.iter().any(is_http) {
             let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
             let configured = Self::configured_http(&peers, &peer_pubkey.to_string()).await?;

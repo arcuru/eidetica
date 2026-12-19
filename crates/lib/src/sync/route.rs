@@ -12,6 +12,7 @@ const ADDRESS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 // Iroh bounds connect and request separately at 30s each. Leave room for
 // both and local registration so our outer deadline does not hide the phase.
 const IROH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(65);
+const ROUTE_WINDOW: usize = 8;
 
 pub(super) fn is_http(address: &Address) -> bool {
     address.transport_type == super::transports::http::HttpTransport::TRANSPORT_TYPE
@@ -42,6 +43,7 @@ enum FailureKind {
     Connect,
     AttemptDeadline,
     Other,
+    Overloaded,
 }
 
 impl FailureKind {
@@ -49,12 +51,14 @@ impl FailureKind {
         match error {
             Error::Sync(error) => match error.as_ref() {
                 SyncError::UnsupportedTransport { .. }
+                | SyncError::RecipientProofUnsupported { .. }
                 | SyncError::NoTransportForAddress { .. } => Self::Unsupported,
                 SyncError::ConnectionFailed { .. }
                 | SyncError::Timeout {
                     phase: TimeoutPhase::Connect,
                     ..
                 } => Self::Connect,
+                SyncError::RequestOverloaded => Self::Overloaded,
                 _ => Self::Other,
             },
             _ => Self::Other,
@@ -62,8 +66,8 @@ impl FailureKind {
     }
 }
 
-/// Race handshakes within each tier, but do not begin HTTP unless every
-/// non-HTTP failure was about route establishment. HTTP addresses supplied here
+/// Refill a bounded handshake window within each tier. Do not begin HTTP unless
+/// every non-HTTP failure was about route establishment. HTTP addresses supplied here
 /// must already be explicit (caller-supplied or filtered by the peer store).
 /// Dropping the race cancels its remaining attempts. The exchange runs later,
 /// once, with no retry on another route after a handshake has won.
@@ -83,7 +87,10 @@ where
         if tier == Tier::Http
             && matches!(
                 failure,
-                Some((FailureKind::AttemptDeadline | FailureKind::Other, _))
+                Some((
+                    FailureKind::AttemptDeadline | FailureKind::Other | FailureKind::Overloaded,
+                    _
+                ))
             )
         {
             break;
@@ -94,18 +101,24 @@ where
         } else {
             ADDRESS_ATTEMPT_TIMEOUT
         };
-        let mut available = 0;
+        let mut candidates = addresses.iter().filter(|address| Tier::of(address) == tier);
+        operation.routes(candidates.clone().count(), 0);
         let mut attempts = FuturesUnordered::new();
-        for address in addresses.iter().filter(|address| Tier::of(address) == tier) {
-            available += 1;
-            if let Some(attempt) = dial(address.clone()) {
-                attempts
-                    .push(async move { (address, tokio::time::timeout(deadline, attempt).await) });
+        loop {
+            while attempts.len() < ROUTE_WINDOW {
+                let Some(address) = candidates.next() else {
+                    break;
+                };
+                if let Some(attempt) = dial(address.clone()) {
+                    operation.routes(0, 1);
+                    attempts.push(async move {
+                        (address, tokio::time::timeout(deadline, attempt).await)
+                    });
+                }
             }
-        }
-        operation.routes(available, attempts.len());
-
-        while let Some((address, attempt)) = attempts.next().await {
+            let Some((address, attempt)) = attempts.next().await else {
+                break;
+            };
             let attempt_timed_out = attempt.is_err();
             // The outer deadline also covers queuing, the request and storage.
             // Without phase evidence it cannot permit fallback.
@@ -151,4 +164,56 @@ where
         }
     }
     Err(failure.map_or_else(|| no_route.into(), |(_, error)| error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::pending};
+    use tokio::{sync::Notify, time::timeout};
+
+    #[tokio::test]
+    async fn route_window_refills_to_find_a_later_winner() -> Result<()> {
+        let addresses: Vec<_> = (0..9)
+            .map(|index| Address::new("window-test", index.to_string()))
+            .collect();
+        let peer = crate::auth::crypto::PrivateKey::generate().public_key();
+        let launched = Cell::new(0);
+        let release = Notify::new();
+        let mut operation = SyncOperation::new("window-test");
+        let race = race_routes(
+            &addresses,
+            Some(&peer),
+            &mut operation,
+            |address| {
+                let index = launched.get();
+                launched.set(index + 1);
+                let (release, peer) = (&release, &peer);
+                Some(async move {
+                    match index {
+                        0 => {
+                            release.notified().await;
+                            Err(SyncError::NoTransportForAddress { address }.into())
+                        }
+                        8 => Ok(((), peer.clone())),
+                        _ => pending().await,
+                    }
+                })
+            },
+            SyncError::InvalidAddress("no test addresses".into()),
+        );
+        tokio::pin!(race);
+        assert!(
+            futures_util::poll!(&mut race).is_pending(),
+            "later address started before the first slot opened"
+        );
+        assert_eq!(launched.get(), 8);
+        release.notify_one();
+        let ((), address, answered) = timeout(Duration::from_secs(5), race)
+            .await
+            .expect("later address was not tried")?;
+        assert_eq!(address, addresses[8]);
+        assert_eq!(answered, peer);
+        Ok(())
+    }
 }

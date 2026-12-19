@@ -240,6 +240,7 @@ impl TransportManager {
         }
 
         if errors.is_empty() {
+            tracing::info!("All sync servers stopped");
             Ok(())
         } else {
             Err(SyncError::MultipleTransportErrors { errors }.into())

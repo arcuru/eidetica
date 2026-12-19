@@ -11,17 +11,16 @@ use tracing::{debug, info, trace};
 use super::BackgroundSync;
 use crate::sync::{
     error::SyncError,
+    handshake,
+    ops::validate_bootstrap_response_tree,
     peer_manager::PeerManager,
     peer_types::Address,
-    protocol::{
-        BootstrapResponse, HandshakeRequest, IncrementalResponse, PROTOCOL_VERSION, SyncRequest,
-        SyncResponse,
-    },
+    protocol::{BootstrapResponse, IncrementalResponse, SyncRequest},
 };
 use crate::{
     Error, Result,
-    auth::crypto::{PublicKey, generate_challenge, verify_challenge_response},
-    entry::Entry,
+    auth::crypto::PublicKey,
+    entry::{Entry, ID},
 };
 
 /// Everything a handshake needs, in a form that can leave the engine.
@@ -83,104 +82,43 @@ pub(super) async fn run_handshake(ctx: HandshakeCtx, address: Address) -> Result
         sync_tree_id,
         listen_addresses,
     } = ctx;
-    // Generate challenge for authentication
-    let challenge = generate_challenge();
-
-    // Get our device info from instance
     let instance = instance
         .upgrade()
         .ok_or_else(|| crate::Error::from(SyncError::InstanceDropped))?;
-    let public_key = instance.id();
-
-    // Create handshake request
-    let handshake_request = HandshakeRequest {
-        device_id: public_key.clone(),
-        public_key: public_key.clone(),
-        display_name: Some("BackgroundSync".to_string()),
-        protocol_version: PROTOCOL_VERSION,
-        challenge: challenge.clone(),
-        listen_addresses,
-    };
-
-    // Send handshake request
+    let handshake_request = handshake::request(instance.id(), listen_addresses);
+    let challenge = handshake_request.challenge.clone();
     let request = SyncRequest::Handshake(handshake_request);
     let response = transport.send_request(&address, &request).await?;
+    let response = handshake::verify_response(&challenge, response, None)?;
 
-    // Process handshake response
-    match response {
-        SyncResponse::Handshake(handshake_resp) => {
-            // Verify protocol version
-            if handshake_resp.protocol_version != PROTOCOL_VERSION {
-                return Err(SyncError::ProtocolMismatch {
-                    expected: PROTOCOL_VERSION,
-                    received: handshake_resp.protocol_version,
-                }
-                .into());
-            }
-
-            // Verify the server's signature on our challenge
-            let verification_result = verify_challenge_response(
-                &challenge,
-                &handshake_resp.challenge_response,
-                &handshake_resp.public_key,
-            );
-
-            verification_result.map_err(|e| {
-                SyncError::HandshakeFailed(format!("Signature verification failed: {e}"))
-            })?;
-
-            // Add peer to sync tree
-            let signing_key = instance.signing_key()?.clone();
-            let sync_tree = crate::Database::open(&instance, &sync_tree_id)
-                .await?
-                .with_key(signing_key);
-            let txn = sync_tree.new_transaction().await?;
-            let peer_manager = PeerManager::new(&txn);
-
-            // Try to register peer, but ignore if already exists
-            match peer_manager
-                .register_peer(
-                    &handshake_resp.public_key,
-                    handshake_resp.display_name.as_deref(),
-                )
-                .await
-            {
-                Ok(_) => {
-                    txn.commit().await?;
-                }
-                Err(Error::Sync(ref e)) if matches!(**e, SyncError::PeerAlreadyExists(_)) => {
-                    // Peer already exists, that's fine - just continue with handshake result
-                }
-                Err(e) => return Err(e),
-            }
-
-            // Successfully connected to peer
-            Ok(handshake_resp.public_key)
+    let signing_key = instance.signing_key()?.clone();
+    let sync_tree = crate::Database::open(&instance, &sync_tree_id)
+        .await?
+        .with_key(signing_key);
+    let txn = sync_tree.new_transaction().await?;
+    let peer_manager = PeerManager::new(&txn);
+    match peer_manager
+        .register_peer(&response.public_key, response.display_name.as_deref())
+        .await
+    {
+        Ok(_) => {
+            txn.commit().await?;
         }
-        SyncResponse::Error(msg) => Err(SyncError::HandshakeFailed(msg).into()),
-        _ => Err(SyncError::HandshakeFailed("Unexpected response type".to_string()).into()),
+        Err(Error::Sync(ref e)) if matches!(**e, SyncError::PeerAlreadyExists(_)) => {}
+        Err(e) => return Err(e),
     }
+    Ok(response.public_key)
 }
 
 impl BackgroundSync {
     /// Handle bootstrap response by storing root and all entries
     pub(super) async fn handle_bootstrap_response(
         &self,
+        requested: &ID,
         response: BootstrapResponse,
     ) -> Result<crate::database::VerifyReport> {
+        validate_bootstrap_response_tree(requested, &response)?;
         trace!(tree_id = %response.tree_id, "Processing bootstrap response");
-
-        // Integrity check: the root entry's content must hash to the declared
-        // tree_id. Cross-algorithm bootstraps fail loudly here; supporting them
-        // requires multi-CID-per-entry storage (see issue #37).
-        let derived = response.root_entry.id();
-        if derived != response.tree_id {
-            return Err(SyncError::InvalidEntry(format!(
-                "root entry content hashes to {} but bootstrap response declares tree_id {}",
-                derived, response.tree_id
-            ))
-            .into());
-        }
 
         // Combine root entry with all other entries into a single batch
         let mut all_entries = Vec::with_capacity(1 + response.all_entries.len());
@@ -234,7 +172,7 @@ impl BackgroundSync {
         // derives locally. Substitution of individual entries would fail the
         // parent-existence check below (a forged entry's children wouldn't
         // connect to genuine parents). Root-level integrity is verified against
-        // the declared tree_id in the bootstrap handler.
+        // the requested tree ID in the bootstrap handler.
         //
         // Parents may be either already-stored or earlier in this same batch
         // (bootstrap ships chains of new entries together), so we accept both.

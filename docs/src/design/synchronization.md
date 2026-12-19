@@ -108,11 +108,20 @@ read visibility or delivered notification state. It keeps a separate last-queued
 Snapshot for each peer/database pair. A new peer starts at the empty Snapshot,
 so its first batch includes the Verified ancestry. Later writes enumerate the
 frontier delta; concurrent hooks serialize checkpoint selection and advancement.
-A checkpoint advances only after the IDs have been queued, not when an
-application callback runs and not as an acknowledgment from the peer.
+A checkpoint advances after the open queue accepts the offer, even if some IDs
+overflow its bounds. It is not tied to application callbacks or peer
+acknowledgment. The first offer on a fresh or restarted engine can exceed the
+same 256-ID limit per peer/database as any later offer.
 
-The queue and these checkpoints are volatile. Periodic sync and explicit pulls
-compare Verified frontiers to recover missed queueing or process restarts.
+Explicit background sends share this bounded ID queue and reload local entries
+before sending. Flush reports terminal discards (including overflow); cancelling
+the wait does not acknowledge that count. Permanent HTTP refusals and completely
+received malformed responses are terminal; interrupted transfers and temporary
+server failures can be retried. The queue and these checkpoints are
+volatile. An authorized recipient should pull from an eligible serving peer to
+recover gaps after overflow, terminal send failure, or restart. Periodic pulls
+can do this when configured on the recipient. They compare Verified frontiers
+rather than relying on the sender's checkpoint.
 Bootstrap and incremental responses serve only locally Verified entries.
 Explicit sends and retries recheck the complete payload batch before transport
 submission; an unheld, Unverified or Failed entry refuses the batch.
