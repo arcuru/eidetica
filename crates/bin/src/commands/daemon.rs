@@ -9,6 +9,7 @@
 //!   already-initialised backend. Fails with a pointer to `daemon init` if
 //!   the backend is empty.
 
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -23,6 +24,10 @@ use eidetica::sync::transports::iroh::IrohTransport;
 
 use crate::backend::{ServerSnapshot, create_backend, open_instance};
 use crate::cli::{BackendConfig, DaemonArgs, DaemonInitArgs};
+
+// Allow the HTTP drain and endpoint close, but don't wait indefinitely for
+// the stop command if the background engine is still busy with a failed flush.
+const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Run the Eidetica daemon against an already-initialised backend.
 ///
@@ -91,7 +96,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let address = match startup {
         Ok(address) => address,
         Err(error) => {
-            let _ = sync.stop_server().await;
+            let _ = tokio::time::timeout(SYNC_STOP_TIMEOUT, sync.stop_server()).await;
             return Err(Box::new(error));
         }
     };
@@ -110,8 +115,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     println!();
     println!("Press Ctrl+C to shutdown");
 
-    let server = server.run(shutdown_rx);
-    tokio::pin!(server);
+    let mut server = Box::pin(server.run(shutdown_rx));
     let mut sigterm = signal(SignalKind::terminate()).expect("failed to set up SIGTERM handler");
     let mut sigint = signal(SignalKind::interrupt()).expect("failed to set up SIGINT handler");
 
@@ -125,17 +129,16 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let service_result = match stopped {
         Some(Ok(())) => Err("service listener stopped unexpectedly".to_string()),
         Some(Err(e)) => Err(format!("service listener failed: {e}")),
-        None => tokio::time::timeout(std::time::Duration::from_secs(10), &mut server)
+        None => tokio::time::timeout(Duration::from_secs(10), &mut server)
             .await
             .map_err(|_| "service shutdown timed out".to_string())
             .and_then(|result| result.map_err(|e| e.to_string())),
     };
 
-    // ServiceServer owns socket and client teardown. Once it has stopped, no
-    // new local writes can race the final flush. Keep the sync listener open
-    // through that flush, then close its endpoint even if either operation
-    // reports an error.
-    let flush_timeout = std::time::Duration::from_secs(10);
+    // Release the socket and abort remaining handlers even on timeout. Only
+    // successful service shutdown guarantees the handlers have all joined.
+    drop(server);
+    let flush_timeout = Duration::from_secs(10);
     tracing::info!("Flushing daemon sync before closing sync listeners");
     let sync_flush = match tokio::time::timeout(flush_timeout, instance.flush_sync()).await {
         Ok(result) => result,
@@ -144,14 +147,15 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into()),
     };
-    let sync_stop = sync.stop_server().await;
-    // A failed sync flush must not discard acknowledged local writes.
+    let sync_stop = tokio::time::timeout(SYNC_STOP_TIMEOUT, sync.stop_server()).await;
+    // Snapshot after peer drain. On teardown failure still preserve local
+    // writes, but report the error rather than claiming a clean shutdown.
     if let Some(snapshot) = snapshot {
         snapshot.save(&instance)?;
     }
     service_result?;
     sync_flush?;
-    sync_stop?;
+    sync_stop.map_err(|_| "sync listener shutdown timed out")??;
 
     println!("Daemon shut down");
     Ok(())
