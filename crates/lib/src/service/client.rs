@@ -137,6 +137,8 @@ struct RemoteSubscription {
 
 /// Internal state for a remote connection, wrapped in Arc for Clone.
 struct RemoteConnectionInner {
+    #[cfg(feature = "testing")]
+    requests_sent: std::sync::atomic::AtomicUsize,
     /// An owned duplicate of the socket, used only for synchronous shutdown.
     /// It closes both directions even while a frame write holds `writer`.
     shutdown_socket: std::os::unix::net::UnixStream,
@@ -342,6 +344,12 @@ impl std::fmt::Debug for RemoteConnection {
 }
 
 impl RemoteConnection {
+    /// Number of complete request frames written by this connection and its clones.
+    #[cfg(feature = "testing")]
+    pub fn requests_sent(&self) -> usize {
+        self.inner.requests_sent.load(Ordering::Relaxed)
+    }
+
     /// Connect to a service server at the given socket path.
     ///
     /// Performs the protocol handshake, then spawns a background reader
@@ -385,6 +393,8 @@ impl RemoteConnection {
         }
 
         let inner = Arc::new(RemoteConnectionInner {
+            #[cfg(feature = "testing")]
+            requests_sent: Default::default(),
             shutdown_socket,
             writer: Mutex::new(Some(writer)),
             pending: std::sync::Mutex::new(VecDeque::new()),
@@ -515,6 +525,8 @@ impl RemoteConnection {
                 return Err(connection_aborted());
             }
             write_frame(frame.writer.as_mut().ok_or_else(connection_aborted)?, &req).await?;
+            #[cfg(feature = "testing")]
+            self.inner.requests_sent.fetch_add(1, Ordering::Relaxed);
             frame.complete = true;
         }
         rx.await.map_err(|_| connection_aborted())
@@ -1723,6 +1735,8 @@ mod tests {
         let client_side = UnixStream::from_std(shutdown_socket.try_clone().unwrap()).unwrap();
         let (_reader, writer) = client_side.into_split();
         let inner = Arc::new(RemoteConnectionInner {
+            #[cfg(feature = "testing")]
+            requests_sent: Default::default(),
             shutdown_socket,
             writer: Mutex::new(Some(writer)),
             pending: std::sync::Mutex::new(VecDeque::new()),

@@ -115,3 +115,8 @@ harness = false
 [[bench]]
 name = "cbor_deserialize"
 harness = false
+
+[[bench]]
+name = "history"
+harness = false
+required-features = ["sqlite", "service", "y-crdt"]

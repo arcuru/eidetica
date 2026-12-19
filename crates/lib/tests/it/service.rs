@@ -2135,6 +2135,79 @@ async fn test_remote_store_state_staging_outlives_published_view_ttl() {
     ));
 }
 
+// Exercise a real socket even in the SQLite CI lane. The in-memory server exposes
+// operation counts, so a history walk fails here without a wall-clock threshold.
+#[tokio::test]
+async fn native_capture_and_warm_read_have_bounded_service_work() -> eidetica::Result<()> {
+    let (socket, _shutdown, server, _dir) = start_test_server().await;
+    let mut owner = server.login_account("admin", "").await?;
+    let key = owner.get_default_key()?;
+    let db = owner.create_database(Doc::new(), &key).await?;
+    let engine = server.backend().local_engine().unwrap();
+    let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+    for depth in [0, 8, 128] {
+        for i in 0..depth {
+            let tx = db.new_transaction().await?;
+            tx.get_store::<DocStore>("noise")
+                .await?
+                .set("counter", i.to_string())
+                .await?;
+            tx.commit().await?;
+        }
+        let client = Instance::connect(format!("unix://{}", socket.display())).await?;
+        let conn = remote_conn(&client);
+        let counts = || {
+            let (loads, walks) = memory.main_history_read_counts();
+            [
+                conn.requests_sent(),
+                loads,
+                walks,
+                memory.store_history_read_count(),
+            ]
+        };
+        let before = counts();
+        let user = client.login_account("admin", "").await?;
+        let remote = user.open_database(db.root_id()).await?;
+        let tx = remote.new_transaction().await?;
+        let row = ServiceTodo {
+            title: depth.to_string(),
+            done: false,
+        };
+        tx.get_store::<Table<ServiceTodo>>("rows")
+            .await?
+            .set("a", row.clone())
+            .await?;
+        tx.commit().await?;
+        let written = counts();
+        let read = || async {
+            remote
+                .get_store_viewer::<Table<ServiceTodo>>("rows")
+                .await?
+                .get("a")
+                .await
+        };
+        assert_eq!(read().await?, row);
+        let warm = counts();
+        assert_eq!(read().await?, row);
+        let after = counts();
+        // The initial write registers the Store; compare only like-for-like updates.
+        if depth == 0 {
+            continue;
+        }
+        let work: [[usize; 4]; 2] = [(before, written), (warm, after)]
+            .map(|(start, end)| std::array::from_fn(|i| end[i] - start[i]));
+        eprintln!("added {depth} entries, [RPCs, loads, walks, Store reads] write/read: {work:?}");
+        // InMemory currently walks the main tree on commit. Guard the wire
+        // cost of capture independently of that server-side linear work.
+        let [[write_rpcs, _, _, _], [read_rpcs, loads, walks, history]] = work;
+        assert!((1..=32).contains(&write_rpcs), "{work:?}");
+        assert!((1..=8).contains(&read_rpcs), "{work:?}");
+        assert!(loads <= 20, "{work:?}");
+        assert_eq!((walks, history), (0, 0));
+    }
+    Ok(())
+}
+
 /// A historical `Table` read over the service publishes an addressable row
 /// record set rather than falling back to a whole-`Doc` response.
 #[tokio::test]
