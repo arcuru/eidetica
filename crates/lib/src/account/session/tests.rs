@@ -90,6 +90,31 @@ async fn local_mapping_edit_without_exchange_does_not_publish_cache() -> Result<
 }
 
 #[tokio::test]
+async fn zero_sync_cadence_is_rejected_without_changing_tracking() -> Result<()> {
+    let (_instance, mut user) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("client"),
+    )
+    .await?;
+    let key = user.get_default_key()?;
+    let db = user.create_database(Doc::new(), &key).await?;
+    let target = db.root_id();
+    let settings = SyncSettings::enabled().with_interval(90);
+    user.track_database(target, &key, settings.clone()).await?;
+
+    let edit = user
+        .set_sync_preferences(target, false, false, Some(0))
+        .await;
+    let track = user
+        .track_database(target, &key, SyncSettings::disabled().with_interval(0))
+        .await;
+    assert!(matches!(edit, Err(Error::Account(_))), "{edit:?}");
+    assert!(matches!(track, Err(Error::Account(_))), "{track:?}");
+    assert_eq!(user.database(target).await?.sync_settings, settings);
+    Ok(())
+}
+
+#[tokio::test]
 async fn join_bookkeeping_preserves_settings_changed_during_network_wait() -> Result<()> {
     let (instance, mut user) = Instance::create_backend(
         Box::new(InMemory::new()),
