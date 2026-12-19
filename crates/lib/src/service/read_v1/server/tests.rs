@@ -15,7 +15,16 @@ use super::{
     reads_server::Reads,
     *,
 };
-use crate::{Database, NewAccount, backend::database::InMemory, crdt::Doc};
+use crate::{
+    Database, NewAccount, Snapshot,
+    auth::{
+        AuthKey, DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey,
+        TreeReference, crypto::generate_keypair,
+    },
+    backend::database::InMemory,
+    constants::SETTINGS,
+    crdt::Doc,
+};
 
 // Closing the sender supplies request EOF independently of response polling.
 type InputFrame = Result<Frame<Bytes>, Status>;
@@ -261,4 +270,121 @@ async fn dropping_response_cancels_pending_capture() {
     drop(call.response);
     assert_eq!(Arc::strong_count(&engine), idle);
     assert_eq!(call.reads.available_permits(), ACTIVE_READS);
+}
+
+async fn adopt(target: &Database, child: &Database, cut: Snapshot) -> crate::Result<()> {
+    let pointer = DelegatedTreeRef {
+        permission_bounds: PermissionBounds {
+            min: None,
+            max: Permission::Read,
+        },
+        tree: TreeReference {
+            root: child.root_id().clone(),
+            tips: cut.into_tips(),
+        },
+    };
+    target
+        .with_transaction(|tx| async move { tx.get_settings()?.add_delegated_tree(pointer).await })
+        .await
+}
+
+#[tokio::test]
+async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result<()> {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let (owner, _) = generate_keypair();
+    let target = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let child = Database::create(&instance, owner, Doc::new()).await?;
+    let (_, member) = generate_keypair();
+    let grant_key = member.clone();
+    child
+        .with_transaction(|tx| async move {
+            tx.get_settings()?
+                .set_auth_key(&grant_key, AuthKey::active(None, Permission::Read))
+                .await
+        })
+        .await?;
+    let grant = child.snapshot().await?;
+    adopt(&target, &child, grant.clone()).await?;
+    let cut = target.snapshot().await?;
+    let signer = SigKey::Delegation {
+        path: vec![DelegationStep {
+            tree: child.root_id().clone(),
+            tips: grant.tips().to_vec(),
+        }],
+        hint: KeyHint::from_pubkey(&member),
+    };
+    let backend = instance.require_local_engine()?;
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+
+    for (current_grant, resume, expected) in [
+        (true, false, Outcome::Limit),
+        (false, true, Outcome::Limit),
+        (false, false, Outcome::Denied),
+    ] {
+        let plan = Plan {
+            database: target.root_id().clone(),
+            key: member.clone(),
+            identity: signer.clone(),
+            operation: Operation::State {
+                at: cut.clone(),
+                store: SETTINGS.into(),
+            },
+        };
+        let response_instance = instance.clone();
+        let (mut entered, mut release) = memory.pause_bounded_read(grant.tips()[0].clone());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (budget, timer) = watch::channel(Budget {
+            deadline,
+            proof: false,
+        });
+        let response = async_stream::try_stream! {
+            // Like a real response, keep the budget sender alive through cancellation.
+            let _budget = budget;
+            let mut frames = std::pin::pin!(produce(&response_instance, None, [0; 16], plan, deadline));
+            while let Some(frame) = frames.next().await {
+                yield match frame { Ok(frame) => frame, Err(error) => failure(error)? };
+            }
+        };
+        let mut guarded = guard_delivery(Box::pin(response), timer);
+        assert!(futures_util::poll!(guarded.next()).is_pending());
+        entered
+            .try_recv()
+            .expect("did not reach delegated authority load");
+        if resume {
+            release.send(()).unwrap();
+            assert!(matches!(
+                guarded.next().await.unwrap().unwrap().frame,
+                Some(read_frame::Frame::Start(_))
+            ));
+            // Historical authorization succeeded, so a stalled delivery is Limit.
+            tokio::time::sleep_until(deadline).await;
+        } else {
+            // Do not poll the response while the engine is suspended: only the
+            // watchdog can cancel the load and classify this expiry.
+            tokio::time::timeout(Duration::from_secs(5), release.closed())
+                .await
+                .expect("watchdog did not drop the suspended engine future");
+        }
+        let end = guarded.next().await.unwrap().unwrap();
+        assert!(
+            matches!(end.frame, Some(read_frame::Frame::End(End { outcome, context: None })) if outcome == i32::from(expected)),
+            "expected {expected:?}, got {end:?}"
+        );
+        assert!(guarded.next().await.is_none());
+
+        if current_grant {
+            // Remove the pointer itself so current authorization never walks
+            // the child's grant entry before the historical check reaches it.
+            let pointer = format!("auth.delegations.{}", child.root_id());
+            target
+                .with_transaction(|tx| async move {
+                    assert!(tx.get_settings()?.as_doc_store().delete(pointer).await?);
+                    Ok(())
+                })
+                .await?;
+        }
+    }
+    Ok(())
 }

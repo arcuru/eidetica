@@ -137,6 +137,8 @@ pub struct InMemory {
     entry_loads: AtomicUsize,
     #[cfg(test)]
     read_trace: Mutex<Option<Vec<ReadEvent>>>,
+    #[cfg(all(test, unix, feature = "service-read-v1"))]
+    bounded_read_pause: Mutex<Option<BoundedReadPause>>,
     /// Bounds for the derived Store-state materialization cache (one policy
     /// surface; see [`DerivedCachePolicy`]).
     derived_cache_policy: RwLock<DerivedCachePolicy>,
@@ -144,6 +146,40 @@ pub struct InMemory {
     /// while holding it (publish/eviction take it under the `inner` write
     /// lock; record reads may take it under the `inner` read lock).
     cache_recency: Mutex<RecencyState>,
+}
+
+#[cfg(all(test, unix, feature = "service-read-v1"))]
+#[derive(Debug)]
+struct BoundedReadPause {
+    id: ID,
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(all(test, unix, feature = "service-read-v1"))]
+impl InMemory {
+    pub(crate) fn pause_bounded_read(
+        &self,
+        id: ID,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        assert!(
+            self.bounded_read_pause
+                .lock()
+                .unwrap()
+                .replace(BoundedReadPause {
+                    id,
+                    entered,
+                    resume,
+                })
+                .is_none()
+        );
+        (wait, release)
+    }
 }
 
 #[cfg(test)]
@@ -320,6 +356,8 @@ impl InMemory {
             entry_loads: Default::default(),
             #[cfg(test)]
             read_trace: Mutex::new(None),
+            #[cfg(all(test, unix, feature = "service-read-v1"))]
+            bounded_read_pause: Mutex::new(None),
             derived_cache_policy: RwLock::new(policy),
             cache_recency: Mutex::new(RecencyState::default()),
         }
@@ -924,6 +962,18 @@ impl BackendImpl for InMemory {
     }
 
     async fn get_bounded(&self, id: &ID, max_bytes: usize) -> Result<(Entry, usize)> {
+        #[cfg(all(test, unix, feature = "service-read-v1"))]
+        {
+            let pause = self
+                .bounded_read_pause
+                .lock()
+                .unwrap()
+                .take_if(|pause| &pause.id == id);
+            if let Some(pause) = pause {
+                pause.entered.send(()).unwrap();
+                pause.resume.await.unwrap();
+            }
+        }
         #[cfg(feature = "testing")]
         self.entry_loads.fetch_add(1, Ordering::Relaxed);
         let inner = self.inner.read().unwrap();
