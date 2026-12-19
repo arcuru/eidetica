@@ -1410,6 +1410,45 @@ async fn managed_key_import_reports_failed_postcommit_reread() -> Result<()> {
 }
 
 #[tokio::test]
+#[cfg(feature = "sqlite")]
+async fn managed_key_import_reports_uncommitted_description_as_incomplete() -> Result<()> {
+    use crate::account::{AccountError, local_db};
+
+    let backend = Arc::new(crate::backend::database::Sqlite::in_memory().await?);
+    backend.activate_managed_local_account_state().await?;
+    let (instance, _, fault) = destination(backend.clone()).await?;
+    let mut user = instance.login_account("client", "").await?;
+    let root = local_db::local_bound_root(&instance, user.account().id())
+        .await?
+        .unwrap();
+    let before = backend.verified_snapshot(&root).await?;
+    let (private, key) = generate_keypair();
+    *fault.lock().unwrap() = Some((Fault::PutTree, root.clone()));
+    let error = user
+        .import_private_key(private, Some("not committed"))
+        .await
+        .unwrap_err();
+    *fault.lock().unwrap() = None;
+    assert!(
+        matches!(error, Error::Account(ref error)
+        if matches!(error.as_ref(), AccountError::KeyMetadataIncomplete { key_id, .. }
+            if key_id == &key.to_string())),
+        "{error}"
+    );
+    assert_eq!(backend.verified_snapshot(&root).await?, before);
+    let working = Database::open(&instance, &root).await?;
+    assert!(
+        !local_db::WorkingSet::read_at(&working, &before)
+            .await?
+            .keys
+            .contains_key(&key.to_string())
+    );
+    let recovered = instance.login_account("client", "").await?;
+    assert!(recovered.list_keys()?.contains(&key));
+    Ok(())
+}
+
+#[tokio::test]
 async fn join_user_commit_failure_does_not_publish_speculative_cache() -> Result<()> {
     use crate::account::SyncSettings;
     for op in [Fault::LocalState, Fault::AckLocalState] {
