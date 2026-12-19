@@ -74,7 +74,7 @@ Synchronous lookups use the session's public compatibility view.
 Existing database watches refresh it when the working state or its Account authority changes; an observed read denial retires it.
 `AccountSession::databases()` and `tracked_database()` read tracking and install mappings from the same verified cut before returning.
 On Unix, passive delivery may lag a writer's reply; managed opens read the selected mappings directly without waiting for callbacks or refreshing the whole compatibility view.
-Embedded writes to either observed tree refresh the affected internal views after releasing the tree lock; arbitrary application callbacks are not awaited.
+Embedded writes schedule refreshes before the writer can suspend during publication. The refresh runs after the tree lock is released, even if the writer is cancelled. A working-set write leaves the previous authorized mappings visible until the new sample arrives; an Account authority write clears them immediately. A failed sample clears the view, with delayed retries for transient failures. Writers wait for the first refresh outcome, not for retries or application callbacks.
 
 An edit captures its verified working-set parents before obtaining a fresh Account signer proof, so the proof is not older than a floor inherited from those parents.
 The owning engine compares those parents to the current verified and non-failed cuts and verifies the signed edit before inserting it.
@@ -191,7 +191,9 @@ No old plaintext credential record or historical key is imported or converted.
 `_sync` retains the daemon's installation-local bootstrap request lifecycle and derived combined settings; it is not the shared Account inventory.
 At startup, sync reads per-login activation from native records on native storage or Account-scoped activation from the managed working database when the device has Read. Supported preference writes request recomputation.
 The stored preference change token hashes only sorted activation data, not private keys or encrypted key bytes.
-Failure to recompute can follow successful local persistence and remains an error; retry explicitly.
+Failure to recompute can follow successful local persistence and remains an error for the affected writer; retry explicitly.
+An unreadable managed Account does not prevent startup or confirmed edits by other Accounts. If even its policy keys are unknown, dependency inheritance stays blocked until reconciliation succeeds. A missing derived policy alone never permits inheritance: sync checks current verified working keys for direct policies, including writes still awaiting projection.
+The periodic timer takes the shortest confirmed interval, including intervals on disabled rows. Each refresh rechecks device Read for managed contributions and falls back to 300 seconds when none remain.
 
 Embedded convenience path:
 
