@@ -614,7 +614,7 @@ impl<'a> DerivedFloors<'a> {
         )
     }
 
-    /// Called only after the entry passed signature and permission checks.
+    /// Called only after the entry passed its historical authorization checks.
     pub(crate) async fn finish(&mut self, entry: &Entry) -> Result<()> {
         Self::apply_claims(entry, &mut self.state);
         if self.evidence.is_none() {
@@ -635,7 +635,9 @@ async fn proof_status(
         Ok(match evidence.shared(backend, tree, id).await? {
             Some(Decision::Accepted) => VerificationStatus::Verified,
             Some(Decision::Invalid(_)) => VerificationStatus::Failed,
-            _ if evidence.allows_legacy() => backend.get_verification_status(id).await?,
+            // An independently Verified legacy entry may fill an unexamined
+            // part of a live cut, never overrule an outstanding proof need.
+            None if evidence.allows_legacy() => backend.get_verification_status(id).await?,
             _ => VerificationStatus::Unverified,
         })
     } else {

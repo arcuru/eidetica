@@ -87,23 +87,23 @@ impl AuthValidator {
             || !auth_settings.get_all_delegated_trees()?.is_empty()
             || auth_settings.has_global_permission();
 
-        // Handle unsigned entries
-        if entry.auth().is_unsigned() {
-            if has_auth {
-                // Auth is configured but entry is unsigned - invalid
-                debug!("Unsigned entry in authenticated database");
-                return Ok(false);
-            }
-            // No auth configured, unsigned is valid
-            debug!("Unsigned entry allowed (no auth configured)");
-            return Ok(true);
-        }
-
-        // Entry is signed but no auth configured - invalid
-        if !has_auth {
-            debug!("Signed entry but no auth configured");
+        // The pre-state selects signature mode. A first unsigned Settings
+        // write still has to prove the pointers in its resulting state.
+        let unsigned = entry.auth().is_unsigned();
+        if unsigned == has_auth {
             return Ok(false);
         }
+        let operation = if entry.in_subtree(SETTINGS) {
+            // Settings replay must follow the causal pre-write state.
+            if entry.subtree_height(SETTINGS)? != entry.height() {
+                return Ok(false);
+            }
+            Operation::WriteSettings
+        } else if unsigned {
+            return Ok(true);
+        } else {
+            Operation::WriteData
+        };
 
         let mut floors =
             if let Some(engine) = instance.and_then(|inst| inst.backend().local_engine()) {
@@ -121,6 +121,15 @@ impl AuthValidator {
             } else {
                 None
             };
+
+        if unsigned {
+            // Without a local engine we cannot establish the post-write floors.
+            let Some(floors) = floors.as_mut() else {
+                return Ok(false);
+            };
+            floors.finish(entry).await?;
+            return Ok(true);
+        }
 
         // Resolve matching keys against the signature's pinned snapshots,
         // not live delegated heads. Each step must cover its parent-joined
@@ -151,23 +160,6 @@ impl AuthValidator {
             }
             Err(e) => return Err(e),
         };
-
-        // Determine operation type from entry content
-        let operation = if entry.subtrees().contains(&SETTINGS.to_string()) {
-            Operation::WriteSettings
-        } else {
-            Operation::WriteData
-        };
-
-        // Settings replay orders by `_settings` height. System subtrees inherit
-        // the entry height, which keeps a settings delta after its causal
-        // pre-write state; an explicit override could replay it elsewhere.
-        if matches!(operation, Operation::WriteSettings)
-            && entry.subtree_height(SETTINGS)? != entry.height()
-        {
-            debug!("Settings subtree height differs from entry height");
-            return Ok(false);
-        }
 
         // Auth changes additionally require the signer to outrank every grant
         // they touch, judged against this entry's pre-write auth state.

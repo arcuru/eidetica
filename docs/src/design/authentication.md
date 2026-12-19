@@ -113,6 +113,8 @@ At the native validation boundary, missing or empty Auth in an unauthenticated h
 An unsigned Entry has no signature and no signing-key hint. A hint without a signature, or a signature without a hint, is malformed.
 The validator checks the Entry's authentication shape and whether Auth is configured before accepting it without a signature check.
 The [DAG and settings-frontier checks](verification.md#store-parent-frontiers) still apply; this is not a no-validation mode.
+A first non-genesis Settings write with empty pre-write Auth uses unsigned mode, but must prove its resulting delegation pointers just like a signed write.
+The validator needs a local engine for unsigned Settings writes. Missing source history leaves verification pending; a proven foreign pointer fails the Entry.
 There is no public unsigned `Database::create` or `Transaction::commit` workflow.
 
 ### Signed Mode (Mandatory Authentication)

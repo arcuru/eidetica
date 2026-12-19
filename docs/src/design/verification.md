@@ -549,9 +549,21 @@ older prefix cannot discharge a later requirement. If a required revocation
 is now provably invalid and can never be covered, live access can remain
 unavailable indefinitely for that Tree and dependent authorization paths.
 
-Live permission checks recheck the accepted frontiers after delegation. Indexed
-Store-tip observations require raw and Verified main tips to agree (so the
-Verified closure already covers the shared tips) and no outstanding rebuild
-requirements on the target or any delegated source. They return no observation
-rather than traversing history to repair an incomplete boundary. Custom engines
-without scoped support retain legacy live checks only.
+A scoped historical check never borrows legacy labels. Live permission checks
+combine the accepted frontiers and use the strict Settings fold when shared
+history is present. Shared acceptance counts even if a Store defect excluded
+the Entry from the legacy prefix. A legacy Verified label can cover an Entry
+with no scoped decision, but cannot override a pending or invalid shared proof.
+This includes a checked genesis with no accepted shared tip. Conflicts deny
+access rather than dropping a branch and reusing an older grant. Live checks
+recheck both frontiers and any legacy-only proof after delegation, since a
+pending decision need not change either frontier.
+
+Indexed Store-tip observations require matching raw and Verified main tips
+and no outstanding rebuild requirements on the target or any delegated source.
+Once a Tree's genesis has a scoped decision, a successful observation also
+requires its shared tips to match that cut. A newer legacy write can therefore
+require another scoped pass before observation. The indexed path returns no
+observation rather than walking ancestry to rule out a conflict. Trees without
+a scoped genesis decision or rebuild requirements and custom engines without
+scoped support retain legacy live checks.

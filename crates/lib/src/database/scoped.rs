@@ -291,10 +291,40 @@ pub(crate) struct LiveRevision {
     legacy: Snapshot,
     shared: Snapshot,
     generation: i64,
+    uses_legacy_proof: bool,
 }
 
 impl LiveRevision {
+    fn evidence(&self) -> ScopedEvidence<'static> {
+        ScopedEvidence {
+            generation: self.generation,
+            staged: None,
+            sources: None,
+        }
+    }
+
     pub(crate) async fn check(&self, engine: &dyn BackendImpl) -> Result<()> {
+        // An empty shared frontier can also mean genesis was checked but
+        // rejected or is awaiting proof. It is not then a legacy-only Tree.
+        if self.shared.is_empty()
+            && engine
+                .scoped_decision(&self.tree, self.generation)
+                .await?
+                .is_some()
+        {
+            return Err(ScopedError::UnavailableView.into());
+        }
+        // Pending or rejected decisions in the legacy-only suffix need not
+        // advance either frontier. Recheck that proof after the last hop.
+        if self.uses_legacy_proof {
+            crate::auth::validation::floors::DerivedFloors::proof_on_with(
+                engine,
+                &self.tree,
+                &self.legacy,
+                Some(self.evidence()),
+            )
+            .await?;
+        }
         if engine.verified_snapshot(&self.tree).await? != self.legacy
             || engine
                 .scoped_shared_snapshot(&self.tree, self.generation)
@@ -370,7 +400,8 @@ pub(crate) async fn live_boundary(
         return Err(ScopedError::UnavailableView.into());
     }
     let shared = engine.scoped_shared_snapshot(database, generation).await?;
-    let revision = LiveRevision {
+    let mut revision = LiveRevision {
+        uses_legacy_proof: false,
         tree: database.clone(),
         legacy: legacy.clone(),
         shared,
@@ -414,15 +445,9 @@ pub(crate) async fn live_boundary(
         remaining.push(id.clone());
         tips = remaining;
     }
-    Ok((
-        Snapshot::from(tips),
-        Some(ScopedEvidence {
-            generation,
-            staged: None,
-            sources: None,
-        }),
-        Some(revision),
-    ))
+    let cut = Snapshot::from(tips);
+    revision.uses_legacy_proof = cut != revision.shared;
+    Ok((cut, Some(revision.evidence()), Some(revision)))
 }
 
 fn system(store: &str) -> bool {
