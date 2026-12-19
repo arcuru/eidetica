@@ -1432,6 +1432,11 @@ impl Instance {
             sync
         };
 
+        #[cfg(test)]
+        if let Ok((entered, resume)) = SYNC_SCANNED.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
         let sync_arc = Arc::new(sync);
 
         // Initialize the sync engine (no transports registered yet)
@@ -2039,6 +2044,11 @@ impl WeakInstance {
 }
 
 #[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SYNC_SCANNED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+#[cfg(test)]
 pub(crate) mod mapping_publication_tests {
     use super::*;
     use crate::{
@@ -2126,7 +2136,9 @@ pub(crate) mod mapping_publication_tests {
             Box::pin(instance.login_account("owner", "")).await?,
             Box::pin(instance.login_account("owner", "")).await?,
         ];
-        let working = local_db::local_bound_root(&instance, owner.account().id()).await?.unwrap();
+        let working = local_db::local_bound_root(&instance, owner.account().id())
+            .await?
+            .unwrap();
         let engine = instance.require_local_engine()?;
         let before = engine.verified_snapshot(&working).await?;
         let entered = Arc::new(Notify::new());
@@ -2150,9 +2162,20 @@ pub(crate) mod mapping_publication_tests {
         let (secret, member) = generate_keypair();
         let account = owner.account().database().clone();
         let grant = account.new_transaction().await?;
-        grant.get_settings()?.set_auth_key(&member, AuthKey::active(None, Permission::Write(5))).await?;
+        grant
+            .get_settings()?
+            .set_auth_key(&member, AuthKey::active(None, Permission::Write(5)))
+            .await?;
         grant.commit().await?;
-        owner.admin().await?.register_account_login(account.root_id(), secret, NewAccount::passwordless("member")).await?;
+        owner
+            .admin()
+            .await?
+            .register_account_login(
+                account.root_id(),
+                secret,
+                NewAccount::passwordless("member"),
+            )
+            .await?;
         let mut editor = Box::pin(instance.login_account("member", "")).await?;
         let observer = Box::pin(instance.login_account("member", "")).await?;
         let previous = SigKey::from_pubkey(&member);
@@ -2160,26 +2183,43 @@ pub(crate) mod mapping_publication_tests {
         let revoke = account.new_transaction().await?;
         revoke.get_settings()?.revoke_auth_key(&member).await?;
         let id = revoke.commit().await?;
-        instance.demote_to_unverified(account.root_id(), &id).await?;
+        instance
+            .demote_to_unverified(account.root_id(), &id)
+            .await?;
         // Model a received, still Unverified revocation. Baseline both views
         // without the access hook immediately promoting the tip again.
         let readers = [editor, observer];
         for reader in &readers {
             crate::database::without_auto_verify(reader.tracked_database(&target)).await?;
-            assert_eq!(reader.key_mapping(&member, &target)?, Some(previous.clone()));
+            assert_eq!(
+                reader.key_mapping(&member, &target)?,
+                Some(previous.clone())
+            );
         }
         let entered = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
-        let mut pass = Box::pin(DURABLE_PAUSE.scope((entered.clone(), resume.clone()), account.verify()));
+        let mut pass =
+            Box::pin(DURABLE_PAUSE.scope((entered.clone(), resume.clone()), account.verify()));
         at_pause(&entered, pass.as_mut()).await;
-        assert_eq!(instance.require_local_engine()?.get_verification_status(&id).await?, VerificationStatus::Verified);
+        assert_eq!(
+            instance
+                .require_local_engine()?
+                .get_verification_status(&id)
+                .await?,
+            VerificationStatus::Verified
+        );
         drop(pass);
         resume.notify_one();
         tokio::time::timeout(DEADLINE, async {
-            while readers.iter().any(|reader| reader.key_mapping(&member, &target).is_ok()) {
+            while readers
+                .iter()
+                .any(|reader| reader.key_mapping(&member, &target).is_ok())
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        }).await.expect("cancelled verification left revoked mappings live");
+        })
+        .await
+        .expect("cancelled verification left revoked mappings live");
         Ok(())
     }
 
@@ -2196,14 +2236,22 @@ pub(crate) mod mapping_publication_tests {
             loop {
                 entered.notified().await;
                 readers[1].tracked_database(&target).await.unwrap();
-                assert_eq!(readers[1].key_mapping(&key, &target).unwrap(), Some(expected.clone()));
+                assert_eq!(
+                    readers[1].key_mapping(&key, &target).unwrap(),
+                    Some(expected.clone())
+                );
                 reads.set(reads.get() + 1);
-                view.sample_steps.lock().unwrap().push_back(MappingSampleStep::Pause(entered.clone(), resume.clone()));
+                view.sample_steps
+                    .lock()
+                    .unwrap()
+                    .push_back(MappingSampleStep::Pause(entered.clone(), resume.clone()));
                 resume.notify_one();
             }
-
         };
-        view.sample_steps.lock().unwrap().push_back(MappingSampleStep::Pause(entered.clone(), resume.clone()));
+        view.sample_steps
+            .lock()
+            .unwrap()
+            .push_back(MappingSampleStep::Pause(entered.clone(), resume.clone()));
         tokio::select! {
             _ = churn => unreachable!(),
             result = owner.map_key(&key, &target, expected.clone()) => result?,
