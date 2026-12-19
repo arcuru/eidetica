@@ -54,6 +54,128 @@ async fn respond(peer: &mut UnixStream, response: ServiceResponse) {
         .unwrap();
 }
 
+async fn assert_cleanup_progress(conn: &RemoteConnection, peer: &mut UnixStream, key: &LeaseKey) {
+    let grant = Uuid::new_v4();
+    let (result, ()) = tokio::join!(conn.lease_release(key, grant), async {
+        assert!(
+            matches!(next_request(peer).await, ServiceRequest::AuthenticatedDb(req) if req.identity == SigKey::default() && matches!(req.op, DatabaseOp::ReleaseLease { grant_id, .. } if grant_id == grant))
+        );
+        respond(peer, ServiceResponse::Ok).await;
+    });
+    result.unwrap();
+    let dropped = Uuid::new_v4();
+    conn.lease_cleanup(key.clone(), None, Some(dropped));
+    assert!(
+        matches!(next_op(peer).await, DatabaseOp::ReleaseLease { grant_id, .. } if grant_id == dropped)
+    );
+    respond(peer, ServiceResponse::Ok).await;
+    let id = Uuid::new_v4();
+    conn.inner.lease_watches.lock().unwrap().insert(
+        id,
+        RemoteLeaseWatch {
+            registered: true,
+            key: key.clone(),
+            tx: watch::channel(None).0,
+        },
+    );
+    conn.lease_cleanup(key.clone(), Some(id), None);
+    assert!(
+        matches!(next_request(peer).await, ServiceRequest::AuthenticatedDb(req) if req.identity == SigKey::default() && matches!(req.op, DatabaseOp::UnwatchLease { watch_id, .. } if watch_id == id))
+    );
+    respond(peer, ServiceResponse::Ok).await;
+}
+
+#[tokio::test]
+async fn lease_cleanup_during_suspended_key_registration() {
+    let (conn, mut peer) = connect_peer().await;
+    let (signer, pubkey) = crate::auth::crypto::generate_keypair();
+    let keyed = conn.clone().with_signer(signer);
+    conn.inner
+        .registered_keys
+        .lock()
+        .await
+        .insert(pubkey.clone());
+    let (other, _) = crate::auth::crypto::generate_keypair();
+    let before_login = conn.inner.deferred.lock().unwrap().proofs;
+    let (result, ()) = tokio::join!(conn.authenticate_signer(&other), async {
+        assert!(matches!(
+            next_request(&mut peer).await,
+            ServiceRequest::SignerChallenge { .. }
+        ));
+        respond(
+            &mut peer,
+            ServiceResponse::SignerChallenge { challenge: vec![1] },
+        )
+        .await;
+        assert!(matches!(
+            next_request(&mut peer).await,
+            ServiceRequest::TrustedLoginProve { .. }
+        ));
+        respond(&mut peer, ServiceResponse::TrustedLoginOk).await;
+    });
+    result.unwrap();
+    let key = LeaseKey {
+        root: ID::default(),
+        name: "runtime".into(),
+    };
+    // A rejected cleanup task resumes only after the reader drained retries.
+    let late = Uuid::new_v4();
+    conn.defer_cleanup(
+        before_login,
+        key.root.clone(),
+        DatabaseOp::ReleaseLease {
+            name: key.name.clone(),
+            grant_id: late,
+        },
+    );
+    assert!(
+        matches!(next_op(&mut peer).await, DatabaseOp::ReleaseLease { grant_id, .. } if grant_id == late)
+    );
+    respond(&mut peer, ServiceResponse::Ok).await;
+    let mut status = Box::pin(keyed.lease_status(&key, Some(SigKey::from_pubkey(&pubkey))));
+    for registering in [false, true] {
+        let request = tokio::select! {
+            result = &mut status => panic!("premature status: {result:?}"),
+            request = next_request(&mut peer) => request,
+        };
+        let response = if registering {
+            assert!(matches!(request, ServiceRequest::SessionKeyRegister { .. }));
+            ServiceResponse::Ok
+        } else {
+            assert!(matches!(
+                request,
+                ServiceRequest::SessionKeyChallenge { .. }
+            ));
+            ServiceResponse::SessionKeyChallenge { challenge: vec![2] }
+        };
+        respond(&mut peer, response).await;
+        // On the current-thread runtime the reader delivers the reply in the
+        // poll that removes the slot. Keep the keyed caller suspended.
+        tokio::time::timeout(TIMEOUT, async {
+            while !conn.inner.pending_lock().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_cleanup_progress(&conn, &mut peer, &key).await;
+    }
+    let (result, ()) = tokio::join!(status, async {
+        assert!(
+            matches!(next_request(&mut peer).await, ServiceRequest::AuthenticatedDb(req) if req.identity == SigKey::from_pubkey(&pubkey))
+        );
+        respond(
+            &mut peer,
+            ServiceResponse::LeaseStatus(LeaseStatus {
+                holder: None,
+                generation: 0,
+            }),
+        )
+        .await;
+    });
+    result.unwrap();
+}
+
 #[tokio::test]
 async fn expired_watch_waits_for_in_flight_read_without_retiring_connection() {
     let (conn, mut peer) = connect_peer().await;
@@ -176,15 +298,15 @@ async fn assert_lease_cleanup_waits_for_fifo(
         BUDGET,
     );
 
-    // Start observing only once cleanup has taken the auth lock. Neither FIFO
-    // head owns it, so the lock is a start barrier, not what delays cleanup.
+    // The earlier frame has been written. Cleanup now reserves the writer
+    // while draining that outstanding reply.
     tokio::time::timeout(TIMEOUT, async {
-        while conn.inner.authentication.try_lock().is_ok() {
+        while conn.inner.writer.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("lease cleanup did not acquire the auth lock");
+    .expect("lease cleanup did not reserve the writer");
     // Read only one byte: either data or EOF is a failure while the head is held.
     assert!(
         tokio::time::timeout(BUDGET * 4, peer.read(&mut [0]))
@@ -200,7 +322,7 @@ async fn assert_lease_cleanup_waits_for_fifo(
     ));
     respond(peer, ServiceResponse::Ok).await;
 
-    // This authenticated read can proceed only after cleanup handles its reply.
+    // The next authenticated read must still succeed.
     let (result, ()) = tokio::time::timeout(TIMEOUT, async {
         tokio::join!(read(conn), async {
             assert!(matches!(
@@ -284,15 +406,15 @@ async fn retirement_releases_sweep_awaiting_admission() {
         op = next_op(&mut peer) => assert!(matches!(op, DatabaseOp::GetStoreEntries { .. })),
     }
     let sweep = tokio::spawn(sweep_expired(conn.inner.clone(), BUDGET));
-    // The read has released admission. Wait until the sweep owns it and
-    // is draining the read's FIFO slot, then retire without polling the read.
+    // Wait until the sweep reserves the writer to drain the read's FIFO
+    // slot, then retire without polling the read.
     tokio::time::timeout(TIMEOUT, async {
-        while conn.inner.authentication.try_lock().is_ok() {
+        while conn.inner.writer.try_lock().is_ok() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("sweep did not acquire admission");
+    .expect("sweep did not reserve the writer");
     conn.retire();
     let alive = tokio::time::timeout(TIMEOUT, sweep)
         .await
