@@ -410,7 +410,7 @@ The current supported matrix is:
 | Mainline SQL `4`                                          | Build the non-Failed frontier and rebuild raw tips; preserve local accounts, cache accounting and trust state.            |
 | SQL `5`                                                   | Rebuild raw main and Store tips, then backfill verified index ancestry.                                                   |
 | SQL `6`                                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
-| SQL `7`                                                   | Add empty scoped decision storage without rebuilding frontiers or verified index ancestry.                               |
+| SQL `7`                                                   | Add empty scoped decision storage without rebuilding frontiers or verified index ancestry.                                |
 | SQL `8`                                                   | Use persisted frontiers with no history repair or backfill.                                                               |
 | SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
 | SQL above `8`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
@@ -534,18 +534,23 @@ infer order or freshness.
 Legacy `verify`, default snapshots, `ReadScope::Verified`, and sync inventory
 continue to describe the whole-Entry Verified prefix. They are not promotion
 channels for scoped facts. Live authority can see locally accepted shared
-Settings, including a mixed revocation absent from the legacy data prefix, at
-each delegation hop. A historical verdict remains distinct from live access.
-The connected service does not expose scoped read or verification operations;
-these methods return `Unsupported` rather than serving a different boundary.
+Settings at each delegation hop. A mixed revocation excluded from the legacy
+data prefix takes effect for live access once scoped verification accepts its
+shared Settings change. It does not override a grant at an explicit historical
+cut. A custom engine without scoped support uses legacy-only live permission
+checks; explicit scoped calls on that engine return `Unsupported`, not a legacy
+verdict. The connected service likewise does not expose scoped read or
+verification operations.
 No wire proof, evidence-only Entry, or sparse transport is added.
 
 The scoped decisions and accepted shared tips persist locally (SQL schema v8,
 InMemory file v5). Migration leaves that plane empty; the legacy labels are
-preserved as legacy, not converted into scoped proof. Rebuild scoped decisions
-at the desired cut, checking any required source authority before retry. A trust
-reset clears scoped proof state and invalidates earlier scoped handles as well as
-legacy trust; immutable Entry bytes and authoritative Store state are retained.
+preserved as legacy, not converted into scoped proof. A current SQL database
+missing its trust-generation row is refused on open rather than reseeded.
+Rebuild scoped decisions at the desired cut, checking any required source
+authority before retry. A trust reset clears scoped proof state and invalidates
+earlier scoped handles as well as legacy trust; immutable Entry bytes and
+authoritative Store state are retained.
 Previously checked shared tips become rebuild requirements, not proof: a live
 check cannot fall back to an older grant while that newer evidence is unsettled.
 A demotion or repair invalidates the affected Tree and Trees that transitively
@@ -575,5 +580,4 @@ Once a Tree's genesis has a scoped decision, a successful observation also
 requires its shared tips to match that cut. A newer legacy write can therefore
 require another scoped pass before observation. The indexed path returns no
 observation rather than walking ancestry to rule out a conflict. Trees without
-a scoped genesis decision or rebuild requirements and custom engines without
-scoped support retain legacy live checks.
+a scoped genesis decision or rebuild requirements retain legacy live checks.

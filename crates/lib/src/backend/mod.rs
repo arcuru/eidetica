@@ -402,6 +402,11 @@ use crate::database::scoped::ScopedEntry;
 /// boundary enforces same-tree Verified parents and atomically maintains the
 /// Verified frontier; the local Database/Transaction validator owns the remaining
 /// signature, causal-settings and delegation checks.
+///
+/// Scoped verification is a separate, optional capability. With the default
+/// unsupported scoped methods, explicit scoped operations return `Unsupported`;
+/// live permission checks use only the legacy Verified frontier, not a scoped
+/// verdict.
 #[async_trait]
 pub trait BackendImpl: Send + Sync + Any {
     /// Current trust generation for the separate scoped decision plane.

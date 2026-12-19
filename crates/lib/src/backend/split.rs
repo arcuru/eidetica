@@ -367,9 +367,6 @@ impl BackendImpl for SplitBackend {
         self.cache.clear_derived_store_state().await
     }
 
-    /// Cache first: interruption can lose cached values, never keep them
-    /// across a successful reset. The primary reset then resets trust labels
-    /// and frontiers together and discards its own disposable state.
     async fn scoped_generation(&self) -> Result<i64> {
         self.primary.scoped_generation().await
     }
@@ -402,6 +399,9 @@ impl BackendImpl for SplitBackend {
         self.primary.put_scoped(generation, entry, decision).await
     }
 
+    /// Cache first: interruption can lose cached values, never keep them
+    /// across a successful reset. The primary reset then resets trust labels
+    /// and frontiers together and discards its own disposable state.
     async fn reset_local_verification(&self) -> Result<()> {
         self.cache.reset_derived_store_state().await?;
         self.primary.reset_local_verification().await
