@@ -501,7 +501,7 @@ Remote status/watch require Read permission; acquisition requires Write.
 Release requires the active grant on the same connection, including after database
 permission revocation.
 Dropping a remote guard sends a best-effort release; `release().await` waits for acknowledgment.
-After a failed login, release can return an error and leave the grant held.
+After a failed login or between a concurrent login challenge and proof, release can return an authentication error and leave the grant held.
 Log in successfully on that connection to retry cleanup, or disconnect it.
 An immediate reacquire on the same connection may still see `AlreadyHeld` (`AlreadyExists` with `wait_acquire()`).
 Await `release()` instead of dropping the guard when reacquiring on the same connection.
