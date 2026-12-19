@@ -1510,11 +1510,10 @@ impl Database {
     /// # Returns
     /// A `Result` containing a vector of the tip `Entry` objects or an error.
     pub async fn get_tip_entries(&self) -> Result<Vec<Entry>> {
-        let instance = self.instance()?;
         let snapshot = self.snapshot().await?;
         let mut entries = Vec::new();
         for id in snapshot.tips() {
-            entries.push(instance.get(id).await?);
+            entries.push(self.get_entry(id).await?);
         }
         Ok(entries)
     }

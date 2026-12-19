@@ -2612,12 +2612,32 @@ async fn test_open_database_with_non_login_per_database_key() {
 
     let mut settings = eidetica::crdt::Doc::new();
     settings.set("name", "per_db_key_database");
-    let root_id = server_user
+    let embedded = server_user
         .create_database(settings, &per_db_key)
         .await
-        .unwrap()
-        .root_id()
-        .clone();
+        .unwrap();
+    let root_id = embedded.root_id().clone();
+
+    // Commit two branches from the same snapshot so entry order is observable.
+    let base = embedded.snapshot().await.unwrap();
+    let mut branch_ids = Vec::new();
+    for value in ["left", "right"] {
+        let txn = embedded.new_transaction_at(&base).await.unwrap();
+        txn.get_store::<DocStore>("data")
+            .await
+            .unwrap()
+            .set("branch", value)
+            .await
+            .unwrap();
+        branch_ids.push(txn.commit().await.unwrap());
+    }
+    let snapshot = embedded.snapshot().await.unwrap();
+    assert_eq!(snapshot, eidetica::Snapshot::new(branch_ids));
+    let mut expected = Vec::new();
+    for id in snapshot.tips() {
+        expected.push(embedded.get_entry(id).await.unwrap());
+    }
+    assert_eq!(embedded.get_tip_entries().await.unwrap(), expected);
 
     // Client: log in over the socket (session identity = the login key) and
     // open the database under the per-database key.
@@ -2646,6 +2666,24 @@ async fn test_open_database_with_non_login_per_database_key() {
     // the per-database identity through the same gate.
     let name = database.get_name().await.unwrap();
     assert_eq!(name, "per_db_key_database");
+    assert_eq!(database.snapshot().await.unwrap(), snapshot);
+    for entry in &expected {
+        let id = entry.id();
+        assert_eq!(database.get_entry(&id).await.unwrap(), *entry);
+        let result = instance.backend().get(&id).await;
+        assert!(
+            matches!(&result, Err(eidetica::Error::Io(e))
+                if e.to_string().contains("[auth::PermissionDenied]")),
+            "login identity must not read the tip: {result:?}"
+        );
+    }
+    assert_eq!(
+        database
+            .get_tip_entries()
+            .await
+            .expect("tip hydration must use the per-database key"),
+        expected
+    );
 }
 
 /// Negative control for the test above: a key the user does not hold cannot be
