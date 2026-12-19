@@ -18,6 +18,9 @@ use eidetica::{
 use crate::helpers::{LocalBackendTestExt, test_local_instance};
 use crate::sync::helpers::start_sync_server;
 
+#[cfg(feature = "sqlite")]
+mod delegated_restart;
+
 fn grant(permission: Permission) -> AuthKey {
     AuthKey::active(None, permission)
 }

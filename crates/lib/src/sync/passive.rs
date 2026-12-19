@@ -43,15 +43,25 @@ pub(super) async fn authorized_snapshot(
     Ok(snapshot)
 }
 
-#[cfg(all(unix, feature = "service"))]
-mod daemon {
+/// One pull under an existing delegation, never a membership request.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PassiveReadRequest {
+    pub database_id: ID,
+    pub agent: ID,
+    pub address: super::Address,
+    pub peer: PublicKey,
+    pub tips: Snapshot,
+    pub auth: super::protocol::SyncRequestAuth,
+}
+
+mod pull {
     use super::*;
     use crate::{
-        service::protocol::PassiveReadRequest,
+        auth::crypto::PrivateKey,
         sync::{
             Address, DatabaseTicket, Sync, SyncError, history,
             operation::SyncOperation,
-            protocol::{SyncRequest, SyncResponse},
+            protocol::{SyncRequest, SyncRequestAuth, SyncResponse},
         },
     };
 
@@ -81,6 +91,35 @@ mod daemon {
     }
 
     impl Sync {
+        pub(crate) async fn pull_passive(
+            &self,
+            ticket: &DatabaseTicket,
+            peer: &PublicKey,
+            agent: &ID,
+            key: &PrivateKey,
+        ) -> Result<Snapshot> {
+            let (address, tips) = self
+                .prepare_passive_read(ticket, peer, agent, &key.public_key())
+                .await?;
+            let auth = SyncRequestAuth::try_sign_passive(
+                key,
+                peer,
+                ticket.database_id(),
+                agent,
+                &tips,
+                self.instance()?.clock().now_millis(),
+            )?;
+            self.passive_read(PassiveReadRequest {
+                database_id: ticket.database_id().clone(),
+                agent: agent.clone(),
+                peer: peer.clone(),
+                address,
+                tips,
+                auth,
+            })
+            .await
+        }
+
         pub(crate) async fn prepare_passive_read(
             &self,
             ticket: &DatabaseTicket,

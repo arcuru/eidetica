@@ -299,16 +299,7 @@ pub struct AuthenticatedDbRequest {
     pub op: DatabaseOp,
 }
 
-/// One pull under an existing delegation, never a membership request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PassiveReadRequest {
-    pub database_id: ID,
-    pub agent: ID,
-    pub address: Address,
-    pub peer: PublicKey,
-    pub tips: Snapshot,
-    pub auth: SyncRequestAuth,
-}
+pub use crate::sync::passive::PassiveReadRequest;
 
 /// Payload of a [`ServiceRequest::TicketBootstrap`] request.
 ///
