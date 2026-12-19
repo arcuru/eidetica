@@ -516,6 +516,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_projection_includes_edits_after_scan() -> Result<()> {
+        use std::{sync::Arc, time::Duration};
+        use tokio::sync::Notify;
+
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let key = owner.get_default_key()?;
+        let target = owner.create_database(Doc::new(), &key).await?;
+        owner
+            .track_database(target.root_id(), &key, SyncSettings::disabled())
+            .await?;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let mut startup = Box::pin(
+            crate::instance::SYNC_SCANNED
+                .scope((entered.clone(), resume.clone()), instance.enable_sync()),
+        );
+        tokio::select! {
+            () = entered.notified() => {},
+            _ = &mut startup => panic!("missed startup scan"),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("scan stalled"),
+        }
+        owner
+            .track_database(target.root_id(), &key, SyncSettings::enabled())
+            .await?;
+        resume.notify_one();
+        startup.await?;
+        let sync = instance.sync().unwrap();
+        let tx = sync.sync_tree.new_transaction().await?;
+        assert!(
+            AccountSyncManager::new(&tx)
+                .get_combined_settings(target.root_id())
+                .await?
+                .unwrap()
+                .sync_enabled,
+            "enable_sync lost a managed change between scan and installation"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn startup_projection_uses_one_observation_per_source() -> Result<()> {
         let backend = InMemory::new();
         backend.activate_managed_local_account_state().await?;
