@@ -844,6 +844,85 @@ async fn v1_history_refusal_does_not_fall_back() -> Result<(), Box<dyn std::erro
 
 #[cfg(feature = "service-read-v1")]
 #[tokio::test]
+async fn v1_history_cli_requires_submission_for_start_and_finish()
+-> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::service::read_v1::ReadServer;
+
+    let daemon = Daemon::start("alice").await;
+    let (_client, mut user) = connect_to(&daemon.socket_url, "alice").await?;
+    let local = setup(&mut user, None, "fixture-host").await?;
+    let db = open_database(&user).await?;
+    let host_id = local.id.to_string();
+    let read_only = daemon._dir.path().join("read.sock");
+    let writable = daemon._dir.path().join("submit.sock");
+    let reader = ReadServer::bind(daemon.instance.clone(), &read_only).await?;
+    let writer = ReadServer::bind(daemon.instance.clone(), &writable)
+        .await?
+        .with_signed_submission();
+    let (stop, shutdown) = watch::channel(());
+    let reader = tokio::spawn(reader.run(shutdown.clone()));
+    let writer = tokio::spawn(writer.run(shutdown));
+    let capture = async |path: &Path, operation: &[&str], stdin: &[u8]| {
+        let mut args = capture_args("alice", &host_id, operation);
+        args.extend([
+            "--v1-socket",
+            path.to_str().unwrap(),
+            "--extended-capture-deadline",
+        ]);
+        run_cli_with_stdin(&daemon, &args, stdin).await
+    };
+    let command = b"echo v1 cli";
+    let unsupported = "signed submission is not supported by this service revision";
+
+    // Both v1 sockets belong to the same daemon and the normal socket remains
+    // available. A legacy fallback here would write to this very database.
+    let before = db.snapshot().await?;
+    assert_write_refused(capture(&read_only, START, command).await, unsupported);
+    assert_eq!(db.snapshot().await?, before);
+
+    let started = capture(&writable, START, command).await;
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let output = String::from_utf8(started.stdout)?;
+    let id = output.strip_suffix('\n').unwrap();
+    assert!(!id.is_empty());
+    let rows = query(&db, Some(local.id), None, 10, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].entry_id, id);
+    assert_eq!(rows[0].command.as_bytes(), command);
+    assert_eq!(rows[0].duration_ms, None);
+    assert_eq!(rows[0].exit_status, None);
+
+    let finish = ["finish", id, "--duration-ms", "17", "--exit-status", "3"];
+    let before = db.snapshot().await?;
+    assert_write_refused(capture(&read_only, &finish, b"").await, unsupported);
+    assert_eq!(db.snapshot().await?, before);
+
+    let finished = capture(&writable, &finish, b"").await;
+    assert!(
+        finished.status.success(),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    assert!(finished.stdout.is_empty());
+    let rows = query(&db, Some(local.id), None, 10, true).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].entry_id, id);
+    assert_eq!(rows[0].duration_ms, Some(17));
+    assert_eq!(rows[0].exit_status, Some(3));
+
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(5), reader).await???;
+    tokio::time::timeout(Duration::from_secs(5), writer).await???;
+    daemon.stop().await;
+    Ok(())
+}
+
+#[cfg(feature = "service-read-v1")]
+#[tokio::test]
 async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     use eidetica::service::read_v1::{ReadClient, ReadServer};
