@@ -161,6 +161,8 @@ pub enum ScopedError {
     InvalidSelection,
     #[error("This scoped view belongs to an older trust generation")]
     StaleView,
+    #[error("The accepted frontier changed during live authorization")]
+    LiveFrontierChanged(i64),
     #[error("The requested scoped view did not settle successfully")]
     UnavailableView,
     #[error("The scoped Entry did not pass complete authoring validation")]
@@ -343,13 +345,14 @@ impl LiveRevision {
                 return Err(ScopedError::UnavailableView.into());
             }
         }
-        if engine.verified_snapshot(&self.tree).await? != self.legacy
-            || engine
-                .scoped_shared_snapshot(&self.tree, self.generation)
-                .await?
-                != self.shared
-        {
-            return Err(ScopedError::StaleView.into());
+        let legacy = engine.verified_snapshot(&self.tree).await?;
+        // Always fence the generation, even when legacy tips changed: a
+        // demotion can move those tips too and must not look like progress.
+        let shared = engine
+            .scoped_shared_snapshot(&self.tree, self.generation)
+            .await?;
+        if legacy != self.legacy || shared != self.shared {
+            return Err(ScopedError::LiveFrontierChanged(self.generation).into());
         }
         Ok(())
     }
@@ -368,6 +371,10 @@ impl std::ops::Deref for LiveSettings {
 }
 
 impl LiveSettings {
+    pub(crate) fn generation(&self) -> Option<i64> {
+        self.revision.as_ref().map(|revision| revision.generation)
+    }
+
     pub(crate) async fn resolve(
         &self,
         key: &crate::auth::crypto::PublicKey,

@@ -15,6 +15,7 @@ use crate::{
         types::{AuthKey, DelegatedTreeRef, Operation, Permission, ResolvedAuth, SigKey},
     },
     crdt::{CRDT, Codec, Doc, doc::Value},
+    database::scoped::ScopedError,
 };
 
 /// Resolve live access for a pubkey + identity against current accepted auth settings.
@@ -167,7 +168,10 @@ pub(crate) async fn resolve_permission(
                         })?,
                     )
                     .await
-                    .map_err(legacy_error)?,
+                    .map_err(|e| match e {
+                        Error::Scoped(ScopedError::LiveFrontierChanged(_)) => e,
+                        _ => legacy_error(e).into(),
+                    })?,
                 Authority::Indexed(indexed) => {
                     resolver
                         .resolve_indexed_delegation_path(path, hint, auth_settings, indexed)
