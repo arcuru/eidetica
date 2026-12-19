@@ -1164,6 +1164,8 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
         .execute("UPDATE schema_version SET version = 7")
         .await
         .unwrap();
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
     // A pre-existing cache is not a source of truth. Include stale rows for a
     // current tree and for a tree migration will never visit.
     db.pool
@@ -1205,7 +1207,7 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
     expected.sort();
     for _ in 0..2 {
         let backend = db.open().await.unwrap();
-        assert_eq!(db.versions().await, [(9,)]);
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
         assert_eq!(db.verified_store_tip_rows().await, expected);
         assert_eq!(db.content().await, before);
         assert_eq!(db.verified_index_rows().await, index_before);
@@ -1215,7 +1217,7 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
         );
         db.close_backend(backend).await;
     }
-    // At v9, ordinary reopen must not scan/rebuild the retained frontier.
+    // At the current version, reopen must not scan/rebuild the retained frontier.
     db.pool
         .execute("DELETE FROM verified_store_tips")
         .await
@@ -1254,6 +1256,8 @@ async fn v7_inconsistent_verified_prefix_rolls_back_v9_migration() {
         .execute("UPDATE schema_version SET version = 7")
         .await
         .unwrap();
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
     // A Verified child with an Unverified root cannot be backfilled and must
     // not be demoted as a side effect of upgrading the schema.
     sqlx::query("UPDATE entries SET verification_status = $1 WHERE is_root = 1")
@@ -1282,7 +1286,7 @@ async fn v7_inconsistent_verified_prefix_rolls_back_v9_migration() {
         .await
         .unwrap();
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(9,)]);
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
     assert_eq!(db.verified_store_tip_rows().await.len(), 2); // _root and data
     db.close_backend(backend).await;
     db.cleanup().await;
@@ -2233,9 +2237,9 @@ async fn non_failed_hot_path_uses_retained_and_direct_edge_indexes() {
     db.cleanup().await;
 }
 
-/// Mainline v7 adds only blob storage to the already-indexed history layout.
+/// The v10 upgrade adds only blob storage to the already-indexed v9 layout.
 #[tokio::test]
-async fn blob_tables_upgrade_mainline_v7_and_persist_on_reopen() {
+async fn blob_tables_upgrade_mainline_v9_and_persist_on_reopen() {
     use crate::{backend::VerificationStatus, constants::INDEX};
 
     let Some(db) = TestDatabase::new().await else {
@@ -2266,16 +2270,19 @@ async fn blob_tables_upgrade_mainline_v7_and_persist_on_reopen() {
     let index_rows = db.verified_index_rows().await;
     assert_eq!(index_rows.len(), 2);
     db.close_backend(backend).await;
-    // v8 DDL is strictly additive over mainline v7. Dropping these tables
-    // also drops the only v8 index, leaving the v7 schema and retained rows.
+    let store_tips = db.verified_store_tip_rows().await;
+    assert!(!store_tips.is_empty());
+    // The v10 DDL is additive. Dropping the blob tables also drops their
+    // index, leaving the v9 history layout and retained rows.
     db.pool.execute("DROP TABLE blob_pins").await.unwrap();
     db.pool.execute("DROP TABLE blobs").await.unwrap();
     db.pool
-        .execute("UPDATE schema_version SET version = 7")
+        .execute("UPDATE schema_version SET version = 9")
         .await
         .unwrap();
     let before = db.content().await;
-    let backend = db.open().await.expect("mainline v7 must migrate to v8");
+    let backend = db.open().await.expect("mainline v9 must migrate to v10");
+    assert_eq!(db.verified_store_tip_rows().await, store_tips);
     assert_eq!(db.versions().await, vec![(SCHEMA_VERSION,)]);
     assert!(backend.all_blob_meta().await.unwrap().is_empty());
     assert!(backend.pinned_cids().await.unwrap().is_empty());
@@ -2288,7 +2295,8 @@ async fn blob_tables_upgrade_mainline_v7_and_persist_on_reopen() {
     backend.touch_blob_accessed(&cid, 1234).await.unwrap();
     db.close_backend(backend).await;
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(8,)]);
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    assert_eq!(db.verified_store_tip_rows().await, store_tips);
     assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(data));
     assert!(backend.pinned_cids().await.unwrap().contains(&cid));
     assert_eq!(
@@ -2298,9 +2306,15 @@ async fn blob_tables_upgrade_mainline_v7_and_persist_on_reopen() {
     assert_eq!(db.content().await, before);
     assert_eq!(db.verified_index_rows().await, index_rows);
     assert_eq!(backend.verified_snapshot(&tree).await.unwrap(), verified);
-    assert_eq!(backend.non_failed_snapshot(&tree).await.unwrap(), non_failed);
     assert_eq!(
-        backend.verified_index_parents(&tree, &child_id).await.unwrap(),
+        backend.non_failed_snapshot(&tree).await.unwrap(),
+        non_failed
+    );
+    assert_eq!(
+        backend
+            .verified_index_parents(&tree, &child_id)
+            .await
+            .unwrap(),
         Some(vec![tree.clone()])
     );
     db.close_backend(backend).await;
@@ -2530,7 +2544,7 @@ async fn sql_blob_header_enforces_outboard_size() {
             .unwrap();
         assert!(backend.get_blob_header(&cid).await.is_err());
     }
-    let empty = crate::ID::from_bytes(&[]);
+    let empty = crate::ID::from_bytes([]);
     backend.put_blob(&empty, Vec::new()).await.unwrap();
     assert_eq!(
         backend.get_blob_header(&empty).await.unwrap(),
@@ -3172,7 +3186,12 @@ async fn blob_experimental_sql6_and_sql7_refused_before_layout_changes() {
             }
             Err(error) => error,
         };
-        assert!(error.to_string().contains("unsupported experimental blob layout"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported experimental blob layout"),
+            "{error}"
+        );
         assert_eq!(db.versions().await, [(version,)]);
         assert_eq!(db.catalog().await, before);
     }
@@ -3197,7 +3216,10 @@ async fn blob_missing_required_index_ancestry_refuses_without_writes() {
         if version == 7 {
             db.pool.execute("DROP TABLE blob_pins").await.unwrap();
             db.pool.execute("DROP TABLE blobs").await.unwrap();
-            db.pool.execute("UPDATE schema_version SET version = 7").await.unwrap();
+            db.pool
+                .execute("UPDATE schema_version SET version = 7")
+                .await
+                .unwrap();
         }
         let catalog = db.catalog().await;
         let error = match db.open().await {
@@ -3207,7 +3229,12 @@ async fn blob_missing_required_index_ancestry_refuses_without_writes() {
             }
             Err(error) => error,
         };
-        assert!(error.to_string().contains("missing columns in verified_index_parents"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("missing columns in verified_index_parents"),
+            "{error}"
+        );
         assert_eq!(db.versions().await, [(version,)]);
         assert_eq!(db.catalog().await, catalog);
         assert_eq!(db.content().await, content);
