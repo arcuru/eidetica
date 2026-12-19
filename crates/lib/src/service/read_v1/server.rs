@@ -3,16 +3,23 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, task::AtomicWaker};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
-    task::JoinHandle,
-    time::{Instant, sleep_until, timeout_at},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::UnixStream,
+    sync::{Semaphore, watch},
+    time::{Instant, timeout_at},
 };
-use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, transport::Server};
+use tonic::{
+    Request, Response, Status, Streaming,
+    body::Body,
+    codegen::http,
+    transport::{Server, server::Connected},
+};
 use tower::util::MapRequestLayer;
 
 use crate::{
@@ -53,6 +60,7 @@ impl ReadServer {
                 producer: *uuid::Uuid::new_v4().as_bytes(),
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
+                work_timeout: WORK_TIMEOUT,
             },
         })
     }
@@ -64,14 +72,24 @@ impl ReadServer {
         self
     }
 
+    #[cfg(test)]
+    pub(super) fn test_read_budget(&mut self, work: Duration) -> Arc<Semaphore> {
+        self.service.work_timeout = work;
+        self.service.reads.clone()
+    }
+
     /// Serve until the shutdown watch changes or is dropped.
     pub async fn run(
         self,
         mut shutdown: watch::Receiver<()>,
     ) -> Result<(), tonic::transport::Error> {
+        let connections = shutdown.clone();
         let incoming = async_stream::stream! {
             loop {
-                yield self.socket.listener.accept().await.map(|(socket, _)| socket);
+                yield self.socket.listener.accept().await.map(|(socket, _)| {
+                    let mut stop = connections.clone();
+                    Connection { socket, stop: Some(Box::pin(async move { let _ = stop.changed().await; })) }
+                });
             }
         };
         Server::builder()
@@ -97,6 +115,64 @@ fn checked_request_body(body: Body) -> Body {
     Body::new(CheckedBody::request(body))
 }
 
+// Tonic's graceful shutdown waits for all streams, even if the peer has
+// stopped granting HTTP/2 credit. Interrupt the underlying connection too.
+struct Connection {
+    socket: UnixStream,
+    stop: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Connection {
+    fn check_shutdown(&mut self, cx: &mut TaskContext<'_>) -> io::Result<()> {
+        if let Some(stop) = &mut self.stop
+            && stop.as_mut().poll(cx).is_pending()
+        {
+            return Ok(());
+        }
+        self.stop = None;
+        Err(io::ErrorKind::ConnectionAborted.into())
+    }
+}
+
+impl Connected for Connection {
+    type ConnectInfo = <UnixStream as Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.socket.connect_info()
+    }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check_shutdown(cx)?;
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check_shutdown(cx)?;
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.check_shutdown(cx)?;
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
 type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
 
 struct ReadService {
@@ -104,6 +180,7 @@ struct ReadService {
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
+    work_timeout: Duration,
 }
 
 #[tonic::async_trait]
@@ -139,9 +216,11 @@ impl reads_server::Reads for ReadService {
         let instance = self.instance.clone();
         let admission = self.admission.clone();
         let producer = self.producer;
-        let query_lease = InputLease::new(permit);
+        let work_timeout = self.work_timeout;
+        let (budget, timer) = watch::channel(Budget::proof());
         let response = async_stream::try_stream! {
-            let query = match query_lease.next_input(&mut input).await? {
+            let _permit = permit;
+            let query = match next_input(&mut input).await? {
                 Some(read_input::Frame::Query(q)) => q,
                 _ => Err(Status::invalid_argument("expected read query"))?,
             };
@@ -150,26 +229,28 @@ impl reads_server::Reads for ReadService {
                 Err(error) => { yield failure(error)?; return; }
             };
             let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
-            let proof_lease = InputLease::new(query_lease.take()?);
+            check_proof_deadline(&budget)?;
+            budget.send_replace(Budget::proof());
             yield frame(read_frame::Frame::Challenge(challenge.clone()));
-            let signature = match proof_lease.next_input(&mut input).await? {
+            let signature = match next_input(&mut input).await? {
                 Some(read_input::Frame::Signature(signature)) => signature,
                 _ => Err(Status::invalid_argument("expected proof"))?,
             };
             let verified = plan.key.verify(&plan.transcript(&challenge), &signature).is_ok();
-            proof_lease.check_deadline()?;
+            check_proof_deadline(&budget)?;
             if !verified {
                 yield failure(ReadError::Denied)?;
                 return;
             }
-            if proof_lease.next_input(&mut input).await?.is_some() {
+            // Signature and request EOF share the challenge deadline.
+            if next_input(&mut input).await?.is_some() {
                 Err(Status::invalid_argument("request must end after proof"))?;
             }
+            check_proof_deadline(&budget)?;
             drop(input);
-            // Once admitted, only the response stream owns the permit and
-            // backend future. Dropping it cancels work and releases the slot.
-            let _permit = proof_lease.take()?;
-            let mut body = std::pin::pin!(produce(&instance, admission.as_deref(), producer, plan));
+            let deadline = Instant::now() + work_timeout;
+            budget.send_replace(Budget { deadline, proof: false });
+            let mut body = std::pin::pin!(produce(&instance, admission.as_deref(), producer, plan, deadline));
             while let Some(item) = body.next().await {
                 match item {
                     Ok(frame) => yield frame,
@@ -177,75 +258,107 @@ impl reads_server::Reads for ReadService {
                 }
             }
         };
-        Ok(Response::new(Box::pin(response)))
+        Ok(Response::new(guard_delivery(Box::pin(response), timer)))
     }
 }
 
-// Output flow control can stop polling the response while it owns a slot.
-// Only permit expiry runs separately; request and backend work stay in the stream.
-struct InputLease {
-    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+#[derive(Clone, Copy)]
+struct Budget {
     deadline: Instant,
-    timer: JoinHandle<()>,
+    proof: bool,
 }
 
-impl InputLease {
-    fn new(permit: OwnedSemaphorePermit) -> Self {
-        let permit = Arc::new(Mutex::new(Some(permit)));
-        let deadline = Instant::now() + PROOF_TIMEOUT;
-        let weak = Arc::downgrade(&permit);
-        let timer = tokio::spawn(async move {
-            sleep_until(deadline).await;
-            if let Some(permit) = weak.upgrade() {
-                drop(permit.lock().unwrap().take());
-            }
-        });
+impl Budget {
+    fn proof() -> Self {
         Self {
-            permit,
-            deadline,
-            timer,
+            deadline: Instant::now() + PROOF_TIMEOUT,
+            proof: true,
         }
     }
 
-    fn check_deadline(&self) -> Result<(), Status> {
-        if Instant::now() >= self.deadline {
-            return Err(proof_timed_out());
+    fn expired(self) -> Result<ReadFrame, Status> {
+        if self.proof {
+            Err(Status::deadline_exceeded("read proof timed out"))
+        } else {
+            failure(ReadError::Limit)
         }
-        Ok(())
-    }
-
-    async fn next_input(
-        &self,
-        input: &mut Streaming<ReadInput>,
-    ) -> Result<Option<read_input::Frame>, Status> {
-        self.check_deadline()?;
-        let message = timeout_at(self.deadline, input.message()).await;
-        self.check_deadline()?;
-        message
-            .map_err(|_| proof_timed_out())??
-            .map(|m| {
-                m.frame
-                    .ok_or_else(|| Status::invalid_argument("unknown input frame"))
-            })
-            .transpose()
-    }
-
-    fn take(self) -> Result<OwnedSemaphorePermit, Status> {
-        let mut permit = self.permit.lock().unwrap();
-        self.check_deadline()?;
-        permit.take().ok_or_else(proof_timed_out)
     }
 }
 
-impl Drop for InputLease {
-    fn drop(&mut self) {
-        self.timer.abort();
-        drop(self.permit.lock().unwrap().take());
-    }
+// Keep production demand-driven: no queued Data or Complete can outlive an
+// admission check. Hyper may stop polling entirely, so an independent timer
+// can take and drop the generator (including permit, backend future and Doc).
+// Only the response owns it strongly: reset cancels even an unpolled proof.
+fn guard_delivery(body: ReadFrames, mut timer: watch::Receiver<Budget>) -> ReadFrames {
+    let shared = Arc::new((Mutex::new(Some(body)), AtomicWaker::new()));
+    let weak = Arc::downgrade(&shared);
+    let current = timer.clone();
+    tokio::spawn(async move {
+        loop {
+            let deadline = timer.borrow_and_update().deadline;
+            match timeout_at(deadline, timer.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => return,
+                Err(_) => {}
+            }
+            let Some(shared) = weak.upgrade() else { return };
+            let mut slot = shared.0.lock().unwrap();
+            // A poll may have advanced from proof to work while we waited.
+            if Instant::now() < timer.borrow().deadline {
+                continue;
+            }
+            drop(slot.take());
+            drop(slot);
+            shared.1.wake();
+            return;
+        }
+    });
+    let mut done = false;
+    Box::pin(futures_util::stream::poll_fn(move |cx| {
+        if done {
+            return Poll::Ready(None);
+        }
+        shared.1.register(cx.waker());
+        let mut slot = shared.0.lock().unwrap();
+        let budget = *current.borrow();
+        let result = match slot.as_mut() {
+            Some(body) if Instant::now() < budget.deadline => body.as_mut().poll_next(cx),
+            _ => Poll::Ready(Some(budget.expired())),
+        };
+        // Do not leave a terminal generator suspended at its final yield,
+        // or emit a second End if trailers are backpressured.
+        if matches!(
+            &result,
+            Poll::Ready(
+                None | Some(Err(_))
+                    | Some(Ok(ReadFrame {
+                        frame: Some(read_frame::Frame::End(_))
+                    }))
+            )
+        ) {
+            done = true;
+            slot.take();
+        }
+        result
+    }))
 }
 
-fn proof_timed_out() -> Status {
-    Status::deadline_exceeded("read proof timed out")
+fn check_proof_deadline(budget: &watch::Sender<Budget>) -> Result<(), Status> {
+    if Instant::now() >= budget.borrow().deadline {
+        return Err(Status::deadline_exceeded("read proof timed out"));
+    }
+    Ok(())
+}
+
+async fn next_input(input: &mut Streaming<ReadInput>) -> Result<Option<read_input::Frame>, Status> {
+    input
+        .message()
+        .await?
+        .map(|m| {
+            m.frame
+                .ok_or_else(|| Status::invalid_argument("unknown input frame"))
+        })
+        .transpose()
 }
 
 fn frame(frame: read_frame::Frame) -> ReadFrame {
@@ -295,6 +408,7 @@ fn produce<'a>(
     admission: Option<&'a StateAdmission>,
     producer: [u8; 16],
     plan: Plan,
+    deadline: Instant,
 ) -> impl Stream<Item = Result<ReadFrame, ReadError>> + 'a {
     async_stream::try_stream! {
         // Native credential records cannot be reached through this endpoint.
@@ -307,7 +421,7 @@ fn produce<'a>(
             max_bytes: READ_BYTES,
             max_discovered: READ_DISCOVERED,
             max_edges: READ_EDGES,
-            deadline: Instant::now() + WORK_TIMEOUT,
+            deadline,
         };
         let reader = StateReader::from_proven_signer(instance, plan.key.clone(), &plan.identity)
             .with_admission(admission);

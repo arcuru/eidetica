@@ -71,6 +71,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
     let service = ReadService {
         instance,
         producer: [1; 16],
+        work_timeout: WORK_TIMEOUT,
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
@@ -201,12 +202,12 @@ async fn dropping_response_cancels_pending_proof() {
 #[tokio::test(start_paused = true)]
 async fn proof_deadline_reclaims_permit_without_response_polling() {
     let mut call = challenged().await;
-    // Do not poll past the challenge until after measuring permit ownership.
+    // Queue proof and EOF, but do not poll past the challenge until expiry.
+    call.send.try_send(Ok(Frame::data(call.proof))).unwrap();
+    drop(call.send);
     tokio::time::sleep(PROOF_TIMEOUT + Duration::from_millis(1)).await;
     assert_eq!(call.reads.available_permits(), ACTIVE_READS);
     // Buffered input does not let an expired proof proceed to Capture.
-    call.send.try_send(Ok(Frame::data(call.proof))).unwrap();
-    drop(call.send);
     let resumed = Instant::now();
     let error = call.response.next().await.unwrap().unwrap_err();
     assert_eq!(error.code(), Code::DeadlineExceeded);
