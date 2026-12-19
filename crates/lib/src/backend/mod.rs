@@ -1274,13 +1274,15 @@ pub trait BackendImpl: Send + Sync + Any {
         wanted: &BTreeSet<ID>,
     ) -> Result<()>;
 
+    /// Read the pins for one `(user_id, database_id)` without enumerating other pairs.
+    async fn blob_pins_for(&self, user_id: &str, database_id: &str) -> Result<BTreeSet<ID>>;
+
     /// Whether this exact `(user_id, database_id, blob_cid)` pin exists.
     async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
         Ok(self
-            .all_blob_pins()
+            .blob_pins_for(user_id, database_id)
             .await?
-            .into_iter()
-            .any(|(user, db, cid)| user == user_id && db == database_id && cid == *blob_cid))
+            .contains(blob_cid))
     }
 
     /// The GC root set: every distinct blob CID with at least one live pin.

@@ -330,16 +330,9 @@ impl Instance {
 
     /// One registration's recorded wanted set.
     async fn registration_wanted(&self, owner: &BlobOwner, database: &ID) -> Result<BTreeSet<ID>> {
-        let owner_key = owner.key();
-        let database_key = database.to_string();
-        Ok(self
-            .local_blob_engine()?
-            .all_blob_pins()
-            .await?
-            .into_iter()
-            .filter(|(user, db, _)| *user == owner_key && *db == database_key)
-            .map(|(_, _, cid)| cid)
-            .collect())
+        self.local_blob_engine()?
+            .blob_pins_for(&owner.key(), &database.to_string())
+            .await
     }
 
     /// Local availability of explicitly named blobs, in the given order.
@@ -416,8 +409,8 @@ impl Instance {
         Ok(())
     }
 
-    async fn active_wanted_registrations(&self) -> Result<Vec<Registration>> {
-        let mut active = Vec::new();
+    async fn active_wanted_registrations(&self) -> Result<BTreeMap<Registration, BTreeSet<ID>>> {
+        let mut active = BTreeMap::new();
         let mut wanted = HashSet::new();
         for ((owner, database), cids) in self.wanted_registrations().await? {
             match self.registration_sync_enabled(&owner, &database).await {
@@ -425,7 +418,11 @@ impl Instance {
                     self.release_if_unregistered(&owner, &database).await?;
                     continue;
                 }
-                Ok(Some(true)) => active.push((owner, database)),
+                Ok(Some(true)) => {
+                    wanted.extend(cids.iter().cloned());
+                    active.insert((owner, database), cids);
+                    continue;
+                }
                 Ok(Some(false)) => {}
                 // An unreadable registration is not evidence it was removed.
                 Err(e) => {
@@ -453,8 +450,8 @@ impl Instance {
         if self.registration_sync_enabled(owner, database).await? == Some(true)
             && self.sync().is_some()
         {
-            let registrations = [(owner.clone(), database.clone())];
-            let plan = self.plan_wanted_blobs(&registrations).await?;
+            let registration = (owner.clone(), database.clone());
+            let plan = self.plan_registration_blobs(&registration).await?;
             Self::fetch_wanted_plan(&self.downgrade(), plan).await;
         }
         Ok(())
@@ -514,16 +511,21 @@ impl Instance {
         Ok(Some(providers))
     }
 
-    async fn plan_wanted_blobs<'a>(
+    async fn plan_registration_blobs<'a>(
         &self,
-        registrations: &'a [Registration],
+        registration: &'a Registration,
     ) -> Result<WantedBlobPlan<'a>> {
-        let all = self.wanted_registrations().await?;
+        let (owner, database) = registration;
+        let wanted = self.registration_wanted(owner, database).await?;
+        self.plan_wanted_blobs([(registration, &wanted)]).await
+    }
+
+    async fn plan_wanted_blobs<'a, 'b>(
+        &self,
+        registrations: impl IntoIterator<Item = (&'a Registration, &'b BTreeSet<ID>)>,
+    ) -> Result<WantedBlobPlan<'a>> {
         let mut registrations_by_cid = WantedBlobPlan::new();
-        for registration in registrations {
-            let Some(wanted) = all.get(registration) else {
-                continue;
-            };
+        for (registration, wanted) in registrations {
             for cid in wanted {
                 if self.has_blob_local(cid).await? {
                     continue;
@@ -811,14 +813,14 @@ mod blob_ownership_tests {
             engine.pin_blob(&user, &database, &cid).await?;
         }
         let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
-        let registration = [(owner, db.root_id().clone())];
+        let registration = (owner, db.root_id().clone());
         let inventory_read = ReadEvent::General("all_blob_pins");
 
         memory.start_read_trace();
         let listed = db.wanted_blobs().await?;
         let list_trace = memory.take_read_trace();
         memory.start_read_trace();
-        let plan = instance.plan_wanted_blobs(&registration).await?;
+        let plan = instance.plan_registration_blobs(&registration).await?;
         let plan_trace = memory.take_read_trace();
 
         assert_eq!(listed, expected.iter().cloned().collect::<Vec<_>>());

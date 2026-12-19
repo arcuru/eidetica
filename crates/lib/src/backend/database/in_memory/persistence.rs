@@ -189,7 +189,7 @@ impl Serialize for InMemory {
             non_failed: Option<&'a HashMap<ID, NonFailedState>>,
             blobs: Option<&'a HashMap<ID, Vec<u8>>>,
             blob_accessed: Option<&'a HashMap<ID, i64>>,
-            blob_pins: Option<&'a HashSet<(String, String, ID)>>,
+            blob_pins: Option<HashSet<(String, String, ID)>>,
         }
 
         let inner = self.inner.read().unwrap();
@@ -205,7 +205,7 @@ impl Serialize for InMemory {
             non_failed: Some(&inner.non_failed),
             blobs: Some(&inner.blobs),
             blob_accessed: Some(&inner.blob_accessed),
-            blob_pins: Some(&inner.blob_pins),
+            blob_pins: Some(storage::all_blob_pins(&inner).collect()),
         }
         .serialize(serializer)
     }
@@ -258,8 +258,15 @@ impl<'de> Deserialize<'de> for InMemory {
             non_failed: serializable.non_failed.unwrap_or_default(),
             blobs: serializable.blobs.unwrap_or_default(),
             blob_accessed: serializable.blob_accessed.unwrap_or_default(),
-            blob_pins: serializable.blob_pins.unwrap_or_default(),
+            blob_pins: HashMap::new(),
         };
+        for (user, database, cid) in serializable.blob_pins.unwrap_or_default() {
+            inner
+                .blob_pins
+                .entry((user, database))
+                .or_default()
+                .insert(cid);
+        }
         // v0 files predate the retained verified state: rebuild every
         // touched tree from entries and statuses so the hot path never
         // depends on state that was never persisted.
@@ -530,6 +537,42 @@ mod persistence_tests {
                     PERSISTENCE_VERSION + 1
                 ))
         );
+    }
+
+    #[tokio::test]
+    async fn blob_wanted_v5_flat_pins_round_trip() -> Result<()> {
+        use crate::backend::BackendImpl;
+
+        let shared = ID::from_bytes(b"shared");
+        let exclusive = ID::from_bytes(b"exclusive");
+        let rows = HashSet::from([
+            ("owner".to_owned(), "db".to_owned(), exclusive.clone()),
+            ("owner".to_owned(), "db".to_owned(), shared.clone()),
+            ("owner".to_owned(), "other-db".to_owned(), shared.clone()),
+            ("other".to_owned(), "db".to_owned(), shared.clone()),
+            ("operation-hold".to_owned(), String::new(), shared.clone()),
+        ]);
+        let mut snapshot = serde_json::to_value(InMemory::new()).unwrap();
+        assert_eq!(snapshot["_v"], 5);
+        snapshot["blob_pins"] = serde_json::to_value(&rows).unwrap();
+
+        let loaded: InMemory = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(
+            loaded.blob_pins_for("owner", "db").await?,
+            std::collections::BTreeSet::from([exclusive, shared.clone()])
+        );
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(saved["_v"], 5);
+        let saved_rows: HashSet<(String, String, ID)> =
+            serde_json::from_value(saved["blob_pins"].clone()).unwrap();
+        assert_eq!(saved_rows, rows);
+
+        loaded
+            .replace_blob_pins("owner", "db", &Default::default())
+            .await?;
+        assert!(loaded.blob_pins_for("owner", "db").await?.is_empty());
+        assert_eq!(loaded.pinned_cids().await?, HashSet::from([shared]));
+        Ok(())
     }
 
     /// v0 files predate the retained state: loading rebuilds the frontier

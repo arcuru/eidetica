@@ -1843,18 +1843,7 @@ pub(super) async fn replace_blob_pins(
             .await
             .sql_context("Failed to lock blob retention roots")?;
     }
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT blob_cid FROM blob_pins WHERE user_id = $1 AND database_id = $2",
-    )
-    .bind(user_id)
-    .bind(database_id)
-    .fetch_all(&mut *tx)
-    .await
-    .sql_context("Failed to read current blob pins")?;
-    let current = rows
-        .iter()
-        .map(|cid| ID::parse(cid))
-        .collect::<Result<BTreeSet<_>>>()?;
+    let current = blob_pins_for(&mut *tx, user_id, database_id).await?;
     for cid in wanted.difference(&current) {
         sqlx::query("INSERT INTO blob_pins (user_id, database_id, blob_cid) VALUES ($1, $2, $3)")
             .bind(user_id)
@@ -1879,6 +1868,23 @@ pub(super) async fn replace_blob_pins(
         .await
         .sql_context("Failed to commit blob pin replacement")?;
     Ok(())
+}
+
+/// Read one owner's Database pins using the `(user_id, database_id)` primary key prefix.
+pub(super) async fn blob_pins_for<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    user_id: &str,
+    database_id: &str,
+) -> Result<BTreeSet<ID>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT blob_cid FROM blob_pins WHERE user_id = $1 AND database_id = $2",
+    )
+    .bind(user_id)
+    .bind(database_id)
+    .fetch_all(executor)
+    .await
+    .sql_context("Failed to read current blob pins")?;
+    rows.into_iter().map(|cid| ID::parse(&cid)).collect()
 }
 
 /// Look up an exact pin by its primary key.

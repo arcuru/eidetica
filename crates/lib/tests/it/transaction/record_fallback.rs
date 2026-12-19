@@ -213,6 +213,10 @@ impl<B: BackendImpl> BackendImpl for Recordless<B> {
         self.0.replace_blob_pins(user_id, database_id, wanted).await
     }
 
+    async fn blob_pins_for(&self, user_id: &str, database_id: &str) -> Result<BTreeSet<ID>> {
+        self.0.blob_pins_for(user_id, database_id).await
+    }
+
     async fn pinned_cids(&self) -> Result<HashSet<ID>> {
         self.0.pinned_cids().await
     }

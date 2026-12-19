@@ -323,6 +323,10 @@ impl BackendImpl for SplitBackend {
             .await
     }
 
+    async fn blob_pins_for(&self, user_id: &str, database_id: &str) -> Result<BTreeSet<ID>> {
+        self.primary.blob_pins_for(user_id, database_id).await
+    }
+
     async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
         self.primary
             .has_blob_pin(user_id, database_id, blob_cid)
