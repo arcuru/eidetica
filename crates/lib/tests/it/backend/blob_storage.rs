@@ -754,6 +754,15 @@ async fn test_blob_disk_deferred_write_failure_does_not_publish() {
         backend.pinned_size_by_user("owner").await.unwrap(),
         1536 * 1024
     );
+    let entries: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        entries,
+        [file],
+        "failed puts must remove their staging files"
+    );
 }
 
 #[cfg(feature = "sqlite")]

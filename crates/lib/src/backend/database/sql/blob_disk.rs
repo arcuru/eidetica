@@ -23,6 +23,52 @@ fn blob_path(dir: &Path, file_id: Uuid) -> PathBuf {
     dir.join(file_id.to_string())
 }
 
+/// Owns only the exclusively created staging name, never the published path.
+struct StagingPath {
+    path: PathBuf,
+    published: bool,
+}
+
+impl StagingPath {
+    async fn create(dir: &Path) -> Result<(tokio::fs::File, Self)> {
+        let path = dir.join(format!(".tmp-{}", Uuid::new_v4()));
+        // Open and arm cleanup in the same blocking action. Cancellation of
+        // the await drops its output even if the open finishes after cancellation.
+        let (file, staging) = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::create_new(&path)?;
+            Ok::<_, std::io::Error>((
+                file,
+                Self {
+                    path,
+                    published: false,
+                },
+            ))
+        })
+        .await
+        .map_err(|error| io_err(std::io::Error::other(error)))?
+        .map_err(io_err)?;
+        Ok((tokio::fs::File::from_std(file), staging))
+    }
+
+    async fn publish(mut self, final_path: &Path) -> Result<()> {
+        tokio::fs::rename(&self.path, final_path)
+            .await
+            .map_err(io_err)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagingPath {
+    fn drop(&mut self) {
+        // Best effort, including when the future is cancelled. If rename won
+        // the race or already completed, the staging name no longer exists.
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Write a blob's bytes to its backing file atomically.
 ///
 /// Always publish the verified bytes, even if the final path already exists:
@@ -33,27 +79,16 @@ pub async fn write_atomic(dir: &Path, file_id: Uuid, data: &[u8]) -> Result<()> 
     let final_path = blob_path(dir, file_id);
     tokio::fs::create_dir_all(dir).await.map_err(io_err)?;
 
-    // Unique temp name so concurrent writers of the same (or different) blobs
-    // never collide on the staging file. Same directory => same device => the
-    // final rename is atomic.
-    let tmp_path = dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
-
-    // Scope the file handle so it is closed before the rename.
-    {
-        let mut file = tokio::fs::File::create(&tmp_path).await.map_err(io_err)?;
-        file.write_all(data).await.map_err(io_err)?;
-        // Tokio can defer write errors until flush. Surface them before
-        // syncing or replacing the published file.
-        file.flush().await.map_err(io_err)?;
-        file.sync_all().await.map_err(io_err)?;
-    }
+    let (mut file, staging) = StagingPath::create(dir).await?;
+    file.write_all(data).await.map_err(io_err)?;
+    // Tokio can defer write errors until flush. Surface them before
+    // syncing or replacing the published file.
+    file.flush().await.map_err(io_err)?;
+    file.sync_all().await.map_err(io_err)?;
+    drop(file);
 
     // Atomic publish. A re-put can replace a damaged file at the same path.
-    if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
-        // Best-effort cleanup of our temp file; ignore failure.
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(io_err(e));
-    }
+    staging.publish(&final_path).await?;
 
     // Durably persist the rename itself: POSIX does not guarantee a rename (or
     // create) survives a crash until the *containing directory* is fsync'd.
@@ -142,6 +177,28 @@ pub async fn delete(dir: &Path, file_id: Uuid) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disk_blob_staging_path_is_removed_on_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("unrelated");
+        std::fs::write(&other, b"keep").unwrap();
+        let (ready, opened) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn({
+            let dir = dir.path().to_owned();
+            async move {
+                let (_file, staging) = StagingPath::create(&dir).await.unwrap();
+                ready.send(staging.path.clone()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        let staging = opened.await.unwrap();
+        assert!(staging.exists());
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read(other).unwrap(), b"keep");
+    }
 
     #[tokio::test]
     async fn disk_blob_read_rejects_growth_after_length_check() {
