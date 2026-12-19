@@ -137,6 +137,61 @@ async fn live_delegation_removal_preserves_historical_entry_not_access() {
 }
 
 #[tokio::test]
+async fn test_verify_entry_writer_live_delegation() -> eidetica::Result<()> {
+    let instance = crate::helpers::test_local_instance().await;
+    let (key, member) = generate_keypair();
+    let (identity, target, sigkey) = live_delegation_pair(&instance, &member).await;
+    let (reader_key, reader_public) = generate_keypair();
+    let txn = target.new_transaction().await?;
+    txn.get_settings()?
+        .set_auth_key(&reader_public, AuthKey::active(None, Permission::Read))
+        .await?;
+    txn.commit().await?;
+    let reader = Database::open(&instance, target.root_id())
+        .await?
+        .with_key(reader_key);
+    assert_eq!(reader.current_permission().await?, Permission::Read);
+
+    let txn = target
+        .clone()
+        .with_key(DatabaseKey::with_identity(key, sigkey))
+        .new_transaction()
+        .await?;
+    txn.get_store::<DocStore>("data")
+        .await?
+        .set("value", "signed by the member")
+        .await?;
+    let id = txn.commit().await?;
+    assert!(reader.verify_entry_writer(&id, &member).await?);
+
+    for (permission, expected, phase) in [
+        (Some(Permission::Read), false, "downgrade"),
+        (Some(Permission::Write(5)), true, "restore"),
+        (None, false, "revocation"),
+    ] {
+        let txn = identity.new_transaction().await?;
+        let settings = txn.get_settings()?;
+        match permission {
+            Some(permission) => {
+                settings
+                    .set_auth_key(&member, AuthKey::active(Some("member"), permission))
+                    .await?;
+            }
+            None => settings.revoke_auth_key(&member).await?,
+        }
+        txn.commit().await?;
+        assert!(reader.verify_entry_signature(&id).await?, "{phase}");
+        let verdict = reader.verify_entry_writer(&id, &member).await;
+        assert_eq!(
+            matches!(verdict, Ok(true)),
+            expected,
+            "{phase}: {verdict:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_delegation_downgrade_and_min_promotion() {
     let (instance, _) = Instance::create_backend(
         crate::helpers::test_backend().await,

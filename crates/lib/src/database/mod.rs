@@ -623,17 +623,21 @@ impl Database {
     /// to fail fast on an invalid key should call
     /// [`current_permission`](Self::current_permission), which wraps this.
     async fn validate_key(&self, key: &DatabaseKey) -> Result<Permission> {
+        self.live_permission(&key.public_key(), key.identity())
+            .await
+    }
+
+    async fn live_permission(&self, pubkey: &PublicKey, identity: &SigKey) -> Result<Permission> {
         let auth_settings = self.live_auth_settings().await?;
-        let actual_pubkey = key.public_key();
-        let instance = match key.identity() {
+        let instance = match identity {
             // Delegation resolution needs an Instance for cross-tree lookups;
             // direct identities resolve from `auth_settings` alone.
             SigKey::Delegation { .. } => Some(self.instance()?),
             _ => None,
         };
         crate::auth::validation::permissions::resolve_identity_permission(
-            &actual_pubkey,
-            key.identity(),
+            pubkey,
+            identity,
             &auth_settings,
             instance.as_ref(),
         )
@@ -1706,11 +1710,68 @@ impl Database {
                 .await;
         }
         let entry = self.get_entry(entry_id).await?;
+        self.validate_historical_entry(&entry, None).await
+    }
 
+    /// Check that `signer` authenticated this Verified entry and still has
+    /// Write or Admin through the entry's signed identity in this database.
+    ///
+    /// Uses locally accepted authority at every delegation hop, not the
+    /// historical tips or the reader's permission. Service callers need Read
+    /// on the target and every claimed proof database. Only `Ok(true)` is
+    /// affirmative; missing evidence or a revoked grant can return an error.
+    /// This is a point-in-time check, not a reservation for a later write.
+    pub async fn verify_entry_writer<I: Into<ID>>(
+        &self,
+        entry_id: I,
+        signer: &PublicKey,
+    ) -> Result<bool> {
+        let id = entry_id.into();
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.ops().remote_connection() {
+            return conn
+                .verify_entry_writer(
+                    self.root.clone(),
+                    self.ops().remote_identity(),
+                    id,
+                    signer.clone(),
+                )
+                .await;
+        }
+        let entry = self.get_entry(&id).await?;
+        self.validate_entry_writer(&id, &entry, signer).await
+    }
+
+    // The daemon passes the same entry whose proof databases it Read-gated.
+    pub(crate) async fn validate_entry_writer(
+        &self,
+        id: &ID,
+        entry: &Entry,
+        signer: &PublicKey,
+    ) -> Result<bool> {
+        let engine = self.instance()?.require_local_engine()?;
+        if entry.id_ref() != id
+            || entry.root().as_ref().unwrap_or(id) != self.root_id()
+            || engine.get_verification_status(id).await? != VerificationStatus::Verified
+            || !self.validate_historical_entry(entry, Some(signer)).await?
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .live_permission(signer, &entry.auth().key)
+            .await?
+            .can_write())
+    }
+
+    async fn validate_historical_entry(
+        &self,
+        entry: &Entry,
+        signer: Option<&PublicKey>,
+    ) -> Result<bool> {
         // Validate against the `_settings` the entry pins, not current
         // settings — so a later key revocation cannot retroactively
         // invalidate (or validate) historical entries.
-        match self.get_historical_settings_for_entry(&entry).await? {
+        match self.get_historical_settings_for_entry(entry).await? {
             // We do not hold the pinned `_settings` set, so we cannot make a
             // verification decision: report not-verified rather than guess.
             PinnedSettings::Incomplete | PinnedSettings::Invalid => Ok(false),
@@ -1718,7 +1779,7 @@ impl Database {
                 let instance = self.instance()?;
                 let mut validator = AuthValidator::new();
                 validator
-                    .validate_entry(&entry, &auth_settings, Some(&instance))
+                    .validate_entry_with_signer(entry, &auth_settings, Some(&instance), signer)
                     .await
             }
         }

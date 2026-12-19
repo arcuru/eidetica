@@ -228,6 +228,166 @@ async fn with_timeout(
 }
 
 #[tokio::test]
+async fn test_verify_entry_writer_embedded_and_service() -> eidetica::Result<()> {
+    with_timeout(async {
+        let f = Fixture::new().await?;
+        let embedded_reader = f.local.clone().with_key(f.reader.clone());
+        assert_eq!(
+            embedded_reader.current_permission().await?,
+            Permission::Read
+        );
+        let readers = [&embedded_reader, &f.remote];
+        let direct_write = publish(&f.local, f.direct.clone()).await?;
+        let delegated_write = f.delegated_entry().await?;
+        for db in readers {
+            assert!(
+                db.verify_entry_writer(&direct_write, &f.direct.public_key())
+                    .await?
+            );
+            assert!(
+                db.verify_entry_writer(&delegated_write, &f.delegated.public_key())
+                    .await?
+            );
+            // The wrong signer is also a writer and matches the delegated name hint.
+            let verdict = db
+                .verify_entry_writer(&delegated_write, &f.direct.public_key())
+                .await;
+            assert!(!matches!(verdict, Ok(true)), "wrong signer: {verdict:?}");
+        }
+
+        let client = f.remote.instance()?;
+        let remote_authority = open_as(&client, &f.authority, &f.reader).await?;
+        let embedded_authority = f.authority.clone().with_key(f.reader.clone());
+        for db in [&embedded_authority, &remote_authority] {
+            // The reader can read both roots; the signer can write on both.
+            let verdict = db
+                .verify_entry_writer(&direct_write, &f.direct.public_key())
+                .await;
+            assert!(!matches!(verdict, Ok(true)), "wrong root: {verdict:?}");
+        }
+
+        let tx = f.local.new_transaction().await?;
+        grant(&tx.get_settings()?, &[(&f.forger, Permission::Admin(10))]).await?;
+        tx.commit().await?;
+        let direct_admin = publish(&f.local, f.forger.clone()).await?;
+        delegate(&f.local, &f.authority, Permission::Admin(10)).await?;
+        let delegated_admin = f.nested_entry().await?;
+
+        for (id, signer, grants, name, original) in [
+            (
+                &direct_write,
+                &f.direct,
+                &f.local,
+                None,
+                Permission::Write(10),
+            ),
+            (
+                &direct_admin,
+                &f.forger,
+                &f.local,
+                None,
+                Permission::Admin(10),
+            ),
+            (
+                &delegated_write,
+                &f.delegated,
+                &f.authority,
+                Some("operator"),
+                Permission::Admin(10),
+            ),
+            (
+                &delegated_admin,
+                &f.delegated,
+                &f.nested,
+                None,
+                Permission::Admin(10),
+            ),
+        ] {
+            let public = signer.public_key();
+            for db in readers {
+                assert!(db.verify_entry_writer(id, &public).await?, "entry {id}");
+            }
+            // Restore Write/Admin between denials so revocation is tested independently.
+            for (permission, expected, phase) in [
+                (Some(Permission::Read), false, "downgrade"),
+                (Some(original), true, "restore"),
+                (None, false, "revocation"),
+            ] {
+                let tx = grants.new_transaction().await?;
+                let settings = tx.get_settings()?;
+                match permission {
+                    Some(permission) => {
+                        settings
+                            .set_auth_key(&public, AuthKey::active(name, permission))
+                            .await?;
+                    }
+                    None => settings.revoke_auth_key(&public).await?,
+                }
+                tx.commit().await?;
+                for db in readers {
+                    assert!(db.verify_entry_signature(id).await?, "entry {id}: {phase}");
+                    let verdict = db.verify_entry_writer(id, &public).await;
+                    assert_eq!(
+                        matches!(verdict, Ok(true)),
+                        expected,
+                        "entry {id}, {phase}: {verdict:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_verify_entry_writer_requires_read_on_every_proof_database() -> eidetica::Result<()> {
+    with_timeout(async {
+        let f = Fixture::new().await?;
+        let direct = publish(&f.local, f.direct.clone()).await?;
+        let delegated = f.delegated_entry().await?;
+        let nested = f.nested_entry().await?;
+        let signer = f.delegated.public_key();
+        assert!(f.remote.verify_entry_writer(&delegated, &signer).await?);
+        assert!(f.remote.verify_entry_writer(&nested, &signer).await?);
+
+        let target_only = PrivateKey::generate();
+        let tx = f.local.new_transaction().await?;
+        grant(&tx.get_settings()?, &[(&target_only, Permission::Read)]).await?;
+        tx.commit().await?;
+        let client = f.remote.instance()?;
+        Database::create(&client, target_only.clone(), Doc::new()).await?;
+        let target = open_as(&client, &f.local, &target_only).await?;
+        assert!(
+            target
+                .verify_entry_writer(&direct, &f.direct.public_key())
+                .await?
+        );
+        let verdict = target.verify_entry_writer(&delegated, &signer).await;
+        assert!(
+            !matches!(verdict, Ok(true)),
+            "target Read does not grant writer-proof Read: {verdict:?}"
+        );
+
+        let tx = f.authority.new_transaction().await?;
+        grant(&tx.get_settings()?, &[(&target_only, Permission::Read)]).await?;
+        tx.commit().await?;
+        assert!(target.verify_entry_writer(&delegated, &signer).await?);
+        let verdict = target.verify_entry_writer(&nested, &signer).await;
+        assert!(
+            !matches!(verdict, Ok(true)),
+            "target and first-hop Read do not grant nested proof Read: {verdict:?}"
+        );
+        let tx = f.nested.new_transaction().await?;
+        grant(&tx.get_settings()?, &[(&target_only, Permission::Read)]).await?;
+        tx.commit().await?;
+        assert!(target.verify_entry_writer(&nested, &signer).await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn test_historical_signature_parity_and_operating_key() -> eidetica::Result<()> {
     with_timeout(async {
     let f = Fixture::new().await?;
@@ -377,6 +537,23 @@ async fn test_historical_signature_invalid_and_incomplete_claims() -> eidetica::
         let id = f.delegated_entry().await?;
         let entry = f.local.get_entry(&id).await?;
         let outsider = PrivateKey::generate();
+        // A valid sibling with a different concrete signer is still raw. Check
+        // before a normal Read gate can opportunistically verify it.
+        let public = f.direct.public_key();
+        let raw = f
+            .put(resign(
+                entry.clone(),
+                SigKey::from_pubkey(&public),
+                &f.direct,
+            )?)
+            .await?;
+        let diagnostic = f
+            .local
+            .clone()
+            .with_key(f.reader.clone())
+            .allow_unverified();
+        assert!(diagnostic.verify_entry_signature(&raw).await?);
+        assert!(!diagnostic.verify_entry_writer(&raw, &public).await?);
         let tx = f.local.new_transaction().await?;
         tx.get_settings()?.set_name("settings operation").await?;
         let settings = f.local.get_entry(tx.commit().await?).await?;
@@ -448,6 +625,15 @@ async fn test_historical_signature_invalid_and_incomplete_claims() -> eidetica::
             assert!(
                 db.verify_entry_signature(&id).await.is_err(),
                 "incomplete is not a valid or invalid verdict"
+            );
+            assert!(!matches!(
+                db.verify_entry_writer(&id, &f.delegated.public_key()).await,
+                Ok(true)
+            ));
+            assert!(
+                db.verify_entry_writer(ID::from_bytes("missing-entry"), &f.direct.public_key())
+                    .await
+                    .is_err()
             );
         }
         assert_eq!(
