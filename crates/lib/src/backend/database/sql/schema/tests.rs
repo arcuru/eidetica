@@ -3007,56 +3007,154 @@ async fn sql_blob_gc_rejects_invalid_sizes_before_eviction() {
     db.cleanup().await;
 }
 
-#[cfg(feature = "sqlite")]
 #[tokio::test]
-async fn sqlite_blob_put_commit_failure_leaves_no_visible_row() {
+async fn sql_blob_put_commit_failure_preserves_existing_and_hides_new() {
     let Some(db) = TestDatabase::new().await else {
         return;
     };
-    if !db.url.starts_with("sqlite:") {
-        db.cleanup().await;
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let blob_dir = dir.path().join("blobs");
     let backend = db.open().await.unwrap().with_blob_dir(&blob_dir);
-    let bytes = vec![73u8; 40_000];
-    let cid = crate::ID::from_bytes(&bytes);
+    let fresh = vec![73u8; 40_000];
+    let fresh_cid = crate::ID::from_bytes(&fresh);
+    let pinned = vec![74u8; 40_000];
+    let pinned_cid = crate::ID::from_bytes(&pinned);
+    backend.put_blob(&pinned_cid, pinned.clone()).await.unwrap();
+    backend.pin_blob("owner", "db", &pinned_cid).await.unwrap();
+    backend.touch_blob_accessed(&pinned_cid, 123).await.unwrap();
+    let pinned_row = async || {
+        sqlx::query_as::<_, (String, i64, Option<Vec<u8>>, Vec<u8>, i64)>(
+            "SELECT file_id, size, data, outboard, last_accessed FROM blobs WHERE cid = $1",
+        )
+        .bind(pinned_cid.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let intact = pinned_row().await;
+    assert_eq!(intact.1, pinned.len() as i64);
+    assert!(intact.2.is_none(), "pinned blob must be file-backed");
+    assert!(!intact.3.is_empty());
+    assert_eq!(intact.3, crate::blob::bao::compute_outboard(&pinned));
+    assert_eq!(intact.4, 123);
+    // Give the retry a real metadata repair to roll back. Whole reads still
+    // verify the original file, independently of this damaged outboard.
+    sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+        .bind(Vec::<u8>::new())
+        .bind(pinned_cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let before = pinned_row().await;
+    let pinned_path = blob_dir.join(&before.0);
 
-    // Let the INSERT and file publication finish, then reject COMMIT.
+    // Both write statements and the file publication finish, but the guard's
+    // foreign key is checked only at COMMIT.
+    db.pool
+        .execute("CREATE TABLE blob_put_parent (cid TEXT PRIMARY KEY)")
+        .await
+        .unwrap();
     db.pool
         .execute(
-            "CREATE TABLE blob_put_parent (cid TEXT PRIMARY KEY);
-             CREATE TABLE blob_put_guard (
+            "CREATE TABLE blob_put_guard (
                  cid TEXT REFERENCES blob_put_parent(cid) DEFERRABLE INITIALLY DEFERRED
-             );
-             CREATE TRIGGER reject_blob_put AFTER INSERT ON blobs
-             BEGIN INSERT INTO blob_put_guard VALUES (NEW.cid); END;",
+             )",
         )
         .await
         .unwrap();
-    let error = backend.put_blob(&cid, bytes.clone()).await.unwrap_err();
-    assert!(
-        matches!(&error, crate::Error::Backend(e) if matches!(e.as_ref(),
-            BackendError::SqlxError { reason, source: Some(source) }
-            if reason.starts_with("Failed to commit blob put:")
-                && source.as_database_error().is_some_and(|e| e.is_foreign_key_violation()))),
-        "{error}"
-    );
+    if backend.is_sqlite() {
+        db.pool
+            .execute(
+                "CREATE TRIGGER reject_blob_insert AFTER INSERT ON blobs
+            BEGIN INSERT INTO blob_put_guard VALUES (NEW.cid); END",
+            )
+            .await
+            .unwrap();
+        db.pool
+            .execute(
+                "CREATE TRIGGER reject_blob_update AFTER UPDATE ON blobs
+            BEGIN INSERT INTO blob_put_guard VALUES (NEW.cid); END",
+            )
+            .await
+            .unwrap();
+    } else {
+        db.pool
+            .execute(
+                "CREATE FUNCTION guard_blob_put() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO blob_put_guard VALUES (NEW.cid); RETURN NEW; END $$",
+            )
+            .await
+            .unwrap();
+        db.pool
+            .execute(
+                "CREATE TRIGGER reject_blob_put AFTER INSERT OR UPDATE ON blobs
+            FOR EACH ROW EXECUTE FUNCTION guard_blob_put()",
+            )
+            .await
+            .unwrap();
+    }
+    for (cid, bytes) in [(&fresh_cid, &fresh), (&pinned_cid, &pinned)] {
+        let error = backend.put_blob(cid, bytes.clone()).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::Backend(e) if matches!(e.as_ref(),
+                BackendError::SqlxError { reason, source: Some(source) }
+                if reason.starts_with("Failed to commit blob put:")
+                    && source.as_database_error().is_some_and(|e| e.is_foreign_key_violation()))),
+            "{cid}: {error}"
+        );
+    }
 
     db.close_backend(backend).await;
     let reopened = db.open().await.unwrap().with_blob_dir(&blob_dir);
-    assert!(!reopened.has_blob(&cid).await.unwrap());
-    assert_eq!(reopened.get_blob(&cid).await.unwrap(), None);
-    // The blob writer must have reached disk: it alone creates this directory.
-    // The only permitted residue is the new, complete backing file without a row.
-    let mut files = std::fs::read_dir(&blob_dir).unwrap();
-    if let Some(file) = files.next() {
-        let file = file.unwrap();
-        assert!(uuid::Uuid::parse_str(file.file_name().to_str().unwrap()).is_ok());
-        assert_eq!(std::fs::read(file.path()).unwrap(), bytes);
-        assert!(files.next().is_none());
+    assert!(!reopened.has_blob(&fresh_cid).await.unwrap());
+    assert_eq!(reopened.get_blob(&fresh_cid).await.unwrap(), None);
+    assert_eq!(
+        reopened.get_blob(&pinned_cid).await.unwrap(),
+        Some(pinned.clone())
+    );
+    assert_eq!(pinned_row().await, before);
+    let guard_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob_put_guard")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(guard_rows, 0);
+    assert_eq!(
+        reopened.pinned_cids().await.unwrap(),
+        [pinned_cid.clone()].into_iter().collect()
+    );
+    assert_eq!(
+        reopened.pinned_size_by_user("owner").await.unwrap(),
+        pinned.len() as u64
+    );
+
+    // Only the existing file and the complete newly published orphan can remain.
+    let files: Vec<_> = std::fs::read_dir(&blob_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 2);
+    assert_eq!(std::fs::read(&pinned_path).unwrap(), pinned);
+    let orphan = files.iter().find(|path| **path != pinned_path).unwrap();
+    assert!(uuid::Uuid::parse_str(orphan.file_name().unwrap().to_str().unwrap()).is_ok());
+    assert_eq!(std::fs::read(orphan).unwrap(), fresh);
+
+    for (cid, bytes) in [(&fresh_cid, &fresh), (&pinned_cid, &pinned)] {
+        sqlx::query("INSERT INTO blob_put_parent VALUES ($1)")
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        reopened.put_blob(cid, bytes.clone()).await.unwrap();
+        assert_eq!(
+            reopened.get_blob(cid).await.unwrap().as_deref(),
+            Some(bytes.as_slice())
+        );
     }
+    assert_eq!(pinned_row().await, intact);
+    assert_eq!(
+        reopened.pinned_cids().await.unwrap(),
+        [pinned_cid].into_iter().collect()
+    );
     db.close_backend(reopened).await;
     db.cleanup().await;
 }

@@ -387,7 +387,7 @@ in-place version-1 conversion or automatic deletion is provided.
 
 Stop all users of the backend and retain a consistent offline backup before
 upgrading. Existing tips-only SQL version `2` databases migrate atomically to the
-current schema (`9`). The upgrade adds `size_bytes` and `last_access_tick` when
+current schema (`10`). The upgrade adds `size_bytes` and `last_access_tick` when
 absent and backfills record sizes once. It does not change trust labels or
 Verified tips and does not require a trust reset.
 
@@ -398,7 +398,9 @@ reclaims abandoned and retired derived generations, seeds recency and enforces
 the configured budget before exposing storage. Derived InMemory records and
 recency remain ephemeral.
 
-Reverting the binary does not undo a migration. To roll back, restore a
+Older SQL constructors refuse the version-8 marker; older InMemory readers
+refuse version-5 files. Reverting the binary does not undo a migration.
+To roll back, restore a
 pre-upgrade backup that the older binary supports in a separate location. Do not
 lower the format marker or open an unsupported layout with old software.
 Storage migration support does not imply wire compatibility.
