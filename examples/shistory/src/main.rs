@@ -561,3 +561,36 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>> {
 fn parse_id(value: &str) -> std::result::Result<ID, String> {
     ID::parse(value).map_err(|error| error.to_string())
 }
+
+#[cfg(all(test, feature = "service-read-v1"))]
+mod tests {
+    use eidetica::{service::read_v1::CommitError, transaction::TransactionError};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_deadline_preserves_uncertain_v1_entry() {
+        let entry = ID::from_bytes("uncertain shistory submission");
+        let mut attempts = 0;
+        let result: Result<Option<String>> =
+            capture_with_deadline(EXTENDED_CAPTURE_DEADLINE, async {
+                attempts += 1;
+                Err(TransactionError::V1Submit(CommitError::Uncertain {
+                    entry: entry.clone(),
+                })
+                .into())
+            })
+            .await;
+
+        let eidetica::Error::Transaction(error) =
+            result.expect_err("capture must not report success")
+        else {
+            panic!("capture must preserve the transaction error");
+        };
+        let TransactionError::V1Submit(CommitError::Uncertain { entry: actual }) = *error else {
+            panic!("capture must preserve the uncertain submission: {error:?}");
+        };
+        assert_eq!(actual, entry);
+        assert_eq!(attempts, 1);
+    }
+}
