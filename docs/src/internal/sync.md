@@ -65,7 +65,7 @@ Both transports implement the same `SyncTransport` trait. Multiple transports ca
 
 Outbound ticket, known-peer and background sync prefer Iroh, then custom transports, then explicitly configured HTTP.
 Each tier races up to eight handshakes at a time, trying later addresses as slots open.
-Foreground and background route attempts share a per-engine limit of 128 outstanding handshakes, including recipient proof for queued sends.
+Foreground and background route attempts share a per-engine limit of 128 outstanding handshakes. Direct and incremental send-back handshakes use the same limit, including any recipient proof. The slot is released before transferring entries.
 Local overload is retryable and does not authorize HTTP fallback.
 Route selection cancels losing attempts and performs the tree exchange only on the selected route.
 HTTP is tried only if the non-HTTP routes are absent, unsupported or fail to connect (including a connection-phase timeout).
