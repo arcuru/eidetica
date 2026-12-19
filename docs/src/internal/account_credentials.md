@@ -74,7 +74,7 @@ Synchronous lookups use the session's public compatibility view.
 Existing database watches refresh it when the working state or its Account authority changes; an observed read denial retires it.
 `AccountSession::databases()` and `tracked_database()` read tracking and install mappings from the same verified cut before returning.
 On Unix, passive delivery may lag a writer's reply; managed opens read the selected mappings directly without waiting for callbacks or refreshing the whole compatibility view.
-Embedded writes schedule refreshes before the writer can suspend during publication. The refresh runs after the tree lock is released, even if the writer is cancelled. A working-set write leaves the previous authorized mappings visible until the new sample arrives; an Account authority write clears them immediately. A failed sample clears the view, with delayed retries for transient failures. Writers wait for the first refresh outcome, not for retries or application callbacks.
+Before an embedded write or verification pass can commit, an Instance task takes ownership of the mutation and its publication. Cancelling the caller does not cancel that work or imply rollback. The task releases the tree lock before refreshing mappings. A working-set write leaves the previous authorized mappings visible until the new sample arrives; publishing an Account authority change clears them immediately. A failed sample clears the view, with delayed retries for transient failures. Writers wait for the first refresh outcome, not for retries or application callbacks. Successful inventory reads do not restart the writer's refresh; a newer write or loss of authority fences stale samples.
 
 An edit captures its verified working-set parents before obtaining a fresh Account signer proof, so the proof is not older than a floor inherited from those parents.
 The owning engine compares those parents to the current verified and non-failed cuts and verifies the signed edit before inserting it.
@@ -196,7 +196,8 @@ An unreadable managed Account does not prevent startup or confirmed edits by oth
 If even its policy keys are unknown, dependency inheritance stays blocked until reconciliation succeeds.
 A missing derived policy alone never permits inheritance: sync checks current verified working keys for direct policies, including writes still awaiting projection.
 Retry a pending preference edit with the same inputs; for a key import that reports `LocalStateSyncPending`, the key and its description are already durable, so log in again rather than re-importing it.
-The periodic timer takes the shortest confirmed interval, including intervals on disabled rows. Each refresh rechecks device Read for managed contributions and falls back to 300 seconds when none remain.
+Concurrent `enable_sync` calls install one coordinator. Managed writes that finish during its initial scan trigger reconciliation before installation, without requiring a later edit.
+Preference writes reject an explicit zero interval. The periodic timer ignores persisted zeros and takes the shortest confirmed positive interval, including intervals on disabled rows. Each refresh rechecks device Read for managed contributions and falls back to 300 seconds when none remain.
 
 Embedded convenience path:
 
