@@ -490,6 +490,42 @@ advertising an HTTP address does not enable fallback. If you rely on an HTTP add
 an older version, re-add it with `add_peer_address` or `register_sync_peer`.
 See [internal transport options](../internal/sync.md#transport-options) for details.
 
+### Recover a large history over HTTP
+
+An authorized cold pull can exceed Iroh's 1 MiB encoded response limit. The
+request fails with a response read error (`stream too long`); even a configured
+HTTP alternative is not tried after a transfer starts. Retrying the same pull
+over Iroh with unchanged tips won't make the response smaller.
+
+To pull from the **same peer** without changing access grants:
+
+1. On the serving installation, keep the database shared. Register the HTTP
+   transport as shown [above](#http), start just that listener with
+   `accept_connections_on("http")`, and get its origin with
+   `get_server_address_for("http")`. Send the origin through a trusted channel.
+   Use plaintext HTTP only
+   over loopback or a trusted link that protects the traffic end to end, such
+   as an authenticated encrypted tunnel. Otherwise use a trusted HTTPS origin.
+   Request signatures do not encrypt the history or authenticate a plaintext
+   HTTP server.
+2. On the receiver, register `HttpTransport` (no listener required). When no
+   other sync is running for this peer, save its original routes with
+   `get_peer_addresses(&owner, None)`, where `owner` is the already-known
+   Instance public key. Add the trusted route with
+   `sync.add_peer_address(&owner, Address::http(origin)).await?`, then use
+   `remove_peer_address(&owner, &address)` to leave only that route for the
+   retry. Leaving an Iroh address in the list still prefers Iroh.
+3. Call `sync.sync_tree_with_peer_as(&owner, &database_id, signing_key).await`
+   with the same authorized key as before (`None` for the enrolled device key).
+   This checks the handshake against `owner` before the tree exchange; don't
+   substitute an address-only pull that discovers whichever peer answers.
+   Restore the saved addresses with `add_peer_address` after the attempt, even
+   on error. Remove the HTTP address if it was added only for recovery.
+4. Check the replica's Verified snapshot and read the expected data. HTTP can
+   pull protected history but does not perform protected pushes. If the
+   response exceeds HTTP's default 64 MiB budget, follow the receiver-side
+   limit instructions [above](#http). There is no history pagination.
+
 ## Troubleshooting
 
 | Symptom                              | Check                                                                                                            |

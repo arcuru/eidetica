@@ -110,6 +110,8 @@ If the second laptop already holds a private Team replica that its device key ca
 
 Pending doesn't grant access. A successful membership request confirms that the second laptop has verified its explicit device grant on Team. That alone does not make a target readable: each target must adopt the grant in its Verified history, for example through an ordinary write using the existing `team.open_database(target_id)` signing context. No per-target Auth edit is needed. Once each target adopts the grant, the two pulls can bring their replicas up to date. If the owner has on-commit sync enabled, it can also send new entries to that device over Iroh.
 
+If either authorized target pull exceeds Iroh's response limit, [retry that pull explicitly over HTTP](synchronization_guide.md#recover-a-large-history-over-http) using the same owner and device key. This is not an automatic fallback or a second membership request.
+
 A target's delegation bounds still apply, including any minimum permission that promotes Read. Enrollment neither opens an Account session nor changes its write signer. `request_device_membership` uses the same ordinary bootstrap when the selected root is an Account database; sharing that Account and configuring a login on another installation are separate steps in [linked Accounts](linked_accounts.md#reuse-the-root-on-another-installation).
 
 ### Remove the device's membership
