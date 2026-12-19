@@ -2,7 +2,7 @@
 
 use crate::{
     Database, Error, Instance, Result, Transaction,
-    auth::AuthSettings,
+    auth::{AuthSettings, SigKey},
     crdt::Doc,
     database::DatabaseKey,
     entry::ID,
@@ -52,6 +52,12 @@ impl Account {
     /// Stable Account identity: the root ID of the Account database.
     pub fn id(&self) -> &ID {
         self.database.root_id()
+    }
+
+    /// The exact signature identity bound to this handle, including any delegation path.
+    /// Returns `None` if no key is configured. This does not check current permission.
+    pub fn auth_identity(&self) -> Option<&SigKey> {
+        self.database.auth_identity()
     }
 
     pub(crate) fn reference_store(namespace: &str) -> String {

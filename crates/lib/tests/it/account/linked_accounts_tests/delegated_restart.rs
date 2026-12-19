@@ -203,7 +203,6 @@ async fn exercise_restart(connected: bool) -> Result<()> {
                 );
                 assert!(local.key_mapping(&key, root)?.is_none());
                 let path = fetched
-                    .database()
                     .auth_identity()
                     .expect("explicit Identity path")
                     .clone();
@@ -258,8 +257,8 @@ async fn exercise_restart(connected: bool) -> Result<()> {
             assert_eq!(reopened.account().id(), root);
             assert_eq!(reopened.account().get_name().await?, "Group");
             assert!(reopened.account_info().is_none());
+            assert_eq!(reopened.account().auth_identity(), Some(&path));
             let db = reopened.account().database();
-            assert_eq!(db.auth_identity(), Some(&path));
             // The delegated permission resolver runs on the host. Connected
             // clients exercise the bound through the signed write and the
             // denied Auth edit, not a client-side cross-tree permission query.
