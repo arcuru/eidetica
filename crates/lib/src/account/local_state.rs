@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock, RwLock, Weak},
+    time::Duration,
 };
+use tokio::sync::{oneshot, watch};
 
 use crate::instance::{ManagedAccountViewRegistration, WriteCallback};
 
@@ -63,6 +65,20 @@ impl MappingSampleStep {
 struct MappingObservation {
     revision: u64,
     keys: Option<BTreeMap<String, AccountKey>>,
+    refresh: Option<MappingRefresh>,
+}
+
+struct MappingRefresh {
+    // The latest writer on either root subsumes earlier releases on that
+    // root. A working-tree release cannot subsume an authority-tree release.
+    releases: [Option<oneshot::Receiver<()>>; 2],
+    attempted: watch::Sender<u64>,
+}
+
+enum RefreshNext {
+    Done,
+    WriterPending,
+    Backoff,
 }
 
 impl MappingView {
@@ -71,6 +87,7 @@ impl MappingView {
             state: RwLock::new(MappingObservation {
                 revision: 0,
                 keys: Some(keys),
+                refresh: None,
             }),
             source: OnceLock::new(),
             registration: OnceLock::new(),
@@ -171,7 +188,141 @@ impl MappingView {
         true
     }
 
-    pub(crate) async fn refresh(&self) -> Result<()> {
+    /// Fence stale samples and give the embedded refresh worker its release
+    /// barrier before the writer can suspend. A benign working-set write
+    /// preserves the last authorized view while waiting for a new sample.
+    pub(crate) fn enqueue_refresh(
+        self: &Arc<Self>,
+        tree: &ID,
+        released: oneshot::Receiver<()>,
+    ) -> (u64, watch::Receiver<u64>) {
+        let (working, _) = self.source.get().expect("registered mapping view");
+        let authority_write = tree != working.root_id();
+        let mut state = self.state.write().unwrap();
+        state.revision += 1;
+        if authority_write {
+            state.keys = None;
+        }
+        let revision = state.revision;
+        let refresh = state.refresh.get_or_insert_with(|| {
+            let (attempted, _) = watch::channel(0);
+            tokio::spawn(Self::run_refresh(Arc::downgrade(self)));
+            MappingRefresh {
+                releases: [None, None],
+                attempted,
+            }
+        });
+        refresh.releases[usize::from(authority_write)] = Some(released);
+        (revision, refresh.attempted.subscribe())
+    }
+
+    async fn run_refresh(weak: Weak<Self>) {
+        const FIRST_RETRY: Duration = Duration::from_millis(25);
+        const MAX_RETRY: Duration = Duration::from_secs(1);
+        let mut delay = FIRST_RETRY;
+        loop {
+            let Some(view) = weak.upgrade() else { return };
+            let (revision, releases) = {
+                let mut state = view.state.write().unwrap();
+                let releases = std::mem::take(&mut state.refresh.as_mut().unwrap().releases);
+                (state.revision, releases)
+            };
+            if releases.iter().any(Option::is_some) {
+                drop(view);
+                for released in releases.into_iter().flatten() {
+                    // Cancellation drops the sender after releasing the lock.
+                    let _ = released.await;
+                }
+                delay = FIRST_RETRY;
+                continue;
+            }
+
+            let (database, _) = view.source.get().expect("registered mapping view");
+            let sample = Self::read_embedded(
+                database.clone(),
+                #[cfg(test)]
+                view.sample_steps.lock().unwrap().pop_front(),
+            );
+            drop(view);
+            let result = sample.await;
+
+            let Some(view) = weak.upgrade() else { return };
+            let (keys, error) = match result {
+                Ok(keys) => (Some(keys), None),
+                Err(error) => (None, Some(error)),
+            };
+            let retry = error.as_ref().is_some_and(retry_mapping_read);
+            let (attempted, next) = view.finish_refresh(revision, keys, retry);
+            drop(view);
+            if let Some(attempted) = attempted {
+                let first = attempted.send_replace(revision) == 0;
+                // A dropped writer doesn't drop the work, and an older
+                // writer can be acknowledged by a coalesced newer attempt.
+                if let Some(error) = error
+                    && (first || !retry)
+                {
+                    tracing::warn!(%error, "local Account mapping view unavailable");
+                }
+            }
+            match next {
+                RefreshNext::Done => return,
+                RefreshNext::WriterPending => continue,
+                RefreshNext::Backoff => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(MAX_RETRY);
+                }
+            }
+        }
+    }
+
+    async fn read_embedded(
+        database: Database,
+        #[cfg(test)] step: Option<MappingSampleStep>,
+    ) -> Result<BTreeMap<String, AccountKey>> {
+        #[cfg(test)]
+        if let Some(step) = &step {
+            step.before_read()?;
+        }
+        // Read the working cut with live Account authority, not a cached
+        // verdict from the delegated identity in the handle.
+        let result = local_db::WorkingSet::read(&database).await;
+        #[cfg(test)]
+        if let Some(step) = step {
+            step.after_read().await;
+        }
+        Ok(compose(PrivateState::default(), result?).keys)
+    }
+
+    /// Settle the current revision, or leave a newer sample to the worker.
+    fn finish_refresh(
+        &self,
+        revision: u64,
+        keys: Option<BTreeMap<String, AccountKey>>,
+        retry: bool,
+    ) -> (Option<watch::Sender<u64>>, RefreshNext) {
+        let mut state = self.state.write().unwrap();
+        let refresh = state.refresh.as_ref().unwrap();
+        if state.revision != revision {
+            let next = if refresh.releases.iter().any(Option::is_some) {
+                RefreshNext::WriterPending
+            } else {
+                RefreshNext::Backoff
+            };
+            return (None, next);
+        }
+        let attempted = refresh.attempted.clone();
+        state.revision += 1;
+        state.keys = keys;
+        let next = if retry {
+            RefreshNext::Backoff
+        } else {
+            state.refresh = None;
+            RefreshNext::Done
+        };
+        (Some(attempted), next)
+    }
+
+    async fn refresh(&self) -> Result<()> {
         let (database, scope) = self.source.get().ok_or_else(invalid_state)?;
         let Some(scope) = scope.upgrade() else {
             return Ok(());
@@ -179,23 +330,13 @@ impl MappingView {
         let instance = database.instance()?;
         for _ in 0..MAPPING_VIEW_ATTEMPTS {
             let revision = self.revision();
-            #[cfg(test)]
-            let step = self.sample_steps.lock().unwrap().pop_front();
             let result = async {
-                #[cfg(test)]
-                if let Some(step) = &step {
-                    step.before_read()?;
-                }
                 scope.require_live(&instance)?;
                 let public = local_db::WorkingSet::read(database).await?;
                 scope.require_live(&instance)?;
                 Ok(public)
             }
             .await;
-            #[cfg(test)]
-            if let Some(step) = step {
-                step.after_read().await;
-            }
             match result {
                 Ok(public) => {
                     if self.publish(
@@ -213,6 +354,26 @@ impl MappingView {
             }
         }
         Err(super::AccountError::LocalStateContended.into())
+    }
+}
+
+fn retry_mapping_read(error: &Error) -> bool {
+    use crate::{auth::AuthError, backend::BackendError, state::StateError};
+
+    match error {
+        Error::Io(_) | Error::State(StateError::Refused | StateError::UnavailableHistory) => true,
+        Error::Backend(error) => match error.as_ref() {
+            BackendError::FileIo { .. } => true,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            BackendError::SqlxError { .. } => true,
+            _ => false,
+        },
+        Error::Auth(error) => match error.as_ref() {
+            AuthError::DelegatedTreeLoadFailed { source, .. } => retry_mapping_read(source),
+            AuthError::DelegatedTreeUnsynced { .. } => true,
+            _ => false,
+        },
+        _ => false,
     }
 }
 
