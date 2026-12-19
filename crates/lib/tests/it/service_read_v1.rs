@@ -3,11 +3,11 @@
 use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use eidetica::{
-    Database, DatabaseKey, Instance, NewAccount,
-    auth::{AuthKey, Permission, PrivateKey},
+    Database, DatabaseKey, Error, Instance, NewAccount,
+    auth::{AuthKey, KeyHint, Permission, PrivateKey, SigKey},
     crdt::Doc,
     service::read_v1::{ReadClient, ReadError, ReadServer},
-    state::{ReadScope, StateReader},
+    state::{ReadScope, StateError, StateReader},
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -69,6 +69,36 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
         .await?;
     let granted = client.capture(&member, root).await?;
     assert_eq!(granted.at, native);
+
+    // The name matches no grant: both clients must prefer the matching key.
+    let with_hint = |pubkey| {
+        DatabaseKey::with_identity(
+            member.signing_key().clone(),
+            SigKey::Direct {
+                hint: KeyHint {
+                    name: Some("unregistered-name".into()),
+                    ..KeyHint::from_pubkey(&pubkey)
+                },
+            },
+        )
+    };
+    let combined = with_hint(member.public_key());
+    let native = StateReader::new(&instance, &combined)
+        .capture(root, ReadScope::Verified)
+        .await?;
+    assert_eq!(client.capture(&combined, root).await?.at, native);
+    let mismatch = with_hint(owner.public_key());
+    assert!(matches!(
+        StateReader::new(&instance, &mismatch)
+            .capture(root, ReadScope::Verified)
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
+    assert!(matches!(
+        client.capture(&mismatch, root).await,
+        Err(ReadError::Denied)
+    ));
+
     let key = member.public_key();
     db.with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&key).await })
         .await?;

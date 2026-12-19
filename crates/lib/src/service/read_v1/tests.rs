@@ -9,8 +9,11 @@ use tokio::{
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{
     Request, Response, Status, Streaming,
+    body::Body,
+    codegen::http,
     transport::{Endpoint, Server},
 };
+use tower::util::MapResponseLayer;
 
 use crate::{
     Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
@@ -58,6 +61,9 @@ enum Script {
     LostTrailers,
 }
 
+#[derive(Clone, Copy)]
+struct ScriptedRead;
+
 #[tonic::async_trait]
 impl reads_server::Reads for Script {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
@@ -79,7 +85,7 @@ impl reads_server::Reads for Script {
         use read_frame::Frame;
         let script = *self;
         let mut input = request.into_inner();
-        Ok(Response::new(Box::pin(async_stream::try_stream! {
+        let stream: Self::ReadStream = Box::pin(async_stream::try_stream! {
             let Some(read_input::Frame::Query(query)) = input.message().await?.and_then(|m| m.frame) else {
                 Err(Status::invalid_argument("expected query"))?;
                 return;
@@ -126,7 +132,10 @@ impl reads_server::Reads for Script {
                 tokio::task::yield_now().await;
                 Err(Status::unavailable("injected loss after Complete"))?;
             }
-        })))
+        });
+        let mut response = Response::new(stream);
+        response.extensions_mut().insert(ScriptedRead);
+        Ok(response)
     }
 }
 
@@ -138,12 +147,41 @@ async fn scripted_capture_with(
     script: Script,
     key: DatabaseKey,
 ) -> Result<super::Source, ReadError> {
+    scripted_capture_with_status(script, key, false, false).await
+}
+
+async fn scripted_capture_with_status(
+    script: Script,
+    key: DatabaseKey,
+    initial_ok: bool,
+    omit_trailers: bool,
+) -> Result<super::Source, ReadError> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
     let (stop, shutdown) = oneshot::channel::<()>();
     let task = tokio::spawn(
         Server::builder()
+            // Inject at the HTTP layer: Tonic strips reserved status metadata
+            // from the service's gRPC response before encoding it.
+            .layer(MapResponseLayer::new(
+                move |mut response: http::Response<Body>| {
+                    if response.extensions().get::<ScriptedRead>().is_some() {
+                        if initial_ok {
+                            response
+                                .headers_mut()
+                                .insert("grpc-status", http::HeaderValue::from_static("0"));
+                        }
+                        if omit_trailers {
+                            response = response.map(|body| {
+                                let data = axum::body::Body::new(body).into_data_stream();
+                                Body::new(axum::body::Body::from_stream(data))
+                            });
+                        }
+                    }
+                    response
+                },
+            ))
             .add_service(reads_server::ReadsServer::new(script))
             .serve_with_incoming_shutdown(incoming, async {
                 let _ = shutdown.await;
@@ -229,6 +267,20 @@ async fn capture_requires_terminal_and_clean_trailers() {
         let result = scripted_capture(script).await;
         assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
     }
+    let result = scripted_capture_with_status(Script::EarlyLimit, key(), false, true).await;
+    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+}
+
+#[tokio::test]
+async fn capture_rejects_initial_ok_without_trailers() {
+    let result = scripted_capture_with_status(Script::EarlyLimit, key(), true, true).await;
+    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+}
+
+#[tokio::test]
+async fn capture_rejects_initial_ok_with_failed_trailers() {
+    let result = scripted_capture_with_status(Script::LostTrailers, key(), true, false).await;
+    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
 }
 
 #[tokio::test]

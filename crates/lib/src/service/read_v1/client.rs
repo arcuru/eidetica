@@ -103,11 +103,16 @@ impl ReadClient {
         let mut rpc = self.rpc.clone();
         let mut request = tonic::Request::new(ReceiverStream::new(recv));
         request.set_timeout(CALL_TIMEOUT);
-        let mut body = timeout_at(deadline, rpc.read(request))
+        let response = timeout_at(deadline, rpc.read(request))
             .await
             .map_err(|_| ReadError::Incomplete)?
-            .map_err(|_| ReadError::Incomplete)?
-            .into_inner();
+            .map_err(|_| ReadError::Incomplete)?;
+        // Tonic treats an initial status as trailers-only and then does not
+        // validate the final status. Capture requires frames and OK trailers.
+        if response.metadata().contains_key("grpc-status") {
+            return Err(ReadError::Incomplete);
+        }
+        let mut body = response.into_inner();
         let challenge = match receive(&mut body, deadline).await? {
             Some(read_frame::Frame::Challenge(challenge)) => challenge,
             Some(read_frame::Frame::End(end)) => {
