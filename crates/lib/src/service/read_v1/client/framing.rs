@@ -5,14 +5,15 @@ use std::{
 
 use http_body::{Body as HttpBody, Frame};
 use tonic::{
-    Status,
+    Code, Status,
     body::Body,
     codegen::{Bytes, http::Response},
     transport::Channel,
 };
 use tower::util::MapResponse;
 
-pub(super) type CheckedChannel = MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
+pub(in crate::service::read_v1) type CheckedChannel =
+    MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
 
 pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
     // Tonic accepts OK trailers even on HTTP errors. Both RPCs require a
@@ -110,10 +111,19 @@ impl HttpBody for CheckedBody {
         {
             // Tonic reads only the first status. Details are only valid for
             // non-OK status; never let Tonic decode them on this path either.
-            if !trailers.get_all(Status::GRPC_STATUS).iter().eq(["0"])
-                || trailers.contains_key(Status::GRPC_STATUS_DETAILS)
-            {
+            let statuses = trailers.get_all(Status::GRPC_STATUS);
+            let mut values = statuses.iter();
+            let (Some(value), None, false) = (
+                values.next(),
+                values.next(),
+                trailers.contains_key(Status::GRPC_STATUS_DETAILS),
+            ) else {
                 return Poll::Ready(Some(Err(Status::internal("invalid gRPC completion"))));
+            };
+            // Preserve typed RPC errors without letting Tonic decode their metadata.
+            let code = Code::from_bytes(value.as_bytes());
+            if code != Code::Ok {
+                return Poll::Ready(Some(Err(Status::new(code, "gRPC call failed"))));
             }
         }
         Poll::Ready(frame.map(Ok))

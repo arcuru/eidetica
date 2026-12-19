@@ -118,19 +118,26 @@ impl Plan {
         {
             return Err(ReadError::Unsupported);
         }
-        let database = id(&request.database)?;
-        let key =
-            PublicKey::from_prefixed_string(&request.public_key).map_err(|_| ReadError::Denied)?;
-        if key.to_prefixed_string() != request.public_key {
+        Self::parse_signer(&request.database, &request.public_key, request.identity)
+    }
+
+    pub fn parse_signer(
+        database: &str,
+        public_key: &str,
+        identity: Option<SignerIdentity>,
+    ) -> Result<Self, ReadError> {
+        let database = id(database)?;
+        let key = PublicKey::from_prefixed_string(public_key).map_err(|_| ReadError::Denied)?;
+        if key.to_prefixed_string() != public_key {
             return Err(ReadError::Denied);
         }
-        let identity = request.identity.ok_or(ReadError::Denied)?;
+        let identity = identity.ok_or(ReadError::Denied)?;
         if identity.delegation.len() > MAX_DELEGATION_STEPS {
             return Err(ReadError::Limit);
         }
         use signer_identity::Hint;
         let hint = match identity.hint {
-            Some(Hint::Key(k)) if k == request.public_key => KeyHint::from_pubkey(&key),
+            Some(Hint::Key(k)) if k == public_key => KeyHint::from_pubkey(&key),
             Some(Hint::Name(name)) => KeyHint::from_name(name),
             Some(Hint::Global(true)) if identity.delegation.is_empty() => KeyHint::global(&key),
             _ => return Err(ReadError::Denied),
@@ -159,11 +166,13 @@ impl Plan {
 
     // A canonical, length-delimited semantic transcript; not Protobuf bytes.
     pub fn transcript(&self, challenge: &Challenge) -> Vec<u8> {
-        fn field(dst: &mut Vec<u8>, data: &[u8]) {
-            dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            dst.extend_from_slice(data);
-        }
-        let mut dst = b"eidetica.service.v1/Reads/Read\0".to_vec();
+        let mut dst = self.signer_transcript(b"eidetica.service.v1/Reads/Read\0", challenge);
+        dst.push(1); // Capture has no caller-supplied fields.
+        dst
+    }
+
+    pub fn signer_transcript(&self, domain: &[u8], challenge: &Challenge) -> Vec<u8> {
+        let mut dst = domain.to_vec();
         dst.extend_from_slice(&REVISION.to_be_bytes());
         field(&mut dst, &challenge.producer);
         field(&mut dst, &challenge.nonce);
@@ -186,7 +195,6 @@ impl Plan {
         for step in path {
             field(&mut dst, step.tree.to_string().as_bytes());
         }
-        dst.push(1); // Capture has no caller-supplied fields.
         dst
     }
 
@@ -198,4 +206,9 @@ impl Plan {
             format: Format::Snapshot.into(),
         }
     }
+}
+
+pub(super) fn field(dst: &mut Vec<u8>, data: &[u8]) {
+    dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    dst.extend_from_slice(data);
 }

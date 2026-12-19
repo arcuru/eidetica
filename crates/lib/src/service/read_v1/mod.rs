@@ -5,6 +5,7 @@
 //! identify the serving incarnation within the locally trusted socket, not an
 //! independently authenticated remote or an independently verified replica.
 
+mod blob;
 mod client;
 mod server;
 mod wire;
@@ -41,6 +42,15 @@ pub enum ReadError {
     LocalLimit,
     #[error("read resource limit exceeded")]
     Limit,
+    #[error("no verified blob range for {cid}: {attempt:?}")]
+    BlobUnavailable {
+        cid: ID,
+        attempt: crate::blob::BlobFetchAttempt,
+    },
+    #[error("daemon sync is disabled")]
+    BlobSyncDisabled,
+    #[error("daemon could not verify the blob range")]
+    BlobInvalid,
     #[error("invalid service read data: {0}")]
     InvalidData(&'static str),
     #[error("read did not reach clean completion")]

@@ -3,13 +3,106 @@
 use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use eidetica::{
-    Database, DatabaseKey, Error, Instance, NewAccount,
+    Database, DatabaseKey, Error, ID, Instance, NewAccount,
     auth::{AuthKey, KeyHint, Permission, PrivateKey, SigKey},
     crdt::Doc,
     service::read_v1::{ReadClient, ReadError, ReadServer},
     state::{ReadScope, StateError, StateReader},
 };
 use tokio::{sync::watch, time::timeout};
+
+use crate::helpers::LocalBackendTestExt;
+
+#[tokio::test]
+async fn v1_blob_range_requires_current_read_and_admits_before_touch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("read.sock");
+    let (instance, _) = Instance::create_backend(
+        crate::helpers::test_backend().await,
+        NewAccount::passwordless("admin"),
+    )
+    .await?;
+    let owner = DatabaseKey::new(PrivateKey::generate());
+    let reader = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let root = db.root_id();
+    let cid = instance.put_blob(vec![0xab; 128 * 1024]).await?;
+    let engine = instance.backend().engine();
+    engine.touch_blob_accessed(&cid, 1).await?;
+    let accessed = async || {
+        engine
+            .all_blob_meta()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|meta| meta.cid == cid)
+            .unwrap()
+            .last_accessed
+    };
+    let server = ReadServer::bind(instance.clone(), &path).await?;
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await?;
+
+    for (signer, root) in [
+        (&reader, root),
+        (&owner, &ID::from_dagcbor_bytes(b"unknown")),
+    ] {
+        assert!(matches!(
+            client.fetch_blob_range(signer, root, &cid, 0..1).await,
+            Err(ReadError::Denied)
+        ));
+    }
+    assert!(matches!(
+        client.fetch_blob_range(&owner, root, root, 0..1).await,
+        Err(ReadError::InvalidData(_))
+    ));
+    assert!(matches!(
+        client
+            .fetch_blob_range(&owner, root, &cid, 0..u64::MAX)
+            .await,
+        Err(ReadError::Limit)
+    ));
+    assert_eq!(
+        accessed().await,
+        1,
+        "refused read must not refresh local recency"
+    );
+
+    let key = reader.public_key();
+    db.with_transaction(|tx| async move {
+        tx.get_settings()?
+            .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+            .await
+    })
+    .await?;
+    assert_eq!(
+        client.fetch_blob_range(&reader, root, &cid, 3..7).await?,
+        Some(vec![0xab; 4])
+    );
+    assert!(
+        accessed().await > 1,
+        "accepted local read keeps existing recency behavior"
+    );
+    let key = reader.public_key();
+    db.with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&key).await })
+        .await?;
+    assert!(matches!(
+        client.fetch_blob_range(&reader, root, &cid, 3..7).await,
+        Err(ReadError::Denied)
+    ));
+    assert!(matches!(
+        client
+            .fetch_blob_range(&owner, root, &ID::from_bytes(b"missing"), 0..1)
+            .await,
+        Err(ReadError::BlobSyncDisabled)
+    ));
+
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task).await???;
+    Ok(())
+}
 
 #[tokio::test]
 async fn capture_pins_one_verified_cut_without_granting_a_session()

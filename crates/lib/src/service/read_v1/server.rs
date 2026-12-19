@@ -26,8 +26,8 @@ use super::{ReadError, client::framing::CheckedBody, wire::*};
 #[cfg(test)]
 mod tests;
 
-const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
-const WORK_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const CAPTURE_ENTRIES: usize = 2048;
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const CAPTURE_DISCOVERED: usize = 8192;
@@ -107,6 +107,7 @@ struct ReadService {
 #[tonic::async_trait]
 impl reads_server::Reads for ReadService {
     type ReadStream = ReadFrames;
+    type FetchBlobRangeStream = super::blob::BlobFrames;
 
     async fn get_capabilities(
         &self,
@@ -115,7 +116,27 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
+            fetch_blob_range: true,
         }))
+    }
+
+    async fn fetch_blob_range(
+        &self,
+        request: Request<Streaming<FetchBlobRangeInput>>,
+    ) -> Result<Response<Self::FetchBlobRangeStream>, Status> {
+        let Ok(permit) = self.reads.clone().try_acquire_owned() else {
+            // Use trailers, not an initial status that bypasses framing checks.
+            let frames = futures_util::stream::iter([Err(Status::resource_exhausted(
+                "read admission limit",
+            ))]);
+            return Ok(Response::new(Box::pin(frames)));
+        };
+        Ok(Response::new(super::blob::serve(
+            self.instance.clone(),
+            self.producer,
+            InputLease::new(permit),
+            request.into_inner(),
+        )))
     }
 
     async fn read(
@@ -182,14 +203,14 @@ impl reads_server::Reads for ReadService {
 
 // Output flow control can stop polling the response while it owns a slot.
 // Only permit expiry runs separately; request and backend work stay in the stream.
-struct InputLease {
+pub(super) struct InputLease {
     permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     deadline: Instant,
     timer: JoinHandle<()>,
 }
 
 impl InputLease {
-    fn new(permit: OwnedSemaphorePermit) -> Self {
+    pub(super) fn new(permit: OwnedSemaphorePermit) -> Self {
         let permit = Arc::new(Mutex::new(Some(permit)));
         let deadline = Instant::now() + PROOF_TIMEOUT;
         let weak = Arc::downgrade(&permit);
@@ -206,22 +227,26 @@ impl InputLease {
         }
     }
 
-    fn check_deadline(&self) -> Result<(), Status> {
+    pub(super) fn check_deadline(&self) -> Result<(), Status> {
         if Instant::now() >= self.deadline {
             return Err(proof_timed_out());
         }
         Ok(())
     }
 
+    pub(super) async fn message<T>(&self, input: &mut Streaming<T>) -> Result<Option<T>, Status> {
+        self.check_deadline()?;
+        let message = timeout_at(self.deadline, input.message()).await;
+        self.check_deadline()?;
+        message.map_err(|_| proof_timed_out())?
+    }
+
     async fn next_input(
         &self,
         input: &mut Streaming<ReadInput>,
     ) -> Result<Option<read_input::Frame>, Status> {
-        self.check_deadline()?;
-        let message = timeout_at(self.deadline, input.message()).await;
-        self.check_deadline()?;
-        message
-            .map_err(|_| proof_timed_out())??
+        self.message(input)
+            .await?
             .map(|m| {
                 m.frame
                     .ok_or_else(|| Status::invalid_argument("unknown input frame"))
@@ -229,7 +254,7 @@ impl InputLease {
             .transpose()
     }
 
-    fn take(self) -> Result<OwnedSemaphorePermit, Status> {
+    pub(super) fn take(self) -> Result<OwnedSemaphorePermit, Status> {
         let mut permit = self.permit.lock().unwrap();
         self.check_deadline()?;
         permit.take().ok_or_else(proof_timed_out)
