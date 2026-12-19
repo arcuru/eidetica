@@ -1921,14 +1921,15 @@ impl Instance {
             .get(tree_id)
             .cloned()
             .unwrap_or_default();
-        let account_views: Vec<_> = registered
-            .into_iter()
-            .filter_map(|view| view.upgrade())
-            .collect();
-        // Fence in-flight samples before dropping the writer lock. Only
-        // internal Account views participate, never arbitrary callbacks.
-        for view in &account_views {
-            view.invalidate();
+        // On cancellation locals drop in reverse declaration order. Release
+        // the lock before dropping the senders that unblock refresh workers.
+        let mut releases = Vec::with_capacity(registered.len());
+        let guard = guard;
+        let mut attempts = Vec::with_capacity(registered.len());
+        for view in registered.into_iter().filter_map(|view| view.upgrade()) {
+            let (release, released) = tokio::sync::oneshot::channel();
+            attempts.push(view.enqueue_refresh(tree_id, released));
+            releases.push(release);
         }
         #[cfg(test)]
         mapping_publication_tests::pause_publication().await;
@@ -1971,10 +1972,13 @@ impl Instance {
             }
         }
         drop(guard);
-        for view in account_views {
-            if let Err(error) = Box::pin(view.refresh()).await {
-                tracing::warn!(%error, "local Account mapping view unavailable");
-            }
+        // Release all workers before waiting on any one of them. A first
+        // outcome (success or fail-closed) suffices; retries outlive the call.
+        for release in releases {
+            let _ = release.send(());
+        }
+        for (revision, mut attempted) in attempts {
+            let _ = attempted.wait_for(|attempt| *attempt >= revision).await;
         }
         // Watch reads can fail after the write commits. Still notify sync of eligible writes.
         if run_hooks {
