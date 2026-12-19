@@ -105,6 +105,9 @@ impl AccountSession {
             }
             .into());
         }
+        if active.is_none() {
+            SyncSettings::validate_interval(sync_settings.interval_seconds)?;
+        }
         // Keep the embedded exchange off the caller's stack while polling
         // verified history and routing.
         let bootstrap =

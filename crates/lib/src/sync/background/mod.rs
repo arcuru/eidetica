@@ -314,7 +314,10 @@ impl BackgroundSync {
                 }
             };
             match candidate {
-                Ok(interval) => minimum = minimum.into_iter().chain(interval).min(),
+                // A legacy native projection can contain zero. It cannot arm a timer.
+                Ok(interval) => {
+                    minimum = minimum.into_iter().chain(interval.filter(|&s| s > 0)).min()
+                }
                 Err(error) => warn!(%target, %error, "Could not read periodic sync interval"),
             }
         }
@@ -342,7 +345,11 @@ impl BackgroundSync {
             };
             match preference {
                 Ok(settings) => {
-                    minimum = minimum.into_iter().chain(settings.interval_seconds).min()
+                    // Discard zero before choosing a minimum across linked Accounts.
+                    minimum = minimum
+                        .into_iter()
+                        .chain(settings.interval_seconds.filter(|&s| s > 0))
+                        .min();
                 }
                 Err(error) => {
                     warn!(%account, %target, %error, "Could not read managed periodic sync interval")

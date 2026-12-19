@@ -1899,6 +1899,7 @@ impl AccountSession {
     /// # Errors
     /// - Returns `NoSigKeyFound` if no SigKey can be found for the specified key
     /// - Returns `KeyNotFound` if the specified key_id doesn't exist
+    /// - Returns `InvalidSyncInterval` if the explicit interval is zero
     pub async fn track_database(
         &mut self,
         database_id: impl Into<ID>,
@@ -1958,6 +1959,7 @@ impl AccountSession {
                 key_id: key_id.to_string(),
                 database_id: tracked.database_id.clone(),
             })?;
+        SyncSettings::validate_interval(tracked.sync_settings.interval_seconds)?;
         let result = self
             .update_local_state(|state| {
                 Self::map_key_in_state(state, key_id, &tracked.database_id, sigkey.clone())?;
@@ -2035,6 +2037,7 @@ impl AccountSession {
     /// global runtime control or distributed CAS. Caller-held sessions only
     /// update their session-local state, without enabling background sync.
     /// A failed acknowledgement is not proof of rollback; reload before retrying.
+    /// An explicit interval must be greater than zero, even when sync is disabled.
     pub async fn set_sync_preferences(
         &mut self,
         database_id: &ID,
@@ -2049,6 +2052,7 @@ impl AccountSession {
         if database.current_permission().await? < Permission::Read {
             return Err(AccountError::InsufficientPermissions.into());
         }
+        SyncSettings::validate_interval(interval_seconds)?;
         self.update_local_state(|state| {
             let current = state
                 .databases
