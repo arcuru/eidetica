@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
+use futures_util::FutureExt;
 use tokio::net::{
     UnixStream,
     unix::{OwnedReadHalf, OwnedWriteHalf},
@@ -446,6 +447,30 @@ impl WeakRemoteConnection {
     }
 }
 
+/// The caller can disappear while the runtime is driving its write. Serialize
+/// cancellation with starting the frame and completing it under the writer lock.
+#[derive(Default)]
+enum Submission {
+    #[default]
+    Queued,
+    Writing,
+    Finished,
+}
+
+struct CancelSubmission<'a> {
+    inner: &'a RemoteConnectionInner,
+    state: Arc<std::sync::Mutex<Submission>>,
+}
+
+impl Drop for CancelSubmission<'_> {
+    fn drop(&mut self) {
+        let previous = std::mem::replace(&mut *self.state.lock().unwrap(), Submission::Finished);
+        if matches!(previous, Submission::Writing) {
+            self.inner.mark_dead();
+        }
+    }
+}
+
 /// An interrupted frame cannot share its connection with another request.
 /// Dropping an owned write half shuts down the socket's write side immediately.
 struct FrameWriteGuard<'a> {
@@ -666,32 +691,39 @@ impl RemoteConnection {
         admission: Option<Admission>,
         retry: Option<Arc<AtomicBool>>,
     ) -> crate::Result<ServiceResponse> {
-        let wait = if let Ok(writer) = self.inner.writer.try_lock() {
-            self.write_locked(req, writer, admission, retry).await?
-        } else {
-            // Tokio reserves a released mutex for its next waiter. Never let
-            // a suspended caller park that reservation. Keep only one write
-            // per outstanding call and cancel it when the receiver goes away.
-            let conn = Self {
-                inner: self.inner.clone(),
-                _live: None,
-                signer: None,
-            };
-            let (mut tx, rx) = oneshot::channel();
-            self.inner.runtime.spawn(async move {
-                let writer = tokio::select! {
-                    biased;
-                    _ = tx.closed() => return,
-                    writer = conn.inner.writer.lock() => writer,
-                };
-                tokio::select! {
-                    biased;
-                    _ = tx.closed() => (),
-                    result = conn.write_locked(req, writer, admission, retry) => { let _ = tx.send(result); }
-                }
-            });
-            rx.await.map_err(|_| connection_aborted())??
+        let conn = Self {
+            inner: self.inner.clone(),
+            _live: None,
+            signer: None,
         };
+        let state = Arc::<std::sync::Mutex<Submission>>::default();
+        let cancel = CancelSubmission {
+            inner: &self.inner,
+            state: state.clone(),
+        };
+        // Poll once inline to preserve writer queue order and avoid a task for
+        // ready writes. Hand off the same future on either lock or socket Pending:
+        // neither a mutex reservation nor a partial frame may depend on repolling.
+        let mut write = Box::pin(async move {
+            let writer = conn.inner.writer.lock().await;
+            conn.write_locked(req, writer, admission, retry, Some(&state))
+                .await
+        });
+        let wait = match write.as_mut().now_or_never() {
+            Some(result) => result?,
+            None => {
+                let (mut tx, rx) = oneshot::channel();
+                self.inner.runtime.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => (),
+                        result = write => { let _ = tx.send(result); }
+                    }
+                });
+                rx.await.map_err(|_| connection_aborted())??
+            }
+        };
+        drop(cancel);
         wait.receive().await
     }
 
@@ -708,7 +740,7 @@ impl RemoteConnection {
             self.inner.drained.notified().await;
         }
         tokio::time::timeout(budget, async {
-            self.write_locked(req, writer, None, None)
+            self.write_locked(req, writer, None, None, None)
                 .await?
                 .receive()
                 .await
@@ -731,6 +763,7 @@ impl RemoteConnection {
         mut writer: tokio::sync::MutexGuard<'_, Option<OwnedWriteHalf>>,
         admission: Option<Admission>,
         retry: Option<Arc<AtomicBool>>,
+        submission: Option<&std::sync::Mutex<Submission>>,
     ) -> crate::Result<ResponseWait> {
         let cleanup = match &req {
             ServiceRequest::AuthenticatedDb(request)
@@ -784,6 +817,13 @@ impl RemoteConnection {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(connection_aborted());
             }
+            if let Some(state) = submission {
+                let mut state = state.lock().unwrap();
+                if matches!(*state, Submission::Finished) {
+                    return Err(connection_aborted());
+                }
+                *state = Submission::Writing;
+            }
             // Cancellation/error while writing retires the whole connection:
             // a partial frame cannot be completed by a subsequent request.
             let mut frame = FrameWriteGuard {
@@ -805,6 +845,14 @@ impl RemoteConnection {
             write_frame(frame.writer.as_mut().ok_or_else(connection_aborted)?, &req).await?;
             #[cfg(feature = "testing")]
             self.inner.requests_sent.fetch_add(1, Ordering::Relaxed);
+            if let Some(state) = submission {
+                let mut state = state.lock().unwrap();
+                if matches!(*state, Submission::Finished) {
+                    // Cancellation won. Retire before unlocking the writer.
+                    return Err(connection_aborted());
+                }
+                *state = Submission::Finished;
+            }
             frame.complete = true;
         }
         drop(writer);
@@ -3051,6 +3099,25 @@ mod frame_cancellation_tests {
     use super::*;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn cancelled_queued_frame_never_reaches_peer() {
+        let (conn, mut peer) = super::tests::connect_peer().await;
+        let writer = conn.inner.writer.lock().await;
+        let mut queued = Box::pin(conn.request(ServiceRequest::GetInstanceMetadata));
+        assert!(queued.as_mut().now_or_never().is_none());
+        drop(queued);
+        drop(writer);
+        let mut next = Box::pin(conn.request(ServiceRequest::TrustedLoginAccount {
+            username: "next".into(),
+        }));
+        tokio::select! {
+            _ = super::tests::read_request(&mut peer, "next") => (),
+            result = &mut next => panic!("premature response: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("writer stranded"),
+        }
+        assert!(!conn.is_closed());
+    }
 
     #[tokio::test]
     async fn cancelled_partial_service_frame_retires_connection() {
