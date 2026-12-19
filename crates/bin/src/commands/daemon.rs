@@ -327,7 +327,10 @@ async fn run_read_v1(
         never = crate::backend::sqlite_maintenance(&instance) => match never {},
     }
     drop(shutdown_tx);
-    drain_listener(&mut listener, "read v1", LISTENER_DRAIN).await?;
+    // Allow the v1 server's three 3s input waits and 30s Capture deadline
+    // to elapse, with time to send the terminal status before forcing exit.
+    let drain = Duration::from_secs(45);
+    drain_listener(&mut listener, "read v1", drain).await?;
     println!("Daemon shut down");
     Ok(())
 }
