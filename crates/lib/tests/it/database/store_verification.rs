@@ -620,6 +620,76 @@ async fn test_scoped_rejection_does_not_consume_tips_or_poison_other_stores() {
 }
 
 #[tokio::test]
+async fn test_scoped_demotion_follows_only_proof_dependencies() {
+    use eidetica::auth::types::{DelegatedTreeRef, PermissionBounds, TreeReference};
+    let f = Fixture::new().await;
+    let engine = f.instance.backend().local_engine().unwrap();
+    let mut chain = vec![f.db.clone()];
+    for _ in 0..2 {
+        let source = chain.last().unwrap();
+        let cut = source.snapshot().await.unwrap();
+        source.verify_scoped(&cut, Selection::All).await.unwrap();
+        let db = Database::create(&f.instance, PrivateKey::generate(), Doc::new())
+            .await
+            .unwrap();
+        let tx = db.new_transaction().await.unwrap();
+        tx.get_settings()
+            .unwrap()
+            .add_delegated_tree(DelegatedTreeRef {
+                permission_bounds: PermissionBounds {
+                    min: None,
+                    max: Permission::Read,
+                },
+                tree: TreeReference {
+                    root: source.root_id().clone(),
+                    tips: cut.into_tips(),
+                },
+            })
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        chain.push(db);
+    }
+    let unrelated = Database::create(&f.instance, PrivateKey::generate(), Doc::new())
+        .await
+        .unwrap();
+    for db in chain.iter().chain([&unrelated]) {
+        let cut = db.snapshot().await.unwrap();
+        let report = db.verify_scoped(&cut, Selection::All).await.unwrap();
+        assert_eq!(report.outcome, ScopedOutcome::FullCutSettled);
+        assert_eq!(
+            engine
+                .scoped_shared_snapshot(db.root_id(), report.generation)
+                .await
+                .unwrap(),
+            cut
+        );
+    }
+    f.instance
+        .demote_to_unverified(f.db.root_id(), f.db.root_id())
+        .await
+        .unwrap();
+    let generation = engine.scoped_generation().await.unwrap();
+    for db in chain {
+        assert!(
+            !engine
+                .scoped_required_snapshot(db.root_id(), generation)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engine
+                .scoped_shared_snapshot(db.root_id(), generation)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(unrelated.current_permission().await.unwrap().can_admin());
+}
+
+#[tokio::test]
 async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
     let f = Fixture::new().await;
     let tx = f.db.new_transaction().await.unwrap();
@@ -704,6 +774,14 @@ async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
             .await
             .unwrap()
             .is_none()
+    );
+    // Repeated resets while rebuilding an older prefix must not accumulate
+    // a requirement per historical query along one branch.
+    f.db.verify_scoped(&Snapshot::from([b.id()]), Selection::All).await.unwrap();
+    engine.reset_local_verification().await.unwrap();
+    assert_eq!(
+        engine.scoped_required_snapshot(f.db.root_id(), engine.scoped_generation().await.unwrap()).await.unwrap(),
+        Snapshot::from([desc.id()])
     );
     f.db.verify_scoped(&cut, Selection::All).await.unwrap();
     assert!(
