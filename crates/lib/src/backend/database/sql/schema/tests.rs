@@ -2930,6 +2930,83 @@ async fn sqlite_blob_unlink_requires_durable_commit() {
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn sql_blob_gc_rejects_invalid_sizes_before_eviction() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let (instance, admin) = crate::Instance::create_backend(
+        Box::new(backend),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let good = vec![5u8; 40_000];
+    instance.put_blob(good.clone()).await.unwrap();
+    let cids = [
+        instance.put_blob(vec![1u8]).await.unwrap(),
+        instance.put_blob(vec![2u8]).await.unwrap(),
+        instance.put_blob(vec![3u8]).await.unwrap(),
+    ];
+    db.pool
+        .execute("UPDATE blobs SET last_accessed = 1")
+        .await
+        .unwrap();
+    let blob_rows = async || {
+        sqlx::query_as::<_, (String, i64, Option<String>, i64)>(
+            "SELECT cid, size, file_id, last_accessed FROM blobs ORDER BY cid",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    };
+    let baseline = blob_rows().await;
+    let path = dir.path().join(
+        baseline
+            .iter()
+            .find_map(|(_, _, file, _)| file.as_ref())
+            .unwrap(),
+    );
+    for (sizes, negative) in [
+        ([-1, 1, 1], true),
+        (
+            [crate::backend::DEFAULT_MAX_BLOB_BYTES as i64 + 1, 1, 1],
+            false,
+        ),
+        // Unchecked addition would overflow if these rows reached GC.
+        ([i64::MAX, i64::MAX, 2], false),
+    ] {
+        for (cid, size) in cids.iter().zip(sizes) {
+            sqlx::query("UPDATE blobs SET size = $1 WHERE cid = $2")
+                .bind(size)
+                .bind(cid.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let before = blob_rows().await;
+        let result = instance
+            .gc_blobs(crate::GcOptions {
+                max_total_bytes: Some(0),
+                min_age_ms: 0,
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(crate::Error::Backend(e)) if matches!(e.as_ref(),
+            BackendError::StateInconsistency { .. } if negative
+        ) || matches!(e.as_ref(), BackendError::BlobTooLarge { .. } if !negative)),
+            "malformed sizes {sizes:?} must fail GC, got {result:?}"
+        );
+        assert_eq!(blob_rows().await, before);
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+    }
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_blob_put_commit_failure_leaves_no_visible_row() {
