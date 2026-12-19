@@ -282,6 +282,11 @@ impl ScopedEvidence<'_> {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static LIVE_CHECK: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
+}
+
 /// Both accepted frontiers only advance between trust invalidations. Recheck
 /// every capture after the last hop to establish a common observation point.
 pub(crate) struct LiveRevision {
@@ -304,6 +309,15 @@ impl LiveRevision {
     }
 
     pub(crate) async fn check(&self, engine: &dyn BackendImpl) -> Result<()> {
+        #[cfg(test)]
+        if let Ok(paused) = LIVE_CHECK.try_with(|tx| {
+            let (resume, paused) = tokio::sync::oneshot::channel();
+            tx.send(resume).unwrap();
+            paused
+        }) {
+            paused.await.unwrap();
+        }
+
         // An empty shared frontier can also mean genesis was checked but
         // rejected or is awaiting proof. It is not then a legacy-only Tree.
         if self.shared.is_empty()

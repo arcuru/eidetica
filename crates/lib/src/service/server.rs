@@ -2159,9 +2159,121 @@ mod tests {
     use tokio::net::UnixStream;
     use tokio::sync::oneshot;
 
+    use crate::auth::{crypto::PrivateKey, types::AuthKey};
     use crate::backend::database::InMemory;
+    use crate::crdt::Doc;
+    use crate::database::scoped::LIVE_CHECK;
     use crate::service::client::RemoteConnection;
     use crate::service::protocol::{Handshake, write_frame};
+    use crate::store::DocStore;
+
+    enum GateDrift {
+        AdvanceAt(usize),
+        RevokeAtResolve,
+        AdvanceAlways,
+    }
+
+    async fn gate_drift(drift: GateDrift) -> usize {
+        let (instance, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            crate::NewAccount::passwordless("admin"),
+        )
+        .await
+        .unwrap();
+        let db = Database::create(&instance, PrivateKey::generate(), Doc::new())
+            .await
+            .unwrap();
+        let member = PublicKey::random();
+        let identity = SigKey::from_pubkey(&member);
+        let tx = db.new_transaction().await.unwrap();
+        tx.get_settings()
+            .unwrap()
+            .set_auth_key(&member, AuthKey::active(None, Permission::Read))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let tree = db.root_id();
+        let gate =
+            || gate_tree_permission(&instance, &member, &identity, tree, Permission::Read, true);
+        gate().await.unwrap();
+
+        let (pauses, mut paused) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        let writer = async {
+            let mut checks = 0;
+            while let Some(resume) = paused.recv().await {
+                checks += 1;
+                let mutate = match drift {
+                    GateDrift::AdvanceAt(at) => checks == at,
+                    GateDrift::RevokeAtResolve => checks == 2,
+                    GateDrift::AdvanceAlways => true,
+                };
+                if mutate {
+                    let tx = db.new_transaction().await.unwrap();
+                    if matches!(drift, GateDrift::RevokeAtResolve) {
+                        tx.get_settings()
+                            .unwrap()
+                            .revoke_auth_key(&member)
+                            .await
+                            .unwrap();
+                    } else {
+                        tx.get_store::<DocStore>("data")
+                            .await
+                            .unwrap()
+                            .set("check", checks.to_string())
+                            .await
+                            .unwrap();
+                    }
+                    let tip = tx.commit().await.unwrap();
+                    assert_eq!(db.snapshot().await.unwrap().tips(), &[tip]);
+                }
+                resume.send(()).unwrap();
+            }
+            checks
+        };
+        let (result, checks) = tokio::time::timeout(Duration::from_secs(5), async {
+            // Drop the scoped sender as soon as the gate returns.
+            tokio::join!(async { LIVE_CHECK.scope(pauses, gate()).await }, writer)
+        })
+        .await
+        .expect("gate and writer must finish within the bound");
+
+        match drift {
+            GateDrift::AdvanceAt(at) => {
+                assert!(checks >= at, "scheduled advance must run");
+                result.unwrap();
+            }
+            GateDrift::RevokeAtResolve | GateDrift::AdvanceAlways => {
+                let expected = format!("tree {tree}: pubkey {member} not permitted for Read");
+                assert!(matches!(
+                    result.unwrap_err(),
+                    crate::Error::Auth(error)
+                        if matches!(error.as_ref(), AuthError::PermissionDenied { reason } if reason == &expected)
+                ));
+            }
+        }
+        checks
+    }
+
+    #[tokio::test]
+    async fn gate_drift_advance_during_capture() {
+        gate_drift(GateDrift::AdvanceAt(1)).await;
+    }
+
+    #[tokio::test]
+    async fn gate_drift_advance_during_resolve() {
+        gate_drift(GateDrift::AdvanceAt(2)).await;
+    }
+
+    #[tokio::test]
+    async fn gate_drift_revoke_during_resolve() {
+        assert_eq!(gate_drift(GateDrift::RevokeAtResolve).await, 3);
+    }
+
+    #[tokio::test]
+    async fn gate_drift_exhausts_four_attempts() {
+        assert_eq!(gate_drift(GateDrift::AdvanceAlways).await, 4);
+    }
 
     // Fail the first ordinary reply write, without closing the underlying socket.
     struct ReplyIo {
