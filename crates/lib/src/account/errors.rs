@@ -8,6 +8,9 @@ pub enum AccountError {
     #[error("Invalid installation-local account state")]
     InvalidLocalState,
 
+    #[error("Periodic sync interval must be greater than zero")]
+    InvalidSyncInterval,
+
     #[error("Opaque sync properties cannot be stored in shared local Account state")]
     UnclassifiedLocalProperties,
 
