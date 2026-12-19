@@ -91,9 +91,9 @@ sequenceDiagram
     participant C as Client
     participant S as Server
 
-    C->>S: Handshake { protocol_version }
-    S->>C: HandshakeAck { protocol_version }
-    Note over C,S: Version mismatch → server closes connection
+    C->>S: Handshake { protocol_version, protocol_revision }
+    S->>C: HandshakeAck { protocol_version, protocol_revision }
+    Note over C,S: Version or revision mismatch → server closes connection
 
     Note over C,S: Connection state: PreAuth
 
@@ -120,7 +120,7 @@ sequenceDiagram
     Note over C: Client closes connection (EOF)
 ```
 
-1. **Handshake**: client sends `Handshake { protocol_version }`; server validates and acks. On mismatch the server acks with its own version and closes the connection.
+1. **Handshake**: the client sends its version and revision. If either differs, the server replies with its own pair and closes the connection. A missing revision fails decoding before acknowledgment.
 2. **Authentication**: trusted login (see Security Model below) retrieves a credential record and proves the root key.
    Alternatively, `SignerChallenge { pubkey }` returns only a fresh challenge; `TrustedLoginProve` completes proof of a caller-held signer without a login record.
    `GetInstanceMetadata` is also permitted before authentication.
