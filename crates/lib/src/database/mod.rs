@@ -2139,17 +2139,35 @@ impl Database {
         self.verify_with_source(WriteSource::Remote).await
     }
 
-    pub(crate) async fn verify_with_source(&self, source: WriteSource) -> Result<VerifyReport> {
+    pub(crate) fn verify_with_source(
+        &self,
+        source: WriteSource,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<VerifyReport>> + Send + '_>> {
+        // Erase the recursive snapshot -> verify -> validation -> snapshot future.
+        Box::pin(async move {
+            let instance = self.instance()?;
+
+            // Hold the per-tree write lock through frontier publication so the
+            // pass is ordered with concurrent writes. Callers must not hold this
+            // lock when calling `verify`. (The two main callers,
+            // `put_remote_entries` and the service `SubmitSignedEntry`
+            // handler, release their own lock before calling verify.)
+            let guard = instance.tree_lock(self.root_id()).lock_owned().await;
+            let database = self.clone();
+            crate::instance::own_mutation(async move {
+                database.verify_locked(instance, guard, source).await
+            })
+            .await
+        })
+    }
+
+    async fn verify_locked(
+        &self,
+        instance: Instance,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        source: WriteSource,
+    ) -> Result<VerifyReport> {
         use std::collections::{HashMap, HashSet, VecDeque};
-
-        let instance = self.instance()?;
-
-        // Hold the per-tree write lock through frontier publication so the
-        // pass is ordered with concurrent writes. Callers must not hold this
-        // lock when calling `verify`. (The two main callers,
-        // `put_remote_entries` and the service `SubmitSignedEntry`
-        // handler, release their own lock before calling verify.)
-        let guard = instance.tree_lock(self.root_id()).lock_owned().await;
 
         // Suppress the access-time auto-verify hook for the whole pass:
         // validation reads the database (delegation → settings → tips) and
@@ -2309,13 +2327,10 @@ impl Database {
         // Status updates commit individually. Publish any earlier promotions
         // or rejections even if the pass hit a later error. Rejections can
         // move the opt-in frontier, but only promotions trigger sync hooks.
-        let publication = if verification.is_ok() || report.verified > 0 || report.failed > 0 {
-            instance
-                .publish_write(guard, self.root_id(), source, report.verified > 0)
-                .await
-        } else {
-            Ok(())
-        };
+        // Even the first failed status reply may follow a durable change.
+        let publication = instance
+            .publish_write(guard, self.root_id(), source, report.verified > 0)
+            .await;
         verification.and(publication)?;
 
         Ok(report)

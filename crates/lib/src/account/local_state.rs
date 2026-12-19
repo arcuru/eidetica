@@ -64,6 +64,9 @@ impl MappingSampleStep {
 
 struct MappingObservation {
     revision: u64,
+    // Successful inventory reads advance revision, but only a new write
+    // or loss of authority invalidates an in-flight writer barrier.
+    fence: u64,
     keys: Option<BTreeMap<String, AccountKey>>,
     refresh: Option<MappingRefresh>,
 }
@@ -86,6 +89,7 @@ impl MappingView {
         Arc::new(Self {
             state: RwLock::new(MappingObservation {
                 revision: 0,
+                fence: 0,
                 keys: Some(keys),
                 refresh: None,
             }),
@@ -171,6 +175,7 @@ impl MappingView {
     pub(crate) fn invalidate(&self) {
         let mut state = self.state.write().unwrap();
         state.revision += 1;
+        state.fence = state.revision;
         state.keys = None;
     }
 
@@ -184,6 +189,9 @@ impl MappingView {
             return false;
         }
         state.revision += 1;
+        if keys.is_none() {
+            state.fence = state.revision;
+        }
         state.keys = keys;
         true
     }
@@ -200,6 +208,7 @@ impl MappingView {
         let authority_write = tree != working.root_id();
         let mut state = self.state.write().unwrap();
         state.revision += 1;
+        state.fence = state.revision;
         if authority_write {
             state.keys = None;
         }
@@ -302,7 +311,7 @@ impl MappingView {
     ) -> (Option<watch::Sender<u64>>, RefreshNext) {
         let mut state = self.state.write().unwrap();
         let refresh = state.refresh.as_ref().unwrap();
-        if state.revision != revision {
+        if state.fence > revision {
             let next = if refresh.releases.iter().any(Option::is_some) {
                 RefreshNext::WriterPending
             } else {
@@ -311,6 +320,12 @@ impl MappingView {
             return (None, next);
         }
         let attempted = refresh.attempted.clone();
+        if state.revision != revision && keys.is_some() {
+            // A successful authorized read started after the latest fence.
+            // Keep that sample rather than racing every subsequent reader.
+            state.refresh = None;
+            return (Some(attempted), RefreshNext::Done);
+        }
         state.revision += 1;
         state.keys = keys;
         let next = if retry {

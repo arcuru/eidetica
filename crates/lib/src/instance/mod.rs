@@ -57,6 +57,19 @@ pub enum WriteSource {
     Remote,
 }
 
+/// Hand off the tree guard with the operation *before* storage can commit.
+/// Dropping the caller detaches the task, never the mutation from its
+/// publication. A live caller still receives the actual storage outcome.
+pub(crate) async fn own_mutation<T: Send + 'static>(
+    mutation: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    #[cfg(test)]
+    let mutation = mapping_publication_tests::with_pauses(mutation);
+    tokio::spawn(mutation)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Boxed future returned by a Snapshot callback.
 pub(crate) type AsyncWriteCallbackFuture =
     Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
@@ -1723,29 +1736,34 @@ impl Instance {
             }
             _ => None,
         };
-        let write = self
-            .backend()
-            .write_entry(verification, entry, source)
-            .await;
-        drop(authority);
-        // Connected writes are published only by the daemon. Locally even
-        // Unverified/Failed insertion can change an opt-in selected frontier.
-        if self.backend().local_engine().is_some() {
-            let publication = self
+        // Connected writes are published only by the daemon.
+        if self.backend().local_engine().is_none() {
+            return self
+                .backend()
+                .write_entry(verification, entry, source)
+                .await;
+        }
+        let instance = self.clone();
+        let tree = tree_id.clone();
+        own_mutation(async move {
+            let write = instance
+                .backend()
+                .write_entry(verification, entry, source)
+                .await;
+            drop(authority);
+            // Even an unsuccessful reply may follow a durable mutation.
+            // Observers sample storage; sync hooks only run on acknowledgement.
+            let publication = instance
                 .publish_write(
                     guard,
-                    tree_id,
+                    &tree,
                     source,
                     write.is_ok() && verification == VerificationStatus::Verified,
                 )
                 .await;
-            // Even an unsuccessful reply may follow a durable mutation.
-            // Observers sample storage; neither they nor the caller get a
-            // speculative success, and sync hooks only run on acknowledgement.
-            write.and(publication)?;
-        } else {
-            write?;
-        }
+            write.and(publication)
+        })
+        .await?;
         if let Some((account, entry_id)) = managed_edit
             && let Some(sync) = self.sync()
         {
@@ -1811,23 +1829,23 @@ impl Instance {
                 tree_id,
             )
             .await?;
-            let mut count = 0;
-            let mut ingestion = Ok(());
-            for entry in entries {
-                if let Err(error) = self.backend().put(entry).await {
-                    ingestion = Err(error);
-                    break;
+            let instance = self.clone();
+            let tree = tree_id.clone();
+            own_mutation(async move {
+                let mut ingestion = Ok(());
+                for entry in entries {
+                    if let Err(error) = instance.backend().put(entry).await {
+                        ingestion = Err(error);
+                        break;
+                    }
                 }
-                count += 1;
-            }
-            let publication = if count > 0 {
-                self.publish_write(guard, tree_id, WriteSource::Remote, false)
-                    .await
-            } else {
-                Ok(())
-            };
-            // Report the storage error even if publication also failed.
-            ingestion.and(publication)?;
+                let publication = instance
+                    .publish_write(guard, &tree, WriteSource::Remote, false)
+                    .await;
+                // Report the storage error even if publication also failed.
+                ingestion.and(publication)
+            })
+            .await?;
         };
 
         // Run verify inline. `Database::verify` walks the Unverified
@@ -2065,6 +2083,21 @@ pub(crate) mod mapping_publication_tests {
         static DURABLE_PAUSE: (Arc<Notify>, Arc<Notify>);
     }
 
+    // Carry only these test barriers into the owned mutation task.
+    pub(super) fn with_pauses<F: Future>(work: F) -> impl Future<Output = F::Output> {
+        let durable = DURABLE_PAUSE.try_with(Clone::clone);
+        let publication = PUBLICATION_PAUSE.try_with(Clone::clone);
+        async move {
+            if let Ok(pause) = durable {
+                DURABLE_PAUSE.scope(pause, work).await
+            } else if let Ok(pause) = publication {
+                PUBLICATION_PAUSE.scope(pause, work).await
+            } else {
+                work.await
+            }
+        }
+    }
+
     pub(crate) async fn pause_durable() {
         if let Ok((entered, resume)) = DURABLE_PAUSE.try_with(Clone::clone) {
             entered.notify_one();
@@ -2158,7 +2191,7 @@ pub(crate) mod mapping_publication_tests {
 
     #[tokio::test]
     async fn managed_mapping_publication_cancel_after_promotion() -> Result<()> {
-        let (instance, mut owner, _, target, _) = fixture().await?;
+        let (instance, owner, _, target, _) = fixture().await?;
         let (secret, member) = generate_keypair();
         let account = owner.account().database().clone();
         let grant = account.new_transaction().await?;
@@ -2276,8 +2309,9 @@ pub(crate) mod mapping_publication_tests {
             .await?;
         let entered = Arc::new(Notify::new());
         let expected = SigKey::from_name("cancelled-writer");
+        let resume = Arc::new(Notify::new());
         let mut writer = Box::pin(PUBLICATION_PAUSE.scope(
-            (entered.clone(), Arc::new(Notify::new())),
+            (entered.clone(), resume.clone()),
             owner.map_key(&key, &target, expected.clone()),
         ));
         at_pause(&entered, writer.as_mut()).await;
@@ -2289,6 +2323,7 @@ pub(crate) mod mapping_publication_tests {
             before
         );
         drop(writer);
+        resume.notify_one();
 
         expect_mapping(&readers, &key, &target, &expected).await;
         Ok(())
