@@ -10,9 +10,10 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::interval,
 };
-use tracing::{Instrument, debug, info, info_span, trace};
+use tracing::{Instrument, debug, info, info_span, trace, warn};
 
 use super::{
+    account_sync_manager::{AccountSyncManager, DATABASE_USERS_SUBTREE},
     error::SyncError,
     handler::SyncHandlerImpl,
     operation::SyncOperation,
@@ -26,7 +27,9 @@ use super::{
 };
 use crate::{
     Database, Error, Instance, Result, WeakInstance,
+    account::local_db,
     auth::crypto::PublicKey,
+    backend::LocalAccountStateFormat,
     entry::{Entry, ID},
     store::DocStore,
 };
@@ -191,6 +194,7 @@ pub struct BackgroundSync {
 /// periodic sync can hold open. Bounds a large peer set; well above the point
 /// where the work stops being dominated by any single unreachable peer.
 const MAX_CONCURRENT_PEER_SYNCS: usize = 16;
+const DEFAULT_SYNC_INTERVAL_SECS: u64 = 300;
 
 impl BackgroundSync {
     /// Start the background sync engine and return a command sender.
@@ -265,51 +269,87 @@ impl BackgroundSync {
             .with_key(signing_key))
     }
 
-    /// Get the minimum sync interval from all tracked databases
-    /// Returns None if no databases are tracked or no intervals are set
-    async fn get_min_sync_interval(&self) -> Option<u64> {
-        let sync_tree = match self.get_sync_tree().await {
-            Ok(tree) => tree,
-            Err(_) => return None,
-        };
-
-        let txn = match sync_tree.new_transaction().await {
-            Ok(txn) => txn,
-            Err(_) => return None,
-        };
-
-        let user_mgr = super::account_sync_manager::AccountSyncManager::new(&txn);
-
-        // Get all tracked database IDs from the DATABASE_USERS_SUBTREE
-        let database_users = match txn
-            .get_store::<DocStore>(super::account_sync_manager::DATABASE_USERS_SUBTREE)
-            .await
-        {
-            Ok(store) => store,
-            Err(_) => return None,
-        };
-
-        let all_dbs = match database_users.get_all().await {
-            Ok(doc) => doc,
-            Err(_) => return None,
-        };
-
-        // Find the minimum interval across all databases
-        let instance = self.instance().ok()?;
-        let mut min_interval: Option<u64> = None;
-        for db_id_str in all_dbs.keys() {
-            if let Ok(db_id) = ID::parse(db_id_str)
-                && let Ok(Some(settings)) = user_mgr.effective_settings(&instance, &db_id).await
-                && let Some(interval) = settings.interval_seconds
-            {
-                min_interval = Some(match min_interval {
-                    Some(current_min) => current_min.min(interval),
-                    None => interval,
-                });
+    /// Find the fastest verified schedule, or fall back to the default.
+    async fn sync_interval_secs(&self) -> u64 {
+        match self.get_min_sync_interval().await {
+            Ok(interval) => interval.unwrap_or(DEFAULT_SYNC_INTERVAL_SECS),
+            Err(error) => {
+                warn!(%error, "Could not read periodic sync intervals");
+                DEFAULT_SYNC_INTERVAL_SECS
             }
         }
+    }
 
-        min_interval
+    async fn get_min_sync_interval(&self) -> Result<Option<u64>> {
+        let sync_tree = self.get_sync_tree().await?;
+        let txn = sync_tree.new_transaction().await?;
+        let user_mgr = AccountSyncManager::new(&txn);
+        let all_dbs = txn
+            .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
+            .await?
+            .get_all()
+            .await?;
+        let instance = self.instance()?;
+        let format = instance
+            .require_local_engine()?
+            .local_account_state_format()
+            .await?;
+
+        let mut minimum = None;
+        for key in all_dbs.keys() {
+            let target = match ID::parse(key) {
+                Ok(target) => target,
+                Err(error) => {
+                    warn!(%error, "Invalid database ID in periodic sync settings");
+                    continue;
+                }
+            };
+            let candidate = match format {
+                LocalAccountStateFormat::Native => user_mgr
+                    .get_combined_settings(&target)
+                    .await
+                    .map(|settings| settings.and_then(|settings| settings.interval_seconds)),
+                LocalAccountStateFormat::Managed => {
+                    Self::managed_sync_interval(&instance, &user_mgr, &target).await
+                }
+            };
+            match candidate {
+                Ok(interval) => minimum = minimum.into_iter().chain(interval).min(),
+                Err(error) => warn!(%target, %error, "Could not read periodic sync interval"),
+            }
+        }
+        Ok(minimum)
+    }
+
+    async fn managed_sync_interval(
+        instance: &Instance,
+        user_mgr: &AccountSyncManager<'_>,
+        target: &ID,
+    ) -> Result<Option<u64>> {
+        // Links identify exact Accounts, not login aliases. Serving opt-outs
+        // are separate from cadence: even a disabled row can set an interval,
+        // but cached policy is not evidence of the device's current Read.
+        let mut minimum = None;
+        for source in user_mgr.get_linked_accounts(target).await? {
+            let Some(account) = source.strip_prefix("account:") else {
+                continue;
+            };
+            let preference = match ID::parse(account) {
+                Ok(account) => {
+                    Box::pin(local_db::device_preference(instance, &account, target)).await
+                }
+                Err(error) => Err(error),
+            };
+            match preference {
+                Ok(settings) => {
+                    minimum = minimum.into_iter().chain(settings.interval_seconds).min()
+                }
+                Err(error) => {
+                    warn!(%account, %target, %error, "Could not read managed periodic sync interval")
+                }
+            }
+        }
+        Ok(minimum)
     }
 
     /// Main event loop that handles all sync operations
@@ -317,8 +357,7 @@ impl BackgroundSync {
         async move {
             info!("Starting background sync engine");
 
-            // Get initial sync interval from settings (default to 300 seconds if none set)
-            let mut current_interval_secs = self.get_min_sync_interval().await.unwrap_or(300);
+            let mut current_interval_secs = self.sync_interval_secs().await;
             info!("Initial periodic sync interval: {} seconds", current_interval_secs);
 
             // Set up timers
@@ -367,8 +406,8 @@ impl BackgroundSync {
 
                     // Check if sync interval settings have changed
                     _ = settings_check.tick() => {
-                        if let Some(new_interval) = self.get_min_sync_interval().await
-                            && new_interval != current_interval_secs {
+                        let new_interval = self.sync_interval_secs().await;
+                        if new_interval != current_interval_secs {
                                 info!("Sync interval changed from {} to {} seconds", current_interval_secs, new_interval);
                                 current_interval_secs = new_interval;
                                 // Recreate the periodic sync timer with new interval
