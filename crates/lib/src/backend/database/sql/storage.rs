@@ -1627,9 +1627,11 @@ pub async fn all_blob_meta(backend: &SqlxBackend) -> Result<Vec<BlobMeta>> {
             .sql_context("Failed to list blob metadata")?;
     rows.into_iter()
         .map(|(cid, size, last_accessed)| {
+            let cid = ID::parse(&cid)?;
+            let size = blob_size(&cid, size)?;
             Ok(BlobMeta {
-                cid: ID::parse(&cid)?,
-                size: size.max(0) as u64,
+                cid,
+                size,
                 last_accessed,
             })
         })

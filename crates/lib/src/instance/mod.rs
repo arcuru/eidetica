@@ -1422,7 +1422,14 @@ impl Instance {
         let pinned = engine.pinned_cids().await?;
         let mut metas = engine.all_blob_meta().await?;
 
-        let total_bytes: u64 = metas.iter().map(|m| m.size).sum();
+        // Validate the aggregate before the first deletion. Reclaimed and
+        // pinned sizes below sum subsets of this same bounded total.
+        let total_bytes = metas
+            .iter()
+            .try_fold(0u64, |total, meta| total.checked_add(meta.size))
+            .ok_or_else(|| BackendError::StateInconsistency {
+                reason: "total blob size exceeds u64".into(),
+            })?;
 
         // Eviction candidates: unpinned and outside the grace window. Sorted
         // least-recently-used first.
