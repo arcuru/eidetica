@@ -270,8 +270,8 @@ impl BackgroundSync {
             .ok_or_else(|| SyncError::InstanceDropped.into())
     }
 
-    fn try_admit_dial(&self) -> Result<OwnedSemaphorePermit> {
-        Arc::clone(&self.dial_budget)
+    fn try_admit_dial(budget: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
+        Arc::clone(budget)
             .try_acquire_owned()
             .map_err(|_| SyncError::RequestOverloaded.into())
     }
@@ -533,7 +533,7 @@ impl BackgroundSync {
                     }
                 }
                 // Never wait for a slot on the command loop or spawn a waiter.
-                let permit = match self.try_admit_dial() {
+                let permit = match Self::try_admit_dial(&self.dial_budget) {
                     Ok(permit) => permit,
                     Err(error) => {
                         let _ = response.send(Err(error));
@@ -613,6 +613,7 @@ impl BackgroundSync {
                     Some(transport) => {
                         let instance = self.instance.clone();
                         let cache = self.settings_cache.clone();
+                        let dial_budget = Arc::clone(&self.dial_budget);
                         requests.spawn(
                             async move {
                                 debug!(address = ?address, "Sending sync request");
@@ -629,6 +630,7 @@ impl BackgroundSync {
                                                 &address,
                                                 entries,
                                                 recipient.as_ref(),
+                                                || Self::try_admit_dial(&dial_budget),
                                             )
                                             .await
                                         }
@@ -673,7 +675,7 @@ impl BackgroundSync {
             Some(expected),
             operation,
             |address| {
-                let admitted = match self.try_admit_dial() {
+                let admitted = match Self::try_admit_dial(&self.dial_budget) {
                     Ok(permit) => Ok((permit, self.handshake_ctx(&address).ok()?)),
                     Err(error) => Err(error),
                 };

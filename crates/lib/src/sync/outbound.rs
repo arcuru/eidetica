@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use tokio::sync::OwnedSemaphorePermit;
+
 use crate::{Entry, Instance, Result, auth::crypto::PublicKey};
 
 use super::{
@@ -98,8 +100,11 @@ pub(super) async fn send_to_address(
     address: &Address,
     entries: Vec<Entry>,
     recipient: Option<&PublicKey>,
+    admit_dial: impl FnOnce() -> Result<OwnedSemaphorePermit>,
 ) -> Result<SyncResponse> {
-    let channel = if requires_recipient_proof(instance, cache, &entries, recipient).await? {
+    let proof = requires_recipient_proof(instance, cache, &entries, recipient).await?;
+    let permit = admit_dial()?;
+    let channel = if proof {
         let key = recipient.ok_or_else(|| {
             SyncError::PermissionDenied("protected entries require a named recipient".into())
         })?;
@@ -115,6 +120,8 @@ pub(super) async fn send_to_address(
         handshake::verify_response(&challenge, response, recipient)?;
         None
     };
+    // The dial slot covers negotiation, not the batch exchange on this route.
+    drop(permit);
     send_entries(
         instance,
         cache,
