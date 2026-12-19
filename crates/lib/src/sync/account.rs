@@ -228,7 +228,7 @@ mod tests {
             for database in [&removed, &retained] {
                 assert_eq!(
                     manager.get_linked_accounts(database.root_id()).await?,
-                    [login_id.clone()]
+                    std::slice::from_ref(&login_id)
                 );
             }
         }
