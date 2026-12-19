@@ -6,6 +6,9 @@
 //! independently authenticated remote or an independently verified replica.
 
 mod client;
+// Keep native point reads off the wire until the operation is negotiated.
+#[cfg(test)]
+mod point;
 mod server;
 mod wire;
 
