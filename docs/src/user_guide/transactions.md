@@ -55,7 +55,9 @@ Neither tracking nor binding a signer grants access on its own.
 The engine checks current Read, including current delegated grants, and uses its indexed verified frontier.
 It does not scan application Store history or run opportunistic verification.
 It reads whole Entries for the selected tips and a bounded amount of authority evidence (up to 64 `_settings` Entries per tree plus delegated floor Entries).
-At most 64 tips are returned, and the service sends only IDs, advisory times, and delta-presence flags, not Entry bodies.
+Each Store frontier read (including `_settings`) is limited to 64 tips, and each raw or verified main frontier read is limited to 256 tips.
+A narrow Store can still be observed on a wider main frontier within that budget.
+The service sends only IDs, advisory times, and delta-presence flags, not Entry bodies.
 
 `None` means no complete observation, for example when the Store is absent, verification is unsettled, or a limit is exceeded.
 It is not proof that the Store is empty. Do not fall back to raw or historical reads just to display a time.

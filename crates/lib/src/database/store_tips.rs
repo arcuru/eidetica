@@ -13,8 +13,6 @@ use crate::{
     state::StateError,
 };
 
-const MAX_STORE_TIPS: usize = 64;
-
 /// Advisory metadata for one entry selected by the serving engine's current
 /// verified Store frontier. The entry's payload is not returned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +72,7 @@ impl<'a> StoreTipObservation<'a> {
 
         let main = self.authority.main(tree);
         let boundary = self.authority.indexed(tree, store).await?;
-        if &boundary.0 != main || boundary.1.len() > MAX_STORE_TIPS {
+        if &boundary.0 != main {
             return Err(StateError::UnavailableHistory.into());
         }
         let mut result = Vec::with_capacity(boundary.1.len());

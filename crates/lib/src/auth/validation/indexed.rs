@@ -63,7 +63,7 @@ impl<'a> IndexedAuthority<'a> {
     pub(crate) async fn indexed(&self, tree: &ID, store: &str) -> Result<(Snapshot, Snapshot)> {
         let (main, tips) = self
             .backend
-            .try_verified_store_boundary(tree, store)
+            .try_verified_store_boundary_bounded(tree, store)
             .await?
             .ok_or(StateError::UnavailableHistory)?;
         if main.is_empty() || tips.is_empty() {

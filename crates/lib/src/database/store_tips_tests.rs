@@ -82,6 +82,7 @@ fn assert_observation_reads(memory: &InMemory, label: &str, allowed: &[&ID], ind
             ReadEvent::Entry(id) => entries.push(id),
             ReadEvent::Status(id) => statuses.push(id),
             ReadEvent::Indexed(_) => boundaries += 1,
+            ReadEvent::IndexedCopies(_) => (),
             ReadEvent::General(op) => panic!("{label} unexpectedly called {op}"),
         }
     }
@@ -695,33 +696,268 @@ async fn verified_store_tips_discard_boundary_changed_during_selection() -> Resu
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)] // Many real forks for the width boundary
-async fn verified_store_tips_refuse_wide_results_before_fetching_tips() -> Result<()> {
-    let (instance, db, signer) = fixture(Box::new(InMemory::new())).await?;
-    let fork = crate::Snapshot::from([append(&db, 0).await?]);
-    for value in 1_i64..=65 {
-        let tx = db.new_transaction_at(&fork).await?;
-        tx.get_store::<DocStore>("content")
-            .await?
-            .set("value", value)
-            .await?;
-        tx.commit().await?;
+async fn verified_store_tips_bound_boundary_materialization() -> Result<()> {
+    check_boundary_widths(Box::new(InMemory::new())).await?;
+    #[cfg(feature = "sqlite")]
+    check_boundary_widths(Box::new(
+        crate::backend::database::Sqlite::in_memory().await?,
+    ))
+    .await?;
+    #[cfg(feature = "postgres")]
+    if std::env::var("TEST_BACKEND").as_deref() == Ok("postgres") {
+        let url = std::env::var("TEST_POSTGRES_URL").expect("Postgres test URL is required");
+        check_boundary_widths(Box::new(
+            crate::backend::database::SqlxBackend::connect_postgres_isolated(&url).await?,
+        ))
+        .await?;
     }
+    Ok(())
+}
+
+async fn check_boundary_widths(backend: Box<dyn crate::backend::BackendImpl>) -> Result<()> {
+    use crate::{Entry, constants::SETTINGS};
+
+    let (instance, db, signer) = fixture(backend).await?;
+    let engine = instance.require_local_engine()?;
+    let root = db.root_id();
+    let base = append(&db, 0).await?;
+    let observer = WidthObserver {
+        instance: &instance,
+        signer: &signer,
+        tree: root,
+        engine: &*engine,
+    };
+    let memory = engine.as_any().downcast_ref::<InMemory>();
+    let mut main = Vec::new();
+    for width in 1_u32..=1024 {
+        // Widen the indices with sibling entries, leaving Settings at one tip.
+        let store = if (66..=257).contains(&width) {
+            "other"
+        } else {
+            "content"
+        };
+        let mut fork = Entry::builder(root.clone())
+            .add_parent(base.clone())
+            .set_subtree_data(store, width.to_le_bytes());
+        if store == "content" {
+            fork = fork.add_subtree_parent(store, base.clone());
+        }
+        if width <= 64 {
+            fork = fork.set_subtree_data("medium", b"second Store");
+        }
+        // Entry admission normally runs above this backend interface. Here
+        // only the indexed boundaries and the observer's reads matter.
+        let entry = fork.build()?;
+        let id = entry.id();
+        if width > 257
+            && let Some(memory) = memory
+        {
+            // Seed the extra siblings directly: sequential InMemory puts
+            // would rebuild both raw frontiers after every insert. These
+            // siblings all consume the same already-interior parent.
+            let mut inner = memory.inner.write().unwrap();
+            inner.entries.insert(id.clone(), entry);
+            inner
+                .verification_status
+                .insert(id.clone(), VerificationStatus::Verified);
+            let raw = inner.tips.get_mut(root).unwrap();
+            raw.tree_tips.insert(id.clone());
+            raw.subtree_tips
+                .get_mut("content")
+                .unwrap()
+                .insert(id.clone());
+            main.push(id);
+            continue;
+        }
+        engine.put(entry).await?;
+        if width == 257 {
+            observer
+                .check(SETTINGS, None, &[([257, 256, 1], 0)])
+                .await?;
+        }
+        engine
+            .update_verification_status(&id, VerificationStatus::Verified)
+            .await?;
+        main.push(id);
+
+        match width {
+            64 => {
+                let settings = ([64, 64, 1], 65);
+                let content = ([64, 64, 64], 128);
+                observer
+                    .check(
+                        "content",
+                        Some(&main),
+                        &[settings, content, content, settings],
+                    )
+                    .await?;
+            }
+            65 => {
+                observer
+                    .check("content", None, &[([65, 65, 1], 66), ([65, 65, 65], 0)])
+                    .await?;
+                observer
+                    .check(
+                        SETTINGS,
+                        Some(std::slice::from_ref(root)),
+                        &[([65, 65, 1], 66); 4],
+                    )
+                    .await?;
+            }
+            256 => {
+                let settings = ([256, 256, 1], 257);
+                let medium = ([256, 256, 64], 320);
+                observer
+                    .check("content", None, &[settings, ([256, 256, 65], 0)])
+                    .await?;
+                observer
+                    .check(
+                        "medium",
+                        Some(&main[..64]),
+                        &[settings, medium, medium, settings],
+                    )
+                    .await?;
+
+                // A pending child replaces one tip in raw main but not in verified main.
+                // Equal lengths and 255 shared IDs still do not make a complete cut.
+                let child = Entry::builder(root.clone())
+                    .add_parent(main.pop().unwrap())
+                    .build()?;
+                let id = child.id();
+                engine.put(child).await?;
+                observer
+                    .check(SETTINGS, None, &[([256, 256, 1], 0)])
+                    .await?;
+                engine
+                    .update_verification_status(&id, VerificationStatus::Verified)
+                    .await?;
+                main.push(id);
+            }
+            257 => {
+                observer
+                    .check(SETTINGS, None, &[([257, 257, 1], 0)])
+                    .await?
+            }
+            _ => (),
+        }
+    }
+
+    if memory.is_some() {
+        assert_eq!(engine.repair_verification(root).await?.demoted, 0);
+    }
+    observer
+        .check(SETTINGS, None, &[([257, 257, 1], 0)])
+        .await?;
+    observer
+        .measure(&[([257, 257, 65], 0)], async {
+            assert!(
+                engine
+                    .try_verified_store_boundary_bounded(root, "content")
+                    .await?
+                    .is_none()
+            );
+            Ok(())
+        })
+        .await?;
+    // General snapshots still succeed with both frontiers above budget.
     assert_eq!(
         db.try_verified_store_snapshot("content")
             .await?
             .unwrap()
             .len(),
-        65
+        832
     );
-    let engine = instance.require_local_engine()?;
-    let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
-    memory.start_read_trace();
     assert_eq!(
-        signer
-            .try_verified_store_tips(&instance, db.root_id(), "content")
-            .await?,
-        None
+        engine.verified_snapshot(root).await?,
+        crate::Snapshot::new(main.clone())
     );
-    assert_observation_reads(memory, "wide frontier", &[db.root_id()], 2);
+
+    // A pending merge shrinks raw main back to 256, while verified stays wide.
+    let mut join = Entry::builder(root.clone());
+    for id in main.into_iter().skip(255) {
+        join.add_parent_mut(id);
+    }
+    engine.put(join.build()?).await?;
+    observer
+        .check(SETTINGS, None, &[([256, 257, 1], 0)])
+        .await?;
     Ok(())
+}
+
+struct WidthObserver<'a> {
+    instance: &'a Instance,
+    signer: &'a AccountSigner,
+    tree: &'a ID,
+    engine: &'a dyn crate::backend::BackendImpl,
+}
+
+impl WidthObserver<'_> {
+    async fn check(
+        &self,
+        store: &str,
+        expected: Option<&[ID]>,
+        reads: &[([usize; 3], usize)],
+    ) -> Result<()> {
+        self.measure(reads, async {
+            let actual = self
+                .signer
+                .try_verified_store_tips(self.instance, self.tree, store)
+                .await?;
+            assert_eq!(
+                actual
+                    .map(|tips| crate::Snapshot::new(tips.into_iter().map(|tip| tip.id).collect())),
+                expected.map(|ids| crate::Snapshot::new(ids.to_vec())),
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    async fn measure(
+        &self,
+        reads: &[([usize; 3], usize)],
+        read: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        use crate::backend::database::ReadEvent;
+
+        if let Some(memory) = self.engine.as_any().downcast_ref::<InMemory>() {
+            memory.start_read_trace();
+            read.await?;
+            let mut counts = Vec::new();
+            for event in memory.take_read_trace() {
+                match event {
+                    ReadEvent::Indexed(_) => counts.push(0),
+                    ReadEvent::IndexedCopies(n) => *counts.last_mut().unwrap() += n,
+                    ReadEvent::General(op) => panic!("unexpected {op}"),
+                    _ => (),
+                }
+            }
+            println!("InMemory ID copies: {counts:?}");
+            assert_eq!(
+                counts,
+                reads.iter().map(|(_, copies)| *copies).collect::<Vec<_>>()
+            );
+            return Ok(());
+        }
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        if let Some(sql) = self
+            .engine
+            .as_any()
+            .downcast_ref::<crate::backend::database::SqlxBackend>()
+        {
+            sql.boundary_rows.lock().unwrap().clear();
+            read.await?;
+            let counts = std::mem::take(&mut *sql.boundary_rows.lock().unwrap());
+            println!(
+                "SQL (SQLite={}) rows by frontier: {counts:?}",
+                sql.is_sqlite()
+            );
+            assert_eq!(
+                counts,
+                reads.iter().map(|(rows, _)| *rows).collect::<Vec<_>>()
+            );
+            return Ok(());
+        }
+        panic!("untested backend");
+    }
 }
