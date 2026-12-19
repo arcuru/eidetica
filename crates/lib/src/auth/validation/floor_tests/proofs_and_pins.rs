@@ -575,6 +575,14 @@ async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor
 }
 
 #[tokio::test]
+async fn live_authority_rejects_legacy_cut_after_ordinary_publication() {
+    let fx = fixture().await;
+    let before = fx.target.snapshot().await.unwrap();
+    advance(&fx.target, "new policy revision").await;
+    assert!(fx.target.live_auth_settings_at(&before).await.is_err());
+}
+
+#[tokio::test]
 async fn scoped_mixed_revocation_rejects_descendant_with_old_settings_pin() {
     use crate::{
         Snapshot,
