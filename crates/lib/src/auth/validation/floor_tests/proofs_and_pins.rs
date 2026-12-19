@@ -530,6 +530,15 @@ async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor
         fx.submit_remote(advanced.clone()).await,
         VerificationStatus::Verified
     );
+    // A pending decision can arrive without either accepted frontier moving.
+    fx.target
+        .verify_scoped(
+            &Snapshot::from([fx.target.root_id().clone()]),
+            Selection::All,
+        )
+        .await
+        .unwrap();
+    let captured = fx.target.live_auth_settings().await.unwrap();
     let before = fx.target.verify_scoped(&cut, Selection::All).await.unwrap();
     assert_eq!(
         before.outcome,
@@ -540,6 +549,17 @@ async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor
         before.entries[&advanced.id()].shared,
         Decision::Pending(_)
     ));
+    assert!(
+        captured
+            .resolve(
+                &fx.target_admin.public_key(),
+                &SigKey::from_pubkey(&fx.target_admin.public_key()),
+                &fx.instance
+            )
+            .await
+            .is_err()
+    );
+    assert!(fx.target.current_permission().await.is_err());
     assert_eq!(
         fx.identity
             .verify_scoped(&Snapshot::from(&fx.i1), Selection::All)
@@ -557,6 +577,7 @@ async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor
         ScopedOutcome::FullCutSettled
     );
 
+    assert!(fx.target.current_permission().await.unwrap().can_admin());
     let regressed = fx.via_identity(&[advanced.id()], &fx.i0).await;
     assert_eq!(
         fx.submit_remote(regressed.clone()).await,
