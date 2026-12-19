@@ -1923,6 +1923,45 @@ async fn raw_tips_only_consider_children_in_the_owning_tree() {
 }
 
 #[tokio::test]
+async fn sql_current_schema_rejects_missing_scoped_generation() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    backend.reset_local_verification().await.unwrap();
+    let generation = backend.scoped_generation().await.unwrap();
+    assert!(generation > 0);
+    db.close_backend(backend).await;
+    let backend = db.open().await.unwrap();
+    assert_eq!(backend.scoped_generation().await.unwrap(), generation);
+    db.close_backend(backend).await;
+
+    db.pool
+        .execute("DELETE FROM scoped_generation WHERE singleton = 1")
+        .await
+        .unwrap();
+    let result = db.open().await;
+    let error = match result {
+        Ok(backend) => {
+            db.close_backend(backend).await;
+            panic!("current schema opened without a scoped generation");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, crate::Error::Backend(inner) if matches!(inner.as_ref(), BackendError::SqlxError { reason, source: None } if reason.contains("missing scoped_generation singleton"))),
+        "unexpected error: {error}"
+    );
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    let rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM scoped_generation")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, (0,), "opening must not reseed the trust generation");
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn sql_v7_adds_empty_scoped_storage_without_rebuilding_tips_or_index_ancestry() {
     use crate::{backend::VerificationStatus, constants::INDEX};
 
