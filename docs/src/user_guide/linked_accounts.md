@@ -190,7 +190,7 @@ async fn fetch_group(
     expected_peer: &eidetica::auth::crypto::PublicKey,
 ) -> Result<Account> {
     let account = member.fetch_account(account_ticket, expected_peer).await?;
-    let path = account.database().auth_identity().expect("explicit Identity path").clone();
+    let path = account.auth_identity().expect("explicit Identity path").clone();
     local.map_key(member.key_id(), account.id(), path).await?;
     Ok(account)
 }
