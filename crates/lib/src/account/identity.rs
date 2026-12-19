@@ -89,6 +89,40 @@ impl Identity {
         self.open_database(root_id).await.map(Account::new)
     }
 
+    /// Pull a shared Account through this membership and open the local replica.
+    ///
+    /// Confirm the ticket root and serving peer key independently. Both ends
+    /// need Verified Identity history. Uses peer v3 passive read, never Join,
+    /// and does not save a mapping or enable background sync. The resulting
+    /// Account uses current local state, not a pinned view of the peer's cut.
+    /// A failed verification or open can leave received entries in storage.
+    pub async fn fetch_account(
+        &self,
+        ticket: &DatabaseTicket,
+        expected_peer: &PublicKey,
+    ) -> Result<Account> {
+        let instance = self.database.instance()?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(connection) = instance.remote_connection() {
+            connection
+                .passive_read(
+                    ticket,
+                    expected_peer,
+                    self.root_id(),
+                    self.signing_key(),
+                    &instance,
+                )
+                .await?;
+            return self.open_account(ticket.database_id()).await;
+        }
+        instance
+            .sync()
+            .ok_or(crate::sync::SyncError::SyncNotEnabled)?
+            .pull_passive(ticket, expected_peer, self.root_id(), self.signing_key())
+            .await?;
+        self.open_account(ticket.database_id()).await
+    }
+
     /// Add or update a member key.
     pub async fn add_key(&self, pubkey: &PublicKey, auth_key: AuthKey) -> Result<()> {
         let tx = self.database.new_transaction().await?;

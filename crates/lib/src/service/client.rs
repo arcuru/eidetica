@@ -1725,6 +1725,79 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn passive_read_signs_after_route_preparation() {
+        use crate::sync::{DatabaseTicket, peer_types::Address};
+        use crate::{FixedClock, Instance, NewAccount, backend::database::InMemory};
+
+        let clock = Arc::new(FixedClock::default());
+        let (instance, _) = Instance::create_backend_with_clock(
+            Box::new(InMemory::new()),
+            clock.clone(),
+            NewAccount::passwordless("reader"),
+        )
+        .await
+        .unwrap();
+        let _hold = clock.hold();
+        let after_prepare = clock.get() + 60_000;
+        let tree = ID::from_bytes("target");
+        let ticket = DatabaseTicket::new(tree.clone());
+        let agent = ID::from_bytes("agent");
+        let peer = PrivateKey::generate().public_key();
+        let key = PrivateKey::generate();
+        let (conn, mut daemon) = connect_peer().await;
+        // Model a key already registered on this connection; only route preparation blocks.
+        conn.inner
+            .registered_keys
+            .lock()
+            .await
+            .insert(key.public_key());
+
+        let tips = Snapshot::new(vec![tree.clone()]);
+        let serve = async {
+            let request: ServiceRequest = read_frame(&mut daemon).await.unwrap().unwrap();
+            assert!(matches!(request, ServiceRequest::PassiveReadPrepare { .. }));
+            // Advance time while the prepare RPC is still waiting for its reply.
+            clock.set(after_prepare);
+            write_frame(
+                &mut daemon,
+                &ServerFrame::Response(Box::new(ServiceResponse::PassiveReadRoute {
+                    address: Address::http("127.0.0.1:1"),
+                    tips: tips.clone(),
+                })),
+            )
+            .await
+            .unwrap();
+
+            let request: ServiceRequest = read_frame(&mut daemon).await.unwrap().unwrap();
+            let ServiceRequest::PassiveRead(request) = request else {
+                panic!("expected the signed passive read, got {request:?}");
+            };
+            assert_eq!(request.auth.timestamp_ms, after_prepare);
+            request
+                .auth
+                .verify_passive(&peer, &tree, &agent, &tips)
+                .unwrap();
+            write_frame(
+                &mut daemon,
+                &ServerFrame::Response(Box::new(ServiceResponse::PassiveReadSnapshot(
+                    tips.clone(),
+                ))),
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                conn.passive_read(&ticket, &peer, &agent, &key, &instance),
+                serve
+            )
+        })
+        .await
+        .expect("passive read RPC timed out");
+        assert_eq!(result.unwrap(), tips);
+    }
+
     /// Build a `RemoteConnection` over a socketpair — enough to exercise the
     /// subscription state machine without a daemon. No reader task is
     /// spawned and no wire traffic is sent; the peer end is returned so the
