@@ -672,21 +672,41 @@ in {
                 f"podman run -d --name eidetica-test --network=host {mounts} {options} "
                 f"eidetica:dev {entrypoint} daemon --socket /data/service.sock"
             )
-            machine.wait_until_succeeds("podman exec eidetica-test ${pkgs.coreutils}/bin/test -S /data/service.sock", timeout=30)
-            machine.succeed("podman exec -d eidetica-test /bin/eidetica-dashboard --socket /data/service.sock")
-            machine.wait_until_succeeds("curl -fsS http://localhost:5942/health", timeout=30)
+            # The socket can exist before the daemon serves Service requests.
+            # Supervise foreground podman exec so a failed startup handshake
+            # is retried within the health deadline, not lost in a detach.
+            machine.succeed(
+                "systemd-run --unit=eidetica-test-dashboard --collect "
+                "-p Restart=on-failure -p RestartSec=1s -p StartLimitBurst=30 "
+                "/run/current-system/sw/bin/podman exec eidetica-test "
+                "/bin/eidetica-dashboard --socket /data/service.sock"
+            )
+            try:
+                machine.wait_until_succeeds(
+                    "curl -fsS --max-time 2 http://localhost:5942/health | grep -F '\"backend\":\"daemon\"'", timeout=30
+                )
+            except Exception:
+                _, diagnostics = machine.execute("journalctl -u eidetica-test-dashboard --no-pager; podman logs eidetica-test 2>&1")
+                machine.log(diagnostics)
+                machine.execute("systemctl stop eidetica-test-dashboard")
+                raise
+
+        def stop_dashboard():
+            machine.succeed("systemctl stop eidetica-test-dashboard && podman stop eidetica-test && podman rm eidetica-test")
 
         def login(password_file=None):
             password = f"--data-urlencode password@{password_file}" if password_file else "--data 'password='"
             return machine.succeed(
-                "set -eu; umask 077; cookies=$(mktemp); trap 'rm -f \"$cookies\"' EXIT; "
+                "set -eu; umask 077; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; cookies=$tmp/cookies; "
                 "url=http://localhost:5942/login; "
                 "page=$(curl -fsS -c \"$cookies\" \"$url\"); "
                 r"""generation=$(printf '%s' "$page" | sed -n 's/.*name="generation" value="\([^"]*\)".*/\1/p'); """
                 "test -n \"$generation\"; "
                 "status=$(curl -sS -o /dev/null -w '%{http_code}' -b \"$cookies\" -c \"$cookies\" -H 'Origin: http://localhost:5942' "
                 f"--data username=admin --data \"generation=$generation\" {password} \"$url\"); "
-                "if [ \"$status\" = 303 ]; then curl -fsS -b \"$cookies\" http://localhost:5942/dashboard >/dev/null; fi; "
+                "if [ \"$status\" = 303 ]; then "
+                "browse=$(curl -fsS -b \"$cookies\" -o \"$tmp/page\" -w '%{http_code}' http://localhost:5942/dashboard); "
+                "test \"$browse\" = 200; grep -Fq '<title>Eidetica - Dashboard</title>' \"$tmp/page\"; fi; "
                 "printf '%s' \"$status\""
             ).strip()
 
@@ -696,7 +716,7 @@ in {
         assert correct == "303", "secret-file password must authenticate"
         assert empty == "200", "empty password must not authenticate"
         assert wrong == "200", "wrong password must not authenticate"
-        machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
+        stop_dashboard()
         # The packaged binary used distinct durable/cache mounts with no
         # credential/history tables in C. Record both images while stopped.
         machine.succeed("test -s /var/lib/secret-data/eidetica.db")
@@ -712,7 +732,7 @@ in {
         start_dashboard(mounts)
         assert login("/var/lib/admin-password") == "303"
         assert login() == "200"
-        machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
+        stop_dashboard()
         retained_names = set(machine.succeed(f"sqlite3 {cache_path} 'SELECT namespace_id FROM store_state_namespaces WHERE status = 1'").splitlines())
         assert old_names & retained_names, "restart must reuse immutable Snapshot namespaces"
         # Supported offline recreation: remove only this instance's C image
@@ -726,7 +746,7 @@ in {
         machine.succeed(f"test -s {cache_path}")
         start_dashboard(mounts)
         assert login("/var/lib/admin-password") == "303", "cache recreation must preserve native credentials"
-        machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
+        stop_dashboard()
 
         # Legacy layout: an instance bootstrapped in /config by an older image,
         # reproduced through the explicit compatibility override.
@@ -772,7 +792,7 @@ in {
         start_dashboard(relocated)
         assert login("/var/lib/admin-password") == "303", "relocation must preserve native credentials"
         assert login() == "200"
-        machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
+        stop_dashboard()
 
         refused("missing", data("missing-data"), "", "refusing to bootstrap admin user without credentials")
         # cat on a directory fails after the source has been selected. Neither
@@ -799,11 +819,11 @@ in {
         start_dashboard(mounts, '-e EIDETICA_ADMIN_PASSWORD="$(cat /var/lib/admin-password)"')
         assert login("/var/lib/admin-password") == "303"
         assert login() == "200"
-        machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
+        stop_dashboard()
 
         start_dashboard(data("passwordless-data"), "-e EIDETICA_ALLOW_PASSWORDLESS_ADMIN=1")
         assert login() == "303"
-        machine.succeed("podman stop eidetica-test; podman rm eidetica-test")
+        stop_dashboard()
         machine.log("OCI container integration test passed: distinct config/data/cache mounts, restart, legacy refusal/relocation, offline cache recreation, credentials, refusal and disposable image cache")
       '';
     };
