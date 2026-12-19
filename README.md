@@ -31,6 +31,8 @@ That includes the underlying storage format, which is still GUARANTEED to change
 
 No backwards compatibility OR MIGRATION PATH is guaranteed before 1.0.
 
+Before you upgrade, [check the Rust API, wire protocols and stored formats separately](docs/src/index.md#upgrading-eidetica).
+
 ## Vision
 
 - Peer-to-Peer Database, built on top of layered [Merkle-CRDTs](https://arxiv.org/abs/2004.00107)

@@ -228,7 +228,7 @@ client: encrypted bytes -> unlock -> private signer (remains in client)
 The proof-only path uses the existing challenge verifier, single-use challenges and per-tree authorization; it creates no daemon login record.
 Its generated `signer:<UUID>` cache scope is distinct from registered-login UUIDs and is not a credential-storage identity.
 A failed proof consumes its challenge and does not authenticate.
-Older v0 peers may return Unsupported or disconnect for the new optional operation; there is no credential-login fallback.
+Legacy v0 peers fail the [service handshake](service.md#wire-protocol). A v0.1 daemon without the optional signer operation can return `Unsupported`; there is no credential-login fallback.
 Additional actual keys still require existing session-key possession proofs.
 Reauthentication replaces the client's proof cache to match the daemon's reset keyset.
 

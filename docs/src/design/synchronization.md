@@ -628,15 +628,16 @@ distinguishes these read boundaries from raw Entry access.
 
 ```text
 A -> B: HandshakeRequest {
-    device_id, public_key, challenge, signature,
+    device_id, public_key, display_name, protocol_version, challenge,
     listen_addresses: [Address]  // Advertised addresses for A
 }
 
 B -> A: HandshakeResponse {
-    device_id, public_key, challenge_response, counter_challenge
+    device_id, public_key, display_name, protocol_version,
+    challenge_response, new_challenge, available_trees
 }
 
-// B registers A with listen_addresses + remote_address from transport
+// Both peers check for an exact protocol_version match.
 ```
 
 **Bootstrap-First Protocol:**
@@ -849,11 +850,7 @@ pub struct SyncFlushConfig {
 
 ### Backward Compatibility
 
-**Protocol versioning:**
-
-- Version negotiation in handshake
-- Graceful degradation for older versions
-- Clear upgrade paths
+Version negotiation and graceful degradation for older peers are design goals, not current behavior. The [peer handshake](../internal/sync.md#peer-protocol-compatibility) requires an exact protocol match. [Upgrade peers together](../index.md#upgrading-eidetica); there is no downgrade.
 
 **Data format evolution:**
 

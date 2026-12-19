@@ -350,20 +350,19 @@ file or treats corrupt JSON as an empty instance.
 #### Storage compatibility and older candidate data
 
 SQL schema and InMemory persistence versions are independent internal integer
-format counters, not release versions or stability levels. SQL currently uses `7`
-and InMemory uses `4`. Mainline SQL `0` migrates directly to `7`; unversioned or
-explicit `_v: 0` InMemory files reconstruct retained state on load and write `4`
-on next save. SQL `4` reconstructs the non-Failed frontier on upgrade, and the
-v6 upgrade rebuilds raw main and Store tips once. SQL v7 backfills verified
-index ancestry once; InMemory derives it on load. JSON `3` reconstructs only the
-non-Failed frontier and child counts. These upgrades preserve account records and trust state.
-The v0 upgrade reuses conservative repair, not cryptographic re-verification.
-SQL schema, version and any label/tip changes commit together. Clean current-format opens load
-persisted tips without a history scan. See the canonical
-[supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration).
-The unreleased version-1 prefix-tracking format is **unsupported** and refused before
-SQL schema initialization; InMemory version-1 files are also refused.
-A trust reset does **not** convert that schema or file format.
+format counters, not release versions or stability levels. Check the
+[supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
+for your stored format before upgrading. SQL schema, version and any label or tip
+changes commit together. The SQL v7 upgrade backfills verified index ancestry;
+subsequent opens use the persisted frontiers and index. InMemory rebuilds the
+index on load and still writes JSON `_v: 4`. Format migration does not reverify history.
+
+A matching version number does not make a candidate layout a supported mainline
+format. The divergent experimental SQL `4` and InMemory JSON `3` layouts are
+unsupported even though their mainline counterparts can be upgraded. SQL
+version `1` and any SQL layout containing `verified_prefix` are refused before
+schema initialization. InMemory version `1` is also refused. A trust reset does
+not convert unsupported formats.
 
 For an old candidate instance, keep it stopped and retain an untouched offline
 backup (including SQLite WAL/SHM files when present, or a consistent PostgreSQL
@@ -381,26 +380,23 @@ in-place version-1 conversion or automatic deletion is provided.
 
 #### Upgrading a verification-only version-2 database
 
-Existing tips-only version-2 SQL databases migrate atomically to **version 5**,
-adding `size_bytes` and `last_access_tick` when absent and backfilling record
-sizes once. Version `3` adds empty native local-account storage without copying or
-deleting legacy keys. Versions `2`, `3` and `4` all add non-Failed tips without
-changing trust labels or Verified tips. Only the v0 transition repairs verification
-closure. Derived InMemory records and recency remain ephemeral.
-
 Stop all users of the backend and retain a consistent offline backup before
-upgrading. Snapshot digest keys miss old-key cache rows and rebuild from immutable
-Entries; old keys are never relabelled. SQLite moves only Derived storage to a
-separate disposable file and discards its legacy in-history cache rows. Exclusive startup reclaims abandoned and
-retired derived generations, seeds recency and enforces the configured budget
-before exposing storage. This does not require a trust reset.
+upgrading. Existing tips-only SQL version `2` databases migrate atomically to the
+current schema (`7`). The upgrade adds `size_bytes` and `last_access_tick` when
+absent and backfills record sizes once. It does not change trust labels or
+Verified tips and does not require a trust reset.
 
-Older SQL constructors refuse the version-5 marker; older InMemory readers refuse
-version-4 files. Binary rollback
-requires restoring a compatible pre-upgrade backup in a separate location, not
-lowering the marker or opening an unsupported layout with old software. Malformed,
-newer and unsupported version-1/prefix layouts are refused. No rollout or deployed
-client/server compatibility inventory is implied by these migration checks.
+Snapshot digest keys miss old-key cache rows and rebuild from immutable Entries;
+old keys are never relabelled. SQLite moves only Derived storage to a separate
+disposable file and discards its legacy in-history cache rows. Exclusive startup
+reclaims abandoned and retired derived generations, seeds recency and enforces
+the configured budget before exposing storage. Derived InMemory records and
+recency remain ephemeral.
+
+Reverting the binary does not undo a migration. To roll back, restore a
+pre-upgrade backup that the older binary supports in a separate location. Do not
+lower the format marker or open an unsupported layout with old software.
+Storage migration support does not imply wire compatibility.
 
 ### Re-verification after reset or incomplete proof
 

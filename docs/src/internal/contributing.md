@@ -100,6 +100,16 @@ collected at 10 samples, so it is not comparable with a larger run.
 
 ## Development Workflow
 
+Build the smallest useful end-to-end slice and exercise it through a real caller.
+When changing a Rust API, identify, migrate and test affected callers rather
+than adding speculative compatibility shims. Coordinate with the owners of
+external callers.
+
+For incompatible wire changes, bump the protocol version or revision. Reject
+unsupported versions explicitly and test that rejection. Preserve stored history
+and data integrity without weakening authorization or verification. Document
+[upgrade steps](../index.md#upgrading-eidetica) and remaining limitations.
+
 1. Enter the dev shell: `nix develop` or use direnv.
 2. Make changes and run `just dev` for SQLite tests and Clippy. Nextest builds the test binaries, and Clippy checks all targets, so a separate `just build` is not needed for routine validation.
 3. During iteration, run a focused test with `just test <filter>`; use `just test service` for service-backend changes. These use Cargo's incremental cache in the current worktree.
