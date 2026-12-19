@@ -23,7 +23,7 @@ use crate::{
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct State {
+pub(crate) struct State {
     // Direct declarations/claims are reset on effective removal. Observations
     // through deeper paths survive even when the same root is also direct.
     direct: HashMap<ID, Snapshot>,
@@ -40,6 +40,36 @@ pub(crate) struct DerivedFloors<'a> {
     removed_direct: HashMap<ID, Snapshot>,
 }
 
+pub(crate) fn prune_settings<'a>(
+    candidates: Vec<ID>,
+    node: impl Fn(&ID) -> Option<&'a Entry>,
+) -> Result<Snapshot> {
+    let candidates = Snapshot::from(candidates);
+    if candidates.len() <= 1 {
+        return Ok(candidates);
+    }
+    let mut dominated = HashSet::new();
+    let mut stack = candidates.tips().to_vec();
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if seen.insert(id.clone())
+            && let Some(ancestor) = node(&id)
+        {
+            for parent in ancestor.subtree_parents(SETTINGS)? {
+                dominated.insert(parent.clone());
+                stack.push(parent);
+            }
+        }
+    }
+    Ok(Snapshot::from(
+        candidates
+            .iter()
+            .filter(|id| !dominated.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>(),
+    ))
+}
+
 /// Derive the complete canonical settings frontier at the specified main tips.
 /// `entries` must be a complete, root-first main ancestry for those tips.
 /// A signed settings write must consume exactly its main parents' frontier.
@@ -47,36 +77,6 @@ pub(crate) fn causal_settings_frontier<'a>(
     entries: impl IntoIterator<Item = &'a Entry>,
     tips: &[ID],
 ) -> Result<Snapshot> {
-    fn prune(candidates: Vec<ID>, nodes: &HashMap<ID, &Entry>) -> Result<Snapshot> {
-        let candidates = Snapshot::from(candidates);
-        if candidates.len() <= 1 {
-            return Ok(candidates);
-        }
-        let mut dominated = HashSet::new();
-        for tip in &candidates {
-            let mut stack = vec![tip.clone()];
-            let mut seen = HashSet::new();
-            while let Some(id) = stack.pop() {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                if id != *tip && candidates.tips().contains(&id) {
-                    dominated.insert(id.clone());
-                }
-                if let Some(ancestor) = nodes.get(&id) {
-                    stack.extend(ancestor.subtree_parents(SETTINGS)?);
-                }
-            }
-        }
-        Ok(Snapshot::from(
-            candidates
-                .iter()
-                .filter(|id| !dominated.contains(*id))
-                .cloned()
-                .collect::<Vec<_>>(),
-        ))
-    }
-
     let mut frontiers: HashMap<ID, Snapshot> = HashMap::new();
     let mut settings_nodes: HashMap<ID, &Entry> = HashMap::new();
     for node in entries {
@@ -90,7 +90,7 @@ pub(crate) fn causal_settings_frontier<'a>(
                     })?;
             candidates.extend(frontier.iter().cloned());
         }
-        let expected = prune(candidates, &settings_nodes)?;
+        let expected = prune_settings(candidates, |id| settings_nodes.get(id).copied())?;
         let frontier = if node.in_subtree(SETTINGS) {
             if Snapshot::from(node.subtree_parents(SETTINGS)?) != expected {
                 return Err(AuthError::InvalidAuthConfiguration {
@@ -114,7 +114,7 @@ pub(crate) fn causal_settings_frontier<'a>(
             })?;
         candidates.extend(frontier.iter().cloned());
     }
-    prune(candidates, &settings_nodes)
+    prune_settings(candidates, |id| settings_nodes.get(id).copied())
 }
 
 impl<'a> DerivedFloors<'a> {
@@ -270,7 +270,7 @@ impl<'a> DerivedFloors<'a> {
         Self::verified_history_with(backend, root, tips, None).await
     }
 
-    async fn verified_history_with(
+    pub(crate) async fn verified_history_with(
         backend: &dyn BackendImpl,
         root: &ID,
         tips: &Snapshot,
@@ -352,6 +352,11 @@ impl<'a> DerivedFloors<'a> {
     // frontier. Check signed subtree edges before trusting the post-entry
     // settings state; then fold only the actual settings DAG, not main ancestry.
     async fn settings_at(&self, entry: &Entry) -> Result<AuthSettings> {
+        if let Some(pass) = self.evidence.and_then(|e| e.pass) {
+            return pass
+                .settings_at(self.backend.as_ref(), &self.tree, entry)
+                .await;
+        }
         let parents = entry.parents()?;
         let mut entries = if parents.is_empty() {
             vec![]
@@ -519,6 +524,13 @@ impl<'a> DerivedFloors<'a> {
                 continue;
             }
             self.verified(&current).await?;
+            let pass = self.evidence.and_then(|e| e.pass);
+            if let Some(pass) = pass
+                && let Some(state) = pass.floors.lock().unwrap().get(&current).cloned()
+            {
+                built.insert(current, state);
+                continue;
+            }
             if self.evidence.is_none()
                 && let Some(state) = self.cached(&current).await?
             {
@@ -554,7 +566,12 @@ impl<'a> DerivedFloors<'a> {
                     .map(|p| built.get(p).expect("verified parent was built")),
             );
             let state = self.transition(&entry, state, false).await?;
-            if self.evidence.is_none() {
+            if let Some(pass) = pass {
+                pass.floors
+                    .lock()
+                    .unwrap()
+                    .insert(current.clone(), state.clone());
+            } else if self.evidence.is_none() {
                 self.publish(&current, &state).await?;
             }
             built.insert(current, state);
@@ -617,14 +634,19 @@ impl<'a> DerivedFloors<'a> {
     /// Called only after the entry passed its historical authorization checks.
     pub(crate) async fn finish(&mut self, entry: &Entry) -> Result<()> {
         Self::apply_claims(entry, &mut self.state);
-        if self.evidence.is_none() {
+        if let Some(pass) = self.evidence.and_then(|e| e.pass) {
+            pass.floors
+                .lock()
+                .unwrap()
+                .insert(entry.id(), self.state.clone());
+        } else if self.evidence.is_none() {
             self.publish(&entry.id(), &self.state).await?;
         }
         Ok(())
     }
 }
 
-async fn proof_status(
+pub(crate) async fn proof_status(
     backend: &dyn BackendImpl,
     tree: &ID,
     id: &ID,

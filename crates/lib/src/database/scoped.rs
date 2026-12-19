@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use serde::{Deserialize, Serialize};
@@ -12,11 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{Database, IN_VERIFY};
 use crate::{
     Entry, Error, ID, Instance, Result, Snapshot,
-    auth::{
-        AuthSettings,
-        errors::AuthError,
-        validation::{AuthValidator, floors::causal_settings_frontier},
-    },
+    auth::{AuthSettings, errors::AuthError, validation::AuthValidator},
     backend::BackendImpl,
     constants::{INDEX, ROOT, SETTINGS},
     crdt::{CRDT, Codec, Doc, doc::Value},
@@ -250,6 +246,7 @@ impl Drop for ScopedWatch {
 /// committed by a separate pass in the same trust generation.
 #[derive(Clone, Copy)]
 pub(crate) struct ScopedEvidence<'a> {
+    pub(crate) pass: Option<&'a ProofPass>,
     generation: i64,
     staged: Option<&'a BTreeMap<ID, ScopedEntry>>,
     sources: Option<(&'a ID, &'a Mutex<BTreeSet<ID>>)>,
@@ -291,13 +288,15 @@ pub(crate) struct LiveRevision {
     legacy: Snapshot,
     shared: Snapshot,
     generation: i64,
-    uses_legacy_proof: bool,
+    // Immutable membership only; never retain a mutable verification verdict.
+    legacy_suffix: Vec<ID>,
 }
 
 impl LiveRevision {
     fn evidence(&self) -> ScopedEvidence<'static> {
         ScopedEvidence {
             generation: self.generation,
+            pass: None,
             staged: None,
             sources: None,
         }
@@ -316,14 +315,18 @@ impl LiveRevision {
         }
         // Pending or rejected decisions in the legacy-only suffix need not
         // advance either frontier. Recheck that proof after the last hop.
-        if self.uses_legacy_proof {
-            crate::auth::validation::floors::DerivedFloors::proof_on_with(
+        for id in &self.legacy_suffix {
+            if crate::auth::validation::floors::proof_status(
                 engine,
                 &self.tree,
-                &self.legacy,
+                id,
                 Some(self.evidence()),
             )
-            .await?;
+            .await?
+                != crate::backend::VerificationStatus::Verified
+            {
+                return Err(ScopedError::UnavailableView.into());
+            }
         }
         if engine.verified_snapshot(&self.tree).await? != self.legacy
             || engine
@@ -401,7 +404,7 @@ pub(crate) async fn live_boundary(
     }
     let shared = engine.scoped_shared_snapshot(database, generation).await?;
     let mut revision = LiveRevision {
-        uses_legacy_proof: false,
+        legacy_suffix: Vec::new(),
         tree: database.clone(),
         legacy: legacy.clone(),
         shared,
@@ -413,40 +416,35 @@ pub(crate) async fn live_boundary(
     // Only main reachability can retire an observed authority tip. A shared
     // tip may be newer than the legacy cut, or older than a newly verified
     // legacy head; remove redundancy in both directions.
-    let mut tips = legacy.tips().to_vec();
-    for id in &revision.shared {
-        match engine
-            .check_targets_reachable_from(database, &tips, std::slice::from_ref(id))
-            .await?
-        {
-            crate::backend::Reachability::Reachable => continue,
-            crate::backend::Reachability::Unreachable => {}
-            crate::backend::Reachability::Indeterminate { .. } => {
+    let cut = if legacy.is_empty() || legacy == &revision.shared {
+        revision.shared.clone()
+    } else {
+        // One union walk replaces pairwise reachability. Main entries arrive
+        // parent-first. Shared ancestry is generation-fenced; only the rest
+        // can depend on mutable legacy fallback at a later revision check.
+        let union = Snapshot::from(
+            legacy
+                .iter()
+                .chain(revision.shared.iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let entries = engine.get_tree_from_tips(database, &union).await?;
+        let mut shared: HashSet<_> = revision.shared.iter().cloned().collect();
+        for entry in entries.iter().rev() {
+            if !in_database(entry, database) {
                 return Err(ScopedError::UnavailableView.into());
             }
-        }
-        let mut remaining = Vec::new();
-        for old in tips {
-            match engine
-                .check_targets_reachable_from(
-                    database,
-                    std::slice::from_ref(id),
-                    std::slice::from_ref(&old),
-                )
-                .await?
-            {
-                crate::backend::Reachability::Reachable => {}
-                crate::backend::Reachability::Unreachable => remaining.push(old),
-                crate::backend::Reachability::Indeterminate { .. } => {
-                    return Err(ScopedError::UnavailableView.into());
-                }
+            if shared.contains(entry.id_ref()) {
+                shared.extend(entry.parents()?);
+            } else {
+                revision.legacy_suffix.push(entry.id());
             }
         }
-        remaining.push(id.clone());
-        tips = remaining;
-    }
-    let cut = Snapshot::from(tips);
-    revision.uses_legacy_proof = cut != revision.shared;
+        Snapshot::from(crate::backend::database::sorting::tree_tips_from_entries(
+            &entries,
+        )?)
+    };
     Ok((cut, Some(revision.evidence()), Some(revision)))
 }
 
@@ -465,6 +463,10 @@ pub(crate) fn in_database(entry: &Entry, database: &ID) -> bool {
 /// Materialize the native Settings codec, but do not turn malformed or
 /// tombstoned auth configuration into an unsigned database.
 pub(crate) fn strict_settings(entries: &[Entry]) -> Result<AuthSettings> {
+    strict_auth(&settings_document(entries)?)
+}
+
+fn settings_document(entries: &[Entry]) -> Result<Doc> {
     let mut entries: Vec<_> = entries.iter().filter(|e| e.in_subtree(SETTINGS)).collect();
     entries.sort_by_key(|e| (e.height(), e.id_ref()));
     let mut settings = Doc::default();
@@ -473,6 +475,10 @@ pub(crate) fn strict_settings(entries: &[Entry]) -> Result<AuthSettings> {
             settings = settings.merge(&Doc::decode(data)?)?;
         }
     }
+    Ok(settings)
+}
+
+fn strict_auth(settings: &Doc) -> Result<AuthSettings> {
     match settings.get("auth") {
         Some(Value::Doc(auth)) => {
             let auth = AuthSettings::from(auth.clone());
@@ -487,12 +493,103 @@ pub(crate) fn strict_settings(entries: &[Entry]) -> Result<AuthSettings> {
     }
 }
 
+/// Single generation and target Tree. Parent decisions are checked separately
+/// before consuming a frontier or floor. Never used by live revision checks.
+#[derive(Default)]
+pub(crate) struct ProofPass {
+    frontiers: HashMap<ID, Snapshot>,
+    settings: Mutex<HashMap<Snapshot, Doc>>,
+    pub(crate) floors: Mutex<HashMap<ID, crate::auth::validation::floors::State>>,
+}
+
+impl ProofPass {
+    // Only after every main parent has been accepted. This calculates the
+    // candidate output frontier; shared() still checks the input and pin.
+    fn stage(&mut self, history: &History, entry: &Entry, parents: &[ID]) -> Result<()> {
+        let cut = if entry.in_subtree(SETTINGS) {
+            Snapshot::from([entry.id()])
+        } else {
+            self.join(history, parents)?
+        };
+        self.frontiers.insert(entry.id(), cut);
+        Ok(())
+    }
+
+    fn join(&self, history: &History, parents: &[ID]) -> Result<Snapshot> {
+        let mut candidates = Vec::new();
+        for id in parents {
+            let frontier = self.frontiers.get(id).ok_or(ScopedError::UnavailableView)?;
+            candidates.extend(frontier.iter().cloned());
+        }
+        crate::auth::validation::floors::prune_settings(candidates, |id| history.entries.get(id))
+    }
+
+    async fn document(&self, engine: &dyn BackendImpl, tree: &ID, cut: &Snapshot) -> Result<Doc> {
+        if let Some(doc) = self.settings.lock().unwrap().get(cut).cloned() {
+            return Ok(doc);
+        }
+        // Only already accepted Settings can be in the pre-state; failures
+        // loading it are operational, not a verdict against this child.
+        let entries = engine.store_at(tree, SETTINGS, cut).await?;
+        let doc = settings_document(&entries)?;
+        self.settings
+            .lock()
+            .unwrap()
+            .insert(cut.clone(), doc.clone());
+        Ok(doc)
+    }
+
+    pub(crate) async fn settings_at(
+        &self,
+        engine: &dyn BackendImpl,
+        tree: &ID,
+        entry: &Entry,
+    ) -> Result<AuthSettings> {
+        let cut = self
+            .frontiers
+            .get(entry.id_ref())
+            .ok_or(ScopedError::UnavailableView)?;
+        strict_auth(&self.document(engine, tree, cut).await?)
+    }
+}
+
+struct Past<'a> {
+    history: &'a History,
+    parents: Vec<ID>,
+    all: OnceLock<HashSet<ID>>,
+}
+
+impl Past<'_> {
+    fn contains(&self, id: &ID) -> bool {
+        // The DFS interval only proves inclusion. A different branch may
+        // already have visited an ancestor, so a miss still needs a walk.
+        if let [parent] = self.parents.as_slice()
+            && (parent == id
+                || self.history.interval.get(parent).is_some_and(|range| {
+                    self.history
+                        .interval
+                        .get(id)
+                        .is_some_and(|target| range.contains(&target.end))
+                }))
+        {
+            return true;
+        }
+        self.all().contains(id)
+    }
+
+    fn all(&self) -> &HashSet<ID> {
+        self.all
+            .get_or_init(|| self.history.ancestors(&self.parents))
+    }
+}
+
 #[derive(Default)]
 struct History {
     entries: HashMap<ID, Entry>,
     missing: HashSet<ID>,
     foreign: HashSet<ID>,
     order: Vec<ID>,
+    interval: HashMap<ID, std::ops::Range<usize>>,
 }
 
 impl History {
@@ -502,11 +599,13 @@ impl History {
         let mut stack: Vec<_> = original.iter().cloned().map(|id| (id, false)).collect();
         while let Some((id, ready)) = stack.pop() {
             if ready {
+                result.interval.get_mut(&id).expect("discovered node").end = result.order.len();
                 result.order.push(id);
             } else if visited.insert(id.clone()) {
                 match engine.get(&id).await {
                     Ok(e) if e.id_ref() == &id && in_database(&e, database) => {
                         let parents = e.parents()?;
+                        result.interval.insert(id.clone(), result.order.len()..0);
                         stack.push((id.clone(), true));
                         stack.extend(parents.into_iter().map(|p| (p, false)));
                         result.entries.insert(id, e);
@@ -524,7 +623,15 @@ impl History {
         Ok(result)
     }
 
-    fn past(&self, parents: &[ID]) -> HashSet<ID> {
+    fn past(&self, parents: &[ID]) -> Past<'_> {
+        Past {
+            history: self,
+            parents: parents.to_vec(),
+            all: OnceLock::new(),
+        }
+    }
+
+    fn ancestors(&self, parents: &[ID]) -> HashSet<ID> {
         let mut seen = HashSet::new();
         let mut stack = parents.to_vec();
         while let Some(id) = stack.pop() {
@@ -545,12 +652,12 @@ impl History {
         child: &Entry,
         parent: &ID,
         store: &str,
-        past: &HashSet<ID>,
+        past: &Past<'_>,
     ) -> Result<Decision> {
         // No Store edge proves its own membership. A complete main walk
         // excludes even a missing referenced CID outside the cut.
         let inside = past.contains(parent);
-        if !inside && self.missing.is_disjoint(past) {
+        if !inside && self.missing.is_disjoint(past.all()) {
             return Ok(Decision::Invalid(Rejection::OutsideMain(parent.clone())));
         }
         let fetched;
@@ -585,7 +692,7 @@ impl History {
         if !inside {
             return Ok(Decision::pending(
                 self.missing
-                    .intersection(past)
+                    .intersection(past.all())
                     .map(|id| Need::Whole {
                         database: database.clone(),
                         entry: id.clone(),
@@ -675,11 +782,26 @@ impl Database {
             return Err(ScopedError::InvalidWrite.into());
         }
         let history = History::load(&*engine, self.root_id(), &view.report.original).await?;
+        let mut pass = ProofPass::default();
+        for id in &history.order {
+            if !view
+                .report
+                .entries
+                .get(id)
+                .is_some_and(|facts| facts.shared == Decision::Accepted)
+            {
+                return Err(ScopedError::InvalidWrite.into());
+            }
+            let ancestor = &history.entries[id];
+            pass.stage(&history, ancestor, &ancestor.parents()?)?;
+        }
+        pass.stage(&history, &entry, &parents)?;
         let past = history.past(&parents);
         let sources = Mutex::default();
         let evidence = ScopedEvidence {
             sources: Some((self.root_id(), &sources)),
             generation: view.report.generation,
+            pass: Some(&pass),
             staged: Some(&view.report.entries),
         };
         let decision = IN_VERIFY
@@ -820,7 +942,8 @@ impl Database {
                 let generation = engine.scoped_generation().await?;
                 let history = History::load(&*engine, self.root_id(), original).await?;
                 let requested = history.requested(&selection)?;
-                let mut entries = BTreeMap::new();
+                let mut entries = BTreeMap::<ID, ScopedEntry>::new();
+                let mut pass = ProofPass::default();
                 let mut updates = Vec::new();
                 for id in &history.order {
                     let entry = &history.entries[id];
@@ -837,6 +960,13 @@ impl Database {
                                 .map(|name| (name.clone(), Decision::Unchecked))
                                 .collect(),
                         });
+                    if parents.iter().all(|p| {
+                        entries
+                            .get(p)
+                            .is_some_and(|e| e.shared == Decision::Accepted)
+                    }) {
+                        pass.stage(&history, entry, &parents)?;
+                    }
                     let before = facts.clone();
                     if facts.shared.settled()
                         && names.iter().all(|name| {
@@ -854,6 +984,7 @@ impl Database {
                         let evidence = ScopedEvidence {
                             sources: Some((self.root_id(), &sources)),
                             generation,
+                            pass: Some(&pass),
                             staged: Some(&entries),
                         };
                         facts.shared = shared(
@@ -941,7 +1072,7 @@ async fn shared(
     history: &History,
     entry: &Entry,
     parents: &[ID],
-    past: &HashSet<ID>,
+    past: &Past<'_>,
     evidence: ScopedEvidence<'_>,
 ) -> Result<Decision> {
     let names = entry.subtrees();
@@ -1023,7 +1154,7 @@ async fn shared(
         // the frontier empty. An unrelated missing branch cannot repair this.
         if (pin.as_ref().is_some_and(Snapshot::is_empty)
             || settings_parents.as_ref().is_some_and(Snapshot::is_empty))
-            && past.iter().any(|id| {
+            && past.all().iter().any(|id| {
                 history
                     .entries
                     .get(id)
@@ -1038,29 +1169,27 @@ async fn shared(
         }
         return Ok(Decision::pending(needs));
     }
-    let ancestry = history
-        .order
-        .iter()
-        .filter(|id| past.contains(*id))
-        .map(|id| &history.entries[id]);
-    let expected = causal_settings_frontier(ancestry, parents)?;
+    let pass = evidence.pass.ok_or(ScopedError::UnavailableView)?;
+    let expected = if writes_settings {
+        pass.join(history, parents)?
+    } else {
+        pass.frontiers
+            .get(entry.id_ref())
+            .ok_or(ScopedError::UnavailableView)?
+            .clone()
+    };
     if pin.as_ref() != Some(&expected) || settings_parents.as_ref().is_some_and(|p| p != &expected)
     {
         return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
     }
-    let mut settings = engine.store_at(database, SETTINGS, &expected).await?;
-    if entry.is_root() && writes_settings {
-        settings.push(entry.clone());
-    }
-    let Some(auth) = checked_settings(&settings)? else {
-        return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
-    };
-    if writes_settings && !entry.is_root() {
-        settings.push(entry.clone());
-        if checked_settings(&settings)?.is_none() {
+    let settings = pass.document(engine, database, &expected).await?;
+    let auth = match check_transition(pass, entry, settings) {
+        Ok(auth) => auth,
+        Err(Error::CRDT(_) | Error::Serialize(_) | Error::Auth(_)) => {
             return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
         }
-    }
+        Err(e) => return Err(e),
+    };
     let check = AuthValidator::new()
         .validate_entry_with_evidence(entry, &auth, Some(instance), Some(evidence))
         .await;
@@ -1083,11 +1212,26 @@ async fn shared(
     }
 }
 
-fn checked_settings(entries: &[Entry]) -> Result<Option<AuthSettings>> {
-    match strict_settings(entries) {
-        Ok(auth) => Ok(Some(auth)),
-        Err(Error::CRDT(_) | Error::Serialize(_) | Error::Auth(_)) => Ok(None),
-        Err(e) => Err(e),
+fn check_transition(pass: &ProofPass, entry: &Entry, settings: Doc) -> Result<AuthSettings> {
+    if !entry.in_subtree(SETTINGS) {
+        return strict_auth(&settings);
+    }
+    // Height strictly exceeds every ancestor. Append only here; concurrent
+    // frontiers must be folded in canonical order, not by joining two Docs.
+    let post = if let Ok(data) = entry.data(SETTINGS) {
+        settings.merge(&Doc::decode(data)?)?
+    } else {
+        settings.clone()
+    };
+    let auth = strict_auth(&post)?;
+    pass.settings
+        .lock()
+        .unwrap()
+        .insert(Snapshot::from([entry.id()]), post);
+    if entry.is_root() {
+        Ok(auth)
+    } else {
+        strict_auth(&settings)
     }
 }
 
@@ -1098,7 +1242,7 @@ async fn store(
     history: &History,
     entry: &Entry,
     name: &str,
-    past: &HashSet<ID>,
+    past: &Past<'_>,
     shared: &Decision,
     facts: &BTreeMap<ID, ScopedEntry>,
 ) -> Result<Decision> {

@@ -665,8 +665,9 @@ impl Database {
             scoped::live_boundary(&*engine, self.root_id(), legacy).await?;
         let auth = if evidence.is_some() {
             use crate::auth::validation::floors::DerivedFloors;
-            DerivedFloors::proof_on_with(&*engine, self.root_id(), &cut, evidence).await?;
-            let entries = engine.get_tree_from_tips(self.root_id(), &cut).await?;
+            let entries =
+                DerivedFloors::verified_history_with(&*engine, self.root_id(), &cut, evidence)
+                    .await?;
             scoped::strict_settings(&entries)?
         } else {
             self.auth_settings_at(legacy).await?
