@@ -10,10 +10,6 @@ use std::{future::Future, sync::Arc};
 use rand::{Rng, RngCore, distributions::Alphanumeric};
 use serde_json;
 
-#[cfg(all(unix, feature = "service"))]
-use crate::instance::backend::RemoteBackend;
-#[cfg(all(unix, feature = "service"))]
-use crate::service::client::RemoteConnection;
 use crate::{
     Error, Instance, Result, Snapshot, Transaction, WeakInstance,
     account::{AccountError, SyncSettings, TrackedDatabase},
@@ -31,6 +27,15 @@ use crate::{
     instance::{WriteCallback, WriteSource, backend::Backend, errors::InstanceError},
     store::{SettingsStore, Store},
     sync::DatabaseTicket,
+};
+#[cfg(all(unix, feature = "service"))]
+use crate::{
+    auth::{
+        types::{DelegationStep, KeyHint},
+        validation::{delegation::MAX_DELEGATION_TIPS, permissions::select_effective_permission},
+    },
+    instance::backend::RemoteBackend,
+    service::client::RemoteConnection,
 };
 
 pub(crate) mod store_tips;
@@ -614,6 +619,32 @@ impl Database {
     /// to fail fast on an invalid key should call
     /// [`current_permission`](Self::current_permission), which wraps this.
     async fn validate_key(&self, key: &DatabaseKey) -> Result<Permission> {
+        #[cfg(all(unix, feature = "service"))]
+        if let SigKey::Delegation { path, hint } = key.identity()
+            && let [step] = path.as_slice()
+            && let Some(conn) = self.instance()?.remote_connection()
+        {
+            // A handle can have its key replaced without changing its read
+            // backend. Re-probe the exact path as the actual signing key.
+            let pubkey = key.public_key();
+            if hint.pubkey.as_ref() != Some(&pubkey) || hint.is_global() {
+                return Err(AuthError::SigningKeyMismatch {
+                    reason: "connected delegation requires the signer's public key".into(),
+                }
+                .into());
+            }
+            conn.register_session_key(key.signing_key()).await?;
+            return Box::pin(Self::probe_remote_delegation(
+                &self.instance()?,
+                &conn,
+                self.root_id(),
+                &pubkey,
+                &step.tree,
+                Some(key.identity()),
+            ))
+            .await
+            .map(|(_, permission)| permission);
+        }
         let auth_settings = self.live_auth_settings().await?;
         let actual_pubkey = key.public_key();
         let instance = match key.identity() {
@@ -659,6 +690,111 @@ impl Database {
             .await
     }
 
+    #[cfg(all(unix, feature = "service"))]
+    async fn probe_remote_delegation(
+        instance: &Instance,
+        conn: &RemoteConnection,
+        root_id: &ID,
+        pubkey: &PublicKey,
+        delegated_root: &ID,
+        retained: Option<&SigKey>,
+    ) -> Result<(SigKey, Permission)> {
+        let hint = KeyHint::from_pubkey(pubkey);
+        let delegated = Self::open_remote(
+            instance,
+            conn.clone(),
+            delegated_root,
+            SigKey::from_pubkey(pubkey),
+        )
+        .await?;
+        let snapshot = delegated.snapshot().await?;
+        if snapshot.len() > MAX_DELEGATION_TIPS {
+            return Err(AuthError::DelegationTipsTooMany {
+                tree_id: delegated_root.clone(),
+                len: snapshot.len(),
+                max: MAX_DELEGATION_TIPS,
+            }
+            .into());
+        }
+        if snapshot.is_empty() {
+            return Err(AuthError::InvalidDelegationTips {
+                tree_id: delegated_root.clone(),
+                claimed_tips: Vec::new(),
+            }
+            .into());
+        }
+        let auth = Box::pin(delegated.auth_settings_at(&snapshot)).await?;
+        // Direct reads can succeed via the wildcard; only concrete active
+        // membership for the requested hint can confer delegated authority.
+        let members = auth.resolve_hint(&hint)?;
+        let permission = select_effective_permission(&members, pubkey).ok_or_else(|| {
+            AuthError::SigningKeyMismatch {
+                reason: format!("no active resolved delegation key matches pubkey '{pubkey}'"),
+            }
+        })?;
+
+        let discovered = SigKey::Delegation {
+            path: vec![DelegationStep {
+                tree: delegated_root.clone(),
+                tips: snapshot.into_tips(),
+            }],
+            hint,
+        };
+        // The target read must pass the daemon's live gate for this path,
+        // including pointer floors and Verified proofs. The daemon checks current
+        // authority, not the retained identity's claimed historical snapshot.
+        let target = Self::open_remote(
+            instance,
+            conn.clone(),
+            root_id,
+            retained.unwrap_or(&discovered).clone(),
+        )
+        .await?;
+        let declaration = Box::pin(target.live_auth_settings())
+            .await?
+            .get_delegated_tree(delegated_root)?;
+        // This is an SDK observation across two reads, not a grant that can
+        // substitute for the service's checks on a subsequent operation.
+        Ok((
+            discovered,
+            permission.clamp_to_bounds(&declaration.permission_bounds),
+        ))
+    }
+
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) async fn discover_remote_sigkeys(
+        instance: &Instance,
+        conn: &RemoteConnection,
+        root_id: &ID,
+        pubkey: &PublicKey,
+        auth: Option<AuthSettings>,
+        candidate_roots: Vec<ID>,
+    ) -> Vec<(SigKey, Permission)> {
+        let (mut results, mut roots) = match auth {
+            Some(auth) => (
+                auth.find_all_sigkeys_for_pubkey(pubkey),
+                auth.get_all_delegated_trees()
+                    .unwrap_or_default()
+                    .into_keys()
+                    .collect::<Vec<_>>(),
+            ),
+            None => (Vec::new(), candidate_roots),
+        };
+        roots.sort_unstable();
+        for root in roots {
+            if root != *root_id
+                && let Ok(candidate) = Box::pin(Self::probe_remote_delegation(
+                    instance, conn, root_id, pubkey, &root, None,
+                ))
+                .await
+            {
+                results.push(candidate);
+            }
+        }
+        results.sort_by_key(|candidate| std::cmp::Reverse(candidate.1));
+        results
+    }
+
     /// Find all SigKeys that a public key can use to access a database.
     ///
     /// This static helper method loads a database's authentication settings and returns
@@ -669,6 +805,10 @@ impl Database {
     /// - Specific key names where the pubkey matches
     /// - Global permission if available
     /// - Single-hop delegation paths (pubkey found in a directly delegated tree)
+    ///
+    /// On connected instances, delegated discovery requires the key to have
+    /// already proved possession on the connection. This pubkey-only method
+    /// reads the target's settings as the login identity.
     ///
     /// The results are **sorted by permission level, highest first**, making it easy to
     /// select the most privileged access available.
@@ -725,6 +865,19 @@ impl Database {
 
         let auth_settings = temp_db.live_auth_settings().await?;
 
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = instance.remote_connection() {
+            return Ok(Box::pin(Self::discover_remote_sigkeys(
+                instance,
+                &conn,
+                root_id,
+                pubkey,
+                Some(auth_settings),
+                Vec::new(),
+            ))
+            .await);
+        }
+
         // Find direct SigKeys for this pubkey
         let mut results = auth_settings.find_all_sigkeys_for_pubkey(pubkey);
 
@@ -774,13 +927,11 @@ impl Database {
     /// `*` grant, and delegated authority — and never counts revoked keys.
     ///
     /// Delegated authority is discovered **one hop deep**: only databases this
-    /// one delegates to directly are searched, so a key reachable through a
-    /// chain of delegations answers `false` here. The limit belongs to
-    /// discovery, not to delegation — when an identity *is* presented (signing
-    /// an entry, a service operation), authorization goes through the resolver
-    /// behind [`validate_key`](Self::validate_key), which walks a delegation
-    /// path of any length because the signer names the path rather than making
-    /// the resolver search for it.
+    /// one delegates to directly are searched, so a key reachable only through a
+    /// chain of delegations answers `false` here. On a connected instance,
+    /// delegated discovery also requires the candidate key to have proved
+    /// possession on the connection. These SDK discovery limits do not change
+    /// the delegation paths accepted by entry validation or service operations.
     pub async fn can_access(
         instance: &Instance,
         root_id: &ID,
@@ -1720,7 +1871,8 @@ impl Database {
     ///
     /// Returns the effective permission for the key that was configured when opening
     /// or creating this database. This uses the already-resolved identity stored in
-    /// the database's `DatabaseKey`.
+    /// the database's `DatabaseKey`. On a connected instance this lookup supports
+    /// direct identities and single-hop delegations with a public-key hint.
     ///
     /// # Returns
     /// The effective Permission for the configured signing key.
