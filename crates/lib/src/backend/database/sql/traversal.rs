@@ -9,8 +9,19 @@ use crate::backend::{MAX_OBSERVED_MAIN_TIPS, MAX_OBSERVED_STORE_TIPS, errors::Ba
 use crate::entry::{Entry, ID};
 use crate::{Result, Snapshot};
 
-use super::{SqlxBackend, SqlxResultExt};
+use super::{DbKind, SqlxBackend, SqlxResultExt};
 use crate::backend::database::sorting;
+
+/// Expand a bound JSON array of IDs without consuming one SQL parameter or
+/// compound SELECT term per ID. The PostgreSQL parameter stays text for SQLx Any.
+fn id_seeds_sql(kind: DbKind, param: usize) -> String {
+    match kind {
+        DbKind::Sqlite => format!("SELECT CAST(value AS TEXT) AS id FROM json_each(${param})"),
+        DbKind::Postgres => format!(
+            "SELECT value AS id FROM json_array_elements_text(CAST(CAST(${param} AS TEXT) AS JSON)) AS seed(value)"
+        ),
+    }
+}
 
 /// Recursive step that follows Store parent edges from each row `a` of `cte`.
 ///
@@ -178,11 +189,8 @@ pub async fn try_verified_store_boundary(
     )))
 }
 
-fn store_snapshot_at_sql(start_count: usize) -> String {
-    let start_selects: Vec<String> = (1..=start_count)
-        .map(|i| format!("SELECT ${} AS id", i + 2)) // $1 store, $2 tree
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
+fn store_snapshot_at_sql(kind: DbKind) -> String {
+    let seeds = id_seeds_sql(kind, 3);
 
     // CTE query that:
     // 1. Recursively traverses ancestors via tree_parents
@@ -191,7 +199,7 @@ fn store_snapshot_at_sql(start_count: usize) -> String {
     format!(
         "WITH RECURSIVE reachable AS (
             -- Start from main_entries
-            {starts_union}
+            {seeds}
 
             UNION
 
@@ -322,23 +330,17 @@ pub async fn store_snapshot_at(
 
     // Historical boundaries traverse immutable ancestry. Report a missing or
     // foreign ancestor instead of silently materializing partial settings.
-    let sql = store_snapshot_at_sql(main_entries.len());
-
-    // SAFETY: the only generated fragment is a sequence of numbered bind
-    // placeholders derived from `main_entries.len()`; all values remain bound.
-    let mut query = sqlx::query_as::<_, (Option<String>, Option<String>, Option<i32>)>(
+    let sql = store_snapshot_at_sql(backend.kind());
+    // SAFETY: only a fixed dialect-specific seed query is interpolated; all values are bound.
+    let rows = sqlx::query_as::<_, (Option<String>, Option<String>, Option<i32>)>(
         sqlx::AssertSqlSafe(sql),
     )
     .bind(store)
-    .bind(tree.to_string());
-    for entry in main_entries {
-        query = query.bind(entry.to_string());
-    }
-
-    let rows = query
-        .fetch_all(pool)
-        .await
-        .sql_context("Failed to get store tips up to entries")?;
+    .bind(tree.to_string())
+    .bind(serde_json::to_string(main_entries)?)
+    .fetch_all(pool)
+    .await
+    .sql_context("Failed to get store tips up to entries")?;
 
     let mut tips = Vec::new();
     for (tip, invalid_id, wrong_tree) in rows {
@@ -493,40 +495,30 @@ pub async fn find_merge_base(
     }
 }
 
-fn collect_ancestors_sql(frontier_len: usize) -> String {
-    let start_selects: Vec<String> = (1..=frontier_len)
-        .map(|i| {
-            format!(
-                "SELECT CAST(${} AS TEXT) AS id, CAST(0 AS BIGINT) AS depth",
-                i + 2
-            )
-        })
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
+fn collect_ancestors_sql(kind: DbKind) -> String {
+    let seeds = id_seeds_sql(kind, 3);
     let step = store_parent_step("ancestors", "$2", "$1");
 
     // Recursive CTE that tracks depth and collects ancestors
     // We return both the ancestors and which entries are at max depth (new frontier)
     format!(
         "WITH RECURSIVE ancestors AS (
-            {starts_union}
+            SELECT id, CAST(0 AS BIGINT) AS depth FROM ({seeds}) AS seed_ids
             UNION
             SELECT sp.parent_id AS id, a.depth + 1
             {step}
-              AND a.depth < ${depth_param}
+              AND a.depth < $4
         )
         SELECT a.id, CASE WHEN e.tree_id = $2 THEN 1 WHEN e.id IS NOT NULL THEN 0 END,
                s.height, a.depth,
-               CASE WHEN ${trace_param} = 1 AND NOT EXISTS (
+               CASE WHEN $5 = 1 AND NOT EXISTS (
                    SELECT 1 FROM store_parents sp
                    WHERE sp.child_id = a.id AND sp.store_name = $1
                ) THEN 1 ELSE 0 END AS is_root
         FROM ancestors a
         LEFT JOIN entries e ON e.id = a.id
         LEFT JOIN subtrees s ON s.entry_id = a.id AND s.store_name = $1 AND s.tree_id = $2
-        ORDER BY s.height DESC",
-        depth_param = frontier_len + 3,
-        trace_param = frontier_len + 4
+        ORDER BY s.height DESC"
     )
 }
 
@@ -549,25 +541,18 @@ async fn collect_ancestors_from_frontier(
     }
 
     let pool = backend.pool();
-    let sql = collect_ancestors_sql(frontier.len());
-
-    // SAFETY: generated fragments contain only numbered bind placeholders whose
-    // positions derive from slice lengths; no values are interpolated.
-    let mut query =
+    let sql = collect_ancestors_sql(backend.kind());
+    // SAFETY: only fixed seed and recursive step SQL is interpolated; all values are bound.
+    let rows =
         sqlx::query_as::<_, (String, Option<i32>, Option<i64>, i64, i32)>(sqlx::AssertSqlSafe(sql))
             .bind(store)
-            .bind(tree.to_string());
-    for id in frontier {
-        query = query.bind(id.to_string());
-    }
-    query = query
-        .bind(depth_limit as i64)
-        .bind(i32::from(trace_topology));
-
-    let rows = query
-        .fetch_all(pool)
-        .await
-        .sql_context("Failed to collect ancestors from frontier")?;
+            .bind(tree.to_string())
+            .bind(serde_json::to_string(frontier)?)
+            .bind(depth_limit as i64)
+            .bind(i32::from(trace_topology))
+            .fetch_all(pool)
+            .await
+            .sql_context("Failed to collect ancestors from frontier")?;
 
     // Separate ancestors and identify new frontier (entries at max depth with parents)
     let mut ancestors: Vec<(ID, i64)> = Vec::with_capacity(rows.len());
@@ -691,18 +676,9 @@ fn validate_store_height(
 ///
 /// Returns `EntryNotFound` for an ID with no entry row at all, and
 /// `EntryNotInTree` for one that exists under a different tree.
-async fn validate_tips_in_tree(backend: &SqlxBackend, tree: &ID, tips: &[ID]) -> Result<()> {
-    if tips.is_empty() {
-        return Ok(());
-    }
-
+async fn validate_tips_in_tree(backend: &SqlxBackend, tree: &ID, tips_json: &str) -> Result<()> {
     let pool = backend.pool();
-
-    // Build UNION ALL clause for tip IDs (works in both SQLite and PostgreSQL)
-    let start_selects: Vec<String> = (1..=tips.len())
-        .map(|i| format!("SELECT ${} AS id", i + 1)) // +1 because $1 is tree_id
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
+    let seeds = id_seeds_sql(backend.kind(), 2);
 
     // For each tip, check: does it exist? is it in the right tree?
     // Uses CASE expressions returning 1/0 for SQLite compatibility (no native bool)
@@ -710,25 +686,19 @@ async fn validate_tips_in_tree(backend: &SqlxBackend, tree: &ID, tips: &[ID]) ->
         "SELECT s.id,
                 CASE WHEN e_any.id IS NOT NULL THEN 1 ELSE 0 END AS exists_at_all,
                 CASE WHEN e_tree.id IS NOT NULL THEN 1 ELSE 0 END AS in_tree
-         FROM ({starts_union}) AS s
+         FROM ({seeds}) AS s
          LEFT JOIN entries e_any ON e_any.id = s.id
          LEFT JOIN entries e_tree ON e_tree.id = s.id AND e_tree.tree_id = $1"
     );
 
-    // SAFETY: `starts_union` contains only numbered bind placeholders generated
-    // from `tips.len()`; tree and tip identifiers remain bind parameters.
-    let mut validation_query =
+    // SAFETY: only a fixed dialect-specific seed query is interpolated; all values are bound.
+    let validation_rows =
         sqlx::query_as::<_, (String, i32, i32)>(sqlx::AssertSqlSafe(validation_sql))
-            .bind(tree.to_string());
-
-    for tip in tips {
-        validation_query = validation_query.bind(tip.to_string());
-    }
-
-    let validation_rows = validation_query
-        .fetch_all(pool)
-        .await
-        .sql_context("Failed to validate tips")?;
+            .bind(tree.to_string())
+            .bind(tips_json)
+            .fetch_all(pool)
+            .await
+            .sql_context("Failed to validate tips")?;
 
     for (tip_id_str, exists_at_all, in_tree) in &validation_rows {
         if *exists_at_all == 0 {
@@ -765,20 +735,16 @@ pub async fn get_tree_from_tips(
     let pool = backend.pool();
 
     // Step 1: Validate all tips
-    validate_tips_in_tree(backend, tree, tips).await?;
-
-    // Build UNION ALL clause for tip IDs (works in both SQLite and PostgreSQL)
-    let start_selects: Vec<String> = (1..=tips.len())
-        .map(|i| format!("SELECT ${} AS id", i + 1)) // +1 because $1 is tree_id
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
+    let tips_json = serde_json::to_string(tips)?;
+    validate_tips_in_tree(backend, tree, &tips_json).await?;
+    let seeds = id_seeds_sql(backend.kind(), 2);
 
     // Step 2: Single recursive CTE query to traverse tree and fetch entries
     let sql = format!(
         "WITH RECURSIVE ancestors AS (
             -- Start from tips that are in this tree
             SELECT s.id
-            FROM ({starts_union}) AS s
+            FROM ({seeds}) AS s
             JOIN entries e ON e.id = s.id AND e.tree_id = $1
 
             UNION
@@ -793,20 +759,14 @@ pub async fn get_tree_from_tips(
         LEFT JOIN entries e ON e.id = a.id"
     );
 
-    // SAFETY: `starts_union` contains only numbered bind placeholders generated
-    // from `tips.len()`; entry identifiers remain bind parameters.
-    let mut query =
-        sqlx::query_as::<_, (String, Option<Vec<u8>>, Option<i64>)>(sqlx::AssertSqlSafe(sql))
-            .bind(tree.to_string());
-
-    for tip in tips {
-        query = query.bind(tip.to_string());
-    }
-
-    let rows: Vec<(String, Option<Vec<u8>>, Option<i64>)> = query
-        .fetch_all(pool)
-        .await
-        .sql_context("Failed to get tree entries from tips")?;
+    // SAFETY: only a fixed dialect-specific seed query is interpolated; all values are bound.
+    let rows: Vec<(String, Option<Vec<u8>>, Option<i64>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(tree.to_string())
+            .bind(tips_json)
+            .fetch_all(pool)
+            .await
+            .sql_context("Failed to get tree entries from tips")?;
 
     let mut entries = Vec::with_capacity(rows.len());
     for (id, bytes, _height) in rows {
@@ -836,12 +796,8 @@ pub async fn get_tree_from_tips(
     Ok(entries)
 }
 
-fn store_at_sql(tip_count: usize) -> String {
-    // Build UNION ALL clause for starting entries (works in both SQLite and PostgreSQL)
-    let start_selects: Vec<String> = (1..=tip_count)
-        .map(|i| format!("SELECT CAST(${} AS TEXT) AS id", i + 2)) // $1 tree, $2 store
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
+fn store_at_sql(kind: DbKind) -> String {
+    let seeds = id_seeds_sql(kind, 3);
     let step = store_parent_step("ancestors", "$1", "$2");
 
     // Keep missing tips and malformed parents in the result for validation,
@@ -849,7 +805,7 @@ fn store_at_sql(tip_count: usize) -> String {
     format!(
         "WITH RECURSIVE ancestors AS (
             SELECT s.id
-            FROM ({starts_union}) AS s
+            FROM ({seeds}) AS s
             LEFT JOIN entries e ON e.id = s.id
             LEFT JOIN subtrees st ON st.entry_id = s.id AND st.store_name = $2 AND st.tree_id = $1
             WHERE e.id IS NULL OR (e.tree_id = $1 AND st.entry_id IS NOT NULL)
@@ -883,24 +839,17 @@ pub async fn store_at(
     }
 
     let pool = backend.pool();
-    let sql = store_at_sql(tips.len());
-
-    // SAFETY: only numbered placeholders and the fixed Store parent step are
-    // generated; tree, store, and tip values remain bind parameters.
-    let mut query = sqlx::query_as::<_, (String, Option<i32>, Option<i64>, Option<Vec<u8>>)>(
+    let sql = store_at_sql(backend.kind());
+    // SAFETY: only fixed seed and recursive step SQL is interpolated; all values are bound.
+    let rows = sqlx::query_as::<_, (String, Option<i32>, Option<i64>, Option<Vec<u8>>)>(
         sqlx::AssertSqlSafe(sql),
     )
     .bind(tree.to_string())
-    .bind(store);
-
-    for tip in tips {
-        query = query.bind(tip.to_string());
-    }
-
-    let rows = query
-        .fetch_all(pool)
-        .await
-        .sql_context("Failed to get store entries from tips")?;
+    .bind(store)
+    .bind(serde_json::to_string(tips)?)
+    .fetch_all(pool)
+    .await
+    .sql_context("Failed to get store entries from tips")?;
 
     let mut entries = Vec::with_capacity(rows.len());
     for (id, in_tree, height, bytes) in rows {
@@ -971,19 +920,15 @@ pub async fn get_sorted_store_parents(
     Ok(parents.into_iter().map(|(id, _)| id).collect())
 }
 
-fn get_path_sql(to_count: usize) -> String {
-    // Build UNION ALL clause for starting entries (works in both SQLite and PostgreSQL)
-    let start_selects: Vec<String> = (1..=to_count)
-        .map(|i| format!("SELECT CAST(${} AS TEXT) AS id", i + 3)) // $1 tree, $2 store, $3 from_id
-        .collect();
-    let starts_union = start_selects.join(" UNION ALL ");
+fn get_path_sql(kind: DbKind) -> String {
+    let seeds = id_seeds_sql(kind, 4);
     let step = store_parent_step("path_entries", "$1", "$2");
 
     // Stop expanding at the exclusive boundary, but validate it if reached.
     // Without a base the traversal runs to the Store roots.
     format!(
         "WITH RECURSIVE path_entries AS (
-            {starts_union}
+            {seeds}
 
             UNION
 
@@ -1017,21 +962,13 @@ pub async fn get_path_from_to(
     }
 
     let pool = backend.pool();
-    let sql = get_path_sql(to_ids.len());
-
-    // SAFETY: only numbered placeholders and the fixed Store parent step are
-    // generated; all values remain bound.
-    let mut query =
-        sqlx::query_as::<_, (String, Option<i32>, Option<i64>)>(sqlx::AssertSqlSafe(sql))
-            .bind(tree.to_string())
-            .bind(store)
-            .bind(from_id.map(ToString::to_string));
-
-    for to_id in to_ids {
-        query = query.bind(to_id.to_string());
-    }
-
-    let rows = query
+    let sql = get_path_sql(backend.kind());
+    // SAFETY: only fixed seed and recursive step SQL is interpolated; all values are bound.
+    let rows = sqlx::query_as::<_, (String, Option<i32>, Option<i64>)>(sqlx::AssertSqlSafe(sql))
+        .bind(tree.to_string())
+        .bind(store)
+        .bind(from_id.map(ToString::to_string))
+        .bind(serde_json::to_string(to_ids)?)
         .fetch_all(pool)
         .await
         .sql_context("Failed to get path from to")?;
@@ -1213,11 +1150,19 @@ mod plan_tests {
     #[tokio::test]
     async fn sqlite_traversals_probe_by_entry_without_statistics() {
         let queries = [
-            ("store_snapshot_at", store_snapshot_at_sql(2), 4),
-            ("collect_ancestors", collect_ancestors_sql(2), 6),
+            (
+                "store_snapshot_at",
+                store_snapshot_at_sql(DbKind::Sqlite),
+                3,
+            ),
+            (
+                "collect_ancestors",
+                collect_ancestors_sql(DbKind::Sqlite),
+                5,
+            ),
             ("is_dominator", is_dominator_sql(), 4),
-            ("store_at", store_at_sql(2), 4),
-            ("get_path", get_path_sql(2), 5),
+            ("store_at", store_at_sql(DbKind::Sqlite), 3),
+            ("get_path", get_path_sql(DbKind::Sqlite), 4),
         ];
         for (name, sql, params) in queries {
             let plan = sqlite_plan(sql, params).await;
