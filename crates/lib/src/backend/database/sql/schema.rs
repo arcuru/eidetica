@@ -151,6 +151,11 @@ pub const CREATE_TABLES: &[&str] = &[
         entry_id TEXT PRIMARY KEY NOT NULL REFERENCES entries(id),
         decision TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS scoped_dependencies (
+        source_tree TEXT NOT NULL,
+        dependent_tree TEXT NOT NULL,
+        PRIMARY KEY (source_tree, dependent_tree)
+    )",
     "CREATE TABLE IF NOT EXISTS scoped_shared_tips (
         tree_id TEXT NOT NULL,
         entry_id TEXT NOT NULL REFERENCES entries(id),
@@ -465,6 +470,7 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
         ("non_failed_tips", &["tree_id", "entry_id"]),
         ("scoped_generation", &["singleton", "generation"]),
         ("scoped_decisions", &["entry_id", "decision"]),
+        ("scoped_dependencies", &["source_tree", "dependent_tree"]),
         ("scoped_shared_tips", &["tree_id", "entry_id"]),
         ("scoped_required_tips", &["tree_id", "entry_id"]),
         (
@@ -505,6 +511,7 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
                 *table,
                 "scoped_generation"
                     | "scoped_decisions"
+                    | "scoped_dependencies"
                     | "scoped_shared_tips"
                     | "scoped_required_tips"
             ) && version.is_some_and(|v| v < 10))

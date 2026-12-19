@@ -625,26 +625,15 @@ impl Database {
     /// [`current_permission`](Self::current_permission), which wraps this.
     async fn validate_key(&self, key: &DatabaseKey) -> Result<Permission> {
         let auth_settings = self.live_auth_settings().await?;
-        let actual_pubkey = key.public_key();
-        let instance = match key.identity() {
-            // Delegation resolution needs an Instance for cross-tree lookups;
-            // direct identities resolve from `auth_settings` alone.
-            SigKey::Delegation { .. } => Some(self.instance()?),
-            _ => None,
-        };
-        crate::auth::validation::permissions::resolve_identity_permission(
-            &actual_pubkey,
-            key.identity(),
-            &auth_settings,
-            instance.as_ref(),
-        )
-        .await
+        auth_settings
+            .resolve(&key.public_key(), key.identity(), &self.instance()?)
+            .await
     }
 
     /// Live authority ignores diagnostic read scopes and verification's raw view.
     /// Pin the accepted frontier before reading settings; never cache a permission
     /// verdict or recursively verify another database under the caller's lock.
-    pub(crate) async fn live_auth_settings(&self) -> Result<AuthSettings> {
+    pub(crate) async fn live_auth_settings(&self) -> Result<scoped::LiveSettings> {
         let instance = self.instance()?;
         let snapshot = match instance.backend().local_engine() {
             Some(backend) => {
@@ -661,18 +650,31 @@ impl Database {
         self.live_auth_settings_at(&snapshot).await
     }
 
-    pub(crate) async fn live_auth_settings_at(&self, legacy: &Snapshot) -> Result<AuthSettings> {
+    pub(crate) async fn live_auth_settings_at(
+        &self,
+        legacy: &Snapshot,
+    ) -> Result<scoped::LiveSettings> {
         let instance = self.instance()?;
-        if let Some(engine) = instance.backend().local_engine() {
-            let (cut, evidence) = scoped::live_boundary(&*engine, self.root_id(), legacy).await?;
-            if evidence.is_some() {
-                use crate::auth::validation::floors::DerivedFloors;
-                DerivedFloors::proof_on_with(&*engine, self.root_id(), &cut, evidence).await?;
-                let entries = engine.get_tree_from_tips(self.root_id(), &cut).await?;
-                return scoped::strict_settings(&entries);
-            }
+        let Some(engine) = instance.backend().local_engine() else {
+            return Ok(scoped::LiveSettings {
+                auth: self.auth_settings_at(legacy).await?,
+                revision: None,
+            });
+        };
+        let (cut, evidence, revision) =
+            scoped::live_boundary(&*engine, self.root_id(), legacy).await?;
+        let auth = if evidence.is_some() {
+            use crate::auth::validation::floors::DerivedFloors;
+            DerivedFloors::proof_on_with(&*engine, self.root_id(), &cut, evidence).await?;
+            let entries = engine.get_tree_from_tips(self.root_id(), &cut).await?;
+            scoped::strict_settings(&entries)?
+        } else {
+            self.auth_settings_at(legacy).await?
+        };
+        if let Some(revision) = &revision {
+            revision.check(&*engine).await?;
         }
-        self.auth_settings_at(legacy).await
+        Ok(scoped::LiveSettings { auth, revision })
     }
 
     pub(crate) async fn auth_settings_at(&self, snapshot: &Snapshot) -> Result<AuthSettings> {
@@ -739,10 +741,7 @@ impl Database {
         root_id: &ID,
         pubkey: &PublicKey,
     ) -> Result<Vec<(SigKey, Permission)>> {
-        use crate::auth::{
-            types::{DelegationStep, KeyHint},
-            validation::permissions::resolve_identity_permission,
-        };
+        use crate::auth::types::{DelegationStep, KeyHint};
 
         // Create temporary database to load settings (no key source needed for reading)
         let temp_db = Self::open(instance, root_id).await?;
@@ -770,13 +769,9 @@ impl Database {
                     }],
                     hint: KeyHint::from_pubkey(pubkey),
                 };
-                if let Ok(permission) = resolve_identity_permission(
-                    pubkey,
-                    &delegation_sigkey,
-                    &auth_settings,
-                    Some(instance),
-                )
-                .await
+                if let Ok(permission) = auth_settings
+                    .resolve(pubkey, &delegation_sigkey, instance)
+                    .await
                 {
                     results.push((delegation_sigkey, permission));
                 }

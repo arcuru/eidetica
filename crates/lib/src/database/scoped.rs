@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,8 @@ pub enum EntryVerification {
 pub struct ScopedEntry {
     pub shared: Decision,
     pub stores: BTreeMap<String, Decision>,
+    /// Other Trees whose historical evidence was consulted by this proof.
+    pub(crate) sources: BTreeSet<ID>,
 }
 
 impl ScopedEntry {
@@ -105,6 +107,7 @@ impl ScopedEntry {
     pub(crate) fn extend(&mut self, other: Self) {
         if !self.shared.settled() {
             self.shared = other.shared;
+            self.sources = other.sources;
         }
         for (name, decision) in other.stores {
             let old = self.stores.entry(name).or_insert(Decision::Unchecked);
@@ -249,6 +252,7 @@ impl Drop for ScopedWatch {
 pub(crate) struct ScopedEvidence<'a> {
     generation: i64,
     staged: Option<&'a BTreeMap<ID, ScopedEntry>>,
+    sources: Option<(&'a ID, &'a Mutex<BTreeSet<ID>>)>,
 }
 
 impl ScopedEvidence<'_> {
@@ -262,8 +266,14 @@ impl ScopedEvidence<'_> {
     pub(crate) async fn shared(
         self,
         backend: &dyn BackendImpl,
+        tree: &ID,
         id: &ID,
     ) -> Result<Option<Decision>> {
+        if let Some((target, sources)) = self.sources
+            && target != tree
+        {
+            sources.lock().unwrap().insert(tree.clone());
+        }
         if let Some(decision) = self.staged.and_then(|facts| facts.get(id)) {
             return Ok(Some(decision.shared.clone()));
         }
@@ -274,6 +284,64 @@ impl ScopedEvidence<'_> {
     }
 }
 
+/// Both accepted frontiers only advance between trust invalidations. Recheck
+/// every capture after the last hop to establish a common observation point.
+pub(crate) struct LiveRevision {
+    tree: ID,
+    legacy: Snapshot,
+    shared: Snapshot,
+    generation: i64,
+}
+
+impl LiveRevision {
+    pub(crate) async fn check(&self, engine: &dyn BackendImpl) -> Result<()> {
+        if engine.verified_snapshot(&self.tree).await? != self.legacy
+            || engine
+                .scoped_shared_snapshot(&self.tree, self.generation)
+                .await?
+                != self.shared
+        {
+            return Err(ScopedError::StaleView.into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct LiveSettings {
+    pub(super) auth: AuthSettings,
+    pub(super) revision: Option<LiveRevision>,
+}
+
+impl std::ops::Deref for LiveSettings {
+    type Target = AuthSettings;
+    fn deref(&self) -> &AuthSettings {
+        &self.auth
+    }
+}
+
+impl LiveSettings {
+    pub(crate) async fn resolve(
+        &self,
+        key: &crate::auth::crypto::PublicKey,
+        identity: &crate::auth::SigKey,
+        instance: &Instance,
+    ) -> Result<crate::auth::types::Permission> {
+        let permission = crate::auth::validation::permissions::resolve_identity_permission(
+            key,
+            identity,
+            &self.auth,
+            Some(instance),
+        )
+        .await?;
+        if let Some(revision) = &self.revision {
+            revision
+                .check(instance.require_local_engine()?.as_ref())
+                .await?;
+        }
+        Ok(permission)
+    }
+}
+
 /// Current accepted authority may include a mixed Settings Entry that cannot
 /// be a legacy data tip. Merge the two accepted cuts, not an arbitrary caller
 /// scope and not the raw tip set. Legacy read/sync selection is unchanged.
@@ -281,34 +349,41 @@ pub(crate) async fn live_boundary(
     engine: &dyn BackendImpl,
     database: &ID,
     legacy: &Snapshot,
-) -> Result<(Snapshot, Option<ScopedEvidence<'static>>)> {
+) -> Result<(
+    Snapshot,
+    Option<ScopedEvidence<'static>>,
+    Option<LiveRevision>,
+)> {
     let generation = match engine.scoped_generation().await {
         Ok(generation) => generation,
-        Err(Error::Scoped(ScopedError::Unsupported)) => return Ok((legacy.clone(), None)),
+        Err(Error::Scoped(ScopedError::Unsupported)) => return Ok((legacy.clone(), None, None)),
         Err(e) => return Err(e),
     };
-    let shared = engine.scoped_shared_snapshot(database, generation).await?;
-    let required = engine
+    // Publication discharges each exact obligation atomically with its
+    // accepted proof. Read debt first: if a concurrent rebuild discharges
+    // the last one, the following frontier must include that publication.
+    if !engine
         .scoped_required_snapshot(database, generation)
-        .await?;
-    if !required.is_empty()
-        && engine
-            .check_targets_reachable_from(database, &shared, &required)
-            .await?
-            != crate::backend::Reachability::Reachable
+        .await?
+        .is_empty()
     {
-        // An old exact historical query can rebuild its own proof, but it
-        // cannot retire a newer live-authority obligation after trust loss.
         return Err(ScopedError::UnavailableView.into());
     }
-    if shared.is_empty() {
-        return Ok((legacy.clone(), None));
+    let shared = engine.scoped_shared_snapshot(database, generation).await?;
+    let revision = LiveRevision {
+        tree: database.clone(),
+        legacy: legacy.clone(),
+        shared,
+        generation,
+    };
+    if revision.shared.is_empty() {
+        return Ok((legacy.clone(), None, Some(revision)));
     }
     // Only main reachability can retire an observed authority tip. A shared
     // tip may be newer than the legacy cut, or older than a newly verified
     // legacy head; remove redundancy in both directions.
     let mut tips = legacy.tips().to_vec();
-    for id in &shared {
+    for id in &revision.shared {
         match engine
             .check_targets_reachable_from(database, &tips, std::slice::from_ref(id))
             .await?
@@ -344,7 +419,9 @@ pub(crate) async fn live_boundary(
         Some(ScopedEvidence {
             generation,
             staged: None,
+            sources: None,
         }),
+        Some(revision),
     ))
 }
 
@@ -574,7 +651,9 @@ impl Database {
         }
         let history = History::load(&*engine, self.root_id(), &view.report.original).await?;
         let past = history.past(&parents);
+        let sources = Mutex::default();
         let evidence = ScopedEvidence {
+            sources: Some((self.root_id(), &sources)),
             generation: view.report.generation,
             staged: Some(&view.report.entries),
         };
@@ -598,6 +677,7 @@ impl Database {
         }
         let mut facts = ScopedEntry {
             shared: decision,
+            sources: sources.into_inner().unwrap(),
             stores: BTreeMap::new(),
         };
         for name in entry.subtrees() {
@@ -726,6 +806,7 @@ impl Database {
                         .await?
                         .unwrap_or_else(|| ScopedEntry {
                             shared: Decision::Unchecked,
+                            sources: BTreeSet::new(),
                             stores: names
                                 .iter()
                                 .map(|name| (name.clone(), Decision::Unchecked))
@@ -744,7 +825,9 @@ impl Database {
                     }
                     let past = history.past(&parents);
                     if !facts.shared.settled() {
+                        let sources = Mutex::default();
                         let evidence = ScopedEvidence {
+                            sources: Some((self.root_id(), &sources)),
                             generation,
                             staged: Some(&entries),
                         };
@@ -759,6 +842,7 @@ impl Database {
                             evidence,
                         )
                         .await?;
+                        facts.sources = sources.into_inner().unwrap();
                     }
                     for name in &names {
                         if facts.stores[name].settled() {

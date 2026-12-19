@@ -102,12 +102,53 @@ pub(crate) struct InMemoryInner {
 }
 
 impl InMemoryInner {
-    fn invalidate_scoped(&mut self) {
-        for (tree, tips) in self.scoped_tips.drain() {
-            self.scoped_required.entry(tree).or_default().extend(tips);
-        }
-        self.scoped.clear();
+    fn invalidate_scoped(&mut self, source: Option<&ID>) {
         self.scoped_generation += 1;
+        let owner = |id: &ID| self.entries[id].root().unwrap_or_else(|| id.clone());
+        let mut affected = HashSet::new();
+        if let Some(source) = source {
+            let mut dependents = HashMap::<_, HashSet<ID>>::new();
+            for (id, facts) in &self.scoped {
+                for tree in &facts.sources {
+                    dependents
+                        .entry(tree.clone())
+                        .or_default()
+                        .insert(owner(id));
+                }
+            }
+            let mut pending = vec![source.clone()];
+            while let Some(tree) = pending.pop() {
+                if affected.insert(tree.clone())
+                    && let Some(children) = dependents.remove(&tree)
+                {
+                    pending.extend(children);
+                }
+            }
+            self.scoped.retain(|id, _| !affected.contains(&owner(id)));
+        } else {
+            self.scoped.clear();
+            affected.extend(self.scoped_tips.keys().cloned());
+        }
+        for tree in affected {
+            if let Some(mut tips) = self.scoped_tips.remove(&tree) {
+                // A future proof of an outstanding tip must already prove
+                // all of its ancestors. Don't accumulate old prefixes.
+                let required = self.scoped_required.entry(tree).or_default();
+                let mut pending: Vec<_> = required.iter().cloned().collect();
+                let mut seen = HashSet::new();
+                while let Some(id) = pending.pop() {
+                    if seen.insert(id.clone()) {
+                        tips.remove(&id);
+                        if let Some(entry) = self.entries.get(&id)
+                            && let Ok(parents) = entry.parents()
+                        {
+                            pending.extend(parents);
+                        }
+                    }
+                }
+                required.extend(tips);
+            }
+        }
     }
 
     fn publish_scoped(&mut self, id: &ID, decision: ScopedEntry) -> Result<()> {
@@ -121,10 +162,11 @@ impl InMemoryInner {
                 .entries
                 .get(id)
                 .ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
-            let tips = self
-                .scoped_tips
-                .entry(entry.root().unwrap_or_else(|| id.clone()))
-                .or_default();
+            let tree = entry.root().unwrap_or_else(|| id.clone());
+            if let Some(required) = self.scoped_required.get_mut(&tree) {
+                required.remove(id);
+            }
+            let tips = self.scoped_tips.entry(tree).or_default();
             for parent in entry.parents()? {
                 tips.remove(&parent);
             }
@@ -223,7 +265,14 @@ impl InMemory {
         {
             return None;
         }
-        if verified.is_empty() || tips.is_empty() || &raw.tree_tips != verified {
+        if verified.is_empty()
+            || tips.is_empty()
+            || inner
+                .scoped_required
+                .get(tree)
+                .is_some_and(|tips| !tips.is_empty())
+            || &raw.tree_tips != verified
+        {
             return None;
         }
 
@@ -983,7 +1032,7 @@ impl BackendImpl for InMemory {
         // reset atomically, so no reader observes a stale retained frontier.
         inner.verified.clear();
         inner.verified_index_parents.clear();
-        inner.invalidate_scoped();
+        inner.invalidate_scoped(None);
         inner.non_failed = non_failed;
         // The ordinary clear unlinks a generation for active readers. A reset
         // instead requires exclusive offline ownership and drops all disposable
@@ -1102,7 +1151,8 @@ impl BackendImpl for InMemory {
             && verification_status != VerificationStatus::Verified;
         storage::update_verification_status(&mut inner, id, verification_status)?;
         if demoted {
-            inner.invalidate_scoped();
+            let tree = inner.entries[id].root().unwrap_or_else(|| id.clone());
+            inner.invalidate_scoped(Some(&tree));
         }
         Ok(())
     }
@@ -1186,7 +1236,7 @@ impl BackendImpl for InMemory {
         let mut inner = self.inner.write().unwrap();
         let result = storage::repair_verification(&mut inner, tree)?;
         if result.demoted > 0 {
-            inner.invalidate_scoped();
+            inner.invalidate_scoped(Some(tree));
         }
         Ok(result)
     }

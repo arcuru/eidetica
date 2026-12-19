@@ -108,7 +108,9 @@ pub async fn try_verified_store_boundary(
         // wide raw and verified frontier happen to share the same prefix.
         sqlx::query_as(
             "SELECT 0, entry_id FROM (
-                 SELECT entry_id FROM tips WHERE tree_id = $1 AND store_name = '' LIMIT $3
+                 SELECT entry_id FROM tips WHERE tree_id = $1 AND store_name = ''
+                   AND NOT EXISTS (SELECT 1 FROM scoped_required_tips WHERE tree_id = $1)
+                 LIMIT $3
              ) AS raw_main
              UNION ALL
              SELECT 1, entry_id FROM (
@@ -126,6 +128,7 @@ pub async fn try_verified_store_boundary(
     } else {
         sqlx::query_as(
             "SELECT 0, entry_id FROM tips WHERE tree_id = $1 AND store_name = ''
+               AND NOT EXISTS (SELECT 1 FROM scoped_required_tips WHERE tree_id = $1)
              UNION ALL
              SELECT 1, entry_id FROM verified_tips WHERE tree_id = $1
              UNION ALL

@@ -119,7 +119,21 @@ pub(super) async fn write_decisions(
         } else {
             entry.clone()
         };
+        for source in &entry.sources {
+            sqlx::query(
+                "INSERT INTO scoped_dependencies (source_tree, dependent_tree)
+                         SELECT $1, tree_id FROM entries WHERE id = $2
+                         ON CONFLICT (source_tree, dependent_tree) DO NOTHING",
+            )
+            .bind(source.to_string())
+            .bind(id.to_string())
+            .execute(&mut **tx)
+            .await
+            .sql_context("Record scoped proof dependency")?;
+        }
         if !old_accepted && entry.shared == Decision::Accepted {
+            sqlx::query("DELETE FROM scoped_required_tips WHERE tree_id = (SELECT tree_id FROM entries WHERE id = $1) AND entry_id = $1")
+                .bind(id.to_string()).execute(&mut **tx).await.sql_context("Discharge rebuilt shared tip")?;
             sqlx::query("DELETE FROM scoped_shared_tips WHERE entry_id IN (SELECT parent_id FROM tree_parents WHERE child_id = $1)")
                 .bind(id.to_string()).execute(&mut **tx).await.sql_context("Retire accepted shared parent tips")?;
             sqlx::query("INSERT INTO scoped_shared_tips (tree_id, entry_id) SELECT tree_id, id FROM entries WHERE id = $1")
@@ -138,28 +152,58 @@ pub(super) async fn write_decisions(
     Ok(())
 }
 
-pub(super) async fn invalidate(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<()> {
+pub(super) async fn invalidate(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    source: Option<&ID>,
+) -> Result<()> {
     sqlx::query("UPDATE scoped_generation SET generation = generation + 1 WHERE singleton = 1")
         .execute(&mut **tx)
         .await
         .sql_context("Advance scoped trust generation")?;
     // A previous shared cut may have removed a live grant. Dropping its
     // proof must not let a stale legacy prefix grant that access again.
-    sqlx::query(
-        "INSERT INTO scoped_required_tips (tree_id, entry_id)
-                 SELECT tree_id, entry_id FROM scoped_shared_tips WHERE TRUE
-                 ON CONFLICT (tree_id, entry_id) DO NOTHING",
-    )
-    .execute(&mut **tx)
-    .await
-    .sql_context("Retain shared authority rebuild requirements")?;
-    sqlx::query("DELETE FROM scoped_shared_tips")
-        .execute(&mut **tx)
+    // UNION (not ALL) terminates even with mutual historical delegation.
+    // Resolve the entire closure before removing any of its edges.
+    let trees: Vec<String> = if let Some(source) = source {
+        sqlx::query_scalar(
+            "WITH RECURSIVE affected(tree_id) AS (
+            SELECT CAST($1 AS TEXT) UNION
+            SELECT d.dependent_tree FROM scoped_dependencies d
+            JOIN affected a ON d.source_tree = a.tree_id
+        ) SELECT tree_id FROM affected",
+        )
+        .bind(source.to_string())
+        .fetch_all(&mut **tx)
         .await
-        .sql_context("Discard shared authority tips")?;
-    sqlx::query("DELETE FROM scoped_decisions")
-        .execute(&mut **tx)
+        .sql_context("Resolve scoped proof dependents")?
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT e.tree_id FROM entries e JOIN scoped_decisions d ON e.id = d.entry_id",
+        )
+        .fetch_all(&mut **tx)
         .await
-        .sql_context("Discard scoped decisions")?;
+        .sql_context("List scoped trees for reset")?
+    };
+    for tree in trees {
+        for statement in [
+            // A future proof of an outstanding tip already entails every
+            // ancestor. A reset during prefix rebuild adds no redundant debt.
+            "WITH RECURSIVE covered(id) AS (
+                SELECT entry_id FROM scoped_required_tips WHERE tree_id = $1
+                UNION SELECT p.parent_id FROM tree_parents p JOIN covered c ON p.child_id = c.id
+             ) INSERT INTO scoped_required_tips (tree_id, entry_id)
+             SELECT tree_id, entry_id FROM scoped_shared_tips WHERE tree_id = $1
+             AND entry_id NOT IN (SELECT id FROM covered)",
+            "DELETE FROM scoped_shared_tips WHERE tree_id = $1",
+            "DELETE FROM scoped_decisions WHERE entry_id IN (SELECT id FROM entries WHERE tree_id = $1)",
+            "DELETE FROM scoped_dependencies WHERE dependent_tree = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(&tree)
+                .execute(&mut **tx)
+                .await
+                .sql_context("Invalidate scoped authority evidence")?;
+        }
+    }
     Ok(())
 }

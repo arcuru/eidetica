@@ -7,11 +7,7 @@
 use crate::{
     Database, Error, ID, Instance, Registered, Result, Snapshot,
     auth::{
-        SigKey,
-        crypto::PublicKey,
-        validation::permissions::{
-            resolve_identity_permission, resolve_snapshot_identity_permission,
-        },
+        SigKey, crypto::PublicKey, validation::permissions::resolve_snapshot_identity_permission,
     },
     backend::{BackendError, BackendImpl, Reachability},
     constants::{INDEX, SETTINGS},
@@ -309,7 +305,8 @@ impl<'a> StateReader<'a> {
             .live_auth_settings_at(verified)
             .await
             .map_err(|_| StateError::Denied)?;
-        resolve_identity_permission(&self.pubkey, self.identity, &settings, Some(self.instance))
+        settings
+            .resolve(&self.pubkey, self.identity, self.instance)
             .await
             .map_err(|_| StateError::Denied)?;
         Ok(())

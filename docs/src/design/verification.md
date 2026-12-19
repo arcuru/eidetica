@@ -538,3 +538,20 @@ reset clears scoped proof state and invalidates earlier scoped handles as well a
 legacy trust; immutable Entry bytes and authoritative Store state are retained.
 Previously checked shared tips become rebuild requirements, not proof: a live
 check cannot fall back to an older grant while that newer evidence is unsettled.
+A demotion or repair invalidates the affected Tree and Trees that transitively
+used its scoped evidence, not independent Trees. The generation still fences
+in-flight publications and old scoped handles across the engine. A full offline
+reset invalidates all Trees and preserves outstanding requirements.
+
+Shared acceptance is ancestor-closed. Publishing a rebuilt proof discharges
+its exact requirement, including when rebuilding a descendant. Checking an
+older prefix cannot discharge a later requirement. If a required revocation
+is now provably invalid and can never be covered, live access can remain
+unavailable indefinitely for that Tree and dependent authorization paths.
+
+Live permission checks recheck the accepted frontiers after delegation. Indexed
+Store-tip observations require raw and Verified main tips to agree (so the
+Verified closure already covers the shared tips) and no outstanding rebuild
+requirements on the target or any delegated source. They return no observation
+rather than traversing history to repair an incomplete boundary. Custom engines
+without scoped support retain legacy live checks only.

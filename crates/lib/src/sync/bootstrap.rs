@@ -785,14 +785,10 @@ impl Sync {
             .await?
             .live_auth_settings()
             .await?;
-        let permission = crate::auth::validation::permissions::resolve_identity_permission(
-            key,
-            identity,
-            &auth,
-            Some(&instance),
-        )
-        .await
-        .map_err(|_| denied())?;
+        let permission = auth
+            .resolve(key, identity, &instance)
+            .await
+            .map_err(|_| denied())?;
         if !permission.can_admin() {
             return Err(denied().into());
         }

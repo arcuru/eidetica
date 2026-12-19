@@ -247,6 +247,7 @@ impl DelegationResolver {
         let mut current_auth_settings = auth_settings.clone();
         let current_backend = instance.require_local_engine()?;
         let mut cumulative_bounds: Option<PermissionBounds> = None;
+        let mut revisions = Vec::new();
 
         // Process all delegation steps (tree traversal)
         for step in steps {
@@ -309,12 +310,14 @@ impl DelegationResolver {
                 AuthorityState::CommittedPointers => (floor.clone(), None),
                 AuthorityState::CurrentAccepted => {
                     let legacy = current_backend.verified_snapshot(&root_id).await?;
-                    crate::database::scoped::live_boundary(
+                    let (snapshot, evidence, revision) = crate::database::scoped::live_boundary(
                         current_backend.as_ref(),
                         &root_id,
                         &legacy,
                     )
-                    .await?
+                    .await?;
+                    revisions.extend(revision);
+                    (snapshot, evidence)
                 }
                 AuthorityState::CurrentIndexed(_) => unreachable!(),
                 #[cfg(all(unix, feature = "service-read-v1"))]
@@ -521,6 +524,9 @@ impl DelegationResolver {
             }
         }
 
+        for revision in revisions {
+            revision.check(current_backend.as_ref()).await?;
+        }
         Ok(matches)
     }
 }

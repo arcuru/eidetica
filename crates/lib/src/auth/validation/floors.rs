@@ -227,7 +227,7 @@ impl<'a> DerivedFloors<'a> {
     }
 
     async fn verified(&self, id: &ID) -> Result<()> {
-        match proof_status(self.backend.as_ref(), id, self.evidence).await {
+        match proof_status(self.backend.as_ref(), &self.tree, id, self.evidence).await {
             Ok(VerificationStatus::Verified) => Ok(()),
             Ok(VerificationStatus::Unverified) => Err(self.unsynced(vec![id.clone()])),
             Err(e) if e.is_not_found() => Err(self.unsynced(vec![id.clone()])),
@@ -326,7 +326,7 @@ impl<'a> DerivedFloors<'a> {
                 }
                 .into());
             }
-            match proof_status(backend, entry.id_ref(), evidence).await? {
+            match proof_status(backend, root, entry.id_ref(), evidence).await? {
                 VerificationStatus::Verified => {}
                 VerificationStatus::Unverified => pending.push(entry.id()),
                 VerificationStatus::Failed => {
@@ -626,12 +626,13 @@ impl<'a> DerivedFloors<'a> {
 
 async fn proof_status(
     backend: &dyn BackendImpl,
+    tree: &ID,
     id: &ID,
     evidence: Option<ScopedEvidence<'_>>,
 ) -> Result<VerificationStatus> {
     if let Some(evidence) = evidence {
         use crate::database::scoped::Decision;
-        Ok(match evidence.shared(backend, id).await? {
+        Ok(match evidence.shared(backend, tree, id).await? {
             Some(Decision::Accepted) => VerificationStatus::Verified,
             Some(Decision::Invalid(_)) => VerificationStatus::Failed,
             _ if evidence.allows_legacy() => backend.get_verification_status(id).await?,

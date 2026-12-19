@@ -777,10 +777,15 @@ async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
     );
     // Repeated resets while rebuilding an older prefix must not accumulate
     // a requirement per historical query along one branch.
-    f.db.verify_scoped(&Snapshot::from([b.id()]), Selection::All).await.unwrap();
+    f.db.verify_scoped(&Snapshot::from([b.id()]), Selection::All)
+        .await
+        .unwrap();
     engine.reset_local_verification().await.unwrap();
     assert_eq!(
-        engine.scoped_required_snapshot(f.db.root_id(), engine.scoped_generation().await.unwrap()).await.unwrap(),
+        engine
+            .scoped_required_snapshot(f.db.root_id(), engine.scoped_generation().await.unwrap())
+            .await
+            .unwrap(),
         Snapshot::from([desc.id()])
     );
     f.db.verify_scoped(&cut, Selection::All).await.unwrap();

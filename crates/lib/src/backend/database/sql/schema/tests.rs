@@ -1954,6 +1954,7 @@ async fn sql_v7_adds_empty_scoped_storage_without_rebuilding_tips_or_index_ances
     for statement in [
         "DROP TABLE scoped_generation",
         "DROP TABLE scoped_decisions",
+        "DROP TABLE scoped_dependencies",
         "DROP TABLE scoped_shared_tips",
         "DROP TABLE scoped_required_tips",
         "UPDATE schema_version SET version = 7",

@@ -2,10 +2,7 @@
 
 use crate::{
     Database, Instance, Result, Snapshot,
-    auth::{
-        DelegationStep, SigKey, crypto::PublicKey, types::KeyHint,
-        validation::permissions::resolve_identity_permission,
-    },
+    auth::{DelegationStep, SigKey, crypto::PublicKey, types::KeyHint},
     entry::ID,
 };
 
@@ -37,9 +34,9 @@ pub(super) async fn authorized_snapshot(
     }
     let auth = Database::open(instance, tree)
         .await?
-        .auth_settings_at(&snapshot)
+        .live_auth_settings_at(&snapshot)
         .await?;
-    resolve_identity_permission(key, &identity(agent, key), &auth, Some(instance)).await?;
+    auth.resolve(key, &identity(agent, key), instance).await?;
     Ok(snapshot)
 }
 

@@ -60,6 +60,9 @@ impl<'a> IndexedAuthority<'a> {
         Ok(())
     }
 
+    // At both capture and recheck the backend excludes rebuild obligations.
+    // Raw == Verified plus ancestor closure covers every shared tip, including
+    // ordinary scoped publications between these reads. No history walk here.
     pub(crate) async fn indexed(&self, tree: &ID, store: &str) -> Result<(Snapshot, Snapshot)> {
         let (main, tips) = self
             .backend
