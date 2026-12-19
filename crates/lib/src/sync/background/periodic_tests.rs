@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{
-    NewAccount,
+    AccountSession, NewAccount,
     account::types::SyncSettings,
     auth::{AuthKey, Permission},
     backend::{BackendImpl, database::InMemory},
@@ -208,6 +208,128 @@ async fn periodic_timer_revalidates_disabled_managed_interval_and_recovers() -> 
     expect_rounds(&trace, 148, 0).await; // t=569
     expect_rounds(&trace, 2, 1).await; // t=571
     assert_eq!(sync.sync_tree.snapshot().await?, old_projection);
+    task.abort();
+    Ok(())
+}
+
+async fn persist_legacy_zero(
+    instance: &Instance,
+    owner: &AccountSession,
+    target: &ID,
+) -> Result<()> {
+    // Write a legacy row directly, without going through preference admission.
+    let signer = owner.acting_as(&owner.get_default_key()?, None)?;
+    let db = local_db::open_existing(instance, &signer).await?.unwrap();
+    let cut = db.local_account_snapshot().await?;
+    let before = local_db::WorkingSet::read_at(&db, &cut).await?;
+    let mut next = before.clone();
+    let row = next.databases.get_mut(&target.to_string()).unwrap();
+    assert!(!row.sync_settings.sync_enabled);
+    row.sync_settings.interval_seconds = Some(0);
+    next.write_changes(&db, &cut, &before).await?;
+    assert_eq!(
+        local_db::device_preference(instance, owner.account().id(), target).await?,
+        SyncSettings::disabled().with_interval(0)
+    );
+    Ok(())
+}
+
+async fn managed_timer_with_zero_cadence(zero_at_startup: bool) -> Result<()> {
+    let backend = InMemory::new();
+    backend.activate_managed_local_account_state().await?;
+    let LocalPeer {
+        instance,
+        sync,
+        engine,
+    } = LocalPeer::with_backend(backend).await?;
+    let mut owner = instance.login_account("owner", "").await?;
+    owner
+        .admin()
+        .await?
+        .create_account(NewAccount::passwordless("second"))
+        .await?;
+    let mut second = instance.login_account("second", "").await?;
+    let key = owner.get_default_key()?;
+    let other_key = second.get_default_key()?;
+    let target = owner.create_database(Doc::new(), &key).await?;
+    let tx = target.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&other_key, AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    let target = target.root_id();
+    owner
+        .track_database(target, &key, SyncSettings::disabled().with_interval(45))
+        .await?;
+    second
+        .track_database(
+            target,
+            &other_key,
+            SyncSettings::disabled().with_interval(90),
+        )
+        .await?;
+    sync.sync_account(owner.login_id(), owner.account().id())
+        .await?;
+    sync.sync_account(second.login_id(), second.account().id())
+        .await?;
+    if zero_at_startup {
+        persist_legacy_zero(&instance, &owner, target).await?;
+    }
+
+    let trace = Trace::default();
+    let _guard = trace.capture();
+    let task = start_timer(engine, &sync).await?;
+    let first_positive_tick = if zero_at_startup {
+        90
+    } else {
+        expect_rounds(&trace, 46, 1).await;
+        persist_legacy_zero(&instance, &owner, target).await?;
+        // At t=60 the settings check must re-arm for the other Account's 90s.
+        104
+    };
+    expect_rounds(&trace, first_positive_tick - 1, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+
+    // With both contributions now invalid, the next settings check must
+    // re-arm for 300s. Neither the 45s nor 90s cached cadence may survive.
+    persist_legacy_zero(&instance, &second, target).await?;
+    expect_rounds(&trace, 328, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_starts_with_persisted_zero_cadence() -> Result<()> {
+    managed_timer_with_zero_cadence(true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_reschedules_with_persisted_zero_cadence() -> Result<()> {
+    managed_timer_with_zero_cadence(false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_ignores_persisted_native_zero_projection() -> Result<()> {
+    let LocalPeer {
+        instance: _instance,
+        sync,
+        engine,
+    } = LocalPeer::new().await?;
+    let tx = sync.sync_tree.new_transaction().await?;
+    AccountSyncManager::new(&tx)
+        .set_combined_settings(
+            &ID::from_bytes("legacy-target"),
+            &SyncSettings::disabled().with_interval(0),
+        )
+        .await?;
+    tx.commit().await?;
+
+    let trace = Trace::default();
+    let _guard = trace.capture();
+    let task = start_timer(engine, &sync).await?;
+    expect_rounds(&trace, 299, 0).await;
+    expect_rounds(&trace, 2, 1).await;
     task.abort();
     Ok(())
 }
