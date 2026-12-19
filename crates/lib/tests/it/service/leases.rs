@@ -325,10 +325,14 @@ async fn test_lease_watch_initial_status_and_unwatch() {
     let initial = watcher.watch_runtime(db.root_id(), id).await;
     assert_eq!(initial.holder, None);
     assert_eq!(initial.generation, 0);
-    owner.acquire(db.root_id()).await;
-    let frame: ServerFrame = read_frame(&mut watcher.reader).await.unwrap().unwrap();
+    let grant_id = owner.acquire(db.root_id()).await;
+    let frame: ServerFrame = timeout(Duration::from_secs(3), read_frame(&mut watcher.reader))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(
-        matches!(frame, ServerFrame::Notification(Notification::LeaseChanged { status, .. }) if status.generation == 1 && status.holder.is_some())
+        matches!(frame, ServerFrame::Notification(Notification::LeaseChanged { watch_id, status, .. }) if watch_id == id && status.generation == 1 && status.holder.is_some())
     );
     assert!(matches!(
         watcher
@@ -342,20 +346,28 @@ async fn test_lease_watch_initial_status_and_unwatch() {
             .await,
         ServiceResponse::Ok
     ));
-    drop(owner);
-    // Status after disconnect may race cleanup; either response must be a
-    // response, never a notification to the now-unregistered raw watch.
     assert!(matches!(
-        watcher
+        owner
             .op(
                 db.root_id(),
-                DatabaseOp::LeaseStatus {
-                    name: "runtime".into()
+                DatabaseOp::ReleaseLease {
+                    name: "runtime".into(),
+                    grant_id,
                 }
             )
             .await,
-        ServiceResponse::LeaseStatus(_)
+        ServiceResponse::Ok
     ));
+    let released = db.local_lease("runtime").status().await.unwrap();
+    assert_eq!(released.holder, None);
+    timeout(
+        Duration::from_millis(250),
+        read_frame::<_, ServerFrame>(&mut watcher.reader),
+    )
+    .await
+    .expect_err("expected the unwatched socket to stay open and silent after release");
+    // A leaked watch keeps the idle key alive even if its notification is delayed.
+    assert_eq!(released.generation, 0, "unwatch did not remove the watch");
 }
 
 #[tokio::test]

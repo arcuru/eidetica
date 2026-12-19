@@ -170,8 +170,8 @@ Once the frame is completely written, dropping only the response wait leaves its
 FIFO slot in place. The reader consumes that response even when its caller is gone,
 so the next response cannot be delivered to the wrong request. Other requests can
 normally continue using the connection. Login proof is an exception: cancellation
-during proof or before the client finishes installing the session and scheduling
-deferred lease cleanup retires the connection. The daemon may already have
+during proof or before the client finishes installing the session retires the
+connection. The daemon may already have
 accepted the proof, so disconnect is the fallback for abandoned grants and watches.
 A definitive proof rejection leaves the connection available for retry.
 
@@ -673,8 +673,9 @@ and watch requests still require a valid session with Read permission.
 current database permission.
 `UnwatchLease` likewise checks a connection-owned watch, so revocation cannot
 strand cleanup.
-The client uses the connection's current session identity for cleanup; logging
-in again does not change the owner or strand a grant bound to the previous login.
+Cleanup sends no identity hint. The daemon uses the authenticated session at
+dispatch, so cleanup need not wait for a caller to resume a login or key
+registration. Logging in again does not change the connection's ownership.
 `ConnectionGuard` removes that connection's watches and releases its grants on every exit.
 Connection owners are random IDs, not usernames or counters shared by separate servers.
 The reader can retire grants while an earlier request is still being dispatched.
@@ -695,11 +696,13 @@ user callbacks do not block that reader.
 Dropped watches remove local routing synchronously. Background release and
 unwatch run on the connection runtime. They reserve the next frame and wait for
 all earlier replies (including abandoned calls) before starting the cleanup timeout.
-A silent peer can stall this drain indefinitely. The timeout covers only the
+A silent peer can stall this drain and all later writes indefinitely because
+cleanup holds the writer while draining. The timeout covers only the
 cleanup exchange, not the wait for earlier replies.
 A cancelled watch sends an unwatch only if the daemon confirms registration.
 If a failed login left the socket unauthenticated, the client retries the exact cleanup ID
-after the next successful proof on that socket. A timeout or unexpected reply
+when the reader observes the next successful proof on that socket, even if the
+login caller has not resumed. A timeout or unexpected reply
 retires the socket so the daemon can run disconnect cleanup.
 Cancelled acquisitions retain a cleanup token until their response is consumed,
 so an abandoned grant is released even if its response had already been delivered.

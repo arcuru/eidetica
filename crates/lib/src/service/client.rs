@@ -137,7 +137,13 @@ struct RemoteSubscription {
     idle_since: Option<std::time::Instant>,
 }
 
-type Admission<'a> = tokio::sync::MutexGuard<'a, Vec<(ID, DatabaseOp)>>;
+type Admission<'a> = tokio::sync::MutexGuard<'a, ()>;
+
+#[derive(Default)]
+struct DeferredCleanup {
+    proofs: u64,
+    requests: Vec<(ID, DatabaseOp)>,
+}
 
 struct PendingRequest {
     response: oneshot::Sender<ServiceResponse>,
@@ -246,9 +252,10 @@ struct RemoteConnectionInner {
     login_proof_checkpoints: std::sync::Mutex<Option<LoginProofCheckpoints>>,
     /// Keep compound possession proofs and database requests outside a racing
     /// login handshake, which replaces the server's connection keyset.
-    /// Cleanup rejected during failed login waits here until the next proof
-    /// on this socket. Admission serializes rejection with draining the queue.
-    authentication: Mutex<Vec<(ID, DatabaseOp)>>,
+    authentication: Mutex<()>,
+    /// Serialize rejection with reader-observed login success, never with
+    /// caller progress through a compound authentication exchange.
+    deferred: std::sync::Mutex<DeferredCleanup>,
     subscriptions: std::sync::Mutex<HashMap<CallbackId, RemoteSubscription>>,
     /// Set to `true` on retirement or when the reader task exits (EOF, error,
     /// or cancellation). Once set, [`RemoteConnection::request`]
@@ -514,7 +521,8 @@ impl RemoteConnection {
             registered_keys: Mutex::new(HashSet::new()),
             #[cfg(test)]
             login_proof_checkpoints: std::sync::Mutex::new(None),
-            authentication: Mutex::new(Vec::new()),
+            authentication: Mutex::new(()),
+            deferred: Default::default(),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             lease_loss: watch::channel(false).0,
@@ -750,18 +758,7 @@ impl RemoteConnection {
             .into()
             .or_else(|| self.session_identity())
             .unwrap_or_default();
-        self.admitted_db_request(root_id, identity, op, admission)
-            .await
-    }
-
-    async fn admitted_db_request(
-        &self,
-        root: ID,
-        identity: SigKey,
-        op: DatabaseOp,
-        admission: Admission<'_>,
-    ) -> crate::Result<ServiceResponse> {
-        let request = Self::authenticated_db_request(root, identity, op);
+        let request = Self::authenticated_db_request(root_id, identity, op);
         let writer = self.inner.writer.lock().await;
         Self::response_ok(
             self.request_locked(request, writer, Some(admission))
@@ -833,14 +830,10 @@ impl RemoteConnection {
     }
 
     async fn lease_cleanup_request(&self, root: ID, op: DatabaseOp) -> crate::Result<()> {
-        // Cleanup needs the current authenticated session, not database
-        // authority or database signer registration.
-        let admission = self.inner.authentication.lock().await;
-        let identity = self.session_identity().unwrap_or_default();
-        Self::expect_ok(
-            self.admitted_db_request(root, identity, op, admission)
-                .await?,
-        )
+        // No hint: use the authenticated session at dispatch, even if a
+        // concurrent proof has replaced the client's cached identity.
+        let request = Self::authenticated_db_request(root, SigKey::default(), op);
+        Self::expect_ok(self.request_ok(request).await?)
     }
 
     pub(crate) async fn lease_watch(
@@ -958,20 +951,18 @@ impl RemoteConnection {
             signer: None,
         };
         self.inner.runtime.spawn(async move {
-            // Another authenticated round trip is local queueing, not peer delay.
-            let mut deferred = conn.inner.authentication.lock().await;
+            let proofs = conn.inner.deferred.lock().unwrap().proofs;
             if conn.inner.closed.load(Ordering::Acquire) {
                 return;
             }
-            let identity = conn.session_identity().unwrap_or_default();
-            let request = Self::authenticated_db_request(root.clone(), identity, op.clone());
+            let request =
+                Self::authenticated_db_request(root.clone(), SigKey::default(), op.clone());
             match conn.timed_cleanup(request, budget).await {
                 Ok(Ok(ServiceResponse::Ok)) => {}
                 Ok(Ok(ServiceResponse::Error(e)))
                     if e.module == "auth" && e.kind == "InvalidAuthConfiguration" =>
                 {
-                    // Failed or abandoned login left the socket without a session.
-                    deferred.push((root, op));
+                    conn.defer_cleanup(proofs, root, op);
                 }
                 Ok(Ok(ServiceResponse::Error(e)))
                     if e.module == "auth" && e.kind == "PermissionDenied" =>
@@ -984,9 +975,32 @@ impl RemoteConnection {
         });
     }
 
+    fn defer_cleanup(&self, proofs: u64, root: ID, op: DatabaseOp) {
+        let mut deferred = self.inner.deferred.lock().unwrap();
+        if deferred.proofs == proofs {
+            deferred.requests.push((root, op));
+        } else {
+            // The reader already drained the queue while we were awaiting
+            // or processing the rejection. Retry against the new session.
+            drop(deferred);
+            self.spawn_lease_cleanup(root, op, UNSUBSCRIBE_RTT_TIMEOUT);
+        }
+    }
+
+    fn replay_cleanup(&self) {
+        let requests = {
+            let mut deferred = self.inner.deferred.lock().unwrap();
+            deferred.proofs = deferred.proofs.wrapping_add(1);
+            std::mem::take(&mut deferred.requests)
+        };
+        for (root, op) in requests {
+            self.spawn_lease_cleanup(root, op, UNSUBSCRIBE_RTT_TIMEOUT);
+        }
+    }
+
     /// Prove a caller-owned signer, with no daemon credential-store dependency.
     pub(crate) async fn authenticate_signer(&self, signer: &PrivateKey) -> crate::Result<()> {
-        let mut deferred = self.inner.authentication.lock().await;
+        let _admission = self.inner.authentication.lock().await;
         self.inner.registered_keys.lock().await.clear();
         let response = self
             .request_ok(ServiceRequest::SignerChallenge {
@@ -998,7 +1012,7 @@ impl RemoteConnection {
             other => return Err(unexpected_response("SignerChallenge", &other)),
         };
         let signature = signer.try_sign(&challenge)?;
-        self.complete_login_proof(signature, signer.public_key(), &mut deferred)
+        self.complete_login_proof(signature, signer.public_key())
             .await
     }
 
@@ -1006,7 +1020,6 @@ impl RemoteConnection {
         &self,
         signature: Vec<u8>,
         pubkey: PublicKey,
-        deferred: &mut Vec<(ID, DatabaseOp)>,
     ) -> crate::Result<()> {
         #[cfg(test)]
         let accepted = self
@@ -1035,7 +1048,7 @@ impl RemoteConnection {
                     assert!(self.inner.registered_keys.try_lock().is_err());
                     let _ = accepted.send(std::time::Instant::now());
                 }
-                self.record_authenticated_key(pubkey, deferred).await;
+                self.record_authenticated_key(pubkey).await;
                 proof.complete = true;
                 Ok(())
             }
@@ -1049,11 +1062,7 @@ impl RemoteConnection {
         }
     }
 
-    async fn record_authenticated_key(
-        &self,
-        pubkey: PublicKey,
-        deferred: &mut Vec<(ID, DatabaseOp)>,
-    ) {
+    async fn record_authenticated_key(&self, pubkey: PublicKey) {
         *self.inner.session_write() = Some(SessionState {
             session_pubkey: pubkey.clone(),
             writer_cache: Arc::default(),
@@ -1063,9 +1072,6 @@ impl RemoteConnection {
         let mut keys = self.inner.registered_keys.lock().await;
         keys.clear();
         keys.insert(pubkey);
-        for (root, op) in deferred.drain(..) {
-            self.spawn_lease_cleanup(root, op, UNSUBSCRIBE_RTT_TIMEOUT);
-        }
     }
 
     pub(crate) async fn register_local_account(
@@ -1149,7 +1155,7 @@ impl RemoteConnection {
         username: &str,
         password: &str,
     ) -> crate::Result<(String, AccountInfo, crate::account::UnlockedCredentials)> {
-        let mut deferred = self.inner.authentication.lock().await;
+        let _admission = self.inner.authentication.lock().await;
         // A failed/abandoned attempt also invalidates the server keyset.
         self.inner.registered_keys.lock().await.clear();
         // Step 1: name the user, receive challenge + user record.
@@ -1174,7 +1180,7 @@ impl RemoteConnection {
 
         // Step 3: sign the challenge and send the proof.
         let signature = signing_key.try_sign(&challenge)?;
-        self.complete_login_proof(signature, credentials.root_key_id.clone(), &mut deferred)
+        self.complete_login_proof(signature, credentials.root_key_id.clone())
             .await?;
         Ok((login_id, account_info, unlocked))
     }
@@ -2005,6 +2011,14 @@ async fn run_reader_task(mut reader: OwnedReadHalf, liveness: ConnLiveness) {
                 };
                 match next {
                     Some(pending) => {
+                        if matches!(&*resp, ServiceResponse::TrustedLoginOk) {
+                            RemoteConnection {
+                                inner: inner.clone(),
+                                _live: None,
+                                signer: None,
+                            }
+                            .replay_cleanup();
+                        }
                         if let ServiceResponse::LeaseAcquired(LeaseAcquireResponse::Granted {
                             grant_id,
                         }) = &*resp
@@ -2330,7 +2344,8 @@ mod tests {
             session: RwLock::new(None),
             registered_keys: Mutex::new(HashSet::new()),
             login_proof_checkpoints: std::sync::Mutex::new(None),
-            authentication: Mutex::new(Vec::new()),
+            authentication: Mutex::new(()),
+            deferred: Default::default(),
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             lease_loss: watch::channel(false).0,
@@ -2458,7 +2473,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert!(
-            matches!(request, ServiceRequest::AuthenticatedDb(req) if req.identity == SigKey::from_pubkey(&pubkey) && matches!(req.op, DatabaseOp::UnwatchLease { watch_id, .. } if watch_id == id))
+            matches!(request, ServiceRequest::AuthenticatedDb(req) if req.identity == SigKey::default() && matches!(req.op, DatabaseOp::UnwatchLease { watch_id, .. } if watch_id == id))
         );
         write_frame(
             &mut peer,
@@ -2653,7 +2668,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_lease_cancelled_login_proof_releases_deferred_grant() {
+    async fn test_lease_suspended_login_replays_before_cancellation() {
         use std::{future::Future, task::Poll, time::Instant};
 
         use crate::{Database, Instance, NewAccount, crdt::Doc, service::server::ServiceServer};
@@ -2692,7 +2707,7 @@ mod tests {
             let start = Instant::now();
             assert!(guard.release().await.is_err());
             tokio::time::timeout(Duration::from_secs(3), async {
-                while conn.inner.authentication.lock().await.is_empty() {
+                while conn.inner.deferred.lock().unwrap().requests.is_empty() {
                     tokio::task::yield_now().await;
                 }
             })
@@ -2743,19 +2758,19 @@ mod tests {
                 accepted_at - ready_at
             );
             let start = Instant::now();
-            drop(login);
-            drop(keys);
-
-            // Keep the old client and database alive: only retirement, not
-            // dropping the last handle, can make the daemon release this grant.
+            // The reader saw proof success. Replay must not wait for the
+            // login caller to resume, publish its keyset, or retire the socket.
             let replacement =
                 tokio::time::timeout(Duration::from_secs(3), local_lease.wait_acquire())
                     .await
-                    .unwrap_or_else(|_| panic!("{mode}: cancelled login stranded a grant"))
+                    .unwrap_or_else(|_| panic!("{mode}: suspended login stranded a grant"))
                     .unwrap();
+            assert!(!conn.is_closed());
+            drop(login);
+            drop(keys);
             assert!(conn.is_closed());
             eprintln!(
-                "{mode} proof cancellation and successor acquisition: {:?}",
+                "{mode} successor acquisition and proof cancellation: {:?}",
                 start.elapsed()
             );
             replacement.release().await.unwrap();

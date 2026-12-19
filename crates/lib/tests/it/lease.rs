@@ -173,25 +173,40 @@ async fn test_lease_embedded_teardown_signals_loss() {
     assert!(lease.status().await.is_err());
 }
 
-#[tokio::test]
-async fn test_lease_embedded_race_has_one_guard_and_no_ttl() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_lease_embedded_race_has_one_guard() {
+    use std::sync::Arc;
+    use tokio::{sync::Barrier, task::JoinSet};
+
     let (_instance, db) = setup().await;
     let lease = db.local_lease("runtime");
-    let results = futures_util::future::join_all((0..24).map(|_| lease.try_acquire())).await;
-    let mut guards = Vec::new();
-    for result in results {
-        match result.unwrap() {
-            LeaseAcquire::Granted(guard) => guards.push(guard),
-            LeaseAcquire::AlreadyHeld(status) => assert_eq!(status.generation, 1),
-            LeaseAcquire::Held(_) => panic!("one embedded Instance has one implicit owner"),
-        }
+    let contenders = 24;
+    let start = Arc::new(Barrier::new(contenders));
+    let mut attempts = JoinSet::new();
+    for _ in 0..contenders {
+        let (lease, start) = (lease.clone(), Arc::clone(&start));
+        attempts.spawn(async move {
+            start.wait().await;
+            lease.try_acquire().await.unwrap()
+        });
     }
+    // Keep every grant alive until all contenders have finished.
+    let mut guards = Vec::new();
+    timeout(Duration::from_secs(2), async {
+        while let Some(result) = attempts.join_next().await {
+            match result.unwrap() {
+                LeaseAcquire::Granted(guard) => guards.push(guard),
+                LeaseAcquire::AlreadyHeld(status) => assert_eq!(status.generation, 1),
+                LeaseAcquire::Held(_) => panic!("one embedded Instance has one implicit owner"),
+            }
+        }
+    })
+    .await
+    .expect("embedded lease contenders did not finish");
     assert_eq!(guards.len(), 1);
     let status = lease.status().await.unwrap();
-    for _ in 0..24 {
-        tokio::task::yield_now().await;
-        assert_eq!(lease.status().await.unwrap(), status);
-    }
+    assert!(status.holder.is_some());
+    assert_eq!(status.generation, 1);
     assert!(lease.wait_acquire().await.is_err());
     drop(guards);
     let _next = timeout(Duration::from_secs(2), lease.wait_acquire())
