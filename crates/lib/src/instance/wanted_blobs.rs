@@ -673,7 +673,7 @@ mod blob_ownership_tests {
         assert_eq!(next_automatic_plan(&mut plans).await, vec![first]);
 
         for n in 0..8u8 {
-            db.set_wanted_blobs([ID::from_bytes(&[n])]).await?;
+            db.set_wanted_blobs([ID::from_bytes([n])]).await?;
             db.stop_sharing().await?;
             db.share().await?;
             tokio::task::yield_now().await;
