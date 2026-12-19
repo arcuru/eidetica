@@ -253,6 +253,8 @@ impl<'de> Deserialize<'de> for InMemory {
             entry_loads: Default::default(),
             #[cfg(test)]
             read_trace: Mutex::new(None),
+            #[cfg(test)]
+            fail_generation_read: Mutex::new(None),
             // Derived Store-state namespaces are disposable performance
             // state and are never persisted; the policy resets to defaults
             // and recency restarts empty on load.

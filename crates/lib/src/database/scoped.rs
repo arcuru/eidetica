@@ -1420,6 +1420,106 @@ mod tests {
     use super::*;
     use crate::backend::database::InMemory;
 
+    async fn pending_watch() -> (
+        Instance,
+        Entry,
+        ScopedWatch,
+        tokio::sync::mpsc::UnboundedReceiver<ScopedReport>,
+    ) {
+        let create = || {
+            Instance::create_backend(
+                Box::new(InMemory::new()),
+                crate::NewAccount::passwordless("admin"),
+            )
+        };
+        let (source, _) = create().await.unwrap();
+        let db = Database::create(
+            &source,
+            crate::auth::crypto::PrivateKey::generate(),
+            Doc::new(),
+        )
+        .await
+        .unwrap();
+        let root = source
+            .require_local_engine()
+            .unwrap()
+            .get(db.root_id())
+            .await
+            .unwrap();
+        let (target, _) = create().await.unwrap();
+        let local = Database::from_parts(root.id(), target.downgrade(), target.backend().clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watch = local
+            .on_write_scoped(
+                WatchTarget::Fixed(Snapshot::from([root.id()])),
+                Selection::All,
+                move |report, _| {
+                    tx.send(report.clone()).unwrap();
+                    async { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap().outcome, ScopedOutcome::Pending);
+        (target, root, watch, rx)
+    }
+
+    async fn fail_observation(instance: &Instance, root: Entry) {
+        let engine = instance.require_local_engine().unwrap();
+        let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        let (tx, failed) = tokio::sync::oneshot::channel();
+        *memory.fail_generation_read.lock().unwrap() = Some(tx);
+        instance
+            .put_entry(
+                &root.id(),
+                crate::backend::VerificationStatus::Unverified,
+                root,
+                crate::instance::WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+        failed.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_watch_retries_a_failed_observation_without_another_write() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (instance, root, _watch, mut reports) = pending_watch().await;
+            fail_observation(&instance, root.clone()).await;
+            let ready = reports.recv().await.unwrap();
+            assert_eq!(ready.original, Snapshot::from([root.id()]));
+            assert_eq!(ready.outcome, ScopedOutcome::FullCutSettled);
+            // Demotion changes the engine generation even on another tree.
+            let other = Database::create(
+                &instance,
+                crate::auth::crypto::PrivateKey::generate(),
+                Doc::new(),
+            )
+            .await
+            .unwrap();
+            instance
+                .demote_to_unverified(other.root_id(), other.root_id())
+                .await
+                .unwrap();
+            let reset = reports.recv().await.unwrap();
+            assert_eq!(reset.generation, ready.generation + 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_watch_drop_cancels_dirty_retry() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (instance, root, watch, mut reports) = pending_watch().await;
+            fail_observation(&instance, root).await;
+            drop(watch);
+            assert!(reports.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn scoped_edge_keeps_missing_main_parent_until_next_walk() {
         let engine = InMemory::new();

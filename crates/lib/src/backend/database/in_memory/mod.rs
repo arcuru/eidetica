@@ -224,6 +224,8 @@ pub struct InMemory {
     entry_loads: AtomicUsize,
     #[cfg(test)]
     read_trace: Mutex<Option<Vec<ReadEvent>>>,
+    #[cfg(test)]
+    pub(crate) fail_generation_read: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Bounds for the derived Store-state materialization cache (one policy
     /// surface; see [`DerivedCachePolicy`]).
     derived_cache_policy: RwLock<DerivedCachePolicy>,
@@ -408,6 +410,8 @@ impl InMemory {
             entry_loads: Default::default(),
             #[cfg(test)]
             read_trace: Mutex::new(None),
+            #[cfg(test)]
+            fail_generation_read: Mutex::new(None),
             derived_cache_policy: RwLock::new(policy),
             cache_recency: Mutex::new(RecencyState::default()),
         }
@@ -941,6 +945,11 @@ impl BackendImpl for InMemory {
     }
 
     async fn scoped_generation(&self) -> Result<i64> {
+        #[cfg(test)]
+        if let Some(failed) = self.fail_generation_read.lock().unwrap().take() {
+            let _ = failed.send(());
+            return Err(ScopedError::StaleView.into());
+        }
         Ok(self.inner.read().unwrap().scoped_generation)
     }
 
