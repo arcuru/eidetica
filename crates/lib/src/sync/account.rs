@@ -1,9 +1,27 @@
 //! AccountSession synchronization methods for the sync system.
 
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+
 use tracing::{debug, info};
 
 use super::{Sync, SyncError, account_sync_manager::AccountSyncManager};
-use crate::{Instance, Result, Snapshot, entry::ID, instance::settings_merge::merge_sync_settings};
+use crate::{
+    Instance, Result,
+    account::{AccountError, TrackedDatabase, local_state},
+    entry::ID,
+    instance::settings_merge::merge_sync_settings,
+};
+
+type Activations = BTreeMap<String, TrackedDatabase>;
+
+fn activation_token(activations: &Activations) -> Result<ID> {
+    // Older tokens could describe inputs different from the committed policy.
+    let mut value = serde_json::to_value(("direct-serving-policy-v2", activations))
+        .map_err(|_| AccountError::InvalidLocalState)?;
+    value.sort_all_objects(); // SyncSettings contains a HashMap.
+    let bytes = serde_json::to_vec(&value).map_err(|_| AccountError::InvalidLocalState)?;
+    Ok(ID::from_bytes(bytes))
+}
 
 impl Sync {
     // === AccountSession Synchronization Methods ===
@@ -14,9 +32,8 @@ impl Sync {
     /// their current local preferences to the sync tree. Native preference writers notify the
     /// sync coordinator, which configures replication according to those settings.
     ///
-    /// This method ensures the user is tracked and reads their preferences database
-    /// to update sync configuration. It detects changes via a token of sorted activation data and only
-    /// processes updates when preferences have changed.
+    /// This method ensures the user is tracked and reads their native activation data
+    /// to update sync configuration. A token suppresses already projected updates.
     ///
     /// This operation is idempotent and can be called multiple times safely.
     ///
@@ -44,8 +61,21 @@ impl Sync {
         // Native CAS protects each login's inputs, not the shared scalar
         // linked-account lists derived from them. Serialize every entry point.
         let _guard = self.reconciliation.lock().await;
-        let user_uuid_str = login_id.as_ref();
+        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
+        let login = login_id.as_ref();
+        let activations = local_state::read(&instance, login).await?.databases;
+        self.project_account(&instance, login, preferences_db_id, activations)
+            .await
+    }
 
+    /// Project the captured native inputs while holding the reconciliation lock.
+    async fn project_account(
+        &self,
+        instance: &Instance,
+        user_uuid_str: &str,
+        preferences_db_id: &ID,
+        activations: Activations,
+    ) -> Result<()> {
         // CRITICAL: Single transaction for all sync tree updates
         let tx = self.sync_tree.new_transaction().await?;
         let user_mgr = AccountSyncManager::new(&tx);
@@ -62,16 +92,8 @@ impl Sync {
             }
         };
 
-        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-        let local = crate::account::local_state::read(&instance, user_uuid_str).await?;
-        let mut all_tracked: Vec<_> = local.databases.into_values().collect();
-        all_tracked.sort_by_key(|tracked| tracked.database_id.to_string());
-        // Version the observer-local token: old projections omitted disabled
-        // direct policies even when preferences have not changed.
-        let bytes = serde_json::to_vec(&("direct-serving-policy-v1", &all_tracked))
-            .map_err(|_| crate::account::AccountError::InvalidLocalState)?;
-        let current_snapshot = Snapshot::from(vec![ID::from_bytes(bytes)]);
-        if current_snapshot == Snapshot::from(old_tips) {
+        let token = [activation_token(&activations)?];
+        if old_tips == token {
             return Ok(());
         }
 
@@ -79,11 +101,13 @@ impl Sync {
         let old_databases = user_mgr.get_linked_databases(user_uuid_str).await?;
 
         // Build set of current database IDs
-        let current_databases: std::collections::HashSet<_> =
-            all_tracked.iter().map(|t| t.database_id.clone()).collect();
+        let current_databases: HashSet<_> = activations
+            .values()
+            .map(|t| t.database_id.clone())
+            .collect();
 
         // Track which databases need settings recomputation
-        let mut affected_databases = std::collections::HashSet::new();
+        let mut affected_databases = HashSet::new();
 
         // Remove user from databases they no longer track
         for old_db in &old_databases {
@@ -99,7 +123,7 @@ impl Sync {
         // Add/update user for current databases
         // Disabled direct tracking is still an explicit policy. Dropping it
         // would incorrectly restore inherited dependency serving settings.
-        for tracked in &all_tracked {
+        for tracked in activations.values() {
             user_mgr
                 .link_account_to_database(&tracked.database_id, user_uuid_str)
                 .await?;
@@ -107,15 +131,14 @@ impl Sync {
         }
 
         // Recompute combined settings for all affected databases
+        let mut inputs = HashMap::from([(user_uuid_str.to_owned(), activations)]);
         let affected_count = affected_databases.len();
         for db_id in affected_databases {
-            refresh_combined_settings(&instance, &user_mgr, &db_id).await?;
+            refresh_combined_settings(instance, &user_mgr, &db_id, &mut inputs).await?;
         }
 
         // Update stored tips to reflect processed state
-        user_mgr
-            .update_tracked_tips(user_uuid_str, current_snapshot.tips())
-            .await?;
+        user_mgr.update_tracked_tips(user_uuid_str, &token).await?;
 
         // Commit all changes atomically
         tx.commit().await?;
@@ -145,12 +168,20 @@ impl Sync {
         let databases = user_mgr.get_linked_databases(user_uuid_str).await?;
 
         // Remove user from each database
+        let mut inputs = HashMap::new();
         for db_id in &databases {
             user_mgr
                 .unlink_account_from_database(db_id, user_uuid_str)
                 .await?;
 
-            refresh_combined_settings(&instance, &user_mgr, db_id).await?;
+            refresh_combined_settings(&instance, &user_mgr, db_id, &mut inputs).await?;
+        }
+        if user_mgr
+            .get_tracked_account_state(user_uuid_str)
+            .await?
+            .is_some()
+        {
+            user_mgr.update_tracked_tips(user_uuid_str, &[]).await?;
         }
 
         tx.commit().await?;
@@ -166,17 +197,34 @@ async fn refresh_combined_settings(
     instance: &Instance,
     manager: &AccountSyncManager<'_>,
     database: &ID,
+    inputs: &mut HashMap<String, Activations>,
 ) -> Result<()> {
     let mut settings = Vec::new();
     let key = database.to_string();
     for login in manager.get_linked_accounts(database).await? {
-        let state = crate::account::local_state::read(instance, &login).await?;
-        if let Some(tracked) = state.databases.get(&key) {
+        let activations = match inputs.entry(login) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let login = entry.key();
+                let activations = local_state::read(instance, login).await?.databases;
+                // We only project this login's contribution to affected databases,
+                // not its full activation map. Invalidate rather than acknowledge
+                // drift, so even a return to its old token must reconcile.
+                if let Some((_, tips)) = manager.get_tracked_account_state(login).await?
+                    && !tips.is_empty()
+                    && tips != [activation_token(&activations)?]
+                {
+                    manager.update_tracked_tips(login, &[]).await?;
+                }
+                entry.insert(activations)
+            }
+        };
+        if let Some(tracked) = activations.get(&key) {
             settings.push(tracked.sync_settings.clone());
         }
     }
     if settings.is_empty() {
-        return Ok(()); // Unlinking the last user already removed the record.
+        return manager.clear_combined_settings(database).await;
     }
     if settings.iter().any(|policy| policy.sync_enabled) {
         settings.retain(|policy| policy.sync_enabled);
@@ -190,6 +238,64 @@ async fn refresh_combined_settings(
 mod tests {
     use super::*;
     use crate::{NewAccount, account::SyncSettings, backend::database::InMemory, crdt::Doc};
+
+    // Write through the native CAS without running its follow-up sync callback,
+    // so tests can control when a preference is observed by reconciliation.
+    async fn write_native_settings(
+        instance: &Instance,
+        login: &str,
+        target: &ID,
+        settings: SyncSettings,
+    ) -> Result<Activations> {
+        let state = local_state::update(instance, login, |state| {
+            state
+                .databases
+                .get_mut(&target.to_string())
+                .unwrap()
+                .sync_settings = settings.clone();
+            Ok(())
+        })
+        .await?;
+        Ok(state.databases)
+    }
+
+    async fn combined_enabled(sync: &Sync, target: &ID) -> Result<bool> {
+        let tx = sync.sync_tree.new_transaction().await?;
+        Ok(AccountSyncManager::new(&tx)
+            .get_combined_settings(target)
+            .await?
+            .unwrap()
+            .sync_enabled)
+    }
+
+    #[tokio::test]
+    async fn account_token_describes_captured_policy_after_native_aba() -> Result<()> {
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+                .await?;
+        let key = owner.get_default_key()?;
+        let target = owner.create_database(Doc::new(), &key).await?;
+        let target = target.root_id();
+        owner
+            .track_database(target, &key, SyncSettings::enabled())
+            .await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let login = owner.login_id();
+        let account = owner.account().id();
+        {
+            let _guard = sync.reconciliation.lock().await;
+            let captured =
+                write_native_settings(&instance, login, target, SyncSettings::disabled()).await?;
+            write_native_settings(&instance, login, target, SyncSettings::enabled()).await?;
+            sync.project_account(&instance, login, account, captured)
+                .await?;
+            write_native_settings(&instance, login, target, SyncSettings::disabled()).await?;
+        }
+        sync.sync_account(login, account).await?;
+        assert!(!combined_enabled(&sync, target).await?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn direct_preference_refresh_serializes_shared_account_links() -> Result<()> {
@@ -263,6 +369,31 @@ mod tests {
                 .unwrap()
                 .sync_enabled
         );
+
+        second
+            .set_sync_preferences(target.root_id(), false, false, None)
+            .await?;
+        write_native_settings(
+            &instance,
+            first.login_id(),
+            target.root_id(),
+            SyncSettings::enabled(),
+        )
+        .await?;
+        // Second's projection observes first's temporary change. First then
+        // returns to the disabled inputs that its prior token described.
+        second
+            .set_sync_preferences(target.root_id(), false, false, Some(60))
+            .await?;
+        assert!(combined_enabled(&sync, target.root_id()).await?);
+        first
+            .set_sync_preferences(target.root_id(), false, false, None)
+            .await?;
+        assert!(!combined_enabled(&sync, target.root_id()).await?);
+
+        second
+            .set_sync_preferences(target.root_id(), true, false, None)
+            .await?;
         sync.remove_account(second.login_id()).await?;
         let tx = sync.sync_tree.new_transaction().await?;
         let manager = AccountSyncManager::new(&tx);

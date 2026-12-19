@@ -138,12 +138,23 @@ Malformed settings are reported and exclude the database whose effective policy
 cannot be resolved; unrelated databases still run. A failed snapshot read retains
 the previous schedule and cannot authorize a dial.
 The registration matrix selects candidates; it does not confer authority.
-Live read checks still run when the peer serves each request.
+Live read checks still run when the peer serves each request. If the source
+revokes read access while the pair is still eligible locally, the refusal
+does not remove the route or stop future polls at the normal interval. If
+the pair loses local eligibility, polling stops even if the route remains.
 
 A registered delegated dependency without direct policy inherits the merged
-settings of its tracked ancestors. Direct policy takes precedence; malformed
+settings of its enabled ancestors. Disabled ancestors cannot shorten the interval.
+Direct policy takes precedence; malformed
 direct policy never falls back to inheritance. Registration without direct or
 inherited policy is not enough to schedule a poll.
+
+An eligible parent can require historical proof from an opted-out dependency.
+That request carries the delegation path and immutable snapshot bounds and
+requires server authorization. It cannot refresh the dependency's current tips,
+enroll it for automatic sync or count as a successful poll of that dependency.
+A failed poll's cooldown also blocks proof requests through that database;
+the parent poll fails rather than retrying the refused tree early.
 
 The target interval is per database, defaults to 300 seconds and is clamped to
 5–3,600 seconds before ±25% jitter. Startup spreads the first due-times across

@@ -2,7 +2,7 @@
 //! deadline per peer, never a timer or a backlog of missed ticks per pair.
 
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     time::Duration,
 };
 
@@ -23,7 +23,15 @@ const BURST: Duration = Duration::from_secs(32);
 
 pub(super) type Periods = HashMap<ID, u64>;
 
+pub(super) struct RoundTrees {
+    pub(super) pulls: Vec<ID>,
+    pub(super) cooling: HashSet<ID>,
+}
+
 struct Pair {
+    // Only one round per peer can be in flight. Removing this pair also
+    // drops its admission marker, even if the same ID is re-enrolled.
+    admitted: bool,
     configured: u64,
     due: Instant,
     completed: Option<Instant>,
@@ -141,6 +149,7 @@ impl Schedule {
             match peer.pairs.entry(tree.clone()) {
                 Entry::Vacant(entry) => {
                     let mut pair = Pair {
+                        admitted: false,
                         configured,
                         due: new_due,
                         completed: None,
@@ -223,33 +232,37 @@ impl Schedule {
             .map(|(_, peer)| peer)
     }
 
-    pub(super) fn admit(&mut self, id: &PeerId, periods: Periods, now: Instant) -> Option<Vec<ID>> {
+    pub(super) fn admit(
+        &mut self,
+        id: &PeerId,
+        periods: Periods,
+        now: Instant,
+    ) -> Option<RoundTrees> {
         self.update_peer(id, periods, now);
         if self.due_peer(now) != Some(id) {
             return None;
         }
-        let trees = self.round_trees(id, now);
-        self.start(id, now);
-        Some(trees)
+        Some(self.start(id, now))
     }
 
-    fn start(&mut self, id: &PeerId, now: Instant) {
+    fn start(&mut self, id: &PeerId, now: Instant) -> RoundTrees {
         debug_assert_eq!(self.due_peer(now), Some(id));
         self.credit = (self.credit + now.duration_since(self.accounted_at)).min(BURST) - TOKEN;
         self.accounted_at = now;
-        self.peers.get_mut(id).expect("due peer").in_flight = true;
+        let peer = self.peers.get_mut(id).expect("due peer");
+        peer.in_flight = true;
+        let mut pulls = Vec::new();
+        let mut cooling = HashSet::new();
+        for (tree, pair) in &mut peer.pairs {
+            pair.admitted = !pair.failed_poll || pair.due <= now;
+            if pair.admitted {
+                pulls.push(tree.clone());
+            } else {
+                cooling.insert(tree.clone());
+            }
+        }
         self.requeue(id);
-    }
-
-    fn round_trees(&self, id: &PeerId, now: Instant) -> Vec<ID> {
-        // Coalesce healthy siblings, but not a tree still waiting out the
-        // interval after its last refused or otherwise unsuccessful poll.
-        self.peers[id]
-            .pairs
-            .iter()
-            .filter(|(_, pair)| !pair.failed_poll || pair.due <= now)
-            .map(|(tree, _)| tree.clone())
-            .collect()
+        RoundTrees { pulls, cooling }
     }
 
     /// A local policy read failed. Keep the schedule, but don't dial using
@@ -265,7 +278,7 @@ impl Schedule {
         peer.not_before = completed + SPACING;
         let interrupted = report.network_failure;
         for result in report.trees {
-            if let Some(pair) = peer.pairs.get_mut(&result.tree) {
+            if let Some(pair) = peer.pairs.get_mut(&result.tree).filter(|p| p.admitted) {
                 pair.last_attempt_ms = result.attempted_ms;
                 if let Some(success_ms) = result.success_ms {
                     pair.last_success_ms = Some(success_ms);

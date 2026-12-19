@@ -262,7 +262,7 @@ impl Sync {
         }
 
         let sync_tree_id = self.sync_tree.root_id().clone();
-        let instance = self.instance()?;
+        let instance = self.instance_internal()?;
 
         // Create the background sync and get command sender
         let background_tx = BackgroundSync::start(
