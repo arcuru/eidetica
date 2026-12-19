@@ -102,6 +102,39 @@ async fn direct_lookup_checks_both_trees_before_revealing_size_or_membership() -
 }
 
 #[tokio::test]
+async fn unsettled_point_read_is_not_a_signature_verdict() -> Result<()> {
+    let instance = instance().await?;
+    let (admin, member) = generate_keypair();
+    let identity = SigKey::from_pubkey(&member);
+    let db = Database::create(&instance, admin, Doc::new()).await?;
+    let tree = db.root_id();
+    let tip = append(&db, 1).await?;
+    let entry = db.get_entry(&tip).await?;
+    let signature = crate::auth::crypto::sign_entry(&entry, &PrivateKey::generate())?;
+    let invalid = entry.with_auth(|auth| auth.signature = Some(signature));
+    let other = invalid.id();
+    let mut authority = IndexedAuthority::for_point(&instance, 65536)?;
+    super::require_read(&mut authority, &member, &identity, tree).await?;
+    instance.require_local_engine()?.put(invalid).await?;
+    assert!(matches!(
+        authority.recheck().await,
+        Err(Error::State(StateError::UnavailableHistory))
+    ));
+    drop(authority);
+
+    // A raw sibling leaves the Verified frontier intact. Native historical
+    // validation can distinguish the two, but neither has a settled Read cut.
+    for (id, valid) in [(&tip, true), (&other, false)] {
+        assert_eq!(db.verify_entry_signature(id).await?, valid);
+        assert!(matches!(
+            lookup(&instance, &member, &identity, tree, id, 65536, 65536).await,
+            Err(Error::State(StateError::UnavailableHistory))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn point_bounds_initial_and_rechecked_frontiers() -> Result<()> {
     let instance = instance().await?;
     let db = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
