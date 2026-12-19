@@ -245,6 +245,12 @@ pub(crate) enum ReadEvent {
     General(&'static str),
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    // Capture the frontier observed by the injected failure.
+    pub(crate) static FAIL_NON_FAILED_SNAPSHOT: std::cell::OnceCell<Snapshot>;
+}
+
 impl InMemory {
     fn read_verified_store_boundary(
         &self,
@@ -1209,11 +1215,19 @@ impl BackendImpl for InMemory {
         #[cfg(test)]
         self.record_read(ReadEvent::General("non_failed_snapshot"));
         let inner = self.inner.read().unwrap();
-        Ok(inner
+        let snapshot = inner
             .non_failed
             .get(tree)
             .map(|state| Snapshot::new(state.frontier.iter().cloned().collect()))
-            .unwrap_or(Snapshot::EMPTY))
+            .unwrap_or(Snapshot::EMPTY);
+        #[cfg(test)]
+        if FAIL_NON_FAILED_SNAPSHOT
+            .try_with(|observed| observed.set(snapshot.clone()).is_ok())
+            .unwrap_or(false)
+        {
+            return Err(std::io::Error::other("injected selected-frontier read failure").into());
+        }
+        Ok(snapshot)
     }
 
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {

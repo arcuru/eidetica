@@ -11,7 +11,7 @@ mod verification;
 
 pub use in_memory::InMemory;
 #[cfg(test)]
-pub(crate) use in_memory::ReadEvent;
+pub(crate) use in_memory::{FAIL_NON_FAILED_SNAPSHOT, ReadEvent};
 #[cfg(feature = "postgres")]
 pub use sql::Postgres;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
