@@ -640,6 +640,7 @@ They carry neither a Database root nor an acting identity; naming a CID permits 
 Puts re-verify the CID and the 64 MiB byte limit.
 Window reads use the persisted Bao outboard; GC shares the local publication/read lock and returns only aggregate counts.
 Backend retention records are internal substrate; no application pin/unpin operation is exposed.
-Responses that exceed the existing service-frame budget return `BlobResponseTooLarge` before framing, so a client can continue with smaller ranges on the same connection.
+The daemon checks the actual verified whole or range response against the service-frame budget before stamping access, within the same lock used by GC.
+An oversized response returns `BlobResponseTooLarge` without refreshing recency, so a client can continue with smaller ranges on the same connection.
 The frame cap remains 64 MiB and is independent of the blob byte cap.
 See [Blob Storage](../user_guide/concepts/blobs.md).

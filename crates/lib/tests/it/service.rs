@@ -3996,9 +3996,27 @@ async fn test_blob_too_large_for_one_frame_is_refused_not_hung() {
     // The locally rejected request must not retire this authenticated socket.
     let small = b"same authenticated connection".to_vec();
     let small_cid = client.put_blob(small.clone()).await.unwrap();
+    let engine = server.backend().engine();
+    let old = 1;
+    let accessed = async |cid: &eidetica::ID| {
+        engine
+            .all_blob_meta()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|meta| &meta.cid == cid)
+            .unwrap()
+            .last_accessed
+    };
+    engine.touch_blob_accessed(&small_cid, old).await.unwrap();
     assert_eq!(client.get_blob(&small_cid).await.unwrap(), Some(small));
+    assert!(
+        accessed(&small_cid).await > old,
+        "fitting whole read refreshes recency"
+    );
 
     assert_eq!(server.put_blob(data.clone()).await.unwrap(), cid);
+    engine.touch_blob_accessed(&cid, old).await.unwrap();
 
     let err = tokio::time::timeout(Duration::from_secs(30), client.get_blob(&cid))
         .await
@@ -4012,22 +4030,44 @@ async fn test_blob_too_large_for_one_frame_is_refused_not_hung() {
         ),
         "expected BlobResponseTooLarge, got: {err}"
     );
+    let after_whole_refusal = accessed(&cid).await;
+    engine.touch_blob_accessed(&cid, old).await.unwrap();
 
-    let whole_range = tokio::time::timeout(
+    let err = tokio::time::timeout(
         Duration::from_secs(30),
         client.get_blob_range(&cid, 0..u64::MAX),
     )
     .await
-    .expect("an oversized range response must not hang the client");
-    assert!(whole_range.is_err(), "an oversized range must be refused");
+    .expect("an oversized range response must not hang the client")
+    .expect_err("an oversized range response must be refused");
+    assert!(
+        matches!(
+            err,
+            eidetica::Error::Backend(ref e)
+                if matches!(**e, eidetica::backend::BackendError::BlobResponseTooLarge { .. })
+        ),
+        "expected BlobResponseTooLarge, got: {err}"
+    );
+    let after_range_refusal = accessed(&cid).await;
 
     // The connection survives, and a window of the same blob is readable.
+    engine.touch_blob_accessed(&cid, old).await.unwrap();
     let window = client
         .get_blob_range(&cid, 1_000..2_000)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(window, data[1_000..2_000]);
+    assert!(
+        accessed(&cid).await > old,
+        "fitting range read refreshes recency"
+    );
+
+    assert_eq!(
+        (after_whole_refusal, after_range_refusal),
+        (old, old),
+        "refused responses (whole, range) must not refresh recency"
+    );
 }
 
 /// Both embedded and connected reads verify stored content, including a

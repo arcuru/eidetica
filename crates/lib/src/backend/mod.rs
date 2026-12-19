@@ -389,12 +389,13 @@ impl VerificationStatus {
 /// Treated as an internal default rather than a stable limit.
 pub const DEFAULT_MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
-pub(crate) fn validate_blob_size(size: usize) -> std::result::Result<(), BackendError> {
+pub(crate) fn validate_blob_size(size: usize) -> Result<()> {
     if size > DEFAULT_MAX_BLOB_BYTES {
         return Err(BackendError::BlobTooLarge {
             size,
             max: DEFAULT_MAX_BLOB_BYTES,
-        });
+        }
+        .into());
     }
     Ok(())
 }
