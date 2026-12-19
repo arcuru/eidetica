@@ -104,7 +104,9 @@ async fn receive(fixture: &Fixture, db: &Database, entry: Entry) -> ID {
 use crate::helpers::LocalBackendTestExt;
 use eidetica::{
     Database, Error, HeightStrategy, ID, Result, Snapshot, Store, Transaction,
-    backend::{CacheScope, ProjectionDescriptor, StoreStateLifecycle, StoreStateRequest},
+    backend::{
+        BackendError, CacheScope, ProjectionDescriptor, StoreStateLifecycle, StoreStateRequest,
+    },
     crdt::{CRDT, Codec, Doc, Lww, Map, dag_cbor, doc::Value},
     entry::Entry,
     store::{
@@ -230,6 +232,59 @@ fn assert_unresolved(error: Error, reason: &str) {
         matches!(&**error, StoreError::UnresolvedType { reason: r, .. } if r.contains(reason)),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn test_structured_prepare_and_commit_share_staging_validation() -> Result<()> {
+    let (_fixture, db) = setup_tree().await;
+    let tx = db.new_transaction().await?;
+    S::<A>::declare(&tx, "subject", Doc::new()).await?;
+    tx.commit().await?;
+    let before = db.snapshot().await?;
+    for prepare in [true, false] {
+        let tx = db.new_transaction_at(&before).await?;
+        let store = tx.get_store::<S>("subject").await?;
+        store.apply(events("a")).await?;
+        tx.get_index()
+            .await?
+            .set_entry("subject", B::TYPE_ID, Doc::new())
+            .await?;
+        let result = if prepare {
+            tx.prepare_entry().await.map(drop)
+        } else {
+            tx.commit().await.map(drop)
+        };
+        assert_unresolved(result.unwrap_err(), "encoded for a different Type");
+        assert_eq!(db.snapshot().await?, before);
+    }
+
+    let tx = db.new_transaction_at(&before).await?;
+    tx.get_store::<S>("subject")
+        .await?
+        .apply(events("a"))
+        .await?;
+    let entry = tx.prepare_entry().await?;
+    assert_eq!(entry.data("subject")?, &native("a"));
+    let id = entry.id();
+    assert!(matches!(
+        db.get_entry(&id).await,
+        Err(Error::Backend(err))
+            if matches!(err.as_ref(), BackendError::EntryNotFound { id: missing } if missing == &id)
+    ));
+    assert_eq!(db.snapshot().await?, before);
+
+    let tx = db.new_transaction_at(&before).await?;
+    tx.get_store::<S>("subject")
+        .await?
+        .apply(events("a"))
+        .await?;
+    let committed = tx.commit().await?;
+    assert_eq!(
+        db.get_entry(&committed).await?.data("subject")?,
+        &native("a")
+    );
+    assert_eq!(db.snapshot().await?.tips(), &[committed]);
+    Ok(())
 }
 
 /// E0 declares A without data, E1 changes to B and writes B data, and F is an A
