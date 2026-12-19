@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    NewAccount,
+    NewAccount, Snapshot,
     account::types::SyncSettings,
     auth::{AuthKey, Permission},
     backend::database::InMemory,
@@ -121,6 +121,42 @@ async fn outbound_reuses_linear_settings_but_checks_the_submission_cut() -> Resu
     )
     .await;
     assert!(matches!(result, Err(Error::Sync(e)) if matches!(*e, SyncError::PermissionDenied(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn periodic_walk_pulls_next_tree_after_oversized_iroh_response() -> Result<()> {
+    use crate::sync::transports::iroh::IrohTransport;
+
+    let mut source = LocalPeer::new().await?;
+    let mut recipient = LocalPeer::new().await?;
+    let oversized = source.shared_tree().await?;
+    let small = source.shared_tree().await?;
+    // Each entry fits a local backend request; the cold response does not fit Iroh.
+    write(&oversized, &"a".repeat(600 * 1024)).await?;
+    write(&oversized, &"b".repeat(600 * 1024)).await?;
+    let small_tip = write(&small, "small history").await?;
+
+    for engine in [&mut source.engine, &mut recipient.engine] {
+        let transport = IrohTransport::builder().loopback_for_tests(0).build()?;
+        engine.transport_manager.add("iroh", Arc::new(transport));
+    }
+    source.engine.start_server(Some("iroh")).await?;
+    let address = Address::iroh(source.engine.transport_manager.get_server_address("iroh")?);
+    let peer = PeerId::new(source.instance.id());
+    let trees = [oversized.root_id().clone(), small.root_id().clone()];
+    let mut operation = SyncOperation::new("sync_peer");
+    assert!(
+        recipient
+            .engine
+            .sync_peer_trees(&peer, &address, &trees, &mut operation)
+            .await,
+        "the oversized first response must not stop the walk"
+    );
+    assert!(!recipient.instance.has_database(oversized.root_id()).await);
+    let replica = Database::open(&recipient.instance, small.root_id()).await?;
+    assert_eq!(replica.snapshot().await?, Snapshot::from([small_tip]));
+    source.engine.stop_server(Some("iroh")).await?;
     Ok(())
 }
 

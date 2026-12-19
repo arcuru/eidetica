@@ -84,27 +84,28 @@ async fn test_iroh_oversized_cold_pull_recovers_via_explicit_http() -> eidetica:
     println!("Authorized cold response: {encoded_bytes} encoded bytes (Iroh limit: {IROH_LIMIT})");
 
     assert_eq!(client_sync.connect_to_peer(&iroh).await?, owner);
-    client_sync.add_peer_address(&owner, iroh.clone()).await?;
+    client_sync.add_peer_address(&owner, iroh).await?;
     client_sync.add_peer_address(&owner, http.clone()).await?;
+    let original_routes = client_sync.get_peer_addresses(&owner, None).await?;
     assert!(!client.has_database(&tree).await);
     let err = client_sync
         .sync_tree_with_peer_as(&owner, &tree, Some(&signing_key))
         .await
         .expect_err("Iroh transfer failure must not fall back to HTTP");
     assert!(
-        matches!(&err, Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(msg) if msg.contains("stream too long"))),
+        matches!(&err, Error::Sync(e) if matches!(e.as_ref(), SyncError::IrohResponseTooLarge { limit: IROH_LIMIT })),
         "expected Iroh response size rejection, got {err:?}"
     );
     assert!(!client.has_database(&tree).await);
 
-    // Keep the peer binding and Read signer; change only the configured route.
-    assert!(client_sync.remove_peer_address(&owner, &iroh).await?);
-    assert_eq!(client_sync.get_peer_addresses(&owner, None).await?, [http]);
-    let recovered = client_sync
-        .sync_tree_with_peer_as(&owner, &tree, Some(&signing_key))
-        .await;
-    client_sync.add_peer_address(&owner, iroh).await?;
-    recovered?;
+    // Keep the peer binding and Read signer; override the route for one sync.
+    client_sync
+        .sync_tree_with_peer_over_http_as(&owner, &http.address, &tree, Some(&signing_key))
+        .await?;
+    assert_eq!(
+        client_sync.get_peer_addresses(&owner, None).await?,
+        original_routes
+    );
 
     let replica = Database::open(&client, &tree).await?.with_key(signing_key);
     assert_eq!(replica.snapshot().await?, database.snapshot().await?);
