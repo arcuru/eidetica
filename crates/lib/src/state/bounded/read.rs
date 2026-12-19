@@ -17,6 +17,19 @@ impl StateReader<'_> {
         store: &str,
         limits: ReadLimits,
     ) -> Result<ComputedDoc> {
+        self.read_doc_bounded_with_cut_mask(context, store, limits, |_| {})
+            .await
+    }
+
+    /// Report mask transitions so a caller that cancels this future at its
+    /// deadline can preserve the same error classification.
+    pub(crate) async fn read_doc_bounded_with_cut_mask(
+        &self,
+        context: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+        mut on_cut_mask: impl FnMut(bool),
+    ) -> Result<ComputedDoc> {
         self.admit(context.database(), StateOperation::ReadDoc { store })?;
         let mut budget = CaptureBudget(limits, Some(limits.max_tips));
         budget.checkpoint()?;
@@ -27,6 +40,10 @@ impl StateReader<'_> {
         // After current Read is denied, all remaining work is cut-dependent.
         // Keep this outside the timed future so cancellation cannot reveal it.
         let mut hide_cut_errors = false;
+        let mut set_cut_mask = |hide| {
+            hide_cut_errors = hide;
+            on_cut_mask(hide);
+        };
         let result = timeout_at(limits.deadline, async {
             let tree = context.database();
             let anchor = backend
@@ -45,7 +62,9 @@ impl StateReader<'_> {
             };
             let settings = read.fold(&anchor, SETTINGS, true).await.map_err(mask)?;
             let current = self.allowed(&settings, read.budget).await?;
-            hide_cut_errors = !current;
+            if !current {
+                set_cut_mask(true);
+            }
             if context.scope() != ReadScope::Verified {
                 return Err(if current {
                     StateError::UnsupportedProjection
@@ -70,7 +89,7 @@ impl StateReader<'_> {
                     return Err(StateError::Denied.into());
                 }
                 read.budget.checkpoint()?;
-                hide_cut_errors = false;
+                set_cut_mask(false);
                 Some(historical)
             } else {
                 None
