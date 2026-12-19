@@ -12,21 +12,30 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming, transport::Channel};
 
 use crate::{
-    Entry, ID, Instance,
+    Entry, Error, ID, Instance,
     auth::{PrivateKey, PublicKey, generate_challenge},
-    backend::VerificationStatus,
+    backend::{BackendError, VerificationStatus},
     service::admit_signed_entry,
 };
 
-use super::wire::{self, *};
+use super::{
+    CALL_SLACK, PROOF_TIMEOUT,
+    wire::{self, *},
+};
 use submit_frame::Frame as Output;
 use submit_input::Frame as Input;
 
 const ACTIVE_SUBMITS: usize = 4;
-const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
-const CALL_TIMEOUT: Duration = Duration::from_secs(65);
+pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(
+    PROOF_TIMEOUT.as_secs()
+        + UPLOAD_TIMEOUT.as_secs()
+        + LOOKUP_TIMEOUT.as_secs()
+        + ADMISSION_TIMEOUT.as_secs()
+        + CALL_SLACK.as_secs(),
+);
 
 type Frames = Pin<Box<dyn Stream<Item = Result<SubmitFrame, Status>> + Send>>;
 
@@ -37,6 +46,7 @@ type Frames = Pin<Box<dyn Stream<Item = Result<SubmitFrame, Status>> + Send>>;
 pub enum CommitError {
     #[error("signed submission is not supported by this service revision")]
     Unsupported,
+    /// The daemon did not attempt storage (submission slots busy or root lookup unavailable).
     #[error("daemon refused signed submission before admission")]
     Refused,
     #[error("signed submission is not allowed or sender proof failed")]
@@ -59,6 +69,7 @@ pub(super) struct SubmitService {
     instance: Instance,
     producer: [u8; 16],
     active: Arc<Semaphore>,
+    lookup_timeout: Duration,
     admission_timeout: Duration,
 }
 
@@ -68,6 +79,7 @@ impl SubmitService {
             instance,
             producer,
             active: Arc::new(Semaphore::new(ACTIVE_SUBMITS)),
+            lookup_timeout: LOOKUP_TIMEOUT,
             admission_timeout: ADMISSION_TIMEOUT,
         }
     }
@@ -104,6 +116,7 @@ impl writes_server::Writes for SubmitService {
         let permit = self.active.clone().try_acquire_owned();
         let instance = self.instance.clone();
         let producer = self.producer;
+        let lookup_timeout = self.lookup_timeout;
         let admission_timeout = self.admission_timeout;
         let mut input = request.into_inner();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
@@ -137,12 +150,20 @@ impl writes_server::Writes for SubmitService {
 
             // The shared admission path stores before opening the database.
             // This endpoint is not a creation or bootstrap path.
-            if entry.root().is_none() || !matches!(
-                timeout(ADMISSION_TIMEOUT, existing_database(&instance, &database)).await,
-                Ok(Ok(true))
-            ) {
+            if entry.root().is_none() {
                 yield rejected(SubmitOutcome::SubmitDenied);
                 return;
+            }
+            match timeout(lookup_timeout, existing_database(&instance, &database)).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    yield rejected(SubmitOutcome::SubmitDenied);
+                    return;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    yield rejected(SubmitOutcome::SubmitLookupUnavailable);
+                    return;
+                }
             }
 
             // Before this point a reset drops staging. After a complete upload,
@@ -174,10 +195,16 @@ impl writes_server::Writes for SubmitService {
 
 async fn existing_database(instance: &Instance, database: &ID) -> crate::Result<bool> {
     let engine = instance.require_local_engine()?;
-    Ok(
-        engine.get_verification_status(database).await? == VerificationStatus::Verified
-            && engine.get(database).await?.is_root(),
-    )
+    match engine.get_verification_status(database).await {
+        Ok(VerificationStatus::Verified) => Ok(engine.get(database).await?.is_root()),
+        Ok(_) => Ok(false),
+        Err(Error::Backend(err))
+            if matches!(*err, BackendError::VerificationStatusNotFound { .. }) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn parse(header: &SubmitHeader) -> Result<(ID, ID, PublicKey), SubmitOutcome> {
@@ -390,6 +417,7 @@ pub(super) async fn send(
     Err(match SubmitOutcome::try_from(end.outcome) {
         Ok(SubmitOutcome::SubmitUnsupported) if !proof_released => CommitError::Unsupported,
         Ok(SubmitOutcome::SubmitRefused) if !proof_released => CommitError::Refused,
+        Ok(SubmitOutcome::SubmitLookupUnavailable) if uploaded => CommitError::Refused,
         Ok(SubmitOutcome::SubmitDenied) => CommitError::Denied,
         Ok(SubmitOutcome::InvalidEntry) => CommitError::InvalidEntry,
         Ok(SubmitOutcome::SubmitLimit) => CommitError::Limit,

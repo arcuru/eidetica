@@ -17,6 +17,7 @@ use crate::{
 
 use super::{
     ReadError, Source,
+    server::READ_CALL_TIMEOUT as CALL_TIMEOUT,
     wire::{
         self, Challenge, End, Outcome, Plan, ReadFrame, ReadInput, read_frame, read_input,
         reads_client::ReadsClient,
@@ -25,7 +26,6 @@ use super::{
 
 pub(super) mod framing;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 
 /// Client of a v1 Unix endpoint. No login, credential bundle or

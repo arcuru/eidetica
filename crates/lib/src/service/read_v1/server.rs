@@ -1,17 +1,27 @@
 use std::{
+    future::Future,
+    io::{self, IoSlice},
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
 use futures_util::Stream;
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::UnixStream,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout_at},
+    time::{Instant, Sleep, sleep, sleep_until, timeout_at},
 };
-use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, transport::Server};
+use tonic::{
+    Request, Response, Status, Streaming,
+    body::Body,
+    codegen::http,
+    transport::{Server, server::Connected},
+};
 use tower::util::MapRequestLayer;
 
 use crate::{
@@ -21,13 +31,22 @@ use crate::{
     state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
 };
 
-use super::{ReadError, client::framing::CheckedBody, submit::SubmitService, wire::*};
+use super::{
+    CALL_SLACK, PROOF_TIMEOUT, ReadError,
+    client::framing::CheckedBody,
+    submit::{self, SubmitService},
+    wire::*,
+};
 
 #[cfg(test)]
 mod tests;
 
-const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const CONNECTION_AGE: Duration = Duration::from_secs(300);
+// Query, signature and half-close each have their own input wait.
+pub(super) const READ_CALL_TIMEOUT: Duration = Duration::from_secs(
+    3 * PROOF_TIMEOUT.as_secs() + WORK_TIMEOUT.as_secs() + CALL_SLACK.as_secs(),
+);
 const CAPTURE_ENTRIES: usize = 2048;
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const CAPTURE_DISCOVERED: usize = 8192;
@@ -75,17 +94,26 @@ impl ReadServer {
         mut self,
         mut shutdown: watch::Receiver<()>,
     ) -> Result<(), tonic::transport::Error> {
-        let incoming = async_stream::stream! {
-            loop {
-                yield self.socket.listener.accept().await.map(|(socket, _)| socket);
-            }
-        };
         let slots = self.submissions.as_ref().map(SubmitService::slots);
         self.service.submissions = slots.is_some();
+        let drain = if self.service.submissions {
+            submit::CALL_TIMEOUT
+        } else {
+            READ_CALL_TIMEOUT
+        };
+        let incoming = async_stream::stream! {
+            loop {
+                yield self.socket.listener.accept().await.map(|(socket, _)| Connection {
+                    socket,
+                    hard_stop: Box::pin(sleep(CONNECTION_AGE + drain)),
+                });
+            }
+        };
         Server::builder()
             .max_concurrent_streams(16)
-            .max_connection_age(Duration::from_secs(300))
-            .max_connection_age_grace(PROOF_TIMEOUT)
+            // Tonic 0.14.9 skips GOAWAY if max_connection_age_grace is set.
+            // Let tonic start draining at age and bound the socket separately.
+            .max_connection_age(CONNECTION_AGE)
             .layer(MapRequestLayer::new(|request: http::Request<Body>| {
                 request.map(checked_request_body)
             }))
@@ -104,6 +132,93 @@ impl ReadServer {
 
 fn checked_request_body(body: Body) -> Body {
     Body::new(CheckedBody::request(body))
+}
+
+struct Connection {
+    socket: UnixStream,
+    hard_stop: Pin<Box<Sleep>>,
+}
+
+impl Connection {
+    fn check_deadline(&mut self, cx: &mut TaskContext<'_>) -> io::Result<()> {
+        if self.hard_stop.as_mut().poll(cx).is_ready() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "v1 connection drain expired",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Connected for Connection {
+    type ConnectInfo = <UnixStream as Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.socket.connect_info()
+    }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check_deadline(cx)?;
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check_deadline(cx)?;
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.check_deadline(cx)?;
+        Pin::new(&mut self.socket).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.check_deadline(cx)?;
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn v1_connection_hard_stop_interrupts_pending_io() {
+    use tokio::io::AsyncReadExt;
+
+    let (socket, _open_peer) = UnixStream::pair().unwrap();
+    let lifetime = Duration::from_secs(1);
+    let mut connection = Connection {
+        socket,
+        hard_stop: Box::pin(sleep(lifetime)),
+    };
+    let error = tokio::time::timeout(lifetime * 2, connection.read_u8())
+        .await
+        .expect("connection must wake pending IO at the hard stop")
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;

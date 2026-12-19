@@ -15,7 +15,13 @@ mod wire;
 pub use client::ReadClient;
 pub use server::ReadServer;
 
+use std::time::Duration;
+
 use crate::{ID, state::ReadContext};
+
+const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
+// Allow transport scheduling and response trailers after the last server phase.
+const CALL_SLACK: Duration = Duration::from_secs(5);
 
 /// Source and exact root cut of a read. Producer identity is local to this
 /// socket peer and server incarnation; it is not a portable trust credential.

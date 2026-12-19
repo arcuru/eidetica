@@ -6,6 +6,7 @@ use tokio::{
     io::copy_bidirectional,
     net::{UnixListener, UnixStream},
     sync::{Notify, mpsc, oneshot, watch},
+    time::{advance, pause, resume},
 };
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{
@@ -15,10 +16,13 @@ use tonic::{
 
 use crate::{
     Database, DatabaseKey, NewAccount,
-    backend::{VerificationStatus, database::InMemory},
+    backend::{BackendImpl, VerificationStatus, database::InMemory},
     crdt::Doc,
     instance::WriteSource,
-    service::read_v1::{ReadClient, ReadServer, server::ReadService},
+    service::read_v1::{
+        ReadClient, ReadServer,
+        server::{CONNECTION_AGE, ReadService},
+    },
     store::DocStore,
 };
 
@@ -30,12 +34,15 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 type Rpc = writes_client::WritesClient<Channel>;
 
 async fn fixture() -> (Instance, Database, PrivateKey, Entry) {
-    let (instance, _) = Instance::create_backend(
-        Box::new(InMemory::new()),
-        NewAccount::passwordless("test-admin"),
-    )
-    .await
-    .unwrap();
+    fixture_with_backend(Box::new(InMemory::new())).await
+}
+
+async fn fixture_with_backend(
+    backend: Box<dyn BackendImpl>,
+) -> (Instance, Database, PrivateKey, Entry) {
+    let (instance, _) = Instance::create_backend(backend, NewAccount::passwordless("test-admin"))
+        .await
+        .unwrap();
     let key = PrivateKey::generate();
     let db = Database::create(&instance, DatabaseKey::new(key.clone()), Doc::new())
         .await
@@ -77,6 +84,7 @@ impl reads_server::Reads for Capability {
 struct Fault {
     service: SubmitService,
     attempts: Arc<AtomicUsize>,
+    delay_receipt: Option<Arc<(Notify, Notify)>>,
 }
 
 #[tonic::async_trait]
@@ -89,12 +97,17 @@ impl Writes for Fault {
     ) -> Result<Response<Frames>, Status> {
         self.attempts.fetch_add(1, Relaxed);
         let mut body = self.service.submit(req).await?.into_inner();
+        let delay = self.delay_receipt.clone();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
             while let Some(frame) = body.next().await {
                 let frame = frame?;
                 let verified = matches!(&frame.frame, Some(Output::End(end)) if end.outcome == i32::from(SubmitOutcome::SubmitVerified));
+                if let Some((ready, release)) = delay.as_deref().filter(|_| verified) {
+                    ready.notify_one();
+                    release.notified().await;
+                }
                 yield frame;
-                if verified {
+                if verified && delay.is_none() {
                     // Commit and its matching receipt are real, but the RPC
                     // loses its success status before reaching the SDK.
                     tokio::task::yield_now().await;
@@ -105,7 +118,10 @@ impl Writes for Fault {
     }
 }
 
-struct EarlyTerminal(SubmitOutcome);
+struct EarlyTerminal {
+    outcome: SubmitOutcome,
+    input_hold: mpsc::Sender<Streaming<SubmitInput>>,
+}
 
 #[tonic::async_trait]
 impl Writes for EarlyTerminal {
@@ -119,7 +135,8 @@ impl Writes for EarlyTerminal {
         let Some(Input::Header(header)) = input.message().await?.and_then(|m| m.frame) else {
             return Err(Status::invalid_argument("expected header"));
         };
-        let outcome = self.0;
+        let outcome = self.outcome;
+        let input_hold = self.input_hold.clone();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
             yield frame(Output::Challenge(Challenge {
                 producer: PRODUCER.to_vec(),
@@ -131,11 +148,13 @@ impl Writes for EarlyTerminal {
             assert!(matches!(data.and_then(|m| m.frame), Some(Input::Data(_))));
             // Leave the rest unread. The request exceeds the stream window,
             // so the SDK cannot enqueue Finish before receiving this terminal.
+            // Keep input alive until the verdict so a send error cannot mask
+            // the SDK's classification of the terminal with clean trailers.
+            assert!(input_hold.try_send(input).is_ok());
             yield frame(Output::End(SubmitEnd {
                 outcome: outcome.into(),
                 receipt: (outcome == SubmitOutcome::SubmitVerified).then(|| receipt(PRODUCER, header)),
             }));
-            drop(input);
         })))
     }
 }
@@ -155,12 +174,16 @@ async fn expect_uncertain_early_terminal(outcome: SubmitOutcome) {
     let socket = dir.path().join("submit.sock");
     let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
     let (stop, shutdown) = oneshot::channel::<()>();
+    let (input_hold, held_input) = mpsc::channel(1);
     let task = tokio::spawn(
         Server::builder()
             .http2_adaptive_window(Some(false))
             .initial_stream_window_size(16 * 1024)
             .add_service(ReadService::new(instance, PRODUCER, true).rpc())
-            .add_service(writes_server::WritesServer::new(EarlyTerminal(outcome)))
+            .add_service(writes_server::WritesServer::new(EarlyTerminal {
+                outcome,
+                input_hold,
+            }))
             .serve_with_incoming_shutdown(listener, async {
                 let _ = shutdown.await;
             }),
@@ -171,6 +194,7 @@ async fn expect_uncertain_early_terminal(outcome: SubmitOutcome) {
     })
     .await
     .unwrap();
+    drop(held_input);
     drop(stop);
     timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
     assert!(
@@ -187,6 +211,11 @@ async fn test_v1_submit_premature_verified_is_uncertain() {
 #[tokio::test]
 async fn test_v1_submit_premature_not_verified_is_uncertain() {
     expect_uncertain_early_terminal(SubmitOutcome::NotVerified).await;
+}
+
+#[tokio::test]
+async fn test_v1_submit_premature_lookup_unavailable_is_uncertain() {
+    expect_uncertain_early_terminal(SubmitOutcome::SubmitLookupUnavailable).await;
 }
 
 #[tokio::test]
@@ -290,6 +319,7 @@ async fn test_v1_submit_requires_both_current_capabilities_before_writes() {
                 .add_service(writes_server::WritesServer::new(Fault {
                     service: SubmitService::new(instance.clone(), PRODUCER),
                     attempts: attempts.clone(),
+                    delay_receipt: None,
                 }))
                 .serve_with_incoming_shutdown(listener, async {
                     let _ = shutdown.await;
@@ -325,6 +355,7 @@ async fn test_v1_submit_lost_ack_is_uncertain_and_not_replayed() {
             .add_service(writes_server::WritesServer::new(Fault {
                 service: SubmitService::new(instance.clone(), PRODUCER),
                 attempts: attempts.clone(),
+                delay_receipt: None,
             }))
             .serve_with_incoming_shutdown(listener, async {
                 let _ = shutdown.await;
@@ -347,6 +378,167 @@ async fn test_v1_submit_lost_ack_is_uncertain_and_not_replayed() {
         VerificationStatus::Verified
     );
     assert_eq!(db.get_entry(&id).await.unwrap(), entry);
+    drop(client);
+    drop(stop);
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_v1_submit_lookup_timeout_and_error_refuse_before_storage() {
+    use crate::backend::database::Sqlite;
+
+    let backend = Sqlite::in_memory().await.unwrap();
+    let pool = backend.pool().clone();
+    let (instance, db, key, entry) = fixture_with_backend(Box::new(backend)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("submit.sock");
+    let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+    let mut service = SubmitService::new(instance.clone(), PRODUCER);
+    service.lookup_timeout = Duration::from_millis(50);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
+            .add_service(writes_server::WritesServer::new(Fault {
+                service,
+                attempts: attempts.clone(),
+                delay_receipt: None,
+            }))
+            .serve_with_incoming_shutdown(listener, async {
+                let _ = shutdown.await;
+            }),
+    );
+    let client = ReadClient::connect(&socket).await.unwrap();
+
+    // SQLite in-memory has a one-connection pool. Holding the connection
+    // makes the real status query exceed the endpoint's lookup budget.
+    let conn = pool.acquire().await.unwrap();
+    let submit = || {
+        timeout(
+            TEST_TIMEOUT,
+            client.submit_signed_entry(&key, db.root_id(), &entry),
+        )
+    };
+    let result = submit().await.unwrap();
+    assert!(matches!(result, Err(CommitError::Refused)), "{result:?}");
+    assert_eq!(attempts.load(Relaxed), 1);
+    drop(conn);
+    assert!(
+        db.get_entry(entry.id_ref())
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+
+    // Closing the pool instead makes the status query fail immediately.
+    pool.close().await;
+    let result = submit().await.unwrap();
+    assert!(matches!(result, Err(CommitError::Refused)), "{result:?}");
+    assert_eq!(attempts.load(Relaxed), 2);
+
+    drop(client);
+    drop(stop);
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+}
+
+async fn elapse(duration: Duration) {
+    // Pause only for the jump; don't auto-advance through socket I/O waits.
+    pause();
+    advance(duration).await;
+    resume();
+}
+
+#[tokio::test]
+async fn test_v1_submit_sdk_waits_past_old_deadline_for_reply() {
+    let (instance, db, key, entry) = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("submit.sock");
+    let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+    let delay = Arc::new((Notify::new(), Notify::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
+            .add_service(writes_server::WritesServer::new(Fault {
+                service: SubmitService::new(instance, PRODUCER),
+                attempts: attempts.clone(),
+                delay_receipt: Some(delay.clone()),
+            }))
+            .serve_with_incoming_shutdown(listener, async {
+                let _ = shutdown.await;
+            }),
+    );
+    let client = ReadClient::connect(&socket).await.unwrap();
+    let id = entry.id();
+    let submit =
+        tokio::spawn(async move { client.submit_signed_entry(&key, db.root_id(), &entry).await });
+    timeout(TEST_TIMEOUT, delay.0.notified()).await.unwrap();
+    elapse(Duration::from_secs(66)).await;
+    delay.1.notify_one();
+    assert_eq!(
+        timeout(TEST_TIMEOUT, submit)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        id
+    );
+    assert_eq!(attempts.load(Relaxed), 1);
+    drop(stop);
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_v1_submit_connection_age_drains_inflight_admission() {
+    let (instance, db, key, entry) = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("submit.sock");
+    let server = ReadServer::bind(instance.clone(), &socket)
+        .await
+        .unwrap()
+        .with_signed_submission();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (hook_ready, hook_release) = (ready.clone(), release.clone());
+    instance.register_global_write_callback(move |_, _| {
+        let (ready, release) = (hook_ready.clone(), hook_release.clone());
+        async move {
+            ready.notify_one();
+            release.notified().await;
+            Ok(())
+        }
+    });
+    let client = ReadClient::connect(&socket).await.unwrap();
+    elapse(CONNECTION_AGE - TEST_TIMEOUT).await;
+    let id = entry.id();
+    let drain = async {
+        timeout(TEST_TIMEOUT, ready.notified()).await.unwrap();
+        // Let the connection timer observe its age, then pass the previous
+        // three-second forced close while the real write hook is held.
+        elapse(TEST_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        elapse(TEST_TIMEOUT).await;
+        // The old stream may finish, but this pinned connection must not
+        // start another Submit once it has received GOAWAY.
+        let result = timeout(
+            TEST_TIMEOUT,
+            client.submit_signed_entry(&key, db.root_id(), &entry),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(CommitError::Incomplete)), "{result:?}");
+        release.notify_one();
+    };
+    let (result, ()) = tokio::join!(
+        client.submit_signed_entry(&key, db.root_id(), &entry),
+        drain
+    );
+    assert_eq!(result.unwrap(), id);
     drop(client);
     drop(stop);
     timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();

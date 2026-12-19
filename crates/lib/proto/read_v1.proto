@@ -69,6 +69,7 @@ enum SubmitOutcome {
   INVALID_ENTRY = 5;
   SUBMIT_LIMIT = 6;
   NOT_VERIFIED = 7; // Admission ran; the exact Entry was not Verified at the check.
+  SUBMIT_LOOKUP_UNAVAILABLE = 8; // Root lookup failed or timed out before storage.
 }
 
 message ReadInput {
