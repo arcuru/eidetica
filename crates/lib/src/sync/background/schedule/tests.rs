@@ -312,6 +312,22 @@ fn partial_network_failure_does_not_advance_unfinished_pairs() {
 }
 
 #[test]
+fn replacement_enrollment_does_not_inherit_in_flight_completion() {
+    let now = Instant::now();
+    let mut schedule = started(now);
+    let (p, d) = (peer(), tree("replaced"));
+    let periods = Periods::from([(d.clone(), 300)]);
+    schedule.update_peer(&p, periods.clone(), now);
+    schedule.admit(&p, periods.clone(), now).unwrap();
+    schedule.update_peer(&p, Periods::new(), now);
+    schedule.update_peer(&p, periods, now);
+    schedule.finish(&p, now, success(&[&d]));
+    let replacement = &schedule.peers[&p].pairs[&d];
+    assert_eq!(replacement.last_success_ms, None);
+    assert_eq!(schedule.wake_at(now, false), Some(now + SPACING));
+}
+
+#[test]
 fn local_refresh_failure_preserves_due_work_but_tree_refusal_advances_only_its_poll() {
     let now = Instant::now();
     let mut schedule = started(now);
@@ -351,11 +367,12 @@ fn local_refresh_failure_preserves_due_work_but_tree_refusal_advances_only_its_p
     let keep = tree("still shared");
     let retry = completed + SPACING;
     schedule.update_peer(&p, [(d.clone(), 5), (keep.clone(), 300)].into(), retry);
-    assert_eq!(schedule.round_trees(&p, retry), vec![keep.clone()]);
-    schedule.start(&p, retry);
+    let round = schedule.start(&p, retry);
+    assert_eq!(round.pulls, vec![keep.clone()]);
+    assert_eq!(round.cooling, HashSet::from([d.clone()]));
     schedule.finish(&p, retry, success(&[&keep]));
     assert_eq!(schedule.due_peer(due), Some(&p));
-    assert!(schedule.round_trees(&p, due).contains(&d));
+    assert_eq!(schedule.peers[&p].pairs[&d].due, due);
     schedule.update_peer(&p, [(keep, 300)].into(), due);
     assert!(schedule.due_peer(due).is_none());
 }

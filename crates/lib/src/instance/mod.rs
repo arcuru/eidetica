@@ -15,6 +15,9 @@ use std::{
     },
 };
 
+use handle_trait::Handle;
+use tokio::sync::watch as tokio_watch;
+
 use crate::{
     Clock, Database, Entry, Result, SystemClock,
     account::AccountSession,
@@ -26,7 +29,6 @@ use crate::{
 };
 #[cfg(all(unix, feature = "service"))]
 use crate::{auth::SigKey, service::client::RemoteConnection};
-use handle_trait::Handle;
 
 pub mod backend;
 mod credential_store;
@@ -156,6 +158,8 @@ pub(crate) struct InstanceInternal {
     /// Synchronization module for this database instance
     /// TODO: Overengineered, Sync can be created by default but disabled
     sync: std::sync::OnceLock<Arc<Sync>>,
+    /// Closes when the last owning Instance handle is dropped.
+    sync_shutdown: tokio_watch::Receiver<()>,
     /// Single-use request state outlives handlers and listener restarts.
     spent_request_nonces: SpentRequestNonces,
     /// Public instance metadata (device identity, system database IDs)
@@ -334,6 +338,8 @@ impl Drop for InstanceInternal {
 /// ```
 #[derive(Clone, Debug, Handle)]
 pub struct Instance {
+    // Internal sync work can retain the data without retaining the owner.
+    owner: Option<Arc<tokio_watch::Sender<()>>>,
     inner: Arc<InstanceInternal>,
 }
 
@@ -346,10 +352,23 @@ pub struct Instance {
 /// Use `upgrade()` to convert to a strong `Instance` reference.
 #[derive(Clone, Debug, Handle)]
 pub struct WeakInstance {
+    owner: Option<Weak<tokio_watch::Sender<()>>>,
     inner: Weak<InstanceInternal>,
 }
 
 impl Instance {
+    fn from_inner(build: impl FnOnce(tokio_watch::Receiver<()>) -> InstanceInternal) -> Self {
+        let (owner, shutdown) = tokio_watch::channel(());
+        Self {
+            owner: Some(Arc::new(owner)),
+            inner: Arc::new(build(shutdown)),
+        }
+    }
+
+    pub(crate) fn sync_shutdown(&self) -> tokio_watch::Receiver<()> {
+        self.inner.sync_shutdown.clone()
+    }
+
     /// Open a connection to an eidetica instance described by a connection URL.
     ///
     /// Strict load: returns [`InstanceError::NotInitialized`] when the URL
@@ -729,11 +748,12 @@ impl Instance {
             .ok_or(InstanceError::DeviceKeyNotFound)?;
 
         // No local secrets — keys are held server-side after login.
-        let inner = Arc::new(InstanceInternal {
+        let instance = Self::from_inner(|sync_shutdown| InstanceInternal {
             writer_cache: Arc::default(),
             backend,
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_shutdown,
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: None,
@@ -743,7 +763,6 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
         });
-        let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
         // server-pushed `Notification::DatabaseWrite` frames into this
         // Instance's callback registry. Must run *after* the Instance is
@@ -925,11 +944,12 @@ impl Instance {
         if secrets.signing_key.public_key() != metadata.id {
             return Err(InstanceError::DeviceKeyMismatch.into());
         }
-        let inner = Arc::new(InstanceInternal {
+        Ok(Self::from_inner(|sync_shutdown| InstanceInternal {
             writer_cache: Arc::default(),
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_shutdown,
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
@@ -938,8 +958,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
-        });
-        Ok(Self { inner })
+        }))
     }
 
     /// Internal create implementation. Returns the new `Instance` along with
@@ -975,27 +994,26 @@ impl Instance {
         // 3. The system databases don't exist yet, so their IDs can't be referenced
         // 4. The temporary instance is only used during initial setup and discarded
         // 5. The real instance is constructed afterward with the correct database IDs
-        let temp_instance = Self {
-            inner: Arc::new(InstanceInternal {
-                writer_cache: Arc::default(),
-                backend: Arc::new(LocalBackend::new(Arc::clone(&backend))),
-                clock: Arc::clone(&clock),
-                sync: std::sync::OnceLock::new(),
-                spent_request_nonces: SpentRequestNonces::default(),
-                metadata: InstanceMetadata {
-                    id: device_id.clone(),
-                    users_db: ID::default(), // Placeholder - system DBs don't exist yet
-                    databases_db: ID::default(), // Placeholder - system DBs don't exist yet
-                    sync_db: None,
-                },
-                secrets: Some(secrets.clone()),
-                snapshot_path: Mutex::new(None),
-                write_callbacks: Mutex::new(HashMap::new()),
-                global_write_callbacks: Mutex::new(Vec::new()),
-                next_callback_id: AtomicU64::new(0),
-                tree_locks: Mutex::new(HashMap::new()),
-            }),
-        };
+        let temp_instance = Self::from_inner(|sync_shutdown| InstanceInternal {
+            writer_cache: Arc::default(),
+            backend: Arc::new(LocalBackend::new(Arc::clone(&backend))),
+            clock: Arc::clone(&clock),
+            sync: std::sync::OnceLock::new(),
+            sync_shutdown,
+            spent_request_nonces: SpentRequestNonces::default(),
+            metadata: InstanceMetadata {
+                id: device_id.clone(),
+                users_db: ID::default(), // Placeholder - system DBs don't exist yet
+                databases_db: ID::default(), // Placeholder - system DBs don't exist yet
+                sync_db: None,
+            },
+            secrets: Some(secrets.clone()),
+            snapshot_path: Mutex::new(None),
+            write_callbacks: Mutex::new(HashMap::new()),
+            global_write_callbacks: Mutex::new(Vec::new()),
+            next_callback_id: AtomicU64::new(0),
+            tree_locks: Mutex::new(HashMap::new()),
+        });
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
         let databases_db = create_databases_tracking(&temp_instance, &secrets.signing_key).await?;
 
@@ -1014,11 +1032,12 @@ impl Instance {
         backend.set_instance_metadata(&metadata).await?;
 
         // 4. Build real instance
-        let inner = Arc::new(InstanceInternal {
+        let instance = Self::from_inner(|sync_shutdown| InstanceInternal {
             writer_cache: Arc::default(),
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_shutdown,
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
@@ -1028,8 +1047,6 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
         });
-
-        let instance = Self { inner };
 
         // 5. Bootstrap the initial user. The first user created on an
         // instance is automatically promoted to Admin on the system
@@ -1833,6 +1850,7 @@ impl Instance {
     /// A `WeakInstance` that can be upgraded back to a strong reference.
     pub fn downgrade(&self) -> WeakInstance {
         WeakInstance {
+            owner: self.owner.as_ref().map(Arc::downgrade),
             inner: Arc::downgrade(&self.inner),
         }
     }
@@ -1872,7 +1890,24 @@ impl WeakInstance {
     /// # }
     /// ```
     pub fn upgrade(&self) -> Option<Instance> {
-        self.inner.upgrade().map(|inner| Instance { inner })
+        let owner = match &self.owner {
+            Some(owner) => Some(owner.upgrade()?),
+            None => return self.upgrade_internal(),
+        };
+        Some(Instance {
+            owner,
+            inner: self.inner.upgrade()?,
+        })
+    }
+
+    /// Access the instance without keeping sync alive. Clones and weak
+    /// handles derived from the result also do not acquire ownership.
+    pub(crate) fn upgrade_internal(&self) -> Option<Instance> {
+        let inner = self.inner.upgrade()?;
+        // Refuse new work once the owner is gone, even if a previous task
+        // is still unwinding with access to the same instance data.
+        inner.sync_shutdown.has_changed().ok()?;
+        Some(Instance { owner: None, inner })
     }
 }
 

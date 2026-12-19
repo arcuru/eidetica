@@ -407,7 +407,7 @@ impl SyncHandlerImpl {
     /// Upgrade the weak instance reference to a strong reference.
     pub(super) fn instance(&self) -> Result<Instance> {
         self.instance
-            .upgrade()
+            .upgrade_internal()
             .ok_or_else(|| SyncError::InstanceDropped.into())
     }
 

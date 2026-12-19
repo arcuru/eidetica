@@ -88,7 +88,7 @@ pub(super) async fn run_handshake(ctx: HandshakeCtx, address: Address) -> Result
 
     // Get our device info from instance
     let instance = instance
-        .upgrade()
+        .upgrade_internal()
         .ok_or_else(|| crate::Error::from(SyncError::InstanceDropped))?;
     let public_key = instance.id();
 

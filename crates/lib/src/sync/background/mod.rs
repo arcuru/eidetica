@@ -3,12 +3,17 @@
 //! This module provides the BackgroundSync struct that handles all sync operations
 //! from a background task, with retry and bounded automatic reconciliation.
 
-use std::{collections::HashMap, future::pending, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    future::pending,
+    sync::Arc,
+    time::Duration,
+};
 
 use rand::{SeedableRng, rngs::StdRng};
 
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{Instant, MissedTickBehavior, interval, sleep_until},
 };
@@ -210,9 +215,8 @@ struct TreeReport {
     poll_completed: bool,
 }
 
-/// How many peers may be synced at once, and so how many outbound connections a
-/// periodic sync can hold open. Bounds a large peer set; well above the point
-/// where the work stops being dominated by any single unreachable peer.
+/// Maximum concurrent periodic peer rounds, not address attempts: each round
+/// can race multiple addresses before selecting one route.
 const MAX_CONCURRENT_PEER_SYNCS: usize = 16;
 
 impl BackgroundSync {
@@ -242,7 +246,7 @@ impl BackgroundSync {
 
         // Spawn background sync as a regular tokio task
         // (Transaction is now Send since it uses Arc<Mutex>)
-        tokio::spawn(background.run());
+        tokio::spawn(background.run(instance.sync_shutdown()));
         tx
     }
 }
@@ -251,7 +255,7 @@ impl RoundContext {
     /// Upgrade the weak instance reference to a strong reference.
     pub(super) fn instance(&self) -> Result<Instance> {
         self.instance
-            .upgrade()
+            .upgrade_internal()
             .ok_or_else(|| SyncError::InstanceDropped.into())
     }
 
@@ -295,98 +299,130 @@ impl RoundContext {
 
 impl BackgroundSync {
     /// Main event loop that handles all sync operations.
-    async fn run(mut self) {
+    async fn run(mut self, mut shutdown: watch::Receiver<()>) {
         async move {
             info!("Starting background sync engine");
-            let mut schedule = Schedule::new(Instant::now(), StdRng::from_entropy());
-            self.round.refresh_schedule(&mut schedule).await;
             let mut rounds = JoinSet::new();
-            let mut running = HashMap::new();
-
-            let mut queue_check = interval(Duration::from_secs(5)); // Batches local writes
-            let mut retry_check = interval(Duration::from_secs(30));
-            let mut settings_check = interval(SETTINGS_CHECK);
-            settings_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-            // Skip the initial ticks; policy was already read at startup.
-            queue_check.tick().await;
-            retry_check.tick().await;
-            settings_check.tick().await;
-
-            loop {
-                let wake = if self.round.transport_manager.is_empty() {
-                    None
-                } else {
-                    schedule.wake_at(Instant::now(), rounds.len() == MAX_CONCURRENT_PEER_SYNCS)
-                };
-                tokio::select! {
-                    cmd = self.command_rx.recv() => {
-                        let Some(cmd) = cmd else { break };
-                        if let Err(e) = self.handle_command(cmd).await {
-                            tracing::error!("Background sync command error: {e}");
-                        }
-                    }
-                    _ = queue_check.tick() => {
-                        self.process_queue().await;
-                    }
-                    _ = retry_check.tick() => {
-                        self.process_retry_queue().await;
-                    }
-                    _ = settings_check.tick() => {
-                        self.round.refresh_schedule(&mut schedule).await;
-                    }
-                    _ = async {
-                        match wake {
-                            Some(at) => sleep_until(at).await,
-                            None => pending().await,
-                        }
-                    } => {
-                        let Some(peer) = schedule.due_peer(Instant::now()).cloned() else { continue };
-                        let (addresses, periods) = match self.round.periodic_plan(&peer).await {
-                            Ok(plan) => plan,
-                            Err(error) => {
-                                warn!(%peer, %error, "Could not revalidate automatic sync scope");
-                                schedule.defer_refresh(&peer, Instant::now());
-                                continue;
-                            }
-                        };
-                        let now = Instant::now();
-                        if let Some(trees) = schedule.admit(&peer, periods, now) {
-                            let ctx = self.round.clone();
-                            let target = peer.clone();
-                            let task = rounds.spawn(async move {
-                                let mut report = RoundReport::default();
-                                if let Err(error) = ctx.reconcile(&target, Some((addresses, trees)), &mut report).await {
-                                    warn!(peer = %target, %error, "Automatic sync round failed");
-                                }
-                                (Instant::now(), report)
-                            }.in_current_span());
-                            running.insert(task.id(), peer);
-                        }
-                    }
-                    Some(result) = rounds.join_next_with_id(), if !rounds.is_empty() => {
-                        let (id, finished, report) = match result {
-                            Ok((id, (finished, report))) => (id, finished, report),
-                            Err(error) => {
-                                tracing::error!(%error, "Automatic sync round task failed");
-                                (error.id(), Instant::now(), RoundReport::default())
-                            }
-                        };
-                        let peer = running.remove(&id).expect("admitted peer round");
-                        schedule.finish(&peer, finished, report);
-                    }
-                }
+            let mut requests = JoinSet::new();
+            let owner = shutdown.clone();
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {}
+                () = self.drive(&owner, &mut rounds, &mut requests) => {}
             }
-            // No rounds may outlive engine shutdown (including their address races).
+
+            // The drive future (including any inline command) is gone. Drop
+            // queued commands and cancel all children before waiting on any.
+            drop(self.command_rx);
+            rounds.abort_all();
+            requests.abort_all();
             rounds.shutdown().await;
+            requests.shutdown().await;
+            if let Err(error) = self.round.transport_manager.stop_all_servers().await {
+                warn!(%error, "Failed to stop sync listeners on shutdown");
+            }
             info!("Background sync engine shutting down");
         }
         .instrument(info_span!("background_sync"))
         .await
     }
 
-    /// Handle a single command from the frontend
-    async fn handle_command(&mut self, command: SyncCommand) -> Result<()> {
+    async fn drive(
+        &mut self,
+        owner: &watch::Receiver<()>,
+        rounds: &mut JoinSet<(Instant, RoundReport)>,
+        requests: &mut JoinSet<()>,
+    ) {
+        let mut schedule = Schedule::new(Instant::now(), StdRng::from_entropy());
+        self.round.refresh_schedule(&mut schedule).await;
+        let mut running = HashMap::new();
+
+        let mut queue_check = interval(Duration::from_secs(5)); // Batches local writes
+        let mut retry_check = interval(Duration::from_secs(30));
+        let mut settings_check = interval(SETTINGS_CHECK);
+        settings_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        // Skip the initial ticks; policy was already read at startup.
+        queue_check.tick().await;
+        retry_check.tick().await;
+        settings_check.tick().await;
+
+        while owner.has_changed().is_ok() {
+            let wake = if self.round.transport_manager.is_empty() {
+                None
+            } else {
+                schedule.wake_at(Instant::now(), rounds.len() == MAX_CONCURRENT_PEER_SYNCS)
+            };
+            tokio::select! {
+                cmd = self.command_rx.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    if owner.has_changed().is_err() || !self.handle_command(cmd, requests).await {
+                        break;
+                    }
+                }
+                _ = queue_check.tick() => {
+                    self.process_queue().await;
+                }
+                _ = retry_check.tick() => {
+                    self.process_retry_queue().await;
+                }
+                _ = settings_check.tick() => {
+                    self.round.refresh_schedule(&mut schedule).await;
+                }
+                _ = async {
+                    match wake {
+                        Some(at) => sleep_until(at).await,
+                        None => pending().await,
+                    }
+                } => {
+                    let Some(peer) = schedule.due_peer(Instant::now()).cloned() else { continue };
+                    let (addresses, periods) = match self.round.periodic_plan(&peer).await {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            warn!(%peer, %error, "Could not revalidate automatic sync scope");
+                            schedule.defer_refresh(&peer, Instant::now());
+                            continue;
+                        }
+                    };
+                    if owner.has_changed().is_err() {
+                        break;
+                    }
+                    let now = Instant::now();
+                    if let Some(trees) = schedule.admit(&peer, periods, now) {
+                        let ctx = self.round.clone();
+                        let target = peer.clone();
+                        let task = rounds.spawn(async move {
+                            let mut report = RoundReport::default();
+                            if let Err(error) = ctx.reconcile(&target, Some((addresses, trees)), &mut report).await {
+                                warn!(peer = %target, %error, "Automatic sync round failed");
+                            }
+                            (Instant::now(), report)
+                        }.in_current_span());
+                        running.insert(task.id(), peer);
+                    }
+                }
+                Some(result) = rounds.join_next_with_id(), if !rounds.is_empty() => {
+                    let (id, finished, report) = match result {
+                        Ok((id, (finished, report))) => (id, finished, report),
+                        Err(error) => {
+                            tracing::error!(%error, "Automatic sync round task failed");
+                            (error.id(), Instant::now(), RoundReport::default())
+                        }
+                    };
+                    let peer = running.remove(&id).expect("admitted peer round");
+                    schedule.finish(&peer, finished, report);
+                }
+                Some(result) = requests.join_next(), if !requests.is_empty() => {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "Sync request task failed");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handle a single command from the frontend. Return false on shutdown.
+    async fn handle_command(&mut self, command: SyncCommand, requests: &mut JoinSet<()>) -> bool {
         match command {
             SyncCommand::SendEntries { peer, entries } => {
                 if let Err(e) = self.send_to_peer(&peer, entries.clone()).await {
@@ -461,7 +497,7 @@ impl BackgroundSync {
                         #[cfg(any(test, feature = "testing"))]
                         crate::sync::dial_testing::record(&attempt);
                         let addr_info = address.clone();
-                        tokio::spawn(
+                        requests.spawn(
                             async move {
                                 tokio::select! {
                                     // Check the race first: a dial whose race is
@@ -513,13 +549,14 @@ impl BackgroundSync {
                 match self.round.transport_manager.handle_for_address(&address) {
                     Some(transport) => {
                         let instance = self.round.instance.clone();
-                        tokio::spawn(
+                        requests.spawn(
                             async move {
                                 debug!(address = ?address, "Sending sync request");
                                 let result = async {
                                     if let SyncRequest::SendEntries(entries) = request.as_ref() {
-                                        let instance =
-                                            instance.upgrade().ok_or(SyncError::InstanceDropped)?;
+                                        let instance = instance
+                                            .upgrade_internal()
+                                            .ok_or(SyncError::InstanceDropped)?;
                                         super::utils::require_verified_entries(
                                             instance.require_local_engine()?.as_ref(),
                                             entries,
@@ -558,12 +595,9 @@ impl BackgroundSync {
                 let _ = response.send(result);
             }
 
-            SyncCommand::Shutdown => {
-                // Shutdown command received - exit cleanly
-                return Err(SyncError::Network("Shutdown requested".to_string()).into());
-            }
+            SyncCommand::Shutdown => return false,
         }
-        Ok(())
+        true
     }
 }
 
@@ -817,16 +851,19 @@ impl RoundContext {
     async fn reconcile(
         &self,
         peer_id: &PeerId,
-        plan: Option<(Vec<Address>, Vec<ID>)>,
+        plan: Option<(Vec<Address>, schedule::RoundTrees)>,
         report: &mut RoundReport,
     ) -> Result<()> {
         let mut operation = SyncOperation::new("sync_peer");
         let span = operation.span();
         let result = async {
             info!(peer = %peer_id, "Starting peer synchronization");
-            let (addresses, sync_trees) = match plan {
-                Some(plan) => plan,
-                None => self.registered_plan(peer_id).await?,
+            let (addresses, sync_trees, mut cooling) = match plan {
+                Some((addresses, trees)) => (addresses, trees.pulls, Some(trees.cooling)),
+                None => {
+                    let (addresses, trees) = self.registered_plan(peer_id).await?;
+                    (addresses, trees, None)
+                }
             };
             if sync_trees.is_empty() {
                 debug!(peer = %peer_id, "No trees configured for sync with peer");
@@ -849,7 +886,9 @@ impl RoundContext {
             let mut synced_any = false;
             for (index, tree) in sync_trees.into_iter().enumerate() {
                 let attempted_ms = self.instance().ok().map(|i| i.clock().now_millis());
-                let result = self.sync_tree_with_peer(peer_id, &tree, &address).await;
+                let result = self
+                    .sync_tree_with_peer(peer_id, &tree, &address, cooling.as_ref())
+                    .await;
                 operation.tree_result(&result);
                 let network_failure = result.as_ref().is_err_and(|error| error.is_network_error());
                 let success_ms = if result.is_ok() {
@@ -872,6 +911,9 @@ impl RoundContext {
                         debug!(peer = %peer_id, skipped = tree_count - index - 1,
                             "Peer stopped answering; ending the tree walk");
                         break;
+                    }
+                    if let Some(blocked) = &mut cooling {
+                        blocked.insert(tree);
                     }
                 }
                 // A completed exchange or a tree-specific rejection is not a
@@ -901,12 +943,14 @@ impl RoundContext {
         peer_id: &PeerId,
         tree_id: &ID,
         address: &Address,
+        cooling: Option<&HashSet<ID>>,
     ) -> Result<()> {
-        super::dependencies::acquire(
+        super::dependencies::acquire_with_policy(
             &self.instance()?,
             &self.get_sync_tree().await?,
             tree_id,
             None,
+            cooling,
             |tree, path, bounds| async move {
                 self.sync_one_tree_with_peer(peer_id, &tree, address, &path, bounds.as_ref())
                     .await

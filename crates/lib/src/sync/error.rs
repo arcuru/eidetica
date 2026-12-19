@@ -272,23 +272,33 @@ impl SyncError {
 
     /// Check if this is a network/connection error.
     ///
-    /// Includes timeouts: a deadline that expires is one way a network call
-    /// fails, and callers classifying by this predicate should not have to
-    /// learn about a new variant to keep treating it as one.
+    /// Includes timeouts and transport errors retained by a partial sync.
     pub fn is_network_error(&self) -> bool {
-        matches!(
-            self,
-            SyncError::Network(_) | SyncError::ConnectionFailed { .. } | SyncError::Timeout { .. }
-        )
+        match self {
+            SyncError::Network(_)
+            | SyncError::ConnectionFailed { .. }
+            | SyncError::Timeout { .. } => true,
+            SyncError::PartialSync { failures, .. } => {
+                failures.iter().any(|(_, error)| error.is_network_error())
+            }
+            _ => false,
+        }
     }
 
     /// Check if this is a timeout, and if so in which phase.
     ///
     /// `Some(TimeoutPhase::Request)` means the peer was reachable and stopped
     /// answering; `Some(TimeoutPhase::Connect)` means it never answered at all.
+    /// For a partial sync, returns the first timeout phase among its failures.
     pub fn timeout_phase(&self) -> Option<TimeoutPhase> {
         match self {
             SyncError::Timeout { phase, .. } => Some(*phase),
+            SyncError::PartialSync { failures, .. } => {
+                failures.iter().find_map(|(_, error)| match error {
+                    crate::Error::Sync(error) => error.timeout_phase(),
+                    _ => None,
+                })
+            }
             _ => None,
         }
     }
@@ -359,6 +369,24 @@ mod tests {
     fn a_timeout_is_still_a_network_error() {
         assert!(timeout(TimeoutPhase::Connect).is_network_error());
         assert!(timeout(TimeoutPhase::Request).is_network_error());
+    }
+
+    #[test]
+    fn partial_sync_classifies_nested_transport_errors_but_not_refusals() {
+        let partial = |failures: Vec<SyncError>| SyncError::PartialSync {
+            reports: Vec::new(),
+            failures: failures
+                .into_iter()
+                .map(|failure| (ID::from_bytes("dependency"), failure.into()))
+                .collect(),
+        };
+        let refused = partial(vec![SyncError::PermissionDenied("not authorized".into())]);
+        assert!(!refused.is_network_error());
+        assert!(!refused.is_timeout());
+
+        let interrupted = partial(vec![refused, partial(vec![timeout(TimeoutPhase::Request)])]);
+        assert!(interrupted.is_network_error());
+        assert_eq!(interrupted.timeout_phase(), Some(TimeoutPhase::Request));
     }
 
     /// The reachability distinction the two transports draw survives into the

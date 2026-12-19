@@ -548,8 +548,15 @@ impl Sync {
             return Ok(());
         }
 
-        // Look up combined settings for this database
-        let tx = self.sync_tree.new_transaction().await?;
+        // Handshake and dependency writes can call this hook from a round.
+        // Don't re-acquire ownership through the frontend's stored database.
+        let instance = self.instance_internal()?;
+        let sync_tree = Database::from_parts(
+            self.sync_tree_root_id().clone(),
+            instance.downgrade(),
+            instance.backend().clone(),
+        );
+        let tx = sync_tree.new_transaction().await?;
         let user_mgr = AccountSyncManager::new(&tx);
         let peer_mgr = PeerManager::new(&tx);
 
@@ -589,8 +596,7 @@ impl Sync {
         // regress a checkpoint by processing an older event after a newer one.
         let tree_id = database.root_id();
         let mut cursors = self.write_cursors.lock().await;
-        let latest = self
-            .instance()?
+        let latest = instance
             .require_local_engine()?
             .verified_snapshot(tree_id)
             .await?;

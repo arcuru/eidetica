@@ -5,7 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tracing::{debug, info};
+use serde::de::DeserializeOwned;
+use tracing::{debug, info, warn};
 
 use super::{
     error::SyncError,
@@ -16,7 +17,7 @@ use crate::{
     Error, Result, Transaction,
     account::SyncSettings,
     auth::crypto::PublicKey,
-    crdt::doc::{Value, path},
+    crdt::doc::{Doc, Value, path},
     entry::ID,
     instance::settings_merge::merge_sync_settings,
     store::DocStore,
@@ -30,7 +31,11 @@ pub(super) const DEPENDENCIES_SUBTREE: &str = "dependencies"; // Maps parent tre
 const CONFIGURED_HTTP: &str = "configured_http";
 
 /// Reverse dependency edges from one transaction, reusable for a set of trees.
-pub(super) struct DependencyParents(HashMap<ID, Vec<ID>>);
+#[derive(Default)]
+pub(super) struct DependencyParents {
+    parents: HashMap<ID, Vec<ID>>,
+    malformed: HashSet<ID>,
+}
 
 impl DependencyParents {
     pub(super) async fn inherited_settings<F>(
@@ -48,13 +53,28 @@ impl DependencyParents {
             if !seen.insert(candidate) {
                 continue;
             }
+            if self.malformed.contains(candidate) {
+                return Err(SyncError::SerializationError(format!(
+                    "Malformed dependency registration for {candidate}"
+                ))
+                .into());
+            }
             if candidate != database_id
                 && let Some(settings) = direct_settings(candidate.clone()).await?
             {
                 inherited.push(settings);
             }
-            if let Some(parents) = self.0.get(candidate) {
+            if let Some(parents) = self.parents.get(candidate) {
                 current.extend(parents);
+            }
+        }
+        // Preserve the merged flags and properties, but only enabled policies
+        // can contribute a cadence to an enabled dependency.
+        if inherited.iter().any(|settings| settings.sync_enabled) {
+            for settings in &mut inherited {
+                if !settings.sync_enabled {
+                    settings.interval_seconds = None;
+                }
             }
         }
         Ok((!inherited.is_empty()).then(|| merge_sync_settings(inherited)))
@@ -267,115 +287,44 @@ impl<'a> PeerManager<'a> {
     /// # Returns
     /// The peer information if found, None otherwise.
     pub(super) async fn get_peer_info(&self, pubkey: &PublicKey) -> Result<Option<PeerInfo>> {
-        self.get_peer_info_str(&pubkey.to_string()).await
+        let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+        registration_row(peers.get_all().await?.get_literal(pubkey.to_string()))?
+            .map(Self::decode_peer_info)
+            .transpose()
+            .map(Option::flatten)
     }
 
-    /// Internal: get peer info by string key (used by `list_peers` iteration).
-    async fn get_peer_info_str(&self, pk_str: &str) -> Result<Option<PeerInfo>> {
-        let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
-
-        // Check if peer exists using path-based check
-        if !peers.contains_path_str(pk_str).await {
-            return Ok(None);
-        }
-
-        // Get peer fields using path-based access
-        let peer_pubkey = peers
-            .get_path_as::<String>(path!(pk_str, "pubkey"))
-            .await
-            .map_err(|_| {
-                Error::Sync(Box::new(SyncError::SerializationError(
-                    "Missing pubkey field".to_string(),
-                )))
-            })?;
-
-        let display_name = peers
-            .get_path_as::<String>(path!(pk_str, "display_name"))
-            .await
-            .ok();
-
-        let first_seen = peers
-            .get_path_as::<String>(path!(pk_str, "first_seen"))
-            .await
-            .map_err(|_| {
-                Error::Sync(Box::new(SyncError::SerializationError(
-                    "Missing first_seen field".to_string(),
-                )))
-            })?;
-
-        let last_seen = peers
-            .get_path_as::<String>(path!(pk_str, "last_seen"))
-            .await
-            .map_err(|_| {
-                Error::Sync(Box::new(SyncError::SerializationError(
-                    "Missing last_seen field".to_string(),
-                )))
-            })?;
-
-        let status_str = peers
-            .get_path_as::<String>(path!(pk_str, "status"))
-            .await
-            .unwrap_or_else(|_| "active".to_string());
-        let status = match status_str.as_str() {
-            "active" => PeerStatus::Active,
-            "inactive" => PeerStatus::Inactive,
-            "blocked" => PeerStatus::Blocked,
-            _ => PeerStatus::Active, // Default
+    fn decode_peer_info(row: &Doc) -> Result<Option<PeerInfo>> {
+        let required = |field| -> Result<&str> {
+            text_field(row, field)?.ok_or_else(|| {
+                SyncError::SerializationError(format!("Missing peer {field} field")).into()
+            })
         };
-
-        // Get connection state if present
-        let connection_state_str = peers
-            .get_path_as::<String>(path!(pk_str, "connection_state"))
-            .await
-            .unwrap_or_else(|_| "disconnected".to_string());
-        let connection_state = match connection_state_str.as_str() {
-            "disconnected" => ConnectionState::Disconnected,
-            "connecting" => ConnectionState::Connecting,
-            "connected" => ConnectionState::Connected,
-            s if s.starts_with("failed:") => {
-                ConnectionState::Failed(s.strip_prefix("failed:").unwrap_or("").to_string())
+        let status = match text_field(row, "status")? {
+            None | Some("active") => PeerStatus::Active,
+            Some("inactive") => PeerStatus::Inactive,
+            Some("blocked") => return Ok(None),
+            Some(_) => {
+                return Err(SyncError::SerializationError("Invalid peer status".into()).into());
             }
+        };
+        let connection_state = match row.get_as::<String>("connection_state").as_deref() {
+            Some("connecting") => ConnectionState::Connecting,
+            Some("connected") => ConnectionState::Connected,
+            Some(s) if s.starts_with("failed:") => ConnectionState::Failed(s[7..].to_string()),
             _ => ConnectionState::Disconnected,
         };
-
-        let connection_attempts = peers
-            .get_path_as::<i64>(path!(pk_str, "connection_attempts"))
-            .await
-            .map(|v| v as u32)
-            .unwrap_or(0);
-
-        let last_error = peers
-            .get_path_as::<String>(path!(pk_str, "last_error"))
-            .await
-            .ok();
-
-        let mut peer_info = PeerInfo {
-            id: PeerId::new(PublicKey::from_prefixed_string(&peer_pubkey)?),
-            display_name,
-            first_seen,
-            last_seen,
+        Ok(Some(PeerInfo {
+            id: PeerId::new(PublicKey::from_prefixed_string(required("pubkey")?)?),
+            display_name: row.get_as("display_name"),
+            first_seen: required("first_seen")?.to_owned(),
+            last_seen: required("last_seen")?.to_owned(),
             status,
-            addresses: Vec::new(),
+            addresses: json_field(row, "addresses")?.unwrap_or_default(),
             connection_state,
-            connection_attempts,
-            last_error,
-        };
-
-        // Parse addresses if present
-        if let Ok(addresses_json) = peers
-            .get_path_as::<String>(path!(pk_str, "addresses"))
-            .await
-            && let Ok(addresses) = serde_json::from_str(&addresses_json)
-        {
-            peer_info.addresses = addresses;
-        }
-
-        // Only return non-blocked peers
-        if peer_info.status != PeerStatus::Blocked {
-            Ok(Some(peer_info))
-        } else {
-            Ok(None)
-        }
+            connection_attempts: row.get_as::<i64>("connection_attempts").unwrap_or(0) as u32,
+            last_error: row.get_as("last_error"),
+        }))
     }
 
     /// List all registered peers.
@@ -387,11 +336,11 @@ impl<'a> PeerManager<'a> {
         let all_peers = peers.get_all().await?;
         let mut peer_list = Vec::new();
 
-        // Extract pubkeys (top-level keys are peer pubkeys)
-        for pubkey_str in all_peers.keys() {
-            // Get peer info using string-based internal access
-            if let Some(peer_info) = self.get_peer_info_str(pubkey_str).await? {
-                peer_list.push(peer_info);
+        for (_, value) in all_peers.iter() {
+            if let Some(row) = registration_row(Some(value))?
+                && let Some(info) = Self::decode_peer_info(row)?
+            {
+                peer_list.push(info);
             }
         }
 
@@ -456,18 +405,17 @@ impl<'a> PeerManager<'a> {
     /// * `tree_root_id` - The root ID of the tree to sync
     ///
     /// # Returns
-    /// A Result indicating success or an error.
+    /// Whether a new registration was staged.
     pub(super) async fn add_tree_sync(
         &self,
         peer_pubkey: &PublicKey,
         tree_root_id: &ID,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let pk_str = peer_pubkey.to_string();
         let tree_root_str = tree_root_id.to_string();
 
-        // First check if peer exists using path-based check
         let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
-        if !peers.contains_path_str(&pk_str).await {
+        if registration_row(peers.get_all().await?.get_literal(&pk_str))?.is_none() {
             return Err(Error::Sync(Box::new(SyncError::PeerNotFound(pk_str))));
         }
 
@@ -475,11 +423,7 @@ impl<'a> PeerManager<'a> {
 
         // Get existing peer list for this tree, or create empty list
         let peer_list_path = path!(&tree_root_str, "peer_pubkeys");
-        let peer_list_result = trees.get_path_as::<String>(&peer_list_path).await;
-        let mut peer_pubkeys: Vec<String> = peer_list_result
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_else(Vec::new);
+        let mut peer_pubkeys = tree_peer_keys(trees.get_all().await?.get_literal(&tree_root_str))?;
 
         // Add peer if not already present
         if !peer_pubkeys.contains(&pk_str) {
@@ -493,28 +437,34 @@ impl<'a> PeerManager<'a> {
             trees
                 .set_path(path!(&tree_root_str, "tree_id"), tree_root_str.clone())
                 .await?;
+            Ok(true)
         } else {
             debug!(peer = %pk_str, tree = %tree_root_str, "Peer already syncing with tree");
+            Ok(false)
         }
-
-        Ok(())
     }
 
     /// Persist a delegated-database dependency and inherit the parent's peer
     /// relationships onto it. The edge remains after the immediate acquisition
     /// so serving policy and future periodic sync continue to follow the parent.
-    pub(super) async fn add_dependency(&self, parent: &ID, dependency: &ID) -> Result<()> {
+    /// Returns whether either the edge or an inherited registration was staged.
+    pub(super) async fn add_dependency(&self, parent: &ID, dependency: &ID) -> Result<bool> {
+        let mut changed = self.record_dependency(parent, dependency).await?;
+        for peer in self.get_tree_peers(parent).await? {
+            changed |= self.add_tree_sync(peer.public_key(), dependency).await?;
+        }
+        Ok(changed)
+    }
+
+    pub(super) async fn record_dependency(&self, parent: &ID, dependency: &ID) -> Result<bool> {
         let dependencies = self.txn.get_store::<DocStore>(DEPENDENCIES_SUBTREE).await?;
         let parent_str = parent.to_string();
         let dependency_str = dependency.to_string();
         let list_path = path!(&parent_str, "database_ids");
-        let mut database_ids: Vec<String> = dependencies
-            .get_path_as::<String>(&list_path)
-            .await
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default();
-        if !database_ids.contains(&dependency_str) {
+        let all = dependencies.get_all().await?;
+        let mut database_ids = dependency_keys(all.get_literal(&parent_str))?;
+        let changed = !database_ids.contains(&dependency_str);
+        if changed {
             database_ids.push(dependency_str);
             database_ids.sort();
             dependencies
@@ -522,37 +472,59 @@ impl<'a> PeerManager<'a> {
                 .await?;
         }
 
-        for peer in self.get_tree_peers(parent).await? {
-            self.add_tree_sync(peer.public_key(), dependency).await?;
-        }
-        Ok(())
+        Ok(changed)
     }
 
     /// Get the direct delegated-database dependencies of a database.
     pub(super) async fn get_dependencies(&self, parent: &ID) -> Result<Vec<ID>> {
         let dependencies = self.txn.get_store::<DocStore>(DEPENDENCIES_SUBTREE).await?;
-        let list_path = path!(&parent.to_string(), "database_ids");
-        let json = dependencies.get_path_as::<String>(&list_path).await.ok();
-        decode_dependencies(json.as_deref())
+        dependency_keys(
+            dependencies
+                .get_all()
+                .await?
+                .get_literal(parent.to_string()),
+        )?
+        .iter()
+        .map(|id| dependency_id(id))
+        .collect()
     }
 
     pub(super) async fn dependency_parents(&self) -> Result<DependencyParents> {
         let dependencies = self.txn.get_store::<DocStore>(DEPENDENCIES_SUBTREE).await?;
         let all = dependencies.get_all().await?;
-        let mut parents: HashMap<ID, Vec<ID>> = HashMap::new();
-        for key in all.keys() {
-            let Ok(parent) = ID::parse(key) else {
-                continue;
+        let mut graph = DependencyParents::default();
+        for (key, row) in all.iter() {
+            let ids = match registration_keys::<serde_json::Value>(Some(row), "database_ids") {
+                Ok(ids) => ids,
+                Err(error) => {
+                    warn!(parent = %key, %error, "Ignoring unreadable dependency registration");
+                    continue;
+                }
             };
-            let json = match all.get(path!(key, "database_ids")) {
-                Some(Value::Text(json)) => Some(json.as_str()),
-                _ => None,
-            };
-            for dependency in decode_dependencies(json)? {
-                parents.entry(dependency).or_default().push(parent.clone());
+            let parent = dependency_id(key);
+            let mut children = Vec::new();
+            let mut malformed_child = false;
+            for id in ids {
+                match id.as_str().and_then(|key| dependency_id(key).ok()) {
+                    Some(id) => children.push(id),
+                    None => malformed_child = true,
+                }
+            }
+            if let Ok(parent) = parent
+                && !malformed_child
+            {
+                for child in children {
+                    graph.parents.entry(child).or_default().push(parent.clone());
+                }
+            } else {
+                // Quarantine identifiable children of the malformed row rather
+                // than inheriting from an incomplete set of parents. Direct
+                // policies don't consult this graph.
+                warn!(parent = %key, "Ignoring malformed dependency IDs");
+                graph.malformed.extend(children);
             }
         }
-        Ok(DependencyParents(parents))
+        Ok(graph)
     }
 
     /// Resolve the effective sync settings for a database, inheriting from all
@@ -625,29 +597,22 @@ impl<'a> PeerManager<'a> {
     /// A vector of tree root IDs synced with this peer.
     pub(super) async fn get_peer_trees(&self, peer_pubkey: &PublicKey) -> Result<Vec<ID>> {
         let pk_str = peer_pubkey.to_string();
-        let trees = self.txn.get_store::<DocStore>(TREES_SUBTREE).await?;
-        let all_trees = trees.get_all().await?;
-        let mut synced_trees = Vec::new();
-
-        for tree_id_str in all_trees.keys() {
-            let peer_list_path = path!(tree_id_str, "peer_pubkeys");
-            if let Ok(peer_list_json) = trees.get_path_as::<String>(&peer_list_path).await
-                && let Ok(peer_pubkeys) = serde_json::from_str::<Vec<String>>(&peer_list_json)
-                && peer_pubkeys.contains(&pk_str)
-                && let Ok(id) = ID::parse(tree_id_str)
-            {
-                synced_trees.push(id);
-            }
-        }
-
-        Ok(synced_trees)
+        Ok(self
+            .tree_registrations()
+            .await?
+            .into_iter()
+            .filter_map(|(tree, keys)| keys.contains(&pk_str).then_some(tree))
+            .collect())
     }
 
-    /// Registered tree candidates, independent of account sync policy.
-    pub(super) async fn registered_trees(&self) -> Result<Vec<ID>> {
+    /// Decode the tree-to-peer registration matrix from one Store read.
+    pub(super) async fn tree_registrations(&self) -> Result<Vec<(ID, Vec<String>)>> {
         let trees = self.txn.get_store::<DocStore>(TREES_SUBTREE).await?;
         let all = trees.get_all().await?;
-        Ok(all.keys().filter_map(|key| ID::parse(key).ok()).collect())
+        all.iter()
+            .filter_map(|(key, row)| ID::parse(key).ok().map(|id| (id, row)))
+            .map(|(id, row)| Ok((id, tree_peer_keys(Some(row))?)))
+            .collect()
     }
 
     /// Get all peers that sync a specific tree.
@@ -660,12 +625,7 @@ impl<'a> PeerManager<'a> {
     pub(super) async fn get_tree_peers(&self, tree_root_id: &ID) -> Result<Vec<PeerId>> {
         let tree_root_str = tree_root_id.to_string();
         let trees = self.txn.get_store::<DocStore>(TREES_SUBTREE).await?;
-        let peer_list_path = path!(&tree_root_str, "peer_pubkeys");
-        let peer_list_result = trees.get_path_as::<String>(&peer_list_path).await;
-        let string_vec: Vec<String> = peer_list_result
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_else(Vec::new);
+        let string_vec = tree_peer_keys(trees.get_all().await?.get_literal(tree_root_str))?;
         Ok(string_vec
             .into_iter()
             .filter_map(|s| PublicKey::from_prefixed_string(&s).ok())
@@ -717,17 +677,40 @@ impl<'a> PeerManager<'a> {
 
     /// Return addresses eligible for automatic outbound selection.
     pub(super) async fn outbound_addresses(&self, peer_pubkey: &PublicKey) -> Result<Vec<Address>> {
-        let mut info = self
-            .get_peer_info(peer_pubkey)
+        self.outbound_addresses_for(peer_pubkey, false)
             .await?
-            .ok_or_else(|| SyncError::PeerNotFound(peer_pubkey.to_string()))?;
+            .ok_or_else(|| SyncError::PeerNotFound(peer_pubkey.to_string()).into())
+    }
+
+    pub(super) async fn active_outbound_addresses(
+        &self,
+        peer_pubkey: &PublicKey,
+    ) -> Result<Option<Vec<Address>>> {
+        self.outbound_addresses_for(peer_pubkey, true).await
+    }
+
+    async fn outbound_addresses_for(
+        &self,
+        peer_pubkey: &PublicKey,
+        active_only: bool,
+    ) -> Result<Option<Vec<Address>>> {
+        let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+        let all = peers.get_all().await?;
+        let Some(row) = registration_row(all.get_literal(peer_pubkey.to_string()))? else {
+            return Ok(None);
+        };
+        let Some(mut info) = Self::decode_peer_info(row)? else {
+            return Ok(None);
+        };
+        if active_only && info.status != PeerStatus::Active {
+            return Ok(None);
+        }
         if info.addresses.iter().any(is_http) {
-            let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
-            let configured = Self::configured_http(&peers, &peer_pubkey.to_string()).await?;
+            let configured: Vec<String> = json_field(row, CONFIGURED_HTTP)?.unwrap_or_default();
             info.addresses
                 .retain(|address| !is_http(address) || configured.contains(&address.address));
         }
-        Ok(info.addresses)
+        Ok(Some(info.addresses))
     }
 
     /// Record local configuration, including explicit re-adds of learned hints.
@@ -897,11 +880,55 @@ impl<'a> PeerManager<'a> {
     }
 }
 
-fn decode_dependencies(json: Option<&str>) -> Result<Vec<ID>> {
-    let ids: Vec<String> = json
-        .and_then(|json| serde_json::from_str(json).ok())
-        .unwrap_or_default();
-    ids.into_iter().map(|id| ID::parse(&id)).collect()
+fn registration_row(value: Option<&Value>) -> Result<Option<&Doc>> {
+    value
+        .map(|value| {
+            value.as_doc().ok_or_else(|| {
+                SyncError::SerializationError("Expected a registration record".into()).into()
+            })
+        })
+        .transpose()
+}
+
+fn text_field<'a>(row: &'a Doc, field: &str) -> Result<Option<&'a str>> {
+    match row.get_literal(field) {
+        Some(Value::Text(text)) => Ok(Some(text.as_str())),
+        None => Ok(None),
+        Some(_) => Err(SyncError::SerializationError(format!("Expected text for {field}")).into()),
+    }
+}
+
+fn json_field<T: DeserializeOwned>(row: &Doc, field: &str) -> Result<Option<T>> {
+    text_field(row, field)?
+        .map(|json| {
+            serde_json::from_str(json).map_err(|error| {
+                SyncError::SerializationError(format!("Invalid {field}: {error}")).into()
+            })
+        })
+        .transpose()
+}
+
+fn registration_keys<T: DeserializeOwned>(row: Option<&Value>, field: &str) -> Result<Vec<T>> {
+    let Some(row) = registration_row(row)? else {
+        return Ok(Vec::new());
+    };
+    Ok(json_field(row, field)?.unwrap_or_default())
+}
+
+fn tree_peer_keys(row: Option<&Value>) -> Result<Vec<String>> {
+    registration_keys(row, "peer_pubkeys")
+}
+
+fn dependency_keys(row: Option<&Value>) -> Result<Vec<String>> {
+    registration_keys(row, "database_ids")
+}
+
+fn dependency_id(key: &str) -> Result<ID> {
+    let id = ID::parse(key)?;
+    if id.is_empty() {
+        return Err(SyncError::SerializationError("Empty dependency ID".into()).into());
+    }
+    Ok(id)
 }
 
 #[cfg(test)]

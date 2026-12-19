@@ -529,6 +529,12 @@ impl Sync {
             .ok_or_else(|| SyncError::InstanceDropped.into())
     }
 
+    pub(super) fn instance_internal(&self) -> Result<Instance> {
+        self.instance
+            .upgrade_internal()
+            .ok_or_else(|| SyncError::InstanceDropped.into())
+    }
+
     /// Get a clone of the backend seam.
     pub fn backend(&self) -> Result<Arc<dyn Backend>> {
         Ok(self.instance()?.backend().clone())

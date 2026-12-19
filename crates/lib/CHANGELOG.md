@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- **Migration:** `register_sync_peer` registers a route, not replication intent. Instead of registering and waiting for an absent database, first pull it with `sync_tree_with_peer`, then call `track_database` with sync enabled for automatic updates (#259).
+
 - Scheduled automatic reconciliation per database instead of using the shortest interval for every peer. The default remains five minutes; the scheduler clamps configured intervals before applying jitter and backs off unreachable peers.
 - Waited until a database's next normal poll after a refusal, without delaying healthy databases on the same peer.
 - Excluded databases disabled by all local users from automatic reconciliation, even when another database wakes a shared peer.
