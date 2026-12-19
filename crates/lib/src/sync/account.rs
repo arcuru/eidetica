@@ -706,6 +706,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_tracking_failure_with_known_presence_is_retryable() -> Result<()> {
+        use crate::account::AccountError;
+
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut parent_owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("parent-owner"))
+                .await?;
+        parent_owner
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("child-owner"))
+            .await?;
+        let mut child_owner = instance.login_account("child-owner", "").await?;
+        let parent_key = parent_owner.get_default_key()?;
+        let child_key = child_owner.get_default_key()?;
+        let parent = parent_owner
+            .create_database(Doc::new(), &parent_key)
+            .await?;
+        let child = crate::Database::create(
+            &instance,
+            child_owner.get_signing_key(&child_key)?,
+            Doc::new(),
+        )
+        .await?;
+        parent_owner
+            .track_database(parent.root_id(), &parent_key, SyncSettings::on_commit())
+            .await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let tx = sync.sync_tree.new_transaction().await?;
+        super::super::peer_manager::PeerManager::new(&tx)
+            .add_dependency(parent.root_id(), child.root_id())
+            .await?;
+        tx.commit().await?;
+        let inherited = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            super::super::peer_manager::PeerManager::new(&tx)
+                .inherited_settings(&instance, child.root_id(), &AccountSyncManager::new(&tx))
+                .await
+        };
+        assert_eq!(inherited().await?, Some(SyncSettings::on_commit()));
+        let account = child_owner.account().id().clone();
+        let root = local_db::local_bound_root(&instance, &account)
+            .await?
+            .unwrap();
+        let engine = instance.require_local_engine()?;
+        let policy = SyncSettings::enabled().with_interval(43);
+        let write = TRACKING_READS
+            .scope(
+                RefCell::new(TrackingReads {
+                    fail: Some((account.clone(), 1)),
+                    ..TrackingReads::default()
+                }),
+                child_owner.track_database(child.root_id(), &child_key, policy.clone()),
+            )
+            .await;
+        let committed = engine.verified_snapshot(&root).await?;
+        assert_eq!(
+            local_db::direct_policy_targets(&instance, &account).await?,
+            [child.root_id().clone()]
+        );
+        assert!(
+            matches!(write, Err(crate::Error::Account(ref error))
+            if matches!(error.as_ref(), AccountError::LocalStateSyncPending { entry_id, .. }
+                if committed.tips() == std::slice::from_ref(entry_id))),
+            "{write:?}"
+        );
+        assert_eq!(inherited().await?, Some(SyncSettings::disabled()));
+
+        TRACKING_READS
+            .scope(
+                RefCell::new(TrackingReads {
+                    fail: Some((account, 1)),
+                    ..TrackingReads::default()
+                }),
+                parent_owner.track_database(
+                    parent.root_id(),
+                    &parent_key,
+                    SyncSettings::enabled().with_interval(37),
+                ),
+            )
+            .await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        assert_eq!(
+            AccountSyncManager::new(&tx)
+                .effective_settings(&instance, parent.root_id())
+                .await?,
+            Some(SyncSettings::enabled().with_interval(37))
+        );
+        child_owner
+            .track_database(child.root_id(), &child_key, policy.clone())
+            .await?;
+        assert_eq!(engine.verified_snapshot(&root).await?, committed);
+        assert_eq!(inherited().await?, Some(policy));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_import_with_committed_description_reports_sync_pending() -> Result<()> {
+        use crate::account::AccountError;
+
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        instance.enable_sync().await?;
+        let account = owner.account().id().clone();
+        let root = local_db::local_bound_root(&instance, &account)
+            .await?
+            .unwrap();
+        let engine = instance.require_local_engine()?;
+        let before = engine.verified_snapshot(&root).await?;
+        let (private, key) = crate::auth::crypto::generate_keypair();
+        let imported = TRACKING_READS
+            .scope(
+                RefCell::new(TrackingReads {
+                    fail: Some((account.clone(), 1)),
+                    ..TrackingReads::default()
+                }),
+                owner.import_private_key(private, Some("imported")),
+            )
+            .await;
+        let committed = engine.verified_snapshot(&root).await?;
+        assert_ne!(committed, before);
+        let working = crate::Database::open(&instance, &root).await?;
+        let rows = local_db::WorkingSet::read_at(&working, &committed).await?;
+        assert_eq!(
+            rows.keys[&key.to_string()].display_name.as_deref(),
+            Some("imported")
+        );
+        assert!(
+            matches!(imported, Err(crate::Error::Account(ref error))
+            if matches!(error.as_ref(), AccountError::LocalStateSyncPending { entry_id, .. }
+                if committed.tips() == std::slice::from_ref(entry_id))),
+            "{imported:?}"
+        );
+
+        let record = format!("account-credentials:{}", owner.login_id());
+        let custody = engine.local_account_record(&record).await?;
+        assert!(custody.is_some());
+        instance
+            .sync()
+            .unwrap()
+            .sync_managed_account(&account)
+            .await?;
+        assert!(engine.local_account_record(&record).await? == custody);
+        assert_eq!(engine.verified_snapshot(&root).await?, committed);
+        let recovered = instance.login_account("owner", "").await?;
+        assert!(recovered.list_keys()?.contains(&key));
+        assert_eq!(recovered.find_keys_by_display_name("imported"), [key]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn managed_remove_excludes_listed_login_but_keeps_other_alias() -> Result<()> {
         let backend = InMemory::new();
         backend.activate_managed_local_account_state().await?;
