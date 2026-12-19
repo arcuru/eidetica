@@ -1508,6 +1508,153 @@ mod tests {
         Ok(())
     }
 
+    async fn dispatch_send(
+        engine: &mut BackgroundSync,
+        dials: &mut JoinSet<()>,
+        requests: &mut JoinSet<()>,
+        address: Address,
+        entries: Vec<Entry>,
+        recipient: Option<PublicKey>,
+    ) -> oneshot::Receiver<Result<SyncResponse>> {
+        let (response, caller) = oneshot::channel();
+        engine
+            .handle_command(
+                SyncCommand::SendRequest {
+                    span: tracing::Span::none(),
+                    address,
+                    request: Box::new(SyncRequest::SendEntries(entries)),
+                    recipient,
+                    response,
+                },
+                dials,
+                requests,
+            )
+            .await;
+        caller
+    }
+
+    #[tokio::test]
+    async fn direct_and_reverse_sends_share_route_dial_capacity() -> Result<()> {
+        let mut local = LocalPeer::new().await?;
+        let engine = &mut local.engine;
+        let (started, mut entered_transport) = mpsc::unbounded_channel();
+        let key = PrivateKey::generate();
+        let peer = key.public_key();
+        engine.transport_manager.add(
+            "stalled",
+            Arc::new(StalledTransport {
+                started,
+                key,
+                listener: Mutex::new(None),
+            }),
+        );
+
+        let instance = engine.instance()?;
+        let db = Database::create(&instance, instance.signing_key()?.clone(), Doc::new()).await?;
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(&peer, AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+        let protected = db.get_all_entries().await?;
+        assert!(!protected.is_empty());
+
+        // Leave just one slot to exercise contention without stalling 127 tasks.
+        let _reserved = engine
+            .dial_budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(MAX_CONCURRENT_DIALS - 1).unwrap())
+            .unwrap();
+        let stalled = Address::new("lifecycle-test", "stalled-dial");
+        let healthy = [Address::new("lifecycle-test", "healthy")];
+        let mut dials = JoinSet::new();
+        let mut requests = JoinSet::new();
+        let (_race, cancel) = watch::channel(());
+        let (response, dial_caller) = oneshot::channel();
+        engine
+            .handle_command(
+                SyncCommand::ConnectToPeer {
+                    span: tracing::Span::none(),
+                    address: stalled.clone(),
+                    cancel,
+                    response,
+                },
+                &mut dials,
+                &mut requests,
+            )
+            .await;
+        let dial = entered(&mut entered_transport).await;
+        for (entries, recipient) in [(Vec::new(), None), (protected.clone(), Some(peer.clone()))] {
+            let caller = dispatch_send(
+                engine,
+                &mut dials,
+                &mut requests,
+                stalled.clone(),
+                entries,
+                recipient,
+            )
+            .await;
+            tokio::select! {
+                result = timeout(LIFECYCLE_TIMEOUT, caller) => assert!(
+                    matches!(result.unwrap().unwrap(), Err(Error::Sync(e)) if matches!(*e, SyncError::RequestOverloaded))
+                ),
+                _ = entered(&mut entered_transport) => panic!("saturated send reached transport"),
+            }
+        }
+        drop(dial_caller);
+        dial_stopped(dial).await;
+
+        let mut operation = SyncOperation::new("periodic");
+        for (entries, recipient) in [(Vec::new(), None), (protected, Some(peer.clone()))] {
+            let caller = dispatch_send(
+                engine,
+                &mut dials,
+                &mut requests,
+                stalled.clone(),
+                entries,
+                recipient,
+            )
+            .await;
+            let transport = entered(&mut entered_transport).await;
+            let result = timeout(
+                LIFECYCLE_TIMEOUT,
+                engine.select_route(&healthy, &peer, false, &mut operation),
+            )
+            .await
+            .expect("saturated route waited for capacity");
+            assert!(
+                matches!(result, Err(Error::Sync(e)) if matches!(*e, SyncError::RequestOverloaded)),
+                "background route bypassed the send's dial permit"
+            );
+            drop(caller);
+            dial_stopped(transport).await;
+            assert_eq!(engine.dial_budget.available_permits(), 1);
+        }
+
+        // This address completes its handshake but stalls the entry transfer.
+        let caller = dispatch_send(
+            engine,
+            &mut dials,
+            &mut requests,
+            healthy[0].clone(),
+            Vec::new(),
+            None,
+        )
+        .await;
+        let transfer = entered(&mut entered_transport).await;
+        let route = timeout(
+            LIFECYCLE_TIMEOUT,
+            engine.select_route(&healthy, &peer, false, &mut operation),
+        )
+        .await
+        .expect("route did not complete while the entry transfer was in flight")?;
+        assert_eq!(route.address, healthy[0]);
+        drop(caller);
+        dial_stopped(transfer).await;
+        requests.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn shutdown_joins_and_cancels_bounded_foreground_dials() -> Result<()> {
         let (_instance, sync, peer, mut started) = start_stalled_engine().await?;
