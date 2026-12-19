@@ -64,6 +64,8 @@ use crate::{
 mod access_requests;
 mod builder;
 mod identity;
+mod listing;
+pub use listing::StoreTipListing;
 #[cfg(test)]
 mod tests;
 
@@ -97,7 +99,7 @@ pub struct AccountSession {
 
     /// Caller-held sessions have no daemon registration; their bookkeeping is
     /// session-local and never sent to the service credential store.
-    caller_state: Option<tokio::sync::Mutex<super::local_state::LocalAccountState>>,
+    caller_state: Option<tokio::sync::Mutex<Arc<super::local_state::LocalAccountState>>>,
 }
 
 impl std::fmt::Debug for AccountSession {
@@ -217,13 +219,13 @@ impl AccountSession {
             instance: instance.clone(),
             key_manager,
             account_info: None,
-            caller_state: Some(tokio::sync::Mutex::new(state)),
+            caller_state: Some(tokio::sync::Mutex::new(Arc::new(state))),
         })
     }
 
     async fn read_local_state(&self) -> Result<super::local_state::LocalAccountState> {
         match &self.caller_state {
-            Some(state) => Ok(state.lock().await.clone()),
+            Some(state) => Ok(state.lock().await.as_ref().clone()),
             None => super::local_state::read(&self.instance, &self.login_id).await,
         }
     }
@@ -234,10 +236,10 @@ impl AccountSession {
     ) -> Result<super::local_state::LocalAccountState> {
         if let Some(state) = &self.caller_state {
             let mut state = state.lock().await;
-            let mut next = state.clone();
+            let mut next = state.as_ref().clone();
             let mut edit = edit;
             edit(&mut next)?;
-            *state = next.clone();
+            *state = Arc::new(next.clone());
             Ok(next)
         } else {
             super::local_state::update(&self.instance, &self.login_id, edit).await
@@ -981,7 +983,9 @@ impl AccountSession {
         if let Some(state) = &self.caller_state {
             let mut state = state.lock().await;
             self.key_manager.import_key(private_key, metadata.clone())?;
-            state.keys.insert(public_key.to_string(), metadata);
+            Arc::make_mut(&mut state)
+                .keys
+                .insert(public_key.to_string(), metadata);
             return Ok(public_key);
         }
         let state = self

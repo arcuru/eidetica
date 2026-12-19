@@ -599,6 +599,19 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
         assert_observation_reads(memory, label, &selected, 6);
     }
 
+    let listings = [
+        session.store_tip_listing().await?,
+        remote_session.store_tip_listing().await?,
+    ];
+    for listing in &listings {
+        let tips = listing
+            .try_verified_store_tips(db.root_id(), "content")
+            .await?
+            .unwrap();
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].id, tip);
+    }
+
     // While the delegated tree has an unsettled update, stale authority is
     // insufficient. In particular this must not promote the pending update.
     let revoke = authority.new_transaction().await?;
@@ -620,6 +633,14 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
         &[db.root_id(), &delegate],
         2,
     );
+    for listing in &listings {
+        assert_eq!(
+            listing
+                .try_verified_store_tips(db.root_id(), "content")
+                .await?,
+            None
+        );
+    }
     assert_eq!(
         engine.get_verification_status(&revoke).await?,
         VerificationStatus::Unverified
@@ -643,6 +664,15 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
                 .is_permission_denied()
         );
     }
+    for listing in listings {
+        assert!(
+            listing
+                .try_verified_store_tips(db.root_id(), "content")
+                .await
+                .unwrap_err()
+                .is_permission_denied()
+        );
+    }
     drop(remote_session);
     drop(remote);
     shutdown.send(()).unwrap();
@@ -656,6 +686,7 @@ type SelectionPause = (
     tokio::sync::oneshot::Receiver<()>,
 );
 static AFTER_TIP_SELECTION: std::sync::Mutex<Option<SelectionPause>> = std::sync::Mutex::new(None);
+static SELECTION_PAUSE_OWNER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(super) async fn pause_after_tip_selection(tree: &ID) {
     let pause = AFTER_TIP_SELECTION
@@ -668,29 +699,110 @@ pub(super) async fn pause_after_tip_selection(tree: &ID) {
     }
 }
 
+async fn change_after_tip_selection<T>(
+    tree: &ID,
+    read: impl Future<Output = T>,
+    change: impl Future<Output = Result<()>>,
+) -> Result<T> {
+    // Only one race test can arm the shared pause slot at a time.
+    let _owner = SELECTION_PAUSE_OWNER.lock().await;
+    let (selected, selected_at) = tokio::sync::oneshot::channel();
+    let (resume, resume_at) = tokio::sync::oneshot::channel();
+    *AFTER_TIP_SELECTION.lock().unwrap() = Some((tree.clone(), selected, resume_at));
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(read, async {
+            selected_at.await.unwrap();
+            let result = change.await;
+            resume.send(()).unwrap();
+            result
+        })
+    })
+    .await;
+    *AFTER_TIP_SELECTION.lock().unwrap() = None;
+    let (observed, changed) = outcome.expect("tip selection race did not complete");
+    changed?;
+    Ok(observed)
+}
+
 #[tokio::test]
 async fn verified_store_tips_discard_boundary_changed_during_selection() -> Result<()> {
     let (instance, db, signer) = fixture(Box::new(InMemory::new())).await?;
     let tip = append(&db, 1).await?;
-    let (selected, selected_at) = tokio::sync::oneshot::channel();
-    let (resume, resume_at) = tokio::sync::oneshot::channel();
-    *AFTER_TIP_SELECTION.lock().unwrap() = Some((db.root_id().clone(), selected, resume_at));
-    let root = db.root_id().clone();
-    let observer = instance.clone();
-    let read = tokio::spawn(async move {
-        signer
-            .try_verified_store_tips(&observer, &root, "content")
+    let observed = change_after_tip_selection(
+        db.root_id(),
+        signer.try_verified_store_tips(&instance, db.root_id(), "content"),
+        // Exercise backend-side status maintenance, which does not participate
+        // in Instance locking. The selected Entry was already checked.
+        instance.demote_to_unverified(db.root_id(), &tip),
+    )
+    .await??;
+    assert_eq!(observed, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_tip_listing_rejects_untrack_during_selection() -> Result<()> {
+    use crate::account::AccountError;
+
+    let (instance, mut session) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let key = session.add_private_key(Some("owner")).await?;
+    let db = session.create_database(Doc::new(), &key).await?;
+    append(&db, 1).await?;
+    let mut other = instance.login_account("admin", "").await?;
+    let listing = session.store_tip_listing().await?;
+
+    let observed = change_after_tip_selection(
+        db.root_id(),
+        listing.try_verified_store_tips(db.root_id(), "content"),
+        other.untrack_database(db.root_id()),
+    )
+    .await?;
+    assert!(matches!(
+        observed,
+        Err(crate::Error::Account(e)) if matches!(*e, AccountError::StaleInventory)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_tip_listing_rejects_remap_during_selection_and_reloads_mapping() -> Result<()> {
+    use crate::{account::AccountError, auth::types::SigKey};
+
+    let (instance, mut session) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let key = session.add_private_key(Some("owner")).await?;
+    let db = session.create_database(Doc::new(), &key).await?;
+    append(&db, 1).await?;
+    let mut other = instance.login_account("admin", "").await?;
+    let listing = session.store_tip_listing().await?;
+
+    // Same signing key, different identity: this target grants direct Admin,
+    // but has no wildcard grant for the remapped identity.
+    let observed = change_after_tip_selection(
+        db.root_id(),
+        listing.try_verified_store_tips(db.root_id(), "content"),
+        other.map_key(&key, db.root_id(), SigKey::global(&key)),
+    )
+    .await?;
+    assert!(matches!(
+        observed,
+        Err(crate::Error::Account(e)) if matches!(*e, AccountError::StaleInventory)
+    ));
+    assert_eq!(
+        session.key_mapping(&key, db.root_id())?,
+        Some(SigKey::from_pubkey(&key))
+    );
+    let fresh = session.store_tip_listing().await?;
+    assert!(
+        fresh
+            .try_verified_store_tips(db.root_id(), "content")
             .await
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(2), selected_at)
-        .await
-        .unwrap()
-        .unwrap();
-    // Exercise backend-side status maintenance, which does not participate in
-    // Instance locking. The selected Entry was already loaded and checked.
-    instance.demote_to_unverified(db.root_id(), &tip).await?;
-    resume.send(()).unwrap();
-    assert_eq!(read.await.unwrap()?, None);
+            .unwrap_err()
+            .is_permission_denied()
+    );
     Ok(())
 }
 

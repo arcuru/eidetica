@@ -67,6 +67,6 @@ pub use admin::InstanceAdmin;
 pub use errors::AccountError;
 pub use key_manager::AccountKeyManager;
 pub use root::Account;
-pub use session::{AccountSession, DatabaseBuilder};
+pub use session::{AccountSession, DatabaseBuilder, StoreTipListing};
 pub(crate) use sharing::ticket_locator;
 pub use types::*;

@@ -55,6 +55,76 @@ async fn test_user_drop() {
 }
 
 #[tokio::test]
+async fn test_native_store_tip_listing_decodes_tracked_rows_once() -> Result<()> {
+    use super::super::local_state::count_decoded_database_rows;
+
+    let (_instance, mut session) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("client"),
+    )
+    .await?;
+    let key = session.get_default_key()?;
+    let mut roots = std::collections::HashSet::new();
+    let assert_genesis_tip = |root: &ID, tips: Option<Vec<VerifiedStoreTip>>| {
+        let tips = tips.expect("expected verified content tips");
+        assert_eq!(tips.len(), 1, "content tips for {root}");
+        assert_eq!(&tips[0].id, root);
+        assert!(tips[0].has_delta);
+    };
+
+    for n in [1, 16, 64, 256] {
+        // Grow one fixture with a single content-bearing entry per database.
+        for i in roots.len()..n {
+            let db = session
+                .create_database_with_init(Doc::new(), &key, async move |tx| {
+                    tx.get_store::<DocStore>("content")
+                        .await?
+                        .set("value", i as i64)
+                        .await
+                })
+                .await?;
+            assert!(roots.insert(db.root_id().clone()));
+        }
+
+        let (baseline, baseline_rows) = count_decoded_database_rows(async {
+            let mut remaining = roots.clone();
+            for row in session.databases().await? {
+                assert!(remaining.remove(&row.database_id));
+                let tips = session
+                    .try_verified_store_tips(&row.database_id, "content")
+                    .await?;
+                assert_genesis_tip(&row.database_id, tips);
+            }
+            assert!(remaining.is_empty());
+            Ok::<_, Error>(())
+        })
+        .await;
+        baseline?;
+
+        let (listed, listing_rows) = count_decoded_database_rows(async {
+            let mut remaining = roots.clone();
+            let listing = session.store_tip_listing().await?;
+            for row in listing.databases() {
+                assert!(remaining.remove(&row.database_id));
+                let tips = listing
+                    .try_verified_store_tips(&row.database_id, "content")
+                    .await?;
+                assert_genesis_tip(&row.database_id, tips);
+            }
+            assert!(remaining.is_empty());
+            Ok::<_, Error>(())
+        })
+        .await;
+        listed?;
+
+        println!("n={n}: decoded tracked rows: baseline={baseline_rows}, listing={listing_rows}");
+        assert_eq!(baseline_rows, n * (n + 1), "baseline at n={n}");
+        assert_eq!(listing_rows, n, "listing at n={n}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_mapping_edit_without_exchange_does_not_publish_cache() -> Result<()> {
     let (instance, mut user) = Instance::create_backend(
         Box::new(InMemory::new()),

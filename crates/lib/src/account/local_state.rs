@@ -56,11 +56,35 @@ pub(crate) async fn exchange_raw(
         .await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static DECODED_DATABASE_ROWS: std::cell::Cell<usize>;
+}
+
+#[cfg(test)]
+pub(crate) async fn count_decoded_database_rows<T>(
+    operation: impl std::future::Future<Output = T>,
+) -> (T, usize) {
+    DECODED_DATABASE_ROWS
+        .scope(std::cell::Cell::new(0), async {
+            let result = operation.await;
+            (result, DECODED_DATABASE_ROWS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+pub(crate) fn decode(bytes: Option<&[u8]>) -> Result<LocalAccountState> {
+    let Some(bytes) = bytes else {
+        return Ok(LocalAccountState::default());
+    };
+    let state: LocalAccountState = serde_json::from_slice(bytes).map_err(|_| invalid_state())?;
+    #[cfg(test)]
+    let _ = DECODED_DATABASE_ROWS.try_with(|count| count.set(count.get() + state.databases.len()));
+    Ok(state)
+}
+
 pub(crate) async fn read(instance: &Instance, login_id: &str) -> Result<LocalAccountState> {
-    match read_raw(instance, login_id).await? {
-        Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| invalid_state()),
-        None => Ok(LocalAccountState::default()),
-    }
+    decode(read_raw(instance, login_id).await?.as_deref())
 }
 
 /// Retry against the observed bytes, so independent sessions do not lose each

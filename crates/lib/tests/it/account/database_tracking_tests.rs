@@ -526,6 +526,87 @@ async fn split_access_bookkeeping_preserves_intervening_tracked_row() -> Result<
     Ok(())
 }
 
+/// Exercise a complete request on the selected backend, then change the
+/// native inventory independently of the listing session.
+#[tokio::test]
+async fn store_tip_listing_tracks_one_inventory() -> Result<()> {
+    let instance = setup_instance().await;
+    crate::helpers::create_account(&instance, "reader", "").await?;
+    let mut user = login_account(&instance, "reader", "").await;
+    let key = user.get_default_key()?;
+    let db = user.create_database(Doc::new(), &key).await?;
+    let tx = db.new_transaction().await?;
+    tx.get_store::<eidetica::store::DocStore>("content")
+        .await?
+        .set("v", 1)
+        .await?;
+    let tip = tx.commit().await?;
+    let mut other = login_account(&instance, "reader", "").await;
+    let listing = user.store_tip_listing().await?;
+    let mut seen = Vec::new();
+    for row in listing.databases() {
+        let tips = listing
+            .try_verified_store_tips(&row.database_id, "content")
+            .await?
+            .unwrap();
+        seen.push((row.database_id.clone(), tips[0].id.clone()));
+    }
+    assert_eq!(seen, [(db.root_id().clone(), tip)]);
+    other.untrack_database(db.root_id()).await?;
+    assert!(
+        matches!(listing.try_verified_store_tips(db.root_id(), "content").await,
+        Err(Error::Account(e)) if matches!(*e, eidetica::account::AccountError::StaleInventory))
+    );
+    assert_eq!(user.store_tip_listing().await?.databases().count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_tip_listing_rechecks_caller_account_read() -> Result<()> {
+    use eidetica::account::{AccountSession, AccountSigner};
+
+    let instance = crate::helpers::test_local_instance().await;
+    let (admin, _) = generate_keypair();
+    let (reader, key) = generate_keypair();
+    let account = Database::create(&instance, admin, Doc::new()).await?;
+    let target = Database::create(&instance, reader.clone(), Doc::new()).await?;
+    let tx = account.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&key, AuthKey::active(Some("reader"), Permission::Read))
+        .await?;
+    tx.commit().await?;
+    let signer = AccountSigner::new(account.root_id().clone(), reader);
+    let mut caller = AccountSession::from_signer(&instance, signer.clone()).await?;
+    caller
+        .track_database(target.root_id(), &key, SyncSettings::disabled())
+        .await?;
+    let listing = caller.store_tip_listing().await?;
+    assert!(
+        listing
+            .try_verified_store_tips(target.root_id(), "_settings")
+            .await?
+            .is_some()
+    );
+    let tx = account.new_transaction().await?;
+    tx.get_settings()?.revoke_auth_key(&key).await?;
+    tx.commit().await?;
+    assert!(
+        signer
+            .try_verified_store_tips(&instance, target.root_id(), "_settings")
+            .await?
+            .is_some()
+    );
+    assert!(
+        listing
+            .try_verified_store_tips(target.root_id(), "_settings")
+            .await
+            .unwrap_err()
+            .is_permission_denied()
+    );
+    assert!(caller.store_tip_listing().await.is_err());
+    Ok(())
+}
+
 /// The checked lookup never substitutes an absent row for invalid data.
 #[tokio::test]
 async fn test_checked_tracking_lookup_preserves_absence_and_decode_failure() -> Result<()> {
@@ -577,6 +658,8 @@ async fn test_checked_tracking_lookup_preserves_absence_and_decode_failure() -> 
             Err(Error::Account(e)) if matches!(e.as_ref(), eidetica::account::AccountError::InvalidLocalState)));
     }
     assert!(user.databases().await.is_err());
+    assert!(matches!(user.store_tip_listing().await,
+        Err(Error::Account(e)) if matches!(*e, eidetica::account::AccountError::InvalidLocalState)));
     assert_eq!(user.account().database().snapshot().await?, before);
     assert_eq!(
         native.local_account_record(&name).await?,
