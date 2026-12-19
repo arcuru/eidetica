@@ -516,8 +516,18 @@ older tip. Typed reads use the same frozen cut and checked System registry, and
 fold accepted Store history in the native Store order without reusing the legacy
 materialization cache. A scoped transaction can author ordinary data at its
 pinned Store endpoints and Settings cut; registry and Settings edits remain on
-their separate transaction paths. A scoped watch delivers an initial report then
-coalesces changes, including evidence transitions at a fixed main cut.
+their separate transaction paths. Successful persistence of the Entry and its
+scoped decisions is the commit boundary. A later subscriber frontier read error
+is logged, not returned as a rejected scoped write. Legacy writes are unchanged.
+
+A scoped watch delivers an initial report then coalesces changes, including
+evidence transitions at a fixed main cut. Initial observation errors fail
+registration. Later observation errors retry with bounded exponential backoff
+even without another write. Callback failures are logged, not retried. Dropping
+the handle cancels the worker and in-flight asynchronous callback work.
+An accepted shared cut only needs publications from its own Tree and trust
+generation changes. Unresolved or rejected contexts also listen for other
+Trees because missing Entries and delegated evidence can change their reports.
 Compare report revisions for equality to detect a changed observation, not to
 infer order or freshness.
 

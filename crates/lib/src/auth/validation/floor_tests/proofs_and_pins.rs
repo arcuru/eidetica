@@ -539,6 +539,9 @@ async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor
         .await
         .unwrap();
     let captured = fx.target.live_auth_settings().await.unwrap();
+    // Persist the pending decision before subscribing so the initial probe
+    // cannot itself leave a queued target wakeup.
+    let pending = fx.target.verify_scoped(&cut, Selection::All).await.unwrap();
     let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
     let watch = fx
         .target
@@ -557,6 +560,7 @@ async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor
         .await
         .expect("initial fixed-cut report")
         .unwrap();
+    assert_eq!(before, pending);
     assert_eq!(before.original, cut);
     assert_eq!(
         before.outcome,

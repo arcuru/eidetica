@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
     sync::{Arc, Mutex, OnceLock, Weak},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -870,6 +871,9 @@ impl Database {
     /// Report the initial scoped state and then the latest distinct scoped
     /// state. A fixed cut can become ready after evidence arrives without its
     /// main tips changing. User work runs outside validation and write locks.
+    /// Initial observation errors fail registration. Later observation errors
+    /// retry with capped backoff, coalescing intervening writes. Callback
+    /// errors are logged, not retried.
     pub async fn on_write_scoped<F, Fut>(
         &self,
         target: WatchTarget,
@@ -884,11 +888,10 @@ impl Database {
         instance
             .require_local_engine()
             .map_err(|_| ScopedError::Unsupported)?;
-        let mut changes = instance.scoped_changes();
         let mut db = self.clone();
         db.key = None;
         db.local_account = None;
-        let first = db.watch_report(&target, selection.clone()).await?;
+        let (first, mut changes) = db.watch_report(&target, selection).await?;
         let callback = Arc::new(callback);
         Ok(ScopedWatch(tokio::spawn(async move {
             let mut last = first;
@@ -901,28 +904,69 @@ impl Database {
                 if let result @ (Some(Ok(Err(_))) | Some(Err(_))) = calls.join_next().await {
                     tracing::error!(database = %db.root_id(), ?result, "Scoped callback failed");
                 }
-                loop {
-                    if changes.changed().await.is_err() { return; }
-                    match db.watch_report(&target, selection.clone()).await {
-                        Ok(next) if next == last => {},
-                        Ok(next) => { last = next; break; },
-                        Err(error) => tracing::error!(database = %db.root_id(), %error, "Scoped watch observation failed"),
+                let Some(next) = db.next_watch_report(&target, &last, &mut changes).await else {
+                    return;
+                };
+                last = next;
+            }
+        }).abort_handle()))
+    }
+
+    async fn next_watch_report(
+        &self,
+        target: &WatchTarget,
+        last: &ScopedReport,
+        changes: &mut tokio::sync::watch::Receiver<()>,
+    ) -> Option<ScopedReport> {
+        while changes.changed().await.is_ok() {
+            // Stay dirty until a successful read. Publications during the
+            // delay coalesce; a busy writer cannot bypass the backoff.
+            let mut delay = Duration::from_millis(50);
+            loop {
+                match self.watch_report(target, last.selection.clone()).await {
+                    Ok((next, subscription)) => {
+                        *changes = subscription;
+                        if next != *last {
+                            return Some(next);
+                        }
+                        break;
+                    }
+                    Err(_) if changes.has_changed().is_err() => return None,
+                    Err(error) => {
+                        tracing::error!(database = %self.root_id(), %error, ?delay, "Retrying scoped watch observation");
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(5));
                     }
                 }
             }
-        }).abort_handle()))
+        }
+        None
     }
 
     async fn watch_report(
         &self,
         target: &WatchTarget,
         selection: Selection,
-    ) -> Result<ScopedReport> {
+    ) -> Result<(ScopedReport, tokio::sync::watch::Receiver<()>)> {
+        // Subscribe before reading, including when switching from settled to
+        // pending: evidence can arrive while a following watch learns its cut.
+        let instance = self.instance()?;
+        let [local, all] = instance.scoped_changes(self.root_id());
         let cut = match target {
             WatchTarget::Fixed(cut) => cut.clone(),
             WatchTarget::FollowingLocal => self.ops().snapshot(self.root_id()).await?,
         };
-        self.verify_scoped(&cut, selection).await
+        let report = self.verify_scoped(&cut, selection).await?;
+        // Accepted shared history is complete and immutable until a reset.
+        // Store enrichment still publishes on this tree. Otherwise even an
+        // invalid tip can mask missing ancestors, a foreign CID or unresolved
+        // delegated proof, so don't infer dependencies from the outcome alone.
+        let changes = if report.context == Decision::Accepted {
+            local
+        } else {
+            all
+        };
+        Ok((report, changes))
     }
 
     /// Verify an exact cut against local whole Entries. This does not fetch
@@ -1050,7 +1094,7 @@ impl Database {
                     engine
                         .publish_scoped_decisions(generation, &updates)
                         .await?;
-                    instance.publish_scoped_change();
+                    instance.publish_scoped_change(Some(self.root_id()));
                 } else if engine.scoped_generation().await? != generation {
                     return Err(ScopedError::StaleView.into());
                 }
@@ -1522,6 +1566,71 @@ mod tests {
             fail_observation(&instance, root).await;
             drop(watch);
             assert!(reports.recv().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_watch_filters_unrelated_changes_and_coalesces_during_callbacks() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (instance, _) = Instance::create_backend(
+                Box::new(InMemory::new()),
+                crate::NewAccount::passwordless("admin"),
+            )
+            .await
+            .unwrap();
+            let create = || {
+                Database::create(
+                    &instance,
+                    crate::auth::crypto::PrivateKey::generate(),
+                    Doc::new(),
+                )
+            };
+            let db = create().await.unwrap();
+            let target = WatchTarget::FollowingLocal;
+            let (initial, mut changes) = db.watch_report(&target, Selection::All).await.unwrap();
+            assert_eq!(initial.context, Decision::Accepted);
+            changes.borrow_and_update(); // consume the initial proof publication
+            let a = create().await.unwrap();
+            let b = create().await.unwrap();
+            let c = create().await.unwrap();
+            assert!(!changes.has_changed().unwrap());
+            instance.publish_scoped_change(Some(db.root_id()));
+            assert!(changes.has_changed().unwrap());
+
+            let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+            let watch = db
+                .on_write_scoped(target, Selection::All, move |report, _| {
+                    let (release, wait) = tokio::sync::oneshot::channel();
+                    send.send((report.generation, release)).unwrap();
+                    async move {
+                        let _ = wait.await;
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+            let (first, release) = receive.recv().await.unwrap();
+            for other in [&a, &b] {
+                instance
+                    .demote_to_unverified(other.root_id(), other.root_id())
+                    .await
+                    .unwrap();
+            }
+            release.send(()).unwrap();
+            let (next, mut blocked) = receive.recv().await.unwrap();
+            assert_eq!(next, first + 2);
+            instance
+                .demote_to_unverified(c.root_id(), c.root_id())
+                .await
+                .unwrap();
+            drop(watch);
+            blocked.closed().await;
+            assert!(
+                receive.recv().await.is_none(),
+                "queued report delivered after cancellation"
+            );
         })
         .await
         .unwrap();
