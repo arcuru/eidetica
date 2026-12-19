@@ -54,6 +54,11 @@ tokio::task_local! {
     static IN_VERIFY: bool;
 }
 
+#[cfg(test)]
+pub(crate) async fn without_auto_verify<F: std::future::Future>(f: F) -> F::Output {
+    IN_VERIFY.scope(true, f).await
+}
+
 fn auto_verify_suppressed() -> bool {
     IN_VERIFY.try_with(|v| *v).unwrap_or(false)
 }
@@ -2269,6 +2274,8 @@ impl Database {
                                 backend
                                     .update_verification_status(id, VerificationStatus::Verified)
                                     .await?;
+                                #[cfg(test)]
+                                crate::instance::mapping_publication_tests::pause_durable().await;
                                 report.verified += 1;
                             } else {
                                 backend

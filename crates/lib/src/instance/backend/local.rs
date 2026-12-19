@@ -161,6 +161,8 @@ impl Backend for LocalBackend {
             self.0
                 .update_verification_status(&entry_id, verification)
                 .await?;
+            #[cfg(test)]
+            crate::instance::mapping_publication_tests::pause_durable().await;
         }
         Ok(())
     }
