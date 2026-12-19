@@ -541,6 +541,18 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
             return Err(malformed("v3 cache counters missing"));
         }
     }
+    if version == Some(SCHEMA_VERSION) {
+        // A current layout has already initialized trust. Recreating its
+        // generation would no longer fence the retained scoped decisions.
+        let generation: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM scoped_generation WHERE singleton = 1")
+                .fetch_optional(backend.pool())
+                .await
+                .sql_context("Failed to inspect scoped trust generation")?;
+        if generation.is_none() {
+            return Err(malformed("missing scoped_generation singleton"));
+        }
+    }
     Ok(())
 }
 
