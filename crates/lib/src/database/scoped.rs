@@ -765,6 +765,10 @@ impl Database {
     /// Initialize a transaction at an existing scoped view. This pins selected
     /// Store parents as well as the shared Settings and registry cut. A scoped
     /// view does not itself grant signing authority.
+    ///
+    /// [`Transaction::commit`](crate::Transaction::commit) acknowledges the
+    /// persisted Entry and its scoped decisions. A subsequent notification
+    /// failure is logged and does not turn a committed write into an error.
     pub async fn transaction_scoped(&self, view: &ScopedView) -> Result<crate::Transaction> {
         view.check(self).await?;
         let mut tx = self.new_transaction_at(&view.report.original).await?;
@@ -854,9 +858,12 @@ impl Database {
         engine
             .put_scoped(view.report.generation, entry, facts)
             .await?;
-        instance
+        if let Err(error) = instance
             .publish_write(guard, self.root_id(), super::WriteSource::Local, false)
-            .await?;
+            .await
+        {
+            tracing::error!(database = %self.root_id(), entry = %id, %error, "Scoped write notification failed after commit");
+        }
         Ok(id)
     }
 
