@@ -521,7 +521,7 @@ async fn non_genesis_settings_write_cannot_bootstrap_its_own_signer() {
 async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor() {
     use crate::{
         Snapshot,
-        database::scoped::{Decision, ScopedOutcome, Selection},
+        database::scoped::{Decision, ScopedOutcome, Selection, WatchTarget},
     };
     let fx = fixture().await;
     let advanced = fx.via_identity(&fx.tips().await, &fx.i1).await;
@@ -539,7 +539,25 @@ async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor
         .await
         .unwrap();
     let captured = fx.target.live_auth_settings().await.unwrap();
-    let before = fx.target.verify_scoped(&cut, Selection::All).await.unwrap();
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let watch = fx
+        .target
+        .on_write_scoped(
+            WatchTarget::Fixed(cut.clone()),
+            Selection::All,
+            move |report, _| {
+                send.send(report.clone()).unwrap();
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+    let before = tokio::time::timeout(timeout, receive.recv())
+        .await
+        .expect("initial fixed-cut report")
+        .unwrap();
+    assert_eq!(before.original, cut);
     assert_eq!(
         before.outcome,
         ScopedOutcome::Pending,
@@ -560,6 +578,7 @@ async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor
             .is_err()
     );
     assert!(fx.target.current_permission().await.is_err());
+    // Only the identity tree publishes evidence; the target watch must retry on its own.
     assert_eq!(
         fx.identity
             .verify_scoped(&Snapshot::from(&fx.i1), Selection::All)
@@ -568,14 +587,13 @@ async fn scoped_authority_retries_source_evidence_and_preserves_historical_floor
             .outcome,
         ScopedOutcome::FullCutSettled
     );
-    assert_eq!(
-        fx.target
-            .verify_scoped(&cut, Selection::All)
-            .await
-            .unwrap()
-            .outcome,
-        ScopedOutcome::FullCutSettled
-    );
+    let settled = tokio::time::timeout(timeout, receive.recv())
+        .await
+        .expect("fixed-cut report after identity evidence publication")
+        .unwrap();
+    assert_eq!(settled.original, cut);
+    assert_eq!(settled.outcome, ScopedOutcome::FullCutSettled);
+    drop(watch);
 
     assert!(fx.target.current_permission().await.unwrap().can_admin());
     let regressed = fx.via_identity(&[advanced.id()], &fx.i0).await;
