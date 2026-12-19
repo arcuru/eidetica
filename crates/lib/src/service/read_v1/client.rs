@@ -10,8 +10,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Endpoint};
 
 use crate::{
-    ID,
+    ID, PrivateKey,
+    blob::{MAX_WANTED_BLOBS, WantedBlobStatus},
     database::DatabaseKey,
+    instance::wanted_blobs::validate_status_cids,
     state::{ReadContext, ReadScope},
 };
 
@@ -34,6 +36,7 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
+    blob_status: bool,
 }
 
 impl ReadClient {
@@ -76,7 +79,133 @@ impl ReadClient {
             .producer
             .try_into()
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
-        Ok(Self { rpc, producer })
+        Ok(Self {
+            rpc,
+            producer,
+            blob_status: capabilities.blob_status,
+        })
+    }
+
+    /// Observe the local status of explicitly named blobs, in request order
+    /// (including duplicates). A whole blob is available only after verified
+    /// publication. Pending fetch outcomes are not proof of global absence.
+    ///
+    /// Requires the negotiated capability and proves possession of `key` for
+    /// each bounded batch, even for an empty list. The key need not belong to
+    /// a login or database. Larger lists use sequential batches, not an atomic
+    /// snapshot. This never fetches, retains, or reports database readiness.
+    pub async fn blob_status(
+        &self,
+        key: &PrivateKey,
+        cids: &[ID],
+    ) -> Result<Vec<WantedBlobStatus>, ReadError> {
+        if !self.blob_status {
+            return Err(ReadError::Unsupported);
+        }
+        if cids.len() > MAX_WANTED_BLOBS {
+            return Err(ReadError::LocalLimit);
+        }
+        validate_status_cids(cids).map_err(|_| ReadError::InvalidData("invalid blob CID"))?;
+        let mut statuses = Vec::with_capacity(cids.len());
+        if cids.is_empty() {
+            return self.blob_status_batch(key, cids).await;
+        }
+        for batch in cids.chunks(wire::BLOB_STATUS_BATCH) {
+            statuses.extend(self.blob_status_batch(key, batch).await?);
+        }
+        Ok(statuses)
+    }
+
+    /// Poll until every member of this fixed list is reported available as a
+    /// whole blob. Start at 200ms between polls, backing off to at most 5s.
+    /// This does not follow a registration's changing wanted set and does not
+    /// run fetches. Cancelling this wait releases no durable wants. The wait
+    /// has no overall deadline; use a timeout if needed.
+    pub async fn wait_for_blobs(&self, key: &PrivateKey, cids: &[ID]) -> Result<(), ReadError> {
+        let mut delay = Duration::from_millis(200);
+        loop {
+            if self
+                .blob_status(key, cids)
+                .await?
+                .iter()
+                .all(WantedBlobStatus::is_available)
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(5));
+        }
+    }
+
+    async fn blob_status_batch(
+        &self,
+        key: &PrivateKey,
+        cids: &[ID],
+    ) -> Result<Vec<WantedBlobStatus>, ReadError> {
+        use wire::{BlobStatusInput, blob_status_end::Result as Terminal};
+        use wire::{blob_status_frame::Frame, blob_status_input::Frame as Input};
+        let query = wire::BlobStatusQuery {
+            revision: wire::REVISION,
+            public_key: key.public_key().to_prefixed_string(),
+            cids: cids.iter().map(ToString::to_string).collect(),
+        };
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(BlobStatusInput {
+            frame: Some(Input::Query(query.clone())),
+        })
+        .map_err(|_| ReadError::Incomplete)?;
+        let mut request = tonic::Request::new(ReceiverStream::new(recv));
+        request.set_timeout(CALL_TIMEOUT);
+        let mut body = timeout_at(deadline, self.rpc.clone().blob_status(request))
+            .await
+            .map_err(|_| ReadError::Incomplete)?
+            .map_err(|_| ReadError::Incomplete)?
+            .into_inner();
+        let (end, challenged) = match receive_frame(&mut body, deadline, |m| m.frame).await? {
+            Some(Frame::Challenge(challenge)) => {
+                self.check_challenge(&challenge)?;
+                let signature = key.sign(&query.transcript(&challenge));
+                timeout_at(
+                    deadline,
+                    send.send(BlobStatusInput {
+                        frame: Some(Input::Signature(signature)),
+                    }),
+                )
+                .await
+                .map_err(|_| ReadError::Incomplete)?
+                .map_err(|_| ReadError::Incomplete)?;
+                drop(send);
+                match receive_frame(&mut body, deadline, |m| m.frame).await? {
+                    Some(Frame::End(end)) => (end, true),
+                    _ => return Err(ReadError::Incomplete),
+                }
+            }
+            Some(Frame::End(end)) => {
+                drop(send);
+                (end, false)
+            }
+            None => return Err(ReadError::Incomplete),
+        };
+        if receive_frame(&mut body, deadline, |m| m.frame)
+            .await?
+            .is_some()
+        {
+            return Err(ReadError::InvalidData("frame after blob status terminal"));
+        }
+        match end.result {
+            Some(Terminal::Complete(rows)) if challenged => rows.into_statuses(cids),
+            Some(Terminal::Failure(failure)) => {
+                use wire::BlobStatusFailure as Failure;
+                Err(match Failure::try_from(failure) {
+                    Ok(Failure::BlobStatusUnsupported) => ReadError::Unsupported,
+                    Ok(Failure::BlobStatusDenied) => ReadError::Denied,
+                    Ok(Failure::BlobStatusLimit) => ReadError::Limit,
+                    _ => ReadError::InvalidData("unknown blob status failure"),
+                })
+            }
+            _ => Err(ReadError::InvalidData("invalid blob status terminal")),
+        }
     }
 
     /// Acquire one Verified database-root cut. Current Read is required.
@@ -123,10 +252,7 @@ impl ReadClient {
             }
             _ => return Err(ReadError::Incomplete),
         };
-        let Challenge { producer, nonce } = &challenge;
-        if producer.as_slice() != self.producer || nonce.len() != 32 {
-            return Err(ReadError::InvalidData("unrecognized producer or challenge"));
-        }
+        self.check_challenge(&challenge)?;
         let proof = key.signing_key().sign(&plan.transcript(&challenge));
         timeout_at(
             deadline,
@@ -167,17 +293,32 @@ impl ReadClient {
             at: ReadContext::at(plan.database, at, ReadScope::Verified),
         })
     }
+
+    fn check_challenge(&self, challenge: &Challenge) -> Result<(), ReadError> {
+        if challenge.producer.as_slice() != self.producer || challenge.nonce.len() != 32 {
+            return Err(ReadError::InvalidData("unrecognized producer or challenge"));
+        }
+        Ok(())
+    }
 }
 
 async fn receive(
     body: &mut Streaming<ReadFrame>,
     deadline: Instant,
 ) -> Result<Option<read_frame::Frame>, ReadError> {
+    receive_frame(body, deadline, |m| m.frame).await
+}
+
+async fn receive_frame<T: Send + 'static, F>(
+    body: &mut Streaming<T>,
+    deadline: Instant,
+    frame: impl FnOnce(T) -> Option<F>,
+) -> Result<Option<F>, ReadError> {
     timeout_at(deadline, body.message())
         .await
         .map_err(|_| ReadError::Incomplete)?
         .map_err(|_| ReadError::Incomplete)?
-        .map(|m| m.frame.ok_or(ReadError::InvalidData("unknown frame")))
+        .map(|m| frame(m).ok_or(ReadError::InvalidData("unknown frame")))
         .transpose()
 }
 

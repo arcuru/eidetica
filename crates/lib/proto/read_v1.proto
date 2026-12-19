@@ -1,13 +1,17 @@
 syntax = "proto3";
 package eidetica.service.v1;
 
-// Local UDS Capture adapter. No credential release or server-side signing.
+// Local UDS read adapter. No credential release or server-side signing.
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
   // Server: Challenge, then Start, then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
+  // Client: named query, then signature over the RPC-local Challenge, then half-close.
+  // Server: Challenge, then terminal result and clean OK trailers. A typed
+  // failure may terminate before the challenge. No DB or registration scope.
+  rpc BlobStatus(stream BlobStatusInput) returns (stream BlobStatusFrame);
 }
 
 message CapabilityRequest {}
@@ -15,6 +19,7 @@ message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
+  bool blob_status = 28;
 }
 
 message ReadInput {
@@ -87,4 +92,58 @@ enum Outcome {
   UNAVAILABLE_HISTORY = 5;
   UNSUPPORTED = 6;
   LIMIT = 7;
+}
+
+message BlobStatusInput {
+  oneof frame {
+    BlobStatusQuery query = 1;
+    bytes signature = 2;
+  }
+}
+message BlobStatusQuery {
+  uint32 revision = 1;
+  string public_key = 2; // Same canonical spelling as Query.public_key.
+  // Canonical base32lower raw BLAKE3-256 CIDv1 strings, at most 64 per RPC.
+  // Ordered, including duplicates. A successful result echoes exactly these IDs.
+  repeated string cids = 3;
+}
+message BlobStatusFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    BlobStatusEnd end = 2;
+  }
+}
+message BlobStatusEnd {
+  oneof result {
+    BlobStatusRows complete = 1;
+    BlobStatusFailure failure = 2;
+  }
+}
+enum BlobStatusFailure {
+  BLOB_STATUS_FAILURE_UNSPECIFIED = 0;
+  BLOB_STATUS_UNSUPPORTED = 1;
+  BLOB_STATUS_DENIED = 2;
+  BLOB_STATUS_LIMIT = 3;
+}
+message BlobStatusRows { repeated BlobStatusRow rows = 1; }
+message BlobStatusRow {
+  string cid = 1;
+  oneof state {
+    WholeBlob available = 2;
+    PendingBlob pending = 3;
+  }
+}
+message WholeBlob {}
+message PendingBlob {
+  // Missing when there is no recorded unsuccessful fetch attempt.
+  BlobFetchOutcome last_fetch = 1;
+}
+message BlobFetchOutcome {
+  uint32 providers = 1;
+  uint32 absent = 2;
+  uint32 unreachable = 3;
+  uint32 stalled = 4;
+  uint32 invalid = 5;
+  uint32 unsupported = 6;
+  uint32 failed = 7;
 }
