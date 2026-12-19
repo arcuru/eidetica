@@ -15,10 +15,12 @@ use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, tra
 use tower::util::MapRequestLayer;
 
 use crate::{
-    Instance,
+    Error, Instance,
     auth::generate_challenge,
+    backend::BackendError,
+    instance::InstanceError,
     service::server::BoundSocket,
-    state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
+    state::{StateAdmission, StateError, StateOperation, StateReader, bounded::CaptureLimits},
 };
 
 use super::{ReadError, client::framing::CheckedBody, wire::*};
@@ -56,7 +58,7 @@ impl ReadServer {
         })
     }
 
-    /// Supply the engine's independent, nonblocking Capture admission decision.
+    /// Supply the engine's independent, nonblocking read admission decision.
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
         self.service.admission = Some(admission);
         self
@@ -115,7 +117,73 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
+            get_entry: true,
         }))
+    }
+
+    type GetEntryStream = Pin<Box<dyn Stream<Item = Result<EntryFrame, Status>> + Send>>;
+
+    async fn get_entry(
+        &self,
+        request: Request<Streaming<EntryInput>>,
+    ) -> Result<Response<Self::GetEntryStream>, Status> {
+        use entry_input::Frame as Input;
+        let Ok(permit) = self.reads.clone().try_acquire_owned() else {
+            let frames = futures_util::stream::iter([entry_failure(ReadError::Limit)]);
+            return Ok(Response::new(Box::pin(frames)));
+        };
+        let mut input = request.into_inner();
+        let instance = self.instance.clone();
+        let admission = self.admission.clone();
+        let producer = self.producer;
+        let query_lease = InputLease::new(permit);
+        let response = async_stream::try_stream! {
+            let query = match query_lease.next_input(&mut input, |m| m.frame).await? {
+                Some(Input::Query(q)) => q,
+                _ => Err(Status::invalid_argument("expected Entry query"))?,
+            };
+            let (plan, id) = match Plan::entry(query) {
+                Ok(parsed) => parsed,
+                Err(error) => { yield entry_failure(error)?; return; }
+            };
+            let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
+            let proof_lease = InputLease::new(query_lease.take()?);
+            yield EntryFrame { frame: Some(entry_frame::Frame::Challenge(challenge.clone())) };
+            let signature = match proof_lease.next_input(&mut input, |m| m.frame).await? {
+                Some(Input::Signature(signature)) => signature,
+                _ => Err(Status::invalid_argument("expected Entry proof"))?,
+            };
+            let verified = plan.key.verify(&plan.entry_transcript(&challenge, &id), &signature).is_ok();
+            proof_lease.check_deadline()?;
+            if !verified {
+                yield entry_failure(ReadError::Denied)?;
+                return;
+            }
+            if proof_lease.next_input(&mut input, |m| m.frame).await?.is_some() {
+                Err(Status::invalid_argument("request must end after proof"))?;
+            }
+            drop(input);
+            let _permit = proof_lease.take()?;
+            if admission.is_some_and(|admit| !admit(&plan.database, StateOperation::GetEntry { id: &id })) {
+                yield entry_failure(ReadError::Refused)?;
+                return;
+            }
+            let work = super::point::lookup(&instance, &plan.key, &plan.identity, &plan.database, &id, CAPTURE_BYTES, ENTRY_BYTES);
+            let result = match timeout_at(Instant::now() + WORK_TIMEOUT, work).await {
+                Ok(Ok(entry)) => {
+                    let bytes = entry.canonical_bytes().map_err(|_| Status::internal("Entry encoding failed"))?;
+                    if bytes.len() > ENTRY_BYTES {
+                        entry_failure(ReadError::Limit)?
+                    } else {
+                        entry_terminal(entry_result::Outcome::Data(bytes))
+                    }
+                }
+                Ok(Err(error)) => entry_error(error)?,
+                Err(_) => entry_failure(ReadError::Limit)?,
+            };
+            yield result;
+        };
+        Ok(Response::new(Box::pin(response)))
     }
 
     async fn read(
@@ -136,7 +204,7 @@ impl reads_server::Reads for ReadService {
         let producer = self.producer;
         let query_lease = InputLease::new(permit);
         let response = async_stream::try_stream! {
-            let query = match query_lease.next_input(&mut input).await? {
+            let query = match query_lease.next_input(&mut input, |m| m.frame).await? {
                 Some(read_input::Frame::Query(q)) => q,
                 _ => Err(Status::invalid_argument("expected read query"))?,
             };
@@ -147,7 +215,7 @@ impl reads_server::Reads for ReadService {
             let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
             let proof_lease = InputLease::new(query_lease.take()?);
             yield frame(read_frame::Frame::Challenge(challenge.clone()));
-            let signature = match proof_lease.next_input(&mut input).await? {
+            let signature = match proof_lease.next_input(&mut input, |m| m.frame).await? {
                 Some(read_input::Frame::Signature(signature)) => signature,
                 _ => Err(Status::invalid_argument("expected proof"))?,
             };
@@ -157,7 +225,7 @@ impl reads_server::Reads for ReadService {
                 yield failure(ReadError::Denied)?;
                 return;
             }
-            if proof_lease.next_input(&mut input).await?.is_some() {
+            if proof_lease.next_input(&mut input, |m| m.frame).await?.is_some() {
                 Err(Status::invalid_argument("request must end after proof"))?;
             }
             drop(input);
@@ -213,19 +281,17 @@ impl InputLease {
         Ok(())
     }
 
-    async fn next_input(
+    async fn next_input<T, F>(
         &self,
-        input: &mut Streaming<ReadInput>,
-    ) -> Result<Option<read_input::Frame>, Status> {
+        input: &mut Streaming<T>,
+        frame: impl FnOnce(T) -> Option<F>,
+    ) -> Result<Option<F>, Status> {
         self.check_deadline()?;
         let message = timeout_at(self.deadline, input.message()).await;
         self.check_deadline()?;
         message
             .map_err(|_| proof_timed_out())??
-            .map(|m| {
-                m.frame
-                    .ok_or_else(|| Status::invalid_argument("unknown input frame"))
-            })
+            .map(|m| frame(m).ok_or_else(|| Status::invalid_argument("unknown input frame")))
             .transpose()
     }
 
@@ -247,6 +313,41 @@ fn proof_timed_out() -> Status {
     Status::deadline_exceeded("read proof timed out")
 }
 
+fn entry_terminal(outcome: entry_result::Outcome) -> EntryFrame {
+    EntryFrame {
+        frame: Some(entry_frame::Frame::Result(EntryResult {
+            outcome: Some(outcome),
+        })),
+    }
+}
+
+fn entry_failure(error: ReadError) -> Result<EntryFrame, Status> {
+    Ok(entry_terminal(entry_result::Outcome::Failure(
+        failure_code(error)?.into(),
+    )))
+}
+
+fn entry_error(error: Error) -> Result<EntryFrame, Status> {
+    use BackendError::*;
+    let cause = match error {
+        Error::Backend(inner) => match *inner {
+            EntryNotFound { .. } => {
+                return Ok(entry_terminal(entry_result::Outcome::Miss(EntryMiss {})));
+            }
+            EntryTooLarge { .. } | StoreBoundaryTooLarge { .. } => ReadError::Limit,
+            EntryOwnerLookupUnsupported
+            | BoundedEntryReadUnsupported
+            | BoundedStoreBoundaryUnsupported => ReadError::Unsupported,
+            _ => engine_error(Error::Backend(inner)),
+        },
+        Error::Instance(inner) if matches!(*inner, InstanceError::EntryNotInDatabase { .. }) => {
+            ReadError::InvalidBoundary
+        }
+        other => engine_error(other),
+    };
+    entry_failure(cause)
+}
+
 fn frame(frame: read_frame::Frame) -> ReadFrame {
     ReadFrame { frame: Some(frame) }
 }
@@ -259,6 +360,10 @@ fn terminal(outcome: Outcome, context: Option<Context>) -> ReadFrame {
 }
 
 fn failure(error: ReadError) -> Result<ReadFrame, Status> {
+    Ok(terminal(failure_code(error)?, None))
+}
+
+fn failure_code(error: ReadError) -> Result<Outcome, Status> {
     let outcome = match error {
         ReadError::Refused => Outcome::Refused,
         ReadError::Denied => Outcome::Denied,
@@ -269,7 +374,7 @@ fn failure(error: ReadError) -> Result<ReadFrame, Status> {
         ReadError::InvalidData(_) => return Err(Status::invalid_argument("invalid read data")),
         _ => return Err(Status::internal("read did not complete")),
     };
-    Ok(terminal(outcome, None))
+    Ok(outcome)
 }
 
 fn engine_error(error: crate::Error) -> ReadError {

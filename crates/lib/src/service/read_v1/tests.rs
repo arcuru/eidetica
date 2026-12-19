@@ -1,5 +1,9 @@
 use std::{
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -21,13 +25,16 @@ use tonic::{
 use tower::util::MapResponseLayer;
 
 use crate::{
-    Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
+    Database, DatabaseKey, Entry, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
     auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
     backend::database::InMemory,
     crdt::Doc,
 };
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
+
+#[path = "legacy_compat.rs"]
+mod legacy_compat;
 
 const FIXTURE_DB: &str = "bafyr4iac6a3ogzhcoaxeyretr36jxbzuulsmniwbgqh34livdmfphskawq";
 const PRODUCER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -53,7 +60,7 @@ pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Script {
     Complete,
     ChangedProducer,
@@ -65,6 +72,21 @@ enum Script {
     DeniedAfterProof,
     LimitAfterStart,
     MissingTerminal,
+    LostTrailers,
+    EntryDisabled(Arc<AtomicUsize>),
+    Entry(EntryReply),
+}
+
+#[derive(Clone, Debug)]
+enum EntryReply {
+    MissingTerminal,
+    Data(Vec<u8>, EntryTail),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EntryTail {
+    Clean,
+    ExtraTerminal,
     LostTrailers,
 }
 
@@ -175,6 +197,7 @@ impl HttpBody for FramedBody {
 #[tonic::async_trait]
 impl reads_server::Reads for Script {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
+    type GetEntryStream = Pin<Box<dyn Stream<Item = Result<EntryFrame, Status>> + Send>>;
 
     async fn get_capabilities(
         &self,
@@ -183,6 +206,7 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
+            get_entry: matches!(self, Self::Entry(_)),
         }))
     }
 
@@ -191,7 +215,11 @@ impl reads_server::Reads for Script {
         request: Request<Streaming<ReadInput>>,
     ) -> Result<Response<Self::ReadStream>, Status> {
         use read_frame::Frame;
-        let script = *self;
+        if let Self::EntryDisabled(calls) = self {
+            calls.fetch_add(1, Ordering::Relaxed);
+            return Err(Status::unimplemented("unexpected Read call"));
+        }
+        let script = self.clone();
         let mut input = request.into_inner();
         let stream: Self::ReadStream = Box::pin(async_stream::try_stream! {
             let Some(read_input::Frame::Query(query)) = input.message().await?.and_then(|m| m.frame) else {
@@ -253,6 +281,59 @@ impl reads_server::Reads for Script {
         response.extensions_mut().insert(ScriptedRead);
         Ok(response)
     }
+
+    async fn get_entry(
+        &self,
+        request: Request<Streaming<EntryInput>>,
+    ) -> Result<Response<Self::GetEntryStream>, Status> {
+        use entry_frame::Frame;
+        let reply = match self {
+            Self::Entry(reply) => reply.clone(),
+            Self::EntryDisabled(calls) => {
+                calls.fetch_add(1, Ordering::Relaxed);
+                return Err(Status::unimplemented("unexpected GetEntry call"));
+            }
+            _ => return Err(Status::unimplemented("expected Capture")),
+        };
+        let mut input = request.into_inner();
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            let frame = |frame| EntryFrame { frame: Some(frame) };
+            let Some(entry_input::Frame::Query(_)) = input.message().await?.and_then(|m| m.frame) else {
+                Err(Status::invalid_argument("expected entry query"))?;
+                return;
+            };
+            yield frame(Frame::Challenge(Challenge {
+                producer: PRODUCER.to_vec(),
+                nonce: (16..48).collect(),
+            }));
+            let Some(entry_input::Frame::Signature(proof)) = input.message().await?.and_then(|m| m.frame) else {
+                Err(Status::invalid_argument("expected entry proof"))?;
+                return;
+            };
+            assert!(!proof.is_empty());
+            let tail = input.message().await?;
+            assert!(tail.is_none());
+            let EntryReply::Data(bytes, tail) = reply else {
+                return;
+            };
+            yield frame(Frame::Result(EntryResult {
+                outcome: Some(entry_result::Outcome::Data(bytes)),
+            }));
+            match tail {
+                EntryTail::Clean => {}
+                EntryTail::ExtraTerminal => {
+                    yield frame(Frame::Result(EntryResult {
+                        outcome: Some(entry_result::Outcome::Miss(EntryMiss {})),
+                    }));
+                }
+                EntryTail::LostTrailers => {
+                    // Flush the hit before injecting a non-OK final status.
+                    tokio::task::yield_now().await;
+                    Err(Status::unavailable("injected loss after entry result"))?;
+                }
+            }
+        })))
+    }
 }
 
 async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
@@ -280,6 +361,31 @@ async fn scripted_capture_response(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
+    let db = ID::parse(FIXTURE_DB).unwrap();
+    scripted_response(script, initial, completion, framing, async |client| {
+        client.capture(&key, &db).await
+    })
+    .await
+}
+
+async fn scripted<T>(script: Script, call: impl AsyncFnOnce(&ReadClient) -> T) -> T {
+    scripted_response(
+        script,
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+        call,
+    )
+    .await
+}
+
+async fn scripted_response<T>(
+    script: Script,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
+    framing: ResponseFraming,
+    call: impl AsyncFnOnce(&ReadClient) -> T,
+) -> T {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -317,8 +423,7 @@ async fn scripted_capture_response(
             }),
     );
     let client = ReadClient::connect(path).await.unwrap();
-    let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
+    let result = timeout(Duration::from_secs(5), call(&client))
         .await
         .unwrap();
     drop((client, stop));
@@ -328,6 +433,115 @@ async fn scripted_capture_response(
         .unwrap()
         .unwrap();
     result
+}
+
+async fn scripted_entry(
+    script: Script,
+    database: &ID,
+    id: &ID,
+) -> Result<Option<Entry>, ReadError> {
+    let key = key();
+    scripted(script, async |client| {
+        client.get_entry(&key, database, id).await
+    })
+    .await
+}
+
+async fn entry_fixture() -> (ID, Vec<u8>) {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-entry-admin"),
+    )
+    .await
+    .unwrap();
+    let db = Database::create(&instance, key(), Doc::new())
+        .await
+        .unwrap();
+    let root = db.root_id().clone();
+    let entry = db.get_entry(&root).await.unwrap();
+    (root, entry.canonical_bytes().unwrap())
+}
+
+#[test]
+fn entry_proof_is_specific_to_operation_target_and_challenge() {
+    let key = key();
+    let root = ID::parse(FIXTURE_DB).unwrap();
+    let id = ID::from_dagcbor_bytes(b"entry");
+    let plan = Plan::parse(query(&key, &root)).unwrap();
+    let challenge = Challenge {
+        producer: PRODUCER.to_vec(),
+        nonce: (16..48).collect(),
+    };
+    let transcript = plan.entry_transcript(&challenge, &id);
+    assert_ne!(transcript, plan.transcript(&challenge));
+    assert_ne!(transcript, plan.entry_transcript(&challenge, &root));
+    let other = Plan::parse(query(&key, &id)).unwrap();
+    assert_ne!(transcript, other.entry_transcript(&challenge, &id));
+    let mut changed = challenge.clone();
+    changed.producer[0] ^= 1;
+    assert_ne!(transcript, plan.entry_transcript(&changed, &id));
+    let mut changed = challenge;
+    changed.nonce[0] ^= 1;
+    assert_ne!(transcript, plan.entry_transcript(&changed, &id));
+}
+
+#[tokio::test]
+async fn get_entry_disabled_does_not_call_read_rpcs() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let id = ID::parse(FIXTURE_DB).unwrap();
+    let result = scripted_entry(Script::EntryDisabled(calls.clone()), &id, &id).await;
+    assert!(matches!(result, Err(ReadError::Unsupported)), "{result:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn get_entry_requires_one_terminal_and_clean_trailers() {
+    let (root, bytes) = entry_fixture().await;
+    let hit = async |tail| {
+        scripted_entry(
+            Script::Entry(EntryReply::Data(bytes.clone(), tail)),
+            &root,
+            &root,
+        )
+        .await
+    };
+    let entry = hit(EntryTail::Clean).await.unwrap().unwrap();
+    assert_eq!(entry.canonical_bytes().unwrap(), bytes);
+
+    let result = hit(EntryTail::ExtraTerminal).await;
+    assert!(
+        matches!(result, Err(ReadError::InvalidData(_))),
+        "{result:?}"
+    );
+
+    let result = hit(EntryTail::LostTrailers).await;
+    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+
+    let result = scripted_entry(Script::Entry(EntryReply::MissingTerminal), &root, &root).await;
+    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+}
+
+#[tokio::test]
+async fn get_entry_rejects_invalid_payloads() {
+    let (root, bytes) = entry_fixture().await;
+    let other = ID::parse(FIXTURE_DB).unwrap();
+    assert_ne!(root, other);
+    for (case, database, id, bytes) in [
+        ("malformed bytes", &root, &root, vec![0xff]),
+        ("wrong ID", &root, &other, bytes.clone()),
+        ("wrong owner", &other, &root, bytes),
+    ] {
+        let result = scripted_entry(
+            Script::Entry(EntryReply::Data(bytes, EntryTail::Clean)),
+            database,
+            id,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ReadError::InvalidData(_))),
+            "{case}: {result:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -521,11 +735,6 @@ async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
 
 #[tokio::test]
 async fn capture_denies_replayed_proof_before_admission() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
     let (instance, _) = Instance::create_backend(
         Box::new(InMemory::new()),
         NewAccount::passwordless("v1-admin"),

@@ -1,13 +1,43 @@
 syntax = "proto3";
 package eidetica.service.v1;
 
-// Local UDS Capture adapter. No credential release or server-side signing.
+// Local UDS read adapter. No credential release or server-side signing.
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
   // Server: Challenge, then Start, then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
+  // Query, RPC-local Challenge, signature and half-close. Exactly one
+  // terminal result and OK trailers. Early failure needs no proof.
+  rpc GetEntry(stream EntryInput) returns (stream EntryFrame);
+}
+message EntryInput {
+  oneof frame {
+    EntryQuery query = 1;
+    bytes signature = 2;
+  }
+}
+message EntryQuery {
+  uint32 revision = 1;
+  string database = 2;
+  string public_key = 3;
+  SignerIdentity identity = 4;
+  string id = 5;
+}
+message EntryFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    EntryResult result = 2;
+  }
+}
+message EntryMiss {}
+message EntryResult {
+  oneof outcome {
+    EntryMiss miss = 1;
+    bytes data = 2; // Canonical DAG-CBOR including signature, not a Verified verdict.
+    Outcome failure = 3; // Never COMPLETE.
+  }
 }
 
 message CapabilityRequest {}
@@ -15,6 +45,7 @@ message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
+  bool get_entry = 24; // Protocol support, not permission or availability.
 }
 
 message ReadInput {
