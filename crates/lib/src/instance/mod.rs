@@ -2057,7 +2057,7 @@ impl WeakInstance {
 }
 
 #[cfg(test)]
-mod mapping_publication_tests {
+pub(crate) mod mapping_publication_tests {
     use super::*;
     use crate::{
         account::local_db,
@@ -2070,6 +2070,14 @@ mod mapping_publication_tests {
 
     tokio::task_local! {
         static PUBLICATION_PAUSE: (Arc<Notify>, Arc<Notify>);
+        static DURABLE_PAUSE: (Arc<Notify>, Arc<Notify>);
+    }
+
+    pub(crate) async fn pause_durable() {
+        if let Ok((entered, resume)) = DURABLE_PAUSE.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
     }
 
     pub(super) async fn pause_publication() {
@@ -2121,6 +2129,109 @@ mod mapping_publication_tests {
         })
         .await
         .expect("retained sessions did not passively observe the committed mapping");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn managed_mapping_publication_cancel_after_sql_commit() -> Result<()> {
+        let backend = crate::backend::database::Sqlite::in_memory().await?;
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let key = owner.get_default_key()?;
+        let target = owner.create_database(Doc::new(), &key).await?;
+        let readers = [
+            Box::pin(instance.login_account("owner", "")).await?,
+            Box::pin(instance.login_account("owner", "")).await?,
+        ];
+        let working = local_db::local_bound_root(&instance, owner.account().id()).await?.unwrap();
+        let engine = instance.require_local_engine()?;
+        let before = engine.verified_snapshot(&working).await?;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let expected = SigKey::from_name("durable");
+        let mut writer = Box::pin(DURABLE_PAUSE.scope(
+            (entered.clone(), resume.clone()),
+            owner.map_key(&key, target.root_id(), expected.clone()),
+        ));
+        at_pause(&entered, writer.as_mut()).await;
+        assert_ne!(engine.verified_snapshot(&working).await?, before);
+        drop(writer);
+        resume.notify_one();
+        expect_mapping(&readers, &key, target.root_id(), &expected).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_cancel_after_promotion() -> Result<()> {
+        let (instance, mut owner, _, target, _) = fixture().await?;
+        let (secret, member) = generate_keypair();
+        let account = owner.account().database().clone();
+        let grant = account.new_transaction().await?;
+        grant.get_settings()?.set_auth_key(&member, AuthKey::active(None, Permission::Write(5))).await?;
+        grant.commit().await?;
+        owner.admin().await?.register_account_login(account.root_id(), secret, NewAccount::passwordless("member")).await?;
+        let mut editor = Box::pin(instance.login_account("member", "")).await?;
+        let observer = Box::pin(instance.login_account("member", "")).await?;
+        let previous = SigKey::from_pubkey(&member);
+        editor.map_key(&member, &target, previous.clone()).await?;
+        let revoke = account.new_transaction().await?;
+        revoke.get_settings()?.revoke_auth_key(&member).await?;
+        let id = revoke.commit().await?;
+        instance.demote_to_unverified(account.root_id(), &id).await?;
+        // Model a received, still Unverified revocation. Baseline both views
+        // without the access hook immediately promoting the tip again.
+        let readers = [editor, observer];
+        for reader in &readers {
+            crate::database::without_auto_verify(reader.tracked_database(&target)).await?;
+            assert_eq!(reader.key_mapping(&member, &target)?, Some(previous.clone()));
+        }
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let mut pass = Box::pin(DURABLE_PAUSE.scope((entered.clone(), resume.clone()), account.verify()));
+        at_pause(&entered, pass.as_mut()).await;
+        assert_eq!(instance.require_local_engine()?.get_verification_status(&id).await?, VerificationStatus::Verified);
+        drop(pass);
+        resume.notify_one();
+        tokio::time::timeout(DEADLINE, async {
+            while readers.iter().any(|reader| reader.key_mapping(&member, &target).is_ok()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("cancelled verification left revoked mappings live");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_completes_during_inventory_churn() -> Result<()> {
+        use crate::account::local_state::MappingSampleStep;
+        let (instance, mut owner, key, target, readers) = fixture().await?;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let view = view_for(&instance, owner.account().id());
+        let expected = SigKey::from_name("under-churn");
+        let reads = std::cell::Cell::new(0);
+        let churn = async {
+            loop {
+                entered.notified().await;
+                readers[1].tracked_database(&target).await.unwrap();
+                assert_eq!(readers[1].key_mapping(&key, &target).unwrap(), Some(expected.clone()));
+                reads.set(reads.get() + 1);
+                view.sample_steps.lock().unwrap().push_back(MappingSampleStep::Pause(entered.clone(), resume.clone()));
+                resume.notify_one();
+            }
+
+        };
+        view.sample_steps.lock().unwrap().push_back(MappingSampleStep::Pause(entered.clone(), resume.clone()));
+        tokio::select! {
+            _ = churn => unreachable!(),
+            result = owner.map_key(&key, &target, expected.clone()) => result?,
+            () = tokio::time::sleep(DEADLINE) => panic!("successful inventory reads starved the writer"),
+        }
+        assert!(reads.get() > 0);
+        for reader in readers {
+            assert_eq!(reader.key_mapping(&key, &target)?, Some(expected.clone()));
+        }
+        Ok(())
     }
 
     #[tokio::test]
