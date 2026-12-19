@@ -3,8 +3,9 @@
 use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use eidetica::{
-    Database, DatabaseKey, Error, Instance, NewAccount,
+    Database, DatabaseKey, Error, ID, Instance, NewAccount,
     auth::{AuthKey, KeyHint, Permission, PrivateKey, SigKey},
+    blob::{MAX_BLOB_AVAILABILITY_BATCH, MAX_WANTED_BLOBS, WantedBlobState},
     crdt::Doc,
     service::read_v1::{ReadClient, ReadError, ReadServer},
     state::{ReadScope, StateError, StateReader},
@@ -109,6 +110,162 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
     assert!(matches!(
         client.capture(&member, root).await,
         Err(ReadError::Denied)
+    ));
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn blob_status_sdk_wait_is_fixed_and_cancellation_keeps_wants()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("read.sock");
+    let (instance, mut account) = Instance::create_backend(
+        crate::helpers::test_backend().await,
+        NewAccount::passwordless("owner"),
+    )
+    .await?;
+    let database_key = account.get_default_key()?;
+    let database = account.create_database(Doc::new(), &database_key).await?;
+    let signer = PrivateKey::generate(); // No local login or database Read grant.
+    let x = ID::from_bytes(b"original fixed wait");
+    let y = instance
+        .put_blob(b"already available replacement".to_vec())
+        .await?;
+    let z = ID::from_bytes(b"wanted across cancellation");
+    database.set_wanted_blobs([x.clone()]).await?;
+
+    let server = ReadServer::bind(instance.clone(), &path)
+        .await?
+        .with_blob_status();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await?;
+    let mut cids = vec![y.clone(); MAX_BLOB_AVAILABILITY_BATCH];
+    cids.extend([x.clone(), y.clone(), x.clone()]);
+    let rows = client.blob_status(&signer, &cids).await?;
+    assert_eq!(rows, database.blob_status(&cids).await?);
+    assert!(rows[0].is_available());
+    assert_eq!(
+        rows[MAX_BLOB_AVAILABILITY_BATCH].state,
+        WantedBlobState::Pending { last_fetch: None }
+    );
+    assert!(client.blob_status(&signer, &[]).await?.is_empty());
+    assert!(matches!(
+        client
+            .blob_status(&signer, &vec![x.clone(); MAX_WANTED_BLOBS + 1])
+            .await,
+        Err(ReadError::LocalLimit)
+    ));
+    assert!(matches!(
+        client
+            .blob_status(&signer, &[database.root_id().clone()])
+            .await,
+        Err(ReadError::InvalidData(_))
+    ));
+
+    // The database's Verified cut is usable while the original blob is pending.
+    let read_key = DatabaseKey::new(account.get_signing_key(&database_key)?);
+    assert_eq!(
+        client
+            .capture(&read_key, database.root_id())
+            .await?
+            .at
+            .snapshot(),
+        &database.snapshot().await?
+    );
+    assert!(matches!(
+        client
+            .capture(&DatabaseKey::new(signer.clone()), database.root_id())
+            .await,
+        Err(ReadError::Denied)
+    ));
+
+    let original = [x];
+    {
+        let wait = client.wait_for_blobs(&signer, &original);
+        tokio::pin!(wait);
+        assert!(
+            timeout(Duration::from_millis(250), &mut wait)
+                .await
+                .is_err()
+        );
+        database.set_wanted_blobs([y.clone()]).await?;
+        assert!(
+            timeout(Duration::from_millis(500), &mut wait)
+                .await
+                .is_err(),
+            "wait retargeted to the available replacement"
+        );
+        instance.put_blob(b"original fixed wait".to_vec()).await?;
+        timeout(Duration::from_secs(5), wait).await??;
+    }
+    assert_eq!(database.wanted_blobs().await?, vec![y]);
+
+    database.set_wanted_blobs([z.clone()]).await?;
+    drop(client);
+    let client = ReadClient::connect(&path).await?;
+    assert_eq!(database.wanted_blobs().await?, vec![z.clone()]);
+    assert!(
+        !client
+            .blob_status(&signer, std::slice::from_ref(&z))
+            .await?[0]
+            .is_available()
+    );
+    assert!(
+        timeout(
+            Duration::from_millis(250),
+            client.wait_for_blobs(&signer, std::slice::from_ref(&z))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(database.wanted_blobs().await?, vec![z.clone()]);
+    instance
+        .put_blob(b"wanted across cancellation".to_vec())
+        .await?;
+    instance
+        .gc_blobs(eidetica::GcOptions {
+            max_total_bytes: None,
+            min_age_ms: 0,
+        })
+        .await?;
+    assert!(client.blob_status(&signer, &[z]).await?[0].is_available());
+
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task).await???;
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn blob_status_sdk_does_not_turn_storage_failure_into_pending()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("read.sock");
+    let backend = eidetica::backend::database::Sqlite::open(dir.path().join("status.db")).await?;
+    let (instance, _) =
+        Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+    // Use the disk tier, not an inline SQLite value.
+    let cid = instance.put_blob(vec![0xA5; 64 * 1024]).await?;
+    let server = ReadServer::bind(instance, &path).await?.with_blob_status();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await?;
+    let key = PrivateKey::generate();
+    let cids = [cid];
+    assert!(client.blob_status(&key, &cids).await?[0].is_available());
+    std::fs::remove_file(crate::helpers::only_blob_file(
+        &dir.path().join("status.db.blobs"),
+    ))?;
+    assert!(matches!(
+        client.blob_status(&key, &cids).await,
+        Err(ReadError::Incomplete)
+    ));
+    assert!(matches!(
+        client.wait_for_blobs(&key, &cids).await,
+        Err(ReadError::Incomplete)
     ));
     drop((client, stop));
     timeout(Duration::from_secs(5), task).await???;

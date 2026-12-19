@@ -1270,6 +1270,83 @@ async fn blob_wanted_fetch_asks_only_database_peers() {
     holder.sync.stop_server().await.unwrap();
 }
 
+#[cfg(all(unix, feature = "service-read-v1"))]
+#[tokio::test]
+async fn blob_status_v1_distinguishes_partial_receive_and_failed_fetch() {
+    use eidetica::{
+        PrivateKey,
+        service::read_v1::{ReadClient, ReadServer},
+    };
+    use tokio::sync::watch;
+
+    let holder = Node::new("holder", Transport::Http).await;
+    let mut receiver = Node::new("receiver", Transport::Http).await;
+    let database = receiver.database().await;
+    link(
+        &receiver.sync,
+        &holder.pubkey(),
+        holder.address.clone(),
+        Some(database.root_id()),
+    )
+    .await;
+    let bytes = data("available at the provider, not the receiver");
+    let partial = holder.instance.put_blob(bytes.clone()).await.unwrap();
+    let failed = ID::from_bytes(b"no valid provider");
+    assert_eq!(
+        database
+            .get_blob_range(&partial, 8..32)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&bytes[8..32])
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("status.sock");
+    let server = ReadServer::bind(receiver.instance.clone(), &socket)
+        .await
+        .unwrap()
+        .with_blob_status();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&socket).await.unwrap();
+    let signer = PrivateKey::generate();
+    let cids = [partial, failed.clone()];
+    let rows = client.blob_status(&signer, &cids).await.unwrap();
+    assert_eq!(rows[0].state, WantedBlobState::Pending { last_fetch: None });
+    assert!(database.wanted_blobs().await.unwrap().is_empty());
+
+    // Keep the verified range outside the wanted set. An unsuccessful round
+    // for the other CID mixes an actual absent answer with an invalid proof.
+    let corrupt = fake_peer(StatusCode::OK, vec![0xAB; 4096]).await;
+    link(
+        &receiver.sync,
+        &PrivateKey::generate().public_key(),
+        corrupt.address.clone(),
+        Some(database.root_id()),
+    )
+    .await;
+    database.share().await.unwrap();
+    database.set_wanted_blobs([failed.clone()]).await.unwrap();
+    fetched_outcome(&database, &failed, |a| a.absent == 1 && a.invalid == 1).await;
+    let rows = client.blob_status(&signer, &cids).await.unwrap();
+    assert_eq!(rows, database.blob_status(&cids).await.unwrap());
+    assert_eq!(rows[0].state, WantedBlobState::Pending { last_fetch: None });
+    assert!(
+        matches!(rows[1].state, WantedBlobState::Pending { last_fetch: Some(a) }
+        if a.providers == 2 && a.absent == 1 && a.invalid == 1 && !a.absent_from_all_queried())
+    );
+
+    drop((client, stop));
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    receiver.sync.stop_server().await.unwrap();
+    holder.sync.stop_server().await.unwrap();
+}
+
 /// A provider that answers blob reads only after `gate` opens.
 struct GatedPeer {
     address: Address,

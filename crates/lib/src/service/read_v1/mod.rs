@@ -4,6 +4,8 @@
 //! watches or peer operations. Every read proves a caller-held signer. Results
 //! identify the serving incarnation within the locally trusted socket, not an
 //! independently authenticated remote or an independently verified replica.
+//! Explicitly enabled blob status observes local named CIDs only; it does not
+//! expose registration ownership or imply database readiness.
 
 mod client;
 mod server;
@@ -55,5 +57,7 @@ impl Source {
     }
 }
 
+#[cfg(test)]
+mod blob_status_tests;
 #[cfg(test)]
 mod tests;
