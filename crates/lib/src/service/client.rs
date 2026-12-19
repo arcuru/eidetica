@@ -30,8 +30,10 @@ use crate::account::types::AccountInfo;
 use crate::auth::crypto::{PrivateKey, PublicKey};
 use crate::auth::types::SigKey;
 use crate::backend::{
-    InstanceMetadata, RecordMutations, RecordPage, RecordRange, StoreStateRequest,
+    BackendError, InstanceMetadata, RecordMutations, RecordPage, RecordRange, StoreStateRequest,
+    verify_blob_size,
 };
+use crate::blob::BlobRef;
 use crate::database::VerifiedStoreTip;
 use crate::entry::{Entry, ID};
 use crate::instance::{CallbackId, WeakInstance};
@@ -1506,6 +1508,37 @@ impl RemoteConnection {
         let resp = self.request_ok(ServiceRequest::GetBlob { cid }).await?;
         match resp {
             ServiceResponse::Blob(blob) => Ok(blob),
+            other => Err(unexpected_response("Blob", &other)),
+        }
+    }
+
+    pub(crate) async fn get_blob_ref_remote(
+        &self,
+        reference: &BlobRef,
+    ) -> crate::Result<Option<Vec<u8>>> {
+        let cid = reference.cid();
+        let declared = reference.size();
+        let resp = self
+            .request_ok(ServiceRequest::GetBlobRef {
+                cid: cid.clone(),
+                expected_size: declared,
+            })
+            .await?;
+        match resp {
+            ServiceResponse::Blob(blob) => {
+                if let Some(bytes) = &blob {
+                    verify_blob_size(cid, declared, bytes.len() as u64)?;
+                }
+                Ok(blob)
+            }
+            ServiceResponse::BlobRefSizeMismatch { actual } => {
+                Err(BackendError::BlobSizeMismatch {
+                    cid: cid.clone(),
+                    declared,
+                    actual,
+                }
+                .into())
+            }
             other => Err(unexpected_response("Blob", &other)),
         }
     }

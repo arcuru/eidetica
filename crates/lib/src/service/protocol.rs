@@ -461,6 +461,10 @@ pub enum ServiceRequest {
     /// Fetch raw blob bytes by content address. `None` on miss; the daemon never
     /// reveals anything beyond "these exact bytes for this exact CID".
     GetBlob { cid: ID },
+    /// Fetch only when the verified byte length matches the reference, without
+    /// refreshing recency on mismatch. Peers without this op must not fall back
+    /// to a raw read, which would refresh recency before the check.
+    GetBlobRef { cid: ID, expected_size: u64 },
     /// Store raw blob bytes under their content address. The daemon re-verifies
     /// `cid == hash(data)` and enforces the size cap; a mismatch is rejected.
     PutBlob { cid: ID, data: Vec<u8> },
@@ -556,10 +560,14 @@ pub enum ServiceResponse {
     MergeState(MergeState),
     /// Optional instance metadata
     InstanceMetadata(Option<InstanceMetadata>),
-    /// Raw blob bytes by content address (response to `ServiceRequest::GetBlob`
-    /// or `GetBlobRange`). `None` on miss. Whole-blob bytes are guaranteed to
+    /// Raw blob bytes by content address (`GetBlob`, `GetBlobRef` or
+    /// `GetBlobRange`). `None` on miss. Whole-blob bytes are guaranteed to
     /// hash to the requested CID; a range is the verified window of that blob.
     Blob(Option<Vec<u8>>),
+    /// Verified length of a held blob that did not match `GetBlobRef`.
+    BlobRefSizeMismatch {
+        actual: u64,
+    },
     /// Aggregate outcome of a blob GC pass (response to
     /// `ServiceRequest::GcBlobs`). Counts only — never the swept CID list.
     GcReport(GcReport),
@@ -634,6 +642,7 @@ const REQUEST_VARIANTS: &[&str] = &[
     "ExchangeLocalAccountState",
     "SignerChallenge",
     "GetBlob",
+    "GetBlobRef",
     "PutBlob",
     "GetBlobRange",
     "GcBlobs",
@@ -681,6 +690,7 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "LocalAccountStateExchanged",
     "SignerChallenge",
     "Blob",
+    "BlobRefSizeMismatch",
     "GcReport",
     "Entry",
     "Entries",
@@ -1500,6 +1510,10 @@ mod blob_compatibility_tests {
         let cid = ID::from_bytes(b"wire blob");
         for request in [
             ServiceRequest::GetBlob { cid: cid.clone() },
+            ServiceRequest::GetBlobRef {
+                cid: cid.clone(),
+                expected_size: 9,
+            },
             ServiceRequest::PutBlob {
                 cid: cid.clone(),
                 data: b"wire blob".to_vec(),
@@ -1521,6 +1535,7 @@ mod blob_compatibility_tests {
         }
         for response in [
             ServiceResponse::Blob(Some(vec![1, 2, 3])),
+            ServiceResponse::BlobRefSizeMismatch { actual: 9 },
             ServiceResponse::GcReport(GcReport {
                 evicted_count: 1,
                 reclaimed_bytes: 3,
@@ -1543,5 +1558,8 @@ mod blob_compatibility_tests {
             serde_json::from_str::<IncomingRequest>(r#"{"GetBlobRange":{"cid":""}}"#).is_err(),
             "malformed known op is not Unsupported"
         );
+        let cid = ID::from_bytes(b"wire blob");
+        let missing_size = format!(r#"{{"GetBlobRef":{{"cid":"{cid}"}}}}"#);
+        assert!(serde_json::from_str::<IncomingRequest>(&missing_size).is_err());
     }
 }

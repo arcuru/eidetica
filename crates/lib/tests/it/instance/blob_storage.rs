@@ -40,25 +40,60 @@ async fn test_instance_put_blob_ref_round_trip() {
 
 #[tokio::test]
 async fn test_instance_get_blob_ref_size_mismatch_rejected() {
-    let instance = blob_instance().await;
+    let (instance, _admin) = eidetica::Instance::create_backend(
+        Box::new(eidetica::backend::database::InMemory::new()),
+        eidetica::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
 
     let data = b"declared size will be wrong".to_vec();
     let cid = instance.put_blob(data.clone()).await.unwrap();
+    assert_blob_ref_recency(&instance, &instance, &cid, &data).await;
+}
 
-    // A reference whose declared size disagrees with the stored bytes is
-    // rejected — the CID pins identity, but length is checked separately.
-    let lying = BlobRef::new(cid, (data.len() + 1) as u64);
-    let err = instance
-        .get_blob_ref(&lying)
-        .await
-        .expect_err("declared-size mismatch must be rejected");
-    match err {
-        eidetica::Error::Backend(b) => assert!(
-            matches!(*b, BackendError::BlobSizeMismatch { .. }),
-            "expected BlobSizeMismatch, got {b:?}"
-        ),
-        other => panic!("expected Backend error, got {other:?}"),
-    }
+pub(crate) async fn assert_blob_ref_recency(
+    reader: &eidetica::Instance,
+    owner: &eidetica::Instance,
+    cid: &ID,
+    bytes: &[u8],
+) {
+    use crate::helpers::LocalBackendTestExt;
+
+    let engine = owner.backend().engine();
+    let aged = 1;
+    let accessed = async || {
+        engine
+            .all_blob_meta()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|meta| &meta.cid == cid)
+            .unwrap()
+            .last_accessed
+    };
+    engine.touch_blob_accessed(cid, aged).await.unwrap();
+    let actual = bytes.len() as u64;
+    let declared = actual + 1;
+    let wrong = BlobRef::new(cid.clone(), declared);
+    let err = reader.get_blob_ref(&wrong).await.unwrap_err();
+    assert!(matches!(err, eidetica::Error::Backend(e) if matches!(*e,
+        BackendError::BlobSizeMismatch { cid: ref id, declared: d, actual: a }
+            if id == cid && d == declared && a == actual)));
+    let after_mismatch = accessed().await;
+
+    let missing = BlobRef::new(ID::from_bytes(b"missing blob ref"), 1);
+    assert_eq!(reader.get_blob_ref(&missing).await.unwrap(), None);
+    let correct = BlobRef::new(cid.clone(), actual);
+    assert_eq!(
+        reader.get_blob_ref(&correct).await.unwrap().as_deref(),
+        Some(bytes)
+    );
+    assert!(accessed().await > aged, "valid hit refreshes recency");
+    assert_eq!(
+        after_mismatch, aged,
+        "size mismatch must not refresh recency"
+    );
 }
 
 #[tokio::test]

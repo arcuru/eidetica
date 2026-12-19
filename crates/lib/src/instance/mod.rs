@@ -1236,24 +1236,16 @@ impl Instance {
     /// [`BlobSizeMismatch`](crate::backend::errors::BackendError::BlobSizeMismatch).
     /// `Ok(None)` if the blob is not held locally.
     pub async fn get_blob_ref(&self, blob_ref: &crate::blob::BlobRef) -> Result<Option<Vec<u8>>> {
-        if blob_ref.size > crate::backend::DEFAULT_MAX_BLOB_BYTES as u64 {
-            return Err(crate::backend::errors::BackendError::BlobTooLarge {
-                size: blob_ref.size as usize,
-                max: crate::backend::DEFAULT_MAX_BLOB_BYTES,
-            }
-            .into());
+        crate::backend::validate_blob_size(usize::try_from(blob_ref.size).unwrap_or(usize::MAX))?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.remote_connection() {
+            crate::backend::validate_blob_cid(&blob_ref.cid)?;
+            return conn.get_blob_ref_remote(blob_ref).await;
         }
-        match self.get_blob(&blob_ref.cid).await? {
-            Some(bytes) if bytes.len() as u64 != blob_ref.size => {
-                Err(crate::backend::errors::BackendError::BlobSizeMismatch {
-                    cid: blob_ref.cid.clone(),
-                    declared: blob_ref.size,
-                    actual: bytes.len() as u64,
-                }
-                .into())
-            }
-            other => Ok(other),
-        }
+        self.get_blob_local_checked(&blob_ref.cid, |bytes| {
+            crate::backend::verify_blob_size(&blob_ref.cid, blob_ref.size, bytes.len() as u64)
+        })
+        .await
     }
 
     /// The single blob-persist path: write bytes through the seam (which

@@ -635,12 +635,14 @@ This is a **fully trusted local-client** v1. Filesystem access to the socket gra
 
 ## Local blob operations
 
-`GetBlob`, `PutBlob`, `GetBlobRange` and `GcBlobs` require an authenticated session and operate on daemon-local storage only.
+`GetBlob`, `GetBlobRef`, `PutBlob`, `GetBlobRange` and `GcBlobs` require an authenticated session and operate on daemon-local storage only.
 They carry neither a Database root nor an acting identity; naming a CID permits reading it, but never enumerating stored CIDs.
 Puts re-verify the CID and the 64 MiB byte limit.
 Window reads use the persisted Bao outboard; GC shares the local publication/read lock and returns only aggregate counts.
 Backend retention records are internal substrate; no application pin/unpin operation is exposed.
 The daemon checks the actual verified whole or range response against the service-frame budget before stamping access, within the same lock used by GC.
+`GetBlobRef` also checks the reference's declared length under that lock; a mismatch returns only the actual length and does not stamp access.
+Clients do not fall back to `GetBlob` when the daemon does not support `GetBlobRef`.
 An oversized response returns `BlobResponseTooLarge` without refreshing recency, so a client can continue with smaller ranges on the same connection.
 The frame cap remains 64 MiB and is independent of the blob byte cap.
 See [Blob Storage](../user_guide/concepts/blobs.md).

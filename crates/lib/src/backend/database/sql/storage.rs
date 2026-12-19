@@ -12,7 +12,7 @@ use crate::backend::errors::BackendError;
 use crate::backend::{
     BlobMeta, CacheScope, DEFAULT_MAX_BLOB_BYTES, InstanceMetadata, InstanceSecrets,
     RecordMutations, RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle,
-    StoreStateRequest, VerificationStatus, private_cache,
+    StoreStateRequest, VerificationStatus, private_cache, verify_blob_size,
 };
 use crate::entry::{Entry, ID};
 
@@ -1449,18 +1449,6 @@ fn blob_size(cid: &ID, size: i64) -> Result<u64> {
         .into());
     }
     Ok(size)
-}
-
-pub(super) fn verify_blob_size(cid: &ID, declared: u64, actual: u64) -> Result<()> {
-    if declared != actual {
-        return Err(BackendError::BlobSizeMismatch {
-            cid: cid.clone(),
-            declared,
-            actual,
-        }
-        .into());
-    }
-    Ok(())
 }
 
 fn blob_inline_missing(cid: &ID) -> crate::Error {

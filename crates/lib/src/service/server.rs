@@ -24,7 +24,7 @@ use crate::auth::types::{Permission, SigKey};
 use crate::auth::validation::permissions::resolve_identity_permission;
 use crate::backend::{
     BackendError, CacheScope, StagingToken, StoreStateLifecycle, StoreStateRequest,
-    VerificationStatus, private_cache::SIGNER_SCOPE_PREFIX,
+    VerificationStatus, private_cache::SIGNER_SCOPE_PREFIX, validate_blob_size, verify_blob_size,
 };
 use crate::database::{Database, store_tips::StoreTipObservation};
 use crate::entry::ID;
@@ -1027,6 +1027,25 @@ async fn dispatch_inner(
                 .get_blob_local_checked(&cid, ensure_blob_fits)
                 .await?;
             Ok(ServiceResponse::Blob(blob))
+        }
+        ServiceRequest::GetBlobRef { cid, expected_size } => {
+            require_authenticated(state, "GetBlobRef")?;
+            validate_blob_size(usize::try_from(expected_size).unwrap_or(usize::MAX))?;
+            let mut mismatch = None;
+            let result = instance
+                .get_blob_local_checked(&cid, |bytes| {
+                    let actual = bytes.len() as u64;
+                    // Only translate a verified reference mismatch, not a
+                    // storage error that prevented verification in the first place.
+                    verify_blob_size(&cid, expected_size, actual)
+                        .inspect_err(|_| mismatch = Some(actual))?;
+                    ensure_blob_fits(bytes)
+                })
+                .await;
+            if let Some(actual) = mismatch {
+                return Ok(ServiceResponse::BlobRefSizeMismatch { actual });
+            }
+            result.map(ServiceResponse::Blob)
         }
         ServiceRequest::PutBlob { cid, data } => {
             require_authenticated(state, "PutBlob")?;
