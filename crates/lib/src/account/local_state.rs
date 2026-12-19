@@ -827,7 +827,7 @@ pub(crate) async fn update(
                 .await
             {
                 Err(error) if !private_changed && working_set_conflict(&error) => continue,
-                Err(error) if private_changed => return Err(partial_update(error)),
+                Err(error) if private_changed => return Err(after_private_update(error)),
                 result => result?,
             }
         }
@@ -855,6 +855,17 @@ async fn managed_write_basis(
 fn working_set_conflict(error: &Error) -> bool {
     matches!(error, Error::Transaction(error)
         if matches!(error.as_ref(), TransactionError::LocalAccountStateConflict))
+}
+
+fn after_private_update(source: Error) -> Error {
+    // A sync failure after the signed commit leaves both custody and the
+    // public description durable. Do not misreport it as missing metadata.
+    if matches!(&source, Error::Account(error)
+        if matches!(error.as_ref(), super::AccountError::LocalStateSyncPending { .. }))
+    {
+        return source;
+    }
+    partial_update(source)
 }
 
 pub(super) fn partial_update(source: Error) -> Error {
@@ -900,7 +911,7 @@ pub(super) async fn recover_key_description(
         }
         Err(super::AccountError::LocalStateContended.into())
     };
-    recover.await.map_err(partial_update)
+    recover.await.map_err(after_private_update)
 }
 
 impl LocalScope {

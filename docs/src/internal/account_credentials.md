@@ -191,8 +191,11 @@ No old plaintext credential record or historical key is imported or converted.
 `_sync` retains the daemon's installation-local bootstrap request lifecycle and derived combined settings; it is not the shared Account inventory.
 At startup, sync reads per-login activation from native records on native storage or Account-scoped activation from the managed working database when the device has Read. Supported preference writes request recomputation.
 The stored preference change token hashes only sorted activation data, not private keys or encrypted key bytes.
-Failure to recompute can follow successful local persistence and remains an error for the affected writer; retry explicitly.
-An unreadable managed Account does not prevent startup or confirmed edits by other Accounts. If even its policy keys are unknown, dependency inheritance stays blocked until reconciliation succeeds. A missing derived policy alone never permits inheritance: sync checks current verified working keys for direct policies, including writes still awaiting projection.
+A denied device Read leaves that Account's contribution disabled; a tracking read failure still leaves the affected writer's reconciliation pending even if the direct policy keys are known.
+An unreadable managed Account does not prevent startup or confirmed edits by other Accounts.
+If even its policy keys are unknown, dependency inheritance stays blocked until reconciliation succeeds.
+A missing derived policy alone never permits inheritance: sync checks current verified working keys for direct policies, including writes still awaiting projection.
+Retry a pending preference edit with the same inputs; for a key import that reports `LocalStateSyncPending`, the key and its description are already durable, so log in again rather than re-importing it.
 The periodic timer takes the shortest confirmed interval, including intervals on disabled rows. Each refresh rechecks device Read for managed contributions and falls back to 300 seconds when none remain.
 
 Embedded convenience path:

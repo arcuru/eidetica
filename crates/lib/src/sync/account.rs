@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Sync, SyncError, account_sync_manager::AccountSyncManager};
 use crate::{
-    Instance, Result, Snapshot,
+    Error, Instance, Result, Snapshot,
     account::{AccountStatus, SyncSettings, TrackedDatabase, local_db, local_state},
     backend::LocalAccountStateFormat,
     entry::ID,
@@ -12,9 +12,8 @@ use crate::{
 };
 
 /// Tracked databases for one login, read without any unlocked key. Managed
-/// working state is read through the Instance's device grant; when that read
-/// is unavailable, reconciliation shares nothing for this login rather than
-/// acting on unconfirmed preferences, and retries on the next reconciliation.
+/// working state is read through the Instance's device grant. Denial is an
+/// inactive contribution; a failed observation also leaves reconciliation pending.
 async fn read_tracked(
     instance: &crate::Instance,
     login_id: &str,
@@ -23,19 +22,13 @@ async fn read_tracked(
 ) -> Result<Option<BTreeMap<String, TrackedDatabase>>> {
     #[cfg(test)]
     if tests::fail_tracking_read(account_id) {
-        return Ok(None);
+        return Err(std::io::Error::other("injected tracking read failure").into());
     }
     if !managed {
         let scope = local_state::LocalScope::background(login_id, account_id);
         return Ok(Some(local_state::read(instance, &scope).await?.databases));
     }
-    match Box::pin(local_db::read_tracking(instance, account_id)).await {
-        Ok(tracked) => Ok(Some(tracked)),
-        Err(error) => {
-            tracing::warn!(%login_id, %error, "local Account state reconciliation unavailable");
-            Ok(None)
-        }
-    }
+    Box::pin(local_db::read_tracking(instance, account_id)).await
 }
 
 async fn login_records(instance: &Instance) -> Result<Vec<(String, crate::account::AccountInfo)>> {
@@ -300,10 +293,22 @@ impl Sync {
         let mut unchanged_native = HashSet::new();
         let mut presence = HashMap::<String, HashSet<ID>>::new();
         let mut unknown_presence = false;
-        let mut requested_pending = false;
+        let mut requested_error: Option<Error> = None;
         let mut additions = BTreeMap::<ID, Vec<String>>::new();
         for (source, (login, account)) in active.iter().filter(|(source, _)| selected(source)) {
-            let rows = read_tracked(&instance, login, account, managed).await?;
+            let requested = matches!(request, Reconcile::Restore)
+                || matches!(request, Reconcile::Changed(_, id) if id == account);
+            let rows = match read_tracked(&instance, login, account, managed).await {
+                Ok(rows) => rows,
+                Err(error) if managed => {
+                    tracing::warn!(%account, %error, "local sync tracking unavailable");
+                    if requested && requested_error.is_none() {
+                        requested_error = Some(error);
+                    }
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             let token = rows
                 .as_ref()
                 .map(|rows| activation_token(rows, managed))
@@ -339,8 +344,11 @@ impl Sync {
                         }
                         Err(error) => {
                             unknown_presence = true;
-                            requested_pending |= matches!(request, Reconcile::Restore)
-                                || matches!(request, Reconcile::Changed(_, id) if id == account);
+                            if requested {
+                                requested_error.get_or_insert_with(|| {
+                                    SyncError::AccountPolicyPresenceUnavailable.into()
+                                });
+                            }
                             tracing::warn!(%account, %error, "local sync policy presence unavailable");
                         }
                     }
@@ -446,8 +454,8 @@ impl Sync {
         }
         // Startup and unrelated edits can use confirmed direct policies.
         // Only the affected writer (or a strict restore) needs to retry.
-        if requested_pending {
-            return Err(SyncError::AccountPolicyPresenceUnavailable.into());
+        if let Some(error) = requested_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -961,8 +969,8 @@ mod tests {
         tx.commit().await?;
         assert!(
             local_db::read_tracking(&instance, account.root_id())
-                .await
-                .is_err()
+                .await?
+                .is_none()
         );
         let (write, decision) = FAIL_POLICY_PRESENCE
             .scope(account.root_id().clone(), async {
@@ -1146,8 +1154,8 @@ mod tests {
         tx.commit().await?;
         assert!(
             local_db::read_tracking(&instance, account.root_id())
-                .await
-                .is_err(),
+                .await?
+                .is_none(),
             "the revoked device must not be able to read managed preferences"
         );
         assert!(
@@ -1246,13 +1254,14 @@ mod tests {
         assert!(restored.sync().is_none());
         assert!(
             local_db::read_tracking(&restored, first.account().id())
-                .await
-                .is_err()
+                .await?
+                .is_none()
         );
 
         assert!(
             local_db::read_tracking(&restored, second.account().id())
                 .await?
+                .unwrap()
                 .get(&allowed.root_id().to_string())
                 .is_some_and(|row| row.sync_settings.sync_enabled),
             "the restored device must be able to read the imported enabled preference"
@@ -1326,8 +1335,8 @@ mod tests {
         revoke.commit().await?;
         assert!(
             local_db::read_tracking(&restored, second.account().id())
-                .await
-                .is_err(),
+                .await?
+                .is_none(),
             "the revoked restored device must not be able to read managed preferences"
         );
         assert!(restored.sync().is_none());
