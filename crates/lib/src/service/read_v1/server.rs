@@ -249,8 +249,8 @@ impl reads_server::Reads for ReadService {
             check_proof_deadline(&budget)?;
             drop(input);
             let deadline = Instant::now() + work_timeout;
-            budget.send_replace(Budget { deadline, proof: false });
-            let mut body = std::pin::pin!(produce(&instance, admission.as_deref(), producer, plan, deadline));
+            budget.send_replace(Budget { deadline, phase: Phase::Work });
+            let mut body = std::pin::pin!(produce(&instance, admission.as_deref(), producer, plan, &budget));
             while let Some(item) = body.next().await {
                 match item {
                     Ok(frame) => yield frame,
@@ -265,22 +265,29 @@ impl reads_server::Reads for ReadService {
 #[derive(Clone, Copy)]
 struct Budget {
     deadline: Instant,
-    proof: bool,
+    phase: Phase,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Proof,
+    Work,
+    MaskedCut,
 }
 
 impl Budget {
     fn proof() -> Self {
         Self {
             deadline: Instant::now() + PROOF_TIMEOUT,
-            proof: true,
+            phase: Phase::Proof,
         }
     }
 
     fn expired(self) -> Result<ReadFrame, Status> {
-        if self.proof {
-            Err(Status::deadline_exceeded("read proof timed out"))
-        } else {
-            failure(ReadError::Limit)
+        match self.phase {
+            Phase::Proof => Err(Status::deadline_exceeded("read proof timed out")),
+            Phase::Work => failure(ReadError::Limit),
+            Phase::MaskedCut => failure(ReadError::Denied),
         }
     }
 }
@@ -408,7 +415,7 @@ fn produce<'a>(
     admission: Option<&'a StateAdmission>,
     producer: [u8; 16],
     plan: Plan,
-    deadline: Instant,
+    budget: &'a watch::Sender<Budget>,
 ) -> impl Stream<Item = Result<ReadFrame, ReadError>> + 'a {
     async_stream::try_stream! {
         // Native credential records cannot be reached through this endpoint.
@@ -421,7 +428,7 @@ fn produce<'a>(
             max_bytes: READ_BYTES,
             max_discovered: READ_DISCOVERED,
             max_edges: READ_EDGES,
-            deadline,
+            deadline: budget.borrow().deadline,
         };
         let reader = StateReader::from_proven_signer(instance, plan.key.clone(), &plan.identity)
             .with_admission(admission);
@@ -433,7 +440,10 @@ fn produce<'a>(
                 context
             }
             Operation::State { at, store } => {
-                let projection = reader.read_doc_bounded(&plan.context(at), store, limits)
+                let projection = reader.read_doc_bounded_with_cut_mask(&plan.context(at), store, limits, |hide| {
+                    // Retain the last phase even if the watchdog drops the engine future.
+                    budget.send_modify(|budget| budget.phase = if hide { Phase::MaskedCut } else { Phase::Work });
+                })
                     .await.map_err(engine_error)?;
                 let body = encode_doc(&projection.value);
                 drop(projection);

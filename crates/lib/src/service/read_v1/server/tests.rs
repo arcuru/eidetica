@@ -337,12 +337,10 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
         let deadline = Instant::now() + Duration::from_secs(1);
         let (budget, timer) = watch::channel(Budget {
             deadline,
-            proof: false,
+            phase: Phase::Work,
         });
         let response = async_stream::try_stream! {
-            // Like a real response, keep the budget sender alive through cancellation.
-            let _budget = budget;
-            let mut frames = std::pin::pin!(produce(&response_instance, None, [0; 16], plan, deadline));
+            let mut frames = std::pin::pin!(produce(&response_instance, None, [0; 16], plan, &budget));
             while let Some(frame) = frames.next().await {
                 yield match frame { Ok(frame) => frame, Err(error) => failure(error)? };
             }
