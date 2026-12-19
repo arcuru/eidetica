@@ -57,6 +57,7 @@ async fn read_policy_presence(instance: &Instance, account: &ID) -> Result<Vec<I
 type TrackingRows = BTreeMap<String, TrackedDatabase>;
 
 enum Reconcile<'a> {
+    Restore,
     All,
     Changed(&'a str, &'a ID),
     Remove(&'a str),
@@ -101,14 +102,33 @@ impl AccountSyncManager<'_> {
         {
             return Ok(stored);
         }
-        // A missing row cannot prove the absence of a direct opt-out when
-        // reconciliation could not verify one of the Accounts' policy keys.
+        // The working write and its projection are separate commits. Even a
+        // complete projection can predate the first direct opt-out. Only a
+        // current verified absence permits inheritance; presence alone never
+        // enables serving. Preserve the fence until a failed scan is repaired.
         let Some(policy) = stored else {
-            return if self.incomplete_policy_presence().await? {
-                Err(SyncError::AccountPolicyPresenceUnavailable.into())
-            } else {
-                Ok(None)
-            };
+            if self.incomplete_policy_presence().await? {
+                return Err(SyncError::AccountPolicyPresenceUnavailable.into());
+            }
+            let records = login_records(instance).await?;
+            // Never wait on a projection from its own commit hook. If the
+            // alias exclusions are in flux, conservatively check every login.
+            let excluded = instance
+                .sync()
+                .and_then(|sync| sync.reconciliation.try_lock().ok().map(|ids| ids.clone()));
+            let mut checked = HashSet::new();
+            for (login, info) in records {
+                if info.status == AccountStatus::Active
+                    && !excluded.as_ref().is_some_and(|ids| ids.contains(&login))
+                    && checked.insert(info.account_id.clone())
+                    && read_policy_presence(instance, &info.account_id)
+                        .await?
+                        .contains(target)
+                {
+                    return Ok(Some(SyncSettings::disabled()));
+                }
+            }
+            return Ok(None);
         };
         if !policy.sync_enabled {
             return Ok(Some(policy));
@@ -162,7 +182,7 @@ impl Sync {
         if !direct.is_empty() {
             tx.commit().await?;
         }
-        sync.reconcile_account_settings().await
+        sync.project_account_settings(Reconcile::Restore).await
     }
 
     // === AccountSession Synchronization Methods ===
@@ -265,9 +285,9 @@ impl Sync {
                 )
             })
             .collect();
-        let all = managed || matches!(request, Reconcile::All);
+        let all = managed || matches!(request, Reconcile::All | Reconcile::Restore);
         let only = match request {
-            Reconcile::All => None,
+            Reconcile::All | Reconcile::Restore => None,
             Reconcile::Changed(login, account) => Some(source_id(managed, login, account)),
             Reconcile::Remove(login) => Some(login.to_owned()),
         };
@@ -280,6 +300,7 @@ impl Sync {
         let mut unchanged_native = HashSet::new();
         let mut presence = HashMap::<String, HashSet<ID>>::new();
         let mut unknown_presence = false;
+        let mut requested_pending = false;
         let mut additions = BTreeMap::<ID, Vec<String>>::new();
         for (source, (login, account)) in active.iter().filter(|(source, _)| selected(source)) {
             let rows = read_tracked(&instance, login, account, managed).await?;
@@ -318,6 +339,8 @@ impl Sync {
                         }
                         Err(error) => {
                             unknown_presence = true;
+                            requested_pending |= matches!(request, Reconcile::Restore)
+                                || matches!(request, Reconcile::Changed(_, id) if id == account);
                             tracing::warn!(%account, %error, "local sync policy presence unavailable");
                         }
                     }
@@ -421,7 +444,9 @@ impl Sync {
         if changed {
             tx.commit().await?;
         }
-        if unknown_presence {
+        // Startup and unrelated edits can use confirmed direct policies.
+        // Only the affected writer (or a strict restore) needs to retry.
+        if requested_pending {
             return Err(SyncError::AccountPolicyPresenceUnavailable.into());
         }
         Ok(())
