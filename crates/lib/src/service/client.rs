@@ -574,19 +574,16 @@ impl RemoteConnection {
         root_id: ID,
         key: &DatabaseKey,
     ) -> crate::Result<()> {
-        let mut identity = key.identity().clone();
+        let identity = key.identity().clone();
         let pubkey = key.public_key();
-        if let Some(claimed) = &identity.hint().pubkey
-            && *claimed != pubkey
-        {
+        // Account handles bind their identity to their actual signer at
+        // construction. Do not rewrite the hint or use the connection login.
+        if identity.hint().pubkey.as_ref() != Some(&pubkey) {
             return Err(AuthError::SigningKeyMismatch {
-                reason: format!("pubkey '{pubkey}' but identity claims '{claimed}'"),
+                reason: "configured identity does not claim the signing public key".into(),
             }
             .into());
         }
-        // Preserve the delegation path and bind the request to the actual
-        // signer, even if this connection is logged in with another key.
-        identity.hint_mut().pubkey = Some(pubkey);
         match self
             .clone()
             .with_signer(key.signing_key().clone())

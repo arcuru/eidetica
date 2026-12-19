@@ -2124,8 +2124,14 @@ async fn gate_tree_permission(
         }
         result => result?,
     };
-    let auth_settings = match database.live_auth_settings().await {
-        Ok(settings) => settings,
+    let authority: crate::Result<_> = async {
+        let cut = database.live_auth_snapshot().await?;
+        let auth = database.auth_settings_at(&cut).await?;
+        Ok((cut, auth))
+    }
+    .await;
+    let (cut, auth_settings) = match authority {
+        Ok(authority) => authority,
         Err(error) if matches!(gate, TreeGate::CheckWrite) => {
             return Err(target_unavailable(error));
         }
@@ -2133,7 +2139,10 @@ async fn gate_tree_permission(
     };
 
     let mode = if matches!(gate, TreeGate::CheckWrite) {
-        LiveMode::WriteCheck
+        LiveMode::WriteCheck {
+            tree: tree_id,
+            cut: &cut,
+        }
     } else {
         LiveMode::Live
     };

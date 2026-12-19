@@ -307,14 +307,28 @@ async fn exercise_reference_writes(
     // reference-write check may refresh those tips.
     if client.backend().local_engine().is_some() {
         assert_eq!(
-            stale.account().database().current_permission().await.unwrap(),
+            stale
+                .account()
+                .database()
+                .current_permission()
+                .await
+                .unwrap(),
             Permission::Write(2)
         );
     }
-    assert_preallocation_failure(server, owner, &mut stale, permission_denied, "Read-era path")
-        .await;
+    assert_preallocation_failure(
+        server,
+        owner,
+        &mut stale,
+        permission_denied,
+        "Read-era path",
+    )
+    .await;
     let before = account.snapshot().await.unwrap();
-    let error = stale.set_reference(APP, ALIAS, &direct_root).await.unwrap_err();
+    let error = stale
+        .set_reference(APP, ALIAS, &direct_root)
+        .await
+        .unwrap_err();
     assert!(permission_denied(&error), "Read-era link: {error:?}");
     assert_eq!(account.snapshot().await.unwrap(), before);
 

@@ -878,7 +878,8 @@ impl AccountSession {
     // are outside the DAG. A reference grants no access and activates nothing.
 
     /// Validate an alias and check whether this session's Account signing key
-    /// has Write permission under the current accepted Account Auth.
+    /// has Write permission under the current accepted Account Auth and can
+    /// use its configured signing identity at the checked Account frontier.
     ///
     /// Names must be nonempty and contain no dots. This does not read the
     /// reference value, open a target, or write reference data or Auth. The
