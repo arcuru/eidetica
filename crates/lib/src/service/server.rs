@@ -1023,10 +1023,9 @@ async fn dispatch_inner(
         // serves any blob the caller names and never enumerates what it holds.
         ServiceRequest::GetBlob { cid } => {
             require_authenticated(state, "GetBlob")?;
-            // `get_blob_local` codec-gates (raw `0x55` only) and routes through
-            // the seam — on a daemon that is the in-process engine.
-            let blob = instance.get_blob_local(&cid).await?;
-            ensure_blob_fits(blob.as_deref())?;
+            let blob = instance
+                .get_blob_local_checked(&cid, ensure_blob_fits)
+                .await?;
             Ok(ServiceResponse::Blob(blob))
         }
         ServiceRequest::PutBlob { cid, data } => {
@@ -1049,8 +1048,9 @@ async fn dispatch_inner(
             // Local windowed serve: read only `[start, end)` from the daemon's
             // store (codec-gated, no peer fetch — same local-only semantics as
             // `GetBlob`), never whole-loading a large blob.
-            let blob = instance.get_blob_range_local(&cid, start..end).await?;
-            ensure_blob_fits(blob.as_deref())?;
+            let blob = instance
+                .get_blob_range_local_checked(&cid, start..end, ensure_blob_fits)
+                .await?;
             Ok(ServiceResponse::Blob(blob))
         }
         ServiceRequest::GcBlobs { opts } => {
@@ -1713,24 +1713,22 @@ fn random_token() -> String {
 /// leave the client waiting on a reply that never arrives. Blob bytes encode as
 /// a JSON number array, so the encoded length is computed from the bytes
 /// without serializing them.
-fn ensure_blob_fits(blob: Option<&[u8]>) -> crate::Result<()> {
-    if let Some(bytes) = blob {
-        let digits: usize = bytes
-            .iter()
-            .map(|&b| match b {
-                0..=9 => 1,
-                10..=99 => 2,
-                _ => 3,
-            })
-            .sum();
-        let encoded = 2 + digits + bytes.len().saturating_sub(1);
-        if encoded > crate::service::protocol::MAX_RECORD_CHUNK_BYTES as usize {
-            return Err(crate::backend::BackendError::BlobResponseTooLarge {
-                size: bytes.len(),
-                encoded_bytes: encoded,
-            }
-            .into());
+fn ensure_blob_fits(bytes: &[u8]) -> crate::Result<()> {
+    let digits: usize = bytes
+        .iter()
+        .map(|&b| match b {
+            0..=9 => 1,
+            10..=99 => 2,
+            _ => 3,
+        })
+        .sum();
+    let encoded = 2 + digits + bytes.len().saturating_sub(1);
+    if encoded > crate::service::protocol::MAX_RECORD_CHUNK_BYTES as usize {
+        return Err(crate::backend::BackendError::BlobResponseTooLarge {
+            size: bytes.len(),
+            encoded_bytes: encoded,
         }
+        .into());
     }
     Ok(())
 }

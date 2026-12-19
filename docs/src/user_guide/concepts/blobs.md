@@ -35,7 +35,8 @@ A CID establishes content identity, not confidentiality or permission to execute
 InMemory keeps blob bytes in memory and includes them in its saved snapshots.
 SQLite and PostgreSQL persist blob metadata and Bao outboards in SQL.
 SQL backends with a blob directory keep bytes up to 16 KiB inline and larger blobs in files owned by individual SQL rows.
-File publication writes and syncs a temporary file, atomically renames it and syncs its directory before committing its SQL row.
+File publication flushes and syncs a temporary file, atomically renames it and syncs the blob directory and its ancestors before committing its SQL row.
+The backend process must be able to open and sync each of those directories for publication to succeed.
 Independent databases sharing a directory do not share physical files, even when they store the same CID.
 Back up the SQL database and its blob directory together while the backend is stopped; a restored copy must use its own copy of the files.
 Opening one persistent backend from multiple Instances is unsupported; use the daemon for shared access.
@@ -67,8 +68,9 @@ println!("{} bytes reclaimed", report.reclaimed_bytes);
 `max_total_bytes: None` collects every eligible blob.
 Otherwise GC evicts eligible blobs in least-recently-used order until the total is at or below the target, or only protected blobs remain.
 The default grace window is 60 seconds since the last put or successful read.
-GC, reads, publication and access stamping share a lock so a sweep cannot collect an in-flight operation's bytes.
-The engine rechecks pins at deletion and commits the row deletion durably before unlinking its file.
+GC shares a lock with publication, reads and access stamping, so it cannot collect a blob between reading its bytes and refreshing its recency.
+Candidate selection is not final: the engine rechecks pins at eviction so a newly pinned blob is kept.
+For file-backed blobs the engine commits the row deletion durably before unlinking its file.
 Reports contain aggregate counts and byte totals, never a hosted CID inventory.
 Collection is explicit; it does not scan for or remove orphan files left by interrupted writes/deletes.
 
@@ -80,5 +82,6 @@ The existing authenticated-session requirement remains; no blob inventory or ret
 The service frame limit remains 64 MiB, independently of the blob limit.
 JSON encoding can make a blob below the byte cap too large for one frame.
 Oversized requests and responses return an error without closing the connection.
+Reads refused by the service frame budget do not refresh the blob's GC grace window.
 Read smaller ranges when a whole response does not fit.
 Network blob transfer is not provided by this local API.

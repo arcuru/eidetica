@@ -1278,17 +1278,25 @@ impl Instance {
     /// in-process engine; on a remote instance it is the daemon's own store
     /// (still not a peer fetch). Returns `Ok(None)` if absent.
     pub async fn get_blob_local(&self, cid: &ID) -> Result<Option<Vec<u8>>> {
+        self.get_blob_local_checked(cid, |_| Ok(())).await
+    }
+
+    /// Check a verified hit before refreshing recency, under the same lock as GC.
+    pub(crate) async fn get_blob_local_checked(
+        &self,
+        cid: &ID,
+        check: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
         crate::backend::validate_blob_cid(cid)?;
         let _guard = self.inner.blob_lock.lock().await;
         let blob = self.inner.backend.get_blob(cid).await?;
-        // Stamp last-access on a local hit so LRU eviction reflects reads.
-        // Range reads stamp in `encode_blob_range_local` too. On a remote
-        // backend the daemon stamps its own reads.
-        if blob.is_some()
-            && let Some(engine) = self.inner.backend.local_engine()
-        {
-            let now = self.inner.clock.now_millis() as i64;
-            engine.touch_blob_accessed(cid, now).await?;
+        if let Some(bytes) = &blob {
+            check(bytes)?;
+            // On a remote backend the daemon stamps its own reads.
+            if let Some(engine) = self.inner.backend.local_engine() {
+                let now = self.inner.clock.now_millis() as i64;
+                engine.touch_blob_accessed(cid, now).await?;
+            }
         }
         Ok(blob)
     }
@@ -1317,46 +1325,43 @@ impl Instance {
                 .get_blob_range_remote(cid.clone(), range.start, range.end)
                 .await;
         }
-        self.get_blob_range_local(cid, range).await
+        self.get_blob_range_local_checked(cid, range, |_| Ok(()))
+            .await
     }
 
-    /// Windowed blob range read from **local storage only** (the in-process
-    /// engine; never sync peers, never the whole blob). `Ok(None)` if this
-    /// instance has no local engine or the blob is absent. Stamps last-access on
-    /// a hit so LRU eviction reflects reads. This is the daemon's serve
-    /// path for a client's [`get_blob_range`](Self::get_blob_range).
-    pub(crate) async fn get_blob_range_local(
+    /// Read and verify just the local window with its persisted Bao outboard.
+    /// Check the decoded bytes before refreshing recency, under the GC lock.
+    /// Returns `Ok(None)` if there is no local engine or the blob is absent.
+    pub(crate) async fn get_blob_range_local_checked(
         &self,
         cid: &ID,
         range: std::ops::Range<u64>,
+        check: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<Option<Vec<u8>>> {
         crate::backend::validate_blob_cid(cid)?;
-        if self.inner.backend.local_engine().is_none() {
+        let Some(engine) = self.inner.backend.local_engine() else {
             return Ok(None);
-        }
-        // Reuse the persisted outboard and validated window.
-        // A verified put alone cannot protect later reads from disk corruption.
-        match self.encode_blob_range_local(cid, range.clone()).await? {
-            Some(encoded) => Ok(Some(crate::blob::bao::decode_range(cid, range, &encoded)?)),
-            None => Ok(None),
-        }
+        };
+        let _guard = self.inner.blob_lock.lock().await;
+        let Some(encoded) =
+            Self::encode_blob_range_local(engine.as_ref(), cid, range.clone()).await?
+        else {
+            return Ok(None);
+        };
+        let bytes = crate::blob::bao::decode_range(cid, range, &encoded)?;
+        check(&bytes)?;
+        let now = self.inner.clock.now_millis() as i64;
+        engine.touch_blob_accessed(cid, now).await?;
+        Ok(Some(bytes))
     }
 
-    /// Encode a bao verified-streaming range from **local storage only** (no
-    /// peer fetch), reading just the chunk-aligned window bytes plus the
-    /// persisted outboard — never the whole blob. Returns `Ok(None)` if the
-    /// blob is not held locally. Requires a
-    /// local engine (only a node with storage serves); a non-raw `cid` is
-    /// rejected with
-    /// [`BlobInvalidCodec`](crate::backend::errors::BackendError::BlobInvalidCodec).
-    pub(crate) async fn encode_blob_range_local(
-        &self,
+    /// Read and encode the chunk-aligned window without stamping access.
+    /// The caller holds the GC lock across read, admission and stamping.
+    async fn encode_blob_range_local(
+        engine: &dyn BackendImpl,
         cid: &ID,
         range: std::ops::Range<u64>,
     ) -> Result<Option<Vec<u8>>> {
-        crate::backend::validate_blob_cid(cid)?;
-        let _guard = self.inner.blob_lock.lock().await;
-        let engine = self.local_blob_engine()?;
         let Some((size, outboard)) = engine.get_blob_header(cid).await? else {
             return Ok(None);
         };
@@ -1383,16 +1388,13 @@ impl Instance {
             &window_bytes,
             range,
         )?;
-        // Only a successfully verified read refreshes the GC grace window.
-        let now = self.inner.clock.now_millis() as i64;
-        engine.touch_blob_accessed(cid, now).await?;
         Ok(Some(encoded))
     }
 
     // === Local blob garbage collection ===
 
-    /// Storage for local range verification and GC. Connected clients route
-    /// those operations to their daemon before reaching this helper.
+    /// Storage for local GC. Connected clients route GC to their daemon before
+    /// reaching this helper.
     fn local_blob_engine(&self) -> Result<std::sync::Arc<dyn crate::backend::BackendImpl>> {
         self.inner
             .backend
