@@ -1,14 +1,16 @@
 //! Signed adversarial Store edges exercise acceptance, not raw storage.
 use eidetica::{
-    Database, Entry, Instance, NewAccount, Snapshot,
+    Database, Entry, Error, Instance, NewAccount, Snapshot,
     auth::{
         crypto::{PrivateKey, verify_entry_signature},
         types::{AuthKey, Permission, SigKey},
     },
-    backend::VerificationStatus,
+    backend::{BackendError, VerificationStatus},
     constants::SETTINGS,
     crdt::{Doc, doc::Value},
-    database::scoped::{Decision, EntryVerification, Rejection, ScopedOutcome, Selection},
+    database::scoped::{
+        Decision, EntryVerification, Rejection, ScopedError, ScopedOutcome, Selection,
+    },
     entry::ID,
     store::DocStore,
 };
@@ -859,30 +861,59 @@ async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
             assert!(tx.get_store::<DocStore>("other").await.is_err());
         }
     }
-    // Reset must not leave an old view usable, even though its bytes survive.
+    // Stage both kinds of publication, then reset after generation capture but
+    // before either storage call. The backend CAS must reject both atomically.
     let engine = f.instance.backend().local_engine().unwrap();
+    let stale = all_view.report().generation;
+    let facts = all_view.report().entries[&desc.id()].clone();
+    let next = f.entry(&[desc.id()], "data", &[desc.id()], 5, None);
+    let next_id = next.id();
+    let raw_before = engine.snapshot(f.db.root_id()).await.unwrap();
     engine.reset_local_verification().await.unwrap();
+    let generation = engine.scoped_generation().await.unwrap();
+    assert!(generation > stale);
     assert_eq!(
         engine
-            .scoped_required_snapshot(f.db.root_id(), engine.scoped_generation().await.unwrap())
+            .scoped_required_snapshot(f.db.root_id(), generation)
             .await
             .unwrap(),
         Snapshot::from([desc.id()])
     );
 
-    assert!(f.db.transaction_scoped(&named_view).await.is_err());
+    assert!(matches!(
+        f.db.transaction_scoped(&named_view).await,
+        Err(Error::Scoped(ScopedError::StaleView))
+    ));
+    assert!(matches!(
+        engine
+            .publish_scoped_decisions(stale, &[(desc.id(), facts.clone())])
+            .await,
+        Err(Error::Scoped(ScopedError::StaleView))
+    ));
+    assert!(matches!(
+        engine.put_scoped(stale, next, facts).await,
+        Err(Error::Scoped(ScopedError::StaleView))
+    ));
+    assert!(matches!(
+        engine.get(&next_id).await,
+        Err(Error::Backend(error)) if matches!(error.as_ref(), BackendError::EntryNotFound { id } if id == &next_id)
+    ));
+    assert_eq!(engine.snapshot(f.db.root_id()).await.unwrap(), raw_before);
+    for id in [desc.id(), next_id] {
+        assert!(
+            engine
+                .scoped_decision(&id, generation)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     assert!(
         engine
-            .publish_scoped_decisions(all_view.report().generation, &[])
-            .await
-            .is_err()
-    );
-    assert!(
-        engine
-            .scoped_decision(&c.id(), engine.scoped_generation().await.unwrap())
+            .scoped_shared_snapshot(f.db.root_id(), generation)
             .await
             .unwrap()
-            .is_none()
+            .is_empty()
     );
     // Repeated resets while rebuilding an older prefix must not accumulate
     // a requirement per historical query along one branch.
@@ -1137,7 +1168,16 @@ async fn test_scoped_watch_retries_pending_evidence_at_the_same_main_cut() {
                     let fresh = db
                         .verify_scoped(&report.original, report.selection.clone())
                         .await?;
-                    send.send((report, fresh.outcome)).unwrap();
+                    if report.outcome == ScopedOutcome::NamedSatisfied {
+                        let (running, stopped) = tokio::sync::oneshot::channel::<()>();
+                        send.send((report, fresh.outcome, Some(stopped))).unwrap();
+                        // The callback cannot finish on its own. Dropping its
+                        // future closes the channel without sending a value.
+                        std::future::pending::<()>().await;
+                        drop(running);
+                    } else {
+                        send.send((report, fresh.outcome, None)).unwrap();
+                    }
                     Ok(())
                 }
             },
@@ -1145,13 +1185,13 @@ async fn test_scoped_watch_retries_pending_evidence_at_the_same_main_cut() {
         .await
         .unwrap();
     let timeout = std::time::Duration::from_secs(5);
-    let (first, _) = tokio::time::timeout(timeout, receive.recv())
+    let (first, _, _) = tokio::time::timeout(timeout, receive.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first.outcome, ScopedOutcome::Pending);
     f.ingest(&b, VerificationStatus::Verified).await;
-    let (report, confirmed) = tokio::time::timeout(timeout, receive.recv())
+    let (report, confirmed, stopped) = tokio::time::timeout(timeout, receive.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1165,14 +1205,24 @@ async fn test_scoped_watch_retries_pending_evidence_at_the_same_main_cut() {
             .await
             .unwrap();
     assert_eq!(report.revision().unwrap(), reread.revision().unwrap());
+    let mut stopped = stopped.unwrap();
+    assert_eq!(
+        stopped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
     drop(watch);
+    assert!(
+        tokio::time::timeout(timeout, stopped)
+            .await
+            .expect("callback did not cancel")
+            .is_err()
+    );
 }
 
 #[cfg(all(unix, feature = "service"))]
 #[tokio::test]
 async fn test_scoped_connected_engine_refuses_instead_of_falling_back() {
     use crate::helpers::test_instance_with_user_and_key;
-    use eidetica::{Error, database::scoped::ScopedError};
     if std::env::var("TEST_BACKEND").as_deref() != Ok("service") {
         return;
     }
