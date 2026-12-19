@@ -86,6 +86,47 @@ async fn assert_cleanup_progress(conn: &RemoteConnection, peer: &mut UnixStream,
 }
 
 #[tokio::test]
+async fn lease_cleanup_behind_suspended_partial_frame() {
+    let (conn, mut peer) = connect_peer().await;
+    let key = LeaseKey {
+        root: ID::default(),
+        name: "runtime".into(),
+    };
+    // Start with a free writer and exceed the socket buffer, not the frame cap.
+    let mut sending = Box::pin(conn.request(ServiceRequest::TrustedLoginAccount {
+        username: "x".repeat(2 * 1024 * 1024),
+    }));
+    let len = tokio::time::timeout(TIMEOUT, async {
+        tokio::select! {
+            result = &mut sending => panic!("premature response: {result:?}"),
+            len = peer.read_u32() => len.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(len > 1024 * 1024 && conn.inner.writer.try_lock().is_err());
+    // Stop polling the sender, but keep draining and responding on the peer.
+    let mut payload = vec![0; len as usize];
+    tokio::time::timeout(TIMEOUT, peer.read_exact(&mut payload))
+        .await
+        .expect("suspended sender stalled the partial frame despite a draining peer")
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<ServiceRequest>(&payload).unwrap(),
+        ServiceRequest::TrustedLoginAccount { .. }
+    ));
+    respond(&mut peer, ServiceResponse::Unsupported).await;
+    tokio::time::timeout(TIMEOUT, assert_cleanup_progress(&conn, &mut peer, &key))
+        .await
+        .unwrap();
+    assert!(matches!(
+        sending.await.unwrap(),
+        ServiceResponse::Unsupported
+    ));
+    assert!(!conn.is_closed());
+}
+
+#[tokio::test]
 async fn lease_cleanup_behind_suspended_writer() {
     let (conn, mut peer) = connect_peer().await;
     let old = PrivateKey::generate();
