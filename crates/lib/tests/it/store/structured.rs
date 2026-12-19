@@ -2457,13 +2457,25 @@ async fn receive_wrapped_data(
     data: Vec<u8>,
     index: Option<&Doc>,
 ) -> ID {
+    // A parent's own pin predates its writes (including genesis settings).
+    let settings = fixture
+        .source
+        .backend()
+        .store_snapshot_at(db.root_id(), "_settings", &at(&[parent]))
+        .await
+        .unwrap();
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "settings_tips": settings.tips(),
+        "entropy": serde_json::Value::Null,
+    }))
+    .unwrap();
     let parent = db.get_entry(parent).await.unwrap();
     let mut builder = Entry::builder(db.root_id().clone())
         .set_parents(vec![parent.id()])
         .set_height(parent.height() + 1)
         .set_subtree_parents(store, vec![])
         .set_subtree_data(store, data)
-        .set_metadata(parent.metadata().unwrap().clone())
+        .set_metadata(metadata)
         .set_auth(eidetica::auth::types::AuthInfo::from_pubkey(
             &fixture.key.public_key(),
         ));

@@ -1447,7 +1447,7 @@ async fn test_password_table_kdf_upgrade_keeps_cached_rows() {
         lifecycle: eidetica::backend::StoreStateLifecycle::Derived,
         scope: eidetica::backend::CacheScope::Shared,
         projection: PasswordStore::<Table<PasswordTestRecord>>::state_model().descriptor(),
-        source_key: Snapshot::from([entry_id]).cache_key_bytes(),
+        source_key: Snapshot::from([entry_id]).store_cache_key_bytes(),
     };
     let view = backend
         .resolve_store_state(&request)
