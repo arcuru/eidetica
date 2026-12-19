@@ -2209,6 +2209,39 @@ pub(crate) mod mapping_publication_tests {
         .expect("retained sessions did not passively observe the committed mapping");
     }
 
+    #[tokio::test]
+    async fn managed_sync_start_retries_interruption_and_installs_one_hook() -> Result<()> {
+        let (instance, _owner, _, _, _readers) = fixture().await?;
+        let hooks = || instance.inner.global_write_callbacks.lock().unwrap().len();
+        let before = hooks();
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let start = || {
+            Box::pin(SYNC_SCANNED.scope((entered.clone(), resume.clone()), instance.enable_sync()))
+        };
+        let mut interrupted = start();
+        at_pause(&entered, interrupted.as_mut()).await;
+        drop(interrupted);
+        assert!(instance.sync().is_none());
+        assert_eq!(hooks(), before);
+
+        let mut retry = start();
+        at_pause(&entered, retry.as_mut()).await;
+        let mut concurrent = Box::pin(instance.enable_sync());
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(concurrent.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        resume.notify_one();
+        tokio::time::timeout(DEADLINE, async { tokio::try_join!(retry, concurrent) })
+            .await
+            .expect("concurrent startup stalled")?;
+        assert!(instance.sync().is_some());
+        assert_eq!(hooks(), before + 1);
+        Ok(())
+    }
+
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn managed_mapping_publication_cancel_after_sql_commit() -> Result<()> {
