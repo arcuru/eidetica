@@ -347,6 +347,22 @@ let db = user.create_database(eidetica::crdt::Doc::new(), &default_key).await?;
 
 Use the same Transaction and Store calls as in the [SQLite walkthrough](getting_started.md#working-with-data). The daemon owns verification and [sync](synchronization_guide.md#embedded-sync-and-daemon-owned-sync); the client has no local `Sync` handle.
 
+## Importing existing entries
+
+`Database::insert_raw` and `Instance::put_entry` with `VerificationStatus::Unverified` have different success conditions in embedded and connected use:
+
+- **Embedded:** Success means the entry was staged without validation. A later verification pass can accept it, leave it pending if proof such as a parent is missing, or mark it failed if it is definitively invalid.
+- **Connected over the Unix socket:** Success means the daemon has verified the submitted entry. If the daemon's pass leaves it pending or rejects it, both cases return `TransactionError::EntryValidationFailed`.
+
+A connected `put_entry` does not forward the caller's verification status or write source.
+The daemon stages before verifying, so a verification error does not mean the entry was never stored.
+A pending entry can become verified when its missing dependencies arrive. If you have those dependencies, submit them before their descendants where possible.
+
+For embedded batch imports, call `Database::verify` to report what that pass promoted, failed, or left pending.
+`Database::verify` is local-only. Connected callers that only need acceptance of a submitted entry already get that acknowledgment from the write.
+A separate daemon-side report would serve a different need: an importer that must distinguish pending proof from definitive rejection or report the outcome of a whole verification pass.
+Neither write returns that report over the socket.
+
 ## Security Model
 
 - **Socket-client keys and passwords stay client-side.** The socket daemon sees only encrypted key material and signed entries from those clients. Password verification and key derivation (Argon2id) happen in the client process. The [combined dashboard](#combined-web-dashboard) instead holds unlocked keys in daemon memory; the [standalone dashboard](#standalone-web-dashboard) holds them in its own process.

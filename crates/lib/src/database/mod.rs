@@ -1317,13 +1317,16 @@ impl Database {
         Ok(result)
     }
 
-    /// Insert an entry into the database without modifying or validating it.
-    /// Primarily for testing / full control over raw entry storage.
+    /// Import an entry without modifying it.
     ///
-    /// The entry is stored `Unverified`: this path runs no validation, so it
-    /// cannot honestly claim the entry is verified, and the storage API no
-    /// longer accepts a caller-asserted status. Only the local validation
-    /// pass promotes entries to `Verified`.
+    /// On an embedded instance, this stages a new entry as `Unverified` and
+    /// returns its ID without validating it. Use [`Self::verify`] for a report
+    /// of what the local verification pass did.
+    ///
+    /// On a connected instance, this submits the entry to the daemon, which
+    /// verifies it and returns success only if the entry is `Verified`. A
+    /// `TransactionError::EntryValidationFailed` can mean incomplete proof or
+    /// definitive rejection; it does not undo staging.
     pub async fn insert_raw(&self, entry: Entry) -> Result<ID> {
         let instance = self.instance()?;
         let id = entry.id();

@@ -1574,6 +1574,12 @@ impl Instance {
     /// Serialized per-tree against [`Self::put_remote_entries`] and watch
     /// registration. Application callbacks are asynchronous to this call.
     ///
+    /// For embedded imports, use `VerificationStatus::Unverified` to stage
+    /// without validation. A connected instance ignores `verification` and
+    /// `source`: the daemon stages the entry for its own verification and
+    /// acknowledges it only if `Verified`. A verification error is not a
+    /// rollback. See [`crate::Database::insert_raw`].
+    ///
     /// # Arguments
     /// * `tree_id` - The root ID of the database being written to
     /// * `verification` - Authentication verification status of the entry
