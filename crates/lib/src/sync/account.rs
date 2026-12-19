@@ -746,9 +746,34 @@ mod tests {
                 let write = child_owner
                     .track_database(child.root_id(), &child_key, SyncSettings::disabled())
                     .await;
-                (write, inherited().await)
+                let decision = inherited().await;
+                Sync::load(instance.clone(), sync.sync_tree.root_id()).await?;
+                for _ in 0..2 {
+                    parent_owner
+                        .track_database(
+                            parent.root_id(),
+                            &parent_key,
+                            SyncSettings::enabled().with_interval(37),
+                        )
+                        .await?;
+                    let tx = sync.sync_tree.new_transaction().await?;
+                    let manager = AccountSyncManager::new(&tx);
+                    assert!(manager.incomplete_policy_presence().await?);
+                    assert_eq!(
+                        manager
+                            .effective_settings(&instance, parent.root_id())
+                            .await?,
+                        Some(SyncSettings::enabled().with_interval(37))
+                    );
+                    assert!(inherited().await.is_err());
+                    assert!(sync.sync_managed_account(account.root_id()).await.is_err());
+                }
+                parent_owner
+                    .track_database(parent.root_id(), &parent_key, SyncSettings::on_commit())
+                    .await?;
+                Ok::<_, crate::Error>((write, decision))
             })
-            .await;
+            .await?;
         assert!(
             decision.is_err(),
             "unknown direct policy permitted a decision: {decision:?}"

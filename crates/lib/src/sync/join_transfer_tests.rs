@@ -1115,6 +1115,101 @@ async fn managed_projection_retry_connected() -> Result<()> {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
+async fn managed_pending_opt_out_blocks_inheritance() -> Result<()> {
+    use super::{account_sync_manager::AccountSyncManager, peer_manager::PeerManager};
+    use crate::{
+        account::{AccountError, SyncSettings, local_db},
+        backend::database::Sqlite,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pending.sqlite");
+    let backend = Arc::new(Sqlite::open(&path).await?);
+    backend.activate_managed_local_account_state().await?;
+    let child = {
+        let (instance, _, fault) = destination(backend.clone()).await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let mut user = instance.login_account("client", "").await?;
+        let key = user.get_default_key()?;
+        let parent = wildcard_database(&instance).await?;
+        let child = wildcard_database(&instance).await?.root_id().clone();
+        user.track_database(parent.root_id(), &key, SyncSettings::on_commit())
+            .await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        PeerManager::new(&tx)
+            .add_dependency(parent.root_id(), &child)
+            .await?;
+        tx.commit().await?;
+        let decision = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            PeerManager::new(&tx)
+                .inherited_settings(&instance, &child, &AccountSyncManager::new(&tx))
+                .await
+        };
+        assert_eq!(decision().await?, Some(SyncSettings::on_commit()));
+        let root = local_db::local_bound_root(&instance, user.account().id())
+            .await?
+            .unwrap();
+        let before = backend.verified_snapshot(&root).await?;
+        let guard = sync.reconciliation.lock().await;
+        *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree.root_id().clone()));
+        let (write, during) = tokio::join!(
+            user.track_database(&child, &key, SyncSettings::disabled()),
+            async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while backend.verified_snapshot(&root).await.unwrap() == before {
+                        tokio::task::yield_now().await;
+                    }
+                    let during = decision().await;
+                    drop(guard);
+                    during
+                })
+                .await
+                .expect("committed working set must be observable before reconciliation")
+            }
+        );
+        assert!(
+            matches!(write, Err(Error::Account(error)) if matches!(*error, AccountError::LocalStateSyncPending { .. }))
+        );
+        *fault.lock().unwrap() = None;
+        let after = decision().await;
+        for result in [during, after] {
+            assert!(
+                matches!(result, Ok(Some(ref policy)) if !policy.sync_enabled),
+                "pending decision: {result:?}"
+            );
+        }
+        let committed = backend.verified_snapshot(&root).await?;
+        user.track_database(&child, &key, SyncSettings::disabled())
+            .await?;
+        assert_eq!(backend.verified_snapshot(&root).await?, committed);
+        assert_eq!(decision().await?, Some(SyncSettings::disabled()));
+        // Leave a second first opt-out pending across a real reopen.
+        user.untrack_database(&child).await?;
+        assert_eq!(decision().await?, Some(SyncSettings::on_commit()));
+        *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree.root_id().clone()));
+        assert!(
+            matches!(user.track_database(&child, &key, SyncSettings::disabled()).await, Err(Error::Account(error)) if matches!(*error, AccountError::LocalStateSyncPending { .. }))
+        );
+        child
+    };
+    drop(backend);
+    let reopened = Instance::open_backend(Box::new(Sqlite::open(&path).await?)).await?;
+    reopened.enable_sync().await?;
+    let sync = reopened.sync().unwrap();
+    let tx = sync.sync_tree.new_transaction().await?;
+    assert_eq!(
+        PeerManager::new(&tx)
+            .inherited_settings(&reopened, &child, &AccountSyncManager::new(&tx))
+            .await?,
+        Some(SyncSettings::disabled())
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
 async fn managed_untrack_persists_without_point_record_read() -> Result<()> {
     use super::account_sync_manager::AccountSyncManager;
     use crate::{account::SyncSettings, backend::database::Sqlite};
