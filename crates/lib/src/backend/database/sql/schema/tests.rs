@@ -1923,19 +1923,40 @@ async fn raw_tips_only_consider_children_in_the_owning_tree() {
 }
 
 #[tokio::test]
-async fn sql_v6_adds_empty_scoped_storage_without_rebuilding_tips() {
+async fn sql_v7_adds_empty_scoped_storage_without_rebuilding_tips_or_index_ancestry() {
+    use crate::{backend::VerificationStatus, constants::INDEX};
+
     let Some(db) = TestDatabase::new().await else {
         return;
     };
     let backend = db.open().await.unwrap();
-    db.populate(&backend).await;
+    let root = Entry::root_builder()
+        .set_subtree_data(INDEX, b"root")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    let child = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .build()
+        .unwrap();
+    let child_id = child.id();
+    for entry in [root, child] {
+        let id = entry.id();
+        backend.put(entry).await.unwrap();
+        backend
+            .update_verification_status(&id, VerificationStatus::Verified)
+            .await
+            .unwrap();
+    }
+    let index_before = db.verified_index_rows().await;
+    assert_eq!(index_before.len(), 2);
     db.close_backend(backend).await;
     for statement in [
         "DROP TABLE scoped_generation",
         "DROP TABLE scoped_decisions",
         "DROP TABLE scoped_shared_tips",
         "DROP TABLE scoped_required_tips",
-        "UPDATE schema_version SET version = 6",
+        "UPDATE schema_version SET version = 7",
         // A missing row makes an unintended second raw-tip rebuild observable.
         "DELETE FROM tips",
     ] {
@@ -1945,8 +1966,16 @@ async fn sql_v6_adds_empty_scoped_storage_without_rebuilding_tips() {
     for _ in 0..2 {
         let backend = db.open().await.unwrap();
         assert_eq!(backend.scoped_generation().await.unwrap(), 0);
-        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+        assert_eq!(db.versions().await, [(8,)]);
         assert_eq!(db.content().await, before);
+        assert_eq!(db.verified_index_rows().await, index_before);
+        assert_eq!(
+            backend
+                .verified_index_parents(&tree, &child_id)
+                .await
+                .unwrap(),
+            Some(vec![tree.clone()])
+        );
         db.close_backend(backend).await;
     }
     db.cleanup().await;
