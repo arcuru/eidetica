@@ -24,9 +24,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Result,
     backend::{
-        BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
-        RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
-        VerificationStatus, errors::BackendError, private_cache,
+        BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, MAX_OBSERVED_MAIN_TIPS,
+        MAX_OBSERVED_STORE_TIPS, RecordMutations, RecordPage, RecordRange, RecordView,
+        StagingToken, StoreStateLifecycle, StoreStateRequest, VerificationStatus,
+        errors::BackendError, private_cache,
     },
     entry::{Entry, ID},
     snapshot::Snapshot,
@@ -151,11 +152,44 @@ pub(crate) enum ReadEvent {
     Entry(ID),
     Status(ID),
     Indexed(String),
+    IndexedCopies(usize),
     General(&'static str),
 }
 
-#[cfg(test)]
 impl InMemory {
+    fn read_verified_store_boundary(
+        &self,
+        tree: &ID,
+        store: &str,
+        bounded: bool,
+    ) -> Option<(Snapshot, Snapshot)> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::Indexed(store.to_owned()));
+        let inner = self.inner.read().unwrap();
+        let raw = inner.tips.get(tree)?;
+        let verified = &inner.verified.get(tree)?.frontier;
+        let tips = raw.subtree_tips.get(store)?;
+
+        // Check all widths under the same guard, before comparing or copying IDs.
+        if bounded
+            && (raw.tree_tips.len() > MAX_OBSERVED_MAIN_TIPS
+                || verified.len() > MAX_OBSERVED_MAIN_TIPS
+                || tips.len() > MAX_OBSERVED_STORE_TIPS)
+        {
+            return None;
+        }
+        if verified.is_empty() || tips.is_empty() || &raw.tree_tips != verified {
+            return None;
+        }
+
+        let main = verified.iter().cloned().collect::<Vec<_>>();
+        let store = tips.iter().cloned().collect::<Vec<_>>();
+        #[cfg(test)]
+        self.record_read(ReadEvent::IndexedCopies(main.len() + store.len()));
+        Some((Snapshot::new(main), Snapshot::new(store)))
+    }
+
+    #[cfg(test)]
     pub(crate) fn start_read_trace(&self) {
         assert!(
             self.read_trace
@@ -166,18 +200,18 @@ impl InMemory {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn take_read_trace(&self) -> Vec<ReadEvent> {
         self.read_trace.lock().unwrap().take().unwrap()
     }
 
+    #[cfg(test)]
     fn record_read(&self, event: ReadEvent) {
         if let Some(trace) = self.read_trace.lock().unwrap().as_mut() {
             trace.push(event);
         }
     }
-}
 
-impl InMemory {
     #[cfg(feature = "testing")]
     pub fn store_state_record_count(&self, database: &ID, store: &str) -> usize {
         self.inner
@@ -1053,25 +1087,15 @@ impl BackendImpl for InMemory {
         tree: &ID,
         store: &str,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        #[cfg(test)]
-        self.record_read(ReadEvent::Indexed(store.to_owned()));
-        let inner = self.inner.read().unwrap();
-        let Some((raw, verified)) = inner.tips.get(tree).zip(inner.verified.get(tree)) else {
-            return Ok(None);
-        };
-        if raw.tree_tips.is_empty() || raw.tree_tips != verified.frontier {
-            return Ok(None);
-        }
-        Ok(raw
-            .subtree_tips
-            .get(store)
-            .filter(|tips| !tips.is_empty())
-            .map(|tips| {
-                (
-                    Snapshot::new(verified.frontier.iter().cloned().collect()),
-                    Snapshot::new(tips.iter().cloned().collect()),
-                )
-            }))
+        Ok(self.read_verified_store_boundary(tree, store, false))
+    }
+
+    async fn try_verified_store_boundary_bounded(
+        &self,
+        tree: &ID,
+        store: &str,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        Ok(self.read_verified_store_boundary(tree, store, true))
     }
 
     /// Retrieves the IDs of all top-level root entries stored in the database.

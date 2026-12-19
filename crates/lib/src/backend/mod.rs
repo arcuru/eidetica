@@ -20,6 +20,11 @@ use crate::{
     snapshot::Snapshot,
 };
 
+// Observation limits, not general snapshot limits. A narrow Store can be
+// observed on a wider main frontier.
+pub(crate) const MAX_OBSERVED_MAIN_TIPS: usize = 256;
+pub(crate) const MAX_OBSERVED_STORE_TIPS: usize = 64;
+
 /// Trust/visibility scope for a cached CRDT state entry.
 ///
 /// Cached state holds the same kind of data — opaque serialized
@@ -768,6 +773,20 @@ pub trait BackendImpl: Send + Sync + Any {
     /// verification evidence, and a single view of those indices. If the
     /// backend cannot establish completeness, return `None`. No history fallback.
     async fn try_verified_store_boundary(
+        &self,
+        _tree: &ID,
+        _store: &str,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        Ok(None)
+    }
+
+    /// Like [`Self::try_verified_store_boundary`], but only for best-effort
+    /// Store-tip observations, including their Settings reads. Independently
+    /// limit raw main and verified main to 256 tips each and Store to 64 tips,
+    /// before copying the frontiers. A backend may read one extra ID per index
+    /// to detect overflow, but must return `None` rather than compare or return
+    /// truncated sets. Backends without a bounded implementation return `None`.
+    async fn try_verified_store_boundary_bounded(
         &self,
         _tree: &ID,
         _store: &str,

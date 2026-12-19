@@ -453,6 +453,16 @@ impl BackendImpl for SplitBackend {
         self.primary.try_verified_store_boundary(tree, store).await
     }
 
+    async fn try_verified_store_boundary_bounded(
+        &self,
+        tree: &ID,
+        store: &str,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        self.primary
+            .try_verified_store_boundary_bounded(tree, store)
+            .await
+    }
+
     async fn store_snapshot_at(
         &self,
         tree: &ID,

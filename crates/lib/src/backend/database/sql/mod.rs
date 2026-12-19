@@ -144,6 +144,8 @@ pub struct SqlxBackend {
     /// no-write-per-hit gate).
     #[cfg(feature = "testing")]
     pub(crate) recency_flushes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) boundary_rows: std::sync::Mutex<Vec<[usize; 3]>>,
 }
 
 impl Drop for SqlxBackend {
@@ -816,6 +818,8 @@ impl SqlxBackend {
             cache_tick_seeded: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "testing")]
             recency_flushes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            boundary_rows: Default::default(),
         };
 
         let cache_url = if let Some(url) = fixed_cache_url {
@@ -1103,6 +1107,8 @@ impl SqlxBackend {
             cache_tick_seeded: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "testing")]
             recency_flushes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            boundary_rows: Default::default(),
         };
 
         // Initialize schema (tables will be created in the current search_path)
@@ -1398,7 +1404,15 @@ impl BackendImpl for SqlxBackend {
         tree: &ID,
         store: &str,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
-        traversal::try_verified_store_boundary(self, tree, store).await
+        traversal::try_verified_store_boundary(self, tree, store, false).await
+    }
+
+    async fn try_verified_store_boundary_bounded(
+        &self,
+        tree: &ID,
+        store: &str,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        traversal::try_verified_store_boundary(self, tree, store, true).await
     }
 
     async fn store_snapshot_at(

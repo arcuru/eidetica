@@ -128,9 +128,10 @@ impl AccountSigner {
     /// `None` means no complete observation: for example a missing Store,
     /// unsettled verification, a concurrent change, or a work limit. It is
     /// neither an empty Store nor permission to fall back to raw history.
-    /// At most 64 tips are returned; only the ID, advisory time and delta
-    /// presence cross the service. The engine still loads whole Entries for
-    /// the selected tips and for a bounded read of authority evidence.
+    /// A main frontier over 256 tips or a Store frontier over 64 tips (including
+    /// Settings) makes the observation unavailable, not partial. Only the ID,
+    /// advisory time and delta presence cross the service. The engine still
+    /// loads whole Entries for the selected tips and bounded authority evidence.
     pub async fn try_verified_store_tips(
         &self,
         instance: &Instance,

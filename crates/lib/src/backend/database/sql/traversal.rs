@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use crate::backend::errors::BackendError;
+use crate::backend::{MAX_OBSERVED_MAIN_TIPS, MAX_OBSERVED_STORE_TIPS, errors::BackendError};
 use crate::entry::{Entry, ID};
 use crate::{Result, Snapshot};
 
@@ -99,21 +99,53 @@ pub async fn try_verified_store_boundary(
     backend: &SqlxBackend,
     tree: &ID,
     store: &str,
+    bounded: bool,
 ) -> Result<Option<(Snapshot, Snapshot)>> {
     // One statement snapshot covers both main frontiers and the named Store.
     // Separate reads could accept tips added while verification is behind.
-    let rows: Vec<(i32, String)> = sqlx::query_as(
-        "SELECT 0, entry_id FROM tips WHERE tree_id = $1 AND store_name = ''
-         UNION ALL
-         SELECT 1, entry_id FROM verified_tips WHERE tree_id = $1
-         UNION ALL
-         SELECT 2, entry_id FROM tips WHERE tree_id = $1 AND store_name = $2",
-    )
-    .bind(tree.to_string())
-    .bind(store)
-    .fetch_all(backend.pool())
-    .await
-    .sql_context("Failed to read indexed verified Store tips")?;
+    let query = if bounded {
+        // A sentinel row per arm detects overflow independently, even if a
+        // wide raw and verified frontier happen to share the same prefix.
+        sqlx::query_as(
+            "SELECT 0, entry_id FROM (
+                 SELECT entry_id FROM tips WHERE tree_id = $1 AND store_name = '' LIMIT $3
+             ) AS raw_main
+             UNION ALL
+             SELECT 1, entry_id FROM (
+                 SELECT entry_id FROM verified_tips WHERE tree_id = $1 LIMIT $3
+             ) AS verified_main
+             UNION ALL
+             SELECT 2, entry_id FROM (
+                 SELECT entry_id FROM tips WHERE tree_id = $1 AND store_name = $2 LIMIT $4
+             ) AS named_store",
+        )
+        .bind(tree.to_string())
+        .bind(store)
+        .bind((MAX_OBSERVED_MAIN_TIPS + 1) as i64)
+        .bind((MAX_OBSERVED_STORE_TIPS + 1) as i64)
+    } else {
+        sqlx::query_as(
+            "SELECT 0, entry_id FROM tips WHERE tree_id = $1 AND store_name = ''
+             UNION ALL
+             SELECT 1, entry_id FROM verified_tips WHERE tree_id = $1
+             UNION ALL
+             SELECT 2, entry_id FROM tips WHERE tree_id = $1 AND store_name = $2",
+        )
+        .bind(tree.to_string())
+        .bind(store)
+    };
+    let rows: Vec<(i32, String)> = query
+        .fetch_all(backend.pool())
+        .await
+        .sql_context("Failed to read indexed verified Store tips")?;
+    #[cfg(test)]
+    {
+        let mut counts = [0; 3];
+        for (kind, _) in &rows {
+            counts[*kind as usize] += 1;
+        }
+        backend.boundary_rows.lock().unwrap().push(counts);
+    }
     let (mut raw, mut verified, mut store_tips) = (HashSet::new(), HashSet::new(), Vec::new());
     for (kind, id) in rows {
         match kind {
@@ -125,6 +157,13 @@ pub async fn try_verified_store_boundary(
             }
             _ => store_tips.push(id),
         }
+    }
+    if bounded
+        && (raw.len() > MAX_OBSERVED_MAIN_TIPS
+            || verified.len() > MAX_OBSERVED_MAIN_TIPS
+            || store_tips.len() > MAX_OBSERVED_STORE_TIPS)
+    {
+        return Ok(None);
     }
     if raw.is_empty() || raw != verified || store_tips.is_empty() {
         return Ok(None);
