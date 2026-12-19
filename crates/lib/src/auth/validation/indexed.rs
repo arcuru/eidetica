@@ -30,6 +30,7 @@ pub(crate) struct IndexedAuthority<'a> {
     instance: &'a Instance,
     backend: Arc<dyn BackendImpl>,
     authority: HashMap<ID, AuthorityCut>,
+    remaining_evidence_bytes: Option<usize>,
 }
 
 impl<'a> IndexedAuthority<'a> {
@@ -38,7 +39,16 @@ impl<'a> IndexedAuthority<'a> {
             instance,
             backend: instance.require_local_engine()?,
             authority: HashMap::new(),
+            remaining_evidence_bytes: None,
         })
+    }
+
+    /// Bound the cuts and cumulative Entry evidence for one point request.
+    #[cfg(all(test, unix, feature = "service-read-v1"))]
+    pub(crate) fn for_point(instance: &'a Instance, max_evidence_bytes: usize) -> Result<Self> {
+        let mut authority = Self::new(instance)?;
+        authority.remaining_evidence_bytes = Some(max_evidence_bytes);
+        Ok(authority)
     }
 
     pub(crate) fn instance(&self) -> &'a Instance {
@@ -61,18 +71,28 @@ impl<'a> IndexedAuthority<'a> {
     }
 
     pub(crate) async fn indexed(&self, tree: &ID, store: &str) -> Result<(Snapshot, Snapshot)> {
-        let (main, tips) = self
-            .backend
-            .try_verified_store_boundary_bounded(tree, store)
-            .await?
-            .ok_or(StateError::UnavailableHistory)?;
+        let boundary = if self.remaining_evidence_bytes.is_some() {
+            self.backend
+                .try_verified_store_boundary_with_limits(
+                    tree,
+                    store,
+                    MAX_DELEGATION_TIPS,
+                    MAX_SETTINGS_ENTRIES,
+                )
+                .await?
+        } else {
+            self.backend
+                .try_verified_store_boundary_bounded(tree, store)
+                .await?
+        };
+        let (main, tips) = boundary.ok_or(StateError::UnavailableHistory)?;
         if main.is_empty() || tips.is_empty() {
             return Err(StateError::UnavailableHistory.into());
         }
         Ok((main, tips))
     }
 
-    pub(crate) async fn verified_entry(&self, tree: &ID, id: &ID) -> Result<Entry> {
+    pub(crate) async fn verified_entry(&mut self, tree: &ID, id: &ID) -> Result<Entry> {
         fn missing(error: Error) -> Error {
             if error.is_not_found() {
                 StateError::UnavailableHistory.into()
@@ -80,7 +100,17 @@ impl<'a> IndexedAuthority<'a> {
                 error
             }
         }
-        let entry = self.backend.get(id).await.map_err(missing)?;
+        let entry = if let Some(remaining) = &mut self.remaining_evidence_bytes {
+            let (entry, size) = self
+                .backend
+                .get_bounded(id, *remaining)
+                .await
+                .map_err(missing)?;
+            *remaining = remaining.checked_sub(size).ok_or(StateError::Limit)?;
+            entry
+        } else {
+            self.backend.get(id).await.map_err(missing)?
+        };
         let owning_tree = entry.root().unwrap_or_else(|| entry.id());
         if entry.id_ref() != id
             || &owning_tree != tree
@@ -125,6 +155,7 @@ impl<'a> IndexedAuthority<'a> {
         if cut.settings.len() > MAX_SETTINGS_ENTRIES {
             return Err(StateError::UnavailableHistory.into());
         }
+        let mut pending = cut.settings.clone().into_tips();
         if let Some(floor) = floor {
             if cut.main.len() > MAX_DELEGATION_TIPS
                 || floor.len() > MAX_DELEGATION_TIPS
@@ -139,8 +170,7 @@ impl<'a> IndexedAuthority<'a> {
                 self.verified_entry(tree, id).await?;
             }
         }
-        let mut discovered: HashSet<_> = cut.settings.iter().cloned().collect();
-        let mut pending = cut.settings.clone().into_tips();
+        let mut discovered: HashSet<_> = pending.iter().cloned().collect();
         let mut entries = Vec::new();
         while let Some(id) = pending.pop() {
             let entry = self.verified_entry(tree, &id).await?;
