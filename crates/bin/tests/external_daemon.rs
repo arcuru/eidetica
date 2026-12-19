@@ -25,7 +25,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{Notify, Semaphore},
+};
 
 async fn public_database(instance: &Instance, username: &str) -> eidetica::Database {
     let mut user = instance.login_account(username, "").await.unwrap();
@@ -145,6 +149,7 @@ impl DaemonChild {
             Command::new(binary)
                 .args(["daemon", "--data-dir"])
                 .arg(&data)
+                .args(args)
                 .args(["init", "--username", "admin", "--passwordless"])
                 .status()
                 .unwrap()
@@ -444,9 +449,18 @@ async fn daemon_http_listener_survives_final_flush() {
             &binary,
             dir.path(),
             &ticket,
-            &["--http-sync-bind", "127.0.0.1:0"],
+            &[
+                "--http-sync-bind",
+                "127.0.0.1:0",
+                "--backend",
+                "inmemory",
+                "--cache-backend",
+                "inmemory",
+            ],
         );
         let client = daemon.connect().await;
+        let snapshot = dir.path().join("data/eidetica.json");
+        let initial = std::fs::read(&snapshot).unwrap();
         let url = daemon
             .log()
             .lines()
@@ -494,9 +508,37 @@ async fn daemon_http_listener_survives_final_flush() {
             response.json::<SyncResponse>().await.unwrap(),
             SyncResponse::Ack
         ));
+        // A 100 Continue proves axum has admitted this request and is polling
+        // its body. Withhold that body until the listening socket closes.
+        let addr = url.strip_prefix("http://").unwrap();
+        let mut admitted = TcpStream::connect(addr).await.unwrap();
+        let body = serde_json::to_vec(&SyncRequest::SendEntries(Vec::new())).unwrap();
+        let headers = format!(
+            "POST /api/v0 HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Expect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        admitted.write_all(headers.as_bytes()).await.unwrap();
+        let mut interim = [0; 25];
+        admitted.read_exact(&mut interim).await.unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
         paused.store(false, Ordering::SeqCst);
         release.add_permits(1);
+        while TcpStream::connect(addr).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        daemon.assert_running();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), initial);
+        admitted.write_all(&body).await.unwrap();
+        let mut reply = String::new();
+        admitted.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+        assert!(matches!(
+            serde_json::from_str::<SyncResponse>(reply.split_once("\r\n\r\n").unwrap().1).unwrap(),
+            SyncResponse::Ack
+        ));
         daemon.wait().await;
+        assert_ne!(std::fs::read(&snapshot).unwrap(), initial);
         assert_eq!(peer.backend().get(&entry).await.unwrap().id(), entry);
         assert!(
             http.post(format!("{url}/api/v0"))
