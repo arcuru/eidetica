@@ -197,6 +197,11 @@ pub(crate) struct InstanceInternal {
     /// Synchronization module for this database instance
     /// TODO: Overengineered, Sync can be created by default but disabled
     sync: std::sync::OnceLock<Arc<Sync>>,
+    /// Only one initializer may build the coordinator and register its hook.
+    sync_start: tokio::sync::Mutex<()>,
+    /// Serialize the installation decision with managed commit notices, not
+    /// the scan itself: projection can write trees and must not block writers.
+    sync_dirty: Mutex<bool>,
     /// Single-use request state outlives handlers and listener restarts.
     spent_request_nonces: SpentRequestNonces,
     /// Public instance metadata (device identity, system database IDs)
@@ -774,6 +779,8 @@ impl Instance {
             backend,
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_start: Default::default(),
+            sync_dirty: Default::default(),
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: None,
@@ -971,6 +978,8 @@ impl Instance {
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_start: Default::default(),
+            sync_dirty: Default::default(),
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
@@ -1023,6 +1032,8 @@ impl Instance {
                 backend: Arc::new(LocalBackend::new(Arc::clone(&backend))),
                 clock: Arc::clone(&clock),
                 sync: std::sync::OnceLock::new(),
+                sync_start: Default::default(),
+                sync_dirty: Default::default(),
                 spent_request_nonces: SpentRequestNonces::default(),
                 metadata: InstanceMetadata {
                     id: device_id.clone(),
@@ -1062,6 +1073,8 @@ impl Instance {
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_start: Default::default(),
+            sync_dirty: Default::default(),
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
@@ -1423,6 +1436,12 @@ impl Instance {
             return Ok(());
         }
 
+        let _start = self.inner.sync_start.lock().await;
+        if self.sync().is_some() {
+            return Ok(());
+        }
+        *self.inner.sync_dirty.lock().unwrap() = false;
+
         // Check InstanceMetadata for existing sync_db
         let metadata = self
             .backend()
@@ -1450,6 +1469,18 @@ impl Instance {
             entered.notify_one();
             resume.notified().await;
         }
+        // A writer that finished during startup could not notify a coordinator
+        // yet. Reconcile its durable inputs, then keep the clean check atomic
+        // with installation. No lock on the notice path spans an await.
+        let _install = loop {
+            {
+                let mut dirty = self.inner.sync_dirty.lock().unwrap();
+                if !std::mem::take(&mut *dirty) {
+                    break dirty;
+                }
+            }
+            sync.reconcile_account_settings().await?;
+        };
         let sync_arc = Arc::new(sync);
 
         // Initialize the sync engine (no transports registered yet)
@@ -1745,12 +1776,16 @@ impl Instance {
         }
         let instance = self.clone();
         let tree = tree_id.clone();
+        let managed_change = managed_edit.is_some();
         own_mutation(async move {
             let write = instance
                 .backend()
                 .write_entry(verification, entry, source)
                 .await;
             drop(authority);
+            if managed_change && instance.sync().is_none() {
+                *instance.inner.sync_dirty.lock().unwrap() = true;
+            }
             // Even an unsuccessful reply may follow a durable mutation.
             // Observers sample storage; sync hooks only run on acknowledgement.
             let publication = instance
