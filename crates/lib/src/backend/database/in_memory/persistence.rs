@@ -174,21 +174,21 @@ impl<'de> Deserialize<'de> for InMemory {
             for tree in &trees {
                 storage::repair_verification(&mut inner, tree).map_err(serde::de::Error::custom)?;
             }
-            inner.non_failed =
-                storage::rebuild_all_non_failed(&inner, false).map_err(serde::de::Error::custom)?;
         } else {
             inner.verified_index_parents =
                 storage::rebuild_index_parents(&inner, inner.entries.keys());
-            if serializable.version < PERSISTENCE_VERSION {
-                inner.non_failed.clear();
-            }
-            for (tree, entries) in storage::entries_by_tree(&inner, false) {
-                if serializable.version < PERSISTENCE_VERSION {
-                    inner.non_failed.insert(
-                        tree.clone(),
-                        storage::non_failed_state(&entries).map_err(serde::de::Error::custom)?,
-                    );
+            // Group by persisted ID before touching Entry bytes. Unverified
+            // payloads must remain lazy for bounded reads after restart.
+            let mut trees: HashMap<ID, Vec<_>> = HashMap::new();
+            for (id, entry) in &inner.entries {
+                if inner.verification_status.get(id) == Some(&VerificationStatus::Verified) {
+                    trees
+                        .entry(entry.root().unwrap_or_else(|| id.clone()))
+                        .or_default()
+                        .push((entry.clone(), VerificationStatus::Verified));
                 }
+            }
+            for (tree, entries) in trees {
                 // This is not repair. Keep legacy labels/frontiers, even
                 // with gaps, and enable the shortcut only for certified cuts.
                 if let Ok(plan) = repair_plan(&tree, &entries)
@@ -202,6 +202,11 @@ impl<'de> Deserialize<'de> for InMemory {
                     state.store_state = Some(plan.store_tips);
                 }
             }
+        }
+
+        if serializable.version < PERSISTENCE_VERSION {
+            inner.non_failed =
+                storage::rebuild_all_non_failed(&inner, false).map_err(serde::de::Error::custom)?;
         }
 
         Ok(InMemory {
