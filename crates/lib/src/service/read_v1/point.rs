@@ -1,16 +1,26 @@
-//! Native Entry lookup under live Read, not a Capture or a verification verdict.
+//! Native Entry lookup and historical signatures under live Read, not Capture.
 //! Divergent raw and Verified cuts make the point read unavailable even when
 //! legacy historical validation could return a verdict.
 
 use crate::{
-    Entry, Error, ID, Instance, Result,
+    Entry, Error, ID, Instance, Result, Snapshot,
     auth::{
         SigKey,
         crypto::PublicKey,
-        validation::{indexed::IndexedAuthority, permissions::resolve_indexed_identity_permission},
+        validation::{
+            AuthValidator,
+            delegation::{DelegationResolver, MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
+            floors::{DerivedFloors, causal_settings_frontier},
+            indexed::IndexedAuthority,
+            permissions::resolve_indexed_identity_permission,
+        },
     },
+    backend::database::sorting,
+    constants::SETTINGS,
+    database::fold_settings_entries,
     instance::InstanceError,
     state::StateError,
+    transaction::EntryMetadata,
 };
 
 /// The caller must prove possession of `pubkey` before lookup. The requested
@@ -34,6 +44,149 @@ pub(super) async fn lookup(
         async |_, entry| Ok(entry),
     )
     .await
+}
+
+/// Historical authentication is independent of the member's local status.
+#[allow(dead_code)] // Internal evaluator; not yet a negotiated socket operation.
+pub(super) async fn verify(
+    instance: &Instance,
+    pubkey: &PublicKey,
+    identity: &SigKey,
+    tree: &ID,
+    id: &ID,
+    max_evidence_bytes: usize,
+    max_entry_bytes: usize,
+) -> Result<bool> {
+    with_member(
+        IndexedAuthority::for_verdict(instance, max_evidence_bytes)?,
+        pubkey,
+        identity,
+        tree,
+        id,
+        max_entry_bytes,
+        async |authority, entry| historical(authority, pubkey, identity, entry).await,
+    )
+    .await
+}
+
+async fn historical(
+    authority: &mut IndexedAuthority<'_>,
+    pubkey: &PublicKey,
+    identity: &SigKey,
+    entry: Entry,
+) -> Result<bool> {
+    if let SigKey::Delegation { path, .. } = &entry.auth().key {
+        // Match connected verification: bound the entire path before any
+        // per-hop queries and gate even a later, unreachable hop.
+        if path.len() > MAX_DELEGATION_STEPS
+            || path.iter().any(|s| s.tips.len() > MAX_DELEGATION_TIPS)
+        {
+            return Ok(false);
+        }
+        for step in path {
+            require_read(authority, pubkey, identity, &step.tree).await?;
+        }
+    }
+    let tree = entry.root().unwrap_or_else(|| entry.id());
+    let parents = entry.parents()?;
+    let ancestry = if parents.is_empty() {
+        Vec::new()
+    } else {
+        match authority
+            .history(&tree, &Snapshot::from(parents.clone()))
+            .await
+        {
+            Err(Error::Auth(e)) if !e.is_delegated_tree_unsynced() => return Ok(false),
+            other => other?,
+        }
+    };
+    // With a complete Verified closure we can check every Store edge
+    // without fetching any ID nominated solely by that edge.
+    if ancestry
+        .iter()
+        .any(|e| parents.contains(e.id_ref()) && entry.height() <= e.height())
+    {
+        return Ok(false);
+    }
+    let stores = entry.subtrees();
+    let mut remaining = 1024usize
+        .checked_sub(stores.len())
+        .ok_or(StateError::Limit)?;
+    for store in stores {
+        let links = entry.subtree_parents(&store)?;
+        remaining = remaining
+            .checked_sub(links.len())
+            .ok_or(StateError::Limit)?;
+        for id in links {
+            let Some(parent) = ancestry.iter().find(|e| e.id_ref() == &id) else {
+                return Ok(false);
+            };
+            if !parent.in_subtree(&store)
+                || entry.subtree_height(&store)? <= parent.subtree_height(&store)?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    let expected = match causal_settings_frontier(&ancestry, &parents) {
+        Err(Error::Auth(_)) => return Ok(false),
+        other => other?,
+    };
+    let pin = match entry.metadata() {
+        Some(raw) => match serde_json::from_slice::<EntryMetadata>(raw) {
+            Ok(md) => md.settings_snapshot,
+            Err(_) => return Ok(false),
+        },
+        None => Snapshot::EMPTY,
+    };
+    if pin != expected
+        || (entry.in_subtree(SETTINGS)
+            && Snapshot::from(entry.subtree_parents(SETTINGS)?) != expected)
+    {
+        return Ok(false);
+    }
+    // Exact Settings frontiers ensure all Settings ancestors contribute.
+    // Only genesis authorizes itself; later writes use the pre-write fold.
+    let mut settings = ancestry
+        .iter()
+        .filter(|e| e.in_subtree(SETTINGS))
+        .cloned()
+        .collect::<Vec<_>>();
+    if entry.is_root() && entry.in_subtree(SETTINGS) {
+        settings.push(entry.clone());
+    }
+    sorting::sort_entries_by_store_height(SETTINGS, &mut settings);
+    let auth = fold_settings_entries(&settings)?;
+    if let Some(verdict) = AuthValidator::precheck(&entry, &auth)? {
+        return Ok(verdict);
+    }
+    let mut floors = DerivedFloors::for_entry(authority.instance().require_local_engine()?, &entry);
+    // Settings writes prove all resulting active pointers, even for a
+    // direct signature. No historical pointer grants live Read.
+    let pointers = match floors.prepare_bounded(&ancestry, &entry) {
+        Err(Error::Auth(e)) if !e.is_delegated_tree_unsynced() => return Ok(false),
+        other => other?,
+    };
+    for (root, pointer) in pointers {
+        require_read(authority, pubkey, identity, &root).await?;
+        if pointer.is_empty() {
+            return Ok(false);
+        }
+        match authority.history(&root, &pointer).await {
+            Err(Error::Auth(e)) if !e.is_delegated_tree_unsynced() => return Ok(false),
+            other => other?,
+        };
+    }
+    let mut validator = AuthValidator::new();
+    let resolution = match &entry.auth().key {
+        SigKey::Direct { hint } => validator.resolver.resolve_direct_key(hint, &auth),
+        SigKey::Delegation { path, hint } => {
+            DelegationResolver::new()
+                .resolve_historical(path, hint, &auth, authority, &floors)
+                .await
+        }
+    };
+    validator.validate_resolved(&entry, &auth, resolution)
 }
 
 /// Evaluate only after live Read and bounded membership, using the same
@@ -93,6 +246,7 @@ async fn require_read(
             Error::Auth(_) => Error::from(StateError::Denied),
             other => other,
         })?;
+    authority.record_read(tree);
     Ok(())
 }
 

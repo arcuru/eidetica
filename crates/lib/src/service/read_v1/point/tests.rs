@@ -2,7 +2,7 @@ use super::{IndexedAuthority, lookup, require_read, with_member};
 use crate::{
     Database, Entry, Error, ID, Instance, NewAccount, PrivateKey, Result,
     auth::{
-        crypto::generate_keypair,
+        crypto::{generate_keypair, sign_entry, verify_entry_signature},
         types::{
             AuthKey, DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds,
             SigKey, TreeReference,
@@ -11,7 +11,7 @@ use crate::{
     },
     backend::{BackendError, BackendImpl, database::InMemory},
     crdt::Doc,
-    database::store_tips::StoreTipObservation,
+    database::{DatabaseKey, store_tips::StoreTipObservation},
     instance::InstanceError,
     state::StateError,
     store::DocStore,
@@ -44,6 +44,28 @@ async fn instance() -> Result<Instance> {
             .await?
             .0,
     )
+}
+
+async fn delegate_write(db: &Database, dependency: &Database) -> Result<DelegationStep> {
+    let step = DelegationStep {
+        tree: dependency.root_id().clone(),
+        tips: dependency.snapshot().await?.into_tips(),
+    };
+    let tx = db.new_transaction().await?;
+    tx.get_settings()?
+        .add_delegated_tree(DelegatedTreeRef {
+            permission_bounds: PermissionBounds {
+                min: None,
+                max: Permission::Write(10),
+            },
+            tree: TreeReference {
+                root: step.tree.clone(),
+                tips: step.tips.clone(),
+            },
+        })
+        .await?;
+    tx.commit().await?;
+    Ok(step)
 }
 
 async fn never_evaluate(_: &mut IndexedAuthority<'_>, _: Entry) -> Result<bool> {
@@ -394,6 +416,255 @@ async fn delegated_lookup_matches_native_current_authority() -> Result<()> {
     ));
     assert!(matches!(
         point(usize::MAX).await,
+        Err(Error::State(StateError::Denied))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn historical_signature_checks_pins_and_charges_parent_evidence() -> Result<()> {
+    let instance = instance().await?;
+    let (admin, member) = generate_keypair();
+    let identity = SigKey::from_pubkey(&member);
+    let db = Database::create(&instance, admin.clone(), Doc::new()).await?;
+    let tree = db.root_id();
+    let tip = append(&db, 1).await?;
+    let root = db.get_entry(tree).await?;
+    let bytes = root.canonical_bytes()?.len();
+    for id in [tree, &tip] {
+        assert!(db.verify_entry_signature(id).await?);
+        assert!(super::verify(&instance, &member, &identity, tree, id, 2 * bytes, 65536).await?);
+    }
+    // The live gate and historical parent fetch the same root twice.
+    assert!(
+        matches!(super::verify(&instance, &member, &identity, tree, &tip, 2 * bytes - 1, 65536).await,
+        Err(Error::Backend(err)) if matches!(*err, BackendError::EntryTooLarge { .. }))
+    );
+    let mut authority = IndexedAuthority::for_verdict(&instance, 65536)?;
+    require_read(&mut authority, &member, &identity, tree).await?;
+    let valid = db.get_entry(&tip).await?;
+    let bad_signature = sign_entry(&valid, &PrivateKey::generate())?;
+    let invalid = valid.with_auth(|auth| auth.signature = Some(bad_signature));
+    assert!(!super::historical(&mut authority, &member, &identity, invalid).await?);
+    for metadata in [b"not json".to_vec(), br#"{"settings_tips":[]}"#.to_vec()] {
+        let unpinned = Entry::builder(tree.clone())
+            .add_parent(tree.clone())
+            .set_height(root.height() + 1)
+            .set_subtree_data("content", "unpinned")
+            .set_metadata(metadata)
+            .build()?
+            .with_auth(|auth| auth.key = identity.clone());
+        let signature = sign_entry(&unpinned, &admin)?;
+        let unpinned = unpinned.with_auth(|auth| auth.signature = Some(signature));
+        verify_entry_signature(&unpinned, &member)?;
+        assert!(!super::historical(&mut authority, &member, &identity, unpinned).await?);
+    }
+    let missing = Entry::builder(tree.clone())
+        .add_parent(ID::from_bytes("absent"))
+        .set_subtree_data("content", "missing")
+        .build()?;
+    assert!(matches!(
+        super::historical(&mut authority, &member, &identity, missing).await,
+        Err(Error::State(StateError::UnavailableHistory))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn historical_work_limit_is_not_a_negative_signature() -> Result<()> {
+    let instance = instance().await?;
+    let (admin, member) = generate_keypair();
+    let identity = SigKey::from_pubkey(&member);
+    let db = Database::create(&instance, admin, Doc::new()).await?;
+    let tree = db.root_id();
+    let mut tip = tree.clone();
+    for i in 0..MAX_DELEGATION_TIPS {
+        tip = append(&db, i as i64).await?;
+    }
+    let check = async |id: &ID| {
+        super::verify(&instance, &member, &identity, tree, id, usize::MAX, 65536).await
+    };
+    assert!(check(&tip).await?);
+    let next = append(&db, -1).await?;
+    assert!(db.verify_entry_signature(&next).await?);
+    assert!(matches!(
+        check(&next).await,
+        Err(Error::State(StateError::Limit))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_settings_signature_requires_live_pointer_read() -> Result<()> {
+    let instance = instance().await?;
+    let (admin, member) = generate_keypair();
+    let identity = SigKey::from_pubkey(&member);
+    let db = Database::create(&instance, admin, Doc::new()).await?;
+    let other = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+    delegate_write(&db, &other).await?;
+    let tip = db.snapshot().await?.into_tips().pop().unwrap();
+    let check = || {
+        super::verify(
+            &instance,
+            &member,
+            &identity,
+            db.root_id(),
+            &tip,
+            65536,
+            65536,
+        )
+    };
+    assert!(db.verify_entry_signature(&tip).await?);
+    assert!(matches!(
+        check().await,
+        Err(Error::State(StateError::Denied))
+    ));
+    let tx = other.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&member, AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    assert!(check().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_delegated_signature_matches_native_history_and_requires_live_read() -> Result<()> {
+    let instance = instance().await?;
+    let db = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+    let middle = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+    let nested = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+    let (signer, signer_public) = generate_keypair();
+    let (_, member) = generate_keypair();
+    let identity = SigKey::from_pubkey(&member);
+    for read_db in [&db, &middle, &nested] {
+        let tx = read_db.new_transaction().await?;
+        let settings = tx.get_settings()?;
+        settings
+            .set_auth_key(&member, AuthKey::active(None, Permission::Read))
+            .await?;
+        if read_db.root_id() == nested.root_id() {
+            settings
+                .set_auth_key(&signer_public, AuthKey::active(None, Permission::Write(10)))
+                .await?;
+        }
+        tx.commit().await?;
+    }
+    let inner = delegate_write(&middle, &nested).await?;
+    let outer = delegate_write(&db, &middle).await?;
+    let signing_identity = |inner| SigKey::Delegation {
+        path: vec![outer.clone(), inner],
+        hint: KeyHint::from_pubkey(&signer_public),
+    };
+    let old_identity = signing_identity(inner.clone());
+    let old_writer = db.clone().with_key(DatabaseKey::with_identity(
+        signer.clone(),
+        old_identity.clone(),
+    ));
+    let original = append(&old_writer, 1).await?;
+    let tree = db.root_id();
+    let verify =
+        async |id: &ID| super::verify(&instance, &member, &identity, tree, id, 65536, 65536).await;
+    assert!(db.verify_entry_signature(&original).await?);
+    assert!(verify(&original).await?);
+    {
+        let valid = db.get_entry(&original).await?;
+        let mut authority = IndexedAuthority::for_verdict(&instance, 65536)?;
+        require_read(&mut authority, &member, &identity, tree).await?;
+        let mut missing = inner.clone();
+        missing.tips = vec![ID::from_bytes("missing historical tip")];
+        let incomplete = valid
+            .clone()
+            .with_auth(|auth| auth.key = signing_identity(missing))
+            .sign(&signer)?;
+        assert!(matches!(
+            super::historical(&mut authority, &member, &identity, incomplete).await,
+            Err(Error::State(StateError::UnavailableHistory))
+        ));
+        let mut foreign = inner.clone();
+        foreign.tips = vec![tree.clone()];
+        let foreign = valid
+            .clone()
+            .with_auth(|auth| auth.key = signing_identity(foreign))
+            .sign(&signer)?;
+        assert!(!super::historical(&mut authority, &member, &identity, foreign).await?);
+        // Reject excessive paths before attempting Read of the credential DB.
+        let forbidden = DelegationStep {
+            tree: instance.users_db_id().clone(),
+            tips: vec![tree.clone()],
+        };
+        for path in [
+            vec![forbidden.clone(); MAX_DELEGATION_STEPS + 1],
+            vec![DelegationStep {
+                tips: vec![tree.clone(); MAX_DELEGATION_TIPS + 1],
+                ..forbidden
+            }],
+        ] {
+            let excessive = valid
+                .clone()
+                .with_auth(|auth| {
+                    auth.key = SigKey::Delegation {
+                        path,
+                        hint: KeyHint::from_pubkey(&signer_public),
+                    }
+                })
+                .sign(&signer)?;
+            assert!(!super::historical(&mut authority, &member, &identity, excessive).await?);
+        }
+    }
+
+    // Advancing only the signed inner cut leaves the committed pointer unchanged.
+    let advanced_writer = db.clone().with_key(DatabaseKey::with_identity(
+        signer.clone(),
+        signing_identity(DelegationStep {
+            tips: vec![append(&nested, 2).await?],
+            ..inner
+        }),
+    ));
+    append(&advanced_writer, 3).await?;
+    let child = append(&advanced_writer, 4).await?;
+    assert!(db.verify_entry_signature(&child).await?);
+    assert!(verify(&child).await?);
+    let regressed = db
+        .get_entry(&child)
+        .await?
+        .with_auth(|auth| auth.key = old_identity);
+    let signature = sign_entry(&regressed, &signer)?;
+    let regressed = regressed.with_auth(|auth| auth.signature = Some(signature));
+    assert!(verify_entry_signature(&regressed, &signer_public).is_ok());
+    {
+        // Keep the synthetic entry off the backend so the Read cuts stay settled.
+        let mut authority = IndexedAuthority::for_verdict(&instance, 65536)?;
+        require_read(&mut authority, &member, &identity, tree).await?;
+        assert!(
+            !super::historical(&mut authority, &member, &identity, regressed).await?,
+            "the child cannot regress below its parent's signed inner cut"
+        );
+    }
+
+    let revoke = nested.new_transaction().await?;
+    revoke
+        .get_settings()?
+        .revoke_auth_key(&signer_public)
+        .await?;
+    revoke.commit().await?;
+    for id in [&original, &child] {
+        assert!(db.verify_entry_signature(id).await?);
+        assert!(verify(id).await?, "writer revocation is not retroactive");
+    }
+
+    let revoke = nested.new_transaction().await?;
+    revoke.get_settings()?.revoke_auth_key(&member).await?;
+    revoke.commit().await?;
+    assert!(db.verify_entry_signature(&original).await?);
+    assert_eq!(
+        lookup(&instance, &member, &identity, tree, &original, 65536, 65536)
+            .await?
+            .id_ref(),
+        &original
+    );
+    assert!(matches!(
+        verify(&original).await,
         Err(Error::State(StateError::Denied))
     ));
     Ok(())
