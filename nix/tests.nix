@@ -255,9 +255,9 @@ in {
       name = "eidetica-mdns-sync";
 
       nodes.machine = _: {
-        # The debug archive expands to about 7.9 GiB. Leave room for filesystem
-        # overhead and modest archive growth; /tmp is tmpfs.
-        virtualisation.diskSize = 9216;
+        # The debug archive extracts to about 8.9 GiB (9119 MiB). Leave room for
+        # filesystem overhead and archive growth; /tmp is tmpfs.
+        virtualisation.diskSize = 12288;
         networking = {
           dhcpcd.enable = false;
           nameservers = ["127.0.0.1"];
