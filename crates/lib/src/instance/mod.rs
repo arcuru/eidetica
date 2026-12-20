@@ -1252,8 +1252,10 @@ impl Instance {
     /// the same lock as GC. A remote put uses the daemon's clock, not the client's.
     pub(crate) async fn persist_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()> {
         let _guard = self.inner.blob_lock.lock().await;
-        let now = self.inner.clock.now_millis() as i64;
-        self.inner.backend.put_blob(cid, data, now).await
+        self.inner
+            .backend
+            .put_blob(cid, data, self.inner.clock.as_ref())
+            .await
     }
 
     /// Local-only blob lookup; never consults sync peers.

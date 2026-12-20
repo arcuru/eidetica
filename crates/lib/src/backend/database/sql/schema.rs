@@ -165,9 +165,9 @@ pub const CREATE_TABLES: &[&str] = &[
     // A blob is keyed by `cid` (the raw-codec `0x55` BLAKE3 CIDv1 of its
     // bytes), giving dedup within a database. `size` caches the byte length so
     // callers don't have to materialize the blob to learn how big it is.
-    // Inline rows store `data`; disk rows instead store a unique `file_id`
-    // for the file under the configured tier. File ownership never follows
-    // from the CID alone, even when two databases share a blob directory.
+    // Inline rows store the payload in `data`. Disk rows use a unique `file_id`
+    // and store its 16 UUID bytes in `data` as an independent witness. The CID
+    // alone cannot establish file ownership when databases share a directory.
     //
     // `last_accessed` (epoch ms) drives LRU eviction in `gc_blobs`. It is
     // stamped on Instance puts and successful reads. Blob bytes are removed
