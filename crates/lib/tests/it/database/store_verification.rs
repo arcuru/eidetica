@@ -7,12 +7,12 @@ use eidetica::{
     },
     backend::{BackendError, VerificationStatus},
     constants::SETTINGS,
-    crdt::{Doc, doc::Value},
+    crdt::{Doc, Lww, Map, dag_cbor, doc::Value},
     database::scoped::{
         Decision, EntryVerification, Rejection, ScopedError, ScopedOutcome, Selection,
     },
     entry::ID,
-    store::DocStore,
+    store::{DocStore, StructuredStore, schema::StructuredType},
 };
 
 use crate::helpers::{LocalBackendTestExt, test_backend};
@@ -1141,6 +1141,157 @@ async fn test_scoped_authoring_pins_named_tips_not_other_accepted_branches() {
             .unwrap()
             .contains(&result)
     );
+
+    let cut = Snapshot::from([result.clone()]);
+    let view =
+        f.db.snapshot_scoped(&cut, named("data", result.clone()))
+            .await
+            .unwrap();
+    let tx = f.db.transaction_scoped(&view).await.unwrap();
+    let store = tx.get_store::<DocStore>("data").await.unwrap();
+    assert_eq!(store.get_string("from_scope").await.unwrap(), "yes");
+    store.set("follow_up", "also yes").await.unwrap();
+    let second = f.db.get_entry(tx.commit().await.unwrap()).await.unwrap();
+    assert_eq!(second.parents().unwrap(), [result.clone()]);
+    assert_eq!(second.subtree_parents("data").unwrap(), [result.clone()]);
+
+    let cut = Snapshot::from([second.id()]);
+    let view =
+        f.db.snapshot_scoped(&cut, named("data", second.id()))
+            .await
+            .unwrap();
+    let tx = f.db.transaction_scoped(&view).await.unwrap();
+    let store = tx.get_store::<DocStore>("data").await.unwrap();
+    for (key, value) in [
+        ("a", "base"),
+        ("entry_3", "present"),
+        ("from_scope", "yes"),
+        ("follow_up", "also yes"),
+    ] {
+        assert_eq!(store.get_string(key).await.unwrap(), value);
+    }
+    assert!(store.try_get("entry_2").await.unwrap().is_none());
+    assert_eq!(
+        engine.get_verification_status(&result).await.unwrap(),
+        VerificationStatus::Unverified
+    );
+    assert_eq!(f.status(&second).await, VerificationStatus::Unverified);
+}
+
+#[tokio::test]
+async fn test_scoped_authoring_extends_accepted_store_of_legacy_failed_entry() {
+    let f = Fixture::new().await;
+    let tx = f.db.new_transaction().await.unwrap();
+    for name in ["data", "other"] {
+        tx.get_store::<DocStore>(name)
+            .await
+            .unwrap()
+            .set("base", name)
+            .await
+            .unwrap();
+    }
+    let base = f.db.get_entry(tx.commit().await.unwrap()).await.unwrap();
+    let parent = [base.id()];
+    let mixed = f.build_entry(&parent, base.height() + 1, |entry| {
+        for name in ["data", "other"] {
+            let mut delta = Doc::new();
+            delta.set("mixed", name);
+            entry.set_subtree_data_mut(name, serde_json::to_vec(&delta).unwrap());
+            entry.set_subtree_parents_mut(name, parent.to_vec());
+        }
+        entry.set_subtree_height_mut("data", Some(base.subtree_height("data").unwrap()));
+    });
+    f.ingest(&mixed, VerificationStatus::Failed).await;
+    let cut = Snapshot::from([mixed.id()]);
+    let view =
+        f.db.snapshot_scoped(&cut, named("other", mixed.id()))
+            .await
+            .unwrap();
+    let tx = f.db.transaction_scoped(&view).await.unwrap();
+    tx.get_store::<DocStore>("other")
+        .await
+        .unwrap()
+        .set("child", "accepted")
+        .await
+        .unwrap();
+    let child = f.db.get_entry(tx.commit().await.unwrap()).await.unwrap();
+    assert_eq!(child.parents().unwrap(), [mixed.id()]);
+    assert_eq!(child.subtree_parents("other").unwrap(), [mixed.id()]);
+
+    let cut = Snapshot::from([child.id()]);
+    let view =
+        f.db.snapshot_scoped(&cut, named("other", child.id()))
+            .await
+            .unwrap();
+    let tx = f.db.transaction_scoped(&view).await.unwrap();
+    let store = tx.get_store::<DocStore>("other").await.unwrap();
+    for (key, value) in [("base", "other"), ("mixed", "other"), ("child", "accepted")] {
+        assert_eq!(store.get_string(key).await.unwrap(), value);
+    }
+    assert_eq!(f.status(&mixed).await, VerificationStatus::Failed);
+}
+
+#[tokio::test]
+async fn test_scoped_named_structured_read_uses_only_selected_store_history() {
+    struct Counters;
+    impl StructuredType for Counters {
+        const TYPE_ID: &'static str = "scoped-counters:v1";
+        type Data = Map<String, Lww<u64>>;
+
+        fn grammar(_: &[Doc]) -> eidetica::Result<Doc> {
+            Ok(Doc::new())
+        }
+    }
+    let delta = |key: &str, count| {
+        let mut value = Map::new();
+        value.insert(key.to_owned(), Lww::Set(count));
+        value
+    };
+    let f = Fixture::new().await;
+    let tx = f.db.new_transaction().await.unwrap();
+    StructuredStore::<Counters>::declare(&tx, "counts", Doc::new())
+        .await
+        .unwrap()
+        .apply(delta("base", 1))
+        .await
+        .unwrap();
+    let base = f.db.get_entry(tx.commit().await.unwrap()).await.unwrap();
+    let branch = |main: ID, store: ID, height, key, count| {
+        f.build_entry(&[main], height, |entry| {
+            entry.set_subtree_parents_mut("counts", vec![store]);
+            entry.set_subtree_data_mut("counts", dag_cbor::encode(&delta(key, count)).unwrap());
+        })
+    };
+    let independent = branch(base.id(), base.id(), base.height() + 1, "independent", 2);
+    f.ingest(&independent, VerificationStatus::Verified).await;
+    // Main history sees the independent contribution, but the Store edge skips it.
+    let selected = branch(
+        independent.id(),
+        base.id(),
+        independent.height() + 1,
+        "selected",
+        3,
+    );
+    f.instance.backend().put(selected.clone()).await.unwrap();
+    assert_eq!(f.status(&selected).await, VerificationStatus::Unverified);
+    let cut = Snapshot::from([selected.id()]);
+    for (selection, expected_independent) in [
+        (named("counts", selected.id()), None),
+        (Selection::All, Some(&Lww::Set(2))),
+    ] {
+        let view = f.db.snapshot_scoped(&cut, selection).await.unwrap();
+        let tx = f.db.transaction_scoped(&view).await.unwrap();
+        let store = tx
+            .get_store::<StructuredStore<Counters>>("counts")
+            .await
+            .unwrap();
+        let state = store.read().await.unwrap();
+        let value = state.value().unwrap();
+        assert_eq!(value.get("base"), Some(&Lww::Set(1)));
+        assert_eq!(value.get("selected"), Some(&Lww::Set(3)));
+        assert_eq!(value.get("independent"), expected_independent);
+    }
+    assert_eq!(f.status(&selected).await, VerificationStatus::Unverified);
 }
 
 #[tokio::test]
