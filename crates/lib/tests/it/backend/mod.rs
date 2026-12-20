@@ -25,3 +25,5 @@ mod verified_snapshot;
 mod local_account_provision;
 mod local_accounts;
 mod login_provision;
+#[cfg(feature = "postgres")]
+mod postgres_account_provision;

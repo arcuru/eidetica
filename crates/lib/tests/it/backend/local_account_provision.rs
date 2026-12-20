@@ -6,12 +6,20 @@ use eidetica::{
     Error, FixedClock, Instance, NewAccount,
     account::{Account, AccountError},
     auth::{AuthKey, AuthSettings, Permission, crypto::PrivateKey},
-    backend::{BackendError, database::Sqlite},
+    backend::{
+        BackendError, BackendImpl, DerivedCachePolicy, SplitBackend,
+        database::{InMemory, Sqlite},
+    },
 };
 use sqlx::{ConnectOptions, Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
 
-struct ProvisionDb(TempDir);
+enum Layout {
+    Direct,
+    Split,
+}
+
+struct ProvisionDb(TempDir, Layout);
 
 struct Persisted {
     roots: Vec<(String, i64)>,
@@ -20,12 +28,12 @@ struct Persisted {
 }
 
 impl ProvisionDb {
-    async fn new() -> Self {
-        let db = Self(tempfile::tempdir().unwrap());
+    async fn new(layout: Layout) -> Self {
+        let db = Self(tempfile::tempdir().unwrap(), layout);
         // Bootstrap the owner's device grant before observing the frontier,
         // and keep last_login constant across subsequent owner sessions.
         Instance::create_backend_with_clock(
-            Box::new(Sqlite::open(db.path()).await.unwrap()),
+            db.backend().await,
             Arc::new(FixedClock::default()),
             NewAccount::passwordless("owner"),
         )
@@ -38,9 +46,22 @@ impl ProvisionDb {
         self.0.path().join("provision.db")
     }
 
+    async fn backend(&self) -> Box<dyn BackendImpl> {
+        match self.1 {
+            Layout::Direct => Box::new(Sqlite::open(self.path()).await.unwrap()),
+            Layout::Split => Box::new(SplitBackend::new(
+                Box::new(
+                    Sqlite::open_with_memory_cache(self.path(), DerivedCachePolicy::persistent())
+                        .await
+                        .unwrap(),
+                ),
+                Box::new(InMemory::new()),
+            )),
+        }
+    }
+
     async fn open(&self) -> Instance {
-        let backend = Sqlite::open(self.path()).await.unwrap();
-        Instance::open_backend_with_clock(Box::new(backend), Arc::new(FixedClock::default()))
+        Instance::open_backend_with_clock(self.backend().await, Arc::new(FixedClock::default()))
             .await
             .unwrap()
     }
@@ -141,7 +162,7 @@ async fn assert_provision_refused_twice(db: &ProvisionDb, names: [&str; 2], expe
 
 #[tokio::test]
 async fn provision_rejects_malformed_twice_no_delta() {
-    let db = ProvisionDb::new().await;
+    let db = ProvisionDb::new(Layout::Direct).await;
     let mut sql = db.connect().await;
     let inserted =
         sqlx::query("INSERT INTO local_accounts (name, data) VALUES ('login:unrelated', X'7B')")
@@ -159,7 +180,7 @@ async fn provision_rejects_malformed_twice_no_delta() {
 
 #[tokio::test]
 async fn provision_login_insert_fault_twice_no_delta() {
-    let db = ProvisionDb::new().await;
+    let db = ProvisionDb::new(Layout::Direct).await;
     let mut sql = db.connect().await;
     sqlx::query(
         "CREATE TRIGGER provision_insert_fault BEFORE INSERT ON local_accounts
@@ -175,8 +196,46 @@ async fn provision_login_insert_fault_twice_no_delta() {
 }
 
 #[tokio::test]
+async fn provision_split_sqlite_refusal_and_success() {
+    let db = ProvisionDb::new(Layout::Split).await;
+    let mut sql = db.connect().await;
+    sqlx::query("INSERT INTO local_accounts (name, data) VALUES ('login:unrelated', X'7B')")
+        .execute(&mut sql)
+        .await
+        .unwrap();
+    sql.close().await.unwrap();
+
+    assert_provision_refused_twice(&db, ["newbie"; 2], Attempt::InvalidLocalState).await;
+
+    let mut sql = db.connect().await;
+    sqlx::query("DELETE FROM local_accounts WHERE name = 'login:unrelated'")
+        .execute(&mut sql)
+        .await
+        .unwrap();
+    sql.close().await.unwrap();
+
+    let login_id = {
+        let instance = db.open().await;
+        let owner = instance.login_account("owner", "").await.unwrap();
+        owner
+            .admin()
+            .await
+            .unwrap()
+            .create_account(NewAccount::passwordless("newbie"))
+            .await
+            .unwrap()
+    };
+    // Reopening also replaces the split's cache: the fresh login and root
+    // must both come from the primary.
+    let instance = db.open().await;
+    let newcomer = instance.login_account("newbie", "").await.unwrap();
+    assert_eq!(newcomer.login_id(), login_id);
+    newcomer.account().get_name().await.unwrap();
+}
+
+#[tokio::test]
 async fn provision_large_directory() {
-    let db = ProvisionDb::new().await;
+    let db = ProvisionDb::new(Layout::Direct).await;
     let mut sql = db.connect().await;
     // Reuse the synthetic owner's valid envelope and root, but give every
     // directory record its own name and opaque ID. Include the owner in 16,384.
@@ -213,7 +272,7 @@ async fn provision_large_directory() {
 
 #[tokio::test]
 async fn provision_existing_root() {
-    let db = ProvisionDb::new().await;
+    let db = ProvisionDb::new(Layout::Direct).await;
     let key = PrivateKey::generate();
     let root = {
         let instance = db.open().await;
