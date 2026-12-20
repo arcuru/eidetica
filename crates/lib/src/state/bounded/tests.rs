@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::{
-    Database, Instance, NewAccount,
+    Database, Instance, NewAccount, Registered,
     auth::{
         AuthKey, DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey,
         TreeReference, crypto::generate_keypair,
@@ -434,6 +434,128 @@ async fn bounded_store_difference_refuses_before_read_work() -> Result<()> {
             "{store}: expected {expected:?}, got {result:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn bounded_store_difference_limits_the_live_prefix_frontier() -> Result<()> {
+    const WIDTH: usize = 8;
+    let root = Entry::root_builder()
+        .set_subtree_data("x", b"base")
+        .build()?;
+    let siblings = (0..WIDTH)
+        .map(|i| {
+            Entry::builder(root.id())
+                .set_parents(vec![root.id()])
+                .set_height(1)
+                .set_subtree_parents("x", vec![root.id()])
+                .set_subtree_data("x", i.to_le_bytes())
+                .build()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let parents: Vec<_> = siblings.iter().map(Entry::id).collect();
+    let merge = Entry::builder(root.id())
+        .set_parents(parents.clone())
+        .set_height(2)
+        .set_subtree_parents("x", parents)
+        .build()?;
+    let frontier = Snapshot::from([merge.id()]);
+    let mut entries = siblings;
+    entries.extend([merge, root]);
+
+    let limits = CaptureLimits {
+        max_tips: WIDTH,
+        max_edges: 4 * WIDTH,
+        ..limits()
+    };
+    // Both runs can pay for all parent edges and the singleton final frontier.
+    // A prior tip charge leaves too little room to hold all siblings at once.
+    for remaining_tips in [WIDTH, WIDTH - 1] {
+        let mut budget = CaptureBudget(limits, Some(remaining_tips));
+        let ordered = budget.store_order(&mut entries, "x")?;
+        let result = budget.prefix(ordered, "x", &Snapshot::EMPTY);
+        if remaining_tips == WIDTH {
+            assert_eq!(result?, (0, frontier.clone()));
+            assert_eq!(budget.0.max_edges, 0);
+            assert_eq!(budget.1, Some(WIDTH - 1));
+        } else {
+            assert!(
+                matches!(result, Err(Error::State(StateError::Limit))),
+                "{result:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn dotted_store_registration(db: &Database, literal: bool) -> Result<Doc> {
+    let mut row = Doc::new();
+    row.set("type", DocStore::type_id());
+    row.set("config", Doc::new());
+    let mut index = Doc::new();
+    if literal {
+        index.set_literal("plugin.name", row.clone());
+    } else {
+        index.set("plugin.name", row.clone());
+    }
+    // Stage raw Index deltas to model both persisted forms, including a
+    // historical conflict that normal Store registration refuses to create.
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.update_subtree("plugin.name", Doc::new().encode()?)
+        .await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+#[tokio::test]
+async fn bounded_store_difference_accepts_a_literal_dotted_registration() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let registration = dotted_store_registration(&db, true).await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let selected = reader
+        .read_store_difference(&cut, "plugin.name", &Snapshot::EMPTY, limits())
+        .await?;
+    assert_eq!(selected.registration, registration);
+    assert_eq!(&selected.frontier, cut.snapshot());
+    assert_eq!(selected.entries.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_difference_refuses_conflicting_dotted_registrations() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let registration = dotted_store_registration(&db, false).await?;
+    let legacy_cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    dotted_store_registration(&db, true).await?;
+    let conflict_cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    // The pinned Index still has only the legacy registration.
+    let selected = reader
+        .read_store_difference(&legacy_cut, "plugin.name", &Snapshot::EMPTY, limits())
+        .await?;
+    assert_eq!(selected.registration, registration);
+    assert_eq!(&selected.frontier, legacy_cut.snapshot());
+    assert_eq!(selected.entries.len(), 1);
+
+    let conflict = reader
+        .read_store_difference(&conflict_cut, "plugin.name", &Snapshot::EMPTY, limits())
+        .await;
+    assert!(
+        matches!(
+            conflict,
+            Err(Error::State(StateError::UnsupportedProjection))
+        ),
+        "{conflict:?}"
+    );
     Ok(())
 }
 
