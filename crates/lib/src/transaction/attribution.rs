@@ -12,6 +12,7 @@ use crate::{
     backend::{CacheScope, VerificationStatus},
     constants::INDEX,
     crdt::{CRDT, Codec, Doc},
+    database::scoped::{Decision, ScopedView},
     entry::{EntryBuilder, ID},
     store::{
         PASSWORD_TYPE, Registry, Store, StoreError, StructuredStore,
@@ -46,6 +47,12 @@ impl MainHistory {
         contributions: Option<&Snapshot>,
     ) -> Result<Self> {
         let invalid = |reason: &str| unavailable(store, reason);
+        if let Some(view) = &tx.scoped {
+            view.check(&tx.db).await?;
+            if contributions.is_some() || Snapshot::from(tips.to_vec()) != view.report().original {
+                return Err(invalid("attribution requires the frozen main cut"));
+            }
+        }
         let backend = tx.db.ops();
         let local = backend.local_engine();
 
@@ -92,12 +99,20 @@ impl MainHistory {
             if parents.is_empty() != (&id == root) {
                 return Err(invalid("main attribution history does not end at its root"));
             }
-            let links = if indexed || local.is_none() {
-                backend.verified_index_parents(root, &id).await?
-            } else {
-                None
-            };
-            if let Some(links) = links {
+            if let Some(view) = &tx.scoped {
+                // Declarations follow the full shared DAG, even through Entries
+                // with rejected or unselected ordinary Store contributions.
+                if !view
+                    .report()
+                    .entries
+                    .get(&id)
+                    .is_some_and(|facts| facts.shared == Decision::Accepted)
+                {
+                    return Err(invalid("attribution history is not accepted"));
+                }
+            } else if (indexed || local.is_none())
+                && let Some(links) = backend.verified_index_parents(root, &id).await?
+            {
                 if indexed {
                     parents = links;
                 }
@@ -113,6 +128,7 @@ impl MainHistory {
             pending.push((id, Some((entry, parents.clone()))));
             pending.extend(parents.into_iter().map(|parent| (parent, None)));
         }
+        tx.check_scope().await?;
         Ok(history)
     }
 
@@ -140,12 +156,22 @@ impl MainHistory {
         }
     }
 
-    fn store_order(&self, tips: &[ID]) -> Result<Vec<usize>> {
+    fn store_order(&self, tips: &[ID], scope: Option<&ScopedView>) -> Result<Vec<usize>> {
         let mut seen = HashSet::new();
         let mut pending = tips.to_vec();
         while let Some(id) = pending.pop() {
             let n = self.position(&id)?;
             if seen.insert(n) {
+                if let Some(view) = scope
+                    && view
+                        .report()
+                        .entries
+                        .get(&id)
+                        .and_then(|facts| facts.stores.get(&self.store))
+                        != Some(&Decision::Accepted)
+                {
+                    return Err(unavailable(&self.store, "Store history is not accepted"));
+                }
                 pending.extend(self.entries[n].subtree_parents(&self.store)?);
             }
         }
@@ -161,6 +187,21 @@ impl MainHistory {
             .collect::<Result<Vec<_>>>()?;
         order.sort_unstable();
         Ok(order.into_iter().map(|(_, _, n)| n).collect())
+    }
+
+    fn contribution_position(&self, tx: &Transaction, entry: &ID) -> Result<usize> {
+        let n = self.position(entry)?;
+        if let Some(view) = &tx.scoped
+            && !self
+                .store_order(view.tips(&self.store)?.tips(), Some(view))?
+                .contains(&n)
+        {
+            return Err(unavailable(
+                &self.store,
+                "Entry is outside the selected Store history",
+            ));
+        }
+        Ok(n)
     }
 
     fn store_tips(&self) -> Result<Snapshot> {
@@ -886,7 +927,7 @@ impl Transaction {
     ) -> Result<Option<ContributionType>> {
         async {
             let history = self.main_history(store, false).await?;
-            let n = history.position(entry)?;
+            let n = history.contribution_position(self, entry)?;
             if history.entries[n].data(store).is_err() {
                 return Ok(None);
             }
@@ -911,7 +952,7 @@ impl Transaction {
         entry: &ID,
     ) -> Result<Option<(MainHistory, Registration)>> {
         let history = self.main_history(store, false).await?;
-        let n = history.position(entry)?;
+        let n = history.contribution_position(self, entry)?;
         if history.entries[n].data(store).is_err() {
             return Ok(None);
         }
@@ -1023,7 +1064,8 @@ impl Transaction {
             Some(engine) => engine.verified_snapshot(root).await,
             None => backend.snapshot(root).await,
         };
-        let mut indexed = !parents.is_empty() && current().await? == boundary;
+        let scoped = self.scoped.is_some();
+        let mut indexed = !scoped && !parents.is_empty() && current().await? == boundary;
         let cached = if indexed && !captured.tips().is_empty() {
             state::load_cached(backend, &request).await?
         } else {
@@ -1045,7 +1087,14 @@ impl Transaction {
             samples = None;
             indexed = false;
         }
-        if (samples.is_none() && history.store_tips()? != captured)
+        if let Some(view) = &self.scoped {
+            if view.tips(store)? != captured {
+                return Err(unavailable(
+                    store,
+                    "Store tips differ from the selected closure",
+                ));
+            }
+        } else if (samples.is_none() && history.store_tips()? != captured)
             || (indexed && backend.store_snapshot_at(root, store, &boundary).await? != captured)
         {
             return Err(unavailable(
@@ -1060,7 +1109,7 @@ impl Transaction {
         // acceptance decisions, or any state supplied by a cache client.
         let order = match &samples {
             Some(ids) => history.positions(ids)?,
-            None => history.store_order(captured.tips())?,
+            None => history.store_order(captured.tips(), self.scoped.as_ref())?,
         };
         let mut seen = HashSet::new();
         let mut witnesses = Vec::new();
@@ -1104,7 +1153,7 @@ impl Transaction {
         };
         let state = if contributions.is_empty() {
             StructuredState::default()
-        } else if let Some(bytes) = if indexed {
+        } else if let Some(bytes) = if indexed || scoped {
             cached
         } else {
             // Historical cuts cannot use witnesses, but can still reuse cached
@@ -1118,11 +1167,16 @@ impl Transaction {
                 let bytes = self.decrypt_if_needed(store, bytes)?;
                 state = state.merge(&StructuredState::decode(&bytes)?)?;
             }
-            state::store_cached(backend, request, state, |state| {
-                self.encrypt_if_needed(store, &state.encode_cached()?)
-            })
-            .await?
+            if scoped {
+                state
+            } else {
+                state::store_cached(backend, request, state, |state| {
+                    self.encrypt_if_needed(store, &state.encode_cached()?)
+                })
+                .await?
+            }
         };
+        self.check_scope().await?;
         if indexed && samples.is_none() {
             cache.remember(key, captured, witnesses);
         }

@@ -1290,6 +1290,12 @@ async fn test_scoped_named_structured_read_uses_only_selected_store_history() {
         assert_eq!(value.get("base"), Some(&Lww::Set(1)));
         assert_eq!(value.get("selected"), Some(&Lww::Set(3)));
         assert_eq!(value.get("independent"), expected_independent);
+        let attribution = tx.inspect_contribution("counts", &independent.id()).await;
+        if expected_independent.is_some() {
+            assert_eq!(attribution.unwrap().unwrap().type_id, Counters::TYPE_ID);
+        } else {
+            assert!(matches!(attribution, Err(Error::Store(_))));
+        }
     }
     assert_eq!(f.status(&selected).await, VerificationStatus::Unverified);
 }
