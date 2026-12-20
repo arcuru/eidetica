@@ -11,6 +11,10 @@ use tonic::{Response, Streaming, transport::Endpoint};
 
 use crate::{
     Entry, ID,
+    auth::{
+        SigKey,
+        validation::delegation::{MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
+    },
     database::DatabaseKey,
     state::{ReadContext, ReadScope},
 };
@@ -135,12 +139,22 @@ impl ReadClient {
         if !supported {
             return Err(ReadError::Unsupported);
         }
+        let identity = key.identity();
+        // The wire identity keeps only delegation roots, so check the native tips first.
+        if let SigKey::Delegation { path, .. } = identity
+            && (path.len() > MAX_DELEGATION_STEPS
+                || path
+                    .iter()
+                    .any(|step| step.tips.len() > MAX_DELEGATION_TIPS))
+        {
+            return Err(ReadError::LocalLimit);
+        }
         let public = key.public_key();
         let query = EntryQuery {
             revision: wire::REVISION,
             database: database.to_string(),
             public_key: public.to_prefixed_string(),
-            identity: Some(wire::identity(key.identity(), &public)?),
+            identity: Some(wire::identity(identity, &public)?),
             id: id.to_string(),
         };
         let (plan, id) = Plan::entry(query.clone()).map_err(local_error)?;
