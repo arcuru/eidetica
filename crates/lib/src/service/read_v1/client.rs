@@ -250,7 +250,8 @@ async fn receive_frame(
 }
 
 fn source(context: &Context, scope: ReadScope) -> Result<Source, ReadError> {
-    let at = wire::cut(context.at.as_ref())?;
+    let at = wire::cut(context.at.as_ref())
+        .map_err(|_| ReadError::InvalidData("invalid Snapshot cut"))?;
     if context.at.as_ref() != Some(&wire::snapshot(&at)) {
         return Err(ReadError::InvalidData("non-canonical Snapshot"));
     }

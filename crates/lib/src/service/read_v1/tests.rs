@@ -75,6 +75,7 @@ enum Script {
     MissingTerminal,
     LostTrailers,
     WatchContextChanged,
+    WatchUpdateCut(Option<usize>),
     WatchEof,
     WatchLimit,
     WatchLimitLostTrailers,
@@ -86,6 +87,7 @@ impl Script {
         matches!(
             self,
             Self::WatchContextChanged
+                | Self::WatchUpdateCut(_)
                 | Self::WatchEof
                 | Self::WatchLimit
                 | Self::WatchLimitLostTrailers
@@ -288,6 +290,11 @@ impl reads_server::Reads for ScriptedReads {
                     yield frame(Frame::Update(update));
                     return;
                 }
+                Script::WatchUpdateCut(size) => {
+                    context.at = size.map(|n| Snapshot { tips: vec![plan.database.to_string(); n] });
+                    yield frame(Frame::Update(context));
+                    return;
+                }
                 Script::WatchEof => return,
                 Script::WatchLimit | Script::WatchLimitLostTrailers => {
                     yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
@@ -423,6 +430,9 @@ async fn watch_validates_source_and_never_completes_at_eof() {
     for script in [
         Script::Complete,
         Script::WatchContextChanged,
+        Script::WatchUpdateCut(Some(MAX_TIPS + 1)),
+        Script::WatchUpdateCut(Some(0)),
+        Script::WatchUpdateCut(None),
         Script::WatchEof,
         Script::WatchComplete,
     ] {
@@ -441,7 +451,12 @@ async fn watch_validates_source_and_never_completes_at_eof() {
                     result,
                     Err(ReadError::InvalidData("watch context changed"))
                 )),
-                Script::WatchComplete => assert!(matches!(result, Err(ReadError::InvalidData(_)))),
+                Script::WatchUpdateCut(_) | Script::WatchComplete => {
+                    assert!(
+                        matches!(result, Err(ReadError::InvalidData(_))),
+                        "{result:?}"
+                    );
+                }
                 _ => assert!(matches!(result, Err(ReadError::Incomplete))),
             }
             assert!(matches!(
