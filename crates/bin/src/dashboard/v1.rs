@@ -7,7 +7,10 @@ use std::{
 };
 
 use axum::{Json, Router, extract::State, http::StatusCode, middleware, routing::get};
-use eidetica::service::read_v1::{ReadClient, ReadError};
+use eidetica::{
+    backend::InstanceMetadata,
+    service::read_v1::{ReadClient, ReadError},
+};
 use tokio::time::timeout;
 
 use super::{Args, CONNECT_TIMEOUT, local_host};
@@ -25,17 +28,25 @@ pub async fn run_v1(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 // Negotiate afresh on every check, including after a daemon restart. As for
 // Instance::connect, reaching an uninitialized backend is not success.
 async fn probe(path: &Path) -> Result<(), &'static str> {
-    let result = timeout(CONNECT_TIMEOUT, async {
+    timeout(CONNECT_TIMEOUT, async {
         ReadClient::connect(path)
             .await?
             .get_instance_metadata()
             .await
     })
-    .await;
+    .await
+    .map_err(|_| "disconnected")
+    .and_then(classify_metadata)
+}
+
+fn classify_metadata(
+    result: Result<Option<InstanceMetadata>, ReadError>,
+) -> Result<(), &'static str> {
     match result {
-        Ok(Ok(Some(_))) => Ok(()),
-        Ok(Ok(None)) => Err("uninitialized"),
-        Ok(Err(ReadError::Unsupported)) => Err("unsupported"),
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err("uninitialized"),
+        Err(ReadError::Unsupported) => Err("unsupported"),
+        // This means the probe failed, not that the daemon process is down.
         _ => Err("disconnected"),
     }
 }
