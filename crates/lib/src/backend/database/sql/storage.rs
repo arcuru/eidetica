@@ -1662,16 +1662,8 @@ pub async fn has_blob(backend: &SqlxBackend, cid: &ID) -> Result<bool> {
     Ok(row.is_some())
 }
 
-/// Stamp a blob's `last_accessed` to `now_ms` (epoch ms). No-op if the blob is
-/// not held locally. Successful local read hits use this so LRU eviction
-/// reflects recency; Instance puts stamp in their publication transaction.
-pub async fn touch_blob_accessed(backend: &SqlxBackend, cid: &ID, now_ms: i64) -> Result<()> {
-    stamp_blob_accessed(backend.pool(), &cid.to_string(), now_ms)
-        .await
-        .map(|_| ())
-}
-
-async fn stamp_blob_accessed<'e>(
+/// Stamp a blob's `last_accessed` (epoch ms), reporting exactly what SQL updated.
+pub(super) async fn stamp_blob_accessed<'e>(
     conn: impl sqlx::Executor<'e, Database = sqlx::Any>,
     cid: &str,
     now_ms: i64,

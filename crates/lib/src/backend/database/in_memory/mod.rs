@@ -301,7 +301,7 @@ impl InMemory {
         let mut inner = self.inner.write().unwrap();
         storage::put_blob(&mut inner, cid, data);
         if let Some(clock) = clock {
-            storage::touch_blob_accessed(&mut inner, cid, clock.now_millis() as i64);
+            storage::stamp_blob_accessed(&mut inner, cid, clock.now_millis() as i64);
         }
         Ok(())
     }
@@ -1280,10 +1280,9 @@ impl BackendImpl for InMemory {
         Ok(storage::has_blob(&inner, cid))
     }
 
-    async fn touch_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<()> {
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<bool> {
         let mut inner = self.inner.write().unwrap();
-        storage::touch_blob_accessed(&mut inner, cid, now_ms);
-        Ok(())
+        Ok(storage::stamp_blob_accessed(&mut inner, cid, now_ms))
     }
 
     async fn delete_blob(&self, cid: &ID) -> Result<bool> {

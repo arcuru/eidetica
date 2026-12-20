@@ -1282,8 +1282,7 @@ impl Instance {
             check(bytes)?;
             // On a remote backend the daemon stamps its own reads.
             if let Some(engine) = self.inner.backend.local_engine() {
-                let now = self.inner.clock.now_millis() as i64;
-                engine.touch_blob_accessed(cid, now).await?;
+                self.stamp_blob_read(engine.as_ref(), cid).await?;
             }
         }
         Ok(blob)
@@ -1338,9 +1337,19 @@ impl Instance {
         };
         let bytes = crate::blob::bao::decode_range(cid, range, &encoded)?;
         check(&bytes)?;
-        let now = self.inner.clock.now_millis() as i64;
-        engine.touch_blob_accessed(cid, now).await?;
+        self.stamp_blob_read(engine.as_ref(), cid).await?;
         Ok(Some(bytes))
+    }
+
+    async fn stamp_blob_read(&self, engine: &dyn BackendImpl, cid: &ID) -> Result<()> {
+        let now = self.inner.clock.now_millis() as i64;
+        if !engine.stamp_blob_accessed(cid, now).await? {
+            return Err(BackendError::StateInconsistency {
+                reason: "blob read stamp did not update exactly one row".into(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Read and encode the chunk-aligned window without stamping access.

@@ -1234,8 +1234,14 @@ pub trait BackendImpl: Send + Sync + Any {
     // Instance or wire API enumerates blobs or exposes application pinning.
 
     /// Stamp a blob's last-access time to `now_ms` (epoch ms). No-op if absent.
-    /// Called on every put and every local read hit to drive LRU eviction.
-    async fn touch_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<()>;
+    async fn touch_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<()> {
+        self.stamp_blob_accessed(cid, now_ms).await.map(|_| ())
+    }
+
+    /// Attempt to stamp recency, returning whether exactly one blob was updated.
+    /// Verified read hits must not return success unless the stamp is recorded.
+    #[doc(hidden)]
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<bool>;
 
     /// Delete a blob outright (complete-only deletion). Returns whether it
     /// existed. Does not touch pins; GC uses [`Self::evict_blob`] instead.

@@ -787,9 +787,9 @@ impl BackendImpl for GatedBackend {
         self.pass().await?;
         self.inner.has_blob(cid).await
     }
-    async fn touch_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<()> {
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<bool> {
         self.pass().await?;
-        self.inner.touch_blob_accessed(cid, now_ms).await
+        self.inner.stamp_blob_accessed(cid, now_ms).await
     }
     async fn delete_blob(&self, cid: &ID) -> Result<bool> {
         self.pass().await?;

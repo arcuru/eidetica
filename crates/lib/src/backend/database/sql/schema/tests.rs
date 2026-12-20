@@ -3640,6 +3640,75 @@ async fn check_blob_instance_stamp_failure(suppress: bool) {
         .await
         .unwrap();
     let before = row().await;
+    install_blob_stamp_fault(&db, sqlite, suppress).await;
+    let fresh = vec![93; 40_000];
+    let fresh_id = crate::ID::from_bytes(&fresh);
+    for input in [fresh, bytes.clone()] {
+        let error = instance.put_blob(input).await.unwrap_err();
+        let expected = if suppress {
+            "blob publication stamp"
+        } else {
+            "refused blob stamp"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    assert!(!engine.has_blob(&fresh_id).await.unwrap());
+    engine.touch_blob_accessed(&fresh_id, 456).await.unwrap();
+    assert_eq!(row().await, before);
+    assert_eq!(std::fs::read(path).unwrap(), damaged);
+    assert!(engine.pinned_cids().await.unwrap().contains(&cid));
+    engine.put_blob(&cid, bytes.clone()).await.unwrap();
+    assert_eq!(row().await.1, 123, "raw puts do not stamp recency");
+    assert_eq!(engine.get_blob(&cid).await.unwrap(), Some(bytes));
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_verified_reads_reject_suppressed_stamp() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let sqlite = engine.is_sqlite();
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let bytes = vec![94; 40_000];
+    let cid = instance.put_blob(bytes.clone()).await.unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    engine.touch_blob_accessed(&cid, 123).await.unwrap();
+    assert_eq!(
+        instance.get_blob_local(&cid).await.unwrap(),
+        Some(bytes.clone())
+    );
+    assert_eq!(
+        instance.get_blob_range(&cid, 30..45).await.unwrap(),
+        Some(bytes[30..45].to_vec())
+    );
+    engine.touch_blob_accessed(&cid, 123).await.unwrap();
+    install_blob_stamp_fault(&db, sqlite, true).await;
+    let whole = instance.get_blob_local(&cid).await;
+    let range = instance.get_blob_range(&cid, 30..45).await;
+    let stamp = engine.all_blob_meta().await.unwrap()[0].last_accessed;
+    drop(engine);
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+    for (path, result) in [("whole", whole), ("range", range)] {
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("blob read stamp")),
+            "{path} verified read did not fail with a stamp error (success: {})",
+            result.is_ok()
+        );
+    }
+    assert_eq!(stamp, 123);
+}
+
+async fn install_blob_stamp_fault(db: &TestDatabase, sqlite: bool, suppress: bool) {
     // Fault only the timestamp mutation, not raw backend publication.
     if sqlite {
         db.pool
@@ -3671,28 +3740,6 @@ async fn check_blob_instance_stamp_failure(suppress: bool) {
             .await
             .unwrap();
     }
-    let fresh = vec![93; 40_000];
-    let fresh_id = crate::ID::from_bytes(&fresh);
-    for input in [fresh, bytes.clone()] {
-        let error = instance.put_blob(input).await.unwrap_err();
-        let expected = if suppress {
-            "blob publication stamp"
-        } else {
-            "refused blob stamp"
-        };
-        assert!(error.to_string().contains(expected), "{error}");
-    }
-    assert!(!engine.has_blob(&fresh_id).await.unwrap());
-    engine.touch_blob_accessed(&fresh_id, 456).await.unwrap();
-    assert_eq!(row().await, before);
-    assert_eq!(std::fs::read(path).unwrap(), damaged);
-    assert!(engine.pinned_cids().await.unwrap().contains(&cid));
-    engine.put_blob(&cid, bytes.clone()).await.unwrap();
-    assert_eq!(row().await.1, 123, "raw puts do not stamp recency");
-    assert_eq!(engine.get_blob(&cid).await.unwrap(), Some(bytes));
-    drop(admin);
-    drop(instance);
-    db.cleanup().await;
 }
 
 include!("mainline_v4.rs");

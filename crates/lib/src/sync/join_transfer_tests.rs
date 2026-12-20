@@ -187,8 +187,8 @@ impl BackendImpl for FaultBackend {
     async fn has_blob(&self, cid: &ID) -> Result<bool> {
         self.inner.has_blob(cid).await
     }
-    async fn touch_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<()> {
-        self.inner.touch_blob_accessed(cid, now_ms).await
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<bool> {
+        self.inner.stamp_blob_accessed(cid, now_ms).await
     }
     async fn delete_blob(&self, cid: &ID) -> Result<bool> {
         self.inner.delete_blob(cid).await
