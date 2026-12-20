@@ -33,7 +33,7 @@ impl Database {
             || !entry.parents()?.is_empty()
             || entry.subtrees().len() != 2
             || !entry.in_subtree(SETTINGS)
-            || entry.data(ROOT)?.as_slice() != br#""""#
+            || entry.data(ROOT)?.as_slice() != b"\"\""
             || !metadata.settings_snapshot.is_empty()
             || metadata.entropy.is_none()
             || !matches!(self.validate_parent_settings(entry).await?, ParentSettings::Complete(pin) if pin.is_empty())

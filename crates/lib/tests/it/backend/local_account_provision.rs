@@ -234,6 +234,105 @@ async fn provision_split_sqlite_refusal_and_success() {
 }
 
 #[tokio::test]
+async fn provision_bootstrap_refuses_before_system_history_and_reports_later_grant_failure() {
+    let db = ProvisionDb(tempfile::tempdir().unwrap(), Layout::Direct);
+    drop(db.backend().await);
+    let mut sql = db.connect().await;
+    sqlx::query("INSERT INTO local_accounts VALUES ('login:bad', X'7B')")
+        .execute(&mut sql)
+        .await
+        .unwrap();
+    sql.close().await.unwrap();
+    assert!(
+        Instance::create_backend(db.backend().await, NewAccount::passwordless("owner"))
+            .await
+            .is_err()
+    );
+    let backend = db.backend().await;
+    assert!(backend.all_roots().await.unwrap().is_empty());
+    assert!(backend.get_instance_metadata().await.unwrap().is_none());
+    assert!(backend.get_instance_secrets().await.unwrap().is_none());
+    drop(backend);
+
+    // Fail the first or second grant, not the preceding atomic pair. No
+    // bootstrap-on-open or second Account is needed to log in afterwards.
+    for previous in [0, 1] {
+        let db = ProvisionDb(tempfile::tempdir().unwrap(), Layout::Direct);
+        drop(db.backend().await);
+        let mut sql = db.connect().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_grant BEFORE INSERT ON entries
+             WHEN NEW.is_root=0 AND (SELECT count(*) FROM entries WHERE is_root=0)={previous}
+             BEGIN SELECT RAISE(ABORT, 'injected grant failure'); END"
+        )))
+        .execute(&mut sql)
+        .await
+        .unwrap();
+        sql.close().await.unwrap();
+        let err = Instance::create_backend(db.backend().await, NewAccount::passwordless("owner"))
+            .await
+            .unwrap_err();
+        let id = err
+            .created_database_id()
+            .expect("pair committed before grants");
+        let persisted = db.persisted().await;
+        assert_eq!(persisted.roots.len(), 3);
+        assert!(
+            persisted
+                .verified_tips
+                .contains(&(id.to_string(), id.to_string()))
+        );
+        assert_eq!(persisted.local_rows.len(), 2);
+        let mut sql = db.connect().await;
+        sqlx::query("DROP TRIGGER fail_grant")
+            .execute(&mut sql)
+            .await
+            .unwrap();
+        sql.close().await.unwrap();
+        let instance = db.open().await;
+        let owner = instance.login_account("owner", "").await.unwrap();
+        assert_eq!(owner.account().id(), id);
+        assert_eq!(owner.is_admin().await.unwrap(), previous == 1);
+    }
+}
+
+#[tokio::test]
+async fn provision_promotion_and_state_faults_roll_back_genesis() {
+    for fault in [
+        "BEFORE INSERT ON verified_tips BEGIN SELECT RAISE(ABORT, 'promotion failure'); END",
+        "BEFORE UPDATE OF verification_status ON entries BEGIN SELECT RAISE(IGNORE); END",
+        "BEFORE INSERT ON local_accounts WHEN NEW.name LIKE 'account-state:%' BEGIN SELECT RAISE(ABORT, 'state failure'); END",
+    ] {
+        let db = ProvisionDb::new(Layout::Direct).await;
+        let before = db.persisted().await;
+        let mut sql = db.connect().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_install {fault}"
+        )))
+        .execute(&mut sql)
+        .await
+        .unwrap();
+        sql.close().await.unwrap();
+        {
+            let instance = db.open().await;
+            let owner = instance.login_account("owner", "").await.unwrap();
+            let error = owner
+                .admin()
+                .await
+                .unwrap()
+                .create_account(NewAccount::passwordless("new"))
+                .await
+                .unwrap_err();
+            assert!(error.created_database_id().is_none());
+        }
+        let after = db.persisted().await;
+        assert_eq!(before.roots, after.roots);
+        assert_eq!(before.verified_tips, after.verified_tips);
+        assert!(before.local_rows == after.local_rows);
+    }
+}
+
+#[tokio::test]
 async fn provision_large_directory() {
     let db = ProvisionDb::new(Layout::Direct).await;
     let mut sql = db.connect().await;

@@ -36,6 +36,8 @@ pub mod settings_merge;
 pub mod url;
 
 #[cfg(test)]
+mod provision_tests;
+#[cfg(test)]
 mod tests;
 
 // Re-export main types for easier access
@@ -965,16 +967,9 @@ impl Instance {
         };
         let device_id = secrets.signing_key.public_key();
 
-        // 2. Create system databases with device_key passed directly
-        // Create a temporary Instance for database creation (databases will store full IDs later)
-        //
-        // SAFETY: The temporary instance has empty users_db_id and databases_db_id placeholders.
-        // This is safe because:
-        // 1. We only use it to create new system databases via Database::create()
-        // 2. Database::create() doesn't access the instance's system database IDs
-        // 3. The system databases don't exist yet, so their IDs can't be referenced
-        // 4. The temporary instance is only used during initial setup and discarded
-        // 5. The real instance is constructed afterward with the correct database IDs
+        // 2. The temporary handle is only for detached preparation, directory
+        // preflight and system root creation. None needs a system database ID.
+        // Installation and grants use the real handle below.
         let temp_instance = Self {
             inner: Arc::new(InstanceInternal {
                 writer_cache: Arc::default(),

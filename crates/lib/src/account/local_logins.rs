@@ -14,7 +14,8 @@ struct LoginRecord {
     info: AccountInfo,
 }
 
-/// Wrap exactly one installation key for the ordinary login path.
+/// Legacy connected registration; embedded installation never calls this.
+#[cfg(all(unix, feature = "service"))]
 pub(crate) async fn register_key(
     instance: &Instance,
     account_id: &ID,
@@ -56,6 +57,7 @@ pub(super) fn encode(login_id: &str, info: &AccountInfo) -> Result<Vec<u8>> {
     .map_err(|_| AccountError::InvalidLocalState.into())
 }
 
+#[cfg(any(test, all(unix, feature = "service")))]
 pub(crate) async fn register(
     instance: &Instance,
     login_id: &str,

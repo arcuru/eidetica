@@ -1,4 +1,8 @@
 //! Staging is deliberately separate from owner validation and publication.
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod validation_tests;
 use super::{AccountError, AccountInfo, AccountSession, AccountStatus, local_logins};
 use crate::{
     Database, Entry, ID, Instance, NewAccount, Result, Snapshot,

@@ -294,6 +294,8 @@ async fn install_in_tx(
             return Err(AccountError::InvalidLocalState.into());
         }
         verified::promote_in_tx(tx, id, id, entry).await?;
+        // A trigger may suppress a write without returning a driver error.
+        check_verified_member(tx, id, id, true).await?;
     }
 
     insert_reserved(tx, &install.name, &install.bytes, &state).await

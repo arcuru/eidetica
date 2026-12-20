@@ -102,8 +102,16 @@ impl<'a> InstanceAdmin<'a> {
     // Only the legacy connected protocol still performs two distinct writes.
     #[cfg(all(unix, feature = "service"))]
     async fn check_legacy_name(&self, username: &str) -> Result<()> {
-        if self.list_accounts().await?.iter().any(|name| name == username) {
-            return Err(AccountError::LoginNameAlreadyExists { username: username.to_owned() }.into());
+        if self
+            .list_accounts()
+            .await?
+            .iter()
+            .any(|name| name == username)
+        {
+            return Err(AccountError::LoginNameAlreadyExists {
+                username: username.to_owned(),
+            }
+            .into());
         }
         Ok(())
     }
@@ -123,6 +131,9 @@ impl<'a> InstanceAdmin<'a> {
     /// Consume a candidate on the same instance under the same administrator.
     /// If interrupted, drain the owner and reconcile via `ProvisionIntent::login`.
     pub async fn install_prepared(&self, prepared: PreparedLogin) -> Result<ProvisionIntent> {
+        if let ProvisionKind::Owned { alias } = &prepared.intent().kind {
+            self.check_alias(alias).await?;
+        }
         let (intent, _) = prepared
             .install(
                 self.user.instance(),
@@ -149,16 +160,16 @@ impl<'a> InstanceAdmin<'a> {
     ) -> Result<String> {
         #[cfg(all(unix, feature = "service"))]
         if self.user.instance().remote_connection().is_some() {
-        let instance = self.user.instance();
-        let signer = AccountSigner::new(account_id.clone(), key.clone());
-        let account = signer.open_account(instance).await?;
-        let direct = account.database().live_auth_settings().await?;
-        if !direct
-            .get_key_by_pubkey(&signer.key_id())
-            .is_ok_and(|entry| entry.is_active())
-        {
-            return Err(AccountError::InsufficientPermissions.into());
-        }
+            let instance = self.user.instance();
+            let signer = AccountSigner::new(account_id.clone(), key.clone());
+            let account = signer.open_account(instance).await?;
+            let direct = account.database().live_auth_settings().await?;
+            if !direct
+                .get_key_by_pubkey(&signer.key_id())
+                .is_ok_and(|entry| entry.is_active())
+            {
+                return Err(AccountError::InsufficientPermissions.into());
+            }
             return Ok(local_logins::register_key(
                 instance,
                 account_id,
@@ -175,10 +186,21 @@ impl<'a> InstanceAdmin<'a> {
 
     /// Prepare an existing-root login without opening or promoting the target.
     /// Direct authority is checked at submission against the Verified cut.
-    pub fn prepare_account_login(&self, account_id: &ID, key: PrivateKey, login: NewAccount) -> Result<PreparedLogin> {
+    pub fn prepare_account_login(
+        &self,
+        account_id: &ID,
+        key: PrivateKey,
+        login: NewAccount,
+    ) -> Result<PreparedLogin> {
         let instance = self.user.instance();
         instance.require_local_engine()?;
-        PreparedLogin::existing(instance, self.user.default_signing_key()?.public_key(), &login, key, account_id)
+        PreparedLogin::existing(
+            instance,
+            self.user.default_signing_key()?.public_key(),
+            &login,
+            key,
+            account_id,
+        )
     }
 
     /// Provision one owned app Account, a fresh scoped key and its ordinary
@@ -201,6 +223,55 @@ impl<'a> InstanceAdmin<'a> {
         owner: &Identity,
         login: NewAccount,
     ) -> Result<ID> {
+        #[cfg(all(unix, feature = "service"))]
+        if self.user.instance().remote_connection().is_some() {
+            self.check_alias(alias).await?;
+            self.check_legacy_name(&login.username).await?;
+            let (signer, app_key, auth) = Self::app_authority(owner).await?;
+            let instance = self.user.instance();
+            let account = Account::create(instance, signer, alias, auth).await?;
+            let id = account.id();
+            local_logins::register_key(instance, id, &login.username, &login.password, app_key)
+                .await
+                .map_err(|source| {
+                    crate::Error::from(AccountError::OwnedAppSetup {
+                        step: "login registration",
+                        source: Box::new(source),
+                    })
+                    .after_database_creation(id)
+                })?;
+            self.link_owned(alias, id).await?;
+            return Ok(id.clone());
+        }
+        let prepared = self.prepare_owned_app(alias, owner, login).await?;
+        Ok(self.install_prepared(prepared).await?.root)
+    }
+
+    /// Pin the selected Identity member and seal only the fresh app key.
+    /// The caller must serialize alias setup through installation and linking.
+    pub async fn prepare_owned_app(
+        &self,
+        alias: &str,
+        owner: &Identity,
+        login: NewAccount,
+    ) -> Result<PreparedLogin> {
+        let instance = self.user.instance();
+        instance.require_local_engine()?;
+        self.check_alias(alias).await?;
+        let (signer, app_key, auth) = Self::app_authority(owner).await?;
+        PreparedLogin::owned(
+            instance,
+            self.user.default_signing_key()?.public_key(),
+            &login,
+            app_key,
+            alias,
+            signer,
+            auth,
+        )
+        .await
+    }
+
+    async fn check_alias(&self, alias: &str) -> Result<()> {
         if self
             .user
             .reference(ACCOUNT_REFERENCES, alias)
@@ -213,6 +284,12 @@ impl<'a> InstanceAdmin<'a> {
             .into());
         }
 
+        Ok(())
+    }
+
+    async fn app_authority(
+        owner: &Identity,
+    ) -> Result<(DatabaseKey, PrivateKey, crate::auth::AuthSettings)> {
         let snapshot = owner.database().snapshot().await?;
         // Read membership and build the grant and signing path from one cut.
         // Do not select a different key if the supplied member lacks priority.
@@ -236,35 +313,7 @@ impl<'a> InstanceAdmin<'a> {
         );
         let app_key = PrivateKey::generate();
         let auth = provision::app_auth(owner.root_id(), tips, &app_key.public_key())?;
-        let instance = self.user.instance();
-        #[cfg(all(unix, feature = "service"))]
-        if instance.remote_connection().is_some() {
-            self.check_legacy_name(&login.username).await?;
-            let account = Account::create(instance, signer, alias, auth).await?;
-            let id = account.id();
-            local_logins::register_key(instance, id, &login.username, &login.password, app_key)
-                .await
-                .map_err(|source| {
-                    crate::Error::from(AccountError::OwnedAppSetup {
-                        step: "login registration",
-                        source: Box::new(source),
-                    })
-                    .after_database_creation(id)
-                })?;
-            self.link_owned(alias, id).await?;
-            return Ok(id.clone());
-        }
-        let prepared = PreparedLogin::owned(
-            instance,
-            self.user.default_signing_key()?.public_key(),
-            &login,
-            app_key,
-            alias,
-            signer,
-            auth,
-        )
-        .await?;
-        Ok(self.install_prepared(prepared).await?.root)
+        Ok((signer, app_key, auth))
     }
 
     async fn link_owned(&self, alias: &str, id: &ID) -> Result<()> {

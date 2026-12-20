@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use eidetica::{
     Error, FixedClock, Instance, NewAccount,
-    backend::{BackendError, database::SqlxBackend},
+    backend::{BackendError, VerificationStatus, database::SqlxBackend},
 };
 use sqlx::{Connection, Executor, PgConnection};
 
@@ -162,4 +162,158 @@ async fn provision_postgres_login_insert_fault_rolls_back_genesis() {
         "the login must point to a genesis verified before first login"
     );
     newcomer.account().get_name().await.unwrap();
+}
+
+#[tokio::test]
+async fn provision_postgres_cancel_prepared_install_and_reconcile() {
+    if std::env::var("TEST_BACKEND").as_deref() != Ok("postgres") {
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let url = std::env::var("TEST_POSTGRES_URL").unwrap();
+        let schema = format!("provision_cancel_{}", uuid::Uuid::new_v4().simple());
+        let backend = SqlxBackend::test_connect_postgres_schema(&url, schema.clone())
+            .await
+            .unwrap();
+        let (instance, owner) = Instance::create_backend_with_clock(
+            Box::new(backend),
+            Arc::new(FixedClock::default()),
+            NewAccount::passwordless("owner"),
+        )
+        .await
+        .unwrap();
+
+        let mut observer = PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT set_config('search_path', $1, false)")
+            .bind(&schema)
+            .execute(&mut observer)
+            .await
+            .unwrap();
+        let before = Persisted::read(&mut observer).await;
+        let prepared = owner
+            .admin()
+            .await
+            .unwrap()
+            .prepare_account(NewAccount::passwordless("cancelled"))
+            .await
+            .unwrap();
+        let intent = prepared.intent().clone();
+        let root = intent.root.to_string();
+        let state = format!("account-state:{}", intent.login_id);
+
+        observer
+            .execute("CREATE TABLE pause_provision_writer (n INTEGER)")
+            .await
+            .unwrap();
+        // Establish that the writer can already see both genesis and login
+        // before it blocks at the state insert.
+        observer
+            .execute(
+                "CREATE FUNCTION pause_provision_state() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                   IF NOT EXISTS (SELECT 1 FROM entries WHERE id = TG_ARGV[0] AND is_root = 1)
+                      OR NOT EXISTS (SELECT 1 FROM verified_tips
+                                     WHERE tree_id = TG_ARGV[0] AND entry_id = TG_ARGV[0])
+                      OR NOT EXISTS (SELECT 1 FROM local_accounts WHERE name = 'login:cancelled') THEN
+                     RAISE EXCEPTION 'state insert did not follow verified genesis and login';
+                   END IF;
+                   PERFORM n FROM pause_provision_writer;
+                   RETURN NEW;
+                 END;
+                 $$",
+            )
+            .await
+            .unwrap();
+        // SAFETY: the state name has a fixed prefix and a generated UUID; root is a CID.
+        observer
+            .execute(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER pause_provision_state BEFORE INSERT ON local_accounts
+                 FOR EACH ROW WHEN (NEW.name = '{state}')
+                 EXECUTE FUNCTION pause_provision_state('{root}')"
+            )))
+            .await
+            .unwrap();
+
+        let mut blocker = PgConnection::connect(&url).await.unwrap();
+        sqlx::query("SELECT set_config('search_path', $1, false)")
+            .bind(&schema)
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+        let mut lock = blocker.begin().await.unwrap();
+        lock.execute("LOCK TABLE pause_provision_writer IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let mut caller = tokio::spawn(async move {
+            owner
+                .admin()
+                .await
+                .unwrap()
+                .install_prepared(prepared)
+                .await
+        });
+        let waiting = async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                     WHERE relation = 'pause_provision_writer'::regclass AND NOT granted
+                       AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+                )
+                .fetch_one(&mut observer)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut caller => panic!("install finished before reaching the pause: {result:?}"),
+            () = waiting => {}
+        }
+
+        let paused = Persisted::read(&mut observer).await;
+        assert_eq!(paused.entries, before.entries, "raw genesis leaked");
+        assert_eq!(
+            paused.verified_tips, before.verified_tips,
+            "verified genesis leaked"
+        );
+        assert!(
+            paused.local_rows == before.local_rows,
+            "login or state leaked"
+        );
+
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        lock.rollback().await.unwrap();
+        instance.drain_login_installations().await;
+        drop(instance);
+
+        let instance = reopen(&url, &schema).await;
+        // First login can do its own writes. Check what survived before it runs.
+        let durable = Persisted::read(&mut observer).await;
+        assert!(
+            durable
+                .entries
+                .contains(&(root.clone(), 1, VerificationStatus::Verified.as_db_int())),
+            "missing durable verified genesis"
+        );
+        assert!(
+            durable.verified_tips.contains(&(root.clone(), root)),
+            "missing durable genesis tip"
+        );
+        for name in ["login:cancelled", state.as_str()] {
+            assert!(
+                durable.local_rows.iter().any(|(row, _)| row == name),
+                "missing durable row {name}"
+            );
+        }
+        let session = intent.login(&instance, "").await.unwrap();
+        assert_eq!(session.login_id(), intent.login_id.as_str());
+        assert_eq!(session.account().id(), &intent.root);
+    })
+    .await
+    .expect("prepared PostgreSQL installation cancellation timed out");
 }
