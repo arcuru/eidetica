@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Result,
+    Clock, Result,
     auth::crypto::{PrivateKey, PublicKey},
     entry::{Entry, ID},
     snapshot::Snapshot,
@@ -1188,12 +1188,14 @@ pub trait BackendImpl: Send + Sync + Any {
     async fn put_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()>;
 
     /// Publish a blob and record its access time for an Instance put.
-    /// Built-in engines do both atomically. The default preserves the previous
-    /// two-step behavior for custom backends that haven't implemented this seam.
+    /// Built-in engines sample the clock at publication and stamp atomically.
+    /// The default preserves the two-step behavior for custom backends that
+    /// haven't implemented this seam.
     #[doc(hidden)]
-    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, now_ms: i64) -> Result<()> {
+    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, clock: &dyn Clock) -> Result<()> {
         self.put_blob(cid, data).await?;
-        self.touch_blob_accessed(cid, now_ms).await
+        self.touch_blob_accessed(cid, clock.now_millis() as i64)
+            .await
     }
 
     /// Fetch a blob by content address from local storage.

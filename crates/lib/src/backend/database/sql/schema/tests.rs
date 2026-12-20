@@ -3043,7 +3043,8 @@ async fn sql_blob_put_commit_failure_preserves_existing_and_hides_new() {
     };
     let intact = pinned_row().await;
     assert_eq!(intact.1, pinned.len() as i64);
-    assert!(intact.2.is_none(), "pinned blob must be file-backed");
+    let intact_id = uuid::Uuid::parse_str(&intact.0).unwrap();
+    assert_eq!(intact.2.as_deref(), Some(intact_id.as_bytes().as_slice()));
     assert!(!intact.3.is_empty());
     assert_eq!(intact.3, crate::blob::bao::compute_outboard(&pinned));
     assert_eq!(intact.4, 123);
@@ -3169,8 +3170,13 @@ async fn sql_blob_put_commit_failure_preserves_existing_and_hides_new() {
     let repaired = pinned_row().await;
     assert_ne!(repaired.0, intact.0);
     assert_eq!(
-        (&repaired.1, &repaired.2, &repaired.3, &repaired.4),
-        (&intact.1, &intact.2, &intact.3, &intact.4)
+        (&repaired.1, &repaired.3, &repaired.4),
+        (&intact.1, &intact.3, &intact.4)
+    );
+    let repaired_id = uuid::Uuid::parse_str(&repaired.0).unwrap();
+    assert_eq!(
+        repaired.2.as_deref(),
+        Some(repaired_id.as_bytes().as_slice())
     );
     assert!(!pinned_path.exists());
     assert_eq!(std::fs::read(blob_dir.join(repaired.0)).unwrap(), pinned);
@@ -3204,11 +3210,13 @@ async fn sql_blob_ambiguous_file_owner_refuses_repair_delete_and_gc() {
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    // Exercise duplicates, and a noncanonical spelling of the same path.
+    // Copy both fields so the canonical duplicate passes the local witness
+    // check but still fails the same-database duplicate check.
     for target_file in [peer_file.clone(), format!("{{{peer_file}}}")] {
-        sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+        sqlx::query("UPDATE blobs SET file_id = $1, data = (SELECT data FROM blobs WHERE cid = $3) WHERE cid = $2")
             .bind(&target_file)
             .bind(target.to_string())
+            .bind(peer.to_string())
             .execute(&db.pool)
             .await
             .unwrap();
@@ -3304,7 +3312,144 @@ async fn sql_blob_generation_switch_keeps_readers_and_independent_database_live(
 }
 
 #[tokio::test]
+async fn sql_blob_cross_database_owner_refuses_repair() {
+    check_cross_database_file_owner("repair").await;
+}
+
+#[tokio::test]
+async fn sql_blob_cross_database_owner_refuses_delete() {
+    check_cross_database_file_owner("delete").await;
+}
+
+#[tokio::test]
+async fn sql_blob_cross_database_owner_refuses_gc() {
+    check_cross_database_file_owner("gc").await;
+}
+
+async fn check_cross_database_file_owner(operation: &str) {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let peer_db = TestDatabase::new().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let bytes = vec![88; 40_000];
+    let cid = crate::ID::from_bytes(&bytes);
+    engine.put_blob(&cid, bytes.clone()).await.unwrap();
+    peer.put_blob(&cid, bytes.clone()).await.unwrap();
+    peer.pin_blob("owner", "db", &cid).await.unwrap();
+    db.close_backend(engine).await;
+    peer_db.close_backend(peer).await;
+    let peer_file: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+        .bind(cid.to_string())
+        .fetch_one(&peer_db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+        .bind(&peer_file)
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let result = match operation {
+        "repair" => instance.put_blob(bytes.clone()).await.map(|_| ()),
+        "delete" => engine.delete_blob(&cid).await.map(|_| ()),
+        "gc" => instance
+            .gc_blobs(crate::GcOptions {
+                max_total_bytes: Some(0),
+                min_age_ms: 0,
+            })
+            .await
+            .map(|_| ()),
+        _ => unreachable!(),
+    };
+    let peer_bytes = peer.get_blob(&cid).await;
+    let pinned = peer.pinned_cids().await.unwrap();
+    let target_file: Option<String> =
+        sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+            .bind(cid.to_string())
+            .fetch_optional(&db.pool)
+            .await
+            .unwrap();
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+    peer_db.close_backend(peer).await;
+    peer_db.cleanup().await;
+    assert_eq!(peer_bytes.unwrap(), Some(bytes));
+    assert!(pinned.contains(&cid));
+    assert_eq!(target_file, Some(peer_file));
+    assert!(matches!(result, Err(crate::Error::Backend(e))
+        if matches!(*e, BackendError::StateInconsistency { .. })));
+}
+
+#[tokio::test]
+async fn sql_blob_delayed_publication_gets_fresh_gc_grace() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let sqlite = engine.is_sqlite();
+    let clock = std::sync::Arc::new(crate::FixedClock::new(1_000));
+    let (instance, admin) = crate::Instance::create_backend_with_clock(
+        Box::new(engine),
+        clock.clone(),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let _hold = clock.hold();
+    let blocker = if sqlite {
+        db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap()
+    } else {
+        let mut tx = db.pool.begin().await.unwrap();
+        tx.execute("LOCK TABLE blobs IN SHARE MODE").await.unwrap();
+        tx
+    };
+    let bytes = vec![89; 40_000];
+    let mut put = Box::pin(instance.put_blob(bytes.clone()));
+    // Enter the put while SQL cannot write. Advance time before allowing it
+    // to make the file durable and commit its row.
+    assert!(futures_util::poll!(&mut put).is_pending());
+    clock.advance(10_000);
+    blocker.rollback().await.unwrap();
+    let cid = put.await.unwrap();
+    let report = instance
+        .gc_blobs(crate::GcOptions {
+            max_total_bytes: Some(0),
+            min_age_ms: 1_000,
+        })
+        .await
+        .unwrap();
+    let actual = instance.get_blob_local(&cid).await.unwrap();
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+    assert_eq!(report.evicted_count, 0, "fresh put lost its grace window");
+    assert_eq!(actual, Some(bytes));
+}
+
+#[tokio::test]
 async fn sql_blob_instance_stamp_failure_rolls_back_publication() {
+    check_blob_instance_stamp_failure(false).await;
+}
+
+#[tokio::test]
+async fn sql_blob_instance_suppressed_stamp_rolls_back_publication() {
+    check_blob_instance_stamp_failure(true).await;
+}
+
+async fn check_blob_instance_stamp_failure(suppress: bool) {
     let Some(db) = TestDatabase::new().await else {
         return;
     };
@@ -3343,18 +3488,24 @@ async fn sql_blob_instance_stamp_failure_rolls_back_publication() {
     // Fault only the timestamp mutation, not raw backend publication.
     if sqlite {
         db.pool
-            .execute(
+            .execute(if suppress {
                 "CREATE TRIGGER forbid_stamp BEFORE UPDATE OF last_accessed ON blobs
-            BEGIN SELECT RAISE(ABORT, 'refused blob stamp'); END",
-            )
+            BEGIN SELECT RAISE(IGNORE); END"
+            } else {
+                "CREATE TRIGGER forbid_stamp BEFORE UPDATE OF last_accessed ON blobs
+            BEGIN SELECT RAISE(ABORT, 'refused blob stamp'); END"
+            })
             .await
             .unwrap();
     } else {
         db.pool
-            .execute(
+            .execute(if suppress {
                 "CREATE FUNCTION forbid_stamp() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN RAISE EXCEPTION 'refused blob stamp'; END $$",
-            )
+            BEGIN RETURN NULL; END $$"
+            } else {
+                "CREATE FUNCTION forbid_stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'refused blob stamp'; END $$"
+            })
             .await
             .unwrap();
         db.pool
@@ -3369,9 +3520,15 @@ async fn sql_blob_instance_stamp_failure_rolls_back_publication() {
     let fresh_id = crate::ID::from_bytes(&fresh);
     for input in [fresh, bytes.clone()] {
         let error = instance.put_blob(input).await.unwrap_err();
-        assert!(error.to_string().contains("refused blob stamp"), "{error}");
+        let expected = if suppress {
+            "blob publication stamp"
+        } else {
+            "refused blob stamp"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
     }
     assert!(!engine.has_blob(&fresh_id).await.unwrap());
+    engine.touch_blob_accessed(&fresh_id, 456).await.unwrap();
     assert_eq!(row().await, before);
     assert_eq!(std::fs::read(path).unwrap(), damaged);
     assert!(engine.pinned_cids().await.unwrap().contains(&cid));

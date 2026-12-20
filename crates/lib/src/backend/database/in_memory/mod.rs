@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Result,
+    Clock, Result,
     backend::{
         BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, MAX_OBSERVED_MAIN_TIPS,
         MAX_OBSERVED_STORE_TIPS, RecordMutations, RecordPage, RecordRange, RecordView,
@@ -295,13 +295,13 @@ impl InMemory {
 }
 
 impl InMemory {
-    fn publish_blob(&self, cid: &ID, data: Vec<u8>, accessed: Option<i64>) -> Result<()> {
+    fn publish_blob(&self, cid: &ID, data: Vec<u8>, clock: Option<&dyn Clock>) -> Result<()> {
         crate::backend::validate_blob_size(data.len())?;
         crate::backend::verify_blob_cid(cid, &data)?;
         let mut inner = self.inner.write().unwrap();
         storage::put_blob(&mut inner, cid, data);
-        if let Some(now) = accessed {
-            storage::touch_blob_accessed(&mut inner, cid, now);
+        if let Some(clock) = clock {
+            storage::touch_blob_accessed(&mut inner, cid, clock.now_millis() as i64);
         }
         Ok(())
     }
@@ -1248,8 +1248,8 @@ impl BackendImpl for InMemory {
         self.publish_blob(cid, data, None)
     }
 
-    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, now_ms: i64) -> Result<()> {
-        self.publish_blob(cid, data, Some(now_ms))
+    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, clock: &dyn Clock) -> Result<()> {
+        self.publish_blob(cid, data, Some(clock))
     }
 
     async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>> {

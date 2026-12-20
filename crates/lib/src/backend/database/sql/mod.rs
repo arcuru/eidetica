@@ -63,7 +63,6 @@ use sqlx::any::AnyPoolOptions;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AnyPool, Executor};
 
-use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
     BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
@@ -72,6 +71,7 @@ use crate::backend::{
 };
 use crate::entry::{Entry, ID};
 use crate::snapshot::Snapshot;
+use crate::{Clock, Result};
 
 use super::recency::RecencyState;
 
@@ -1554,8 +1554,8 @@ impl BackendImpl for SqlxBackend {
         storage::put_blob(self, cid, data, None).await
     }
 
-    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, now_ms: i64) -> Result<()> {
-        storage::put_blob(self, cid, data, Some(now_ms)).await
+    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, clock: &dyn Clock) -> Result<()> {
+        storage::put_blob(self, cid, data, Some(clock)).await
     }
 
     async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>> {

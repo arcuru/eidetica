@@ -13,7 +13,7 @@ use std::{any::Any, collections::HashSet, ops::Range};
 use async_trait::async_trait;
 
 use crate::{
-    Result,
+    Clock, Result,
     backend::{
         BackendImpl, BlobMeta, InstanceMetadata, InstanceSecrets, Reachability, RecordMutations,
         RecordPage, RecordRange, RecordView, StagingToken, StoreStateLifecycle, StoreStateRequest,
@@ -261,9 +261,9 @@ impl BackendImpl for SplitBackend {
         self.primary.put_blob(cid, data).await
     }
 
-    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, now_ms: i64) -> Result<()> {
+    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, clock: &dyn Clock) -> Result<()> {
         crate::backend::validate_blob_size(data.len())?;
-        self.primary.put_blob_accessed(cid, data, now_ms).await
+        self.primary.put_blob_accessed(cid, data, clock).await
     }
 
     async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>> {

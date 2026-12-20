@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use super::{Backend, MergeSlice};
 use crate::{
-    Result,
+    Clock, Result,
     backend::{
         BackendImpl, InstanceMetadata, RecordMutations, RecordPage, RecordRange, RecordView,
         StagingToken, StoreStateRequest, VerificationStatus,
@@ -165,8 +165,8 @@ impl Backend for LocalBackend {
         Ok(())
     }
 
-    async fn put_blob(&self, cid: &ID, data: Vec<u8>, now_ms: i64) -> Result<()> {
-        self.0.put_blob_accessed(cid, data, now_ms).await
+    async fn put_blob(&self, cid: &ID, data: Vec<u8>, clock: &dyn Clock) -> Result<()> {
+        self.0.put_blob_accessed(cid, data, clock).await
     }
 
     async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>> {

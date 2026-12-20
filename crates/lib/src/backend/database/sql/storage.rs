@@ -7,7 +7,6 @@ use std::collections::HashSet;
 use sqlx::Connection;
 use uuid::Uuid;
 
-use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
     BlobMeta, CacheScope, DEFAULT_MAX_BLOB_BYTES, InstanceMetadata, InstanceSecrets,
@@ -15,6 +14,7 @@ use crate::backend::{
     StoreStateRequest, VerificationStatus, private_cache, verify_blob_size,
 };
 use crate::entry::{Entry, ID};
+use crate::{Clock, Result};
 
 use super::{SqlxBackend, SqlxResultExt};
 use crate::backend::database::sorting;
@@ -1291,7 +1291,37 @@ fn parse_file_id(file_id: Option<String>) -> Result<Option<Uuid>> {
         .transpose()
 }
 
-async fn verify_file_owner(conn: &mut sqlx::AnyConnection, cid: &str, id: Uuid) -> Result<()> {
+fn blob_row_data<'a>(id: Option<&'a Uuid>, inline: &'a [u8]) -> &'a [u8] {
+    id.map_or(inline, |id| id.as_bytes())
+}
+
+fn blob_witness_match(backend: &SqlxBackend) -> &'static str {
+    // Only format the fixed-width witness, never a damaged or inline payload.
+    if backend.is_sqlite() {
+        "CASE WHEN typeof(data) = 'blob' AND length(data) = 16 THEN
+             CASE WHEN lower(hex(data)) = replace(file_id, '-', '') THEN 1 ELSE 0 END
+         ELSE 0 END"
+    } else {
+        "CASE WHEN octet_length(data) = 16 THEN
+             CASE WHEN encode(data, 'hex') = replace(file_id, '-', '') THEN 1 ELSE 0 END
+         ELSE 0 END"
+    }
+}
+
+async fn verify_file_owner(
+    conn: &mut sqlx::AnyConnection,
+    cid: &str,
+    id: Uuid,
+    witness_matches: i64,
+) -> Result<()> {
+    // Another database's rows cannot be queried here. A separate witness
+    // prevents a corrupted file pointer from retiring its generation.
+    if witness_matches != 1 {
+        return Err(BackendError::StateInconsistency {
+            reason: format!("missing or mismatched ownership witness for blob file {id}"),
+        }
+        .into());
+    }
     // Compare paths, not just raw strings: corrupted rows can use a UUID alias
     // that older readers would resolve to the same canonical file name.
     let peer: Option<i64> = sqlx::query_scalar(
@@ -1352,7 +1382,7 @@ pub async fn put_blob(
     backend: &SqlxBackend,
     cid: &ID,
     data: Vec<u8>,
-    accessed: Option<i64>,
+    clock: Option<&dyn Clock>,
 ) -> Result<()> {
     crate::backend::validate_blob_size(data.len())?;
     crate::backend::verify_blob_cid(cid, &data)?;
@@ -1363,7 +1393,6 @@ pub async fn put_blob(
     // that a previously committed deletion may still be unlinking.
     let proposed_id = (backend.blob_dir().is_some() && data.len() as u64 > INLINE_BLOB_THRESHOLD)
         .then(Uuid::new_v4);
-    let inline_data = proposed_id.is_none().then_some(data.as_slice());
 
     let _files = backend.blob_files.write().await;
     let mut conn = blob_write_connection(backend).await?;
@@ -1376,7 +1405,7 @@ pub async fn put_blob(
     .bind(&cid)
     .bind(size)
     .bind(proposed_id.map(|id| id.to_string()))
-    .bind(inline_data)
+    .bind(blob_row_data(proposed_id.as_ref(), &data))
     .bind(&outboard)
     .execute(&mut *tx)
     .await
@@ -1390,19 +1419,24 @@ pub async fn put_blob(
         // Follow the existing row's tier (including reopen without a tier).
         // Hold the row stable through republication. SQLite is already holding
         // its writer lock, obtained by the INSERT.
-        let query = if backend.is_sqlite() {
-            "SELECT file_id FROM blobs WHERE cid = $1"
+        let lock = if backend.is_sqlite() {
+            ""
         } else {
-            "SELECT file_id FROM blobs WHERE cid = $1 FOR UPDATE"
+            " FOR UPDATE"
         };
-        let (file_id,): (Option<String>,) = sqlx::query_as(query)
+        let witness = blob_witness_match(backend);
+        // SAFETY: witness and lock are static SQL fragments; the CID is bound.
+        let (file_id, witness_matches): (Option<String>, i64) =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT file_id, {witness} FROM blobs WHERE cid = $1{lock}"
+            )))
             .bind(&cid)
             .fetch_one(&mut *tx)
             .await
             .sql_context("Failed to read existing blob tier")?;
         let previous = parse_file_id(file_id)?;
         if let Some(old) = previous {
-            verify_file_owner(&mut tx, &cid, old).await?;
+            verify_file_owner(&mut tx, &cid, old, witness_matches).await?;
         }
         let file_id = previous.map(|_| Uuid::new_v4());
         // A matching key doesn't guarantee intact bytes or Bao metadata.
@@ -1413,7 +1447,7 @@ pub async fn put_blob(
         )
         .bind(&cid)
         .bind(size)
-        .bind(file_id.is_none().then_some(data.as_slice()))
+        .bind(blob_row_data(file_id.as_ref(), &data))
         .bind(&outboard)
         .bind(file_id.map(|id| id.to_string()))
         .fetch_one(&mut *tx)
@@ -1421,9 +1455,6 @@ pub async fn put_blob(
         .sql_context("Failed to repair existing blob")?;
         (file_id, previous)
     };
-    if let Some(now) = accessed {
-        stamp_blob_accessed(&mut *tx, &cid, now).await?;
-    }
     let disk = if let Some(file_id) = file_id {
         let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
         require_durable_file_commit(backend, &mut tx).await?;
@@ -1432,6 +1463,15 @@ pub async fn put_blob(
     } else {
         None
     };
+    // The grace window starts at publication, not before lock waits or fsync.
+    if let Some(clock) = clock
+        && stamp_blob_accessed(&mut *tx, &cid, clock.now_millis() as i64).await? != 1
+    {
+        return Err(BackendError::StateInconsistency {
+            reason: "blob publication stamp did not update exactly one row".into(),
+        }
+        .into());
+    }
     tx.commit().await.sql_context("Failed to commit blob put")?;
     if let (Some(dir), Some(previous)) = (disk, previous)
         && let Err(error) = super::blob_disk::delete(dir, previous).await
@@ -1618,21 +1658,23 @@ pub async fn has_blob(backend: &SqlxBackend, cid: &ID) -> Result<bool> {
 /// not held locally. Successful local read hits use this so LRU eviction
 /// reflects recency; Instance puts stamp in their publication transaction.
 pub async fn touch_blob_accessed(backend: &SqlxBackend, cid: &ID, now_ms: i64) -> Result<()> {
-    stamp_blob_accessed(backend.pool(), &cid.to_string(), now_ms).await
+    stamp_blob_accessed(backend.pool(), &cid.to_string(), now_ms)
+        .await
+        .map(|_| ())
 }
 
 async fn stamp_blob_accessed<'e>(
     conn: impl sqlx::Executor<'e, Database = sqlx::Any>,
     cid: &str,
     now_ms: i64,
-) -> Result<()> {
-    sqlx::query("UPDATE blobs SET last_accessed = $1 WHERE cid = $2")
+) -> Result<u64> {
+    let result = sqlx::query("UPDATE blobs SET last_accessed = $1 WHERE cid = $2")
         .bind(now_ms)
         .bind(cid)
         .execute(conn)
         .await
         .sql_context("Failed to touch blob access time")?;
-    Ok(())
+    Ok(result.rows_affected())
 }
 
 /// Delete a blob's row and backing bytes without changing any pins. GC asks
@@ -1657,23 +1699,26 @@ pub async fn delete_blob(backend: &SqlxBackend, cid: &ID, only_unpinned: bool) -
             .await
             .sql_context("Failed to lock blob retention roots")?;
     }
-    let query = if only_unpinned {
-        "DELETE FROM blobs WHERE cid = $1
-         AND NOT EXISTS (SELECT 1 FROM blob_pins WHERE blob_cid = $1) RETURNING file_id"
+    let retention = if only_unpinned {
+        " AND NOT EXISTS (SELECT 1 FROM blob_pins WHERE blob_cid = $1)"
     } else {
-        "DELETE FROM blobs WHERE cid = $1 RETURNING file_id"
+        ""
     };
+    let witness = blob_witness_match(backend);
     let cid = cid.to_string();
-    let row: Option<(Option<String>,)> = sqlx::query_as(query)
-        .bind(&cid)
-        .fetch_optional(&mut *tx)
-        .await
-        .sql_context("Failed to delete blob")?;
-    let Some((file_id,)) = row else {
+    // SAFETY: retention and witness are static SQL fragments; the CID is bound.
+    let row: Option<(Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM blobs WHERE cid = $1{retention} RETURNING file_id, {witness}"
+    )))
+    .bind(&cid)
+    .fetch_optional(&mut *tx)
+    .await
+    .sql_context("Failed to delete blob")?;
+    let Some((file_id, witness_matches)) = row else {
         return Ok(false);
     };
     let disk = if let Some(file_id) = parse_file_id(file_id)? {
-        verify_file_owner(&mut tx, &cid, file_id).await?;
+        verify_file_owner(&mut tx, &cid, file_id, witness_matches).await?;
         let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
         require_durable_file_commit(backend, &mut tx).await?;
         Some((dir, file_id))
