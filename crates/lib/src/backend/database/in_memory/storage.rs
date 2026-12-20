@@ -276,9 +276,34 @@ pub(crate) fn update_verification_status(
             }
             .into());
         };
+        // Collect every edge before publishing any part of the promotion.
+        let stores = entry
+            .subtrees()
+            .into_iter()
+            .map(|store| {
+                let parents = entry.subtree_parents(&store)?;
+                Ok((store, parents))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let genesis = entry.is_root();
         inner.verified_index_parents.insert(id.clone(), nearest);
         inner.verification_status.insert(id.clone(), status);
-        let state = inner.verified.entry(tree.clone()).or_default();
+        let state = inner
+            .verified
+            .entry(tree.clone())
+            .or_insert_with(|| VerifiedState {
+                store_state: genesis.then(Default::default),
+                ..VerifiedState::default()
+            });
+        if let Some(frontiers) = &mut state.store_state {
+            for (store, consumed) in stores {
+                let tips = frontiers.entry(store).or_default();
+                for parent in consumed {
+                    tips.remove(&parent);
+                }
+                tips.insert(id.clone());
+            }
+        }
         for parent in &parents {
             state.frontier.remove(parent);
         }
@@ -327,7 +352,7 @@ pub(crate) fn update_verification_status(
 
 /// Boundary-only reconstruction for migration, offline reset and explicit repair.
 /// Normal put/failure maintenance touches only the entry and its direct parents.
-fn non_failed_state(entries: &[(Entry, VerificationStatus)]) -> Result<NonFailedState> {
+pub(super) fn non_failed_state(entries: &[(Entry, VerificationStatus)]) -> Result<NonFailedState> {
     let mut state = NonFailedState::default();
     for (entry, status) in entries {
         if *status != VerificationStatus::Failed {
@@ -341,10 +366,10 @@ fn non_failed_state(entries: &[(Entry, VerificationStatus)]) -> Result<NonFailed
     Ok(state)
 }
 
-pub(crate) fn rebuild_all_non_failed(
+pub(super) fn entries_by_tree(
     inner: &InMemoryInner,
     reset: bool,
-) -> Result<HashMap<ID, NonFailedState>> {
+) -> HashMap<ID, Vec<(Entry, VerificationStatus)>> {
     let mut trees: HashMap<ID, Vec<(Entry, VerificationStatus)>> = HashMap::new();
     for entry in inner.entries.values() {
         let status = if reset {
@@ -362,6 +387,13 @@ pub(crate) fn rebuild_all_non_failed(
             .push((entry.clone(), status));
     }
     trees
+}
+
+pub(crate) fn rebuild_all_non_failed(
+    inner: &InMemoryInner,
+    reset: bool,
+) -> Result<HashMap<ID, NonFailedState>> {
+    entries_by_tree(inner, reset)
         .into_iter()
         .map(|(tree, entries)| Ok((tree, non_failed_state(&entries)?)))
         .collect()
@@ -408,6 +440,7 @@ fn apply_repair(
         tree.clone(),
         VerifiedState {
             frontier: plan.snapshot.tips().iter().cloned().collect(),
+            store_state: Some(plan.store_tips),
         },
     );
     crate::backend::VerificationRepair {

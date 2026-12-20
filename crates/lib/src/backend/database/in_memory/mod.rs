@@ -33,7 +33,7 @@ use crate::{
     snapshot::Snapshot,
 };
 
-use super::recency::RecencyState;
+use super::{recency::RecencyState, verification::StoreTips};
 use crate::backend::database::sorting;
 
 /// Grouped tree tips cache: (tree_tips, subtree_name -> subtree_tips)
@@ -43,11 +43,14 @@ pub(crate) struct TreeTipsCache {
     pub(crate) subtree_tips: HashMap<String, HashSet<ID>>,
 }
 
-/// Retained verified frontier only. Authoritative per-entry statuses prove ancestry.
+/// Retained verified frontier. Authoritative per-entry statuses prove ancestry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VerifiedState {
     pub(crate) frontier: HashSet<ID>,
+    /// None when a persisted frontier could not be certified on load.
+    #[serde(skip)]
+    store_state: Option<StoreTips>,
 }
 
 /// Selected non-Failed vertices and same-tree direct-child counts. Counts also

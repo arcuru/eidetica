@@ -635,6 +635,10 @@ pub async fn reset_local_verification(backend: &SqlxBackend) -> Result<()> {
         .execute(&mut *tx)
         .await
         .sql_context("Failed to clear retained verified frontier")?;
+    sqlx::query("DELETE FROM verified_store_tips")
+        .execute(&mut *tx)
+        .await
+        .sql_context("Failed to clear retained verified Store tips")?;
     sqlx::query("DELETE FROM verified_index_parents")
         .execute(&mut *tx)
         .await

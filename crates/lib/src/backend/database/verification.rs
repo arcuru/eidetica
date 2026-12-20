@@ -11,7 +11,10 @@ use crate::{
     snapshot::Snapshot,
 };
 
+pub(crate) type StoreTips = HashMap<String, HashSet<ID>>;
+
 pub(crate) struct RepairPlan {
+    pub(crate) store_tips: StoreTips,
     pub(crate) demoted: Vec<ID>,
     pub(crate) snapshot: Snapshot,
 }
@@ -87,6 +90,27 @@ pub(crate) fn repair_plan(
             .0;
         return Err(BackendError::CycleDetected { entry_id }.into());
     }
+    // Enumerate participants before subtracting consumed parents. Storage order
+    // is arbitrary, and a Store can skip any number of main ancestors.
+    let mut store_tips = StoreTips::new();
+    for (entry, _) in entries {
+        let id = entry.id();
+        if accepted.contains(&id) {
+            for name in entry.subtrees() {
+                store_tips.entry(name).or_default().insert(id.clone());
+            }
+        }
+    }
+    for (entry, _) in entries {
+        if accepted.contains(&entry.id()) {
+            for name in entry.subtrees() {
+                let tips = store_tips.get_mut(&name).expect("enumerated Store");
+                for parent in entry.subtree_parents(name)? {
+                    tips.remove(&parent);
+                }
+            }
+        }
+    }
     let mut demoted: Vec<ID> = statuses
         .into_iter()
         .filter(|(id, status)| *status == VerificationStatus::Verified && !accepted.contains(id))
@@ -94,6 +118,7 @@ pub(crate) fn repair_plan(
         .collect();
     demoted.sort();
     Ok(RepairPlan {
+        store_tips,
         demoted,
         snapshot: Snapshot::new(frontier.into_iter().collect()),
     })

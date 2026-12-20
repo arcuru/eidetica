@@ -440,14 +440,27 @@ pub(crate) fn store_snapshot_at(
         return Ok(Vec::new());
     }
 
+    let requested: HashSet<_> = main_entries.iter().collect();
+    // Only the complete Verified cut represents exactly the entries indexed
+    // here. A partial or historical cut still needs its own traversal.
+    if let Some(state) = inner.verified.get(tree)
+        && let Some(stores) = &state.store_state
+        && state.frontier.len() == main_entries.len()
+        && state.frontier.iter().all(|tip| requested.contains(tip))
+    {
+        if subtree.is_empty() {
+            return Ok(main_entries.to_vec());
+        }
+        return Ok(stores
+            .get(subtree)
+            .map(|tips| tips.iter().cloned().collect())
+            .unwrap_or_default());
+    }
+
     let current_tree_tips = snapshot(inner, tree)?;
     // The cached frontier has no stable order; compare the cuts as sets.
-    let is_current_cut = main_entries.len() == current_tree_tips.len() && {
-        let main_entries: HashSet<_> = main_entries.iter().collect();
-        current_tree_tips
-            .iter()
-            .all(|tip| main_entries.contains(tip))
-    };
+    let is_current_cut = main_entries.len() == current_tree_tips.len()
+        && current_tree_tips.iter().all(|tip| requested.contains(tip));
 
     // The empty store name denotes the main tree, not an entry subtree.
     if subtree.is_empty() {

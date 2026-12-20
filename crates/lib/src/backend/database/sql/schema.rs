@@ -3,13 +3,15 @@
 //! This module contains the database schema used by SQL backends.
 //! The schema is designed to be portable between SQLite and Postgres.
 //!
-//! Mainline v0 migrates directly to v7 in one transaction. v6 rebuilds raw
+//! Mainline v0 migrates directly to v9 in one transaction. v6 rebuilds raw
 //! tips from the existing tree and Store edges; v7 backfills verified INDEX
-//! ancestry. Version 1 was an unsupported prefix-tracking candidate and is
-//! refused before schema writes. Ordinary opens do not reconstruct history.
+//! ancestry; v9 backfills the verified Store frontier. Versions 1 and 8 were
+//! unsupported drafts and are refused before schema writes. Ordinary opens do
+//! not reconstruct history.
 
 use crate::Result;
 use crate::backend::errors::BackendError;
+use crate::entry::ID;
 
 use super::{SqlxBackend, SqlxResultExt};
 
@@ -19,7 +21,7 @@ mod tests;
 /// Internal SQL format revision counter, independent of release versions and
 /// the InMemory persistence counter. Increment for changes requiring migration,
 /// with an explicit forward path from each supported stored format.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 9;
 
 pub(super) const CREATE_STORE_STATE_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS store_state_namespaces (
@@ -119,6 +121,13 @@ pub const CREATE_TABLES: &[&str] = &[
         entry_id TEXT NOT NULL,
         PRIMARY KEY (tree_id, entry_id)
     )",
+    // One frontier per Store, without pending or failed children consuming tips.
+    "CREATE TABLE IF NOT EXISTS verified_store_tips (
+        tree_id TEXT NOT NULL,
+        store_name TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        PRIMARY KEY (tree_id, store_name, entry_id)
+    )",
     // One complete summary per admitted entry, including empty parent sets.
     "CREATE TABLE IF NOT EXISTS verified_index_parents (
         tree_id TEXT NOT NULL,
@@ -213,6 +222,14 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
         }
         .into());
     }
+    if row == Some((8,)) {
+        return Err(BackendError::SqlxError {
+            reason: "Unsupported SQL schema version 8; reserved for a conflicting scoped draft"
+                .into(),
+            source: None,
+        }
+        .into());
+    }
 
     // Version 1 was an unreleased prefix-tracking candidate, not mainline.
     // Never reinterpret it or silently erase its data. A trust reset is not a migration.
@@ -298,7 +315,8 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     if matches!(row, Some((0 | 2 | 3 | 4 | 5,))) {
         rebuild_raw_tips(&mut tx).await?;
     }
-    if matches!(row, Some((0 | 2 | 3 | 4 | 5 | 6,))) {
+    if matches!(row, Some((0 | 2..=7,))) {
+        rebuild_verified_store_tips(&mut tx).await?;
         sqlx::query("UPDATE schema_version SET version = $1")
             .bind(SCHEMA_VERSION)
             .execute(&mut *tx)
@@ -314,6 +332,24 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     tx.commit()
         .await
         .sql_context("Failed to commit schema initialization")
+}
+
+async fn rebuild_verified_store_tips(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<()> {
+    // Clear stale rows even for trees no longer present in entries.
+    sqlx::query("DELETE FROM verified_store_tips")
+        .execute(&mut **tx)
+        .await
+        .sql_context("Failed to clear verified Store tips")?;
+    let trees: Vec<(String,)> = sqlx::query_as(
+        "SELECT tree_id FROM entries UNION SELECT tree_id FROM verified_tips ORDER BY tree_id",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .sql_context("Failed to list trees for verified Store tip migration")?;
+    for (tree,) in trees {
+        super::verified::backfill_store_tips(tx, &ID::parse(&tree)?).await?;
+    }
+    Ok(())
 }
 
 /// Rebuild once under exclusive backend ownership. Older writers could omit
@@ -392,6 +428,10 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
         ("local_accounts", &["name", "data"]),
         ("verified_tips", &["tree_id", "entry_id"]),
         (
+            "verified_store_tips",
+            &["tree_id", "store_name", "entry_id"],
+        ),
+        (
             "verified_index_parents",
             &["tree_id", "entry_id", "has_index", "nearest_parents"],
         ),
@@ -429,6 +469,7 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
         if (*table == "local_accounts" && version.is_some_and(|v| v < 4))
             || (*table == "non_failed_tips" && version.is_some_and(|v| v < 5))
             || (*table == "verified_index_parents" && version.is_some_and(|v| v < 7))
+            || (*table == "verified_store_tips" && version.is_some_and(|v| v < 9))
         {
             continue;
         }

@@ -243,6 +243,40 @@ pub async fn store_snapshot_at(
     pause_before_store_snapshot(tree).await;
     let pool = backend.pool();
 
+    // Match the whole Verified cut, not the raw frontier: a pending child
+    // can already have consumed a Verified Store parent in the raw index.
+    // Even an absent Store is conclusive only in this same statement view.
+    let rows: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT 0, entry_id FROM verified_tips WHERE tree_id = $1
+         UNION ALL
+         SELECT 1, entry_id FROM verified_store_tips WHERE tree_id = $1 AND store_name = $2",
+    )
+    .bind(tree.to_string())
+    .bind(store)
+    .fetch_all(pool)
+    .await
+    .sql_context("Failed to read verified main and Store tips")?;
+    let mut verified = HashSet::new();
+    let mut named = Vec::new();
+    for (kind, entry_id) in rows {
+        if kind == 0 {
+            verified.insert(ID::parse(&entry_id)?);
+        } else {
+            named.push(ID::parse(&entry_id)?);
+        }
+    }
+    #[cfg(test)]
+    pause_after_tips_query(tree).await;
+    let requested: HashSet<_> = main_entries.iter().cloned().collect();
+    if verified == requested {
+        return Ok(if store.is_empty() {
+            main_entries.to_vec()
+        } else {
+            named
+        });
+    }
+
+    // Preserve diagnostic reads of the raw current cut, even when incomplete.
     // The comparison and both tip sets must come from one statement snapshot.
     // A separate store_snapshot after checking current tips can observe a newer
     // grant than the main_entries boundary and break signed settings pins.
@@ -266,9 +300,7 @@ pub async fn store_snapshot_at(
             current_store_tips.push(id);
         }
     }
-    #[cfg(test)]
-    pause_after_tips_query(tree).await;
-    if current_tree_tips == main_entries.iter().cloned().collect() {
+    if current_tree_tips == requested {
         // This is a raw frontier index, not a proof of complete/Verified
         // ancestry. Auth validation independently walks main/delegated history
         // before promotion; manual status injection or legacy labels without

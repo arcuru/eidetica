@@ -136,6 +136,21 @@ pub async fn update_verification_status(
                 .sql_context("Failed to remove verified parent tip")?;
         }
         insert_tip(&mut tx, &tree, id).await?;
+        for store in entry.subtrees() {
+            for parent in entry.subtree_parents(&store)? {
+                sqlx::query(
+                    "DELETE FROM verified_store_tips
+                     WHERE tree_id = $1 AND store_name = $2 AND entry_id = $3",
+                )
+                .bind(tree.to_string())
+                .bind(&store)
+                .bind(parent.to_string())
+                .execute(&mut *tx)
+                .await
+                .sql_context("Failed to remove verified Store parent tip")?;
+            }
+            insert_store_tip(&mut tx, &tree, &store, id).await?;
+        }
     } else {
         set_status(&mut tx, id, status).await?;
         if status == VerificationStatus::Failed {
@@ -171,20 +186,7 @@ pub(crate) async fn repair_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     tree: &ID,
 ) -> Result<VerificationRepair> {
-    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT id, entry_cbor, verification_status FROM entries WHERE tree_id = $1",
-    )
-    .bind(tree.to_string())
-    .fetch_all(&mut **tx)
-    .await
-    .sql_context("Failed to load tree for repair")?;
-    let mut entries = Vec::with_capacity(rows.len());
-    for (id, bytes, status) in rows {
-        entries.push((
-            decode_entry(&ID::parse(&id)?, tree, &bytes)?,
-            VerificationStatus::from_db_int(status)?,
-        ));
-    }
+    let entries = load_tree(tx, tree).await?;
     let plan = super::super::verification::repair_plan(tree, &entries)?;
     for id in &plan.demoted {
         set_status(tx, id, VerificationStatus::Unverified).await?;
@@ -195,6 +197,7 @@ pub(crate) async fn repair_in_tx(
         .then_some(entry)
     });
     super::index_parents::rebuild_in_tx(tx, tree, retained).await?;
+    replace_store_tips(tx, tree, plan.store_tips).await?;
     sqlx::query("DELETE FROM verified_tips WHERE tree_id = $1")
         .bind(tree.to_string())
         .execute(&mut **tx)
@@ -207,6 +210,98 @@ pub(crate) async fn repair_in_tx(
         demoted: plan.demoted.len(),
         snapshot: plan.snapshot,
     })
+}
+
+async fn load_tree(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tree: &ID,
+) -> Result<Vec<(Entry, VerificationStatus)>> {
+    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT id, entry_cbor, verification_status FROM entries WHERE tree_id = $1",
+    )
+    .bind(tree.to_string())
+    .fetch_all(&mut **tx)
+    .await
+    .sql_context("Failed to load tree for repair")?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for (id, bytes, status) in rows {
+        let entry = decode_entry(&ID::parse(&id)?, tree, &bytes)?;
+        if entry.root().as_ref().unwrap_or(entry.id_ref()) != tree {
+            return Err(BackendError::EntryNotInTree {
+                entry_id: entry.id(),
+                tree_id: tree.clone(),
+            }
+            .into());
+        }
+        entries.push((entry, VerificationStatus::from_db_int(status)?));
+    }
+    Ok(entries)
+}
+
+/// A format upgrade may neither change trust decisions nor associate new
+/// Store tips with a stale main cut. Refuse either inconsistency atomically.
+pub(super) async fn backfill_store_tips(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tree: &ID,
+) -> Result<()> {
+    let entries = load_tree(tx, tree).await?;
+    let plan = super::super::verification::repair_plan(tree, &entries)?;
+    let retained: Vec<(String,)> =
+        sqlx::query_as("SELECT entry_id FROM verified_tips WHERE tree_id = $1")
+            .bind(tree.to_string())
+            .fetch_all(&mut **tx)
+            .await
+            .sql_context("Failed to check retained verified tips")?;
+    let main = Snapshot::new(
+        retained
+            .into_iter()
+            .map(|(id,)| ID::parse(&id))
+            .collect::<Result<_>>()?,
+    );
+    if !plan.demoted.is_empty() || main != plan.snapshot {
+        return Err(BackendError::EntryValidationFailed {
+            entry_id: tree.clone(),
+            reason: "inconsistent Verified prefix during Store tip migration".into(),
+        }
+        .into());
+    }
+    replace_store_tips(tx, tree, plan.store_tips).await
+}
+
+async fn replace_store_tips(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tree: &ID,
+    tips: super::super::verification::StoreTips,
+) -> Result<()> {
+    sqlx::query("DELETE FROM verified_store_tips WHERE tree_id = $1")
+        .bind(tree.to_string())
+        .execute(&mut **tx)
+        .await
+        .sql_context("Failed to clear verified Store tips")?;
+    for (store, ids) in tips {
+        for id in ids {
+            insert_store_tip(tx, tree, &store, &id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn insert_store_tip(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tree: &ID,
+    store: &str,
+    id: &ID,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO verified_store_tips (tree_id, store_name, entry_id) VALUES ($1, $2, $3)",
+    )
+    .bind(tree.to_string())
+    .bind(store)
+    .bind(id.to_string())
+    .execute(&mut **tx)
+    .await
+    .sql_context("Failed to insert verified Store tip")?;
+    Ok(())
 }
 
 pub(super) fn decode_entry(id: &ID, tree: &ID, bytes: &[u8]) -> Result<Entry> {
