@@ -142,16 +142,16 @@ private signer -> signed Entry --------> normal per-tree/proof verification
 
 `LocalAccountState` and `ExchangeLocalAccountState` require the authenticated login UUID to match exactly.
 Proof-only signer connections have no login-record scope.
-`RegisterLocalAccount` and `ListLocalAccounts` require instance-admin on the daemon's `_users` Auth.
+`ProvisionLocalAccount`, `RegisterLocalAccount` and `ListLocalAccounts` require instance-admin on the daemon's `_users` Auth.
 The challenge exposes the initial wrapped credential and local login metadata before authentication, not the exact-login-scoped state. This is a filesystem-trusted interface, not protection of hosted login records from other socket callers. The [service security model](service.md#security-model) describes the boundary.
 The unchanged frame-size limit bounds each request/response; oversize state is refused rather than split into partially applied writes.
-Updated clients require matching support for these operations; older peers may return Unsupported, with no replicated-store fallback.
+Mismatched revisions cannot connect. There is no replicated-store fallback.
 
 ## Linked Account provisioning
 
 An Account holds a descriptive `name` and ordinary Auth in `_settings`. Named references use the existing `refs:<namespace>` stores; each alias maps to a serialized root ID. `refs:accounts` is the convention for other Accounts, `refs:identities` holds Identity references, and applications choose their own namespaces for data. Unlink writes a tombstone in the same store. There is no link graph to traverse on login, no back pointer, and no activation or Auth state in these stores.
 
-Provisioning reads the selected Identity member and proof tips at the same snapshot. The selected private key and explicit `SigKey::Delegation` sign the app genesis; its initial Auth gives the Identity stronger administration and the fresh app key lower direct administration. The embedded backend or service verifies the signed Entry using the same explicit-genesis path as other databases. Local registration then wraps only the app Account ID and its fresh key, using the native directory directly or `RegisterLocalAccount` on a service connection. The parent reference is the final ordinary Account transaction. A later error is not rollback: a created root, login, or both can remain.
+Provisioning reads the selected Identity member and proof tips at the same snapshot. The selected private key and explicit `SigKey::Delegation` sign the app genesis; its initial Auth gives the Identity stronger administration and the fresh app key lower direct administration. The client wraps only the app Account ID and its fresh key. The owner validates the signed genesis and installs the Verified root, login and initial state together, directly or via `ProvisionLocalAccount`. The parent reference is a separate ordinary Account transaction. A link failure leaves both root and login in place.
 
 On another installation, [join the existing Account root](../user_guide/linked_accounts.md#reuse-the-root-on-another-installation) with a new local key. The sharing peer's sync store tracks the request and decision, while the signed Auth grant lives in the Account DAG. A successful ticket transfer verifies that Auth and records routing and tracking for the requesting session. `InstanceAdmin::register_account_login` then checks an active direct grant and wraps the root and the same key in a **new local login record**. Tracking under the requesting login is not copied into the new login. Connected clients use daemon networking for the transfer but keep wrapping, unlock and signing client-side. Identity registration under the new login independently verifies explicit membership and records the selected key and sync preferences locally.
 
@@ -228,7 +228,7 @@ client: encrypted bytes -> unlock -> private signer (remains in client)
 The proof-only path uses the existing challenge verifier, single-use challenges and per-tree authorization; it creates no daemon login record.
 Its generated `signer:<UUID>` cache scope is distinct from registered-login UUIDs and is not a credential-storage identity.
 A failed proof consumes its challenge and does not authenticate.
-Legacy v0 peers fail the [service handshake](service.md#wire-protocol). A v0.1 daemon without the optional signer operation can return `Unsupported`; there is no credential-login fallback.
+Older revisions fail the [service handshake](service.md#wire-protocol). A matching daemon without the optional signer operation can return `Unsupported`; there is no credential-login fallback.
 Additional actual keys still require existing session-key possession proofs.
 Reauthentication replaces the client's proof cache to match the daemon's reset keyset.
 

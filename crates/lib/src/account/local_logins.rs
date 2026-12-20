@@ -14,33 +14,19 @@ struct LoginRecord {
     info: AccountInfo,
 }
 
-/// Legacy connected registration; embedded installation never calls this.
-#[cfg(all(unix, feature = "service"))]
-pub(crate) async fn register_key(
-    instance: &Instance,
-    account_id: &ID,
-    username: &str,
-    password: &str,
-    key: PrivateKey,
-) -> Result<(String, AccountInfo)> {
-    let (login_id, info) = seal(instance, account_id, username, password, key)?;
-    register(instance, &login_id, &info).await?;
-    Ok((login_id, info))
-}
-
 pub(super) fn seal(
     instance: &Instance,
     account_id: &ID,
     username: &str,
     password: &str,
-    key: PrivateKey,
+    key: &PrivateKey,
 ) -> Result<(String, AccountInfo)> {
     let info = AccountInfo {
         username: username.to_owned(),
         account_id: account_id.clone(),
         credentials: AccountCredentials {
             root_key_id: key.public_key(),
-            bundle: KeyStorage::seal(account_id, &[key], password)?,
+            bundle: KeyStorage::seal(account_id, std::slice::from_ref(key), password)?,
         },
         created_at: instance.clock().now_secs(),
         status: AccountStatus::Active,
@@ -57,16 +43,12 @@ pub(super) fn encode(login_id: &str, info: &AccountInfo) -> Result<Vec<u8>> {
     .map_err(|_| AccountError::InvalidLocalState.into())
 }
 
-#[cfg(any(test, all(unix, feature = "service")))]
+#[cfg(test)]
 pub(crate) async fn register(
     instance: &Instance,
     login_id: &str,
     info: &AccountInfo,
 ) -> Result<()> {
-    #[cfg(all(unix, feature = "service"))]
-    if let Some(connection) = instance.remote_connection() {
-        return connection.register_local_account(login_id, info).await;
-    }
     let bytes = encode(login_id, info)?;
     if !instance
         .require_local_engine()?

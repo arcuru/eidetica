@@ -609,20 +609,58 @@ impl RemoteConnection {
         keys.insert(pubkey);
     }
 
-    pub(crate) async fn register_local_account(
+    pub(crate) async fn install_login(
         &self,
-        login_id: &str,
-        info: &AccountInfo,
+        request: ServiceRequest,
+        admin: &PublicKey,
+        intent: &crate::account::ProvisionIntent,
     ) -> crate::Result<()> {
-        match self
-            .request_ok(ServiceRequest::RegisterLocalAccount {
-                login_id: login_id.to_owned(),
-                account_info: Box::new(info.clone()),
-            })
-            .await?
-        {
-            ServiceResponse::Ok => Ok(()),
-            other => Err(unexpected_response("Ok", &other)),
+        use crate::{account::AccountError, service::protocol::InstallFailure};
+        let _guard = self.inner.authentication.lock().await;
+        if self.session_identity() != Some(SigKey::from_pubkey(admin)) {
+            return Err(AccountError::InsufficientPermissions.into());
+        }
+        // Unknown responses also decode as Unsupported. Only a fixed refusal
+        // proves non-commit; never replay or propagate arbitrary peer text.
+        match self.request(request).await {
+            Ok(ServiceResponse::Installed {
+                root,
+                login_id,
+                key,
+                publication_failed,
+            }) if root == intent.root
+                && login_id == intent.login_id
+                && key == intent.key
+                && !(publication_failed
+                    && intent.kind == crate::account::ProvisionKind::Existing) =>
+            {
+                if publication_failed {
+                    return Err(crate::Error::Io(std::io::Error::other(
+                        "Login installed but publication failed",
+                    ))
+                    .after_database_creation(&root));
+                }
+                Ok(())
+            }
+            Ok(ServiceResponse::InstallationFailed(InstallFailure::NameTaken)) => {
+                Err(AccountError::LoginNameAlreadyExists {
+                    username: intent.username.clone(),
+                }
+                .into())
+            }
+            Ok(ServiceResponse::InstallationFailed(InstallFailure::Refused)) => {
+                Err(AccountError::InsufficientPermissions.into())
+            }
+            Ok(ServiceResponse::InstallationFailed(InstallFailure::InvalidState)) => {
+                Err(AccountError::InvalidLocalState.into())
+            }
+            Ok(ServiceResponse::InstallationFailed(InstallFailure::Storage)) => {
+                Err(crate::backend::BackendError::RemoteLoginStorage.into())
+            }
+            _ => Err(AccountError::ProvisionOutcomeUnknown {
+                intent: Box::new(intent.clone()),
+            }
+            .into()),
         }
     }
     pub(crate) async fn list_local_accounts(&self) -> crate::Result<Vec<String>> {
@@ -690,6 +728,15 @@ impl RemoteConnection {
         username: &str,
         password: &str,
     ) -> crate::Result<(String, AccountInfo, crate::account::UnlockedCredentials)> {
+        self.trusted_login_checked(username, password, None).await
+    }
+
+    pub(crate) async fn trusted_login_checked(
+        &self,
+        username: &str,
+        password: &str,
+        expected: Option<&crate::account::ProvisionIntent>,
+    ) -> crate::Result<(String, AccountInfo, crate::account::UnlockedCredentials)> {
         let _guard = self.inner.authentication.lock().await;
         // A failed/abandoned attempt also invalidates the server keyset.
         self.inner.registered_keys.lock().await.clear();
@@ -708,6 +755,9 @@ impl RemoteConnection {
             other => return Err(unexpected_response("TrustedLoginChallenge", &other)),
         };
 
+        if expected.is_some_and(|intent| !intent.matches(&login_id, &account_info)) {
+            return Err(crate::account::AccountError::InvalidLocalState.into());
+        }
         // Unlock the authenticated Account locator and all supplied keys locally.
         let credentials = &account_info.credentials;
         let unlocked = credentials.unlock(&account_info.account_id, password)?;
@@ -1492,10 +1542,10 @@ impl RemoteConnection {
     }
 }
 
-fn unexpected_response(expected: &str, actual: &ServiceResponse) -> crate::Error {
+fn unexpected_response(expected: &str, _actual: &ServiceResponse) -> crate::Error {
     crate::Error::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        format!("Expected {expected} response, got {actual:?}"),
+        format!("Expected {expected} response"),
     ))
 }
 
@@ -1537,8 +1587,8 @@ async fn run_reader_task(mut reader: OwnedReadHalf, inner: Arc<RemoteConnectionI
         let frame = match frame_result {
             Ok(Some(f)) => f,
             Ok(None) => break, // Clean EOF
-            Err(e) => {
-                tracing::debug!("RemoteConnection reader error: {e}");
+            Err(_) => {
+                tracing::debug!("RemoteConnection reader error");
                 break;
             }
         };

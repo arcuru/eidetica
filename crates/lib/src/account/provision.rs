@@ -1,4 +1,6 @@
 //! Staging is deliberately separate from owner validation and publication.
+#[cfg(all(unix, feature = "service"))]
+mod connected;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -46,6 +48,8 @@ pub struct PreparedLogin {
     admin: PublicKey,
     info: AccountInfo,
     genesis: Option<Entry>,
+    #[cfg(all(unix, feature = "service"))]
+    installation_proof: Vec<u8>,
 }
 
 pub(super) fn ordinary_settings(username: &str) -> Doc {
@@ -155,7 +159,7 @@ impl PreparedLogin {
         genesis: Option<Entry>,
     ) -> Result<Self> {
         let (login_id, info) =
-            local_logins::seal(instance, &root, &login.username, &login.password, key)?;
+            local_logins::seal(instance, &root, &login.username, &login.password, &key)?;
         let intent = ProvisionIntent {
             instance: instance.id(),
             root,
@@ -165,6 +169,12 @@ impl PreparedLogin {
             kind,
         };
         Ok(Self {
+            #[cfg(all(unix, feature = "service"))]
+            installation_proof: if instance.remote_connection().is_some() {
+                connected::endorse(&key, &intent, &admin, &info)?
+            } else {
+                Vec::new()
+            },
             intent,
             admin,
             info,
@@ -271,6 +281,13 @@ impl PreparedLogin {
         instance: &Instance,
         admin: &PublicKey,
     ) -> Result<(ProvisionIntent, AccountInfo)> {
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(connection) = instance.remote_connection() {
+            if self.intent.instance != instance.id() || self.admin != *admin {
+                return Err(AccountError::InsufficientPermissions.into());
+            }
+            return self.submit(connection).await;
+        }
         let install = self.validate(instance, admin).await?;
         match instance.install_login(install).await {
             Err(crate::Error::Backend(err))
@@ -309,7 +326,7 @@ async fn live(instance: &Instance, root: &ID) -> Result<(Vec<ID>, AuthSettings)>
 }
 
 impl ProvisionIntent {
-    fn matches(&self, id: &str, info: &AccountInfo) -> bool {
+    pub(crate) fn matches(&self, id: &str, info: &AccountInfo) -> bool {
         self.login_id == id
             && self.username == info.username
             && self.root == info.account_id
@@ -317,11 +334,29 @@ impl ProvisionIntent {
             && info.status == AccountStatus::Active
     }
 
-    /// Reconcile against the same embedded owner before doing session bookkeeping.
+    /// Reconcile against the same owner before doing session bookkeeping.
     /// Drain the original writer or reopen exclusively before interpreting absence.
     pub async fn login(&self, instance: &Instance, password: &str) -> Result<AccountSession> {
         if instance.id() != self.instance {
             return Err(AccountError::InvalidLocalState.into());
+        }
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(connection) = instance.remote_connection() {
+            let (id, info, unlocked) = connection
+                .trusted_login_checked(&self.username, password, Some(self))
+                .await?;
+            let account = super::AccountSigner::new(self.root.clone(), unlocked.signer(&self.key)?)
+                .open_account(instance)
+                .await?;
+            let auth = account.database().live_auth_settings().await?;
+            if !auth
+                .get_key_by_pubkey(&self.key)
+                .is_ok_and(|grant| grant.is_active())
+            {
+                return Err(AccountError::InsufficientPermissions.into());
+            }
+            return super::system_databases::build_account_session(instance, &id, &info, unlocked)
+                .await;
         }
         let (id, info) = local_logins::lookup(instance, &self.username).await?;
         if !self.matches(&id, &info) {

@@ -318,6 +318,68 @@ fn passwordless_login_challenge(key: &PrivateKey) -> ServerFrame {
     }))
 }
 
+#[tokio::test]
+async fn provision_unix_wrong_receipt_is_unknown_and_reconciliation_checks_before_proof() {
+    use crate::account::{AccountError, ProvisionIntent, ProvisionKind};
+    use crate::service::protocol::LoginInstallation;
+    let (conn, mut peer) = connect_peer().await;
+    let key = PrivateKey::generate();
+    let admin = PrivateKey::generate().public_key();
+    conn.record_authenticated_key(admin.clone()).await;
+    let challenge = passwordless_login_challenge(&key);
+    let ServerFrame::Response(response) = &challenge else {
+        unreachable!()
+    };
+    let ServiceResponse::TrustedLoginChallenge { account_info, .. } = response.as_ref() else {
+        unreachable!()
+    };
+    let intent = ProvisionIntent {
+        instance: PrivateKey::generate().public_key(),
+        root: account_info.account_id.clone(),
+        key: key.public_key(),
+        login_id: uuid::Uuid::new_v4().to_string(),
+        username: "alice".into(),
+        kind: ProvisionKind::Existing,
+    };
+    let request = ServiceRequest::RegisterLocalAccount(Box::new(LoginInstallation {
+        login_id: intent.login_id.clone(),
+        account_info: account_info.clone(),
+        admin: admin.clone(),
+        installation_proof: vec![],
+    }));
+    let peer_work = async {
+        let _: ServiceRequest = read_frame(&mut peer).await.unwrap().unwrap();
+        write_frame(
+            &mut peer,
+            &ServerFrame::Response(Box::new(ServiceResponse::Installed {
+                root: intent.root.clone(),
+                key: intent.key.clone(),
+                login_id: "uuid-alice".into(),
+                publication_failed: false,
+            })),
+        )
+        .await
+        .unwrap();
+        read_request(&mut peer, "alice").await;
+        write_frame(&mut peer, &challenge).await.unwrap();
+        // A following request must arrive instead of TrustedLoginProve.
+        read_request(&mut peer, "after").await;
+        send_raw(&mut peer, r#"{"Response":"Ok"}"#).await;
+    };
+    let client = async {
+        assert!(matches!(conn.install_login(request, &admin, &intent).await,
+            Err(crate::Error::Account(e)) if matches!(*e, AccountError::ProvisionOutcomeUnknown { intent: ref expected } if **expected == intent)));
+        assert!(
+            matches!(conn.trusted_login_checked("alice", "", Some(&intent)).await,
+            Err(crate::Error::Account(e)) if matches!(*e, AccountError::InvalidLocalState))
+        );
+        start_call(&conn, "after").await.unwrap().unwrap();
+    };
+    tokio::time::timeout(TIMEOUT, async { tokio::join!(client, peer_work) })
+        .await
+        .unwrap();
+}
+
 async fn send_login_challenge_and_check_proof(peer: &mut UnixStream, key: &PrivateKey) {
     read_request(peer, "alice").await;
     write_frame(peer, &passwordless_login_challenge(key))
@@ -535,20 +597,25 @@ async fn v0_unknown_required_login_enums_retire_connection() {
 }
 
 #[tokio::test]
-async fn snapshot_watch_v0_1_client_rejects_legacy_and_wrong_revision_ack() {
-    for ack in [
-        r#"{"protocol_version":0}"#,
-        r#"{"protocol_version":0,"protocol_revision":0}"#,
+async fn v0_2_client_rejects_legacy_daemon_before_sending_requests() {
+    for (ack, missing_revision) in [
+        (r#"{"protocol_version":0}"#, true),
+        (r#"{"protocol_version":0,"protocol_revision":0}"#, false),
+        (r#"{"protocol_version":0,"protocol_revision":1}"#, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let url = format!("unix://{}", path.display());
         let peer = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let handshake: Handshake = read_frame(&mut stream).await.unwrap().unwrap();
-            assert_eq!(handshake.protocol_revision, PROTOCOL_REVISION);
+            assert_eq!(
+                (handshake.protocol_version, handshake.protocol_revision),
+                (0, 2)
+            );
             send_raw(&mut stream, ack).await;
-            // Rejection must happen before any login/operation is sent.
+            // Even the SDK's initial metadata request must not reach the daemon.
             assert!(
                 read_frame::<_, serde_json::Value>(&mut stream)
                     .await
@@ -557,11 +624,17 @@ async fn snapshot_watch_v0_1_client_rejects_legacy_and_wrong_revision_ack() {
             );
         };
         let (result, ()) = tokio::time::timeout(TIMEOUT, async {
-            tokio::join!(RemoteConnection::connect(&path), peer)
+            tokio::join!(crate::Instance::connect(url), peer)
         })
         .await
         .unwrap();
-        assert!(result.is_err(), "legacy watch peer was silently accepted");
+        if missing_revision {
+            assert!(matches!(result, Err(crate::Error::Serialize(_))));
+        } else {
+            assert!(
+                matches!(result, Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData)
+            );
+        }
     }
 }
 

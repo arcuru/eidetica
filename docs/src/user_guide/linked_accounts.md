@@ -234,7 +234,11 @@ Current accepted Auth still controls access: a saved path is not an entitlement 
 
 ## Handle partial setup without creating duplicates
 
-Run first-time setup through one designated writer. An existing alias or login name is an error, not permission to replace it. After genesis, provisioning registers the local login and then writes the Account reference. These are separate writes, not one transaction. `Error::created_database_id()` reports a known committed root on later failure. When linking fails after registration, keep that root and login; after checking the alias, repair it with `set_reference`. For other errors or a lost connection, read back the login and link before retrying. If the generated app key is unavailable and no login was registered, an authorized owner can grant a fresh key on the **existing root**, then register it. Do not create a replacement simply because a lookup failed.
+Run first-time setup through one designated writer. An existing alias or login name is an error, not permission to replace it. Genesis and login commit together. The Account reference is a separate write. `Error::created_database_id()` reports a known committed root on later failure.
+
+For cancellable setup, call `prepare_owned_app`, save a clone of `intent()` and consume the candidate once with `install_prepared`. If cancelled or the acknowledgment is lost, reconnect separately to the same instance and use `ProvisionIntent::login` with the chosen password. It checks the login ID, name, active status, root and key before building the session. A failed login is not proof of rollback. Stop submissions and drain the owner or reopen exclusively before interpreting absence. Never retry blindly or attribute a same-name login to your attempt without the expected coordinates.
+
+After confirming the login, read the alias. If it already points to the expected root, nothing remains to do. If empty, repair it with `set_reference`; if different, stop. For an older orphan whose app key is unavailable, an authorized owner can grant a fresh key on the **existing root**, then register it. Do not create a replacement simply because a lookup failed.
 
 ## Unlink, forget, or revoke
 

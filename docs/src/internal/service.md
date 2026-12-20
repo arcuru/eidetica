@@ -65,11 +65,13 @@ The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
 
 Each frame is a 4-byte big-endian length prefix followed by a JSON-serialized payload. Maximum frame size is 64 MiB (`MAX_FRAME_SIZE`); frames exceeding this are rejected on both read and write. `write_frame`/`read_frame` handle serialization and framing; `read_frame` returns `None` on clean EOF (before any length-prefix byte) and an `UnexpectedEof` I/O error when the stream ends mid-prefix or mid-payload.
 
-The unstable service protocol is v0.1: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 1`.
+The unstable Unix service protocol is v0.2: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 2`.
 Both values must match before any operation is sent.
-Legacy v0 peers without a revision and peers with another revision are rejected; upgrade clients and daemon together.
+A well-formed mismatch receives the daemon's tuple and the connection closes without dispatching queued requests.
+A handshake or acknowledgment missing the revision fails decoding.
 There is no capability negotiation, downgrade, or legacy watch fallback.
-Snapshot notification coalescing changes only scheduling, not the v0.1 frame format, version, or peer-to-peer sync protocol.
+Snapshot notification coalescing changes only scheduling, not the frame format.
+The Unix revision does not change the peer-to-peer sync protocol.
 
 Updated service peers tolerate additions at four named extension points:
 
@@ -79,7 +81,7 @@ Updated service peers tolerate additions at four named extension points:
 
 These are externally tagged JSON enums: a unit variant is a string; a payload variant is a single-key object. Known payloads still use their original strict serde decoders. Malformed JSON or known payloads, unknown required nested types (including auth identities and read scopes), unknown or ambiguous outer server envelopes, and oversize/truncated frames retire the connection. No authority is inferred from an unknown operation. The existing length prefix and 64 MiB cap are unchanged.
 
-These extension points apply only after the v0.1 handshake.
+These extension points apply only after matching the required handshake version and revision.
 They do not make required payload changes backward compatible.
 In particular, Snapshot-only watches replace bracket notifications, and `GetSnapshot { scope }` replaces `GetVerifiedTips`.
 `#[non_exhaustive]` protects Rust source compatibility, not the wire.
@@ -221,11 +223,19 @@ The top-level request enum is intentionally flat, keeping the pre-auth surface v
 | `SessionKeyRegister { pubkey, signature }`                | Post-auth — return the signed challenge; on success `pubkey` joins the connection's session keyset          |
 | `TicketBootstrapPrepare { ticket }`                       | Post-auth — select a ticket route; see [Ticket Bootstrap](#ticket-bootstrap)                                |
 | `TicketBootstrap(Box<TicketBootstrapRequest>)`            | Post-auth — send a client-signed bootstrap request through the daemon's sync engine                         |
-| `RegisterLocalAccount { login_id, account_info }`         | Post-auth — native login registration, gated by instance-admin on `_users` Auth                             |
+| `ProvisionLocalAccount { kind, signed_genesis, login }`   | Instance-admin — atomically install Verified Account genesis and native login                               |
+| `RegisterLocalAccount(login)`                             | Instance-admin — install a login for a Verified existing root, without writing any Entry                    |
 | `ListLocalAccounts`                                       | Post-auth — instance-admin-gated login names, no credentials                                                |
 | `LocalAccountState { login_id }`                          | Post-auth — read only the exact authenticated login's native record                                         |
 | `ExchangeLocalAccountState { login_id, expected, value }` | Post-auth — observed-byte replacement in that same login scope                                              |
 | `AuthenticatedDb(Box<AuthenticatedDbRequest>)`            | A `DatabaseOp` — the envelope for tree-scoped storage operations                                            |
+
+Both login installation operations require credential support and live `_users` administration by the authenticated actor, not just a key added to the session.
+The direct login key signs a domain-separated endorsement binding the operation (including any owned alias), instance, administrator, root, direct key, new login UUID, name, status, creation time and encrypted envelope.
+The daemon verifies this separately from genesis authorization. It checks the envelope format but cannot attest to its contents; unlock stays on the client.
+There is no first-admin RPC, automatic grant or fallback to `SubmitSignedEntry` followed by registration.
+The SDK sizes the JSON request and worst-case login challenge including its response envelope against the existing frame limit; the daemon checks challenge size before installing.
+`Installed` identifies the exact root, login ID and key, and reports any postcommit publication failure. `InstallationFailed` uses fixed codes. An unknown outcome, missing or mismatched receipt requires [reconciliation](../user_guide/linked_accounts.md), not replay.
 
 `AuthenticatedDbRequest` carries an identity claim that the server validates against the connection's session keyset before dispatch:
 
@@ -336,7 +346,7 @@ The wildcard-authorized replication test covers global access, not private devic
 2. The client signs the peer, target root, delegation root, tips, timestamp and nonce under `eidetica/sync/passive-read/v1`. `PassiveRead` checks the session key and proof, rechecks the route and local frontier, then sends only the passive peer request. As with Join, use an encrypted transport for confidentiality; the request signature does not secure plaintext HTTP.
 3. The peer checks the proof, freshness, single use and sync enablement. It resolves the named delegation against its current Verified history, not the requester's view or an old approval. A newly Verified Identity member can read without a target write adopting the new Identity frontier, provided both the daemon and the serving peer have Verified the membership. It returns the missing entries and serving frontier. The daemon verifies the transfer within the target tree, checks the serving history and live access, and returns that snapshot. Read it with `database.new_transaction_at(&snapshot)` on the returned scoped handle. Do not substitute a cached result on failure.
 
-The local service protocol stays at 0.1: prepare and execute are additive operations that both the client and daemon must support. The daemon and serving peer require [peer sync protocol v3](sync.md#peer-protocol-compatibility). An unsupported operation, stale proof, unreadable replica or incomplete history fails the call. No branch falls back to Join, a public or device-key fetch, dependency acquisition or reverse sync. No membership, request record, Account mapping or background replication preference is created. Verified bytes can remain locally after failure; each refresh needs a new call.
+Both the client and daemon must support the prepare and execute operations. The daemon and serving peer require [peer sync protocol v3](sync.md#peer-protocol-compatibility). An unsupported operation, stale proof, unreadable replica or incomplete history fails the call. No branch falls back to Join, a public or device-key fetch, dependency acquisition or reverse sync. No membership, request record, Account mapping or background replication preference is created. Verified bytes can remain locally after failure; each refresh needs a new call.
 
 ## Session Keyset
 

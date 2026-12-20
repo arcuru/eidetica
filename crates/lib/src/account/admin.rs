@@ -32,8 +32,6 @@ use crate::{
 };
 
 const ACCOUNT_REFERENCES: &str = "accounts";
-#[cfg(all(unix, feature = "service"))]
-use super::{Account, AccountSigner, local_logins};
 
 /// Instance-admin capability view over an [`AccountSession`] session.
 ///
@@ -74,52 +72,13 @@ impl<'a> InstanceAdmin<'a> {
     ///
     /// [`Instance::login_account`]: crate::Instance::login_account
     pub async fn create_account(&self, new_account: NewAccount) -> Result<String> {
-        #[cfg(all(unix, feature = "service"))]
-        if self.user.instance().remote_connection().is_some() {
-            self.check_legacy_name(&new_account.username).await?;
-            let instance = self.user.instance();
-            let key = PrivateKey::generate();
-            let db = Database::create(
-                instance,
-                key.clone(),
-                provision::ordinary_settings(&new_account.username),
-            )
-            .await?;
-            return Ok(local_logins::register_key(
-                instance,
-                db.root_id(),
-                &new_account.username,
-                &new_account.password,
-                key,
-            )
-            .await?
-            .0);
-        }
         let prepared = self.prepare_account(new_account).await?;
         Ok(self.install_prepared(prepared).await?.login_id)
-    }
-
-    // Only the legacy connected protocol still performs two distinct writes.
-    #[cfg(all(unix, feature = "service"))]
-    async fn check_legacy_name(&self, username: &str) -> Result<()> {
-        if self
-            .list_accounts()
-            .await?
-            .iter()
-            .any(|name| name == username)
-        {
-            return Err(AccountError::LoginNameAlreadyExists {
-                username: username.to_owned(),
-            }
-            .into());
-        }
-        Ok(())
     }
 
     /// Prepare without writing. Retain the intent before cancellable submission.
     pub async fn prepare_account(&self, login: NewAccount) -> Result<PreparedLogin> {
         let instance = self.user.instance();
-        instance.require_local_engine()?;
         PreparedLogin::ordinary(
             instance,
             self.user.default_signing_key()?.public_key(),
@@ -158,28 +117,6 @@ impl<'a> InstanceAdmin<'a> {
         key: PrivateKey,
         login: NewAccount,
     ) -> Result<String> {
-        #[cfg(all(unix, feature = "service"))]
-        if self.user.instance().remote_connection().is_some() {
-            let instance = self.user.instance();
-            let signer = AccountSigner::new(account_id.clone(), key.clone());
-            let account = signer.open_account(instance).await?;
-            let direct = account.database().live_auth_settings().await?;
-            if !direct
-                .get_key_by_pubkey(&signer.key_id())
-                .is_ok_and(|entry| entry.is_active())
-            {
-                return Err(AccountError::InsufficientPermissions.into());
-            }
-            return Ok(local_logins::register_key(
-                instance,
-                account_id,
-                &login.username,
-                &login.password,
-                key,
-            )
-            .await?
-            .0);
-        }
         let prepared = self.prepare_account_login(account_id, key, login)?;
         Ok(self.install_prepared(prepared).await?.login_id)
     }
@@ -193,7 +130,6 @@ impl<'a> InstanceAdmin<'a> {
         login: NewAccount,
     ) -> Result<PreparedLogin> {
         let instance = self.user.instance();
-        instance.require_local_engine()?;
         PreparedLogin::existing(
             instance,
             self.user.default_signing_key()?.public_key(),
@@ -213,7 +149,7 @@ impl<'a> InstanceAdmin<'a> {
     /// ordinary CRDT writes, not distributed create-if-absent. Reuse this root
     /// on later installations rather than calling this method again.
     ///
-    /// Embedded genesis and login commit together; linking is separate. If a
+    /// Genesis and login commit together; linking is separate. If a
     /// later step fails, [`crate::Error::created_database_id`] identifies the
     /// known created root. A link error means login registration succeeded;
     /// after a transport error, read back login/reference state before retrying.
@@ -223,26 +159,6 @@ impl<'a> InstanceAdmin<'a> {
         owner: &Identity,
         login: NewAccount,
     ) -> Result<ID> {
-        #[cfg(all(unix, feature = "service"))]
-        if self.user.instance().remote_connection().is_some() {
-            self.check_alias(alias).await?;
-            self.check_legacy_name(&login.username).await?;
-            let (signer, app_key, auth) = Self::app_authority(owner).await?;
-            let instance = self.user.instance();
-            let account = Account::create(instance, signer, alias, auth).await?;
-            let id = account.id();
-            local_logins::register_key(instance, id, &login.username, &login.password, app_key)
-                .await
-                .map_err(|source| {
-                    crate::Error::from(AccountError::OwnedAppSetup {
-                        step: "login registration",
-                        source: Box::new(source),
-                    })
-                    .after_database_creation(id)
-                })?;
-            self.link_owned(alias, id).await?;
-            return Ok(id.clone());
-        }
         let prepared = self.prepare_owned_app(alias, owner, login).await?;
         Ok(self.install_prepared(prepared).await?.root)
     }
@@ -256,7 +172,6 @@ impl<'a> InstanceAdmin<'a> {
         login: NewAccount,
     ) -> Result<PreparedLogin> {
         let instance = self.user.instance();
-        instance.require_local_engine()?;
         self.check_alias(alias).await?;
         let (signer, app_key, auth) = Self::app_authority(owner).await?;
         PreparedLogin::owned(

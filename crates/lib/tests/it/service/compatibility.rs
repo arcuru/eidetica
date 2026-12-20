@@ -283,35 +283,78 @@ async fn v0_server_rejects_malformed_and_required_unknown_messages() {
 }
 
 #[tokio::test]
-async fn v0_1_handshake_advertises_revision_and_rejects_other_versions() {
-    let (path, _shutdown, _server, _dir) = start_test_server().await;
-    assert_eq!(PROTOCOL_VERSION, 0);
-    for version in [0, 1, u32::MAX] {
-        let mut stream = UnixStream::connect(&path).await.unwrap();
-        write_frame(
-            &mut stream,
-            &json!({"protocol_version": version, "protocol_revision": 1}),
-        )
+async fn v0_2_server_rejects_legacy_handshakes_before_queued_mutation() {
+    let (path, _shutdown, server, _dir) = start_test_server().await;
+    let before = server
+        .backend()
+        .get_instance_metadata()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut updated = before.clone();
+    updated.sync_db = Some(before.users_db.clone());
+    let client = Instance::connect(format!("unix://{}", path.display()))
         .await
         .unwrap();
-        let ack: serde_json::Value = read_frame(&mut stream).await.unwrap().unwrap();
-        assert_eq!(ack, json!({"protocol_version": 0, "protocol_revision": 1}));
-        if version == 0 {
-            write_frame(&mut stream, &ServiceRequest::GetInstanceMetadata)
-                .await
-                .unwrap();
-            assert!(matches!(
-                read_response(&mut stream).await,
-                ServiceResponse::InstanceMetadata(Some(_))
-            ));
-        } else {
-            let closed = tokio::time::timeout(
-                Duration::from_secs(2),
-                read_frame::<_, ServerFrame>(&mut stream),
-            )
-            .await
-            .unwrap();
-            assert!(matches!(closed, Ok(None) | Err(_)));
+    let admin = client.login_account("admin", "").await.unwrap();
+    let mutation = ServiceRequest::AuthenticatedDb(Box::new(AuthenticatedDbRequest {
+        root_id: Default::default(),
+        identity: SigKey::from_pubkey(&admin.get_default_key().unwrap()),
+        op: DatabaseOp::SetInstanceMetadata {
+            metadata: Box::new(updated.clone()),
+        },
+    }));
+
+    for (version, revision) in [
+        (0, Some(1u32)),
+        (0, Some(0)),
+        (1, Some(2)),
+        (u32::MAX, Some(2)),
+        (0, None),
+    ] {
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        let mut handshake = json!({"protocol_version": version});
+        if let Some(revision) = revision {
+            handshake["protocol_revision"] = revision.into();
         }
+        // Queue both frames before reading the ack. Even an auth error for the
+        // mutation would mean the daemon reached dispatch on this connection.
+        let mut frames = Vec::new();
+        write_frame(&mut frames, &handshake).await.unwrap();
+        write_frame(&mut frames, &mutation).await.unwrap();
+        stream.write_all(&frames).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            if revision.is_some() {
+                let ack: serde_json::Value = read_frame(&mut stream).await.unwrap().unwrap();
+                assert_eq!(ack, json!({"protocol_version": 0, "protocol_revision": 2}));
+            }
+            match read_frame::<_, serde_json::Value>(&mut stream).await {
+                Ok(None) => (),
+                // Unix can reset the socket because the queued frame is unread.
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+                other => panic!("expected close after {handshake}, got {other:?}"),
+            }
+        })
+        .await
+        .expect("incompatible connection remained open");
     }
+
+    let read_sync_root = || async {
+        server
+            .backend()
+            .get_instance_metadata()
+            .await
+            .unwrap()
+            .unwrap()
+            .sync_db
+    };
+    assert_eq!(read_sync_root().await, before.sync_db);
+    // Positive control: the matching, authenticated client can make the write.
+    client
+        .backend()
+        .set_instance_metadata(&updated)
+        .await
+        .unwrap();
+    assert_eq!(read_sync_root().await, updated.sync_db);
 }

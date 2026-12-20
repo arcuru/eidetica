@@ -557,8 +557,10 @@ instead of unwrapping.
 Watches deliver an ordered initial Snapshot and latest selected-frontier
 updates, asynchronously to commits on both local and connected Instances.
 See [Write Callbacks](transactions.md#write-callbacks).
-The service protocol is v0.1; clients and daemon must upgrade together.
-Legacy v0 connections are rejected rather than falling back to bracket events.
+The Unix service protocol is v0.2. Stop writers and drain outstanding operations,
+then upgrade the daemon and all socket clients together, including the standalone
+dashboard. Reconnect, authenticate again, and resubscribe to watches. A v0.1
+client and a v0.2 daemon (or the reverse) cannot connect; there is no downgrade.
 
 ## Dashboard access requests
 
