@@ -526,7 +526,7 @@ in {
         cargo-nextest nextest run \
           --archive-file ${testPkgs.archive}/archive.tar.zst \
           --workspace-remap "$TMPDIR/src" --show-progress=none --no-tests fail \
-          -E 'test(=daemon_http_outbound_without_listener) | test(=daemon_http_listener_survives_final_flush)'
+          -E 'test(=daemon_http_outbound_without_listener) | test(=daemon_http_listener_survives_final_flush) | test(=daemon_json_write_survives_graceful_restart)'
 
         EIDETICA_TEST_DAEMON=${eidetica-bin}/bin/eidetica \
           EIDETICA_TEST_DASHBOARD=${eidetica-bin}/bin/eidetica-dashboard \
