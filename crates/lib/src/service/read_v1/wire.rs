@@ -301,7 +301,7 @@ impl Plan {
             }
             Some(query::Operation::Table(table)) if request.require == [TABLE] => {
                 Operation::Table(TablePlan::parse(
-                    table,
+                    *table,
                     &request.database,
                     &request.public_key,
                     request.identity.as_ref(),
