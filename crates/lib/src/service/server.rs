@@ -31,10 +31,11 @@ use crate::entry::ID;
 use crate::instance::{WriteCallback, WriteSource};
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
-    AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MAX_FRAME_SIZE, MergeState,
-    Notification, PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServerFrame, ServiceRequest,
-    ServiceResponse, TicketBootstrapOutcome, TicketBootstrapRequest, read_frame, write_frame,
-    EncodedFrame,
+    AuthenticatedDbRequest, DatabaseOp, EncodedFrame, HandshakeAck, IncomingRequest,
+    MAX_BLOB_ARRAY_BYTES, MAX_FRAME_SIZE, MergeState, Notification, PROTOCOL_REVISION,
+    PROTOCOL_VERSION, ReadScope, ServerFrame, ServiceRequest, ServiceResponse,
+    TicketBootstrapOutcome, TicketBootstrapRequest, blob_array_size, read_frame,
+    validate_blob_put_frame, write_frame,
 };
 use crate::state::{StateAdmission, StateError, StateReader};
 use crate::sync::{SyncError, protocol::SyncTreeRequest};
@@ -1049,13 +1050,7 @@ async fn dispatch_inner(
         }
         ServiceRequest::PutBlob { cid, data } => {
             require_authenticated(state, "PutBlob")?;
-            if data.len() > crate::backend::DEFAULT_MAX_BLOB_BYTES {
-                return Err(crate::backend::errors::BackendError::BlobTooLarge {
-                    size: data.len(),
-                    max: crate::backend::DEFAULT_MAX_BLOB_BYTES,
-                }
-                .into());
-            }
+            validate_blob_put_frame(&data)?;
             // `persist_blob` re-verifies `cid == hash(data)` (a client that lies
             // about the address is rejected, never trusted) and stamps
             // `last_accessed` so the daemon's LRU/GC sees a fresh blob.
@@ -1733,16 +1728,8 @@ fn random_token() -> String {
 /// a JSON number array, so the encoded length is computed from the bytes
 /// without serializing them.
 fn ensure_blob_fits(bytes: &[u8]) -> crate::Result<()> {
-    let digits: usize = bytes
-        .iter()
-        .map(|&b| match b {
-            0..=9 => 1,
-            10..=99 => 2,
-            _ => 3,
-        })
-        .sum();
-    let encoded = 2 + digits + bytes.len().saturating_sub(1);
-    if encoded > crate::service::protocol::MAX_RECORD_CHUNK_BYTES as usize {
+    let encoded = blob_array_size(bytes);
+    if encoded > MAX_BLOB_ARRAY_BYTES {
         return Err(crate::backend::BackendError::BlobResponseTooLarge {
             size: bytes.len(),
             encoded_bytes: encoded,

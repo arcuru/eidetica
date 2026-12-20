@@ -408,21 +408,20 @@ async fn raw_handshake(socket_path: &PathBuf) -> (ReadHalf<UnixStream>, WriteHal
     (reader, writer)
 }
 
-#[tokio::test]
-async fn test_trusted_login_challenge_response_round_trip() {
-    let (socket_path, _tx, server, _dir) = start_test_server().await;
-
-    create_user_via_admin(&server, "alice").await;
-    let alice = server.login_account("alice", "").await.unwrap();
-    let alice_pubkey = alice.get_default_key().unwrap();
-    let alice_signing_key = alice.get_signing_key(&alice_pubkey).unwrap();
-
-    let (mut reader, mut writer) = raw_handshake(&socket_path).await;
+async fn raw_passwordless_login(
+    server: &Instance,
+    socket_path: &PathBuf,
+    username: &str,
+) -> (ReadHalf<UnixStream>, WriteHalf<UnixStream>) {
+    let account = server.login_account(username, "").await.unwrap();
+    let pubkey = account.get_default_key().unwrap();
+    let signing_key = account.get_signing_key(&pubkey).unwrap();
+    let (mut reader, mut writer) = raw_handshake(socket_path).await;
 
     write_frame(
         &mut writer,
         &ServiceRequest::TrustedLoginAccount {
-            username: "alice".to_string(),
+            username: username.to_string(),
         },
     )
     .await
@@ -434,7 +433,7 @@ async fn test_trusted_login_challenge_response_round_trip() {
     };
     assert_eq!(challenge.len(), 32, "challenge must be 32 random bytes");
 
-    let signature = create_challenge_response(&challenge, &alice_signing_key);
+    let signature = create_challenge_response(&challenge, &signing_key);
     write_frame(
         &mut writer,
         &ServiceRequest::TrustedLoginProve { signature },
@@ -443,6 +442,14 @@ async fn test_trusted_login_challenge_response_round_trip() {
     .unwrap();
     let resp: ServiceResponse = read_response(&mut reader).await;
     assert!(matches!(resp, ServiceResponse::TrustedLoginOk));
+    (reader, writer)
+}
+
+#[tokio::test]
+async fn test_trusted_login_challenge_response_round_trip() {
+    let (socket_path, _tx, server, _dir) = start_test_server().await;
+    create_user_via_admin(&server, "alice").await;
+    raw_passwordless_login(&server, &socket_path, "alice").await;
 }
 
 #[tokio::test]
@@ -4004,15 +4011,52 @@ async fn test_blob_too_large_for_one_frame_is_refused_not_hung() {
     let (socket_path, _tx, server, _dir) = start_test_server().await;
     let (client, _root, _identity) = setup_db(&server, &socket_path, "blobuser").await;
 
-    let data = vec![200u8; 20 * 1024 * 1024];
-    let err = client.put_blob(data.clone()).await.unwrap_err();
+    // All three-digit elements put the array exactly one encoded byte over
+    // budget. Both this request and its response still fit the outer frame.
+    let mut data = vec![200u8; 63 * 1024 * 1024 / 4];
+    #[cfg(feature = "testing")]
+    let sent_before = remote_conn(&client).requests_sent();
+    let result = tokio::time::timeout(Duration::from_secs(30), client.put_blob(data.clone()))
+        .await
+        .expect("an oversized request must not hang the client");
+    let err = result.unwrap_err();
     assert!(matches!(err, eidetica::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData));
+    #[cfg(feature = "testing")]
+    assert_eq!(remote_conn(&client).requests_sent(), sent_before);
     let cid = eidetica::ID::from_bytes(&data);
     assert_eq!(server.get_blob(&cid).await.unwrap(), None);
 
+    // A raw authenticated client bypasses SDK preflight, but not daemon admission.
+    let (mut reader, mut writer) = raw_passwordless_login(&server, &socket_path, "blobuser").await;
+    let response = tokio::time::timeout(Duration::from_secs(30), async {
+        write_frame(
+            &mut writer,
+            &ServiceRequest::PutBlob {
+                cid: cid.clone(),
+                data: data.clone(),
+            },
+        )
+        .await
+        .expect("request fits the outer frame");
+        read_response(&mut reader).await
+    })
+    .await
+    .expect("daemon must answer an over-budget put");
+    assert!(
+        matches!(response, ServiceResponse::Error(e) if e.message.contains("JSON array budget"))
+    );
+    assert_eq!(server.get_blob(&cid).await.unwrap(), None);
+    write_frame(&mut writer, &ServiceRequest::GetBlob { cid: cid.clone() })
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_response(&mut reader).await,
+        ServiceResponse::Blob(None)
+    ));
+
     // The locally rejected request must not retire this authenticated socket.
-    let small = b"same authenticated connection".to_vec();
-    let small_cid = client.put_blob(small.clone()).await.unwrap();
+    data[0] = 99; // Exactly at the JSON array budget.
+    let fitting_cid = client.put_blob(data.clone()).await.unwrap();
     let engine = server.backend().engine();
     let old = 1;
     let accessed = async |cid: &eidetica::ID| {
@@ -4025,15 +4069,29 @@ async fn test_blob_too_large_for_one_frame_is_refused_not_hung() {
             .unwrap()
             .last_accessed
     };
-    engine.touch_blob_accessed(&small_cid, old).await.unwrap();
-    assert_eq!(client.get_blob(&small_cid).await.unwrap(), Some(small));
     assert!(
-        accessed(&small_cid).await > old,
+        accessed(&fitting_cid).await > old,
+        "fitting put stamps recency"
+    );
+    engine.touch_blob_accessed(&fitting_cid, old).await.unwrap();
+    assert_eq!(
+        client.get_blob(&fitting_cid).await.unwrap().as_deref(),
+        Some(data.as_slice())
+    );
+    assert!(
+        accessed(&fitting_cid).await > old,
         "fitting whole read refreshes recency"
     );
 
+    data[0] = 200;
     assert_eq!(server.put_blob(data.clone()).await.unwrap(), cid);
     engine.touch_blob_accessed(&cid, old).await.unwrap();
+    assert!(client.put_blob(data.clone()).await.is_err());
+    assert_eq!(
+        accessed(&cid).await,
+        old,
+        "refused retry must not stamp recency"
+    );
 
     let err = tokio::time::timeout(Duration::from_secs(30), client.get_blob(&cid))
         .await

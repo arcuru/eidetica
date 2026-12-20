@@ -82,9 +82,8 @@ Collection is explicit; it does not scan for or remove orphan files left by inte
 Authenticated Unix-socket clients can put, read whole bytes or ranges, and run GC through the same Instance methods.
 These operations are by CID and have no Database scope or per-blob authorization.
 The existing authenticated-session requirement remains; no blob inventory or retention mutation is exposed over the socket.
-The service frame limit remains 64 MiB, independently of the blob limit.
-JSON encoding can make a blob below the byte cap too large for one frame.
-Oversized requests and responses return an error without closing the connection.
-Reads refused by the service frame budget do not refresh the blob's GC grace window.
+For puts and replies, the compact JSON byte array may occupy up to 63 MiB, leaving space for the envelope within the 64 MiB service frame limit.
+The array size depends on the bytes: values with more decimal digits take more space, so a blob below the raw 64 MiB cap can still exceed the service budget.
+Puts and reads refused by the blob array budget return an error without closing the connection or refreshing the blob's GC grace window.
 Read smaller ranges when a whole response does not fit.
 Network blob transfer is not provided by this local API.

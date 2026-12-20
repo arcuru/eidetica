@@ -69,6 +69,37 @@ pub const MAX_FRAME_SIZE: u32 = 64 * 1024 * 1024;
 /// Record payload budget leaving room for the JSON envelope and length prefix.
 pub const MAX_RECORD_CHUNK_BYTES: u32 = MAX_FRAME_SIZE - 1024 * 1024;
 
+/// Budget for the JSON byte array alone, in either a blob put or reply.
+/// The frame encoder still checks the complete payload (including the envelope).
+pub(super) const MAX_BLOB_ARRAY_BYTES: usize = MAX_FRAME_SIZE as usize - 1024 * 1024;
+
+/// Exact compact JSON length for a byte array, without allocating it.
+pub(super) fn blob_array_size(bytes: &[u8]) -> usize {
+    let digits: usize = bytes
+        .iter()
+        .map(|&b| match b {
+            0..=9 => 1,
+            10..=99 => 2,
+            _ => 3,
+        })
+        .sum();
+    2 + digits + bytes.len().saturating_sub(1)
+}
+
+/// Check put admission on both sides of the socket, before serializing on the
+/// client and independently before changing storage on the daemon.
+pub(super) fn validate_blob_put_frame(bytes: &[u8]) -> crate::Result<()> {
+    crate::backend::validate_blob_size(bytes.len())?;
+    let encoded = blob_array_size(bytes);
+    if encoded > MAX_BLOB_ARRAY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("blob put exceeds the service JSON array budget: {encoded} bytes (max {MAX_BLOB_ARRAY_BYTES})"),
+        ).into());
+    }
+    Ok(())
+}
+
 /// Default upper bound for an encoded record page.
 pub const MAX_RECORD_PAGE_BYTES: u32 = 4 * 1024 * 1024;
 
@@ -1467,6 +1498,16 @@ mod tests {
                 result,
                 Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
             ));
+        }
+    }
+
+    #[test]
+    fn test_blob_array_budget_counts_json_bytes() {
+        for bytes in [vec![], vec![0, 9, 10, 99, 100, 255]] {
+            assert_eq!(
+                blob_array_size(&bytes),
+                serde_json::to_vec(&bytes).unwrap().len()
+            );
         }
     }
 

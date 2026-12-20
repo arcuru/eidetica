@@ -44,7 +44,7 @@ use crate::service::protocol::{
     AuthenticatedDbRequest, DatabaseOp, EncodedFrame, Handshake, HandshakeAck, IncomingServerFrame,
     MergeState, Notification, PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServiceRequest,
     ServiceResponse, TicketBootstrapOutcome, TicketBootstrapRequest, TransactionContext,
-    WireCrdtValue, read_frame, write_frame,
+    WireCrdtValue, read_frame, validate_blob_put_frame, write_frame,
 };
 use crate::snapshot::Snapshot;
 
@@ -502,6 +502,9 @@ impl RemoteConnection {
     async fn request(&self, req: ServiceRequest) -> crate::Result<ServiceResponse> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(connection_aborted());
+        }
+        if let ServiceRequest::PutBlob { data, .. } = &req {
+            validate_blob_put_frame(data)?;
         }
         let rx = {
             let mut writer = self.inner.writer.lock().await;
