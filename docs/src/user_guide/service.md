@@ -407,6 +407,8 @@ let user = instance2.login_account("alice", "").await?;
 
 All clients share the same underlying storage through the daemon's backend.
 
+For an example that uses a separate daemon on each peer, see the [Shistory two-daemon walkthrough](https://github.com/arcuru/eidetica/blob/main/examples/shistory/README.md#try-it-with-two-local-daemons).
+
 **Entry verification is owned by the daemon.** Clients do not run their own
 verification pass — `update_verification_status` and the verification-status
 queries are not exposed over the socket. The daemon's Instance stores synced
