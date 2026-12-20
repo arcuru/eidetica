@@ -358,11 +358,16 @@ pub(super) async fn send(
     let mut request = Request::new(ReceiverStream::new(recv));
     request.set_timeout(CALL_TIMEOUT);
     let deadline = Instant::now() + CALL_TIMEOUT;
-    let mut body = timeout_at(deadline, rpc.submit(request))
+    let response = timeout_at(deadline, rpc.submit(request))
         .await
         .map_err(|_| CommitError::Incomplete)?
-        .map_err(|_| CommitError::Incomplete)?
-        .into_inner();
+        .map_err(|_| CommitError::Incomplete)?;
+    // Tonic treats initial status as trailers-only. Submit requires a
+    // challenge and a final status, so reject it before releasing proof.
+    if response.metadata().contains_key("grpc-status") {
+        return Err(CommitError::Incomplete);
+    }
+    let mut body = response.into_inner();
     let uncertain = || CommitError::Uncertain { entry: id.clone() };
     let (end, proof_released, uploaded) = match receive(&mut body, deadline)
         .await
