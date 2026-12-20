@@ -259,6 +259,15 @@ impl TestDatabase {
         .unwrap()
     }
 
+    async fn verified_store_tip_rows(&self) -> Vec<(String, String, String)> {
+        sqlx::query_as(
+            "SELECT tree_id, store_name, entry_id FROM verified_store_tips ORDER BY 1, 2, 3",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
     async fn content(&self) -> Content {
         Content {
             entries: sqlx::query_as("SELECT id, tree_id, is_root, verification_status, height, entry_cbor FROM entries ORDER BY id")
@@ -786,6 +795,44 @@ async fn candidate_prefix_format_is_refused_without_ddl_or_data_changes() {
 }
 
 #[tokio::test]
+async fn scoped_v8_is_refused_without_ddl_or_data_changes() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    db.marker(Some(8)).await;
+    db.pool
+        .execute("CREATE TABLE scoped_draft (value TEXT PRIMARY KEY)")
+        .await
+        .unwrap();
+    db.pool
+        .execute("INSERT INTO scoped_draft (value) VALUES ('untouched')")
+        .await
+        .unwrap();
+    let before = db.catalog().await;
+    let error = match db.open().await {
+        Ok(backend) => {
+            db.close_backend(backend).await;
+            panic!("reserved v8 must be refused");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("Unsupported SQL schema version 8"),
+        "{error}"
+    );
+    assert_eq!(db.versions().await, [(8,)]);
+    assert_eq!(db.catalog().await, before);
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT value FROM scoped_draft")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, [("untouched".to_string(),)]);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn status_and_tip_failure_roll_back_together() {
     use crate::backend::VerificationStatus;
     let Some(db) = TestDatabase::new().await else {
@@ -813,6 +860,7 @@ async fn status_and_tip_failure_roll_back_together() {
     }
     let before = db.content().await;
     let index_rows = db.verified_index_rows().await;
+    let store_rows = db.verified_store_tip_rows().await;
     let tips = backend.verified_snapshot(&root.id()).await.unwrap();
     assert!(
         backend
@@ -832,7 +880,9 @@ async fn status_and_tip_failure_roll_back_together() {
     assert_eq!(db.content().await, before);
     assert_eq!(backend.verified_snapshot(&root.id()).await.unwrap(), tips);
     assert_eq!(db.verified_index_rows().await, index_rows);
+    assert_eq!(db.verified_store_tip_rows().await, store_rows);
     assert!(backend.repair_verification(&root.id()).await.is_err());
+    assert_eq!(db.verified_store_tip_rows().await, store_rows);
     assert_eq!(db.content().await, before);
     assert_eq!(backend.verified_snapshot(&root.id()).await.unwrap(), tips);
     assert_eq!(db.verified_index_rows().await, index_rows);
@@ -983,12 +1033,13 @@ async fn verified_index_parents_follow_main_edges_and_repair() {
         None
     );
     assert!(db.verified_index_rows().await.is_empty());
+    assert!(db.verified_store_tip_rows().await.is_empty());
     db.close_backend(backend).await;
     db.cleanup().await;
 }
 
 #[tokio::test]
-async fn v6_backfills_verified_index_parents_without_inventing_closure() {
+async fn v6_backfills_verified_index_parents_for_the_verified_prefix_only() {
     use crate::{backend::VerificationStatus, constants::INDEX, entry::ID};
     let Some(db) = TestDatabase::new().await else {
         return;
@@ -1032,16 +1083,6 @@ async fn v6_backfills_verified_index_parents_without_inventing_closure() {
         .execute("UPDATE schema_version SET version = 6")
         .await
         .unwrap();
-    // Simulate an inconsistent legacy trust label: backfill cannot prove the
-    // orphan or its child, even though the orphan itself touches INDEX.
-    for id in [orphan.id(), descendant.id()] {
-        sqlx::query("UPDATE entries SET verification_status = $1 WHERE id = $2")
-            .bind(VerificationStatus::Verified.as_db_int())
-            .bind(id.to_string())
-            .execute(&db.pool)
-            .await
-            .unwrap();
-    }
     let before = db.content().await;
     let backend = db.open().await.unwrap();
     assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
@@ -1063,6 +1104,184 @@ async fn v6_backfills_verified_index_parents_without_inventing_closure() {
             None
         );
     }
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
+    use crate::backend::VerificationStatus;
+
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    let root = Entry::root_builder()
+        .set_subtree_data("alpha", b"alpha root")
+        .set_subtree_data("beta", b"beta root")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    let accepted = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .add_subtree_parent("alpha", tree.clone())
+        .set_subtree_data("alpha", b"accepted")
+        .build()
+        .unwrap();
+    let pending = Entry::builder(tree.clone())
+        .add_parent(accepted.id())
+        .add_subtree_parent("alpha", accepted.id())
+        .set_subtree_data("alpha", b"pending")
+        .build()
+        .unwrap();
+    let failed = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .add_subtree_parent("beta", tree.clone())
+        .set_subtree_data("beta", b"failed")
+        .build()
+        .unwrap();
+    let other = Entry::root_builder()
+        .set_subtree_data("alpha", b"independent tree")
+        .build()
+        .unwrap();
+    for (entry, status) in [
+        (&root, VerificationStatus::Verified),
+        (&accepted, VerificationStatus::Verified),
+        (&pending, VerificationStatus::Unverified),
+        (&failed, VerificationStatus::Failed),
+        (&other, VerificationStatus::Verified),
+    ] {
+        backend.put(entry.clone()).await.unwrap();
+        backend
+            .update_verification_status(&entry.id(), status)
+            .await
+            .unwrap();
+    }
+    db.close_backend(backend).await;
+    db.pool
+        .execute("UPDATE schema_version SET version = 7")
+        .await
+        .unwrap();
+    // A pre-existing cache is not a source of truth. Include stale rows for a
+    // current tree and for a tree migration will never visit.
+    db.pool
+        .execute("DELETE FROM verified_store_tips")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO verified_store_tips VALUES ($1, 'alpha', $2), ($3, 'alpha', $3)")
+        .bind(tree.to_string())
+        .bind(pending.id().to_string())
+        .bind(ID::from_bytes(b"absent tree").to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let before = db.content().await;
+    let index_before = db.verified_index_rows().await;
+    let mut expected = vec![
+        (
+            tree.to_string(),
+            crate::constants::ROOT.to_string(),
+            tree.to_string(),
+        ),
+        (
+            other.id().to_string(),
+            crate::constants::ROOT.to_string(),
+            other.id().to_string(),
+        ),
+        (
+            tree.to_string(),
+            "alpha".to_string(),
+            accepted.id().to_string(),
+        ),
+        (tree.to_string(), "beta".to_string(), tree.to_string()),
+        (
+            other.id().to_string(),
+            "alpha".to_string(),
+            other.id().to_string(),
+        ),
+    ];
+    expected.sort();
+    for _ in 0..2 {
+        let backend = db.open().await.unwrap();
+        assert_eq!(db.versions().await, [(9,)]);
+        assert_eq!(db.verified_store_tip_rows().await, expected);
+        assert_eq!(db.content().await, before);
+        assert_eq!(db.verified_index_rows().await, index_before);
+        assert_eq!(
+            backend.verified_snapshot(&tree).await.unwrap().tips(),
+            &[accepted.id()]
+        );
+        db.close_backend(backend).await;
+    }
+    // At v9, ordinary reopen must not scan/rebuild the retained frontier.
+    db.pool
+        .execute("DELETE FROM verified_store_tips")
+        .await
+        .unwrap();
+    let backend = db.open().await.unwrap();
+    assert!(db.verified_store_tip_rows().await.is_empty());
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn v7_inconsistent_verified_prefix_rolls_back_v9_migration() {
+    use crate::backend::VerificationStatus;
+
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    let ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM entries ORDER BY is_root DESC")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    for (id,) in ids {
+        backend
+            .update_verification_status(&ID::parse(&id).unwrap(), VerificationStatus::Verified)
+            .await
+            .unwrap();
+    }
+    db.close_backend(backend).await;
+    db.pool
+        .execute("DROP TABLE verified_store_tips")
+        .await
+        .unwrap();
+    db.pool
+        .execute("UPDATE schema_version SET version = 7")
+        .await
+        .unwrap();
+    // A Verified child with an Unverified root cannot be backfilled and must
+    // not be demoted as a side effect of upgrading the schema.
+    sqlx::query("UPDATE entries SET verification_status = $1 WHERE is_root = 1")
+        .bind(VerificationStatus::Unverified.as_db_int())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let catalog = db.catalog().await;
+    let content = db.content().await;
+    match db.open().await {
+        Ok(backend) => {
+            db.close_backend(backend).await;
+            panic!("inconsistent verified prefix must not migrate");
+        }
+        Err(crate::Error::Backend(_)) => {}
+        Err(error) => panic!("expected a backend integrity error, got {error}"),
+    }
+    assert_eq!(db.versions().await, [(7,)]);
+    assert_eq!(db.catalog().await, catalog);
+    assert_eq!(db.content().await, content);
+
+    // Prove the same fixture is migratable once the inconsistent label is fixed.
+    sqlx::query("UPDATE entries SET verification_status = $1 WHERE is_root = 1")
+        .bind(VerificationStatus::Verified.as_db_int())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let backend = db.open().await.unwrap();
+    assert_eq!(db.versions().await, [(9,)]);
+    assert_eq!(db.verified_store_tip_rows().await.len(), 2); // _root and data
     db.close_backend(backend).await;
     db.cleanup().await;
 }

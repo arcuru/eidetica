@@ -139,14 +139,18 @@ async fn test_store_snapshot_at_matches_full_cut_through_verification_changes() 
         .await
         .unwrap();
     assert_verified_cut(backend, &tree, siblings.tips(), "both siblings verified").await;
+    assert_store_cut(backend, &tree, &right_cut, "proper subset of siblings").await;
     backend.put_verified(join).await.unwrap();
     assert_verified_cut(backend, &tree, join_cut.tips(), "join verified").await;
+    let repair = backend.repair_verification(&tree).await.unwrap();
+    assert_eq!(repair.demoted, 0);
+    assert_verified_cut(backend, &tree, join_cut.tips(), "explicit repair").await;
 
     for (label, cut) in [
         ("old root", root_cut),
         ("left subset", Snapshot::from([left_id.clone()])),
         ("right subset", right_cut.clone()),
-        ("old sibling frontier", siblings),
+        ("old sibling frontier", siblings.clone()),
         (
             "redundant main cut",
             Snapshot::from([tree.clone(), join_id.clone()]),
@@ -187,11 +191,17 @@ async fn test_store_snapshot_at_matches_full_cut_through_verification_changes() 
     )
     .await;
 
-    for id in [&tree, &left_id, &right_id, &join_id] {
-        backend
-            .update_verification_status(id, VerificationStatus::Verified)
-            .await
-            .unwrap();
-    }
+    let promote = |id| backend.update_verification_status(id, VerificationStatus::Verified);
+    promote(&tree).await.unwrap();
+    assert_verified_cut(
+        backend,
+        &tree,
+        std::slice::from_ref(&tree),
+        "root reverified",
+    )
+    .await;
+    tokio::try_join!(promote(&left_id), promote(&right_id)).unwrap();
+    assert_verified_cut(backend, &tree, siblings.tips(), "concurrent siblings").await;
+    promote(&join_id).await.unwrap();
     assert_verified_cut(backend, &tree, join_cut.tips(), "join reverified").await;
 }

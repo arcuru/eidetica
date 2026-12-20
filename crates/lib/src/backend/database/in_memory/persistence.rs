@@ -11,12 +11,13 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{InMemory, InMemoryInner, NonFailedState, TreeTipsCache, VerifiedState};
+use super::{InMemory, InMemoryInner, NonFailedState, TreeTipsCache, VerifiedState, storage};
 use crate::{
     Error, Result,
     backend::{
         DerivedCachePolicy, InstanceMetadata, InstanceSecrets, VerificationStatus,
-        database::recency::RecencyState, errors::BackendError,
+        database::{recency::RecencyState, verification::repair_plan},
+        errors::BackendError,
     },
     entry::{Entry, ID},
 };
@@ -110,7 +111,19 @@ impl Serialize for InMemory {
                 local_accounts: inner.local_accounts.clone(),
                 cache: None,
                 tips: inner.tips.clone(),
-                verified: inner.verified.clone(),
+                verified: inner
+                    .verified
+                    .iter()
+                    .map(|(tree, state)| {
+                        (
+                            tree.clone(),
+                            VerifiedState {
+                                frontier: state.frontier.clone(),
+                                store_state: None,
+                            },
+                        )
+                    })
+                    .collect(),
                 non_failed: Some(inner.non_failed.clone()),
             }
         };
@@ -159,19 +172,36 @@ impl<'de> Deserialize<'de> for InMemory {
                 }
             }
             for tree in &trees {
-                super::storage::repair_verification(&mut inner, tree)
-                    .map_err(serde::de::Error::custom)?;
+                storage::repair_verification(&mut inner, tree).map_err(serde::de::Error::custom)?;
             }
+            inner.non_failed =
+                storage::rebuild_all_non_failed(&inner, false).map_err(serde::de::Error::custom)?;
         } else {
-            // Reconstruct the disposable INDEX index without changing persisted
-            // verification labels or the retained frontier.
             inner.verified_index_parents =
-                super::storage::rebuild_index_parents(&inner, inner.entries.keys());
-        }
-
-        if serializable.version < PERSISTENCE_VERSION {
-            inner.non_failed = super::storage::rebuild_all_non_failed(&inner, false)
-                .map_err(serde::de::Error::custom)?;
+                storage::rebuild_index_parents(&inner, inner.entries.keys());
+            if serializable.version < PERSISTENCE_VERSION {
+                inner.non_failed.clear();
+            }
+            for (tree, entries) in storage::entries_by_tree(&inner, false) {
+                if serializable.version < PERSISTENCE_VERSION {
+                    inner.non_failed.insert(
+                        tree.clone(),
+                        storage::non_failed_state(&entries).map_err(serde::de::Error::custom)?,
+                    );
+                }
+                // This is not repair. Keep legacy labels/frontiers, even
+                // with gaps, and enable the shortcut only for certified cuts.
+                if let Ok(plan) = repair_plan(&tree, &entries)
+                    && let Some(state) = inner.verified.get_mut(&tree)
+                    && plan.demoted.is_empty()
+                    && state.frontier.len() == plan.snapshot.tips().len()
+                    && plan.snapshot.tips().iter().all(|id| {
+                        state.frontier.contains(id) && inner.verified_index_parents.contains_key(id)
+                    })
+                {
+                    state.store_state = Some(plan.store_tips);
+                }
+            }
         }
 
         Ok(InMemory {
@@ -311,21 +341,59 @@ mod persistence_tests {
         (backend, root_id, a_id)
     }
 
-    #[test]
-    fn current_round_trip_retains_verified_frontier() {
+    #[tokio::test]
+    async fn current_round_trip_rebuilds_store_tips_without_persisting_them() {
+        use crate::backend::BackendImpl;
+
         let (backend, root_id, a_id) = verified_chain();
-        let before =
-            super::super::storage::verified_snapshot(&backend.inner.read().unwrap(), &root_id);
+        let before = backend.verified_snapshot(&root_id).await.unwrap();
         assert_eq!(before.tips(), std::slice::from_ref(&a_id));
 
         let value = serde_json::to_value(&backend).expect("serializes");
         assert_eq!(value["_v"], 4);
-        assert!(value.get("verified").is_some());
+        let tree_key = root_id.to_string();
+        assert_eq!(
+            value["verified"][tree_key.as_str()]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
 
-        let loaded: InMemory = serde_json::from_value(value).expect("deserializes");
-        let after =
-            super::super::storage::verified_snapshot(&loaded.inner.read().unwrap(), &root_id);
-        assert_eq!(after.tips(), &[a_id]);
+        let loaded: InMemory = serde_json::from_value(value.clone()).expect("deserializes");
+        assert!(
+            loaded.inner.read().unwrap().verified[&root_id]
+                .store_state
+                .is_some()
+        );
+        let after = loaded.verified_snapshot(&root_id).await.unwrap();
+        assert_eq!(after, before);
+        assert_ne!(loaded.snapshot(&root_id).await.unwrap(), after);
+        assert_eq!(
+            loaded
+                .store_snapshot_at(&root_id, "test", &after)
+                .await
+                .unwrap(),
+            after
+        );
+        assert!(
+            loaded
+                .store_snapshot_at(&root_id, "absent", &after)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        #[cfg(feature = "testing")]
+        assert_eq!(loaded.main_history_read_counts().1, 0);
+
+        let mut future = value;
+        future["_v"] = 5.into();
+        assert!(
+            serde_json::from_value::<InMemory>(future)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported persistence version 5")
+        );
     }
 
     /// v0 files predate the retained state: loading rebuilds the frontier
@@ -445,6 +513,10 @@ mod repair_tests {
             VerificationStatus::Verified
         );
         assert_eq!(indexed(&gapped, &tree, &merge_id).await, None);
+        let inner = gapped.inner.read().unwrap();
+        assert_eq!(inner.verified[&tree].frontier.len(), 1);
+        assert!(inner.verified[&tree].frontier.contains(&merge_id));
+        assert!(inner.verified[&tree].store_state.is_none());
     }
 
     #[tokio::test]

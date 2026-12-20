@@ -84,6 +84,60 @@ async fn test_database() -> (Instance, Database) {
     (instance, database)
 }
 
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn pending_child_keeps_verified_store_selection_off_history() -> Result<()> {
+    let (instance, db) = test_database().await;
+    let mut chain = Vec::new();
+    for value in 0..32_i64 {
+        let tx = db.new_transaction().await?;
+        tx.get_store::<DocStore>("data")
+            .await?
+            .set("v", value)
+            .await?;
+        chain.push(tx.commit().await?);
+    }
+    let tip = chain.last().unwrap();
+    let engine = instance.require_local_engine()?;
+    let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+    // A missing co-parent keeps this raw consumer pending even during auto-verification.
+    let pending = Entry::builder(db.root_id().clone())
+        .set_height(engine.get(tip).await?.height() + 1)
+        .add_parent(tip.clone())
+        .add_parent(ID::from_bytes("missing"))
+        .add_subtree_parent("data", tip.clone())
+        .build()?;
+    let child = pending.id();
+    engine.put(pending).await?;
+    let before = memory.main_history_read_counts();
+    let current = db.new_transaction().await?;
+    let opened = memory.main_history_read_counts();
+    assert_eq!(
+        engine.get_verification_status(&child).await?,
+        crate::backend::VerificationStatus::Unverified
+    );
+    current.init_subtree_parents("data").await?;
+    let selected = memory.main_history_read_counts();
+    let historical = db
+        .new_transaction_at(&Snapshot::new(vec![chain[15].clone()]))
+        .await?;
+    historical.init_subtree_parents("data").await?;
+    let old = memory.main_history_read_counts();
+    for (tx, expected) in [(current, tip), (historical, &chain[15])] {
+        let guard = tx.entry_builder.lock().unwrap();
+        assert_eq!(
+            guard.as_ref().unwrap().subtree_parents("data")?,
+            vec![expected.clone()]
+        );
+    }
+    println!(
+        "(point loads, main walks): before={before:?} opened={opened:?} selected={selected:?} historical={old:?}"
+    );
+    assert!(old.1 > selected.1);
+    assert_eq!(opened, selected);
+    Ok(())
+}
+
 /// Test that corrupted auth configuration prevents commit
 ///
 /// Validates that transactions reject changes that would corrupt the auth configuration,

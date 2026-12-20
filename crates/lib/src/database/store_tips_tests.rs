@@ -297,6 +297,71 @@ async fn verified_store_tips_service_bounded_reads() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(unix, feature = "service", feature = "sqlite"))]
+#[tokio::test]
+#[cfg_attr(miri, ignore)] // SQLite and Unix sockets
+async fn verified_store_tips_service_selection_with_pending_consumer() -> Result<()> {
+    use crate::{Entry, Snapshot, constants::SETTINGS};
+    use std::collections::HashSet;
+
+    let (instance, db, owner) = fixture(Box::new(
+        crate::backend::database::Sqlite::in_memory().await?,
+    ))
+    .await?;
+    let old = append(&db, 0).await?;
+    let tip = append(&db, 1).await?;
+    let engine = instance.require_local_engine()?;
+    let pending = Entry::builder(db.root_id().clone())
+        .set_height(engine.get(&tip).await?.height() + 1)
+        .add_parent(tip.clone())
+        .add_parent(ID::from_bytes("missing"))
+        .add_subtree_parent("content", tip.clone())
+        .build()?;
+    let child = pending.id();
+    engine.put(pending).await?;
+    let (_dir, url, shutdown, task) = serve(&instance).await?;
+    let client = owner.connect(&url).await?;
+    let remote = owner.open_database(&client, db.root_id()).await?;
+    for cut in [Snapshot::from([tip]), Snapshot::from([old])] {
+        let entries = engine.get_tree_from_tips(db.root_id(), cut.tips()).await?;
+        for name in ["content", SETTINGS, "absent"] {
+            let mut consumed = HashSet::new();
+            for entry in &entries {
+                consumed.extend(entry.subtree_parents(name).unwrap_or_default());
+            }
+            let expected = Snapshot::new(
+                entries
+                    .iter()
+                    .filter(|entry| entry.in_subtree(name) && !consumed.contains(&entry.id()))
+                    .map(Entry::id)
+                    .collect(),
+            );
+            assert_eq!(
+                remote
+                    .ops()
+                    .store_snapshot_at(db.root_id(), name, &cut)
+                    .await?,
+                expected
+            );
+        }
+    }
+    assert_eq!(
+        engine.get_verification_status(&child).await?,
+        VerificationStatus::Unverified
+    );
+    assert!(
+        owner
+            .try_verified_store_tips(&client, db.root_id(), "content")
+            .await?
+            .is_none()
+    );
+    drop(remote);
+    drop(client);
+    shutdown.send(()).unwrap();
+    task.await.unwrap()?;
+    Ok(())
+}
+
 async fn observe_branches_and_revoke(
     instance: &Instance,
     observer: &Instance,
