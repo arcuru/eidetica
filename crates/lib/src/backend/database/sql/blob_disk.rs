@@ -196,6 +196,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_blob_failed_rename_cleans_only_the_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = Uuid::new_v4();
+        write_atomic(dir.path(), existing, b"keep").await.unwrap();
+        let replacement = Uuid::new_v4();
+        let blocked = blob_path(dir.path(), replacement);
+        std::fs::create_dir(&blocked).unwrap();
+
+        let result = write_atomic(dir.path(), replacement, b"new bytes").await;
+        assert!(
+            matches!(result, Err(crate::Error::Backend(error)) if matches!(error.as_ref(),
+                BackendError::FileIo { source } if source.kind() == std::io::ErrorKind::IsADirectory
+            ))
+        );
+        assert!(blocked.is_dir());
+        assert_eq!(
+            std::fs::read(blob_path(dir.path(), existing)).unwrap(),
+            b"keep"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
     async fn disk_blob_read_rejects_growth_after_length_check() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("blob");
