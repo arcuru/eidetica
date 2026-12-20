@@ -86,9 +86,8 @@ an initialized trial; use a fresh disposable pair to return to legacy mode.
 
 ## Convenience-login records
 
-`login:<name>` contains a JSON `LoginRecord` with `login_id` (a UUID string) and `info` (`AccountInfo`). `AccountInfo` contains `username`, `account_id` (serialized as `user_database_id`), `credentials`, `created_at` and `status`. The credential contains `root_key_id` and its initial `KeyStorage::Encrypted` bundle.
-Names are inserted atomically when absent; a duplicate registration is refused.
-`account-state:<UUID>` contains `credentials` (the optional complete current bundle), `keys` (public-key-indexed metadata), `databases` (ID-indexed `TrackedDatabase` values), `identities` (name-indexed `TrackedIdentity` values), and `last_login`.
+`login:<name>` contains a JSON `LoginRecord` with `login_id` (a UUIDv4 for SDK-created logins) and `info` (`AccountInfo`). `AccountInfo` contains `username`, `account_id` (serialized as `user_database_id`), `credentials`, `created_at` and `status`. The credential contains `root_key_id` and its initial `KeyStorage::Encrypted` bundle.
+`account-state:<login_id>` contains `credentials` (the optional complete current bundle), `keys` (public-key-indexed metadata), `databases` (ID-indexed `TrackedDatabase` values), `identities` (name-indexed `TrackedIdentity` values), and `last_login`.
 A key metadata record includes its public ID, display label and per-database SigKey hints, never a private key or per-key ciphertext.
 A `TrackedDatabase` holds `database_id`, `key_id` and `sync_settings`. A `TrackedIdentity` holds `root_id`, `status`, selected `key_id`, original `requested_key_id`, `requested_permission` and the enrollment `sync_settings`. Active sync preferences are read from the database tracking row, not the Identity's enrollment settings.
 The directory's initial bundle supplies the login root proof; after authentication, the scoped local-state read supplies the current complete bundle when present.
@@ -146,6 +145,18 @@ Proof-only signer connections have no login-record scope.
 The challenge exposes the initial wrapped credential and local login metadata before authentication, not the exact-login-scoped state. This is a filesystem-trusted interface, not protection of hosted login records from other socket callers. The [service security model](service.md#security-model) describes the boundary.
 The unchanged frame-size limit bounds each request/response; oversize state is refused rather than split into partially applied writes.
 Mismatched revisions cannot connect. There is no replicated-store fallback.
+
+### Admission and historical records
+
+New registrations reserve the exact `login:<name>` and `account-state:<login_id>` slots together. Both must be absent, even if a pre-existing value is empty or unreadable. The login ID must be unused across the entire directory, including disabled and locked logins. Historical IDs are opaque, case-sensitive strings, not normalized UUIDs; empty IDs and the `signer:` scope are not accepted for new logins. Different names and IDs may point to the same root. The initial state is empty; historical logins without a state record are not backfilled.
+
+Native login inserts, including raw compare/exchange, share the storage writer boundary. A compare/exchange with stale expected bytes returns false. A replacement with matching bytes may update status or credentials but must preserve the exact name, ID, root and direct key; it cannot take over another login ID or reserve a new state slot. State-only edits keep their observed-byte semantics.
+
+A malformed `login:` record, a username that does not match its storage key, or duplicate ID ownership anywhere in the directory blocks new registration. This includes embedded registration and the Unix `RegisterLocalAccount` operation inherited from the old service. A name already taken is reported separately. A database error (for example, lock contention or a failed query) is a storage error, not corrupt history. The scan checks record and envelope structure, not whether each unrelated bundle can be unlocked. Exact-name login lookup does not run this directory scan.
+
+There is no native row-count or aggregate byte limit. The scan retains a fixed-size ID tracking window and a bounded number of records at a time; it can still allocate in proportion to the largest individual record or key, in addition to existing engine data and working memory. Large directories can require multiple passes while other writers wait. This is not a constant-memory guarantee for a single arbitrarily large record, or a bound on listing or snapshot costs.
+
+On an invalid-directory refusal, preserve the backend and matching key store. Use authorized recovery from known-good data; do not delete, reassign or normalize live records to make the scan pass. No registration path rewrites historical records or falls back to a name-only check.
 
 ## Linked Account provisioning
 
@@ -251,6 +262,7 @@ The socket remains a filesystem-trusted local API. The combined dashboard unlock
 - `local_state::tests`: distinct independently authorized keys on one shared Account, different activation choices and returning login; these fixtures preload proof and registration.
 - [`linked_accounts_tests`](https://github.com/arcuru/eidetica/blob/main/crates/lib/tests/it/account/linked_accounts_tests.rs): real ticket and separate Identity approval, different keys on one Account, fresh login and returning signatures, in embedded and two-socket fixtures. Includes a denied direct-key-only data target and a write through existing delegation after public Read acquisition.
 - Service native-state test: pre-auth/foreign-login reads and writes denied, non-admin registration/listing denied, own-state reads and compare/exchange conflicts exercised.
+- `provision` tests: directory size boundaries, raw-writer conflicts, rollback and reopen, prepared genesis validation, and Unix version rejection, cancellation and lost replies. Run backend-specific tests on real SQLite, PostgreSQL, in-memory and Unix fixtures; a default run does not exercise every guarded case.
 
 `AccountSession::from_credentials` consumes an unlocked bundle and a selected key ID; `AccountSession::from_signer(&instance, signer)` accepts an already bound `AccountSigner`.
 Caller-held bookkeeping contains public metadata only; actual keys stay in the in-memory key manager, not a plaintext storage variant.

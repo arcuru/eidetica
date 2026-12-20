@@ -332,6 +332,27 @@ The offline [repair command](../user_guide/cli.md#db-repair-verification-offline
 backs this local maintenance surface. It is different from both verification and
 [trust reset](#explicit-trust-reset-on-verification-rule-upgrades).
 
+### Account genesis and native login
+
+Native Account provisioning is narrower than generic ingest. The client stages
+and signs a parentless genesis without writing it, then seals the login for the
+actual root ID. The storage owner validates the candidate from its bytes and
+local Verified proof, without publishing the candidate or its validation cache.
+The backend rechecks the authority cuts and required proof pins under its write
+boundary, rejects occupied history, then installs and promotes the genesis and
+reserves the login and empty state in one primary commit. Readers see neither
+or both; there is no exposed Unverified-only interval for this operation.
+Registering a login on an existing Verified root does not promote or write an
+Entry. Unsupported backends do not emulate the operation with separate writes.
+
+The storage owner publishes tree-frontier changes and runs the normal local
+write hooks only after the commit is confirmed. Registration-only and rollback
+produce no tree write event. A lost reply or a postcommit publication failure
+is not proof of rollback; reconcile the retained login intent and refresh
+snapshots or resubscribe as needed. This is not an exactly-once event guarantee
+across a crash. System-admin grants and owned-app references are later writes,
+not part of the primary commit.
+
 ### Existing snapshots and events
 
 A previously acquired Snapshot, transaction boundary or resolved historical
