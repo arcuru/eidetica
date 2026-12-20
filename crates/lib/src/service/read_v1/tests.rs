@@ -85,6 +85,7 @@ enum Script {
 enum EntryReply {
     MissingTerminal,
     EarlyVerdict,
+    EarlyFailure,
     Terminal(Option<entry_result::Outcome>, EntryTail),
 }
 
@@ -327,10 +328,13 @@ impl Script {
                     Err(Status::invalid_argument("expected entry query"))?;
                     return;
                 };
-                if matches!(reply, EntryReply::EarlyVerdict) {
-                    yield frame(Frame::Result(EntryResult {
-                        outcome: Some(entry_result::Outcome::SignatureValid(false)),
-                    }));
+                let early_outcome = match reply {
+                    EntryReply::EarlyVerdict => Some(entry_result::Outcome::SignatureValid(false)),
+                    EntryReply::EarlyFailure => Some(entry_result::Outcome::Failure(Outcome::Denied.into())),
+                    _ => None,
+                };
+                if let Some(outcome) = early_outcome {
+                    yield frame(Frame::Result(EntryResult { outcome: Some(outcome) }));
                     let tail = input.message().await?;
                     assert!(tail.is_none());
                     return;
@@ -647,6 +651,99 @@ async fn signature_verdict_rejects_initial_ok_with_failed_trailers() {
 
 fn verdict(valid: bool, tail: EntryTail) -> EntryReply {
     EntryReply::Terminal(Some(entry_result::Outcome::SignatureValid(valid)), tail)
+}
+
+async fn point_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
+    use entry_result::Outcome as Reply;
+
+    let (id, bytes) = entry_fixture().await;
+    let key = key();
+    let terminal = |outcome| EntryReply::Terminal(Some(outcome), EntryTail::Clean);
+    let denied = || terminal(Reply::Failure(Outcome::Denied.into()));
+    let mut mismatches = Vec::new();
+    for (case, script, expected) in [
+        (
+            "lookup hit",
+            Script::Entry(terminal(Reply::Data(bytes.clone()))),
+            Ok("hit"),
+        ),
+        (
+            "lookup miss",
+            Script::Entry(terminal(Reply::Miss(EntryMiss {}))),
+            Ok("miss"),
+        ),
+        ("lookup denied", Script::Entry(denied()), Err("denied")),
+        (
+            "lookup early denied",
+            Script::Entry(EntryReply::EarlyFailure),
+            Err("denied"),
+        ),
+        (
+            "signature valid",
+            Script::Verify(verdict(true, EntryTail::Clean)),
+            Ok("valid"),
+        ),
+        (
+            "signature invalid",
+            Script::Verify(verdict(false, EntryTail::Clean)),
+            Ok("invalid"),
+        ),
+        ("signature denied", Script::Verify(denied()), Err("denied")),
+        (
+            "signature early denied",
+            Script::Verify(EntryReply::EarlyFailure),
+            Err("denied"),
+        ),
+    ] {
+        let lookup = matches!(script, Script::Entry(_));
+        let result = scripted_response(script, ResponseStatus::Original, ResponseStatus::Original, framing, async |client| {
+            if lookup {
+                client
+                    .get_entry(&key, &id, &id)
+                    .await
+                    .map(|entry| match entry {
+                        Some(entry) if entry.canonical_bytes().unwrap() == bytes => "hit",
+                        Some(_) => "wrong entry",
+                        None => "miss",
+                    })
+            } else {
+                client
+                    .verify_entry_signature(&key, &id, &id)
+                    .await
+                    .map(|valid| if valid { "valid" } else { "invalid" })
+            }
+        })
+        .await;
+        let expected = if matches!(framing, ResponseFraming::Chunked) {
+            expected
+        } else {
+            Err("incomplete")
+        };
+        let observed = result.as_ref().copied().map_err(|error| match error {
+            ReadError::Denied => "denied",
+            ReadError::Incomplete => "incomplete",
+            _ => "unexpected error",
+        });
+        if observed != expected {
+            mismatches.push(format!(
+                "{framing:?}, {case}: expected {expected:?}, got {result:?}"
+            ));
+        }
+    }
+    mismatches
+}
+
+#[tokio::test]
+async fn point_reads_accept_complete_chunked_responses() {
+    let mismatches = point_framing_mismatches(ResponseFraming::Chunked).await;
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[tokio::test]
+async fn point_reads_reject_incomplete_framing_with_ok_trailers() {
+    let mut mismatches = point_framing_mismatches(ResponseFraming::PartialHeader).await;
+    mismatches.extend(point_framing_mismatches(ResponseFraming::PartialPayload).await);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[tokio::test]
