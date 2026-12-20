@@ -33,6 +33,7 @@ pub(crate) struct IndexedAuthority<'a> {
     backend: Arc<dyn BackendImpl>,
     authority: HashMap<ID, AuthorityCut>,
     remaining_evidence_bytes: Option<usize>,
+    #[cfg(all(unix, feature = "service-read-v1"))]
     remaining_proof_entries: Option<usize>,
 }
 
@@ -43,6 +44,7 @@ impl<'a> IndexedAuthority<'a> {
             backend: instance.require_local_engine()?,
             authority: HashMap::new(),
             remaining_evidence_bytes: None,
+            #[cfg(all(unix, feature = "service-read-v1"))]
             remaining_proof_entries: None,
         })
     }
@@ -198,9 +200,11 @@ impl<'a> IndexedAuthority<'a> {
                 error
             }
         }
+        #[cfg(all(unix, feature = "service-read-v1"))]
         if let Some(remaining) = &mut self.remaining_proof_entries {
             *remaining = remaining.checked_sub(1).ok_or(StateError::Limit)?;
         }
+        #[cfg(all(unix, feature = "service-read-v1"))]
         let entry = if let Some(remaining) = &mut self.remaining_evidence_bytes {
             let (entry, size) = self
                 .backend
@@ -212,6 +216,8 @@ impl<'a> IndexedAuthority<'a> {
         } else {
             self.backend.get(id).await.map_err(missing)?
         };
+        #[cfg(not(all(unix, feature = "service-read-v1")))]
+        let entry = self.backend.get(id).await.map_err(missing)?;
         let owning_tree = entry.root().unwrap_or_else(|| entry.id());
         if entry.id_ref() != id
             || &owning_tree != tree
