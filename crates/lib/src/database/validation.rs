@@ -17,6 +17,44 @@ pub(super) enum ParentSettings {
 }
 
 impl Database {
+    /// Validate a parentless signed Account root against its own settings,
+    /// without ingesting it or publishing candidate floor records.
+    pub(crate) async fn validate_account_genesis(&self, entry: &Entry) -> Result<()> {
+        use crate::{
+            account::AccountError, auth::validation::AuthValidator, constants::ROOT,
+            transaction::EntryMetadata,
+        };
+        entry.validate()?;
+        let invalid = || AccountError::InvalidLocalState;
+        let metadata: EntryMetadata =
+            serde_json::from_slice(entry.metadata().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        if !entry.is_root()
+            || entry.id_ref() != self.root_id()
+            || !entry.parents()?.is_empty()
+            || entry.subtrees().len() != 2
+            || !entry.in_subtree(SETTINGS)
+            || entry.data(ROOT)?.as_slice() != br#""""#
+            || !metadata.settings_snapshot.is_empty()
+            || metadata.entropy.is_none()
+            || !matches!(self.validate_parent_settings(entry).await?, ParentSettings::Complete(pin) if pin.is_empty())
+        {
+            return Err(invalid().into());
+        }
+        let auth = super::fold_settings_entries(std::slice::from_ref(entry))?;
+        let instance = self.instance()?;
+        let valid = super::IN_VERIFY
+            .scope(true, async {
+                AuthValidator::new()
+                    .validate_candidate(entry, &auth, &instance)
+                    .await
+            })
+            .await?;
+        if !valid {
+            return Err(AccountError::InsufficientPermissions.into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn validate_entry_parents(&self, entry: &Entry) -> Result<bool> {
         // Remote transactions submit Unverified bytes; the server runs this
         // validation before promotion, using its own local status evidence.

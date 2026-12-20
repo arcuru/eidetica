@@ -25,6 +25,36 @@ use crate::{
 pub(crate) const MAX_OBSERVED_MAIN_TIPS: usize = 256;
 pub(crate) const MAX_OBSERVED_STORE_TIPS: usize = 64;
 
+/// Owner-validated native login installation. Engines must fence all evidence
+/// with the directory and history write, never treat this as a generic put.
+#[derive(Clone)]
+pub struct ValidatedInstall {
+    pub(crate) name: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) genesis: Option<Entry>,
+    pub(crate) cuts: Vec<(ID, Vec<ID>)>,
+    pub(crate) pins: Vec<(ID, Vec<ID>)>,
+}
+
+impl ValidatedInstall {
+    /// Full native key and sealed record to insert with a default state reservation.
+    pub fn record(&self) -> (&str, &[u8]) {
+        (&self.name, &self.bytes)
+    }
+    /// Fresh root to insert and promote; None for registration on an existing root.
+    pub fn genesis(&self) -> Option<&Entry> {
+        self.genesis.as_ref()
+    }
+    /// Exact Verified main frontiers required at commit.
+    pub fn cuts(&self) -> &[(ID, Vec<ID>)] {
+        &self.cuts
+    }
+    /// Historical tips that must still be Verified members of the given trees.
+    pub fn pins(&self) -> &[(ID, Vec<ID>)] {
+        &self.pins
+    }
+}
+
 /// Trust/visibility scope for a cached CRDT state entry.
 ///
 /// Cached state holds the same kind of data — opaque serialized
@@ -407,6 +437,17 @@ pub trait BackendImpl: Send + Sync + Any {
     /// optional uploads on engines that do not provide this boundary.
     fn supports_private_cache_admission(&self) -> bool {
         false
+    }
+
+    /// Preflight bootstrap before writing system roots. Does not reserve anything.
+    async fn check_local_login(&self, _name: &str, _bytes: &[u8]) -> Result<()> {
+        Err(BackendError::LocalAccountStorageUnsupported.into())
+    }
+
+    /// Atomically recheck required cuts, pins and directory, install a fresh
+    /// Verified genesis if supplied, and insert login and empty state.
+    async fn install_local_login(&self, _install: &ValidatedInstall) -> Result<()> {
+        Err(BackendError::LocalAccountStorageUnsupported.into())
     }
 
     /// Read installation-local account data. These bytes are not Entries, Store

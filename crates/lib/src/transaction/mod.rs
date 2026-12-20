@@ -40,7 +40,7 @@ pub use errors::TransactionError;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Database, Error, Result, Snapshot, Store,
+    Database, Error, Instance, Result, Snapshot, Store,
     auth::{
         AuthSettings,
         crypto::PrivateKey,
@@ -188,6 +188,8 @@ pub struct Transaction {
     entry_builder: Arc<Mutex<Option<EntryBuilder>>>,
     /// The database this transaction belongs to
     db: Database,
+    /// A genesis being prepared against a known-empty, unpublished tree.
+    detached_genesis: bool,
     /// Provided signing key paired with its auth identity
     provided_signing_key: Option<(PrivateKey, SigKey)>,
     /// Registered encryptors for transparent encryption/decryption of specific subtrees
@@ -275,9 +277,18 @@ impl Transaction {
             builder.set_parents_mut(tips.to_vec());
         }
 
-        Ok(Self {
+        Ok(Self::from_builder(database, builder, false))
+    }
+
+    pub(crate) fn new_detached_genesis(database: &Database) -> Self {
+        Self::from_builder(database, Entry::builder(ID::default()), true)
+    }
+
+    fn from_builder(database: &Database, builder: EntryBuilder, detached_genesis: bool) -> Self {
+        Self {
             entry_builder: Arc::new(Mutex::new(Some(builder))),
             db: database.clone(),
+            detached_genesis,
             provided_signing_key: None,
             encryptors: Arc::new(Mutex::new(HashMap::new())),
             system_subtrees_locked: Arc::new(AtomicBool::new(false)),
@@ -291,7 +302,7 @@ impl Transaction {
             literal_registrations: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]
             snapshot_pause: Arc::new(Mutex::new(None)),
-        })
+        }
     }
 
     /// Lock the system subtrees (`_settings`, `_root`, `_index`) for the
@@ -1148,11 +1159,20 @@ impl Transaction {
     /// Get the subtree tips reachable from the given main tree entries.
     async fn get_subtree_tips(&self, subtree_name: &str, main_parents: &[ID]) -> Result<Vec<ID>> {
         let boundary = Snapshot::from(main_parents.to_vec());
-        self.db
-            .ops()
-            .store_snapshot_at(self.db.root_id(), subtree_name, &boundary)
+        self.subtree_snapshot_at(subtree_name, &boundary)
             .await
             .map(Snapshot::into_tips)
+    }
+
+    async fn subtree_snapshot_at(&self, subtree: &str, boundary: &Snapshot) -> Result<Snapshot> {
+        if self.detached_genesis {
+            debug_assert!(boundary.is_empty());
+            return Ok(Snapshot::EMPTY);
+        }
+        self.db
+            .ops()
+            .store_snapshot_at(self.db.root_id(), subtree, boundary)
+            .await
     }
 
     /// Initialize subtree parents if this is the first time accessing this subtree
@@ -1564,7 +1584,16 @@ impl Transaction {
         Box::pin(self.commit_inner(Some(guard))).await
     }
 
-    async fn commit_inner(mut self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
+    /// Finish a detached genesis without validating its Auth or writing it.
+    pub(crate) async fn prepare_genesis(mut self) -> Result<Entry> {
+        if !self.detached_genesis {
+            return Err(TransactionError::EntryValidationFailed.into());
+        }
+        let (entry, _, _) = Box::pin(self.build_signed_entry()).await?;
+        Ok(entry)
+    }
+
+    async fn build_signed_entry(&mut self) -> Result<(Entry, Doc, Instance)> {
         let structured = self.freeze_staging()?;
         {
             let staged = self.logical_record_mutations.lock().unwrap().clone();
@@ -1688,9 +1717,7 @@ impl Transaction {
         // Resolve before borrowing the builder across the async backend call.
         let parents_snapshot = Snapshot::from(main_parents);
         let settings_snapshot = self
-            .db
-            .ops()
-            .store_snapshot_at(self.db.root_id(), SETTINGS, &parents_snapshot)
+            .subtree_snapshot_at(SETTINGS, &parents_snapshot)
             .await?;
 
         // Clone the builder from RefCell (limit borrow scope to avoid holding across await)
@@ -1775,7 +1802,13 @@ impl Transaction {
             //
             // If a subtree has no override, its height is left as None, which means
             // Entry.subtree_height() will return the tree height (inheritance).
-            let index = self.get_index().await.ok();
+            // Detached preparation stages only system subtrees, so there
+            // are no per-store height strategies to look up.
+            let index = if self.detached_genesis {
+                None
+            } else {
+                self.get_index().await.ok()
+            };
 
             for subtree_name in builder.subtrees() {
                 // Determine the effective strategy for this subtree:
@@ -1871,7 +1904,8 @@ impl Transaction {
         // This catches any issues early in the transaction, providing clear error
         // messages before the entry is signed or reaches the backend storage layer.
         entry.validate()?;
-        if !self.db.validate_entry_parents(&entry).await? {
+        // Detached genesis has no parent edges or historical settings to verify.
+        if !self.detached_genesis && !self.db.validate_entry_parents(&entry).await? {
             return Err(TransactionError::EntryValidationFailed.into());
         }
 
@@ -1892,6 +1926,16 @@ impl Transaction {
         if let Some(signing_key) = signing_key {
             entry = entry.sign(&signing_key)?;
         }
+
+        Ok((entry, effective_settings_for_validation, instance))
+    }
+
+    async fn commit_inner(mut self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
+        if self.detached_genesis {
+            return Err(TransactionError::EntryValidationFailed.into());
+        }
+        let (entry, effective_settings_for_validation, instance) =
+            Box::pin(self.build_signed_entry()).await?;
 
         // Validate authentication (all entries must be authenticated)
         let mut validator = AuthValidator::new();

@@ -1549,6 +1549,14 @@ impl BackendImpl for SqlxBackend {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn install_local_login(&self, install: &crate::backend::ValidatedInstall) -> Result<()> {
+        self.install_login(install).await
+    }
+
+    async fn check_local_login(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.check_login(name, bytes).await
+    }
+
     async fn local_account_names(&self) -> Result<Vec<String>> {
         let rows: Vec<(String,)> = sqlx::query_as("SELECT name FROM local_accounts ORDER BY name")
             .fetch_all(self.pool())

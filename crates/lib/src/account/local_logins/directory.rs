@@ -26,6 +26,12 @@ pub(crate) fn decode(bytes: &[u8], matches: impl FnOnce(&str) -> bool) -> Result
     Ok(checked(bytes, matches)?.login_id)
 }
 
+pub(crate) fn occupied_name(name: &str) -> AccountError {
+    AccountError::LoginNameAlreadyExists {
+        username: name.strip_prefix(PREFIX).unwrap_or(name).to_owned(),
+    }
+}
+
 pub(crate) struct Reservation {
     pub(crate) id: String,
     pub(crate) name: String,

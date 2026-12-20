@@ -6,8 +6,7 @@
 //!
 //! It is obtained via [`AccountSession::admin`](crate::account::AccountSession::admin), which only
 //! constructs it when the account actually holds instance-admin. Because the
-//! permission is checked at construction, the operations here perform no
-//! further check of their own, and the privilege boundary is explicit at the
+//! permission is checked at construction, the privilege boundary is explicit at the
 //! call site:
 //!
 //! ```ignore
@@ -20,22 +19,21 @@
 //! passwords and plaintext signing keys remain client-side.
 
 use super::{
-    Account, AccountError, AccountSigner, Identity, local_logins, session::AccountSession,
+    AccountError, Identity, PreparedLogin, ProvisionIntent, ProvisionKind,
+    provision::{self, APP_ADMIN},
+    session::AccountSession,
     system_databases,
 };
 use crate::{
     Database, NewAccount, Result,
-    auth::{
-        AuthKey, AuthSettings, Permission,
-        crypto::{PrivateKey, PublicKey},
-        types::{DelegatedTreeRef, PermissionBounds, TreeReference},
-    },
+    auth::crypto::{PrivateKey, PublicKey},
     database::DatabaseKey,
     entry::ID,
 };
 
 const ACCOUNT_REFERENCES: &str = "accounts";
-const APP_ADMIN: Permission = Permission::Admin(20);
+#[cfg(all(unix, feature = "service"))]
+use super::{Account, AccountSigner, local_logins};
 
 /// Instance-admin capability view over an [`AccountSession`] session.
 ///
@@ -76,17 +74,65 @@ impl<'a> InstanceAdmin<'a> {
     ///
     /// [`Instance::login_account`]: crate::Instance::login_account
     pub async fn create_account(&self, new_account: NewAccount) -> Result<String> {
+        #[cfg(all(unix, feature = "service"))]
+        if self.user.instance().remote_connection().is_some() {
+            self.check_legacy_name(&new_account.username).await?;
+            let instance = self.user.instance();
+            let key = PrivateKey::generate();
+            let db = Database::create(
+                instance,
+                key.clone(),
+                provision::ordinary_settings(&new_account.username),
+            )
+            .await?;
+            return Ok(local_logins::register_key(
+                instance,
+                db.root_id(),
+                &new_account.username,
+                &new_account.password,
+                key,
+            )
+            .await?
+            .0);
+        }
+        let prepared = self.prepare_account(new_account).await?;
+        Ok(self.install_prepared(prepared).await?.login_id)
+    }
+
+    // Only the legacy connected protocol still performs two distinct writes.
+    #[cfg(all(unix, feature = "service"))]
+    async fn check_legacy_name(&self, username: &str) -> Result<()> {
+        if self.list_accounts().await?.iter().any(|name| name == username) {
+            return Err(AccountError::LoginNameAlreadyExists { username: username.to_owned() }.into());
+        }
+        Ok(())
+    }
+
+    /// Prepare without writing. Retain the intent before cancellable submission.
+    pub async fn prepare_account(&self, login: NewAccount) -> Result<PreparedLogin> {
         let instance = self.user.instance();
-        let signing_key = self.user.default_signing_key()?;
-        let users_db = instance.users_db_for_session(&signing_key).await?;
-        let (login_id, _user_info, _root_key) = system_databases::create_account(
-            &users_db,
+        instance.require_local_engine()?;
+        PreparedLogin::ordinary(
             instance,
-            &new_account.username,
-            &new_account.password,
+            self.user.default_signing_key()?.public_key(),
+            &login,
         )
-        .await?;
-        Ok(login_id)
+        .await
+    }
+
+    /// Consume a candidate on the same instance under the same administrator.
+    /// If interrupted, drain the owner and reconcile via `ProvisionIntent::login`.
+    pub async fn install_prepared(&self, prepared: PreparedLogin) -> Result<ProvisionIntent> {
+        let (intent, _) = prepared
+            .install(
+                self.user.instance(),
+                &self.user.default_signing_key()?.public_key(),
+            )
+            .await?;
+        if let ProvisionKind::Owned { alias } = &intent.kind {
+            self.link_owned(alias, &intent.root).await?;
+        }
+        Ok(intent)
     }
 
     /// Register a normal local login for an existing Account and an already
@@ -101,6 +147,8 @@ impl<'a> InstanceAdmin<'a> {
         key: PrivateKey,
         login: NewAccount,
     ) -> Result<String> {
+        #[cfg(all(unix, feature = "service"))]
+        if self.user.instance().remote_connection().is_some() {
         let instance = self.user.instance();
         let signer = AccountSigner::new(account_id.clone(), key.clone());
         let account = signer.open_account(instance).await?;
@@ -111,10 +159,26 @@ impl<'a> InstanceAdmin<'a> {
         {
             return Err(AccountError::InsufficientPermissions.into());
         }
-        let (login_id, _) =
-            local_logins::register_key(instance, account_id, &login.username, &login.password, key)
-                .await?;
-        Ok(login_id)
+            return Ok(local_logins::register_key(
+                instance,
+                account_id,
+                &login.username,
+                &login.password,
+                key,
+            )
+            .await?
+            .0);
+        }
+        let prepared = self.prepare_account_login(account_id, key, login)?;
+        Ok(self.install_prepared(prepared).await?.login_id)
+    }
+
+    /// Prepare an existing-root login without opening or promoting the target.
+    /// Direct authority is checked at submission against the Verified cut.
+    pub fn prepare_account_login(&self, account_id: &ID, key: PrivateKey, login: NewAccount) -> Result<PreparedLogin> {
+        let instance = self.user.instance();
+        instance.require_local_engine()?;
+        PreparedLogin::existing(instance, self.user.default_signing_key()?.public_key(), &login, key, account_id)
     }
 
     /// Provision one owned app Account, a fresh scoped key and its ordinary
@@ -127,7 +191,7 @@ impl<'a> InstanceAdmin<'a> {
     /// ordinary CRDT writes, not distributed create-if-absent. Reuse this root
     /// on later installations rather than calling this method again.
     ///
-    /// Genesis, local login registration and linking are separate writes. If a
+    /// Embedded genesis and login commit together; linking is separate. If a
     /// later step fails, [`crate::Error::created_database_id`] identifies the
     /// known created root. A link error means login registration succeeded;
     /// after a transport error, read back login/reference state before retrying.
@@ -145,12 +209,6 @@ impl<'a> InstanceAdmin<'a> {
         {
             return Err(AccountError::AccountLinkAlreadyExists {
                 name: alias.to_owned(),
-            }
-            .into());
-        }
-        if self.list_accounts().await?.contains(&login.username) {
-            return Err(AccountError::LoginNameAlreadyExists {
-                username: login.username,
             }
             .into());
         }
@@ -177,44 +235,49 @@ impl<'a> InstanceAdmin<'a> {
             owner.delegation_key_at(tips.clone()),
         );
         let app_key = PrivateKey::generate();
-        let mut auth = AuthSettings::new();
-        auth.add_delegated_tree(DelegatedTreeRef {
-            tree: TreeReference {
-                root: owner.root_id().clone(),
-                tips,
-            },
-            permission_bounds: PermissionBounds {
-                max: Permission::Admin(0),
-                min: None,
-            },
-        })?;
-        auth.add_key(&app_key.public_key(), AuthKey::active(None, APP_ADMIN))?;
-        let account = Account::create(self.user.instance(), signer, alias, auth).await?;
-        let id = account.id();
-
-        let post_genesis = |step, source| {
-            crate::Error::from(AccountError::OwnedAppSetup {
-                step,
-                source: Box::new(source),
-            })
-            .after_database_creation(id)
-        };
-        // The key is already explicitly present in the verified genesis we just
-        // created. Register it without transferring the owner's Identity key.
-        local_logins::register_key(
-            self.user.instance(),
-            id,
-            &login.username,
-            &login.password,
+        let auth = provision::app_auth(owner.root_id(), tips, &app_key.public_key())?;
+        let instance = self.user.instance();
+        #[cfg(all(unix, feature = "service"))]
+        if instance.remote_connection().is_some() {
+            self.check_legacy_name(&login.username).await?;
+            let account = Account::create(instance, signer, alias, auth).await?;
+            let id = account.id();
+            local_logins::register_key(instance, id, &login.username, &login.password, app_key)
+                .await
+                .map_err(|source| {
+                    crate::Error::from(AccountError::OwnedAppSetup {
+                        step: "login registration",
+                        source: Box::new(source),
+                    })
+                    .after_database_creation(id)
+                })?;
+            self.link_owned(alias, id).await?;
+            return Ok(id.clone());
+        }
+        let prepared = PreparedLogin::owned(
+            instance,
+            self.user.default_signing_key()?.public_key(),
+            &login,
             app_key,
+            alias,
+            signer,
+            auth,
         )
-        .await
-        .map_err(|source| post_genesis("login registration", source))?;
+        .await?;
+        Ok(self.install_prepared(prepared).await?.root)
+    }
+
+    async fn link_owned(&self, alias: &str, id: &ID) -> Result<()> {
         self.user
             .set_reference(ACCOUNT_REFERENCES, alias, id)
             .await
-            .map_err(|source| post_genesis("Account link", source))?;
-        Ok(id.clone())
+            .map_err(|source| {
+                crate::Error::from(AccountError::OwnedAppSetup {
+                    step: "Account link",
+                    source: Box::new(source),
+                })
+                .after_database_creation(id)
+            })
     }
 
     /// List the login names of all accounts registered on this instance.

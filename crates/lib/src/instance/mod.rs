@@ -186,6 +186,7 @@ pub(crate) struct InstanceInternal {
     /// Serialize tree mutation, selected-frontier publication and registration.
     /// No guard is held while invoking or awaiting application callbacks.
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
+    login_writer: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -742,6 +743,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            login_writer: Arc::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -938,6 +940,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            login_writer: Arc::default(),
         });
         Ok(Self { inner })
     }
@@ -961,9 +964,6 @@ impl Instance {
             signing_key: PrivateKey::generate(),
         };
         let device_id = secrets.signing_key.public_key();
-        if let Some(directory) = device_key_dir {
-            credential_store::create(directory, secrets.clone()).await?;
-        }
 
         // 2. Create system databases with device_key passed directly
         // Create a temporary Instance for database creation (databases will store full IDs later)
@@ -994,8 +994,17 @@ impl Instance {
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
+                login_writer: Arc::default(),
             }),
         };
+        // A deterministic refusal must not create system history or a trial key.
+        let candidate =
+            crate::account::PreparedLogin::ordinary(&temp_instance, device_id.clone(), &initial)
+                .await?;
+        candidate.preflight(&temp_instance).await?;
+        if let Some(directory) = device_key_dir {
+            credential_store::create(directory, secrets.clone()).await?;
+        }
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
         let databases_db = create_databases_tracking(&temp_instance, &secrets.signing_key).await?;
 
@@ -1027,22 +1036,31 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            login_writer: Arc::default(),
         });
 
         let instance = Self { inner };
 
-        // 5. Bootstrap the initial user. The first user created on an
-        // instance is automatically promoted to Admin on the system
-        // databases by `system_databases::create_account`'s
-        // first-user-becomes-admin logic.
+        // Only fresh local bootstrap acts as the device and grants the first
+        // administrator. Never infer bootstrap authority from an empty list.
         let users_db = instance.users_db().await?;
-        let (login_id, account_info, _root_key) = crate::account::system_databases::create_account(
-            &users_db,
-            &instance,
-            &initial.username,
-            &initial.password,
-        )
-        .await?;
+        let (intent, account_info) = candidate.install(&instance, &instance.id()).await?;
+        let login_id = intent.login_id;
+        async {
+            if !crate::account::system_databases::has_instance_admin(&users_db, &instance.id())
+                .await?
+            {
+                crate::account::system_databases::grant_admin_on_system_dbs(
+                    &users_db,
+                    &instance.databases_db().await?,
+                    &intent.key,
+                )
+                .await?;
+            }
+            Ok::<_, crate::Error>(())
+        }
+        .await
+        .map_err(|err| err.after_database_creation(&intent.root))?;
 
         // 6. Unlock the authenticated local bundle without a second directory
         // lookup, then materialise the registered AccountSession.
@@ -1052,9 +1070,11 @@ impl Instance {
             &account_info,
             account_info
                 .credentials
-                .unlock(&account_info.account_id, &initial.password)?,
+                .unlock(&account_info.account_id, &initial.password)
+                .map_err(|err| err.after_database_creation(&intent.root))?,
         )
-        .await?;
+        .await
+        .map_err(|err| err.after_database_creation(&intent.root))?;
 
         Ok((instance, user))
     }
@@ -1559,6 +1579,56 @@ impl Instance {
         {
             entry.offer(snapshot);
         }
+    }
+
+    /// Wait for previously dispatched native installations, including publication.
+    /// Stop new submissions before using this as a shutdown barrier.
+    pub async fn drain_login_installations(&self) {
+        drop(self.inner.login_writer.lock().await);
+    }
+
+    /// The caller may disappear after admission. Keep the owner (including its
+    /// snapshot/ownership lease) and actual CID guard alive through publication.
+    pub(crate) async fn install_login(
+        &self,
+        install: crate::backend::ValidatedInstall,
+    ) -> Result<()> {
+        use crate::account::AccountError;
+        let permit = self.inner.login_writer.clone().lock_owned().await;
+        let owner = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let engine = owner.require_local_engine()?;
+            let root = install.genesis().map(Entry::id);
+            let guard = match &root {
+                Some(id) => Some(owner.tree_lock(id).lock_owned().await),
+                None => None,
+            };
+            let mut result = engine.install_local_login(&install).await;
+            if matches!(&result, Err(crate::Error::Account(e)) if matches!(**e, AccountError::ProvisionOutcomeUnknown)) {
+                // A negative read is inconclusive. Only exact durable evidence
+                // resolves a lost COMMIT acknowledgement.
+                let (name, bytes) = install.record();
+                if matches!(engine.local_account_record(name).await, Ok(Some(row)) if row == bytes)
+                    && match &root {
+                        Some(id) => matches!(engine.get_verification_status(id).await, Ok(VerificationStatus::Verified)),
+                        None => true,
+                    }
+                { result = Ok(()); }
+            }
+            if let (Some(id), Some(guard)) = (root, guard) {
+                if result.is_ok() {
+                    return owner.publish_write(guard, &id, WriteSource::Local, true).await
+                        .map_err(|err| err.after_database_creation(&id));
+                }
+                drop(guard);
+                let mut locks = owner.inner.tree_locks.lock().unwrap_or_else(|p| p.into_inner());
+                if locks.get(&id).is_some_and(|lock| Arc::strong_count(lock) == 1) {
+                    locks.remove(&id);
+                }
+            }
+            result
+        }).await.map_err(|_| AccountError::ProvisionOutcomeUnknown)?
     }
 
     /// Serialize mutation, selected-frontier publication and watch registration.

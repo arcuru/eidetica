@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use super::{InMemoryInner, NonFailedState, VerifiedState};
 use crate::{
     Result,
+    account::AccountError,
     backend::{VerificationStatus, errors::BackendError},
     constants::INDEX,
     entry::{Entry, ID},
@@ -142,6 +143,60 @@ pub(crate) fn put(inner: &mut InMemoryInner, entry: Entry) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Publish only a fresh genesis delta while the caller holds the writer lock.
+pub(super) fn install_genesis(inner: &mut InMemoryInner, entry: Entry) -> Result<()> {
+    let id = entry.id_ref();
+    if !entry.is_root()
+        || inner.entries.contains_key(id)
+        || inner.verification_status.contains_key(id)
+        || inner.verified_index_parents.contains_key(id)
+        || inner.entries.values().any(|held| entry_in_tree(held, id))
+        // Empty index buckets can be left by reads or repair, even without entries.
+        || inner.tips.get(id).is_some_and(|state| {
+            !state.tree_tips.is_empty() || state.subtree_tips.values().any(|tips| !tips.is_empty())
+        })
+        || inner
+            .verified
+            .get(id)
+            .is_some_and(|state| !state.frontier.is_empty())
+        || inner
+            .non_failed
+            .get(id)
+            .is_some_and(|state| !state.frontier.is_empty() || !state.children.is_empty())
+    {
+        return Err(AccountError::InvalidLocalState.into());
+    }
+
+    // Both write paths may fail; nothing touched live maps yet. Running them on
+    // an empty inner also builds the ordinary tip and INDEX ancestry indexes.
+    let mut staged = InMemoryInner::default();
+    let id = id.clone();
+    entry.validate()?;
+    put(&mut staged, entry)?;
+    update_verification_status(&mut staged, &id, VerificationStatus::Verified)?;
+
+    inner.entries.reserve(staged.entries.len());
+    inner
+        .verification_status
+        .reserve(staged.verification_status.len());
+    inner.tips.reserve(staged.tips.len());
+    inner.verified.reserve(staged.verified.len());
+    inner
+        .verified_index_parents
+        .reserve(staged.verified_index_parents.len());
+    inner.non_failed.reserve(staged.non_failed.len());
+
+    inner.entries.extend(staged.entries);
+    inner.verification_status.extend(staged.verification_status);
+    inner.tips.extend(staged.tips);
+    inner.verified.extend(staged.verified);
+    inner
+        .verified_index_parents
+        .extend(staged.verified_index_parents);
+    inner.non_failed.extend(staged.non_failed);
     Ok(())
 }
 

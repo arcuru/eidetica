@@ -47,6 +47,17 @@ struct StaleThenUnsupported {
 
 #[async_trait::async_trait]
 impl<B: BackendImpl> BackendImpl for Recordless<B> {
+    async fn check_local_login(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.0.check_local_login(name, bytes).await
+    }
+
+    async fn install_local_login(
+        &self,
+        install: &eidetica::backend::ValidatedInstall,
+    ) -> Result<()> {
+        self.0.install_local_login(install).await
+    }
+
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.0.local_account_record(name).await
     }

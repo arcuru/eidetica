@@ -48,6 +48,14 @@ struct FaultBackend {
 
 #[async_trait]
 impl BackendImpl for FaultBackend {
+    async fn check_local_login(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.inner.check_local_login(name, bytes).await
+    }
+
+    async fn install_local_login(&self, install: &crate::backend::ValidatedInstall) -> Result<()> {
+        self.inner.install_local_login(install).await
+    }
+
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.inner.local_account_record(name).await
     }

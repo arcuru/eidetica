@@ -1,6 +1,6 @@
 //! Retained verified tips, atomically published with ancestor-closed statuses.
 
-use super::{SqlxBackend, SqlxResultExt};
+use super::{DbKind, SqlxBackend, SqlxResultExt};
 use crate::{
     Result,
     backend::{VerificationRepair, VerificationStatus, errors::BackendError},
@@ -30,11 +30,11 @@ async fn begin_write_tx(backend: &SqlxBackend) -> Result<sqlx::Transaction<'_, s
 /// the advisory key so independent backend namespaces do not share tree locks.
 /// The lock is released on commit or rollback, including error paths.
 pub(super) async fn lock_tree(
-    backend: &SqlxBackend,
+    kind: DbKind,
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     tree: &ID,
 ) -> Result<()> {
-    if !backend.is_sqlite() {
+    if kind == DbKind::Postgres {
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtextextended(\
              format('eidetica-verified-v1:%s:%s', current_schema(), $1::text), 0))",
@@ -101,7 +101,7 @@ pub async fn update_verification_status(
     // status and all eligibility decisions must be read after acquiring it.
     let (tree, _) = entry_tree_and_status(&mut tx, id).await?;
     let tree = tree.ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
-    lock_tree(backend, &mut tx, &tree).await?;
+    lock_tree(backend.kind, &mut tx, &tree).await?;
     let (_, current) = entry_tree_and_status(&mut tx, id).await?;
     let current = current.ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
     if current == status {
@@ -124,38 +124,7 @@ pub async fn update_verification_status(
             .await
             .sql_context("Failed to read promotion entry")?;
         let entry = decode_entry(id, &tree, &bytes)?;
-        let parents = entry.parents()?;
-        super::index_parents::promote(&mut tx, &tree, id, &entry, &parents).await?;
-        set_status(&mut tx, id, status).await?;
-        for parent in parents {
-            sqlx::query("DELETE FROM verified_tips WHERE tree_id = $1 AND entry_id = $2")
-                .bind(tree.to_string())
-                .bind(parent.to_string())
-                .execute(&mut *tx)
-                .await
-                .sql_context("Failed to remove verified parent tip")?;
-        }
-        insert_tip(&mut tx, &tree, id).await?;
-        // Deserialized Entries can repeat a Store name. Like repair, publish
-        // one tip per Store without changing which node supplies its parents.
-        let mut stores = entry.subtrees();
-        stores.sort_unstable();
-        stores.dedup();
-        for store in stores {
-            for parent in entry.subtree_parents(&store)? {
-                sqlx::query(
-                    "DELETE FROM verified_store_tips
-                     WHERE tree_id = $1 AND store_name = $2 AND entry_id = $3",
-                )
-                .bind(tree.to_string())
-                .bind(&store)
-                .bind(parent.to_string())
-                .execute(&mut *tx)
-                .await
-                .sql_context("Failed to remove verified Store parent tip")?;
-            }
-            insert_store_tip(&mut tx, &tree, &store, id).await?;
-        }
+        promote_in_tx(&mut tx, &tree, id, &entry).await?;
     } else {
         set_status(&mut tx, id, status).await?;
         if status == VerificationStatus::Failed {
@@ -173,9 +142,51 @@ pub async fn update_verification_status(
     Ok(())
 }
 
+/// Publish verification for a validated, stored entry while holding its tree lock.
+pub(super) async fn promote_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tree: &ID,
+    id: &ID,
+    entry: &Entry,
+) -> Result<()> {
+    let parents = entry.parents()?;
+    super::index_parents::promote(tx, tree, id, entry, &parents).await?;
+    set_status(tx, id, VerificationStatus::Verified).await?;
+    for parent in parents {
+        sqlx::query("DELETE FROM verified_tips WHERE tree_id = $1 AND entry_id = $2")
+            .bind(tree.to_string())
+            .bind(parent.to_string())
+            .execute(&mut **tx)
+            .await
+            .sql_context("Failed to remove verified parent tip")?;
+    }
+    insert_tip(tx, tree, id).await?;
+    // Deserialized Entries can repeat a Store name. Like repair, publish
+    // one tip per Store without changing which node supplies its parents.
+    let mut stores = entry.subtrees();
+    stores.sort_unstable();
+    stores.dedup();
+    for store in stores {
+        for parent in entry.subtree_parents(&store)? {
+            sqlx::query(
+                "DELETE FROM verified_store_tips
+                 WHERE tree_id = $1 AND store_name = $2 AND entry_id = $3",
+            )
+            .bind(tree.to_string())
+            .bind(&store)
+            .bind(parent.to_string())
+            .execute(&mut **tx)
+            .await
+            .sql_context("Failed to remove verified Store parent tip")?;
+        }
+        insert_store_tip(tx, tree, &store, id).await?;
+    }
+    Ok(())
+}
+
 pub async fn repair_verification(backend: &SqlxBackend, tree: &ID) -> Result<VerificationRepair> {
     let mut tx = begin_write_tx(backend).await?;
-    lock_tree(backend, &mut tx, tree).await?;
+    lock_tree(backend.kind, &mut tx, tree).await?;
     let result = repair_in_tx(&mut tx, tree).await?;
     super::non_failed::rebuild_in_tx(&mut tx, tree).await?;
     tx.commit()

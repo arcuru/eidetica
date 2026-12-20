@@ -11,7 +11,7 @@ use crate::backend::{
 };
 use crate::entry::{Entry, ID};
 
-use super::{SqlxBackend, SqlxResultExt};
+use super::{DbKind, SqlxBackend, SqlxResultExt};
 use crate::backend::database::sorting;
 
 fn store_state_scope(scope: &CacheScope) -> &str {
@@ -763,25 +763,10 @@ pub async fn get_verification_status(backend: &SqlxBackend, id: &ID) -> Result<V
 /// An entry already held is left untouched (content and status): a re-`put`
 /// never demotes a prior local promotion.
 pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
-    // Validate entry before storing
-    entry.validate()?;
-
+    let entry_cbor = encode_for_put(&entry)?;
     let pool = backend.pool();
-    let id = entry.id();
-    let is_root = entry.is_root();
-
     // For root entries, the tree_id is the entry's own ID.
-    // For non-root entries, entry.root() returns Some(root_id).
-    let tree_id = entry.root().unwrap_or_else(|| id.clone());
-
-    let entry_cbor = serde_ipld_dagcbor::to_vec(&entry).map_err(|e| BackendError::SqlxError {
-        reason: format!("CBOR serialization failed: {e}"),
-        source: None,
-    })?;
-
-    // A newly stored entry is always Unverified; an already-held entry is
-    // returned early below without its status being touched.
-    let status_int: i64 = VerificationStatus::Unverified.as_db_int();
+    let tree_id = entry.root().unwrap_or_else(|| entry.id());
 
     // Use a transaction for atomicity.
     //
@@ -814,13 +799,40 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
 
     // Put and failure must agree on same-tree child eligibility. In particular,
     // a failure cannot restore a parent tip while insertion consumes it.
-    super::verified::lock_tree(backend, &mut tx, &tree_id).await?;
+    super::verified::lock_tree(backend.kind, &mut tx, &tree_id).await?;
+    if put_in_tx(backend.kind, &mut tx, &tree_id, &entry, &entry_cbor).await? {
+        tx.commit()
+            .await
+            .sql_context("Failed to commit transaction")?;
+    }
+    Ok(())
+}
 
+pub(super) fn encode_for_put(entry: &Entry) -> Result<Vec<u8>> {
+    entry.validate()?;
+    Ok(
+        serde_ipld_dagcbor::to_vec(entry).map_err(|e| BackendError::SqlxError {
+            reason: format!("CBOR serialization failed: {e}"),
+            source: None,
+        })?,
+    )
+}
+
+/// Insert only as Unverified, with the tree lock held and bytes from `encode_for_put`.
+/// Returns false for a duplicate without modifying any row.
+pub(super) async fn put_in_tx(
+    kind: DbKind,
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tree_id: &ID,
+    entry: &Entry,
+    entry_cbor: &[u8],
+) -> Result<bool> {
+    let id = entry.id_ref();
     // Check if entry already exists - entries are content-addressable and immutable
     let existing_status: Option<(i64,)> =
         sqlx::query_as("SELECT verification_status FROM entries WHERE id = $1")
             .bind(id.to_string())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .sql_context("Failed to check entry existence")?;
 
@@ -832,11 +844,11 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
         // not demote a prior local `Verified` promotion back to `Unverified`.
         // Status is owned solely by the local validation pass via
         // `update_verification_status`.
-        return Ok(());
+        return Ok(false);
     }
 
     // Insert new entry (we've already confirmed it doesn't exist)
-    let is_root_int: i64 = if is_root { 1 } else { 0 };
+    let is_root_int = i64::from(entry.is_root());
     let tree_height = entry.height() as i64;
     sqlx::query(
         "INSERT INTO entries (id, tree_id, is_root, verification_status, height, entry_cbor)
@@ -845,18 +857,18 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
     .bind(id.to_string())
     .bind(tree_id.to_string())
     .bind(is_root_int)
-    .bind(status_int)
+    .bind(VerificationStatus::Unverified.as_db_int())
     .bind(tree_height)
-    .bind(&entry_cbor)
-    .execute(&mut *tx)
+    .bind(entry_cbor)
+    .execute(&mut **tx)
     .await
     .sql_context("Failed to insert entry")?;
 
     // Insert tree parent relationships
     for parent_id in entry.parents()? {
         insert_or_ignore(
-            backend,
-            &mut tx,
+            kind,
+            tx,
             "tree_parents",
             &["child_id", "parent_id"],
             &[id.to_string(), parent_id.to_string()],
@@ -872,10 +884,10 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
         let subtree_data = entry.data(&store_name).ok();
 
         insert_subtree(
-            backend,
-            &mut tx,
-            &tree_id,
-            &id,
+            kind,
+            tx,
+            tree_id,
+            id,
             &store_name,
             subtree_height,
             subtree_data.map(|v| v.as_slice()),
@@ -885,8 +897,8 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
         if let Ok(store_parents) = entry.subtree_parents(&store_name) {
             for parent_id in store_parents {
                 insert_or_ignore(
-                    backend,
-                    &mut tx,
+                    kind,
+                    tx,
                     "store_parents",
                     &["child_id", "parent_id", "store_name"],
                     &[id.to_string(), parent_id.to_string(), store_name.clone()],
@@ -897,19 +909,14 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
     }
 
     // Update tips incrementally
-    update_tips_for_entry(backend, &mut tx, &tree_id, &entry).await?;
-    super::non_failed::inserted(&mut tx, &tree_id, &entry).await?;
-
-    tx.commit()
-        .await
-        .sql_context("Failed to commit transaction")?;
-
-    Ok(())
+    update_tips_for_entry(kind, tx, tree_id, entry).await?;
+    super::non_failed::inserted(tx, tree_id, entry).await?;
+    Ok(true)
 }
 
 /// Helper to insert with OR IGNORE semantics (SQLite) or ON CONFLICT DO NOTHING (Postgres)
 async fn insert_or_ignore(
-    backend: &SqlxBackend,
+    kind: DbKind,
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     table: &'static str,
     columns: &[&'static str],
@@ -922,7 +929,7 @@ async fn insert_or_ignore(
     // SAFETY: `table` and `columns` are fixed identifiers supplied only by this
     // module's call sites, and the generated placeholders contain only integers.
     // All row values remain bind parameters.
-    let sql = if backend.is_sqlite() {
+    let sql = if kind == DbKind::Sqlite {
         format!("INSERT OR IGNORE INTO {table} ({cols}) VALUES ({placeholders})")
     } else {
         format!("INSERT INTO {table} ({cols}) VALUES ({placeholders}) ON CONFLICT DO NOTHING")
@@ -943,7 +950,7 @@ async fn insert_or_ignore(
 
 /// Helper to insert subtree data with proper handling of nullable data column.
 async fn insert_subtree(
-    backend: &SqlxBackend,
+    kind: DbKind,
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     tree_id: &ID,
     entry_id: &ID,
@@ -951,7 +958,7 @@ async fn insert_subtree(
     height: i64,
     data: Option<&[u8]>,
 ) -> Result<()> {
-    let sql = if backend.is_sqlite() {
+    let sql = if kind == DbKind::Sqlite {
         "INSERT OR IGNORE INTO subtrees (tree_id, entry_id, store_name, height, data)
          VALUES ($1, $2, $3, $4, $5)"
     } else {
@@ -981,7 +988,7 @@ async fn insert_subtree(
 /// Tips are entries with no children. This function handles out-of-order arrival
 /// by checking if the new entry already has children before adding it as a tip.
 async fn update_tips_for_entry(
-    backend: &SqlxBackend,
+    kind: DbKind,
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     tree_id: &ID,
     entry: &Entry,
@@ -1004,7 +1011,7 @@ async fn update_tips_for_entry(
     // Note: empty string '' used for tree-level (PostgreSQL doesn't allow NULL in PK)
     if has_tree_children.is_none() {
         insert_or_ignore(
-            backend,
+            kind,
             tx,
             "tips",
             &["entry_id", "tree_id", "store_name"],
@@ -1045,7 +1052,7 @@ async fn update_tips_for_entry(
         // Only add as store-level tip if no children exist in this store
         if has_store_children.is_none() {
             insert_or_ignore(
-                backend,
+                kind,
                 tx,
                 "tips",
                 &["entry_id", "tree_id", "store_name"],
