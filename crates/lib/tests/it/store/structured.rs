@@ -2677,7 +2677,74 @@ async fn test_structured_kdf_upgrade_joins_competing_committed_upgrades() {
         let tx = tx_at(&db, &[&joined]).await;
         let wrapped = unlocked::<Pa>(&tx).await;
         assert_kdf_join(&wrapped, &config, None, &origin, Some(&joined), 42).await;
+        // Competing envelopes of one protected declaration are not a Type
+        // conflict: an ordinary settings edit at the join persists.
+        let strategy = Some(HeightStrategy::Incremental);
+        wrapped.set_height_strategy(strategy).await.unwrap();
+        assert_eq!(wrapped.get_height_strategy().await.unwrap(), strategy);
+        let settings = tx.commit().await.unwrap();
+        let tx = tx_at(&db, &[&settings]).await;
+        let wrapped = unlocked::<Pa>(&tx).await;
+        assert_kdf_join(&wrapped, &config, strategy, &origin, Some(&joined), 42).await;
         selected = Some(config);
+    }
+}
+
+#[tokio::test]
+async fn test_structured_settings_refuse_competing_upgrades_that_redeclare() {
+    use eidetica::store::SubtreeSettings;
+
+    let wanted = SubtreeSettings {
+        height_strategy: Some(HeightStrategy::Incremental),
+    };
+    let (fixture, db) = setup_tree().await;
+    let origin =
+        legacy_wrapped_contribution(&fixture, &db, db.root_id(), "secret", Pa::TYPE_ID, 41).await;
+    let legacy = public_config(&db, &origin).await;
+    let (left, _) = commit_kdf_sibling(&db, &origin).await;
+
+    // A sibling that also redeclares the protected Type: same v1 wrapper,
+    // different protected ciphertext.
+    let tx = tx_at(&db, &[&origin]).await;
+    let mut wrapped = unlocked::<Pa>(&tx).await;
+    assert!(wrapped.upgrade_kdf().await.unwrap());
+    wrapped
+        .declare_inner::<StructuredStore<Pb>>(Doc::new())
+        .await
+        .unwrap();
+    let redeclared = tx.commit().await.unwrap();
+
+    // A sibling carrying the v0 envelope under the v1 Type.
+    let tx = tx_at(&db, &[&origin]).await;
+    tx.get_index()
+        .await
+        .unwrap()
+        .set_entry("secret", "encrypted:password:v1", legacy.into())
+        .await
+        .unwrap();
+    let v0_envelope = tx.commit().await.unwrap();
+
+    for (sibling, name) in [(&redeclared, "redeclared"), (&v0_envelope, "v0")] {
+        for tips in [[&left, sibling], [sibling, &left]] {
+            let tx = tx_at(&db, &tips).await;
+            let index = tx.get_index().await.unwrap();
+            assert_unresolved(
+                index
+                    .set_subtree_settings("secret", wanted.clone())
+                    .await
+                    .unwrap_err(),
+                "concurrent declarations disagree",
+            );
+            let untouched = tx.commit().await.unwrap();
+            assert!(
+                db.get_entry(&untouched)
+                    .await
+                    .unwrap()
+                    .data("_index")
+                    .is_err(),
+                "{name} sibling must not accept a settings edit"
+            );
+        }
     }
 }
 
@@ -2740,6 +2807,114 @@ async fn assert_kdf_join(
         assert!(found.type_id == Pa::TYPE_ID, "inner Type changed");
         assert_eq!(found.declared_by, vec![origin.clone()]);
     }
+}
+
+/// Reopened as the new Type, the Store keeps the upgraded envelope and still
+/// attributes the data to its original protected declaration. Opening
+/// authenticates the re-encrypted metadata with the unchanged data key.
+async fn assert_declared_after_upgrade(
+    db: &Database,
+    declared: &ID,
+    origin: &ID,
+    upgraded: &PasswordStoreConfig,
+) {
+    let tx = tx_at(db, &[declared]).await;
+    let reopened = unlocked::<Pb>(&tx).await;
+    assert!(!reopened.needs_rehash().unwrap());
+    let config = PasswordStoreConfig::try_from(&reopened.get_config().await.unwrap()).unwrap();
+    assert_eq!(config.encryption, upgraded.encryption);
+    assert_eq!(config.wrapped_key, upgraded.wrapped_key);
+    assert_ne!(config.wrapped_config, upgraded.wrapped_config);
+    let found = reopened
+        .inspect_contribution(origin)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (found.type_id.as_str(), found.declared_by.as_slice()),
+        (Pa::TYPE_ID, std::slice::from_ref(origin))
+    );
+    // The declaration is metadata only: the Entry is not a contribution.
+    assert!(
+        reopened
+            .inspect_contribution(declared)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_structured_stale_declaration_cannot_revert_a_staged_kdf_upgrade() {
+    let (fixture, db) = setup_tree().await;
+    let origin =
+        legacy_wrapped_contribution(&fixture, &db, db.root_id(), "secret", Pa::TYPE_ID, 41).await;
+    let legacy = public_config(&db, &origin).await;
+    let tx = tx_at(&db, &[&origin]).await;
+    let mut wrapped = unlocked::<Pa>(&tx).await;
+    let stale = unlocked::<Pa>(&tx).await;
+    assert!(wrapped.upgrade_kdf().await.unwrap());
+    let staged = wrapped.get_config().await.unwrap();
+    let upgraded = PasswordStoreConfig::try_from(&staged).unwrap();
+    assert!(upgraded.wrapped_config == legacy.wrapped_config);
+    assert!(stale.needs_rehash().unwrap());
+
+    // The stale handle authenticated the v0 envelope. A declaration from it
+    // would write that envelope back over the staged upgrade.
+    let error = stale
+        .declare_inner::<StructuredStore<Pb>>(Doc::new())
+        .await
+        .err()
+        .expect("a stale declaration must be refused");
+    assert!(error.to_string().contains("reopen"), "{error}");
+    assert!(!format!("{error} {error:?}").contains("private:"));
+    assert_eq!(wrapped.get_config().await.unwrap(), staged);
+
+    // Metadata only: the Entry declares no inner Type and carries no data.
+    let metadata = tx.commit().await.unwrap();
+    let entry = db.get_entry(&metadata).await.unwrap();
+    assert!(entry.data("secret").is_err());
+    let delta = Doc::decode(entry.data("_index").unwrap()).unwrap();
+    let row = delta.get_literal("secret").unwrap().as_doc().unwrap();
+    assert_eq!(
+        row.get_literal("type").unwrap().as_text(),
+        Some("encrypted:password:v1")
+    );
+    let config = row.get_literal("config").unwrap().as_doc().unwrap();
+    assert!(config.get_literal("wrapped_config").is_none(), "{config}");
+    let tx = tx_at(&db, &[&metadata]).await;
+    let wrapped = unlocked::<Pa>(&tx).await;
+    assert_kdf_join(&wrapped, &upgraded, None, &origin, None, 41).await;
+
+    // A fresh handle at the upgraded envelope can still declare a new Type.
+    let declared = wrapped
+        .declare_inner::<StructuredStore<Pb>>(Doc::new())
+        .await
+        .unwrap();
+    assert!(declared.is_open());
+    assert!(!declared.needs_rehash().unwrap());
+    let b = tx.commit().await.unwrap();
+    assert_declared_after_upgrade(&db, &b, &origin, &upgraded).await;
+}
+
+#[tokio::test]
+async fn test_structured_declaration_after_upgrade_on_one_handle_keeps_the_envelope() {
+    let (fixture, db) = setup_tree().await;
+    let origin =
+        legacy_wrapped_contribution(&fixture, &db, db.root_id(), "secret", Pa::TYPE_ID, 41).await;
+    let tx = tx_at(&db, &[&origin]).await;
+    let mut wrapped = unlocked::<Pa>(&tx).await;
+    assert!(wrapped.upgrade_kdf().await.unwrap());
+    let upgraded = PasswordStoreConfig::try_from(&wrapped.get_config().await.unwrap()).unwrap();
+    // The upgrading handle is current, so its own declaration is not stale.
+    let declared = wrapped
+        .declare_inner::<StructuredStore<Pb>>(Doc::new())
+        .await
+        .unwrap();
+    assert!(declared.is_open());
+    assert!(!declared.needs_rehash().unwrap());
+    let b = tx.commit().await.unwrap();
+    assert_declared_after_upgrade(&db, &b, &origin, &upgraded).await;
 }
 
 #[tokio::test]

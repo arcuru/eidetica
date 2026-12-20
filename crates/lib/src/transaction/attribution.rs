@@ -16,7 +16,7 @@ use crate::{
     store::{
         PASSWORD_TYPE, Registry, Store, StoreError, StructuredStore,
         attribution::{self, ConfigState, RowDelta, TypeEvent},
-        is_password_type,
+        equivalent_kdf_envelopes, is_password_type,
         schema::{ContributionType, StructuredState, StructuredType},
         state,
     },
@@ -397,6 +397,20 @@ impl<'a> Registrations<'a> {
             configs: self.config_states(&frontier.configs),
         })
     }
+}
+
+/// Whether every distinct password config at a cut is a competing envelope of
+/// one protected declaration (see [`equivalent_kdf_envelopes`]). An absent or
+/// malformed config is a disagreement, not an envelope.
+fn equivalent_configs(configs: &[ConfigState]) -> bool {
+    configs
+        .iter()
+        .map(|state| match state {
+            ConfigState::Present(doc) => Some(doc),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .is_some_and(|docs| equivalent_kdf_envelopes(&docs))
 }
 
 fn resolve_type<'a>(store: &str, events: impl Iterator<Item = &'a TypeEvent>) -> Result<String> {
@@ -963,12 +977,15 @@ impl Transaction {
     }
 
     /// A settings patch need not resolve ordinary config divergence. Password
-    /// configs, however, can hide different inner Type declarations.
+    /// configs, however, can hide different inner Type declarations. Only
+    /// competing v1 envelopes of the same protected config are unambiguous.
     pub(crate) async fn check_settings_type(&self, store: &str, literal: bool) -> Result<()> {
         let cut = self.current_writer_cut(store, literal).await?;
         if cut.types.len() > 1
-            || (matches!(cut.types.as_slice(), [TypeEvent::Declared(id)] if is_password_type(id))
-                && cut.configs.len() > 1)
+            || (cut.configs.len() > 1
+                && matches!(cut.types.as_slice(), [TypeEvent::Declared(id)]
+                    if is_password_type(id)
+                        && (id != PASSWORD_TYPE || !equivalent_configs(&cut.configs))))
         {
             return Err(unresolved(store, "concurrent declarations disagree"));
         }

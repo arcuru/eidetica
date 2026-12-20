@@ -118,7 +118,8 @@ authenticated by `open`; it refuses locked or uninitialized Stores and returns `
 already current. `needs_rehash()` describes the handle's authenticated snapshot, not changes
 staged by another handle. If the configuration changed, `upgrade_kdf()` refuses to overwrite it;
 load a fresh handle and call `open()` before retrying. If an upgrade for the same Store name is
-already running in that transaction (including its clones), retry after it finishes. Upgrades keep
+already running in that transaction (including its clones), retry after it finishes. Declaring a new
+wrapped Type through `declare_inner()` follows the same rules. Upgrades keep
 costs above current defaults rather than lowering them. Initialization defaults remain 19 MiB, two
 iterations and one lane. Opens reject costs above 256 MiB, ten iterations or sixteen lanes before
 running Argon2, including configurations received through the service.

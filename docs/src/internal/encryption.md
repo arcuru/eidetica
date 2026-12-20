@@ -71,7 +71,9 @@ across clones of the same transaction from the configuration check through stagi
 call for that name fails and can be retried after the first call finishes. Before rewrapping, the
 method compares the snapshot with the effective transaction configuration and refuses a stale
 handle; load and open a fresh handle to retry. The reservation does not coordinate with other
-transactions or other registry writes.
+transactions or other registry writes. `declare_inner()` takes the same reservation and passes the
+same stale-handle check before staging, so a declaration from a handle that authenticated an older
+envelope cannot write it back over a staged upgrade.
 
 `upgrade_kdf().await` explicitly stages a v1 envelope with a fresh raw salt, costs at least as high
 as both the old values and current defaults, and the **same data key** wrapped under the new
@@ -86,7 +88,11 @@ bound caller concurrency across Stores and transactions; the work ceilings are p
 When committed sibling upgrades of a structured Store start from the same authenticated origin
 and use the same defaults, they choose the same costs but generate independent salts and wraps.
 The join deterministically selects one complete envelope. It does not compute a componentwise
-maximum across different KDF policies.
+maximum across different KDF policies. A settings edit at the join is allowed when all configs
+are structurally valid v1 envelopes that differ only in `encryption` and `wrapped_key` and carry
+the same complete `wrapped_config`. This check does not open or authenticate the Store. Other
+divergence between password configurations, including a redeclared inner Type, still refuses
+settings edits.
 
 KDF upgrades do not rotate passwords or retroactively strengthen history. Old immutable
 `_index` Entries and backups still expose the old password wrapping or v0 derivation

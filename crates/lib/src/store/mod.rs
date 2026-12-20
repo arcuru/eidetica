@@ -159,7 +159,7 @@ pub use password_store::{
     EncryptionInfo, MAX_ARGON2_M_COST, MAX_ARGON2_P_COST, MAX_ARGON2_T_COST, PasswordStore,
     PasswordStoreConfig,
 };
-pub(crate) use password_store::{PASSWORD_TYPE, is_password_type};
+pub(crate) use password_store::{PASSWORD_TYPE, equivalent_kdf_envelopes, is_password_type};
 
 #[cfg(feature = "y-crdt")]
 mod ydoc;
