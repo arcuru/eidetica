@@ -4,7 +4,7 @@
 //! computation, path finding, and deterministic ordering in diamond and merge patterns.
 
 use eidetica::{
-    Database, Error, Instance, NewAccount, Snapshot,
+    Database, Error, Instance, NewAccount, Snapshot, Store,
     backend::{
         BackendError, CacheScope, ProjectionDescriptor, StoreStateLifecycle, StoreStateRequest,
         database::InMemory,
@@ -104,7 +104,10 @@ async fn test_deep_store_gap_below_merge_base_is_not_cached() -> eidetica::Resul
 
     let db = Database::open(&replica, root).await?;
     let tx = db.new_transaction_at(&cut).await?;
-    let store = tx.get_store::<DocStore>("data").await?;
+    // Use the read-only viewer's loader at our explicit cut. The missing Entry
+    // also carries the declaration, so get_store would attempt registration,
+    // which requires verified main history before we can exercise the fold.
+    let store = DocStore::load(&tx, "data".into()).await?;
     let request = opaque_cache_request(root, "data", &store_cut);
     let err = store
         .get_all()
