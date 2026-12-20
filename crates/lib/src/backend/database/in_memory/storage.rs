@@ -1,6 +1,6 @@
 //! Core storage operations for InMemory database
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{InMemoryInner, NonFailedState, VerifiedState};
 use crate::{
@@ -21,6 +21,21 @@ pub(crate) fn get(inner: &InMemoryInner, id: &ID) -> Result<Entry> {
         .get(id)
         .cloned()
         .ok_or_else(|| BackendError::EntryNotFound { id: id.clone() }.into())
+}
+
+pub(super) fn entry_storage_bytes(inner: &InMemoryInner) -> Result<BTreeMap<ID, u64>> {
+    let mut sizes = BTreeMap::<ID, u64>::new();
+    for (id, entry) in &inner.entries {
+        let size = u64::try_from(entry.to_dagcbor()?.len())
+            .map_err(|_| BackendError::EntryStorageSizeOverflow)?;
+        let total = sizes
+            .entry(entry.root().unwrap_or_else(|| id.clone()))
+            .or_default();
+        *total = total
+            .checked_add(size)
+            .ok_or(BackendError::EntryStorageSizeOverflow)?;
+    }
+    Ok(sizes)
 }
 
 /// Stores an entry in the database with the specified verification status.

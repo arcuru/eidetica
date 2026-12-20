@@ -8,7 +8,7 @@
 //! budget/eviction implementation, dialect, schema and ownership; the split
 //! only routes requests and opaque handles.
 
-use std::any::Any;
+use std::{any::Any, collections::BTreeMap};
 
 use async_trait::async_trait;
 
@@ -466,6 +466,10 @@ impl BackendImpl for SplitBackend {
 
     async fn all_roots(&self) -> Result<Vec<ID>> {
         self.primary.all_roots().await
+    }
+
+    async fn entry_storage_bytes(&self) -> Result<BTreeMap<ID, u64>> {
+        self.primary.entry_storage_bytes().await
     }
 
     async fn find_merge_base(

@@ -2,6 +2,8 @@
 //!
 //! This module implements the core CRUD operations for entries using sqlx.
 
+use std::collections::BTreeMap;
+
 use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
@@ -1102,6 +1104,30 @@ pub async fn all_roots(backend: &SqlxBackend) -> Result<Vec<ID>> {
         .sql_context("Failed to get all roots")?;
 
     rows.into_iter().map(|(id,)| ID::parse(&id)).collect()
+}
+
+pub(super) async fn entry_storage_bytes(backend: &SqlxBackend) -> Result<BTreeMap<ID, u64>> {
+    // PostgreSQL sums BIGINTs as NUMERIC; read the aggregate as text so its
+    // full unsigned range can be checked even through sqlx::Any. SQLite's
+    // integer SUM reports overflow, and its file limit is below i64::MAX.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT tree_id, CAST(SUM(CAST(length(entry_cbor) AS BIGINT)) AS TEXT)
+         FROM entries GROUP BY tree_id",
+    )
+    .fetch_all(backend.pool())
+    .await
+    .sql_context("Failed to measure stored Entry payloads")?;
+
+    rows.into_iter()
+        .map(|(id, bytes)| {
+            Ok((
+                ID::parse(&id)?,
+                bytes
+                    .parse()
+                    .map_err(|_| BackendError::EntryStorageSizeOverflow)?,
+            ))
+        })
+        .collect()
 }
 
 /// Get all entries in a tree, sorted by height.

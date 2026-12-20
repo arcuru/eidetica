@@ -806,6 +806,15 @@ pub trait BackendImpl: Send + Sync + Any {
     /// A `Result` containing a vector of top-level root entry IDs or an error.
     async fn all_roots(&self) -> Result<Vec<ID>>;
 
+    /// Sum retained Entry DAG-CBOR payload bytes by tree ID.
+    ///
+    /// Includes roots, partial histories and all verification statuses, counting
+    /// each stored Entry once. Excludes indexes, caches and storage overhead.
+    /// Engines without inventory support must report an error, not zero bytes.
+    async fn entry_storage_bytes(&self) -> Result<BTreeMap<ID, u64>> {
+        Err(BackendError::EntryStorageInventoryUnsupported.into())
+    }
+
     /// Finds the merge base (common dominator) of the given entry IDs within a store.
     ///
     /// The merge base is the lowest ancestor that ALL paths from ALL entries must pass through.

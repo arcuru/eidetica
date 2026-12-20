@@ -1099,6 +1099,16 @@ async fn test_set_instance_metadata_allowed_for_admin() {
         .expect("admin must be able to write back the existing metadata");
 }
 
+#[tokio::test]
+async fn test_storage_report_rejects_connected_admin() -> eidetica::Result<()> {
+    let (socket_path, _tx, _server, _dir) = start_test_server().await;
+    let instance = Instance::connect(format!("unix://{}", socket_path.display())).await?;
+    let admin = instance.login_account("admin", "").await?;
+    assert!(matches!(admin.admin().await?.storage_report().await,
+        Err(eidetica::Error::Instance(err)) if matches!(*err, eidetica::instance::InstanceError::OperationNotSupported { .. })));
+    Ok(())
+}
+
 /// `SetInstanceMetadata` denied for non-admin.
 #[tokio::test]
 async fn test_set_instance_metadata_denied_for_non_admin() {
