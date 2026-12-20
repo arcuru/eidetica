@@ -319,12 +319,20 @@ impl ReadService {
                 return;
             }
             let deadline = Instant::now() + WORK_TIMEOUT;
-            yield match timeout_at(deadline, evaluate_point(&instance, op, &plan, &id)).await {
-                Ok(Ok(outcome)) => entry_terminal(outcome),
-                Ok(Err(error)) => entry_error(error)?,
-                Err(_) => entry_failure(ReadError::Limit)?,
-            };
+            yield point_result(_permit, deadline, evaluate_point(&instance, op, &plan, &id)).await?;
         })
+    }
+}
+
+pub(super) async fn point_result(
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    deadline: Instant,
+    work: impl Future<Output = crate::Result<entry_result::Outcome>>,
+) -> Result<EntryFrame, Status> {
+    match tokio::time::timeout_at(deadline, work).await {
+        Ok(Ok(outcome)) => Ok(entry_terminal(outcome)),
+        Ok(Err(error)) => entry_error(error),
+        Err(_) => entry_failure(ReadError::Limit),
     }
 }
 
