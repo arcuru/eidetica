@@ -265,10 +265,10 @@ pub async fn store_snapshot_at(
             named.push(ID::parse(&entry_id)?);
         }
     }
-    #[cfg(test)]
-    pause_after_tips_query(tree).await;
     let requested: HashSet<_> = main_entries.iter().cloned().collect();
     if verified == requested {
+        #[cfg(test)]
+        pause_after_tips_query(tree).await;
         return Ok(if store.is_empty() {
             main_entries.to_vec()
         } else {
@@ -300,6 +300,8 @@ pub async fn store_snapshot_at(
             current_store_tips.push(id);
         }
     }
+    #[cfg(test)]
+    pause_after_tips_query(tree).await;
     if current_tree_tips == requested {
         // This is a raw frontier index, not a proof of complete/Verified
         // ancestry. Auth validation independently walks main/delegated history
@@ -1119,6 +1121,11 @@ mod atomic_tips_tests {
 
     #[tokio::test]
     async fn current_tips_query_returns_its_own_snapshot_after_concurrent_write() {
+        check_current_cut(false).await;
+        check_current_cut(true).await;
+    }
+
+    async fn check_current_cut(verified: bool) {
         let backend = concurrent_snapshot_test_backend().await;
         let store = "post_query_race";
         let root = Entry::root_builder()
@@ -1127,10 +1134,12 @@ mod atomic_tips_tests {
             .unwrap();
         let root_id = root.id();
         backend.put(root).await.unwrap();
-        backend
-            .update_verification_status(&root_id, VerificationStatus::Verified)
-            .await
-            .unwrap();
+        if verified {
+            backend
+                .update_verification_status(&root_id, VerificationStatus::Verified)
+                .await
+                .unwrap();
+        }
 
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
@@ -1159,10 +1168,12 @@ mod atomic_tips_tests {
             .unwrap();
         let child_id = child.id();
         backend.put(child).await.unwrap();
-        backend
-            .update_verification_status(&child_id, VerificationStatus::Verified)
-            .await
-            .unwrap();
+        if verified {
+            backend
+                .update_verification_status(&child_id, VerificationStatus::Verified)
+                .await
+                .unwrap();
+        }
         resume_tx.send(()).unwrap();
 
         assert_eq!(read_task.await.unwrap().unwrap(), vec![root_id.clone()]);
