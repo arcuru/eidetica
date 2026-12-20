@@ -11,21 +11,25 @@ use std::{
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
-    ID, Snapshot,
-    crdt::{CRDT, Codec, Doc},
+    ID, Snapshot, Store,
+    crdt::{Codec, Doc},
     state::{ReadContext, ReadLimits, ReadScope, StateReader, StoreDifference},
+    store::PASSWORD_TYPE,
     transaction::{Encryptor, merge_store_entry},
 };
 
 use super::{ReadError, server::engine_error};
 
-pub(super) struct StoreFold<'a, T> {
+/// `S` is the ordinary Store (the inner Store for password encryption).
+/// Like native ordinary open, this relies on the registered Store implementation
+/// to define one reducer for its data. A codec alone cannot make that promise.
+pub(super) struct StoreFold<'a, S: Store> {
     reader: StateReader<'a>,
     database: ID,
     store: String,
     registration: Doc,
     decryptor: Option<Box<dyn Encryptor>>,
-    committed: Replay<T>,
+    committed: Replay<S::Data>,
 }
 
 #[derive(Default)]
@@ -37,7 +41,7 @@ struct Replay<T> {
     tips: HashSet<ID>,
 }
 
-impl<'a, T: CRDT + Codec + Default> StoreFold<'a, T> {
+impl<'a, S: Store> StoreFold<'a, S> {
     pub(super) fn new(
         reader: StateReader<'a>,
         database: ID,
@@ -55,12 +59,45 @@ impl<'a, T: CRDT + Codec + Default> StoreFold<'a, T> {
         }
     }
 
+    fn check_model(&self) -> Result<(), ReadError> {
+        // Structured reads need per-contribution Type and grammar attribution.
+        // Neither a matching final row nor a successful decode establishes it.
+        let unsupported = || ReadError::InvalidData("unsupported Store model");
+        if S::uses_structured_history() || S::type_id() == PASSWORD_TYPE {
+            return Err(unsupported());
+        }
+        let outer = self
+            .registration
+            .get("type")
+            .and_then(|v| v.as_text())
+            .ok_or_else(unsupported)?;
+        let matches = match (&self.decryptor, outer) {
+            (Some(decryptor), PASSWORD_TYPE) => {
+                let config = self
+                    .registration
+                    .get("config")
+                    .and_then(|v| v.as_doc())
+                    .ok_or_else(unsupported)?;
+                let (inner, _) = decryptor
+                    .inner_registration(outer, config)
+                    .map_err(|_| unsupported())?;
+                inner == S::type_id()
+            }
+            (None, id) => id == S::type_id(),
+            _ => false,
+        };
+        if !matches {
+            return Err(unsupported());
+        }
+        Ok(())
+    }
+
     pub(super) async fn read(
         &mut self,
         at: &ReadContext,
         engine_limits: ReadLimits,
         local_limits: ReadLimits,
-    ) -> Result<T, ReadError> {
+    ) -> Result<S::Data, ReadError> {
         if at.database() != &self.database || at.scope() != ReadScope::Verified {
             return Err(ReadError::InvalidBoundary);
         }
@@ -91,7 +128,7 @@ impl<'a, T: CRDT + Codec + Default> StoreFold<'a, T> {
         difference: StoreDifference,
         mut budget: ReadLimits,
         terminal: impl Future<Output = Result<(), ReadError>>,
-    ) -> Result<T, ReadError> {
+    ) -> Result<S::Data, ReadError> {
         checkpoint(budget.deadline)?;
         if &difference.context != at
             || difference.store != self.store
@@ -99,6 +136,7 @@ impl<'a, T: CRDT + Codec + Default> StoreFold<'a, T> {
         {
             return Err(ReadError::InvalidData("Store difference binding mismatch"));
         }
+        self.check_model()?;
         let max_live_tips = budget.max_tips;
         charge(&mut budget.max_tips, at.snapshot().len())?;
         charge(&mut budget.max_tips, offered.len())?;
@@ -166,8 +204,8 @@ impl<'a, T: CRDT + Codec + Default> StoreFold<'a, T> {
             staged.state =
                 merge_store_entry(&staged.state, &entry, &self.store, |data| {
                     match &self.decryptor {
-                        Some(decryptor) => T::decode(&decryptor.decrypt(data)?),
-                        None => T::decode(data),
+                        Some(decryptor) => S::Data::decode(&decryptor.decrypt(data)?),
+                        None => S::Data::decode(data),
                     }
                 })
                 .map_err(|_| ReadError::InvalidData("Store reduction failed"))?;

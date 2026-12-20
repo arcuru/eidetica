@@ -15,7 +15,8 @@ use crate::{
     auth::generate_keypair,
     backend::database::InMemory,
     constants::INDEX,
-    store::{DocStore, PasswordStore},
+    crdt::CRDT,
+    store::{DocStore, PasswordStore, Table},
 };
 
 fn limits() -> ReadLimits {
@@ -66,7 +67,7 @@ async fn registration(tx: &Transaction, store: &str) -> Doc {
 async fn mixed_structured_history_never_publishes_even_with_a_shared_codec() {
     use crate::{
         crdt::Lww,
-        store::{StructuredStore, StoreError, schema::{StructuredState, StructuredType}},
+        store::{StoreError, StructuredStore, schema::StructuredType},
     };
 
     struct A;
@@ -91,7 +92,9 @@ async fn mixed_structured_history_never_publishes_even_with_a_shared_codec() {
     tx.get_store::<StructuredStore<A>>("x").await.unwrap();
     let seed = Snapshot::from([tx.commit().await.unwrap()]);
     let tx = db.new_transaction_at(&seed).await.unwrap();
-    let b = StructuredStore::<B>::declare(&tx, "x", Doc::new()).await.unwrap();
+    let b = StructuredStore::<B>::declare(&tx, "x", Doc::new())
+        .await
+        .unwrap();
     b.apply(Lww::Set(2)).await.unwrap();
     let changed = tx.commit().await.unwrap();
     // An offline writer still sees A. At the join the displayed row is B.
@@ -99,18 +102,28 @@ async fn mixed_structured_history_never_publishes_even_with_a_shared_codec() {
     let a = StructuredStore::<A>::load(&tx, "x".into()).await.unwrap();
     a.apply(Lww::Set(1)).await.unwrap();
     let offline = tx.commit().await.unwrap();
-    let joined = ReadContext::at(db.root_id().clone(), Snapshot::from([changed, offline]), ReadScope::Verified);
+    let joined = ReadContext::at(
+        db.root_id().clone(),
+        Snapshot::from([changed, offline]),
+        ReadScope::Verified,
+    );
     let tx = db.new_transaction_at(joined.snapshot()).await.unwrap();
     let b = StructuredStore::<B>::load(&tx, "x".into()).await.unwrap();
     assert!(matches!(b.read().await, Err(crate::Error::Store(e))
         if matches!(&*e, StoreError::UnresolvedType { reason, .. } if reason.contains("unsupported Type"))));
     let row = registration(&tx, "x").await;
     assert_eq!(row.get("type").unwrap().as_text(), Some(B::TYPE_ID));
-    let mut fold = StoreFold::<StructuredState<B>>::new(
-        StateReader::new(&instance, &key), db.root_id().clone(), "x".into(), row, None,
+    let mut fold = StoreFold::<StructuredStore<B>>::new(
+        StateReader::new(&instance, &key),
+        db.root_id().clone(),
+        "x".into(),
+        row,
+        None,
     );
-    assert!(matches!(fold.read(&joined, limits(), limits()).await,
-        Err(ReadError::InvalidData("unsupported Store model"))));
+    assert!(matches!(
+        fold.read(&joined, limits(), limits()).await,
+        Err(ReadError::InvalidData("unsupported Store model"))
+    ));
     assert!(fold.committed.tips.is_empty());
     assert!(!fold.committed.state.has_source());
 }
@@ -139,7 +152,20 @@ async fn encrypted_one_then_zero_and_corrupt_ciphertext_is_atomic() {
     let admit = move |_: &ID, _: crate::state::StateOperation<'_>| {
         !admission_refuse.load(Ordering::Relaxed)
     };
-    let mut fold = StoreFold::<Doc>::new(
+    // Table shares DocStore's data codec and outer password Type, not its inner Type.
+    let mut wrong_inner = StoreFold::<Table<String>>::new(
+        StateReader::new(&instance, &key),
+        db.root_id().clone(),
+        "x".into(),
+        registration(&tx, "x").await,
+        Some(secret.fold_test_encryptor()),
+    );
+    assert!(matches!(
+        wrong_inner.read(&first, limits(), limits()).await,
+        Err(ReadError::InvalidData("unsupported Store model"))
+    ));
+    assert!(wrong_inner.committed.tips.is_empty());
+    let mut fold = StoreFold::<DocStore>::new(
         StateReader::new(&instance, &key).with_admission(Some(&admit)),
         db.root_id().clone(),
         "x".into(),
@@ -312,7 +338,7 @@ async fn custom_replay_cold_for_earlier_sibling_eviction_and_incompatible_base()
     let tx = db.new_transaction_at(seed.snapshot()).await.unwrap();
     let expected = registration(&tx, "x").await;
     let new_fold = || {
-        StoreFold::<Log>::new(
+        StoreFold::<LogStore>::new(
             StateReader::new(&instance, &key),
             db.root_id().clone(),
             "x".into(),
@@ -421,7 +447,7 @@ async fn staged_reduction_is_not_published_on_cancellation_or_terminal_loss() {
     let first = append(&db, None, "first").await;
     let second = append(&db, Some(&first), "second").await;
     let tx = db.new_transaction_at(second.snapshot()).await.unwrap();
-    let mut fold = StoreFold::<Log>::new(
+    let mut fold = StoreFold::<LogStore>::new(
         StateReader::new(&instance, &key),
         db.root_id().clone(),
         "x".into(),
@@ -474,7 +500,7 @@ async fn malformed_difference_never_replaces_committed_prefix() {
     let second = append(&db, Some(&first), "second").await;
     let third = append(&db, Some(&second), "third").await;
     let tx = db.new_transaction_at(third.snapshot()).await.unwrap();
-    let mut fold = StoreFold::<Log>::new(
+    let mut fold = StoreFold::<LogStore>::new(
         StateReader::new(&instance, &key),
         db.root_id().clone(),
         "x".into(),
