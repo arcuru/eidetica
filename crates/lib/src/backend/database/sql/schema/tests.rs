@@ -3393,6 +3393,106 @@ async fn check_cross_database_file_owner(operation: &str) {
 }
 
 #[tokio::test]
+async fn sql_blob_inline_uuid_is_not_file_owner_for_repair() {
+    check_inline_uuid_file_owner("repair").await;
+}
+
+#[tokio::test]
+async fn sql_blob_inline_uuid_is_not_file_owner_for_delete() {
+    check_inline_uuid_file_owner("delete").await;
+}
+
+#[tokio::test]
+async fn sql_blob_inline_uuid_is_not_file_owner_for_gc() {
+    check_inline_uuid_file_owner("gc").await;
+}
+
+async fn check_inline_uuid_file_owner(operation: &str) {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let peer_db = TestDatabase::new().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let peer_bytes = vec![90; 40_000];
+    let peer_cid = crate::ID::from_bytes(&peer_bytes);
+    peer.put_blob(&peer_cid, peer_bytes.clone()).await.unwrap();
+    peer.pin_blob("owner", "db", &peer_cid).await.unwrap();
+    peer_db.close_backend(peer).await;
+    let peer_file: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+        .bind(peer_cid.to_string())
+        .fetch_one(&peer_db.pool)
+        .await
+        .unwrap();
+
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let inline = uuid::Uuid::parse_str(&peer_file)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let target = instance.put_blob(inline.clone()).await.unwrap();
+    assert_ne!(target, peer_cid);
+    let inline_file: Option<String> =
+        sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+            .bind(target.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(inline_file, None);
+    sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+        .bind(&peer_file)
+        .bind(target.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let read_target = || {
+        sqlx::query_as::<_, (String, i64, Vec<u8>, Vec<u8>, i64)>(
+            "SELECT file_id, size, data, outboard, last_accessed FROM blobs WHERE cid = $1",
+        )
+        .bind(target.to_string())
+        .fetch_optional(&db.pool)
+    };
+    let before = read_target().await.unwrap().unwrap();
+    assert_eq!(before.2, inline);
+    let result = match operation {
+        "repair" => instance.put_blob(inline).await.map(|_| ()),
+        "delete" => engine.delete_blob(&target).await.map(|_| ()),
+        "gc" => instance
+            .gc_blobs(crate::GcOptions {
+                max_total_bytes: Some(0),
+                min_age_ms: 0,
+            })
+            .await
+            .map(|_| ()),
+        _ => unreachable!(),
+    };
+    let after = read_target().await.unwrap();
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let actual = peer.get_blob(&peer_cid).await;
+    let pinned = peer.pinned_cids().await.unwrap();
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+    peer_db.close_backend(peer).await;
+    peer_db.cleanup().await;
+
+    assert!(
+        matches!(&result, Err(crate::Error::Backend(e))
+            if matches!(**e, BackendError::StateInconsistency { .. })),
+        "{operation} accepted inline bytes as a file ownership witness: {result:?}"
+    );
+    assert_eq!(after, Some(before));
+    assert_eq!(actual.unwrap(), Some(peer_bytes));
+    assert!(pinned.contains(&peer_cid));
+}
+
+#[tokio::test]
 async fn sql_blob_delayed_publication_gets_fresh_gc_grace() {
     let Some(db) = TestDatabase::new().await else {
         return;
