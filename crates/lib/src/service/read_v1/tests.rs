@@ -348,7 +348,7 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
 
 fn table_query(mut query: Query, mode: TableMode) -> Query {
     query.require = vec!["table-v1".into()];
-    query.operation = Some(query::Operation::Table(TableQuery {
+    query.operation = Some(query::Operation::Table(Box::new(TableQuery {
         selection: Some(TableSelection {
             mode: mode.into(),
             projection: "eidetica/table/rows".into(),
@@ -365,7 +365,7 @@ fn table_query(mut query: Query, mode: TableMode) -> Query {
         max_rows: 2,
         max_body_bytes: 18,
         resume: None,
-    }));
+    })));
     query
 }
 

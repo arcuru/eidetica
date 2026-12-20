@@ -10,7 +10,7 @@ use crate::service::read_v1::{
 /// It is neither authorization nor proof that the caller applied the prefix.
 /// This type has no persistence or wire compatibility contract.
 #[derive(Clone)]
-pub struct TablePosition(wire::TablePosition);
+pub struct TablePosition(Box<wire::TablePosition>);
 
 impl std::fmt::Debug for TablePosition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -88,12 +88,12 @@ impl ReadClient {
         let query = Self::query(
             key,
             target.database(),
-            wire::query::Operation::Table(wire::TableQuery {
+            wire::query::Operation::Table(Box::new(wire::TableQuery {
                 selection: Some(selection.wire_selection()),
                 max_rows: budget.rows as u32,
                 max_body_bytes: budget.bytes as u32,
-                resume: position.map(|position| position.0.clone()),
-            }),
+                resume: position.map(|position| position.0.as_ref().clone()),
+            })),
         )?;
         let plan =
             Plan::parse_with_object_cap(query.clone(), limits.object).map_err(local_limit)?;
@@ -147,9 +147,9 @@ impl ReadClient {
             .collect::<Result<_, ReadError>>()?;
         let disposition = match completion.disposition {
             Disposition::Exhausted => TableDisposition::Exhausted,
-            Disposition::More(key) => {
-                TableDisposition::More(TablePosition(plan.table_position(&table.selection, key)?))
-            }
+            Disposition::More(key) => TableDisposition::More(TablePosition(Box::new(
+                plan.table_position(&table.selection, key)?,
+            ))),
         };
         Ok(TablePage {
             source: started.source,
