@@ -344,6 +344,7 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
     })
     .await
     .expect("shutdown left connection or read permit live");
+}
 
 fn table_query(mut query: Query, mode: TableMode) -> Query {
     query.require = vec!["table-v1".into()];
@@ -385,6 +386,18 @@ fn resume(query: &mut Query, after_key: Option<Vec<u8>>) {
         after_key,
     };
     table(query).resume = Some(position);
+}
+
+#[test]
+fn table_capability_keeps_its_tag_alongside_state() {
+    // Generated bindings must continue to interpret the shared registry's
+    // independent State (14) and Table (22) bool fields.
+    for (bytes, enabled) in [(&[0x70, 1][..], false), (&[0x70, 1, 0xb0, 1, 1], true)] {
+        let caps = Capabilities::decode(bytes).unwrap();
+        assert!(caps.state_v1);
+        assert_eq!(caps.table_v1, enabled);
+        assert_eq!(caps.encode_to_vec(), bytes);
+    }
 }
 
 #[test]
@@ -1063,22 +1076,27 @@ async fn scripted_read_with(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
-    with_script_with_status(script, initial_ok, omit_trailers, |client: ReadClient| async move {
-        let db = ID::parse(FIXTURE_DB).unwrap();
-        if let Some(max_bytes) = state_max_bytes {
-            let at = crate::state::ReadContext::at(
-                db.clone(),
-                Cut::from([db]),
-                crate::state::ReadScope::Verified,
-            );
-            client
-                .read_state(&key, &at, "table", max_bytes)
-                .await
-                .map(|doc| doc.source)
-        } else {
-            client.capture(&key, &db).await
-        }
-    })
+    with_script_with_status(
+        script,
+        initial_ok,
+        omit_trailers,
+        |client: ReadClient| async move {
+            let db = ID::parse(FIXTURE_DB).unwrap();
+            if let Some(max_bytes) = state_max_bytes {
+                let at = crate::state::ReadContext::at(
+                    db.clone(),
+                    Cut::from([db]),
+                    crate::state::ReadScope::Verified,
+                );
+                client
+                    .read_state(&key, &at, "table", max_bytes)
+                    .await
+                    .map(|doc| doc.source)
+            } else {
+                client.capture(&key, &db).await
+            }
+        },
+    )
     .await
 }
 
@@ -1652,6 +1670,7 @@ async fn capture_denies_replayed_proof_before_admission() {
         .await
         .unwrap()
         .into_inner();
+    assert!(caps.state_v1);
     assert!(!caps.table_v1);
     let mut proof = None;
     for (query, expected) in [
@@ -1898,6 +1917,7 @@ async fn table_delivery_completes_signed_bounded_suffixes() -> crate::Result<()>
         .await
         .unwrap()
         .into_inner();
+    assert!(caps.state_v1);
     assert!(caps.table_v1);
     let producer: [u8; 16] = caps.producer.try_into().unwrap();
 

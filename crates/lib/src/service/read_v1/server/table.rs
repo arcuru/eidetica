@@ -22,7 +22,7 @@ impl ReadExecution<'_> {
         let cursor = position.map(|key| Cursor::at(context.clone(), store, key));
         let result = self
             .reader
-            .read_table_page(
+            .read_table_page_with_cut_mask(
                 &context,
                 store,
                 self.limits,
@@ -31,6 +31,7 @@ impl ReadExecution<'_> {
                     bytes: budget.bytes,
                     cursor: cursor.as_ref(),
                 },
+                |hide| self.set_cut_mask(hide),
             )
             .await
             .map_err(table_error)?;
@@ -65,7 +66,7 @@ impl ReadExecution<'_> {
         let cursor = position.map(|key| DeltaCursor::at(before.clone(), after.clone(), store, key));
         let result = self
             .reader
-            .read_table_delta(
+            .read_table_delta_with_cut_mask(
                 &before,
                 &after,
                 store,
@@ -75,6 +76,7 @@ impl ReadExecution<'_> {
                     bytes: budget.bytes,
                     cursor: cursor.as_ref(),
                 },
+                |hide| self.set_cut_mask(hide),
             )
             .await
             .map_err(table_error)?;
@@ -130,7 +132,7 @@ mod tests {
     };
 
     use super::{
-        super::{Operation, Plan},
+        super::{Instant, Operation, Plan, WORK_TIMEOUT},
         *,
     };
 
@@ -163,7 +165,9 @@ mod tests {
             operation: Operation::Capture, // This test calls the native adapters directly.
         };
         let cuts = (plan.context(&before), plan.context(&after));
-        let execute = || ReadExecution::new(&instance, None, &plan).unwrap();
+        let execute = || {
+            ReadExecution::new(&instance, None, &plan, Instant::now() + WORK_TIMEOUT, None).unwrap()
+        };
         let reference = execute();
         let native_page = reference
             .reader
@@ -297,7 +301,14 @@ mod tests {
                 assert!(matches!(op, StateOperation::ReadDoc { store: "rows" }));
                 calls.fetch_add(1, Relaxed) == 0
             };
-            let execute = ReadExecution::new(&instance, Some(&admit), &plan).unwrap();
+            let execute = ReadExecution::new(
+                &instance,
+                Some(&admit),
+                &plan,
+                Instant::now() + WORK_TIMEOUT,
+                None,
+            )
+            .unwrap();
             if is_delta {
                 assert!(matches!(
                     execute

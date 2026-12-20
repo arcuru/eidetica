@@ -55,17 +55,6 @@ impl StateReader<'_> {
         }
     }
 
-    async fn read_bounded(
-        &self,
-        context: &ReadContext,
-        store: &str,
-        limits: ReadLimits,
-        request: ProjectionRequest<'_>,
-    ) -> Result<Projection> {
-        self.read_bounded_inner(context, store, limits, request, |_| {})
-            .await
-    }
-
     async fn read_bounded_inner(
         &self,
         context: &ReadContext,

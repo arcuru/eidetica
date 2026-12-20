@@ -78,6 +78,7 @@ pub(crate) struct DeltaPage {
 }
 
 impl StateReader<'_> {
+    #[cfg(test)]
     pub(crate) async fn read_table_page(
         &self,
         context: &ReadContext,
@@ -85,8 +86,26 @@ impl StateReader<'_> {
         limits: ReadLimits,
         request: PageRequest<'_>,
     ) -> Result<Page> {
+        self.read_table_page_with_cut_mask(context, store, limits, request, |_| {})
+            .await
+    }
+
+    pub(crate) async fn read_table_page_with_cut_mask(
+        &self,
+        context: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+        request: PageRequest<'_>,
+        on_cut_mask: impl FnMut(bool),
+    ) -> Result<Page> {
         match self
-            .read_bounded(context, store, limits, ProjectionRequest::Table(request))
+            .read_bounded_inner(
+                context,
+                store,
+                limits,
+                ProjectionRequest::Table(request),
+                on_cut_mask,
+            )
             .await?
         {
             Projection::Table(page) => Ok(page),
@@ -94,6 +113,7 @@ impl StateReader<'_> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_table_delta(
         &self,
         before: &ReadContext,
@@ -102,12 +122,26 @@ impl StateReader<'_> {
         limits: ReadLimits,
         request: DeltaRequest<'_>,
     ) -> Result<DeltaPage> {
+        self.read_table_delta_with_cut_mask(before, after, store, limits, request, |_| {})
+            .await
+    }
+
+    pub(crate) async fn read_table_delta_with_cut_mask(
+        &self,
+        before: &ReadContext,
+        after: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+        request: DeltaRequest<'_>,
+        on_cut_mask: impl FnMut(bool),
+    ) -> Result<DeltaPage> {
         match self
-            .read_bounded(
+            .read_bounded_inner(
                 before,
                 store,
                 limits,
                 ProjectionRequest::Delta(after, request),
+                on_cut_mask,
             )
             .await?
         {

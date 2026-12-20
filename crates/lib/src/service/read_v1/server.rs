@@ -449,6 +449,7 @@ struct ReadExecution<'a> {
     reader: StateReader<'a>,
     admission: Option<&'a StateAdmission>,
     limits: ReadLimits,
+    watchdog: Option<&'a watch::Sender<Budget>>,
 }
 
 impl<'a> ReadExecution<'a> {
@@ -457,6 +458,7 @@ impl<'a> ReadExecution<'a> {
         admission: Option<&'a StateAdmission>,
         plan: &'a Plan,
         deadline: Instant,
+        watchdog: Option<&'a watch::Sender<Budget>>,
     ) -> Result<Self, ReadError> {
         // Native credential records cannot be reached through this endpoint.
         if &plan.database == instance.users_db_id() {
@@ -477,7 +479,17 @@ impl<'a> ReadExecution<'a> {
             reader,
             admission,
             limits,
+            watchdog,
         })
+    }
+
+    fn set_cut_mask(&self, hide: bool) {
+        // Retain the last phase even if the watchdog drops the engine future.
+        if let Some(watchdog) = self.watchdog {
+            watchdog.send_modify(|budget| {
+                budget.phase = if hide { Phase::MaskedCut } else { Phase::Work };
+            });
+        }
     }
 
     fn recheck_store(&self, store: &str) -> Result<(), ReadError> {
@@ -501,7 +513,7 @@ fn produce<'a>(
 ) -> impl Stream<Item = Result<ReadFrame, ReadError>> + 'a {
     async_stream::try_stream! {
         let deadline = budget.borrow().deadline;
-        let execution = ReadExecution::new(instance, admission, &plan, deadline)?;
+        let execution = ReadExecution::new(instance, admission, &plan, deadline, Some(budget))?;
         let limits = execution.limits;
         let (context, body, store, table) = match &plan.operation {
             Operation::Capture => {
@@ -511,8 +523,7 @@ fn produce<'a>(
             }
             Operation::State { at, store } => {
                 let projection = execution.reader.read_doc_bounded_with_cut_mask(&plan.context(at), store, limits, |hide| {
-                    // Retain the last phase even if the watchdog drops the engine future.
-                    budget.send_modify(|budget| budget.phase = if hide { Phase::MaskedCut } else { Phase::Work });
+                    execution.set_cut_mask(hide);
                 })
                     .await.map_err(engine_error)?;
                 let body = encode_doc(&projection.value);
