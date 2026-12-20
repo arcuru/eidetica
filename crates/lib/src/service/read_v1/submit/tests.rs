@@ -800,6 +800,14 @@ fn grpc_data(message: impl Message) -> Bytes {
     bytes.into()
 }
 
+fn send_split(send: &mut h2::SendStream<Bytes>, message: impl Message) {
+    let frame = grpc_data(message);
+    // Split inside both the five-byte envelope and the payload.
+    for part in [frame.slice(..2), frame.slice(2..6), frame.slice(6..)] {
+        send.send_data(part, false).unwrap();
+    }
+}
+
 struct GrpcBody(h2::RecvStream, prost::bytes::BytesMut);
 
 impl GrpcBody {
@@ -856,10 +864,15 @@ async fn test_v1_submit_requires_status_in_trailers_without_replay() {
         let bytes = entry.canonical_bytes().unwrap();
         let expected = header(&db, &key, &entry, &bytes);
         let dir = tempfile::tempdir().unwrap();
-        for (initial_ok, trailers) in [(true, false), (false, false), (false, true)] {
+        for (initial_ok, trailers, incomplete) in [
+            (true, false, false),
+            (false, false, false),
+            (false, true, true),
+            (false, true, false),
+        ] {
             let socket = dir
                 .path()
-                .join(format!("status-{initial_ok}-{trailers}.sock"));
+                .join(format!("status-{initial_ok}-{trailers}-{incomplete}.sock"));
             let listener = UnixListener::bind(&socket).unwrap();
             let expected = expected.clone();
             let key_for_peer = key.public_key();
@@ -954,14 +967,19 @@ async fn test_v1_submit_requires_status_in_trailers_without_replay() {
                                     Some(Input::Finish(SubmitFinish {}))
                                 );
                                 assert!(body.message::<SubmitInput>().await.is_none());
-                                send.send_data(
-                                    grpc_data(frame(Output::End(SubmitEnd {
-                                        outcome: SubmitOutcome::SubmitVerified.into(),
-                                        receipt: Some(receipt(PRODUCER, expected)),
-                                    }))),
-                                    !trailers,
-                                )
-                                .unwrap();
+                                let end = frame(Output::End(SubmitEnd {
+                                    outcome: SubmitOutcome::SubmitVerified.into(),
+                                    receipt: Some(receipt(PRODUCER, expected)),
+                                }));
+                                if trailers {
+                                    send_split(&mut send, end.clone());
+                                } else {
+                                    send.send_data(grpc_data(end.clone()), true).unwrap();
+                                }
+                                if incomplete {
+                                    let next = grpc_data(end);
+                                    send.send_data(next.slice(..next.len() - 1), false).unwrap();
+                                }
                                 if trailers {
                                     send.send_trailers(ok()).unwrap();
                                 }
@@ -981,7 +999,7 @@ async fn test_v1_submit_requires_status_in_trailers_without_replay() {
             assert_eq!(task.await.unwrap(), 1);
             if initial_ok {
                 assert!(matches!(result, Err(CommitError::Incomplete)), "{result:?}");
-            } else if trailers {
+            } else if trailers && !incomplete {
                 assert_eq!(result.unwrap(), id);
             } else {
                 assert!(
@@ -1030,7 +1048,12 @@ async fn test_v1_submit_stream_reset_preserves_capture_and_needs_clean_half_clos
         };
         let plan = Plan::parse(query.clone()).unwrap();
 
-        for (finish, reset) in [(false, true), (true, true), (true, false)] {
+        for (finish, reset, incomplete) in [
+            (false, true, false),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+        ] {
             conn = conn.ready().await.unwrap();
             let (reply, mut send) = conn.send_request(grpc_request(SUBMIT_PATH), false).unwrap();
             send.send_data(grpc_data(input(Input::Header(header.clone()))), false)
@@ -1052,11 +1075,7 @@ async fn test_v1_submit_stream_reset_preserves_capture_and_needs_clean_half_clos
             } else {
                 &bytes[..1]
             };
-            send.send_data(
-                grpc_data(input(Input::Data(Bytes::copy_from_slice(data)))),
-                false,
-            )
-            .unwrap();
+            send_split(&mut send, input(Input::Data(Bytes::copy_from_slice(data))));
             if finish {
                 send.send_data(grpc_data(input(Input::Finish(SubmitFinish {}))), false)
                     .unwrap();
@@ -1114,6 +1133,14 @@ async fn test_v1_submit_stream_reset_preserves_capture_and_needs_clean_half_clos
                 };
                 assert_eq!(end.outcome, i32::from(Outcome::Complete));
                 capture_body.expect_ok().await;
+            } else if incomplete {
+                let next = grpc_data(input(Input::Finish(SubmitFinish {})));
+                send.send_data(next.slice(..5), true).unwrap();
+                assert!(body.message::<SubmitFrame>().await.is_none());
+                let trailers = body.0.trailers().await.unwrap().unwrap();
+                assert_ne!(trailers["grpc-status"], "0");
+                assert!(db.get_entry(&id).await.unwrap_err().is_not_found());
+                assert_eq!(db.snapshot().await.unwrap(), snap);
             } else {
                 send.send_data(Bytes::new(), true).unwrap();
                 let Some(Output::End(end)) = body.message::<SubmitFrame>().await.unwrap().frame
