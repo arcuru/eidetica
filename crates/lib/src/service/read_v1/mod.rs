@@ -5,11 +5,12 @@
 //! identify the serving incarnation within the locally trusted socket, not an
 //! independently authenticated remote or an independently verified replica.
 
+mod car;
 mod client;
 mod server;
 mod wire;
 
-pub use client::ReadClient;
+pub use client::{HistoryStream, ReadClient};
 pub use server::ReadServer;
 
 use crate::{
@@ -17,6 +18,14 @@ use crate::{
     crdt::{Doc, doc::Value},
     state::ReadContext,
 };
+
+/// A collected result that reached a matching Complete terminal and clean
+/// transport end. Delivery does not independently verify history or authority.
+#[derive(Debug)]
+pub struct Delivered<C, T> {
+    pub context: C,
+    pub value: T,
+}
 
 /// Complete daemon-computed plaintext projection. For a DocStore, use
 /// `value` directly (including literal keys). No History is transferred.
@@ -96,8 +105,10 @@ pub enum ReadError {
     Unsupported,
     #[error("Store not registered at the authorized cut")]
     StoreNotFound,
+    /// The SDK rejected the request locally or could not reserve bounded buffers.
     #[error("local read limit exceeded")]
     LocalLimit,
+    /// The daemon sent a typed limit refusal and closed the stream cleanly.
     #[error("server read resource limit exceeded")]
     Limit,
     #[error("invalid service read data: {0}")]
@@ -114,5 +125,7 @@ impl Source {
     }
 }
 
+#[cfg(test)]
+mod car_fixture;
 #[cfg(test)]
 mod tests;
