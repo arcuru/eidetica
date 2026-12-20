@@ -1,6 +1,10 @@
 //! Backend creation and utility functions.
 
-use std::{convert::Infallible, path::PathBuf, time::Duration};
+use std::{
+    convert::Infallible,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use eidetica::{
     Instance,
@@ -12,12 +16,15 @@ use eidetica::{
 
 use crate::cli::{Backend, BackendConfig, CacheBackend};
 
-fn sqlite_history(engine: &dyn BackendImpl) -> Option<&SqlxBackend> {
-    let primary = engine
+fn primary_engine(engine: &dyn BackendImpl) -> &dyn BackendImpl {
+    engine
         .as_any()
         .downcast_ref::<SplitBackend>()
-        .map_or(engine, SplitBackend::primary);
-    primary
+        .map_or(engine, SplitBackend::primary)
+}
+
+fn sqlite_history(engine: &dyn BackendImpl) -> Option<&SqlxBackend> {
+    primary_engine(engine)
         .as_any()
         .downcast_ref::<SqlxBackend>()
         .filter(|backend| backend.kind() == DbKind::Sqlite)
@@ -215,7 +222,7 @@ pub async fn create_backend(
         }
         Backend::Postgres => Ok(Box::new(connect_postgres(config).await?)),
         Backend::Inmemory => {
-            let json_path = data_dir.join("eidetica.json");
+            let json_path = inmemory_snapshot_path(config);
             tracing::info!(
                 "Using in-memory backend with persistence at {}",
                 json_path.display()
@@ -227,6 +234,37 @@ pub async fn create_backend(
             ))
         }
     }
+}
+
+fn inmemory_snapshot_path(config: &BackendConfig) -> PathBuf {
+    config
+        .data_dir
+        .as_deref()
+        .unwrap_or_else(|| Path::new("."))
+        .join("eidetica.json")
+}
+
+/// Persist the InMemory primary at the same path used on startup.
+pub(crate) fn save_inmemory_snapshot(
+    instance: &Instance,
+    config: &BackendConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !matches!(config.backend, Backend::Inmemory) {
+        return Ok(());
+    }
+    let engine = instance
+        .backend()
+        .local_engine()
+        .ok_or("Missing local InMemory backend")?;
+    let backend = primary_engine(engine.as_ref())
+        .as_any()
+        .downcast_ref::<InMemory>()
+        .ok_or("Expected an InMemory backend")?;
+    let path = inmemory_snapshot_path(config);
+    backend.save_to_file(&path).inspect_err(|error| {
+        tracing::error!(path = %path.display(), ?error, "Failed to save InMemory snapshot");
+    })?;
+    Ok(())
 }
 
 fn blob_dir(config: &BackendConfig) -> PathBuf {

@@ -363,10 +363,8 @@ in {
         DATA="$TMPDIR/data"
         export EIDETICA_CACHE_DIR="$TMPDIR/cache"
 
-        # The daemon refuses to run an uninitialised backend, so initialise a
-        # fresh sqlite instance first, then start the daemon against the same
-        # data dir. (inmemory can't be used here: init and daemon are separate
-        # processes and an in-memory backend wouldn't persist between them.)
+        # The daemon refuses to run an uninitialised backend. Initialise the
+        # SQLite instance first, then start the daemon against the same data dir.
         eidetica daemon --backend sqlite --data-dir "$DATA" init \
           --username admin --passwordless
         DAEMON_LOG="$TMPDIR/daemon.log"

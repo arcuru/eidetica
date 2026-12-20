@@ -59,6 +59,12 @@ Do not run direct commands against a live service's owned files; use socket clie
 
 The daemon prints its socket path on startup and runs until interrupted (SIGINT/SIGTERM).
 
+With `--backend inmemory`, use the same backend and data directory for both
+`daemon init` and `daemon`. Initialization and clean shutdown save `eidetica.json`
+in that directory. The daemon waits for its listeners to stop before saving
+and reports a save failure as an error. Socket acknowledgements do not imply on-disk durability:
+a crash or forced stop can lose changes since the last snapshot.
+
 ### Standalone web dashboard
 
 Run `eidetica-dashboard` as a client of a regular headless daemon. Start the

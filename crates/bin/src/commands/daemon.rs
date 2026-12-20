@@ -41,7 +41,7 @@ use eidetica::sync::transports::http::HttpTransport;
 use eidetica::sync::transports::iroh::IrohTransport;
 
 use super::serve::{http_sync_handler, web_router};
-use crate::backend::{create_backend, open_instance};
+use crate::backend::{create_backend, open_instance, save_inmemory_snapshot};
 use crate::cli::{BackendConfig, DaemonArgs, DaemonInitArgs};
 
 /// Run the Eidetica daemon against an already-initialised backend.
@@ -155,6 +155,8 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+    let mut sigterm = signal(SignalKind::terminate()).expect("failed to set up SIGTERM handler");
+    let mut sigint = signal(SignalKind::interrupt()).expect("failed to set up SIGINT handler");
 
     println!("Eidetica daemon listening on {}", socket_path.display());
     println!(
@@ -188,9 +190,6 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
     });
-
-    let mut sigterm = signal(SignalKind::terminate()).expect("failed to set up SIGTERM handler");
-    let mut sigint = signal(SignalKind::interrupt()).expect("failed to set up SIGINT handler");
 
     let stopped = tokio::select! {
         result = &mut server => Some(("service", result)),
@@ -272,6 +271,8 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     sync_flush?;
     sync_stop?;
 
+    // Save only after the service handlers have stopped and sync has flushed.
+    save_inmemory_snapshot(&instance, &args.backend_config)?;
     println!("Daemon shut down");
     Ok(())
 }
@@ -388,6 +389,7 @@ pub async fn run_init(
         }
     };
 
+    save_inmemory_snapshot(&instance, backend_args)?;
     println!(
         "Eidetica instance initialised on {}",
         crate::backend::backend_label(backend_args)
@@ -441,6 +443,47 @@ mod tests {
                 blob_dir: None,
             },
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_inmemory_blob_init_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = daemon_args(dir.path(), &dir.path().join("service.sock")).backend_config;
+        let init = DaemonInitArgs {
+            username: "admin".into(),
+            passwordless: true,
+            password: None,
+        };
+        run_init(&init, &config).await.unwrap();
+        let backend = create_backend(&config).await.unwrap();
+        let instance = open_instance(&config, backend)
+            .await
+            .expect("init must save its snapshot");
+        instance.login_account("admin", "").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_inmemory_blob_init_reports_save_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = daemon_args(dir.path(), &dir.path().join("service.sock")).backend_config;
+        let init = DaemonInitArgs {
+            username: "admin".into(),
+            passwordless: true,
+            password: None,
+        };
+        std::fs::create_dir(dir.path().join("eidetica.json.tmp")).unwrap();
+        let error = run_init(&init, &config)
+            .await
+            .expect_err("init must surface a failed snapshot save");
+        assert!(
+            matches!(error.downcast_ref::<eidetica::Error>(),
+            Some(eidetica::Error::Backend(error)) if matches!(error.as_ref(),
+                eidetica::backend::BackendError::FileIo { source }
+                    if source.kind() == std::io::ErrorKind::IsADirectory
+            )),
+            "{error:?}"
+        );
+        assert!(!dir.path().join("eidetica.json").exists());
     }
 
     #[test]
