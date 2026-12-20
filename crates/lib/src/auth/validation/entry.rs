@@ -63,10 +63,17 @@ impl AuthValidator {
         auth_settings: &AuthSettings,
         instance: Option<&Instance>,
     ) -> Result<bool> {
+        if let Some(verdict) = Self::precheck(entry, auth_settings)? {
+            return Ok(verdict);
+        }
+        self.validate_signed(entry, auth_settings, instance).await
+    }
+
+    pub(crate) fn precheck(entry: &Entry, auth_settings: &AuthSettings) -> Result<Option<bool>> {
         // Malformed entries fail validation
         if entry.auth().malformed_reason().is_some() {
             debug!("Malformed entry detected");
-            return Ok(false);
+            return Ok(Some(false));
         }
 
         // Delegation-only databases are authenticated too, at genesis and later.
@@ -79,19 +86,27 @@ impl AuthValidator {
             if has_auth {
                 // Auth is configured but entry is unsigned - invalid
                 debug!("Unsigned entry in authenticated database");
-                return Ok(false);
+                return Ok(Some(false));
             }
             // No auth configured, unsigned is valid
             debug!("Unsigned entry allowed (no auth configured)");
-            return Ok(true);
+            return Ok(Some(true));
         }
 
         // Entry is signed but no auth configured - invalid
         if !has_auth {
             debug!("Signed entry but no auth configured");
-            return Ok(false);
+            return Ok(Some(false));
         }
+        Ok(None)
+    }
 
+    async fn validate_signed(
+        &mut self,
+        entry: &Entry,
+        auth_settings: &AuthSettings,
+        instance: Option<&Instance>,
+    ) -> Result<bool> {
         let mut floors =
             if let Some(engine) = instance.and_then(|inst| inst.backend().local_engine()) {
                 let mut floors = DerivedFloors::for_entry(engine, entry);
@@ -124,6 +139,19 @@ impl AuthValidator {
                     .await
             }
         };
+        let valid = self.validate_resolved(entry, auth_settings, resolution)?;
+        if valid && let Some(floors) = floors.as_mut() {
+            floors.finish(entry).await?;
+        }
+        Ok(valid)
+    }
+
+    pub(crate) fn validate_resolved(
+        &self,
+        entry: &Entry,
+        auth_settings: &AuthSettings,
+        resolution: Result<Vec<ResolvedAuth>>,
+    ) -> Result<bool> {
         let resolved_auths = match resolution {
             Ok(auths) => auths,
             // Not a verdict: the history needed to decide is not held locally.
@@ -186,9 +214,6 @@ impl AuthValidator {
                     && required_auth.is_none_or(|r| resolved_auth.effective_permission >= r)
                 {
                     debug!("Entry valid: signature verified with sufficient permissions");
-                    if let Some(floors) = floors.as_mut() {
-                        floors.finish(entry).await?;
-                    }
                     return Ok(true);
                 }
                 debug!("Signature valid but insufficient permissions, trying next key");

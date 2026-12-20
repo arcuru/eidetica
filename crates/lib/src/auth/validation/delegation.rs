@@ -62,6 +62,8 @@ enum AuthorityState<'a, 'b> {
     CurrentAccepted,
     CurrentIndexed(&'a mut IndexedAuthority<'b>),
     #[cfg(all(unix, feature = "service-read-v1"))]
+    Historical(&'a mut IndexedAuthority<'b>, &'a DerivedFloors),
+    #[cfg(all(unix, feature = "service-read-v1"))]
     BoundedCommitted(&'a mut crate::state::bounded::CaptureBudget),
 }
 
@@ -214,6 +216,26 @@ impl DelegationResolver {
         .await
     }
 
+    /// Caller has checked current Read on every signed hop before resolution.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) async fn resolve_historical(
+        &mut self,
+        steps: &[DelegationStep],
+        hint: &KeyHint,
+        settings: &AuthSettings,
+        authority: &mut IndexedAuthority<'_>,
+        floors: &DerivedFloors,
+    ) -> Result<Vec<ResolvedAuth>> {
+        self.resolve_delegation_path_inner(
+            steps,
+            hint,
+            settings,
+            authority.instance(),
+            AuthorityState::Historical(authority, floors),
+        )
+        .await
+    }
+
     async fn resolve_delegation_path_inner(
         &mut self,
         steps: &[DelegationStep],
@@ -306,6 +328,8 @@ impl DelegationResolver {
             // start cross-tree verification or expose raw tips.
             let snapshot = match &authority {
                 AuthorityState::ClaimedSnapshot(_) => Snapshot::from(&step.tips),
+                #[cfg(all(unix, feature = "service-read-v1"))]
+                AuthorityState::Historical(..) => Snapshot::from(&step.tips),
                 AuthorityState::CommittedPointers => floor.clone(),
                 AuthorityState::CurrentAccepted => {
                     current_backend.verified_snapshot(&root_id).await?
@@ -341,6 +365,33 @@ impl DelegationResolver {
                     claimed_tips: vec![],
                 }
                 .into());
+            }
+            #[cfg(all(unix, feature = "service-read-v1"))]
+            if let AuthorityState::Historical(indexed, floors) = &mut authority {
+                if floor.len() > MAX_DELEGATION_TIPS {
+                    return Err(crate::state::StateError::Limit.into());
+                }
+                // A complete Verified main closure proves reachability and
+                // the entire pointer proof together. Missing evidence outside
+                // it is not proof of a regression.
+                let entries = indexed.history(&root_id, &snapshot).await?;
+                let inherited = floors.floor_for(&root_id);
+                let mut regressed = false;
+                for target in floor.iter().chain(inherited.iter()) {
+                    if !entries.iter().any(|e| e.id_ref() == target) {
+                        indexed.proof_entry(&root_id, target).await?;
+                        regressed = true;
+                    }
+                }
+                if regressed {
+                    return Err(AuthError::DelegationSnapshotRegressed {
+                        tree_id: Box::new(root_id),
+                        claimed_tips: snapshot.into_tips(),
+                    }
+                    .into());
+                }
+                current_auth_settings = crate::database::fold_settings_entries(&entries)?;
+                continue;
             }
             let directly_referenced = Snapshot::from(
                 std::iter::once(root_id.clone())

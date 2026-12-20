@@ -23,6 +23,8 @@ struct AuthorityCut {
     main: Snapshot,
     settings: Snapshot,
     _guard: OwnedMutexGuard<()>,
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    readable: bool,
 }
 
 /// Shares captured Settings cuts and their guards across one authority resolution.
@@ -31,6 +33,7 @@ pub(crate) struct IndexedAuthority<'a> {
     backend: Arc<dyn BackendImpl>,
     authority: HashMap<ID, AuthorityCut>,
     remaining_evidence_bytes: Option<usize>,
+    remaining_proof_entries: Option<usize>,
 }
 
 impl<'a> IndexedAuthority<'a> {
@@ -40,6 +43,7 @@ impl<'a> IndexedAuthority<'a> {
             backend: instance.require_local_engine()?,
             authority: HashMap::new(),
             remaining_evidence_bytes: None,
+            remaining_proof_entries: None,
         })
     }
 
@@ -49,6 +53,100 @@ impl<'a> IndexedAuthority<'a> {
         let mut authority = Self::new(instance)?;
         authority.remaining_evidence_bytes = Some(max_evidence_bytes);
         Ok(authority)
+    }
+
+    /// Historical validation also replays cold floor transitions, so bound
+    /// work independently of byte size, including repeated dependency reads.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) fn for_verdict(instance: &'a Instance, max_evidence_bytes: usize) -> Result<Self> {
+        let mut authority = Self::for_point(instance, max_evidence_bytes)?;
+        authority.remaining_proof_entries = Some(256);
+        Ok(authority)
+    }
+
+    /// Capturing a cut (e.g. along an acting identity path) is not Read.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) fn record_read(&mut self, tree: &ID) {
+        self.authority
+            .get_mut(tree)
+            .expect("captured Read cut")
+            .readable = true;
+    }
+
+    /// Route even malformed historical edges before disclosing a size error.
+    /// A foreign edge is conclusive only after Read and canonical membership
+    /// in its actual owner; never infer a verdict from owner metadata alone.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) async fn proof_entry(&mut self, tree: &ID, id: &ID) -> Result<Entry> {
+        if self.remaining_proof_entries.is_none() {
+            return Err(StateError::Refused.into());
+        }
+        let owner = self.backend.entry_owner(id).await.map_err(|error| {
+            if error.is_not_found() {
+                StateError::UnavailableHistory.into()
+            } else {
+                error
+            }
+        })?;
+        if !self.authority.get(&owner).is_some_and(|cut| cut.readable) {
+            return Err(StateError::UnavailableHistory.into());
+        }
+        let entry = self.verified_entry(&owner, id).await?;
+        if owner != *tree {
+            return Err(crate::auth::errors::AuthError::InvalidDelegationTips {
+                tree_id: tree.clone(),
+                claimed_tips: vec![id.clone()],
+            }
+            .into());
+        }
+        Ok(entry)
+    }
+
+    /// Complete root-first main closure for an already Read-gated tree.
+    /// Never follow a Store link or load an unbounded backend projection.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) async fn history(&mut self, tree: &ID, tips: &Snapshot) -> Result<Vec<Entry>> {
+        if !self.authority.get(tree).is_some_and(|cut| cut.readable) || tips.is_empty() {
+            return Err(StateError::UnavailableHistory.into());
+        }
+        if tips.len() > MAX_DELEGATION_TIPS {
+            return Err(StateError::Limit.into());
+        }
+        let mut pending = tips.tips().to_vec();
+        let mut seen: HashSet<_> = pending.iter().cloned().collect();
+        let mut entries = Vec::new();
+        let mut edges = 1024usize;
+        while let Some(id) = pending.pop() {
+            let entry = self.proof_entry(tree, &id).await?;
+            let parents = entry.parents()?;
+            if (id == *tree && !entry.is_root()) || (id != *tree && parents.is_empty()) {
+                return Err(StateError::UnavailableHistory.into());
+            }
+            edges = edges.checked_sub(parents.len()).ok_or(StateError::Limit)?;
+            for parent in parents {
+                if seen.insert(parent.clone()) {
+                    if seen.len() > MAX_DELEGATION_TIPS {
+                        return Err(StateError::Limit.into());
+                    }
+                    pending.push(parent);
+                }
+            }
+            entries.push(entry);
+        }
+        sorting::sort_entries_by_height(&mut entries);
+        let mut heights = HashMap::new();
+        for entry in &entries {
+            for parent in entry.parents()? {
+                if !heights
+                    .get(&parent)
+                    .is_some_and(|height| *height < entry.height())
+                {
+                    return Err(StateError::UnavailableHistory.into());
+                }
+            }
+            heights.insert(entry.id(), entry.height());
+        }
+        Ok(entries)
     }
 
     pub(crate) fn instance(&self) -> &'a Instance {
@@ -100,6 +198,9 @@ impl<'a> IndexedAuthority<'a> {
                 error
             }
         }
+        if let Some(remaining) = &mut self.remaining_proof_entries {
+            *remaining = remaining.checked_sub(1).ok_or(StateError::Limit)?;
+        }
         let entry = if let Some(remaining) = &mut self.remaining_evidence_bytes {
             let (entry, size) = self
                 .backend
@@ -148,6 +249,8 @@ impl<'a> IndexedAuthority<'a> {
                     main,
                     settings,
                     _guard: guard,
+                    #[cfg(all(unix, feature = "service-read-v1"))]
+                    readable: false,
                 },
             );
         }

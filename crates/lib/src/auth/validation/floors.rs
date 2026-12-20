@@ -429,31 +429,43 @@ impl DerivedFloors {
         }
     }
 
-    async fn transition(
-        &self,
-        entry: &Entry,
-        mut state: State,
-        check_pointer: bool,
-    ) -> Result<State> {
+    async fn transition(&self, entry: &Entry, state: State, check_pointer: bool) -> Result<State> {
         let settings = self.settings_at(entry).await?;
         let active = Self::active(&settings)?;
+        if check_pointer && (entry.in_subtree(SETTINGS) || entry.parents()?.is_empty()) {
+            for (root, reference) in &active {
+                let pointer = Self::checked_pointer(root, reference)?;
+                Self::proof_on(self.backend.as_ref(), root, &pointer).await?;
+            }
+        }
+        Self::advance(entry, state, &active, check_pointer)
+    }
+
+    fn checked_pointer(root: &ID, reference: &DelegatedTreeRef) -> Result<Snapshot> {
+        let pointer = Snapshot::from(reference.tree.tips.clone());
+        if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
+            return Err(AuthError::DelegationTipsTooMany {
+                tree_id: root.clone(),
+                len: pointer.len(),
+                max: super::delegation::MAX_DELEGATION_TIPS,
+            }
+            .into());
+        }
+        Ok(pointer)
+    }
+
+    fn advance(
+        entry: &Entry,
+        mut state: State,
+        active: &HashMap<ID, DelegatedTreeRef>,
+        candidate: bool,
+    ) -> Result<State> {
         // Only the direct component is reset by effective absence. A nested
         // observation of that same root is independent of the direct grant.
         state.direct.retain(|root, _| active.contains_key(root));
         if entry.in_subtree(SETTINGS) || entry.parents()?.is_empty() {
-            for (root, reference) in &active {
+            for (root, reference) in active {
                 let pointer = Snapshot::from(reference.tree.tips.clone());
-                if check_pointer {
-                    if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
-                        return Err(AuthError::DelegationTipsTooMany {
-                            tree_id: root.clone(),
-                            len: pointer.len(),
-                            max: super::delegation::MAX_DELEGATION_TIPS,
-                        }
-                        .into());
-                    }
-                    Self::proof_on(self.backend.as_ref(), root, &pointer).await?;
-                }
                 let old = state.direct.remove(root).unwrap_or_default();
                 state.direct.insert(
                     root.clone(),
@@ -468,7 +480,7 @@ impl DerivedFloors {
         }
         // Cold Verified parents already passed their signature gate. For the
         // entry being validated, keep inherited tips until its claim is checked.
-        if !check_pointer {
+        if !candidate {
             Self::apply_claims(entry, &mut state);
         }
         Ok(state)
@@ -560,6 +572,64 @@ impl DerivedFloors {
             .filter(|(root, _)| !self.state.direct.contains_key(root))
             .collect();
         Ok(())
+    }
+
+    /// Replay cold transitions without reading or publishing cache records.
+    /// `ancestry` is complete, Verified and height ordered with checked causal
+    /// Settings edges. Each node folds only its own ancestors, not siblings.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) fn prepare_bounded(
+        &mut self,
+        ancestry: &[Entry],
+        entry: &Entry,
+    ) -> Result<Vec<(ID, Snapshot)>> {
+        let mut states = HashMap::new();
+        let mut closures: HashMap<ID, HashSet<ID>> = HashMap::new();
+        // A large shared Settings ancestor can otherwise be decoded and
+        // retained once per descendant despite a small input byte count.
+        let mut replay_bytes = 32 * 1024 * 1024;
+        for node in ancestry.iter().chain([entry]) {
+            let parents = node.parents()?;
+            let inherited = self.join(parents.iter().map(|id| &states[id]));
+            let mut closure: HashSet<_> = parents
+                .iter()
+                .flat_map(|id| closures[id].iter().cloned())
+                .collect();
+            closure.insert(node.id());
+            // Exact causal edges make every Settings contribution in this
+            // closure reachable from the node's Settings frontier.
+            let mut settings = Vec::new();
+            for contribution in ancestry.iter().chain([entry]) {
+                if closure.contains(contribution.id_ref()) && contribution.in_subtree(SETTINGS) {
+                    replay_bytes -= contribution
+                        .bounded_canonical_len(replay_bytes)
+                        .ok_or(crate::state::StateError::Limit)?;
+                    settings.push(contribution.clone());
+                }
+            }
+            let active = Self::active(&crate::database::fold_settings_entries(&settings)?)?;
+            let candidate = node.id_ref() == entry.id_ref();
+            let previous = candidate.then(|| inherited.direct.clone());
+            let state = Self::advance(node, inherited, &active, candidate)?;
+            if let Some(previous) = previous {
+                self.state = state;
+                self.removed_direct = previous
+                    .into_iter()
+                    .filter(|(root, _)| !self.state.direct.contains_key(root))
+                    .collect();
+                let mut pointers = Vec::new();
+                if entry.in_subtree(SETTINGS) || parents.is_empty() {
+                    for (root, reference) in active {
+                        let pointer = Self::checked_pointer(&root, &reference)?;
+                        pointers.push((root, pointer));
+                    }
+                }
+                return Ok(pointers);
+            }
+            states.insert(node.id(), state);
+            closures.insert(node.id(), closure);
+        }
+        unreachable!("candidate follows its ancestry")
     }
 
     pub(crate) fn floor_for(&self, root: &ID) -> Snapshot {
