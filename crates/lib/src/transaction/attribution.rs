@@ -14,8 +14,9 @@ use crate::{
     crdt::{CRDT, Codec, Doc},
     entry::{EntryBuilder, ID},
     store::{
-        PASSWORD_TYPE, Registry, Store, StoreError, StructuredStore, is_password_type,
+        PASSWORD_TYPE, Registry, Store, StoreError, StructuredStore,
         attribution::{self, ConfigState, RowDelta, TypeEvent},
+        is_password_type,
         schema::{ContributionType, StructuredState, StructuredType},
         state,
     },

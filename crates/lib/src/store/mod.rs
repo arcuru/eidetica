@@ -154,12 +154,12 @@ pub use registry::RegistryEntry;
 pub use registry::SubtreeSettings;
 
 mod password_store;
-pub(crate) use password_store::{PASSWORD_TYPE, is_password_type};
 pub use password_store::{
     DEFAULT_ARGON2_M_COST, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, EncryptedFragment,
     EncryptionInfo, MAX_ARGON2_M_COST, MAX_ARGON2_P_COST, MAX_ARGON2_T_COST, PasswordStore,
     PasswordStoreConfig,
 };
+pub(crate) use password_store::{PASSWORD_TYPE, is_password_type};
 
 #[cfg(feature = "y-crdt")]
 mod ydoc;
