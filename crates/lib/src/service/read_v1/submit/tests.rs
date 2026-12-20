@@ -492,32 +492,34 @@ async fn test_v1_submit_sdk_waits_past_old_deadline_for_reply() {
 #[tokio::test]
 async fn test_v1_connection_age_drains_inflight_capture_in_both_modes() {
     for (submit, retire_at) in [(true, 205), (false, 259)] {
-        timeout(Duration::from_secs(retire_at + 1) + TEST_TIMEOUT, async {
-            let (instance, db, key, _) = fixture().await;
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("read.sock");
-            let mut server = ReadServer::bind(instance, &socket).await.unwrap();
-            if submit {
-                server = server.with_signed_submission();
-            }
-            let (stop, shutdown) = watch::channel(());
-            let task = tokio::spawn(server.run(shutdown));
+        // Setup is real time: the fixture, listener and one pinned connection
+        // must not spend the retirement sequence's bounded protocol budget.
+        let (instance, db, key, _) = fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("read.sock");
+        let mut server = ReadServer::bind(instance, &socket).await.unwrap();
+        if submit {
+            server = server.with_signed_submission();
+        }
+        let (stop, shutdown) = watch::channel(());
+        let task = tokio::spawn(server.run(shutdown));
 
-            // Pin the generated client to one socket, as the SDK does.
-            let mut socket = Some(UnixStream::connect(socket).await.unwrap());
-            let channel = Endpoint::from_static("http://[::]")
-                .connect_with_connector(tower::service_fn(move |_| {
-                    std::future::ready(
-                        socket
-                            .take()
-                            .map(TokioIo::new)
-                            .ok_or_else(|| std::io::Error::other("connection retired")),
-                    )
-                }))
-                .await
-                .unwrap();
-            let mut rpc = reads_client::ReadsClient::new(channel);
-            rpc.get_capabilities(CapabilityRequest {}).await.unwrap();
+        // Pin the generated client to one socket, as the SDK does.
+        let mut socket = Some(UnixStream::connect(socket).await.unwrap());
+        let channel = Endpoint::from_static("http://[::]")
+            .connect_with_connector(tower::service_fn(move |_| {
+                std::future::ready(
+                    socket
+                        .take()
+                        .map(TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("connection retired")),
+                )
+            }))
+            .await
+            .unwrap();
+        let mut rpc = reads_client::ReadsClient::new(channel);
+        rpc.get_capabilities(CapabilityRequest {}).await.unwrap();
+        timeout(Duration::from_secs(retire_at + 1) + TEST_TIMEOUT, async {
             elapse(Duration::from_secs(retire_at - 1)).await;
 
             let db_key = DatabaseKey::new(key.clone());
@@ -858,159 +860,161 @@ fn grpc_request(path: &str) -> http::Request<()> {
 
 #[tokio::test]
 async fn test_v1_submit_requires_status_in_trailers_without_replay() {
-    timeout(TEST_TIMEOUT, async {
-        let (_instance, db, key, entry) = fixture().await;
-        let id = entry.id();
-        let bytes = entry.canonical_bytes().unwrap();
-        let expected = header(&db, &key, &entry, &bytes);
-        let dir = tempfile::tempdir().unwrap();
-        for (initial_ok, trailers, incomplete) in [
-            (true, false, false),
-            (false, false, false),
-            (false, true, true),
-            (false, true, false),
-        ] {
-            let socket = dir
-                .path()
-                .join(format!("status-{initial_ok}-{trailers}-{incomplete}.sock"));
-            let listener = UnixListener::bind(&socket).unwrap();
-            let expected = expected.clone();
-            let key_for_peer = key.public_key();
-            let bytes = bytes.clone();
-            let task = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut conn = h2::server::handshake(stream).await.unwrap();
-                let mut calls = tokio::task::JoinSet::new();
-                let mut submits = 0;
-                while let Some(request) = conn.accept().await {
-                    let (req, mut reply) = request.unwrap();
-                    let response =
-                        || http::Response::builder().header("content-type", "application/grpc");
-                    let ok = || {
-                        http::HeaderMap::from_iter([(
-                            http::HeaderName::from_static("grpc-status"),
-                            http::HeaderValue::from_static("0"),
-                        )])
-                    };
-                    match req.uri().path() {
-                        "/eidetica.service.v1.Reads/GetCapabilities" => {
+    let (_instance, db, key, entry) = fixture().await;
+    let id = entry.id();
+    let bytes = entry.canonical_bytes().unwrap();
+    let expected = header(&db, &key, &entry, &bytes);
+    let dir = tempfile::tempdir().unwrap();
+    for (initial_ok, trailers, incomplete) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, true),
+        (false, true, false),
+    ] {
+        let socket = dir
+            .path()
+            .join(format!("status-{initial_ok}-{trailers}-{incomplete}.sock"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let expected = expected.clone();
+        let key_for_peer = key.public_key();
+        let bytes = bytes.clone();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(stream).await.unwrap();
+            let mut calls = tokio::task::JoinSet::new();
+            let mut submits = 0;
+            while let Some(request) = conn.accept().await {
+                let (req, mut reply) = request.unwrap();
+                let response =
+                    || http::Response::builder().header("content-type", "application/grpc");
+                let ok = || {
+                    http::HeaderMap::from_iter([(
+                        http::HeaderName::from_static("grpc-status"),
+                        http::HeaderValue::from_static("0"),
+                    )])
+                };
+                match req.uri().path() {
+                    "/eidetica.service.v1.Reads/GetCapabilities" => {
+                        let mut send = reply
+                            .send_response(response().body(()).unwrap(), false)
+                            .unwrap();
+                        send.send_data(
+                            grpc_data(Capabilities {
+                                revision: REVISION,
+                                producer: PRODUCER.to_vec(),
+                                submit_entry_bytes: SUBMIT_ENTRY_BYTES as u32,
+                                submit_chunk_bytes: SUBMIT_CHUNK_BYTES as u32,
+                            }),
+                            false,
+                        )
+                        .unwrap();
+                        send.send_trailers(ok()).unwrap();
+                    }
+                    SUBMIT_PATH => {
+                        submits += 1;
+                        let expected = expected.clone();
+                        let key = key_for_peer.clone();
+                        let bytes = bytes.clone();
+                        calls.spawn(async move {
+                            let mut body = GrpcBody::new(req.into_body());
+                            let first = body.message::<SubmitInput>().await.unwrap();
+                            assert_eq!(first.frame, Some(Input::Header(expected.clone())));
+                            let mut response = response();
+                            if initial_ok {
+                                response = response.header("grpc-status", "0");
+                            }
                             let mut send = reply
-                                .send_response(response().body(()).unwrap(), false)
+                                .send_response(response.body(()).unwrap(), false)
                                 .unwrap();
+                            let nonce = Challenge {
+                                producer: PRODUCER.to_vec(),
+                                nonce: generate_challenge(),
+                            };
                             send.send_data(
-                                grpc_data(Capabilities {
-                                    revision: REVISION,
-                                    producer: PRODUCER.to_vec(),
-                                    submit_entry_bytes: SUBMIT_ENTRY_BYTES as u32,
-                                    submit_chunk_bytes: SUBMIT_CHUNK_BYTES as u32,
-                                }),
-                                false,
+                                grpc_data(frame(Output::Challenge(nonce.clone()))),
+                                initial_ok, // Malformed case ends after Challenge, without trailers.
                             )
                             .unwrap();
-                            send.send_trailers(ok()).unwrap();
-                        }
-                        SUBMIT_PATH => {
-                            submits += 1;
-                            let expected = expected.clone();
-                            let key = key_for_peer.clone();
-                            let bytes = bytes.clone();
-                            calls.spawn(async move {
-                                let mut body = GrpcBody::new(req.into_body());
-                                let first = body.message::<SubmitInput>().await.unwrap();
-                                assert_eq!(first.frame, Some(Input::Header(expected.clone())));
-                                let mut response = response();
-                                if initial_ok {
-                                    response = response.header("grpc-status", "0");
-                                }
-                                let mut send = reply
-                                    .send_response(response.body(()).unwrap(), false)
-                                    .unwrap();
-                                let nonce = Challenge {
-                                    producer: PRODUCER.to_vec(),
-                                    nonce: generate_challenge(),
-                                };
-                                send.send_data(
-                                    grpc_data(frame(Output::Challenge(nonce.clone()))),
-                                    initial_ok, // Malformed case ends after Challenge, without trailers.
-                                )
-                                .unwrap();
-                                if initial_ok {
-                                    assert!(body.1.is_empty(), "unexpected upload after header");
-                                    // Either a clean request close or an h2 cancellation is fine.
-                                    while let Some(data) = body.0.data().await {
-                                        match data {
-                                            Ok(data) => {
-                                                assert!(data.is_empty(), "unexpected upload")
-                                            }
-                                            Err(err)
-                                                if err.reason() == Some(h2::Reason::CANCEL) =>
-                                            {
-                                                break;
-                                            }
-                                            Err(err) => panic!("unexpected request error: {err}"),
+                            if initial_ok {
+                                assert!(body.1.is_empty(), "unexpected upload after header");
+                                // Either a clean request close or an h2 cancellation is fine.
+                                while let Some(data) = body.0.data().await {
+                                    match data {
+                                        Ok(data) => {
+                                            assert!(data.is_empty(), "unexpected upload")
                                         }
+                                        Err(err) if err.reason() == Some(h2::Reason::CANCEL) => {
+                                            break;
+                                        }
+                                        Err(err) => panic!("unexpected request error: {err}"),
                                     }
-                                    return;
                                 }
-                                let Some(Input::Signature(proof)) =
-                                    body.message::<SubmitInput>().await.unwrap().frame
-                                else {
-                                    panic!("expected transport proof");
-                                };
-                                key.verify(&transcript(&expected, &nonce), &proof).unwrap();
-                                assert_eq!(
-                                    body.message::<SubmitInput>().await.unwrap().frame,
-                                    Some(Input::Data(bytes.into()))
-                                );
-                                assert_eq!(
-                                    body.message::<SubmitInput>().await.unwrap().frame,
-                                    Some(Input::Finish(SubmitFinish {}))
-                                );
-                                assert!(body.message::<SubmitInput>().await.is_none());
-                                let end = frame(Output::End(SubmitEnd {
-                                    outcome: SubmitOutcome::SubmitVerified.into(),
-                                    receipt: Some(receipt(PRODUCER, expected)),
-                                }));
-                                if trailers {
-                                    send_split(&mut send, end.clone());
-                                } else {
-                                    send.send_data(grpc_data(end.clone()), true).unwrap();
-                                }
-                                if incomplete {
-                                    let next = grpc_data(end);
-                                    send.send_data(next.slice(..next.len() - 1), false).unwrap();
-                                }
-                                if trailers {
-                                    send.send_trailers(ok()).unwrap();
-                                }
-                            });
-                        }
-                        path => panic!("unexpected RPC: {path}"),
+                                return;
+                            }
+                            let Some(Input::Signature(proof)) =
+                                body.message::<SubmitInput>().await.unwrap().frame
+                            else {
+                                panic!("expected transport proof");
+                            };
+                            key.verify(&transcript(&expected, &nonce), &proof).unwrap();
+                            assert_eq!(
+                                body.message::<SubmitInput>().await.unwrap().frame,
+                                Some(Input::Data(bytes.into()))
+                            );
+                            assert_eq!(
+                                body.message::<SubmitInput>().await.unwrap().frame,
+                                Some(Input::Finish(SubmitFinish {}))
+                            );
+                            assert!(body.message::<SubmitInput>().await.is_none());
+                            let end = frame(Output::End(SubmitEnd {
+                                outcome: SubmitOutcome::SubmitVerified.into(),
+                                receipt: Some(receipt(PRODUCER, expected)),
+                            }));
+                            if trailers {
+                                send_split(&mut send, end.clone());
+                            } else {
+                                send.send_data(grpc_data(end.clone()), true).unwrap();
+                            }
+                            if incomplete {
+                                let next = grpc_data(end);
+                                send.send_data(next.slice(..next.len() - 1), false).unwrap();
+                            }
+                            if trailers {
+                                send.send_trailers(ok()).unwrap();
+                            }
+                        });
                     }
+                    path => panic!("unexpected RPC: {path}"),
                 }
-                while let Some(result) = calls.join_next().await {
-                    result.unwrap();
-                }
-                submits
-            });
-            let client = ReadClient::connect(&socket).await.unwrap();
+            }
+            while let Some(result) = calls.join_next().await {
+                result.unwrap();
+            }
+            submits
+        });
+        let client = ReadClient::connect(&socket).await.unwrap();
+
+        // Each peer is an independent case: only its Submit exchange and the
+        // peer's own completion share this bounded protocol wait.
+        let (result, submits) = timeout(TEST_TIMEOUT, async {
             let result = client.submit_signed_entry(&key, db.root_id(), &entry).await;
             drop(client);
-            assert_eq!(task.await.unwrap(), 1);
-            if initial_ok {
-                assert!(matches!(result, Err(CommitError::Incomplete)), "{result:?}");
-            } else if trailers && !incomplete {
-                assert_eq!(result.unwrap(), id);
-            } else {
-                assert!(
-                    matches!(&result, Err(CommitError::Uncertain { entry }) if entry == &id),
-                    "{result:?}"
-                );
-            }
+            (result, task.await.unwrap())
+        })
+        .await
+        .expect("Submit status transport sequence timed out");
+        assert_eq!(submits, 1);
+        if initial_ok {
+            assert!(matches!(result, Err(CommitError::Incomplete)), "{result:?}");
+        } else if trailers && !incomplete {
+            assert_eq!(result.unwrap(), id);
+        } else {
+            assert!(
+                matches!(&result, Err(CommitError::Uncertain { entry }) if entry == &id),
+                "{result:?}"
+            );
         }
-    })
-    .await
-    .expect("Submit status transport sequence timed out");
+    }
 }
 
 #[tokio::test]
