@@ -4,6 +4,9 @@
 
 use handle_trait::Handle;
 
+#[cfg(all(unix, feature = "service"))]
+use crate::{auth::AuthSettings, constants::SETTINGS, crdt::doc::Value};
+
 use super::{
     AccountSession,
     errors::AccountError,
@@ -384,6 +387,28 @@ async fn bootstrap_account_tree_if_needed(
     account_database: &Database,
 ) -> Result<()> {
     let device_pubkey = instance.id();
+    // A positive current-state read avoids opening a remote transaction just
+    // to check the grant. Refusal, absence or an unusable projection leaves
+    // the authoritative transaction path in charge of any bootstrap write.
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(connection) = instance.remote_connection()
+        && let Some(identity) = account_database.auth_identity()
+        && let Ok(value) = connection
+            .get_store_state(
+                account_database.root_id().clone(),
+                identity.clone(),
+                SETTINGS.to_owned(),
+            )
+            .await
+        && let Ok(settings) = serde_json::from_value::<Doc>(value)
+        && let Some(Value::Doc(auth)) = settings.get("auth")
+        && AuthSettings::from(auth.clone())
+            .get_key_by_pubkey(&device_pubkey)
+            .is_ok()
+    {
+        return Ok(());
+    }
+
     if account_database
         .get_settings()
         .await?

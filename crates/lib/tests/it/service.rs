@@ -2679,6 +2679,74 @@ async fn native_capture_and_warm_read_have_bounded_service_work() -> eidetica::R
     Ok(())
 }
 
+#[tokio::test]
+async fn connected_login_bootstraps_device_grant_on_settings_miss_or_refusal()
+-> eidetica::Result<()> {
+    use eidetica::state::StateOperation;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let socket = dir.path().join("device-bootstrap.sock");
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    // Create logins without opening their Accounts: first login adds device Read.
+    for name in ["settings-miss", "settings-refused"] {
+        create_user_via_admin(&instance, name).await;
+    }
+    let refuse = Arc::new(AtomicBool::new(false));
+    let policy_refuse = refuse.clone();
+    let (probed, mut probes) = tokio::sync::mpsc::unbounded_channel();
+    let service = ServiceServer::bind(instance.clone(), &socket)
+        .await?
+        .with_state_admission(Arc::new(move |root, op| {
+            if matches!(op, StateOperation::ReadDoc { store: "_settings" }) {
+                let _ = probed.send(root.clone());
+                return !policy_refuse.load(Ordering::SeqCst);
+            }
+            true
+        }));
+    let (_shutdown, rx) = watch::channel(());
+    tokio::spawn(service.run(rx));
+    let url = format!("unix://{}", socket.display());
+
+    for (name, refused) in [("settings-refused", true), ("settings-miss", false)] {
+        refuse.store(refused, Ordering::SeqCst);
+        let client = Instance::connect(&url).await?;
+        let session = client.login_account(name, "").await?;
+        assert_eq!(
+            &probes.try_recv().expect("login probed current settings"),
+            session.account().id()
+        );
+        let account = Database::open(&instance, session.account().id()).await?;
+        let grant = account
+            .get_settings()
+            .await?
+            .get_auth_key(&instance.id())
+            .await?;
+        assert_eq!(grant.permissions(), &Permission::Read);
+        assert!(grant.is_active());
+
+        let bootstrapped = account.snapshot().await?;
+        let returning = Instance::connect(&url)
+            .await?
+            .login_account(name, "")
+            .await?;
+        assert_eq!(
+            &probes.try_recv().expect("relogin probed current settings"),
+            returning.account().id()
+        );
+        assert_eq!(returning.account().id(), account.root_id());
+        assert_eq!(account.snapshot().await?, bootstrapped);
+    }
+    assert!(probes.try_recv().is_err(), "unexpected settings probe");
+    Ok(())
+}
+
 /// A historical `Table` read over the service publishes an addressable row
 /// record set rather than falling back to a whole-`Doc` response.
 #[tokio::test]
