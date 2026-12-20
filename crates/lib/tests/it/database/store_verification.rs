@@ -949,12 +949,27 @@ async fn test_scoped_omitted_settings_is_invalid_even_with_a_missing_parent() {
         entry.set_subtree_parents_mut("data", vec![a.id()]);
         entry.set_metadata_mut(br#"{"settings_tips":[],"entropy":null}"#.to_vec());
     });
+    let mut delta = Doc::new();
+    delta.set("name", "updated");
+    let delta = serde_json::to_vec(&delta).unwrap();
     let empty_settings_parents = f.build_entry(&parents, 3, |entry| {
-        let mut delta = Doc::new();
-        delta.set("name", "updated");
-        entry.set_subtree_data_mut("_settings", serde_json::to_vec(&delta).unwrap());
+        entry.set_subtree_data_mut(SETTINGS, delta.clone());
     });
-    for entry in [&valid, &empty_pin, &empty_settings_parents] {
+    let root = f.db.root_id();
+    let settings_tip = f.entry(&[a.id()], SETTINGS, std::slice::from_ref(root), 2, None);
+    f.ingest(&settings_tip, VerificationStatus::Verified).await;
+    // Both references name real Settings entries, but they cannot both match the frontier.
+    let unequal_settings = f.build_entry(&[settings_tip.id(), missing.id()], 3, |entry| {
+        entry.set_subtree_data_mut(SETTINGS, delta);
+        entry.set_subtree_parents_mut(SETTINGS, vec![root.clone()]);
+        entry.set_metadata_mut(
+            serde_json::to_vec(&serde_json::json!({
+                "settings_tips": [settings_tip.id()], "entropy": null
+            }))
+            .unwrap(),
+        );
+    });
+    for entry in [&valid, &empty_pin, &empty_settings_parents, &unequal_settings] {
         f.instance.backend().put(entry.clone()).await.unwrap();
     }
     let valid_cut = Snapshot::from([valid.id()]);
@@ -963,7 +978,7 @@ async fn test_scoped_omitted_settings_is_invalid_even_with_a_missing_parent() {
             .await
             .unwrap();
     assert_eq!(pending.outcome, ScopedOutcome::Pending);
-    for entry in [&empty_pin, &empty_settings_parents] {
+    for entry in [&empty_pin, &empty_settings_parents, &unequal_settings] {
         let cut = Snapshot::from([entry.id()]);
         let report = f.db.verify_scoped(&cut, Selection::All).await.unwrap();
         assert_eq!(

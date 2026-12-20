@@ -225,7 +225,7 @@ async fn ingest_child(instance: &Instance, db: &Database, entry: Entry) -> Verif
 async fn unsigned_first_delegation_requires_independent_source_proof() {
     use eidetica::{
         Snapshot,
-        database::scoped::{Decision, Selection},
+        database::scoped::{Decision, Need, Rejection, Selection},
     };
     let (instance, _) = Instance::create_backend(
         crate::helpers::test_backend().await,
@@ -240,10 +240,11 @@ async fn unsigned_first_delegation_requires_independent_source_proof() {
     let id = root.id();
     assert_eq!(ingest(&instance, root).await, VerificationStatus::Verified);
     let db = Database::open(&instance, &id).await.unwrap();
-    let first = |tip: ID| {
+    let first = |references: &[DelegatedTreeRef]| {
         let mut auth = AuthSettings::new();
-        auth.add_delegated_tree(delegation(source.root_id(), vec![tip]))
-            .unwrap();
+        for reference in references {
+            auth.add_delegated_tree(reference.clone()).unwrap();
+        }
         Entry::builder(id.clone())
             .add_parent(id.clone())
             .set_height(1)
@@ -256,9 +257,10 @@ async fn unsigned_first_delegation_requires_independent_source_proof() {
             .build()
             .unwrap()
     };
-    let valid = first(source.root_id().clone());
-    let foreign = first(id.clone());
-    let missing = first(ID::from_bytes("missing"));
+    let at_source = |tip| first(&[delegation(source.root_id(), vec![tip])]);
+    let valid = at_source(source.root_id().clone());
+    let foreign = at_source(id.clone());
+    let missing = at_source(ID::from_bytes("missing"));
     for entry in [&valid, &foreign, &missing] {
         instance.backend().put(entry.clone()).await.unwrap();
     }
@@ -296,6 +298,50 @@ async fn unsigned_first_delegation_requires_independent_source_proof() {
                 .await
                 .unwrap(),
             expected
+        );
+    }
+
+    let x = ID::from_bytes("missing delegation root x");
+    let y = ID::from_bytes("missing delegation root y");
+    let both_missing = first(&[
+        delegation(&x, vec![x.clone()]),
+        delegation(&y, vec![y.clone()]),
+    ]);
+    let both_missing_id = both_missing.id();
+    instance.backend().put(both_missing).await.unwrap();
+    let cut = Snapshot::from([both_missing_id.clone()]);
+    let mut needs = [x.clone(), y]
+        .into_iter()
+        .map(|root| Need::Shared {
+            database: root.clone(),
+            entry: root,
+        })
+        .collect::<Vec<_>>();
+    needs.sort_unstable();
+    let expected = Decision::Pending(needs);
+    let report = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    let repeated = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    for observation in [&report, &repeated] {
+        assert_eq!(observation.entries[&both_missing_id].shared, expected);
+    }
+    assert_eq!(report.revision().unwrap(), repeated.revision().unwrap());
+
+    let other_source = Database::create(&instance, PrivateKey::generate(), Doc::new())
+        .await
+        .unwrap();
+    // Swap which root has the foreign tip, not just insertion order.
+    for (first_tip, second_tip) in [(id.clone(), x.clone()), (x, id.clone())] {
+        let mixed = first(&[
+            delegation(source.root_id(), vec![first_tip]),
+            delegation(other_source.root_id(), vec![second_tip]),
+        ]);
+        let mixed_id = mixed.id();
+        instance.backend().put(mixed).await.unwrap();
+        let cut = Snapshot::from([mixed_id.clone()]);
+        let report = db.verify_scoped(&cut, Selection::All).await.unwrap();
+        assert_eq!(
+            report.entries[&mixed_id].shared,
+            Decision::Invalid(Rejection::HistoricalAuthority)
         );
     }
 }
