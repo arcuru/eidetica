@@ -22,6 +22,11 @@ pub enum BackendError {
     #[error("Local account storage is not supported by this backend")]
     LocalAccountStorageUnsupported,
 
+    /// A login writer lost its completion or commit acknowledgement. Reconcile
+    /// the exact binding before considering another attempt.
+    #[error("Local login write outcome unknown; do not retry without reconciliation")]
+    LocalLoginOutcomeUnknown,
+
     /// Another Eidetica backend already owns this storage namespace.
     #[error(
         "Eidetica storage `{namespace}` is already owned; connect through the owning Eidetica service instead"

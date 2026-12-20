@@ -4,6 +4,9 @@
 //! suitable for testing, development, or scenarios where data persistence
 //! is not strictly required or is handled externally.
 
+mod login;
+#[cfg(test)]
+mod login_tests;
 mod persistence;
 mod storage;
 mod traversal;
@@ -13,13 +16,14 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{
-        Mutex, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::{
     Result,
@@ -131,7 +135,8 @@ pub struct InMemory {
     /// Core data protected by a single lock for atomic access and
     /// to eliminate lock ordering concerns between entries, verification
     /// status, and tips.
-    pub(crate) inner: RwLock<InMemoryInner>,
+    pub(crate) inner: Arc<RwLock<InMemoryInner>>,
+    login_write_permit: Arc<Semaphore>,
     store_state_point_reads: AtomicUsize,
     store_state_scan_reads: AtomicUsize,
     #[cfg(feature = "testing")]
@@ -291,7 +296,7 @@ impl InMemory {
     /// Create a backend with explicit live derived-payload and namespace bounds.
     pub fn new_with_cache_policy(policy: DerivedCachePolicy) -> Self {
         Self {
-            inner: RwLock::new(InMemoryInner {
+            inner: Arc::new(RwLock::new(InMemoryInner {
                 #[cfg(feature = "testing")]
                 main_ancestry_walks: Default::default(),
                 entries: HashMap::new(),
@@ -304,7 +309,8 @@ impl InMemory {
                 verified: HashMap::new(),
                 verified_index_parents: HashMap::new(),
                 non_failed: HashMap::new(),
-            }),
+            })),
+            login_write_permit: Arc::new(Semaphore::new(1)),
             store_state_point_reads: AtomicUsize::new(0),
             store_state_scan_reads: AtomicUsize::new(0),
             #[cfg(feature = "testing")]
@@ -1175,6 +1181,12 @@ impl BackendImpl for InMemory {
         expected: Option<&[u8]>,
         replacement: &[u8],
     ) -> Result<bool> {
+        if name.starts_with(crate::account::local_logins::directory::PREFIX) {
+            return self
+                .compare_exchange_login(name, expected, replacement)
+                .await;
+        }
+
         let mut inner = self.inner.write().unwrap();
         if inner.local_accounts.get(name).map(Vec::as_slice) != expected {
             return Ok(false);

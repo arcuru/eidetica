@@ -3,7 +3,9 @@ use super::{AccountCredentials, AccountError, AccountInfo, AccountStatus, KeySto
 use crate::{Database, ID, Instance, Result, auth::crypto::PrivateKey};
 use serde::{Deserialize, Serialize};
 
-const PREFIX: &str = "login:";
+pub(crate) mod directory;
+
+pub(crate) const PREFIX: &str = "login:";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

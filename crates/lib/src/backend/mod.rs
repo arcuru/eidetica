@@ -418,6 +418,10 @@ pub trait BackendImpl: Send + Sync + Any {
 
     /// Atomically insert (expected `None`) or replace an exact observed record.
     /// A stale observation returns `false` without writing. No history is kept.
+    /// `login:` is reserved: under the writer fence validate the native directory,
+    /// reject duplicate IDs and binding changes, and reserve an absent default
+    /// `account-state:` record on insert. All other records are opaque. Dropping
+    /// the caller after admission does not imply rollback; reconcile before retry.
     async fn compare_exchange_local_account_record(
         &self,
         _name: &str,

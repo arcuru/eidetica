@@ -23,8 +23,10 @@
 
 mod cache;
 mod index_parents;
+mod login;
 #[cfg(test)]
 mod login_cancel;
+mod login_scan;
 #[cfg(test)]
 mod login_tests;
 #[cfg(feature = "sqlite")]
@@ -133,6 +135,7 @@ pub enum DbKind {
 /// ```
 pub struct SqlxBackend {
     pool: Option<AnyPool>,
+    login_writer: std::sync::Arc<tokio::sync::Semaphore>,
     derived_pool: Option<AnyPool>,
     _cache_owner: Option<StorageOwner>,
     kind: DbKind,
@@ -172,7 +175,7 @@ impl Drop for SqlxBackend {
 enum StorageOwner {
     #[cfg(feature = "sqlite")]
     Sqlite {
-        _lock: SqliteOwnerLock,
+        _lock: std::sync::Arc<SqliteOwnerLock>,
         path: PathBuf,
     },
     #[cfg(feature = "postgres")]
@@ -240,11 +243,11 @@ fn prepare_sqlite(url: &str) -> Result<Option<StorageOwner>> {
         })?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(StorageOwner::Sqlite {
-            _lock: SqliteOwnerLock {
+            _lock: std::sync::Arc::new(SqliteOwnerLock {
                 _file: lock,
                 #[cfg(unix)]
                 owner_pid: std::process::id(),
-            },
+            }),
             path: database_path,
         })),
         Err(TryLockError::WouldBlock) => Err(BackendError::StorageAlreadyOwned {
@@ -835,6 +838,7 @@ impl SqlxBackend {
         let mut backend = Self {
             pool: Some(pool),
             derived_pool: None,
+            login_writer: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             _cache_owner: cache_owner,
             kind: DbKind::Sqlite,
             _owner: storage,
@@ -1130,6 +1134,7 @@ impl SqlxBackend {
         let mut backend = Self {
             pool: Some(pool),
             derived_pool: None,
+            login_writer: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             _cache_owner: None,
             kind: DbKind::Postgres,
             _owner: None,
@@ -1527,6 +1532,11 @@ impl BackendImpl for SqlxBackend {
         expected: Option<&[u8]>,
         replacement: &[u8],
     ) -> Result<bool> {
+        if name.starts_with(crate::account::local_logins::directory::PREFIX) {
+            return self
+                .compare_exchange_login(name, expected, replacement)
+                .await;
+        }
         let result = if let Some(expected) = expected {
             sqlx::query("UPDATE local_accounts SET data = $1 WHERE name = $2 AND data = $3")
                 .bind(replacement).bind(name).bind(expected)
