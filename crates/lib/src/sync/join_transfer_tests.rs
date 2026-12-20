@@ -193,8 +193,8 @@ impl BackendImpl for FaultBackend {
     async fn delete_blob(&self, cid: &ID) -> Result<bool> {
         self.inner.delete_blob(cid).await
     }
-    async fn evict_blob(&self, cid: &ID) -> Result<bool> {
-        self.inner.evict_blob(cid).await
+    async fn evict_blob(&self, observed: &crate::backend::BlobMeta) -> Result<bool> {
+        self.inner.evict_blob(observed).await
     }
     async fn all_blob_meta(&self) -> Result<Vec<crate::backend::BlobMeta>> {
         self.inner.all_blob_meta().await

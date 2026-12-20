@@ -290,8 +290,8 @@ impl BackendImpl for SplitBackend {
         self.primary.delete_blob(cid).await
     }
 
-    async fn evict_blob(&self, cid: &ID) -> Result<bool> {
-        self.primary.evict_blob(cid).await
+    async fn evict_blob(&self, observed: &BlobMeta) -> Result<bool> {
+        self.primary.evict_blob(observed).await
     }
 
     async fn all_blob_meta(&self) -> Result<Vec<BlobMeta>> {

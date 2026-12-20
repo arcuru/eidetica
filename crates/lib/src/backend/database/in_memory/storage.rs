@@ -815,6 +815,7 @@ pub(crate) fn all_blob_meta(inner: &InMemoryInner) -> Vec<crate::backend::BlobMe
             cid: cid.clone(),
             size: data.len() as u64,
             last_accessed: inner.blob_accessed.get(cid).copied().unwrap_or(0),
+            generation: None,
         })
         .collect()
 }

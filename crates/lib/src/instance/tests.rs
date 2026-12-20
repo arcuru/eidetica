@@ -1099,6 +1099,81 @@ async fn test_blob_gc_guard_serializes_retention_operations() {
 }
 
 #[tokio::test]
+async fn test_blob_gc_skips_backend_refresh_after_selection() {
+    check_blob_gc_stale_selection(Box::new(InMemory::new()), false).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "sqlite")]
+async fn test_blob_gc_skips_disk_republication_after_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = crate::backend::database::Sqlite::open(dir.path().join("blob.db"))
+        .await
+        .unwrap();
+    let split = crate::backend::SplitBackend::new(Box::new(primary), Box::new(InMemory::new()));
+    check_blob_gc_stale_selection(Box::new(split), true).await;
+}
+
+async fn check_blob_gc_stale_selection(backend: Box<dyn BackendImpl>, disk: bool) {
+    let (instance, _admin) = Instance::create_backend(backend, NewAccount::passwordless("admin"))
+        .await
+        .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let bytes = vec![7; if disk { 40_000 } else { 64 }];
+    let replaced = ID::from_bytes(&bytes);
+    let control = ID::from_bytes(b"aged control");
+    engine.put_blob(&replaced, bytes.clone()).await.unwrap();
+    engine
+        .put_blob(&control, b"aged control".to_vec())
+        .await
+        .unwrap();
+    let pinned = engine.pinned_cids().await.unwrap();
+    let metas = engine.all_blob_meta().await.unwrap();
+    if disk {
+        // A raw disk re-put replaces the physical generation without changing recency.
+        engine.put_blob(&replaced, bytes.clone()).await.unwrap();
+        assert_eq!(
+            engine
+                .all_blob_meta()
+                .await
+                .unwrap()
+                .iter()
+                .find(|m| m.cid == replaced)
+                .unwrap()
+                .last_accessed,
+            0
+        );
+    } else {
+        engine.touch_blob_accessed(&replaced, 10_000).await.unwrap();
+    }
+    let report = Instance::sweep_blob_candidates(
+        engine.as_ref(),
+        10_000,
+        GcOptions {
+            min_age_ms: 1_000,
+            max_total_bytes: Some(0),
+        },
+        pinned,
+        metas,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        engine.get_blob(&replaced).await.unwrap(),
+        Some(bytes.clone())
+    );
+    assert!(!engine.has_blob(&control).await.unwrap());
+    assert_eq!(
+        (
+            report.evicted_count,
+            report.reclaimed_bytes,
+            report.retained_bytes
+        ),
+        (1, 12, bytes.len() as u64)
+    );
+}
+
+#[tokio::test]
 async fn test_blob_gc_retention_union_at_engine_level() {
     let (instance, _admin) = instance_with_admin().await.unwrap();
     let cid = instance

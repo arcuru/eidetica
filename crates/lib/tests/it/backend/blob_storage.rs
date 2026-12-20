@@ -827,13 +827,14 @@ async fn test_blob_eviction_rechecks_pins_after_selection() {
 
     let snapshot = backend.pinned_cids().await.unwrap();
     assert!(!snapshot.contains(&cid));
-    assert_eq!(backend.all_blob_meta().await.unwrap()[0].cid, cid);
+    let observed = backend.all_blob_meta().await.unwrap().pop().unwrap();
+    assert_eq!(observed.cid, cid);
     backend.pin_blob("owner", "db", &cid).await.unwrap();
-    assert!(!backend.evict_blob(&cid).await.unwrap());
+    assert!(!backend.evict_blob(&observed).await.unwrap());
     assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(bytes));
 
     assert!(backend.unpin_blob("owner", "db", &cid).await.unwrap());
-    assert!(backend.evict_blob(&cid).await.unwrap());
+    assert!(backend.evict_blob(&observed).await.unwrap());
     assert_eq!(backend.get_blob(&cid).await.unwrap(), None);
 }
 

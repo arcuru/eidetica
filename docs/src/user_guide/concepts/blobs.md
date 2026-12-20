@@ -74,7 +74,7 @@ Otherwise GC evicts eligible blobs in least-recently-used order until the total 
 The default grace window is 60 seconds since the last put or successful read.
 Built-in engines record an Instance put's recency as part of publication.
 GC shares a lock with publication, reads and access stamping, so it cannot collect a blob between reading its bytes and refreshing its recency.
-Candidate selection is not final: the engine rechecks pins at eviction so a newly pinned blob is kept.
+At eviction the engine rechecks pins, size, recency and physical generation, and skips candidates that are no longer eligible.
 For file-backed blobs the engine commits the row deletion durably before unlinking its file.
 Reports contain aggregate counts and byte totals, never a hosted CID inventory.
 Collection is explicit; it does not scan for or remove orphan files left by interrupted writes/deletes.
