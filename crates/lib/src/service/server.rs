@@ -2184,6 +2184,9 @@ mod tests {
         }
     }
 
+    // Fixture creation and the handshake are not part of the reply liveness budget.
+    const SDK_REPLY_SETUP_WATCHDOG: Duration = Duration::from_secs(30);
+
     async fn sdk_reply_connection(
         shutdown_after_fault: Option<oneshot::Sender<()>>,
     ) -> (RemoteConnection, tokio::task::JoinHandle<crate::Result<()>>) {
@@ -2223,11 +2226,13 @@ mod tests {
     #[tokio::test]
     async fn test_sdk_reply_write_failure_retires_connection() {
         let (shutdown, observed_shutdown) = oneshot::channel();
+        let (client, handler) = tokio::time::timeout(
+            SDK_REPLY_SETUP_WATCHDOG,
+            sdk_reply_connection(Some(shutdown)),
+        )
+        .await
+        .expect("SDK reply-write fixture setup and handshake did not complete");
         let watchdog = Duration::from_secs(5);
-        let (client, handler) =
-            tokio::time::timeout(watchdog, sdk_reply_connection(Some(shutdown)))
-                .await
-                .expect("SDK handshake did not complete");
 
         // The SDK queues its response waiter before sending this single request.
         // Keep the client alive and issue no other request or shutdown.
@@ -2252,8 +2257,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_sdk_reply_write_keeps_connection_usable() {
+        let (client, handler) =
+            tokio::time::timeout(SDK_REPLY_SETUP_WATCHDOG, sdk_reply_connection(None))
+                .await
+                .expect("SDK reply-write fixture setup and handshake did not complete");
+
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (client, handler) = sdk_reply_connection(None).await;
             assert!(client.get_instance_metadata().await.unwrap().is_some());
             assert!(client.get_instance_metadata().await.unwrap().is_some());
             drop(client);
