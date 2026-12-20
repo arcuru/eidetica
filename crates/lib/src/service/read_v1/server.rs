@@ -309,7 +309,7 @@ impl ReadService {
                 Err(Status::invalid_argument("request must end after proof"))?;
             }
             drop(input);
-            let _permit = proof_lease.take()?;
+            let permit = proof_lease.take()?;
             let operation = match op {
                 EntryOp::GetEntry => StateOperation::GetEntry { id: &id },
                 EntryOp::VerifyEntrySignature => StateOperation::VerifyEntrySignature { id: &id },
@@ -319,7 +319,7 @@ impl ReadService {
                 return;
             }
             let deadline = Instant::now() + WORK_TIMEOUT;
-            yield point_result(_permit, deadline, evaluate_point(&instance, op, &plan, &id)).await?;
+            yield point_result(permit, deadline, evaluate_point(&instance, op, &plan, &id, deadline)).await?;
         })
     }
 }
@@ -329,7 +329,13 @@ pub(super) async fn point_result(
     deadline: Instant,
     work: impl Future<Output = crate::Result<entry_result::Outcome>>,
 ) -> Result<EntryFrame, Status> {
-    match tokio::time::timeout_at(deadline, work).await {
+    // timeout_at bounds pending I/O but polls the inner future first. A ready
+    // poll can overrun the deadline, even when returning a miss or an error.
+    let result = tokio::time::timeout_at(deadline, work).await;
+    if Instant::now() >= deadline {
+        return entry_failure(ReadError::Limit);
+    }
+    match result {
         Ok(Ok(outcome)) => Ok(entry_terminal(outcome)),
         Ok(Err(error)) => entry_error(error),
         Err(_) => entry_failure(ReadError::Limit),
@@ -341,7 +347,13 @@ async fn evaluate_point(
     op: EntryOp,
     plan: &Plan,
     id: &ID,
+    deadline: Instant,
 ) -> crate::Result<entry_result::Outcome> {
+    let limits = super::point::PointLimits {
+        deadline,
+        evidence_bytes: CAPTURE_BYTES,
+        entry_bytes: ENTRY_BYTES,
+    };
     let Plan {
         key,
         identity,
@@ -349,16 +361,7 @@ async fn evaluate_point(
     } = plan;
     match op {
         EntryOp::GetEntry => {
-            let entry = super::point::lookup(
-                instance,
-                key,
-                identity,
-                database,
-                id,
-                CAPTURE_BYTES,
-                ENTRY_BYTES,
-            )
-            .await?;
+            let entry = super::point::lookup(instance, key, identity, database, id, limits).await?;
             let bytes = entry.canonical_bytes()?;
             if bytes.len() > ENTRY_BYTES {
                 return Err(StateError::Limit.into());
@@ -366,16 +369,7 @@ async fn evaluate_point(
             Ok(entry_result::Outcome::Data(bytes))
         }
         EntryOp::VerifyEntrySignature => {
-            let valid = super::point::verify(
-                instance,
-                key,
-                identity,
-                database,
-                id,
-                CAPTURE_BYTES,
-                ENTRY_BYTES,
-            )
-            .await?;
+            let valid = super::point::verify(instance, key, identity, database, id, limits).await?;
             Ok(entry_result::Outcome::SignatureValid(valid))
         }
     }

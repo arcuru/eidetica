@@ -22,6 +22,18 @@ use crate::{
 };
 use tokio::{sync::watch, time::timeout};
 
+fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(30)
+}
+
+fn limits(evidence_bytes: usize, entry_bytes: usize) -> super::PointLimits {
+    super::PointLimits {
+        deadline: deadline(),
+        evidence_bytes,
+        entry_bytes,
+    }
+}
+
 async fn append(db: &Database, value: i64) -> Result<ID> {
     let tx = db.new_transaction().await?;
     tx.get_store::<DocStore>("content")
@@ -123,8 +135,9 @@ async fn cancelling_point_work_releases_authority_and_admission() -> Result<()> 
     {
         let permit = reads.clone().try_acquire_owned().unwrap();
         let (started, waiting) = tokio::sync::oneshot::channel();
+        let deadline = deadline();
         let work = with_member(
-            IndexedAuthority::for_point(&instance, 65536)?,
+            IndexedAuthority::for_point(&instance, 65536, deadline)?,
             &member,
             &identity,
             tree,
@@ -135,7 +148,6 @@ async fn cancelling_point_work_releases_authority_and_admission() -> Result<()> 
                 std::future::pending().await
             },
         );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut response = std::pin::pin!(point_result(permit, deadline, work));
         tokio::select! {
             result = &mut response => panic!("unexpected completion: {result:?}"),
@@ -145,7 +157,29 @@ async fn cancelling_point_work_releases_authority_and_admission() -> Result<()> 
         assert_eq!(reads.available_permits(), 0);
     }
     let _permit = reads.try_acquire_owned().unwrap();
-    lookup(&instance, &member, &identity, tree, tree, 65536, 65536).await?;
+    // Even without the server's timeout wrapper, stop before evaluation.
+    assert!(matches!(
+        with_member(
+            IndexedAuthority::for_point(&instance, 65536, tokio::time::Instant::now())?,
+            &member,
+            &identity,
+            tree,
+            tree,
+            65536,
+            never_evaluate,
+        )
+        .await,
+        Err(Error::State(StateError::Limit))
+    ));
+    lookup(
+        &instance,
+        &member,
+        &identity,
+        tree,
+        tree,
+        limits(65536, 65536),
+    )
+    .await?;
     Ok(())
 }
 
@@ -162,11 +196,12 @@ async fn direct_lookup_checks_both_trees_before_revealing_size_or_membership() -
     let tree = db.root_id();
     let tip = append(&db, 1).await?;
     let missing = ID::from_bytes("missing");
-    let read =
-        async |id: &ID, cap| lookup(&instance, &member, &identity, tree, id, 65536, cap).await;
+    let read = async |id: &ID, cap| {
+        lookup(&instance, &member, &identity, tree, id, limits(65536, cap)).await
+    };
     let evaluate = async |id: &ID| {
         with_member(
-            IndexedAuthority::for_point(&instance, 65536)?,
+            IndexedAuthority::for_point(&instance, 65536, deadline())?,
             &member,
             &identity,
             tree,
@@ -245,7 +280,7 @@ async fn unsettled_point_read_is_not_a_signature_verdict() -> Result<()> {
     let signature = crate::auth::crypto::sign_entry(&entry, &PrivateKey::generate())?;
     let invalid = entry.with_auth(|auth| auth.signature = Some(signature));
     let other = invalid.id();
-    let mut authority = IndexedAuthority::for_point(&instance, 65536)?;
+    let mut authority = IndexedAuthority::for_point(&instance, 65536, deadline())?;
     require_read(&mut authority, &member, &identity, tree).await?;
     instance.require_local_engine()?.put(invalid).await?;
     assert!(matches!(
@@ -259,12 +294,20 @@ async fn unsettled_point_read_is_not_a_signature_verdict() -> Result<()> {
     for (id, valid) in [(&tip, true), (&other, false)] {
         assert_eq!(db.verify_entry_signature(id).await?, valid);
         assert!(matches!(
-            lookup(&instance, &member, &identity, tree, id, 65536, 65536).await,
+            lookup(
+                &instance,
+                &member,
+                &identity,
+                tree,
+                id,
+                limits(65536, 65536)
+            )
+            .await,
             Err(Error::State(StateError::UnavailableHistory))
         ));
         assert!(matches!(
             with_member(
-                IndexedAuthority::for_point(&instance, 65536)?,
+                IndexedAuthority::for_point(&instance, 65536, deadline())?,
                 &member,
                 &identity,
                 tree,
@@ -323,7 +366,7 @@ async fn incomplete_raw_sibling_blocks_point_evaluation() -> Result<()> {
     instance.require_local_engine()?.put(incomplete).await?;
     assert!(matches!(
         with_member(
-            IndexedAuthority::for_point(&instance, 65536)?,
+            IndexedAuthority::for_point(&instance, 65536, deadline())?,
             &member,
             &identity,
             tree,
@@ -355,7 +398,7 @@ async fn point_evaluation_rechecks_cuts_before_returning_any_result() -> Result<
             .build()?;
         let mut evaluated = false;
         let result = with_member(
-            IndexedAuthority::for_point(&instance, 65536)?,
+            IndexedAuthority::for_point(&instance, 65536, deadline())?,
             &member,
             &identity,
             tree,
@@ -384,7 +427,7 @@ async fn point_evaluation_rechecks_cuts_before_returning_any_result() -> Result<
     for verdict in [true, false] {
         assert_eq!(
             with_member(
-                IndexedAuthority::for_point(&instance, 65536)?,
+                IndexedAuthority::for_point(&instance, 65536, deadline())?,
                 &member,
                 &identity,
                 tree,
@@ -406,7 +449,7 @@ async fn point_bounds_initial_and_rechecked_frontiers() -> Result<()> {
     let dependency = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
     let tree = dependency.root_id();
     let floor = crate::Snapshot::from([tree.clone()]);
-    let mut authority = IndexedAuthority::for_point(&instance, 65536)?;
+    let mut authority = IndexedAuthority::for_point(&instance, 65536, deadline())?;
     authority.current_auth(db.root_id(), None).await?;
     authority.current_auth(tree, Some(&floor)).await?;
     // Lower-level maintenance can change the raw cut despite an Instance guard.
@@ -420,7 +463,7 @@ async fn point_bounds_initial_and_rechecked_frontiers() -> Result<()> {
     }
     for result in [
         authority.recheck().await,
-        IndexedAuthority::for_point(&instance, 65536)?
+        IndexedAuthority::for_point(&instance, 65536, deadline())?
             .current_auth(tree, Some(&floor))
             .await
             .map(|_| ()),
@@ -487,8 +530,7 @@ async fn delegated_lookup_matches_native_current_authority() -> Result<()> {
             &identity,
             tree,
             &tip,
-            bytes,
-            entry_bytes,
+            limits(bytes, entry_bytes),
         )
     };
 
@@ -510,8 +552,7 @@ async fn delegated_lookup_matches_native_current_authority() -> Result<()> {
             &overlong,
             tree,
             &tip,
-            usize::MAX,
-            entry_bytes
+            limits(usize::MAX, entry_bytes)
         )
         .await,
         Err(Error::State(StateError::Denied))
@@ -566,7 +607,9 @@ async fn check_live_settings_height(
             .with_auth(|auth| auth.key = settings_owner.identity().clone())
             .sign(settings_owner.signing_key())?;
         let id = entry.id();
-        instance.put_remote_entries(settings_tree, vec![entry]).await?;
+        instance
+            .put_remote_entries(settings_tree, vec![entry])
+            .await?;
         assert!(
             backend
                 .verified_snapshot(settings_tree)
@@ -593,7 +636,10 @@ async fn check_live_settings_height(
                 assert_eq!(signature.unwrap(), verdict);
             } else {
                 assert!(matches!(entry, Err(ReadError::Refused)), "{entry:?}");
-                assert!(matches!(signature, Err(ReadError::Refused)), "{signature:?}");
+                assert!(
+                    matches!(signature, Err(ReadError::Refused)),
+                    "{signature:?}"
+                );
             }
         })
         .await;
@@ -653,14 +699,24 @@ async fn historical_signature_checks_pins_and_charges_parent_evidence() -> Resul
     let bytes = root.canonical_bytes()?.len();
     for id in [tree, &tip] {
         assert!(db.verify_entry_signature(id).await?);
-        assert!(super::verify(&instance, &member, &identity, tree, id, 2 * bytes, 65536).await?);
+        assert!(
+            super::verify(
+                &instance,
+                &member,
+                &identity,
+                tree,
+                id,
+                limits(2 * bytes, 65536)
+            )
+            .await?
+        );
     }
     // The live gate and historical parent fetch the same root twice.
     assert!(
-        matches!(super::verify(&instance, &member, &identity, tree, &tip, 2 * bytes - 1, 65536).await,
+        matches!(super::verify(&instance, &member, &identity, tree, &tip, limits(2 * bytes - 1, 65536)).await,
         Err(Error::Backend(err)) if matches!(*err, BackendError::EntryTooLarge { .. }))
     );
-    let mut authority = IndexedAuthority::for_verdict(&instance, 65536)?;
+    let mut authority = IndexedAuthority::for_verdict(&instance, 65536, deadline())?;
     require_read(&mut authority, &member, &identity, tree).await?;
     let valid = db.get_entry(&tip).await?;
     let bad_signature = sign_entry(&valid, &PrivateKey::generate())?;
@@ -696,9 +752,19 @@ async fn excessive_signature_candidates_are_not_a_negative_verdict() -> Result<(
     let (admin, member) = generate_keypair();
     let identity = SigKey::from_pubkey(&member);
     let db = Database::create(&instance, admin, Doc::new()).await?;
+    let (reader, public) = generate_keypair();
+    let name = SigKey::from_name("device");
+    let native = db
+        .clone()
+        .with_key(DatabaseKey::with_identity(reader, name.clone()));
     for count in [64, 1] {
         let tx = db.new_transaction().await?;
         let settings = tx.get_settings()?;
+        if count == 64 {
+            settings
+                .set_global_auth_key(AuthKey::active(None, Permission::Read))
+                .await?;
+        }
         for _ in 0..count {
             settings
                 .set_auth_key(
@@ -709,17 +775,30 @@ async fn excessive_signature_candidates_are_not_a_negative_verdict() -> Result<(
         }
         tx.commit().await?;
         let id = append(&db, count).await?;
-        let invalid = db.get_entry(&id).await?.with_auth(|auth| {
-            auth.key = SigKey::Direct {
-                hint: KeyHint::from_name("device"),
-            };
-        });
-        let mut authority = IndexedAuthority::for_verdict(&instance, 65536)?;
+        // Native lookup can still use the wildcard. An exhausted point lookup
+        // must not silently fall through to that grant.
+        assert_eq!(native.current_permission().await?, Permission::Read);
+        let live = lookup(
+            &instance,
+            &public,
+            &name,
+            db.root_id(),
+            &id,
+            limits(65536, 65536),
+        )
+        .await;
+        let invalid = db
+            .get_entry(&id)
+            .await?
+            .with_auth(|auth| auth.key = name.clone());
+        let mut authority = IndexedAuthority::for_verdict(&instance, 65536, deadline())?;
         require_read(&mut authority, &member, &identity, db.root_id()).await?;
         let verdict = super::historical(&mut authority, &member, &identity, invalid).await;
         if count == 64 {
+            assert_eq!(live?.id(), id);
             assert!(!verdict?);
         } else {
+            assert!(matches!(live, Err(Error::State(StateError::Limit))));
             assert!(matches!(verdict, Err(Error::State(StateError::Limit))));
         }
     }
@@ -738,7 +817,15 @@ async fn historical_work_limit_is_not_a_negative_signature() -> Result<()> {
         tip = append(&db, i as i64).await?;
     }
     let check = async |id: &ID| {
-        super::verify(&instance, &member, &identity, tree, id, usize::MAX, 65536).await
+        super::verify(
+            &instance,
+            &member,
+            &identity,
+            tree,
+            id,
+            limits(usize::MAX, 65536),
+        )
+        .await
     };
     assert!(check(&tip).await?);
     let next = append(&db, -1).await?;
@@ -767,8 +854,7 @@ async fn direct_settings_signature_requires_live_pointer_read() -> Result<()> {
             &identity,
             db.root_id(),
             &tip,
-            65536,
-            65536,
+            limits(65536, 65536),
         )
     };
     assert!(db.verify_entry_signature(&tip).await?);
@@ -828,13 +914,22 @@ async fn nested_delegated_signature_matches_native_history_and_requires_live_rea
     ));
     let original = append(&old_writer, 1).await?;
     let tree = db.root_id();
-    let verify =
-        async |id: &ID| super::verify(&instance, &member, &identity, tree, id, 65536, 65536).await;
+    let verify = async |id: &ID| {
+        super::verify(
+            &instance,
+            &member,
+            &identity,
+            tree,
+            id,
+            limits(65536, 65536),
+        )
+        .await
+    };
     assert!(db.verify_entry_signature(&original).await?);
     assert!(verify(&original).await?);
     {
         let valid = db.get_entry(&original).await?;
-        let mut authority = IndexedAuthority::for_verdict(&instance, 65536)?;
+        let mut authority = IndexedAuthority::for_verdict(&instance, 65536, deadline())?;
         require_read(&mut authority, &member, &identity, tree).await?;
         let mut missing = inner.clone();
         missing.tips = vec![ID::from_bytes("missing historical tip")];
@@ -899,7 +994,7 @@ async fn nested_delegated_signature_matches_native_history_and_requires_live_rea
     assert!(verify_entry_signature(&regressed, &signer_public).is_ok());
     {
         // Keep the synthetic entry off the backend so the Read cuts stay settled.
-        let mut authority = IndexedAuthority::for_verdict(&instance, 65536)?;
+        let mut authority = IndexedAuthority::for_verdict(&instance, 65536, deadline())?;
         require_read(&mut authority, &member, &identity, tree).await?;
         assert!(
             !super::historical(&mut authority, &member, &identity, regressed).await?,
@@ -923,9 +1018,16 @@ async fn nested_delegated_signature_matches_native_history_and_requires_live_rea
     revoke.commit().await?;
     assert!(db.verify_entry_signature(&original).await?);
     assert_eq!(
-        lookup(&instance, &member, &identity, tree, &original, 65536, 65536)
-            .await?
-            .id_ref(),
+        lookup(
+            &instance,
+            &member,
+            &identity,
+            tree,
+            &original,
+            limits(65536, 65536)
+        )
+        .await?
+        .id_ref(),
         &original
     );
     assert!(matches!(

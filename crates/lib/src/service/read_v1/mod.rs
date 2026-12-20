@@ -10,7 +10,10 @@
 //! historical verdict requires readable proof dependencies and settled local
 //! history. It limits each proof closure to 64 Entries and 1024 links, and
 //! each call to 256 evidence reads and a 32 MiB evidence budget. The target
-//! Entry is capped at 131060 canonical bytes. Exhausted limits and incomplete
+//! Entry is capped at 131060 canonical bytes. Point reads bound name hints to
+//! 64 candidates, refuse Settings heights beyond signed 64-bit range, and
+//! share one 30-second work deadline after admission. Synchronous checks are
+//! cooperative, not preemptive. Exhausted limits and incomplete
 //! history do not produce a negative signature verdict.
 
 mod client;

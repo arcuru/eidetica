@@ -95,11 +95,20 @@ impl KeyResolver {
         hint: &KeyHint,
         auth_settings: &AuthSettings,
     ) -> Result<Vec<ResolvedAuth>> {
+        self.resolve_direct_key_with_work(hint, auth_settings, super::ValidationWork::default())
+    }
+
+    pub(crate) fn resolve_direct_key_with_work(
+        &mut self,
+        hint: &KeyHint,
+        auth_settings: &AuthSettings,
+        work: super::ValidationWork,
+    ) -> Result<Vec<ResolvedAuth>> {
         // Use AuthSettings.resolve_hint which handles:
         // - Global permission (returns single match with actual pubkey)
         // - Direct pubkey lookup (returns single match)
         // - Name lookup (may return multiple matches)
-        let matches = auth_settings.resolve_hint(hint)?;
+        let matches = auth_settings.resolve_hint_with_work(hint, work)?;
         if matches.is_empty() {
             return Err(AuthError::KeyNotFound {
                 key_name: format!("hint({:?})", hint.hint_type()),
