@@ -1278,19 +1278,84 @@ const INLINE_BLOB_THRESHOLD: u64 = 16 * 1024;
 fn parse_file_id(file_id: Option<String>) -> Result<Option<Uuid>> {
     file_id
         .map(|id| {
-            Uuid::parse_str(&id).map_err(|_| {
-                BackendError::StateInconsistency {
-                    reason: "invalid blob file ID".into(),
-                }
-                .into()
-            })
+            Uuid::parse_str(&id)
+                .ok()
+                .filter(|parsed| parsed.to_string() == id)
+                .ok_or_else(|| {
+                    BackendError::StateInconsistency {
+                        reason: "noncanonical or invalid blob file ID".into(),
+                    }
+                    .into()
+                })
         })
         .transpose()
 }
 
+async fn verify_file_owner(conn: &mut sqlx::AnyConnection, cid: &str, id: Uuid) -> Result<()> {
+    // Compare paths, not just raw strings: corrupted rows can use a UUID alias
+    // that older readers would resolve to the same canonical file name.
+    let peer: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM blobs WHERE cid <> $1 AND
+         replace(replace(replace(replace(lower(file_id), 'urn:uuid:', ''), '{', ''), '}', ''), '-', '') = $2
+         LIMIT 1",
+    )
+    .bind(cid)
+    .bind(id.simple().to_string())
+    .fetch_optional(conn)
+    .await
+    .sql_context("Failed to check blob file ownership")?;
+    if peer.is_some() {
+        return Err(BackendError::StateInconsistency {
+            reason: format!("ambiguous ownership of blob file {id}"),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+async fn blob_write_connection(
+    backend: &SqlxBackend,
+) -> Result<sqlx::pool::PoolConnection<sqlx::Any>> {
+    let mut conn = backend
+        .pool()
+        .acquire()
+        .await
+        .sql_context("Failed to acquire blob write connection")?;
+    if backend.is_sqlite() && backend._owner.is_some() && backend.blob_dir().is_some() {
+        // Before retiring an old generation the new pointer (or deletion)
+        // must survive a crash. Do not return this changed setting to the pool.
+        conn.close_on_drop();
+        sqlx::query("PRAGMA synchronous = FULL")
+            .execute(&mut *conn)
+            .await
+            .sql_context("Failed to enable durable blob writes")?;
+    }
+    Ok(conn)
+}
+
+async fn require_durable_file_commit(
+    backend: &SqlxBackend,
+    conn: &mut sqlx::AnyConnection,
+) -> Result<()> {
+    if backend.is_postgres() {
+        sqlx::query("SET LOCAL synchronous_commit = on")
+            .execute(conn)
+            .await
+            .sql_context("Failed to enable durable blob writes")?;
+    }
+    Ok(())
+}
+
 /// Store verified bytes under their content address. The file is durable before
 /// the row can commit; an interrupted publication can leave only an orphan.
-pub async fn put_blob(backend: &SqlxBackend, cid: &ID, data: Vec<u8>) -> Result<()> {
+pub async fn put_blob(
+    backend: &SqlxBackend,
+    cid: &ID,
+    data: Vec<u8>,
+    accessed: Option<i64>,
+) -> Result<()> {
+    crate::backend::validate_blob_size(data.len())?;
+    crate::backend::verify_blob_cid(cid, &data)?;
     let size = data.len() as i64;
     let outboard = crate::blob::bao::compute_outboard(&data);
     // Physical files belong to a row generation, not a CID. Two databases
@@ -1300,11 +1365,9 @@ pub async fn put_blob(backend: &SqlxBackend, cid: &ID, data: Vec<u8>) -> Result<
         .then(Uuid::new_v4);
     let inline_data = proposed_id.is_none().then_some(data.as_slice());
 
-    let mut tx = backend
-        .pool()
-        .begin()
-        .await
-        .sql_context("Failed to begin blob put")?;
+    let _files = backend.blob_files.write().await;
+    let mut conn = blob_write_connection(backend).await?;
+    let mut tx = conn.begin().await.sql_context("Failed to begin blob put")?;
     let cid = cid.to_string();
     let inserted = sqlx::query(
         "INSERT INTO blobs (cid, size, file_id, data, outboard) VALUES ($1, $2, $3, $4, $5)
@@ -1321,8 +1384,8 @@ pub async fn put_blob(backend: &SqlxBackend, cid: &ID, data: Vec<u8>) -> Result<
     .rows_affected()
         != 0;
 
-    let file_id = if inserted {
-        proposed_id
+    let (file_id, previous) = if inserted {
+        (proposed_id, None)
     } else {
         // Follow the existing row's tier (including reopen without a tier).
         // Hold the row stable through republication. SQLite is already holding
@@ -1337,26 +1400,47 @@ pub async fn put_blob(backend: &SqlxBackend, cid: &ID, data: Vec<u8>) -> Result<
             .fetch_one(&mut *tx)
             .await
             .sql_context("Failed to read existing blob tier")?;
-        let file_id = parse_file_id(file_id)?;
+        let previous = parse_file_id(file_id)?;
+        if let Some(old) = previous {
+            verify_file_owner(&mut tx, &cid, old).await?;
+        }
+        let file_id = previous.map(|_| Uuid::new_v4());
         // A matching key doesn't guarantee intact bytes or Bao metadata.
-        // Repair in place so the file generation, recency and pins survive.
+        // Switch generations in SQL, without touching the committed file.
         sqlx::query(
-            "UPDATE blobs SET size = $2, data = $3, outboard = $4 WHERE cid = $1 RETURNING 1",
+            "UPDATE blobs SET size = $2, data = $3, outboard = $4, file_id = $5
+             WHERE cid = $1 RETURNING 1",
         )
         .bind(&cid)
         .bind(size)
         .bind(file_id.is_none().then_some(data.as_slice()))
         .bind(&outboard)
+        .bind(file_id.map(|id| id.to_string()))
         .fetch_one(&mut *tx)
         .await
         .sql_context("Failed to repair existing blob")?;
-        file_id
+        (file_id, previous)
     };
-    if let Some(file_id) = file_id {
-        let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
-        super::blob_disk::write_atomic(dir, file_id, &data).await?;
+    if let Some(now) = accessed {
+        stamp_blob_accessed(&mut *tx, &cid, now).await?;
     }
-    tx.commit().await.sql_context("Failed to commit blob put")
+    let disk = if let Some(file_id) = file_id {
+        let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
+        require_durable_file_commit(backend, &mut tx).await?;
+        super::blob_disk::write_atomic(dir, file_id, &data).await?;
+        Some(dir)
+    } else {
+        None
+    };
+    tx.commit().await.sql_context("Failed to commit blob put")?;
+    if let (Some(dir), Some(previous)) = (disk, previous)
+        && let Err(error) = super::blob_disk::delete(dir, previous).await
+    {
+        // Publication already succeeded. Failure to retire the now unreachable
+        // file leaves an orphan, not a failed put or a dangling row.
+        tracing::warn!(%previous, %error, "Failed to retire superseded blob file");
+    }
+    Ok(())
 }
 
 /// Read a byte range of a blob's `data` without materializing the whole blob,
@@ -1406,6 +1490,7 @@ pub async fn get_blob_range(
          FROM candidate"
     };
 
+    let _files = backend.blob_files.read().await;
     let row = sqlx::query_as::<_, (i64, Option<String>, Option<i64>, Option<Vec<u8>>)>(sql)
         .bind(cid.to_string())
         .bind(cap as i64)
@@ -1530,14 +1615,21 @@ pub async fn has_blob(backend: &SqlxBackend, cid: &ID) -> Result<bool> {
 }
 
 /// Stamp a blob's `last_accessed` to `now_ms` (epoch ms). No-op if the blob is
-/// not held locally. Called on every put and every local read hit so LRU
-/// eviction reflects recency.
+/// not held locally. Successful local read hits use this so LRU eviction
+/// reflects recency; Instance puts stamp in their publication transaction.
 pub async fn touch_blob_accessed(backend: &SqlxBackend, cid: &ID, now_ms: i64) -> Result<()> {
-    let pool = backend.pool();
+    stamp_blob_accessed(backend.pool(), &cid.to_string(), now_ms).await
+}
+
+async fn stamp_blob_accessed<'e>(
+    conn: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    cid: &str,
+    now_ms: i64,
+) -> Result<()> {
     sqlx::query("UPDATE blobs SET last_accessed = $1 WHERE cid = $2")
         .bind(now_ms)
-        .bind(cid.to_string())
-        .execute(pool)
+        .bind(cid)
+        .execute(conn)
         .await
         .sql_context("Failed to touch blob access time")?;
     Ok(())
@@ -1547,21 +1639,8 @@ pub async fn touch_blob_accessed(backend: &SqlxBackend, cid: &ID, now_ms: i64) -
 /// for a conditional delete so a pin established after candidate selection
 /// still retains the blob.
 pub async fn delete_blob(backend: &SqlxBackend, cid: &ID, only_unpinned: bool) -> Result<bool> {
-    let mut conn = backend
-        .pool()
-        .acquire()
-        .await
-        .sql_context("Failed to acquire blob delete connection")?;
-    if backend.is_sqlite() && backend._owner.is_some() && backend.blob_dir().is_some() {
-        // WAL/NORMAL can acknowledge a commit before syncing it. Use FULL on
-        // this connection only, and never return the changed setting to the
-        // pool, even if the future is cancelled.
-        conn.close_on_drop();
-        sqlx::query("PRAGMA synchronous = FULL")
-            .execute(&mut *conn)
-            .await
-            .sql_context("Failed to enable durable blob deletion")?;
-    }
+    let _files = backend.blob_files.write().await;
+    let mut conn = blob_write_connection(backend).await?;
     let mut tx = if backend.is_sqlite() {
         conn.begin().await
     } else {
@@ -1584,8 +1663,9 @@ pub async fn delete_blob(backend: &SqlxBackend, cid: &ID, only_unpinned: bool) -
     } else {
         "DELETE FROM blobs WHERE cid = $1 RETURNING file_id"
     };
+    let cid = cid.to_string();
     let row: Option<(Option<String>,)> = sqlx::query_as(query)
-        .bind(cid.to_string())
+        .bind(&cid)
         .fetch_optional(&mut *tx)
         .await
         .sql_context("Failed to delete blob")?;
@@ -1593,13 +1673,9 @@ pub async fn delete_blob(backend: &SqlxBackend, cid: &ID, only_unpinned: bool) -
         return Ok(false);
     };
     let disk = if let Some(file_id) = parse_file_id(file_id)? {
+        verify_file_owner(&mut tx, &cid, file_id).await?;
         let dir = backend.blob_dir().ok_or_else(disk_tier_unavailable)?;
-        if backend.is_postgres() {
-            sqlx::query("SET LOCAL synchronous_commit = on")
-                .execute(&mut *tx)
-                .await
-                .sql_context("Failed to enable durable blob deletion")?;
-        }
+        require_durable_file_commit(backend, &mut tx).await?;
         Some((dir, file_id))
     } else {
         None

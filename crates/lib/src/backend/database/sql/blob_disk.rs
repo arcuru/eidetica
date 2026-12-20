@@ -69,12 +69,8 @@ impl Drop for StagingPath {
     }
 }
 
-/// Write a blob's bytes to its backing file atomically.
-///
-/// Always publish the verified bytes, even if the final path already exists:
-/// an earlier write may have been cancelled before syncing its rename, or the
-/// existing file may be corrupt. A same-directory temporary file keeps the
-/// rename on one device.
+/// Publish verified bytes for a fresh generation. A same-directory temporary
+/// file keeps the rename on one device.
 pub async fn write_atomic(dir: &Path, file_id: Uuid, data: &[u8]) -> Result<()> {
     let final_path = blob_path(dir, file_id);
     tokio::fs::create_dir_all(dir).await.map_err(io_err)?;
@@ -82,12 +78,11 @@ pub async fn write_atomic(dir: &Path, file_id: Uuid, data: &[u8]) -> Result<()> 
     let (mut file, staging) = StagingPath::create(dir).await?;
     file.write_all(data).await.map_err(io_err)?;
     // Tokio can defer write errors until flush. Surface them before
-    // syncing or replacing the published file.
+    // syncing or publishing the file.
     file.flush().await.map_err(io_err)?;
     file.sync_all().await.map_err(io_err)?;
     drop(file);
 
-    // Atomic publish. A re-put can replace a damaged file at the same path.
     staging.publish(&final_path).await?;
 
     // Durably persist the rename itself: POSIX does not guarantee a rename (or

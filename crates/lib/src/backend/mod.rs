@@ -1187,6 +1187,15 @@ pub trait BackendImpl: Send + Sync + Any {
     /// * `data` - The opaque blob bytes.
     async fn put_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()>;
 
+    /// Publish a blob and record its access time for an Instance put.
+    /// Built-in engines do both atomically. The default preserves the previous
+    /// two-step behavior for custom backends that haven't implemented this seam.
+    #[doc(hidden)]
+    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, now_ms: i64) -> Result<()> {
+        self.put_blob(cid, data).await?;
+        self.touch_blob_accessed(cid, now_ms).await
+    }
+
     /// Fetch a blob by content address from local storage.
     ///
     /// Returns `Ok(None)` if the blob is not held locally. Bytes returned are

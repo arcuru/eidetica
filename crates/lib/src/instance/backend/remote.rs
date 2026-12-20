@@ -358,7 +358,7 @@ impl Backend for RemoteBackend {
             .await
     }
 
-    async fn put_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()> {
+    async fn put_blob(&self, cid: &ID, data: Vec<u8>, _now_ms: i64) -> Result<()> {
         // Blobs are global/unscoped: the op carries no `root_id` and
         // no acting identity, only an authenticated connection. The daemon
         // re-verifies `cid == hash(data)`.

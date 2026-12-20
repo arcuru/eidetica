@@ -1177,7 +1177,7 @@ impl Instance {
     /// The returned [`ID`] is the raw-codec (`0x55`) BLAKE3 CID of the bytes;
     /// embed it (as a string, or inside a typed reference) in any store value
     /// to "attach" the blob. Idempotent — the same bytes always yield the same
-    /// CID and a re-store is a no-op (content-addressed dedup). This does NOT
+    /// CID; a re-store refreshes access time without adding another blob. This does NOT
     /// commit anything to the DAG: the caller embeds the returned CID in a
     /// store value and commits that entry normally.
     ///
@@ -1248,20 +1248,12 @@ impl Instance {
         .await
     }
 
-    /// The single blob-persist path: write bytes through the seam (which
-    /// re-verifies the content address) and stamp `last_accessed` to *now* so
-    /// LRU/GC see a fresh blob and the grace window protects it. Used by
-    /// local put and the daemon `PutBlob` handler. The
-    /// stamp is a no-op on a remote backend (no local engine) — there the
-    /// daemon stamps when it persists.
+    /// Publish verified bytes and stamp recency in the storage engine, under
+    /// the same lock as GC. A remote put uses the daemon's clock, not the client's.
     pub(crate) async fn persist_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()> {
         let _guard = self.inner.blob_lock.lock().await;
-        self.inner.backend.put_blob(cid, data).await?;
-        if let Some(engine) = self.inner.backend.local_engine() {
-            let now = self.inner.clock.now_millis() as i64;
-            engine.touch_blob_accessed(cid, now).await?;
-        }
-        Ok(())
+        let now = self.inner.clock.now_millis() as i64;
+        self.inner.backend.put_blob(cid, data, now).await
     }
 
     /// Local-only blob lookup; never consults sync peers.
