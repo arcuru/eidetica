@@ -2046,6 +2046,141 @@ async fn table_delivery_completes_signed_bounded_suffixes() -> crate::Result<()>
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
+async fn table_rejects_malformed_registry_at_either_cut_without_progress() -> crate::Result<()> {
+    use crate::{
+        Error,
+        backend::database::Sqlite,
+        constants::INDEX,
+        store::{StoreError, Table},
+    };
+
+    const STORE: &str = "team.rows";
+    let (instance, _) = Instance::create_backend(
+        Box::new(Sqlite::in_memory().await?),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await?;
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+    let tx = db.new_transaction().await?;
+    let rows = tx.get_store::<Table<String>>(STORE).await?;
+    rows.set("a", "old".into()).await?;
+    rows.set("b", "old".into()).await?;
+    let valid = Cut::from([tx.commit().await?]);
+
+    let mut malformed = Vec::new();
+    // Each fork keeps a valid type and payload but varies one metadata field.
+    for (path, value, reason) in [
+        ("config", "bad", "config is a non-empty Text"),
+        ("settings", "bad", "settings is not a Doc"),
+        (
+            "settings.height_strategy",
+            "bad",
+            "Failed to parse height_strategy",
+        ),
+    ] {
+        let tx = db.new_transaction_at(&valid).await?;
+        tx.get_store::<DocStore>(INDEX)
+            .await?
+            .set(format!("{STORE}.{path}"), value)
+            .await?;
+        let cut = Cut::from([tx.commit().await?]);
+        let native = table_fixture::cold_table::<String>(
+            &instance,
+            &db,
+            &verified(db.root_id().clone(), cut.clone()),
+            STORE,
+        )
+        .await;
+        assert!(
+            matches!(native, Err(Error::Store(e)) if matches!(e.as_ref(),
+                StoreError::DeserializationFailed { reason: actual, .. } if actual.contains(reason))),
+            "native Table should reject {path}"
+        );
+        malformed.push((path, cut));
+    }
+    let tx = db.new_transaction_at(&valid).await?;
+    tx.get_store::<DocStore>(INDEX)
+        .await?
+        .set(format!("{STORE}.config"), "{}")
+        .await?;
+    let legacy = Cut::from([tx.commit().await?]);
+    let native = table_fixture::cold_table::<String>(
+        &instance,
+        &db,
+        &verified(db.root_id().clone(), legacy.clone()),
+        STORE,
+    )
+    .await?;
+    assert_eq!(native.scan_page(None, 3).await?.rows.len(), 2);
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path)
+        .await?
+        .with_table_delivery();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = reads_client::ReadsClient::new(channel);
+    let caps = client
+        .get_capabilities(CapabilityRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let request = |target: &Cut, base: Option<&Cut>| {
+        let mode = if base.is_some() {
+            TableMode::Delta
+        } else {
+            TableMode::Page
+        };
+        let mut request = table_query(query(&key, db.root_id()), mode);
+        table(&mut request).max_rows = 1;
+        let selection = table(&mut request).selection.as_mut().unwrap();
+        selection.store = STORE.into();
+        selection.target = Some(snapshot(target));
+        selection.base = base.map(snapshot);
+        request
+    };
+    for (target, base) in [(&valid, None), (&legacy, None), (&legacy, Some(&valid))] {
+        let frames = signed_frames(&mut client, &key, request(target, base), &caps.producer).await;
+        assert!(
+            matches!(frames.as_slice(), [read_frame::Frame::Start(_), .., read_frame::Frame::End(end)]
+            if end.outcome == i32::from(Outcome::Complete) && end.table.is_some()),
+            "{frames:?}"
+        );
+    }
+    for (field, bad) in &malformed {
+        for (case, target, base) in [
+            ("Page", bad, None),
+            ("Delta target", bad, Some(&valid)),
+            ("Delta base", &valid, Some(bad)),
+        ] {
+            let frames =
+                signed_frames(&mut client, &key, request(target, base), &caps.producer).await;
+            assert!(
+                matches!(frames.as_slice(), [read_frame::Frame::End(end)]
+                if end.outcome == i32::from(Outcome::Unsupported)
+                    && end.context.is_none() && end.table.is_none()),
+                "{field} {case}: {frames:?}"
+            );
+        }
+    }
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
 async fn table_sdk_resumes_pinned_page_and_delta_after_sqlite_restart() -> crate::Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
 
