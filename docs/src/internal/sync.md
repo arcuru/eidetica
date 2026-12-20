@@ -145,9 +145,12 @@ For a full pull containing an invalid sibling, acquisition can request proof thr
 
 `Sync::sync_tree_snapshot_with_peer_as` offers a bounded historical pull and recursive proof acquisition without a reverse full-replica push.
 Historical requests do not enter the named-key grant/approval lifecycle or add read authority.
-The unbounded foreground API can also send entries back to the peer, but a successful pull does not authorize a reverse send.
+Unbounded foreground sync settles the incoming history, including its dependencies, before trying to send entries back.
+Authenticated sync also publishes the peer relationship after verifying the pull and checking any requested grant, before attempting the reverse send.
+A successful pull does not authorize a reverse send.
 If the recipient lacks Read, the transport does not support recipient proof, or the proof is invalid, sync skips the protected reverse send without undoing the completed pull.
-Operational failures, including transient I/O while exchanging the proof, are returned to the caller even though the pulled entries have already been stored. No protected reverse payload is sent on a failed proof exchange.
+Operational reverse-send failures, including transient I/O while exchanging the proof, are returned to the caller without undoing the settled pull or its published relationship.
+No protected reverse payload is sent on a failed proof exchange.
 
 ## Outgoing entries
 
