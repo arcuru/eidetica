@@ -179,6 +179,18 @@ async fn test_store_snapshot_at_matches_full_cut_through_verification_changes() 
     )
     .await;
 
+    // The last Verified consumer disappears, but both raw children remain.
+    backend
+        .update_verification_status(&right_id, VerificationStatus::Failed)
+        .await
+        .unwrap();
+    assert_verified_cut(
+        backend,
+        &tree,
+        std::slice::from_ref(&tree),
+        "consumed Store tips restored",
+    )
+    .await;
     backend.reset_local_verification().await.unwrap();
     assert_verified_cut(backend, &tree, &[], "trust reset").await;
     assert_verified_cut(backend, &other_tree, &[], "trust reset in second tree").await;
