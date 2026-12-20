@@ -559,6 +559,100 @@ async fn bounded_store_difference_refuses_conflicting_dotted_registrations() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn bounded_store_difference_validates_native_registration_metadata() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let mut index = Doc::new();
+    for (name, field, text) in [
+        ("config-text", "config", "not a Doc"),
+        ("settings-text", "settings", "not a Doc"),
+        ("bad-height", "settings.height_strategy", "not a strategy"),
+        ("legacy-empty", "config", "{}"),
+    ] {
+        let mut row = Doc::new();
+        row.set("type", DocStore::type_id());
+        row.set(field, text);
+        index.set(name, row);
+    }
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.commit().await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let native = db
+        .new_transaction_at(cut.snapshot())
+        .await?
+        .get_index()
+        .await?;
+    for name in ["config-text", "settings-text", "bad-height"] {
+        assert!(native.get_entry(name).await.is_err());
+        let result = reader
+            .read_store_difference(&cut, name, &Snapshot::EMPTY, limits())
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(Error::State(StateError::UnsupportedProjection))),
+            "{name}: {result:?}"
+        );
+    }
+    assert_eq!(native.get_entry("legacy-empty").await?.config, Doc::new());
+    let difference = reader
+        .read_store_difference(&cut, "legacy-empty", &Snapshot::EMPTY, limits())
+        .await?;
+    assert_eq!(
+        difference
+            .registration
+            .get("config")
+            .and_then(|v| v.as_text()),
+        Some("{}")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_difference_excludes_rows_inside_store_config() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let name = "plugin.config.child";
+    let mut row = Doc::new();
+    row.set("type", DocStore::type_id());
+    let mut index = Doc::new();
+    index.set("plugin.type", DocStore::type_id());
+    index.set(name, row.clone());
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.commit().await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let config_only = reader
+        .read_store_difference(&cut, name, &Snapshot::EMPTY, limits())
+        .await;
+
+    let mut index = Doc::new();
+    index.set_literal(name, row.clone());
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.update_subtree(name, Doc::new().encode()?).await?;
+    tx.commit().await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let literal = reader
+        .read_store_difference(&cut, name, &Snapshot::EMPTY, limits())
+        .await;
+    assert!(matches!(
+        config_only,
+        Err(Error::State(StateError::StoreNotFound))
+    ));
+    let literal = literal?;
+    assert_eq!(literal.registration, row);
+    assert_eq!(literal.entries.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn bounded_store_difference_requires_a_closed_replay_prefix() -> Result<()> {
     let root = Entry::root_builder()

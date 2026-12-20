@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     constants::INDEX,
     state::{ComputedDoc, check_projection},
+    store::Registry,
 };
 
 /// Selected, intact Entries in native Store replay order. This is a serving
@@ -102,10 +103,16 @@ impl StateReader<'_> {
                         unchanged(store),
                     )
                     .await?;
-                // Match Registry's literal and legacy path lookup on the
-                // pinned Index, without accepting either row if both exist.
+                // Config fields are not nested registrations. Exclude those
+                // paths before checking for a literal/legacy ambiguity.
                 let literal = index.get_literal(store);
-                let legacy = if store.contains('.') {
+                let legacy = if store.contains('.')
+                    && !store
+                        .split('.')
+                        .filter(|s| !s.is_empty())
+                        .skip(1)
+                        .any(|s| s == "config")
+                {
                     index.get(store)
                 } else {
                     None
@@ -117,10 +124,10 @@ impl StateReader<'_> {
                 }
                 .as_doc()
                 .ok_or(StateError::UnsupportedProjection)?;
-                if registration
-                    .get("type")
-                    .and_then(Value::as_text)
-                    .is_none_or(str::is_empty)
+                if Registry::decode_row(INDEX, store, registration)
+                    .map_err(|_| StateError::UnsupportedProjection)?
+                    .type_id
+                    .is_empty()
                 {
                     return Err(StateError::UnsupportedProjection.into());
                 }
