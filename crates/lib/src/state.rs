@@ -118,7 +118,11 @@ impl From<StateError> for crate::Error {
 #[non_exhaustive]
 pub enum StateOperation<'a> {
     Capture,
-    ReadDoc { store: &'a str },
+    /// Explicit whole-database ancestry delivery, never a Store read.
+    History,
+    ReadDoc {
+        store: &'a str,
+    },
 }
 
 /// A serving engine's optional, nonblocking admission decision. A rejection can
