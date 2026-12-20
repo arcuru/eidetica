@@ -114,15 +114,28 @@ impl TestDatabase {
     }
 
     async fn cleanup(self) {
+        let pool = self.pool;
         #[cfg(feature = "postgres")]
-        if let Some(schema) = &self.schema {
+        let pool = if let Some(schema) = &self.schema {
+            // Some fixtures close raw access early; dropping a named schema
+            // only needs a fresh connection, not its original search_path.
+            let pool = if pool.is_closed() {
+                AnyPoolOptions::new()
+                    .max_connections(1)
+                    .connect_lazy(&self.url)
+                    .unwrap()
+            } else {
+                pool
+            };
             // SAFETY: the schema identifier is generated solely from a UUID.
-            self.pool
-                .execute(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            pool.execute(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
                 .await
                 .unwrap();
-        }
-        self.pool.close().await;
+            pool
+        } else {
+            pool
+        };
+        pool.close().await;
     }
 
     async fn cache_pool(&self) -> AnyPool {
@@ -3327,25 +3340,28 @@ async fn sql_blob_cross_database_owner_refuses_gc() {
 }
 
 async fn check_cross_database_file_owner(operation: &str) {
-    let Some(db) = TestDatabase::new().await else {
+    let Some(peer_db) = TestDatabase::new().await else {
         return;
     };
-    let peer_db = TestDatabase::new().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
     let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
     let bytes = vec![88; 40_000];
     let cid = crate::ID::from_bytes(&bytes);
-    engine.put_blob(&cid, bytes.clone()).await.unwrap();
     peer.put_blob(&cid, bytes.clone()).await.unwrap();
     peer.pin_blob("owner", "db", &cid).await.unwrap();
-    db.close_backend(engine).await;
     peer_db.close_backend(peer).await;
     let peer_file: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
         .bind(cid.to_string())
         .fetch_one(&peer_db.pool)
         .await
         .unwrap();
+    // Keep the peer on disk, not connected, while exercising the target.
+    peer_db.pool.close().await;
+
+    let db = TestDatabase::new().await.unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    engine.put_blob(&cid, bytes.clone()).await.unwrap();
+    db.close_backend(engine).await;
     sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
         .bind(&peer_file)
         .bind(cid.to_string())
@@ -3359,7 +3375,6 @@ async fn check_cross_database_file_owner(operation: &str) {
             .await
             .unwrap();
     let engine = instance.backend().local_engine().unwrap();
-    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
     let result = match operation {
         "repair" => instance.put_blob(bytes.clone()).await.map(|_| ()),
         "delete" => engine.delete_blob(&cid).await.map(|_| ()),
@@ -3372,17 +3387,20 @@ async fn check_cross_database_file_owner(operation: &str) {
             .map(|_| ()),
         _ => unreachable!(),
     };
-    let peer_bytes = peer.get_blob(&cid).await;
-    let pinned = peer.pinned_cids().await.unwrap();
     let target_file: Option<String> =
         sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
             .bind(cid.to_string())
             .fetch_optional(&db.pool)
             .await
             .unwrap();
+    drop(engine);
     drop(admin);
     drop(instance);
     db.cleanup().await;
+
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let peer_bytes = peer.get_blob(&cid).await;
+    let pinned = peer.pinned_cids().await.unwrap();
     peer_db.close_backend(peer).await;
     peer_db.cleanup().await;
     assert_eq!(peer_bytes.unwrap(), Some(bytes));
@@ -3408,10 +3426,9 @@ async fn sql_blob_inline_uuid_is_not_file_owner_for_gc() {
 }
 
 async fn check_inline_uuid_file_owner(operation: &str) {
-    let Some(db) = TestDatabase::new().await else {
+    let Some(peer_db) = TestDatabase::new().await else {
         return;
     };
-    let peer_db = TestDatabase::new().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
     let peer_bytes = vec![90; 40_000];
@@ -3424,7 +3441,9 @@ async fn check_inline_uuid_file_owner(operation: &str) {
         .fetch_one(&peer_db.pool)
         .await
         .unwrap();
+    peer_db.pool.close().await;
 
+    let db = TestDatabase::new().await.unwrap();
     let engine = db.open().await.unwrap().with_blob_dir(dir.path());
     let (instance, admin) =
         crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
@@ -3473,12 +3492,14 @@ async fn check_inline_uuid_file_owner(operation: &str) {
         _ => unreachable!(),
     };
     let after = read_target().await.unwrap();
-    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
-    let actual = peer.get_blob(&peer_cid).await;
-    let pinned = peer.pinned_cids().await.unwrap();
+    drop(engine);
     drop(admin);
     drop(instance);
     db.cleanup().await;
+
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let actual = peer.get_blob(&peer_cid).await;
+    let pinned = peer.pinned_cids().await.unwrap();
     peer_db.close_backend(peer).await;
     peer_db.cleanup().await;
 
