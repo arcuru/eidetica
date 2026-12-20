@@ -719,15 +719,17 @@ fn grpc_request(path: &str) -> http::Request<()> {
 }
 
 #[tokio::test]
-async fn test_v1_submit_missing_trailers_is_uncertain_without_replay() {
+async fn test_v1_submit_requires_status_in_trailers_without_replay() {
     timeout(TEST_TIMEOUT, async {
         let (_instance, db, key, entry) = fixture().await;
         let id = entry.id();
         let bytes = entry.canonical_bytes().unwrap();
         let expected = header(&db, &key, &entry, &bytes);
         let dir = tempfile::tempdir().unwrap();
-        for trailers in [false, true] {
-            let socket = dir.path().join(format!("trailers-{trailers}.sock"));
+        for (initial_ok, trailers) in [(true, false), (false, false), (false, true)] {
+            let socket = dir
+                .path()
+                .join(format!("status-{initial_ok}-{trailers}.sock"));
             let listener = UnixListener::bind(&socket).unwrap();
             let expected = expected.clone();
             let key_for_peer = key.public_key();
@@ -739,15 +741,8 @@ async fn test_v1_submit_missing_trailers_is_uncertain_without_replay() {
                 let mut submits = 0;
                 while let Some(request) = conn.accept().await {
                     let (req, mut reply) = request.unwrap();
-                    let mut send = reply
-                        .send_response(
-                            http::Response::builder()
-                                .header("content-type", "application/grpc")
-                                .body(())
-                                .unwrap(),
-                            false,
-                        )
-                        .unwrap();
+                    let response =
+                        || http::Response::builder().header("content-type", "application/grpc");
                     let ok = || {
                         http::HeaderMap::from_iter([(
                             http::HeaderName::from_static("grpc-status"),
@@ -756,6 +751,9 @@ async fn test_v1_submit_missing_trailers_is_uncertain_without_replay() {
                     };
                     match req.uri().path() {
                         "/eidetica.service.v1.Reads/GetCapabilities" => {
+                            let mut send = reply
+                                .send_response(response().body(()).unwrap(), false)
+                                .unwrap();
                             send.send_data(
                                 grpc_data(Capabilities {
                                     revision: REVISION,
@@ -777,15 +775,40 @@ async fn test_v1_submit_missing_trailers_is_uncertain_without_replay() {
                                 let mut body = GrpcBody::new(req.into_body());
                                 let first = body.message::<SubmitInput>().await.unwrap();
                                 assert_eq!(first.frame, Some(Input::Header(expected.clone())));
+                                let mut response = response();
+                                if initial_ok {
+                                    response = response.header("grpc-status", "0");
+                                }
+                                let mut send = reply
+                                    .send_response(response.body(()).unwrap(), false)
+                                    .unwrap();
                                 let nonce = Challenge {
                                     producer: PRODUCER.to_vec(),
                                     nonce: generate_challenge(),
                                 };
                                 send.send_data(
                                     grpc_data(frame(Output::Challenge(nonce.clone()))),
-                                    false,
+                                    initial_ok, // Malformed case ends after Challenge, without trailers.
                                 )
                                 .unwrap();
+                                if initial_ok {
+                                    assert!(body.1.is_empty(), "unexpected upload after header");
+                                    // Either a clean request close or an h2 cancellation is fine.
+                                    while let Some(data) = body.0.data().await {
+                                        match data {
+                                            Ok(data) => {
+                                                assert!(data.is_empty(), "unexpected upload")
+                                            }
+                                            Err(err)
+                                                if err.reason() == Some(h2::Reason::CANCEL) =>
+                                            {
+                                                break;
+                                            }
+                                            Err(err) => panic!("unexpected request error: {err}"),
+                                        }
+                                    }
+                                    return;
+                                }
                                 let Some(Input::Signature(proof)) =
                                     body.message::<SubmitInput>().await.unwrap().frame
                                 else {
@@ -826,7 +849,9 @@ async fn test_v1_submit_missing_trailers_is_uncertain_without_replay() {
             let result = client.submit_signed_entry(&key, db.root_id(), &entry).await;
             drop(client);
             assert_eq!(task.await.unwrap(), 1);
-            if trailers {
+            if initial_ok {
+                assert!(matches!(result, Err(CommitError::Incomplete)), "{result:?}");
+            } else if trailers {
                 assert_eq!(result.unwrap(), id);
             } else {
                 assert!(
@@ -837,7 +862,7 @@ async fn test_v1_submit_missing_trailers_is_uncertain_without_replay() {
         }
     })
     .await
-    .expect("missing-trailers transport sequence timed out");
+    .expect("Submit status transport sequence timed out");
 }
 
 #[tokio::test]
