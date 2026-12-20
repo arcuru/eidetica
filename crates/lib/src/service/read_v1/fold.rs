@@ -81,9 +81,9 @@ impl<'a, S: Store> StoreFold<'a, S> {
                 let (inner, _) = decryptor
                     .inner_registration(outer, config)
                     .map_err(|_| unsupported())?;
-                inner == S::type_id()
+                inner != PASSWORD_TYPE && S::supports_type_id(&inner)
             }
-            (None, id) => id == S::type_id(),
+            (None, id) => id != PASSWORD_TYPE && S::supports_type_id(id),
             _ => false,
         };
         if !matches {
@@ -137,10 +137,12 @@ impl<'a, S: Store> StoreFold<'a, S> {
             return Err(ReadError::InvalidData("Store difference binding mismatch"));
         }
         self.check_model()?;
-        let max_live_tips = budget.max_tips;
         charge(&mut budget.max_tips, at.snapshot().len())?;
         charge(&mut budget.max_tips, offered.len())?;
         charge(&mut budget.max_tips, difference.base.len())?;
+        // The final frontier is part of the replay's live frontier, not a
+        // second reservation against the live allowance.
+        let max_live_tips = budget.max_tips;
         charge(&mut budget.max_tips, difference.frontier.len())?;
         charge(&mut budget.max_entries, difference.entries.len())?;
         charge(&mut budget.max_discovered, difference.entries.len())?;
@@ -149,6 +151,9 @@ impl<'a, S: Store> StoreFold<'a, S> {
         } else {
             if &difference.base != offered {
                 return Err(ReadError::InvalidData("Store difference base mismatch"));
+            }
+            if self.committed.tips.len() > max_live_tips {
+                return Err(ReadError::LocalLimit);
             }
             charge(&mut budget.max_discovered, self.committed.heights.len())?;
             Replay {

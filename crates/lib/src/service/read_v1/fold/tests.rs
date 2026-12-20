@@ -293,16 +293,20 @@ impl CRDT for Log {
     }
 }
 
-struct LogStore(Transaction, String);
+struct LogStore<const LEGACY: bool = false>(Transaction, String);
 
-impl Registered for LogStore {
+impl<const LEGACY: bool> Registered for LogStore<LEGACY> {
     fn type_id() -> &'static str {
-        "test-log:v0"
+        if LEGACY { "test-log:v0" } else { "test-log:v1" }
+    }
+
+    fn supports_type_id(id: &str) -> bool {
+        id == Self::type_id() || (!LEGACY && id == LogStore::<true>::type_id())
     }
 }
 
 #[async_trait::async_trait]
-impl Store for LogStore {
+impl<const LEGACY: bool> Store for LogStore<LEGACY> {
     type Data = Log;
     async fn load(txn: &Transaction, name: String) -> crate::Result<Self> {
         Ok(Self(txn.clone(), name))
@@ -326,6 +330,144 @@ async fn append(db: &Database, parent: Option<&ReadContext>, value: &str) -> Rea
         .await
         .unwrap();
     at(db, tx.commit().await.unwrap())
+}
+
+#[tokio::test]
+async fn custom_replay_accepts_a_supported_historical_plaintext_type() {
+    let (instance, db, key) = database().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<LogStore<true>>("x").await.unwrap();
+    tx.update_subtree("x", br#"["legacy"]"#.to_vec())
+        .await
+        .unwrap();
+    let cut = at(&db, tx.commit().await.unwrap());
+    let native = db.new_transaction_at(cut.snapshot()).await.unwrap();
+    native.get_store::<LogStore>("x").await.unwrap();
+    let expected = native.get_full_state::<Log>("x").await.unwrap();
+    let mut fold = StoreFold::<LogStore>::new(
+        StateReader::new(&instance, &key),
+        db.root_id().clone(),
+        "x".into(),
+        registration(&native, "x").await,
+        None,
+    );
+    let actual = fold.read(&cut, limits(), limits()).await.unwrap();
+    assert_eq!(*expected.0.lock().unwrap(), ["legacy"]);
+    assert_eq!(actual.encode().unwrap(), expected.encode().unwrap());
+}
+
+#[tokio::test]
+async fn custom_replay_accepts_a_supported_historical_wrapped_type() {
+    const PASSWORD: &str = "fold fixture password";
+    let (instance, db, key) = database().await;
+    let tx = db.new_transaction().await.unwrap();
+    let mut old = tx
+        .get_store::<PasswordStore<LogStore<true>>>("x")
+        .await
+        .unwrap();
+    old.initialize(PASSWORD, Doc::new()).await.unwrap();
+    old.inner()
+        .await
+        .unwrap()
+        .transaction()
+        .update_subtree("x", br#"["legacy"]"#.to_vec())
+        .await
+        .unwrap();
+    let cut = at(&db, tx.commit().await.unwrap());
+    let native = db.new_transaction_at(cut.snapshot()).await.unwrap();
+    let mut wrapped = native
+        .get_store::<PasswordStore<LogStore>>("x")
+        .await
+        .unwrap();
+    wrapped.open(PASSWORD).unwrap();
+    let expected = native.get_full_state::<Log>("x").await.unwrap();
+    let mut fold = StoreFold::<LogStore>::new(
+        StateReader::new(&instance, &key),
+        db.root_id().clone(),
+        "x".into(),
+        registration(&native, "x").await,
+        Some(wrapped.fold_test_encryptor()),
+    );
+    let actual = fold.read(&cut, limits(), limits()).await.unwrap();
+    assert_eq!(*expected.0.lock().unwrap(), ["legacy"]);
+    assert_eq!(actual.encode().unwrap(), expected.encode().unwrap());
+}
+
+#[tokio::test]
+async fn local_replay_limits_the_live_suffix_frontier() {
+    let (instance, db, key) = database().await;
+    let first = append(&db, None, "first").await;
+    for value in ["a", "b", "c", "d"] {
+        append(&db, Some(&first), value).await;
+    }
+    let reader = StateReader::new(&instance, &key);
+    let wide = reader
+        .capture(db.root_id(), ReadScope::Verified)
+        .await
+        .unwrap();
+    let joined = append(&db, None, "join").await;
+    let tx = db.new_transaction_at(joined.snapshot()).await.unwrap();
+    let mut fold = StoreFold::<LogStore>::new(
+        StateReader::new(&instance, &key),
+        db.root_id().clone(),
+        "x".into(),
+        registration(&tx, "x").await,
+        None,
+    );
+    fold.read(&first, limits(), limits()).await.unwrap();
+    // The cut, offered base and accepted base leave three live slots. The
+    // singleton result fits, but cannot be reached without holding four tips.
+    let read = fold
+        .read(
+            &joined,
+            limits(),
+            ReadLimits {
+                max_tips: 6,
+                ..limits()
+            },
+        )
+        .await;
+    assert!(matches!(read, Err(ReadError::LocalLimit)));
+    assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
+    assert_eq!(
+        fold.committed.last.as_ref().unwrap().1,
+        first.snapshot().tips()[0]
+    );
+    // A live allowance of four works: don't count the final frontier twice.
+    let result = fold
+        .read(
+            &joined,
+            limits(),
+            ReadLimits {
+                max_tips: 7,
+                ..limits()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.0.lock().unwrap().len(), 6);
+    assert_eq!(result.0.lock().unwrap().last().unwrap(), "join");
+
+    let prior = fold.read(&wide, limits(), limits()).await.unwrap();
+    assert_eq!(fold.committed.tips.len(), 4);
+    // Even when the first suffix entry consumes all four tips, cloning the
+    // wide base itself requires four live slots.
+    let read = fold
+        .read(
+            &joined,
+            limits(),
+            ReadLimits {
+                max_tips: 12,
+                ..limits()
+            },
+        )
+        .await;
+    assert!(matches!(read, Err(ReadError::LocalLimit)));
+    assert_eq!(fold.committed.tips.len(), 4);
+    assert_eq!(
+        fold.committed.state.encode().unwrap(),
+        prior.encode().unwrap()
+    );
 }
 
 #[tokio::test]
