@@ -25,13 +25,14 @@ use crate::{
     auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
     backend::database::InMemory,
     crdt::Doc,
-    state::ComputedDoc,
+    state::{ComputedDoc, ReadContext, ReadScope},
     store::DocStore,
 };
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
 
 const FIXTURE_DB: &str = "bafyr4iac6a3ogzhcoaxeyretr36jxbzuulsmniwbgqh34livdmfphskawq";
+const FIXTURE_TIP: &str = "bafyr4ibjn2smxkt2elzmt77eyz7ghe2xularxakepduwve3rml5kgjc4nu";
 const PRODUCER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 // OpenSSL signature over the canonical Capture transcript, not protobuf encoding.
 const CAPTURE_PROOF: &str = concat!(
@@ -55,11 +56,24 @@ pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
     }
 }
 
+fn history_query(key: &DatabaseKey, database: &ID, at: &Cut) -> Query {
+    let mut query = query(key, database);
+    query.operation = Some(query::Operation::History(History {
+        at: Some(snapshot(at)),
+    }));
+    query
+}
+
 async fn prove(
     client: &mut reads_client::ReadsClient<tonic::transport::Channel>,
     key: &DatabaseKey,
     query: Query,
 ) -> Streaming<ReadFrame> {
+    let expected = match query.operation.as_ref().unwrap() {
+        query::Operation::Capture(_) => Format::Snapshot,
+        query::Operation::State(_) => Format::Doc,
+        query::Operation::History(_) => Format::CarV1,
+    };
     let plan = Plan::parse(query.clone()).unwrap();
     let (send, recv) = mpsc::channel(1);
     send.try_send(ReadInput {
@@ -86,7 +100,7 @@ async fn prove(
     drop(send);
     assert!(matches!(
         response.message().await.unwrap().unwrap().frame,
-        Some(read_frame::Frame::Start(_))
+        Some(read_frame::Frame::Start(context)) if context.format == i32::from(expected)
     ));
     response
 }
@@ -165,6 +179,15 @@ async fn same_channel_progress_during_state_fold() {
 
 #[tokio::test]
 async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
+    stalled_read_releases_budget_and_does_not_block_shutdown(Format::Doc).await;
+}
+
+#[tokio::test]
+async fn stalled_history_car_releases_read_budget_and_does_not_block_shutdown() {
+    stalled_read_releases_budget_and_does_not_block_shutdown(Format::CarV1).await;
+}
+
+async fn stalled_read_releases_budget_and_does_not_block_shutdown(format: Format) {
     const WORK: Duration = Duration::from_secs(3);
     const TEST_WAIT: Duration = Duration::from_secs(10);
 
@@ -186,13 +209,19 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
     })
     .await
     .unwrap();
-    let mut state = query(&key, db.root_id());
-    state.require.push(STATE.into());
-    state.operation = Some(query::Operation::State(State {
-        at: Some(snapshot(&db.snapshot().await.unwrap())),
-        store: "large".into(),
-        projection: ComputedDoc::PROJECTION.into(),
-    }));
+    let at = db.snapshot().await.unwrap();
+    let read = if format == Format::CarV1 {
+        history_query(&key, db.root_id(), &at)
+    } else {
+        let mut state = query(&key, db.root_id());
+        state.require.push(STATE.into());
+        state.operation = Some(query::Operation::State(State {
+            at: Some(snapshot(&at)),
+            store: "large".into(),
+            projection: ComputedDoc::PROJECTION.into(),
+        }));
+        state
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
@@ -209,13 +238,13 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
         .unwrap();
     let mut client = reads_client::ReadsClient::new(channel);
 
-    let mut stalled = timeout(TEST_WAIT, prove(&mut client, &key, state.clone()))
+    let mut stalled = timeout(TEST_WAIT, prove(&mut client, &key, read.clone()))
         .await
         .unwrap();
-    assert!(matches!(
-        timeout(TEST_WAIT, stalled.message()).await.unwrap().unwrap().unwrap().frame,
-        Some(read_frame::Frame::Data(data)) if data.len() == CHUNK_BYTES
-    ));
+    timeout(TEST_WAIT, read_full_chunk(&mut stalled, format))
+        .await
+        .unwrap();
+    // Do not poll this response again until after expiry and another signed read.
     // Leave a second read awaiting proof. Both phases must return their
     // permits without the client closing either side of the pending proof.
     let (unsigned, pending) = mpsc::channel(1);
@@ -292,7 +321,7 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
     .await
     .unwrap();
 
-    let dropped = timeout(TEST_WAIT, prove(&mut client, &key, state.clone()))
+    let dropped = timeout(TEST_WAIT, prove(&mut client, &key, read.clone()))
         .await
         .unwrap();
     assert_eq!(reads.available_permits(), ACTIVE_READS - 1);
@@ -307,7 +336,10 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
         .unwrap(),
     );
 
-    let mut stalled = timeout(TEST_WAIT, prove(&mut client, &key, state))
+    let mut stalled = timeout(TEST_WAIT, prove(&mut client, &key, read))
+        .await
+        .unwrap();
+    timeout(TEST_WAIT, read_full_chunk(&mut stalled, format))
         .await
         .unwrap();
     assert_eq!(reads.available_permits(), ACTIVE_READS - 1);
@@ -334,6 +366,18 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
     .expect("shutdown left connection or read permit live");
 }
 
+async fn read_full_chunk(stream: &mut Streaming<ReadFrame>, format: Format) {
+    loop {
+        match stream.message().await.unwrap().unwrap().frame {
+            Some(read_frame::Frame::Data(data)) if data.len() == CHUNK_BYTES => return,
+            // History sends the CAR header and block framing separately.
+            Some(read_frame::Frame::Data(data))
+                if format == Format::CarV1 && !data.is_empty() && data.len() < CHUNK_BYTES => {}
+            frame => panic!("expected a body chunk, got {frame:?}"),
+        }
+    }
+}
+
 #[test]
 fn state_proof_binds_store_and_normalized_cut() {
     let challenge = Challenge {
@@ -345,7 +389,6 @@ fn state_proof_binds_store_and_normalized_cut() {
         "d475deb5867ddf5722431bb780b84edb26dea9224ef9b2fa28a39194193006",
     ))
     .unwrap();
-    let tip = "bafyr4ibjn2smxkt2elzmt77eyz7ghe2xularxakepduwve3rml5kgjc4nu";
     let verify = |store: &str, tip: &str| {
         let mut q = query(&key(), &ID::parse(FIXTURE_DB).unwrap());
         q.require.push(STATE.into());
@@ -359,8 +402,8 @@ fn state_proof_binds_store_and_normalized_cut() {
         let plan = Plan::parse(q).unwrap();
         plan.key.verify(&plan.transcript(&challenge), &proof)
     };
-    verify("data", tip).unwrap();
-    assert!(verify("other", tip).is_err());
+    verify("data", FIXTURE_TIP).unwrap();
+    assert!(verify("other", FIXTURE_TIP).is_err());
     assert!(verify("data", FIXTURE_DB).is_err());
 }
 
@@ -383,6 +426,15 @@ enum Script {
     LateLimit,
     LateRefusal,
     LateAbsence,
+    NoHistory,
+    OmittedRoot,
+    WrongCut,
+    ByteLimit,
+    CountLimit,
+    EmptyChunk,
+    OversizedChunk,
+    LateLimitLostTrailers,
+    Stall,
 }
 
 #[derive(Clone, Copy)]
@@ -514,6 +566,17 @@ impl reads_server::Reads for Script {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
             state_v1: !matches!(self, Script::CaptureOnly),
+            history_v1: !matches!(self, Script::NoHistory | Script::CaptureOnly),
+            history_entries: if matches!(self, Script::CountLimit) {
+                1
+            } else {
+                2
+            },
+            history_bytes: if matches!(self, Script::ByteLimit) {
+                800
+            } else {
+                2048
+            },
             chunk_bytes: CHUNK_BYTES as u32,
             object_bytes: if matches!(self, Script::OversizedObject) {
                 1
@@ -535,6 +598,7 @@ impl reads_server::Reads for Script {
                 Err(Status::invalid_argument("expected query"))?;
                 return;
             };
+            let history = matches!(query.operation, Some(query::Operation::History(_)));
             let plan = Plan::parse(query).unwrap();
             let frame = |frame| ReadFrame { frame: Some(frame) };
             if matches!(script, Script::EarlyLimit | Script::EarlyLimitLostTrailers) {
@@ -559,6 +623,10 @@ impl reads_server::Reads for Script {
                 assert_eq!(hex::encode(proof), CAPTURE_PROOF);
             } else {
                 plan.key.verify(&plan.transcript(&challenge), &proof).unwrap();
+                if history {
+                    assert!(!matches!(script, Script::NoHistory));
+                    assert_ne!(hex::encode(proof), CAPTURE_PROOF);
+                }
             }
             let tail = input.message().await?;
             assert!(tail.is_none());
@@ -566,7 +634,8 @@ impl reads_server::Reads for Script {
                 yield frame(Frame::End(End { outcome: Outcome::Denied.into(), context: None }));
                 return;
             }
-            let mut context = plan.wire_context(PRODUCER, &Cut::from([plan.database.clone()]));
+            let root = Cut::from([plan.database.clone()]);
+            let mut context = plan.wire_context(PRODUCER, &root);
             match script {
                 Script::OversizedStart => {
                     context.at.as_mut().unwrap().tips = vec![plan.database.to_string(); MAX_TIPS + 1];
@@ -574,12 +643,13 @@ impl reads_server::Reads for Script {
                 Script::EmptyStart => context.at.as_mut().unwrap().tips.clear(),
                 Script::MissingStartCut => context.at = None,
                 Script::WrongStore => context.store.push('x'),
+                Script::WrongCut => context.at = Some(snapshot(&root)),
                 _ => {}
             }
             yield frame(Frame::Start(context.clone()));
             if matches!(plan.operation, Operation::State { .. }) {
                 // Even a complete, decodable body must remain provisional.
-                yield frame(Frame::Data(serde_json::to_vec(&Doc::new()).unwrap()));
+                yield frame(Frame::Data(serde_json::to_vec(&Doc::new()).unwrap().into()));
                 let failure = match script {
                     Script::LateLimit => Some(Outcome::Limit),
                     Script::LateRefusal => Some(Outcome::Refused),
@@ -588,6 +658,36 @@ impl reads_server::Reads for Script {
                 };
                 if let Some(outcome) = failure {
                     yield frame(Frame::End(End { outcome: outcome.into(), context: None }));
+                    return;
+                }
+            }
+            if history {
+                let mut car = hex::decode(super::car_fixture::CAR).unwrap();
+                if matches!(script, Script::OmittedRoot) {
+                    let (header, body) = unsigned_varint::decode::usize(&car).unwrap();
+                    let (first, body) = unsigned_varint::decode::usize(&body[header..]).unwrap();
+                    car.truncate(car.len() - body.len() + first);
+                }
+                if matches!(script, Script::Stall) {
+                    yield frame(Frame::Data(car[..1].to_vec().into()));
+                    std::future::pending::<()>().await;
+                }
+                match script {
+                    Script::EmptyChunk => yield frame(Frame::Data(Default::default())),
+                    Script::OversizedChunk => {
+                        yield frame(Frame::Data(vec![0; CHUNK_BYTES + 1].into()));
+                    }
+                    _ => {}
+                }
+                for byte in car {
+                    yield frame(Frame::Data(vec![byte].into()));
+                }
+                if matches!(script, Script::LateLimit | Script::LateLimitLostTrailers) {
+                    yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+                    if matches!(script, Script::LateLimitLostTrailers) {
+                        tokio::task::yield_now().await;
+                        Err(Status::unavailable("injected loss after Limit"))?;
+                    }
                     return;
                 }
             }
@@ -650,6 +750,39 @@ async fn scripted_read_with(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
+    scripted_with_status(script, initial, completion, framing, async |client| {
+        let db = ID::parse(FIXTURE_DB).unwrap();
+        if let Some(max_bytes) = state_max_bytes {
+            let at = ReadContext::at(db.clone(), Cut::from([db]), ReadScope::Verified);
+            client
+                .read_state(&key, &at, "table", max_bytes)
+                .await
+                .map(|doc| doc.source)
+        } else {
+            client.capture(&key, &db).await
+        }
+    })
+    .await
+}
+
+async fn scripted<T>(script: Script, call: impl AsyncFnOnce(ReadClient) -> T) -> T {
+    scripted_with_status(
+        script,
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+        call,
+    )
+    .await
+}
+
+async fn scripted_with_status<T>(
+    script: Script,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
+    framing: ResponseFraming,
+    call: impl AsyncFnOnce(ReadClient) -> T,
+) -> T {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -687,25 +820,8 @@ async fn scripted_read_with(
             }),
     );
     let client = ReadClient::connect(path).await.unwrap();
-    let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), async {
-        if let Some(max_bytes) = state_max_bytes {
-            let at = crate::state::ReadContext::at(
-                db.clone(),
-                Cut::from([db]),
-                crate::state::ReadScope::Verified,
-            );
-            client
-                .read_state(&key, &at, "table", max_bytes)
-                .await
-                .map(|doc| doc.source)
-        } else {
-            client.capture(&key, &db).await
-        }
-    })
-    .await
-    .unwrap();
-    drop((client, stop));
+    let result = timeout(Duration::from_secs(5), call(client)).await.unwrap();
+    drop(stop);
     timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
@@ -825,8 +941,6 @@ const TERMINAL_SCRIPTS: [(Script, bool); 9] = [
 ];
 
 async fn read_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
-    use crate::state::{ReadContext, ReadScope};
-
     let database = ID::parse(FIXTURE_DB).unwrap();
     let at = ReadContext::at(database.clone(), Cut::from([database]), ReadScope::Verified);
     let mut mismatches = Vec::new();
@@ -1021,7 +1135,7 @@ async fn capture_denies_replayed_proof_before_admission() {
         #[prost(bytes, tag = "1")]
         query: Vec<u8>,
     }
-    for tag in [7, 8, 9] {
+    for tag in [7, 9] {
         let mut unsupported = query.clone();
         unsupported.operation = None;
         let mut bytes = prost::Message::encode_to_vec(&unsupported);
@@ -1099,4 +1213,135 @@ async fn capture_denies_replayed_proof_before_admission() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn history_requires_support_exact_coverage_and_clean_completion() {
+    let cut = ReadContext::at(
+        ID::parse(FIXTURE_DB).unwrap(),
+        Cut::from([ID::parse(FIXTURE_TIP).unwrap()]),
+        ReadScope::Verified,
+    );
+    for script in [
+        Script::Complete,
+        Script::NoHistory,
+        Script::WrongCut,
+        Script::OmittedRoot,
+        Script::MissingTerminal,
+        Script::LostTrailers,
+    ] {
+        let result = scripted(script, async |client| {
+            client.history(&key(), &cut).await?.collect_complete().await
+        })
+        .await;
+        match script {
+            Script::Complete => {
+                let delivered = result.unwrap();
+                assert_eq!(delivered.context.at, cut);
+                assert_eq!(delivered.value.len(), 2);
+                for entry in delivered.value {
+                    crate::auth::verify_entry_signature(&entry, &key().public_key()).unwrap();
+                }
+            }
+            Script::NoHistory => assert!(matches!(result, Err(ReadError::Unsupported))),
+            Script::WrongCut => assert!(matches!(result, Err(ReadError::InvalidData(_)))),
+            _ => assert!(matches!(result, Err(ReadError::Incomplete))),
+        }
+    }
+    scripted(Script::Stall, async |client| {
+        let mut stream = client.history(&key(), &cut).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), stream.next_entry())
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            stream.next_entry().await,
+            Err(ReadError::Incomplete)
+        ));
+        assert!(matches!(stream.finish(), Err(ReadError::Incomplete)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn history_preflight_limit_is_local() {
+    let db = ID::parse(FIXTURE_DB).unwrap();
+    let cut = ReadContext::at(
+        db.clone(),
+        Cut::from([db, ID::parse(FIXTURE_TIP).unwrap()]),
+        ReadScope::Verified,
+    );
+    let result = scripted(Script::CountLimit, async |client| {
+        client.history(&key(), &cut).await.map(|_| ())
+    })
+    .await;
+    assert!(matches!(result, Err(ReadError::LocalLimit)), "{result:?}");
+}
+
+#[tokio::test]
+async fn history_peer_bound_violations_are_invalid_data() {
+    let cut = ReadContext::at(
+        ID::parse(FIXTURE_DB).unwrap(),
+        Cut::from([ID::parse(FIXTURE_TIP).unwrap()]),
+        ReadScope::Verified,
+    );
+    for script in [
+        Script::ByteLimit,
+        Script::CountLimit,
+        Script::OversizedObject,
+        Script::EmptyChunk,
+        Script::OversizedChunk,
+    ] {
+        let result = scripted(script, async |client| {
+            client.history(&key(), &cut).await?.collect_complete().await
+        })
+        .await;
+        assert!(
+            matches!(result, Err(ReadError::InvalidData(_))),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn history_remote_limit_requires_clean_trailers() {
+    let cut = ReadContext::at(
+        ID::parse(FIXTURE_DB).unwrap(),
+        Cut::from([ID::parse(FIXTURE_TIP).unwrap()]),
+        ReadScope::Verified,
+    );
+    for (script, clean) in [
+        (Script::EarlyLimit, true),
+        (Script::EarlyLimitLostTrailers, false),
+        (Script::LateLimit, true),
+        (Script::LateLimitLostTrailers, false),
+    ] {
+        let result = scripted(script, async |client| {
+            client.history(&key(), &cut).await?.collect_complete().await
+        })
+        .await;
+        assert!(matches!(
+            (result, clean),
+            (Err(ReadError::Limit), true) | (Err(ReadError::Incomplete), false)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn history_rejects_initial_ok_without_trailers() {
+    let cut = ReadContext::at(
+        ID::parse(FIXTURE_DB).unwrap(),
+        Cut::from([ID::parse(FIXTURE_TIP).unwrap()]),
+        ReadScope::Verified,
+    );
+    let result = scripted_with_status(
+        Script::Complete,
+        ResponseStatus::SingleOk,
+        ResponseStatus::MissingTrailers,
+        ResponseFraming::Original,
+        async |client| client.history(&key(), &cut).await?.collect_complete().await,
+    )
+    .await;
+    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
 }

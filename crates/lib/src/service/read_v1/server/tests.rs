@@ -316,6 +316,15 @@ async fn watchdog_never_blocks_runtime_on_active_poll() {
 
 #[tokio::test]
 async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result<()> {
+    check_watchdog(false).await
+}
+
+#[tokio::test]
+async fn history_watchdog_masks_only_pending_historical_authorization() -> crate::Result<()> {
+    check_watchdog(true).await
+}
+
+async fn check_watchdog(history: bool) -> crate::Result<()> {
     let (instance, _) =
         Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
             .await?;
@@ -353,9 +362,13 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
             database: target.root_id().clone(),
             key: member.clone(),
             identity: signer.clone(),
-            operation: Operation::State {
-                at: cut.clone(),
-                store: SETTINGS.into(),
+            operation: if history {
+                Operation::History { at: cut.clone() }
+            } else {
+                Operation::State {
+                    at: cut.clone(),
+                    store: SETTINGS.into(),
+                }
             },
         };
         let response_instance = instance.clone();
@@ -382,6 +395,12 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
                 guarded.next().await.unwrap().unwrap().frame,
                 Some(read_frame::Frame::Start(_))
             ));
+            if history {
+                assert!(matches!(
+                    guarded.next().await.unwrap().unwrap().frame,
+                    Some(read_frame::Frame::Data(_))
+                ));
+            }
             // Historical authorization succeeded, so a stalled delivery is Limit.
             tokio::time::sleep_until(deadline).await;
         } else {
@@ -408,6 +427,30 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
                     Ok(())
                 })
                 .await?;
+            if history {
+                // The root, adoption and removal exhaust the entry budget.
+                // Loading the historical grant must not reveal this limit.
+                let reader = StateReader::from_proven_signer(&instance, member.clone(), &signer);
+                let limits = ReadLimits {
+                    max_tips: MAX_TIPS,
+                    max_entries: 3,
+                    max_bytes: HISTORY_BYTES,
+                    max_discovered: READ_DISCOVERED,
+                    max_edges: READ_EDGES,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                };
+                let mut masked = false;
+                let result = reader
+                    .history_bounded(target.root_id(), &cut, limits, OBJECT_BYTES, |hide| {
+                        masked = hide
+                    })
+                    .await;
+                assert!(masked);
+                assert!(matches!(
+                    result,
+                    Err(crate::Error::State(StateError::Denied))
+                ));
+            }
         }
     }
     Ok(())
