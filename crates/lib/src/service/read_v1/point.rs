@@ -1,4 +1,6 @@
 //! Native Entry lookup under live Read, not a Capture or a verification verdict.
+//! Divergent raw and Verified cuts make the point read unavailable even when
+//! legacy historical validation could return a verdict.
 
 use crate::{
     Entry, Error, ID, Instance, Result,
@@ -22,9 +24,31 @@ pub(super) async fn lookup(
     max_evidence_bytes: usize,
     max_entry_bytes: usize,
 ) -> Result<Entry> {
-    let mut authority = IndexedAuthority::for_point(instance, max_evidence_bytes)?;
+    with_member(
+        IndexedAuthority::for_point(instance, max_evidence_bytes)?,
+        pubkey,
+        identity,
+        tree,
+        id,
+        max_entry_bytes,
+        async |_, entry| Ok(entry),
+    )
+    .await
+}
+
+/// Evaluate only after live Read and bounded membership, using the same
+/// authority budget and guards through evaluation and the final recheck.
+async fn with_member<T>(
+    mut authority: IndexedAuthority<'_>,
+    pubkey: &PublicKey,
+    identity: &SigKey,
+    tree: &ID,
+    id: &ID,
+    max_entry_bytes: usize,
+    evaluate: impl AsyncFnOnce(&mut IndexedAuthority<'_>, Entry) -> Result<T>,
+) -> Result<T> {
     require_read(&mut authority, pubkey, identity, tree).await?;
-    let backend = instance.require_local_engine()?;
+    let backend = authority.instance().require_local_engine()?;
     let result = async {
         // Metadata only routes authorization. Even a size error must not
         // precede the actual owner's Read gate.
@@ -43,10 +67,10 @@ pub(super) async fn lookup(
             }
             .into());
         }
-        Ok(entry)
+        evaluate(&mut authority, entry).await
     }
     .await;
-    // Recheck all dependencies before disclosing even absence or size.
+    // Recheck all dependencies before disclosing any result, including errors.
     authority.recheck().await?;
     result
 }
