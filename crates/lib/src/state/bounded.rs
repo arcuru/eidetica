@@ -1,4 +1,4 @@
-//! Verified Capture with one input budget across the target and adopted identities.
+//! Verified reads with one input budget across the target and adopted identities.
 
 use std::collections::{HashMap, HashSet};
 
@@ -50,7 +50,105 @@ pub(crate) type CaptureLimits = ReadLimits;
 // step. Re-visiting history in another step consumes work again.
 pub(crate) struct CaptureBudget(CaptureLimits, Option<usize>);
 
+// History needs the graph to select a cut, but only Settings payloads for Read.
+#[derive(Default)]
+struct VerifiedWalk {
+    edges: HashMap<ID, (u64, Vec<ID>)>,
+    entries: Vec<Entry>,
+}
+
+impl VerifiedWalk {
+    fn ancestry(&self, at: &Snapshot) -> Result<Vec<ID>> {
+        if at.is_empty() {
+            return Err(StateError::InvalidBoundary.into());
+        }
+        let mut seen = HashSet::new();
+        let mut order = Vec::new();
+        let mut pending = at.tips().to_vec();
+        while let Some(id) = pending.pop() {
+            if seen.insert(id.clone()) {
+                let (_, parents) = self.edges.get(&id).ok_or(StateError::InvalidBoundary)?;
+                pending.extend(parents.iter().cloned());
+                order.push(id);
+            }
+        }
+        Ok(order)
+    }
+}
+
 impl StateReader<'_> {
+    // The caller's watchdog owns cancellation, including while resolving a
+    // committed delegation. Leave it masked until historical Read succeeds.
+    pub(crate) async fn history_bounded(
+        &self,
+        database: &ID,
+        at: &Snapshot,
+        limits: ReadLimits,
+        max_object: usize,
+        mut on_cut_mask: impl FnMut(bool),
+    ) -> Result<Vec<ID>> {
+        self.admit(database, StateOperation::History)?;
+        let mut budget = CaptureBudget(limits, None);
+        budget.checkpoint()?;
+        let backend = self
+            .instance
+            .require_local_engine()
+            .map_err(|_| StateError::Refused)?;
+        let pinned = backend
+            .verified_snapshot_bounded(database, limits.max_tips)
+            .await
+            .map_err(backend_failure)?;
+        let mut walk = budget
+            .verified_walk(backend.as_ref(), database, &pinned, Some(max_object))
+            .await
+            .map_err(mask)?;
+        // Committed identity folds retain full entries, unlike the main walk.
+        budget.0.max_bytes = budget.0.max_bytes.min(max_object);
+        let auth = budget.target_settings(&mut walk.entries).await?;
+        let current = self.authorize_settings(&mut budget, &auth).await;
+        budget.checkpoint()?;
+        match current {
+            Ok(()) => walk.ancestry(at),
+            Err(Error::State(StateError::Denied)) if at != &pinned => {
+                on_cut_mask(true);
+                let order = walk.ancestry(at).map_err(|_| StateError::Denied)?;
+                let selected: HashSet<_> = order.iter().collect();
+                walk.entries
+                    .retain(|entry| selected.contains(entry.id_ref()));
+                let historical = budget
+                    .target_settings(&mut walk.entries)
+                    .await
+                    .map_err(|_| StateError::Denied)?;
+                self.authorize_settings(&mut budget, &historical)
+                    .await
+                    .and_then(|()| budget.checkpoint())
+                    .map_err(|_| StateError::Denied)?;
+                on_cut_mask(false);
+                Ok(order)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn authorize_settings(
+        &self,
+        budget: &mut CaptureBudget,
+        auth: &AuthSettings,
+    ) -> Result<()> {
+        resolve_permission(
+            &self.pubkey,
+            self.identity,
+            auth,
+            Authority::Bounded(self.instance, budget),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| match err {
+            Error::State(_) => err,
+            _ => StateError::Denied.into(),
+        })
+    }
+
     pub(crate) async fn capture_bounded(
         &self,
         database: &ID,
@@ -68,20 +166,13 @@ impl StateReader<'_> {
                 .verified_snapshot_bounded(database, limits.max_tips)
                 .await
                 .map_err(backend_failure)?;
-            let auth = budget
-                .target_settings(backend.as_ref(), database, &pinned)
-                .await?;
-            resolve_permission(
-                &self.pubkey,
-                self.identity,
-                &auth,
-                Authority::Bounded(self.instance, &mut budget),
-            )
-            .await
-            .map_err(|err| match err {
-                Error::State(_) => err,
-                _ => StateError::Denied.into(),
-            })?;
+            let mut entries = budget
+                .verified_entries(backend.as_ref(), database, &pinned)
+                .await
+                .map_err(mask)?;
+            let auth = budget.target_settings(&mut entries).await?;
+            drop(entries);
+            self.authorize_settings(&mut budget, &auth).await?;
             Ok(ReadContext::at(
                 database.clone(),
                 pinned,
@@ -184,6 +275,19 @@ impl CaptureBudget {
         tree: &ID,
         snapshot: &Snapshot,
     ) -> Result<Vec<Entry>> {
+        Ok(self
+            .verified_walk(backend, tree, snapshot, None)
+            .await?
+            .entries)
+    }
+
+    async fn verified_walk(
+        &mut self,
+        backend: &dyn BackendImpl,
+        tree: &ID,
+        snapshot: &Snapshot,
+        history_object_limit: Option<usize>,
+    ) -> Result<VerifiedWalk> {
         self.checkpoint()?;
         if snapshot.is_empty() {
             return Err(StateError::InvalidBoundary.into());
@@ -194,13 +298,14 @@ impl CaptureBudget {
         charge(&mut self.0.max_discovered, snapshot.len())?;
         let mut discovered: HashSet<_> = snapshot.iter().cloned().collect();
         let mut pending = snapshot.tips().to_vec();
-        let mut entries = Vec::new();
-        let mut heights = HashMap::new();
+        let mut walk = VerifiedWalk::default();
+        let max_object = history_object_limit.unwrap_or(self.0.max_bytes);
+        let mut retained = max_object;
         while let Some(id) = pending.pop() {
             self.cooperate().await?;
             charge(&mut self.0.max_entries, 1)?;
             let (entry, size) = backend
-                .get_bounded(&id, self.0.max_bytes)
+                .get_bounded(&id, self.0.max_bytes.min(max_object))
                 .await
                 .map_err(history_failure)?;
             self.checkpoint()?;
@@ -219,50 +324,40 @@ impl CaptureBudget {
                 return Err(StateError::UnavailableHistory.into());
             }
             charge(&mut self.0.max_edges, parents.len())?;
-            for parent in parents {
+            for parent in &parents {
                 self.checkpoint()?;
-                if !discovered.contains(&parent) {
+                if !discovered.contains(parent) {
                     charge(&mut self.0.max_discovered, 1)?;
                     discovered.insert(parent.clone());
-                    pending.push(parent);
+                    pending.push(parent.clone());
                 }
             }
-            heights.insert(id, entry.height());
-            entries.push(entry);
+            walk.edges.insert(id, (entry.height(), parents));
+            if history_object_limit.is_none() || entry.in_subtree(SETTINGS) {
+                charge(&mut retained, size)?;
+                walk.entries.push(entry);
+            }
         }
-        if !heights.contains_key(tree) {
+        if !walk.edges.contains_key(tree) {
             return Err(StateError::UnavailableHistory.into());
         }
         // Every route must end at this root: non-roots have a parent, every
         // main edge was followed, and strictly decreasing heights exclude cycles.
-        for entry in &entries {
+        for (height, parents) in walk.edges.values() {
             self.checkpoint()?;
-            let parents = entry.parents()?;
             charge(&mut self.0.max_edges, parents.len())?;
             for parent in parents {
                 self.checkpoint()?;
-                if !heights
-                    .get(&parent)
-                    .is_some_and(|height| *height < entry.height())
-                {
+                if !walk.edges.get(parent).is_some_and(|(h, _)| h < height) {
                     return Err(StateError::UnavailableHistory.into());
                 }
             }
         }
-        Ok(entries)
+        Ok(walk)
     }
 
-    async fn target_settings(
-        &mut self,
-        backend: &dyn BackendImpl,
-        tree: &ID,
-        snapshot: &Snapshot,
-    ) -> Result<AuthSettings> {
-        let mut entries = self
-            .verified_entries(backend, tree, snapshot)
-            .await
-            .map_err(mask)?;
-        let settings = self.store_order(&mut entries, SETTINGS).map_err(mask)?;
+    async fn target_settings(&mut self, entries: &mut [Entry]) -> Result<AuthSettings> {
+        let settings = self.store_order(entries, SETTINGS).map_err(mask)?;
         self.fold_auth(settings).await
     }
 
