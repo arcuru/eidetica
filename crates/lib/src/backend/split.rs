@@ -282,8 +282,8 @@ impl BackendImpl for SplitBackend {
         self.primary.has_blob(cid).await
     }
 
-    async fn touch_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<()> {
-        self.primary.touch_blob_accessed(cid, now_ms).await
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<bool> {
+        self.primary.stamp_blob_accessed(cid, now_ms).await
     }
 
     async fn delete_blob(&self, cid: &ID) -> Result<bool> {

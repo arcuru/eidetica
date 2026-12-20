@@ -180,8 +180,8 @@ impl<B: BackendImpl> BackendImpl for Recordless<B> {
         self.0.has_blob(cid).await
     }
 
-    async fn touch_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<()> {
-        self.0.touch_blob_accessed(cid, now_ms).await
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<bool> {
+        self.0.stamp_blob_accessed(cid, now_ms).await
     }
 
     async fn delete_blob(&self, cid: &ID) -> Result<bool> {

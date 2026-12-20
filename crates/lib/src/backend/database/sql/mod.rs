@@ -1582,8 +1582,8 @@ impl BackendImpl for SqlxBackend {
         storage::has_blob(self, cid).await
     }
 
-    async fn touch_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<()> {
-        storage::touch_blob_accessed(self, cid, now_ms).await
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<bool> {
+        Ok(storage::stamp_blob_accessed(self.pool(), &cid.to_string(), now_ms).await? == 1)
     }
 
     async fn delete_blob(&self, cid: &ID) -> Result<bool> {

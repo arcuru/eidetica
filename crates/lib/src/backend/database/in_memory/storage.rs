@@ -792,11 +792,13 @@ pub(crate) fn has_blob(inner: &InMemoryInner, cid: &ID) -> bool {
     inner.blobs.contains_key(cid)
 }
 
-/// Stamp a blob's last-access time (epoch ms). No-op if the blob is absent.
-pub(crate) fn touch_blob_accessed(inner: &mut InMemoryInner, cid: &ID, now_ms: i64) {
-    if inner.blobs.contains_key(cid) {
-        inner.blob_accessed.insert(cid.clone(), now_ms);
+/// Stamp a blob's last-access time (epoch ms); return whether it was present.
+pub(crate) fn stamp_blob_accessed(inner: &mut InMemoryInner, cid: &ID, now_ms: i64) -> bool {
+    if !inner.blobs.contains_key(cid) {
+        return false;
     }
+    inner.blob_accessed.insert(cid.clone(), now_ms);
+    true
 }
 
 /// Delete a blob outright (complete-only deletion). Returns whether it existed.

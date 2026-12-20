@@ -775,8 +775,8 @@ impl BackendImpl for Counting {
     async fn has_blob(&self, cid: &ID) -> eidetica::Result<bool> {
         self.inner.has_blob(cid).await
     }
-    async fn touch_blob_accessed(&self, cid: &ID, now_ms: i64) -> eidetica::Result<()> {
-        self.inner.touch_blob_accessed(cid, now_ms).await
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> eidetica::Result<bool> {
+        self.inner.stamp_blob_accessed(cid, now_ms).await
     }
     async fn delete_blob(&self, cid: &ID) -> eidetica::Result<bool> {
         self.inner.delete_blob(cid).await
