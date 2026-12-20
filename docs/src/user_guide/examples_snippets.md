@@ -561,48 +561,36 @@ let _ = (visible, with_pending);
 
 ## Complete Example: Chat Application
 
-For a full working example that demonstrates Eidetica in a real application, see the **[Chat Example](https://github.com/arcuru/eidetica/blob/main/examples/chat/README.md)** in the repository.
+The [Chat example](https://github.com/arcuru/eidetica/blob/main/examples/chat/README.md) is a terminal demo. Each process starts a fresh `memory://` Instance with a passwordless Account. The room is a Database and its messages live in a Table Store. Nothing is saved to disk; once both processes exit, the room and its messages are gone.
 
-The chat application showcases:
+### Run Chat in Two Terminals
 
-- **Account Management**: Automatic passwordless user creation with key management
-- **Multiple Databases**: Each chat room is a separate database
-- **Table Store**: Messages stored with auto-generated IDs
-- **Multi-Transport Sync**: HTTP for local testing, Iroh for P2P with NAT traversal
-- **Bootstrap Protocol**: Automatic access requests when joining rooms
-- **Real-time Updates**: Periodic message refresh with automatic sync
-- **TUI Interface**: Interactive terminal UI using Ratatui
+Use two terminals on the same machine, both at the repository root. Chat binds HTTP to `127.0.0.1` on an available port. Both sides must pass `--transport http`; otherwise Chat defaults to Iroh.
 
-### Key Architectural Concepts
+In terminal 1, create a room as Alice:
 
-The chat example demonstrates several advanced patterns:
-
-**1. AccountSession API with Automatic Key Management**
-
-<!-- Code block ignored: Requires tokio runtime for async operations -->
-
-```rust,ignore
-// Initialize instance with sync enabled
-let (instance, _) =
-    Instance::connect_or_create("memory://", NewAccount::passwordless("admin")).await?;
-instance.enable_sync().await?;
-
-// Create passwordless user (or use existing) via the bootstrapped admin
-let username = "alice";
-let admin = instance.login_account("admin", "").await?;
-let _ = admin.admin().await?.create_account(NewAccount::passwordless(username)).await;
-
-// Login to get AccountSession (handles key management automatically)
-let user = instance.login_account(username, "").await?;
-
-// AccountSession API automatically manages cryptographic keys for databases
-let default_key = user.get_default_key()?;
-println!("Account {} has key: {}", username, default_key);
+```bash
+cargo run -p example-chat -- --username alice --transport http
 ```
 
-**2. Room Creation with Global Access**
+Copy the full ticket printed after `Room Address:`. It starts with `eidetica:?db=` and must include an `&pr=http:127.0.0.1:` address with a port. If it has no peer address, stop: an ID-only ticket can't locate Alice's room. Otherwise, press Enter to open the chat interface and leave Alice running while Bob joins.
 
-This example grants global write access to illustrate the chat demo's room policy. Do not use it as a default for private rooms.
+In terminal 2, replace the quoted placeholder with Alice's exact ticket:
+
+```bash
+ticket='paste the full ticket here'
+cargo run -p example-chat -- "$ticket" --username bob --transport http
+```
+
+Wait 75 seconds from when Bob's chat interface appears before sending the first message. This gives Bob's periodic sync time to start in the local demo; it does not guarantee that sync is ready.
+
+In Alice's terminal, type `ping` and press Enter. Bob should see `alice: ping` within 30 seconds. Then type `pong` in Bob's terminal and press Enter; Alice should see `bob: pong` within 30 seconds. Press Esc in each terminal to quit. To repeat the exchange, start Alice again and use the new ticket.
+
+### Room Creation and Access
+
+The ticket locates the room by Database ID and advertised peer address; it grants no access. Chat deliberately sets a global `Write` grant, so any key can write to a reachable room. Bob can bootstrap without manual approval because of that grant, not because he has the ticket. Chat syncs on commit and periodically, and the terminal reads messages on a timer. Do not use this room policy for private data.
+
+For runnable library code covering `share()`, `ticket()`, and `join()` with explicit approval, see the [two-peer walkthrough](synchronization_guide.md#two-peer-walkthrough). The example below shows how Chat's global grant is set.
 
 ```rust
 # use eidetica::{Instance, NewAccount, auth, crdt::Doc};
@@ -620,7 +608,7 @@ let database = user.create_database(settings, &key_id).await?;
 
 let tx = database.new_transaction().await?;
 let settings_store = tx.get_settings()?;
-let global_key = auth::AuthKey::active(None, auth::Permission::Write(10));
+let global_key = auth::AuthKey::active(None, auth::Permission::Write(0));
 settings_store.set_global_auth_key(global_key).await?;
 tx.commit().await?;
 
@@ -629,7 +617,7 @@ println!("Chat room created with ID: {}", database.root_id());
 # }
 ```
 
-**3. Message Storage with Table**
+### Message Storage with Table
 
 This reduced example uses the [same Table API as Getting Started](getting_started.md#working-with-data). The full chat app also carries application-level message metadata; `Table::insert` generates a separate row ID.
 
@@ -666,123 +654,3 @@ println!("{}: {}", message.author, message.content);
 # Ok(())
 # }
 ```
-
-**4. Bootstrap Connection to Remote Room**
-
-<!-- Code block ignored: Requires network connectivity and running server -->
-
-```rust,ignore
-use eidetica::{sync::{DatabaseTicket, transports::http::HttpTransport}, account::types::SyncSettings};
-
-// Join an existing room using a ticket URL
-let ticket: DatabaseTicket = "eidetica:?db=bafyr4i...&pr=http:127.0.0.1:8080".parse()?;
-let room_id = ticket.database_id().clone();
-
-// Register sync transport
-if let Some(sync) = instance.sync() {
-    sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0")).await?;
-
-    // Request access to the room (bootstrap protocol)
-    let key_id = user.get_default_key()?;
-    user.request_database_access(
-        &sync,
-        &ticket,
-        &key_id,
-        eidetica::auth::Permission::Write(10),
-        SyncSettings::on_commit(),
-        None,
-    ).await?;
-
-    // Open the synced database
-    let database = user.open_database(&room_id)?;
-    println!("Joined room successfully!");
-}
-```
-
-**5. Real-time Sync with Callbacks**
-
-<!-- Code block ignored: Complex setup with running server -->
-
-```rust,ignore
-// Automatic sync is configured via peer relationships
-// When you add a peer for a database, commits automatically trigger sync
-if let Some(sync) = instance.sync() {
-    if let Ok(peers) = sync.list_peers() {
-        if let Some(peer) = peers.first() {
-            // Add tree sync relationship - this enables automatic sync on commit
-            sync.add_tree_sync(&peer.pubkey, &database.root_id()).await?;
-
-            println!("Automatic sync enabled for database");
-        }
-    }
-}
-
-// Manually trigger immediate sync for a specific database
-sync.sync_with_peer(&Address::http("127.0.0.1:8080"), Some(&database.root_id())).await?;
-```
-
-### Running the Chat Example
-
-```bash
-# From the repository root
-cd examples/chat
-
-# Create a new room (default uses Iroh P2P transport)
-cargo run -- --username alice
-
-# Or use HTTP transport for local testing
-cargo run -- --username alice --transport http
-
-# Connect to an existing room
-cargo run -- <room_address> --username bob
-```
-
-**Creating a new room:**
-When you run without a room address, the app will:
-
-1. Create a new room
-2. Display the room address that others can use to join
-3. Wait for you to press Enter before starting the chat interface
-
-Example output:
-
-```text
-🚀 Eidetica Chat Room Created!
-📍 Room Address: abc123@127.0.0.1:54321
-👤 Username: alice
-
-Share this address with others to invite them to the chat.
-Press Enter to start chatting...
-```
-
-**Joining an existing room:**
-When you provide a room address as the first argument, the app connects and starts the chat interface immediately.
-
-### Transport Options
-
-**HTTP Transport** (`--transport http`):
-
-- Simple client-server model for local networks
-- Server binds to `127.0.0.1` with random port
-- Address format: `room_id@127.0.0.1:PORT`
-- Best for testing and same-machine demos
-
-**Iroh Transport** (`--transport iroh`, default):
-
-- Peer-to-peer with built-in NAT traversal
-- Uses QUIC protocol with relay servers
-- Address format: `room_id@{node-info-json}`
-- Best for internet connections across networks
-
-### Architecture Highlights
-
-The chat example demonstrates production-ready patterns:
-
-- **Multi-database architecture**: Each room is isolated with independent sync state
-- **Account management**: Automatic key discovery and database registration
-- **Bootstrap protocol**: Seamless joining of rooms with access requests
-- **Dual transport support**: Flexible networking for different environments
-- **CRDT-based messages**: Eventual consistency with deterministic ordering
-- **Automatic sync**: Background synchronization triggered by commits via callbacks
-
-See the [full chat example documentation](https://github.com/arcuru/eidetica/blob/main/examples/chat/README.md) for detailed usage instructions, complete workflow examples, troubleshooting tips, and implementation details.

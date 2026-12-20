@@ -231,6 +231,8 @@ For complete working examples, see:
 
 - **[Todo Example](https://github.com/arcuru/eidetica/blob/main/examples/todo/README.md)** - Task management application
 
+- **[Shistory walkthrough](https://github.com/arcuru/eidetica/blob/main/examples/shistory/README.md#try-it-with-two-local-daemons)** - Capture and sync shell history between two local daemons
+
 - **[Merge Lab Example](https://github.com/arcuru/eidetica/blob/main/examples/mergelab/README.md)** - Offline writes and reconciliation through manual signed-entry exchange
 
 ## Next Steps
