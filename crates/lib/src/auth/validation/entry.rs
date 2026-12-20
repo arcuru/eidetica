@@ -16,7 +16,7 @@ use crate::{
         types::{Operation, ResolvedAuth, SigKey},
     },
     constants::SETTINGS,
-    database::scoped::{Decision, Rejection, ScopedEvidence},
+    database::scoped::{Decision, Need, Rejection, ScopedEvidence},
 };
 
 /// Authentication validator for validating entries and resolving auth information
@@ -109,6 +109,7 @@ impl AuthValidator {
             Operation::WriteData
         };
 
+        let mut needs = Vec::new();
         let mut floors =
             if let Some(engine) = instance.and_then(|inst| inst.backend().local_engine()) {
                 let mut floors = DerivedFloors::for_entry(engine, entry);
@@ -119,8 +120,7 @@ impl AuthValidator {
                     }
                     Err(Error::Auth(_)) => return Ok(invalid),
                     Err(e) => return Err(e),
-                    Ok(needs) if !needs.is_empty() => return Ok(Decision::pending(needs)),
-                    Ok(_) => {}
+                    Ok(pointer_needs) => needs = pointer_needs,
                 }
                 Some(floors)
             } else {
@@ -132,8 +132,7 @@ impl AuthValidator {
             let Some(floors) = floors.as_mut() else {
                 return Ok(invalid);
             };
-            floors.finish(entry).await?;
-            return Ok(Decision::Accepted);
+            return floors.finish(entry, needs).await;
         }
 
         // Resolve matching keys against the signature's pinned snapshots,
@@ -157,7 +156,18 @@ impl AuthValidator {
             // Not a verdict: the history needed to decide is not held locally.
             // Surface it so the caller can keep the entry unverified and retry.
             Err(Error::Auth(e)) if e.is_delegated_tree_unsynced() => {
-                return Err(Error::Auth(e));
+                let Some(floors) = floors
+                    .as_ref()
+                    .filter(|_| evidence.is_some_and(|e| !e.allows_legacy()))
+                else {
+                    return Err(Error::Auth(e));
+                };
+                needs.extend(Need::delegated(*e)?);
+                match floors.check_claims(entry, &mut needs).await {
+                    Ok(()) => return Ok(Decision::pending(needs)),
+                    Err(Error::Auth(_)) => return Ok(invalid),
+                    Err(e) => return Err(e),
+                }
             }
             Err(Error::Auth(e)) => {
                 debug!("Key resolution failed: {:?}", e);
@@ -198,7 +208,7 @@ impl AuthValidator {
                 {
                     debug!("Entry valid: signature verified with sufficient permissions");
                     if let Some(floors) = floors.as_mut() {
-                        floors.finish(entry).await?;
+                        return floors.finish(entry, needs).await;
                     }
                     return Ok(Decision::Accepted);
                 }

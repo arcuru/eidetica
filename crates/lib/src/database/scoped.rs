@@ -629,6 +629,27 @@ struct History {
     interval: HashMap<ID, std::ops::Range<usize>>,
 }
 
+/// A bulk delegated walk stopped at a hole. Keep the other branches so
+/// membership and known rejections can still be checked before retrying.
+pub(crate) async fn partial_delegated_history(
+    engine: &dyn BackendImpl,
+    database: &ID,
+    tips: &Snapshot,
+) -> Result<(Vec<Entry>, Vec<ID>)> {
+    let history = History::load(engine, database, tips).await?;
+    if !history.foreign.is_empty() {
+        return Err(AuthError::InvalidDelegationTips {
+            tree_id: database.clone(),
+            claimed_tips: tips.tips().to_vec(),
+        }
+        .into());
+    }
+    Ok((
+        history.entries.into_values().collect(),
+        history.missing.into_iter().collect(),
+    ))
+}
+
 impl History {
     async fn load(engine: &dyn BackendImpl, database: &ID, original: &Snapshot) -> Result<Self> {
         let mut result = Self::default();

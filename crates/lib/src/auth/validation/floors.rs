@@ -18,7 +18,9 @@ use crate::{
     },
     constants::SETTINGS,
     crdt::doc::Value,
-    database::scoped::{Need, ScopedEvidence, in_database, strict_settings},
+    database::scoped::{
+        Decision, Need, ScopedEvidence, in_database, partial_delegated_history, strict_settings,
+    },
     entry::ID,
 };
 
@@ -283,8 +285,11 @@ impl<'a> DerivedFloors<'a> {
             }
             .into());
         }
-        let entries = match backend.get_tree_from_tips(root, tips).await {
-            Ok(entries) => entries,
+        let (entries, mut pending) = match backend.get_tree_from_tips(root, tips).await {
+            Ok(entries) => (entries, Vec::new()),
+            Err(e) if e.is_not_found() && evidence.is_some_and(|e| !e.allows_legacy()) => {
+                partial_delegated_history(backend, root, tips).await?
+            }
             Err(e) if e.is_not_found() => {
                 return Err(AuthError::DelegatedTreeUnsynced {
                     tree_id: root.clone(),
@@ -304,14 +309,13 @@ impl<'a> DerivedFloors<'a> {
             }
             Err(e) => return Err(e),
         };
-        if !entries.iter().any(|entry| entry.id() == *root) {
+        if pending.is_empty() && !entries.iter().any(|entry| entry.id() == *root) {
             return Err(AuthError::InvalidDelegationTips {
                 tree_id: root.clone(),
                 claimed_tips: tips.tips().to_vec(),
             }
             .into());
         }
-        let mut pending = Vec::new();
         for entry in &entries {
             // A backend must not turn a foreign ancestor into a complete
             // delegated proof, even if that ancestor is locally Verified.
@@ -490,19 +494,29 @@ impl<'a> DerivedFloors<'a> {
         let Err(Error::Auth(error)) = result else {
             return result;
         };
-        if pointer.len() > 1 && error.is_delegated_tree_unsynced() {
-            // A batch traversal can stop at its first missing tip, hiding a
-            // foreign sibling. Split only incomplete proofs, never warm ones.
-            for tip in pointer.iter() {
-                let single = Snapshot::from([tip.clone()]);
-                match Self::proof_on_with(self.backend.as_ref(), root, &single, self.evidence).await
-                {
-                    Err(Error::Auth(error)) => needs.extend(Need::delegated(*error)?),
-                    other => other?,
+        needs.extend(Need::delegated(*error)?);
+        Ok(())
+    }
+
+    /// Resolution can stop at a missing hop or an indeterminate reachability
+    /// check. Each signed snapshot still has to belong to its named tree.
+    pub(super) async fn check_claims(&self, entry: &Entry, needs: &mut Vec<Need>) -> Result<()> {
+        let SigKey::Delegation { path, .. } = &entry.auth().key else {
+            return Ok(());
+        };
+        // The resolver already bounded path depth, but may not have visited
+        // every step. Bound raw fan-out before canonicalizing each snapshot.
+        for step in path {
+            if step.tips.len() > super::delegation::MAX_DELEGATION_TIPS {
+                return Err(AuthError::DelegationTipsTooMany {
+                    tree_id: step.tree.clone(),
+                    len: step.tips.len(),
+                    max: super::delegation::MAX_DELEGATION_TIPS,
                 }
+                .into());
             }
-        } else {
-            needs.extend(Need::delegated(*error)?);
+            self.check_pointer(&step.tree, &Snapshot::from(&step.tips), needs)
+                .await?;
         }
         Ok(())
     }
@@ -641,11 +655,9 @@ impl<'a> DerivedFloors<'a> {
         let inherited = self.join(parents.iter());
         let inherited_direct = inherited.direct.clone();
         let mut needs = Vec::new();
-        let state = self.transition(entry, inherited, Some(&mut needs)).await?;
-        if !needs.is_empty() {
-            return Ok(needs);
-        }
-        self.state = state;
+        // Even when a pointer is pending, the signer's claim must cover the
+        // full provisional floor. Only finish may publish this entry's state.
+        self.state = self.transition(entry, inherited, Some(&mut needs)).await?;
         self.removed_direct = inherited_direct
             .into_iter()
             .filter(|(root, _)| !self.state.direct.contains_key(root))
@@ -667,8 +679,11 @@ impl<'a> DerivedFloors<'a> {
         )
     }
 
-    /// Called only after the entry passed its historical authorization checks.
-    pub(crate) async fn finish(&mut self, entry: &Entry) -> Result<()> {
+    /// A valid signer cannot discharge an outstanding pointer requirement.
+    pub(super) async fn finish(&mut self, entry: &Entry, needs: Vec<Need>) -> Result<Decision> {
+        if !needs.is_empty() {
+            return Ok(Decision::pending(needs));
+        }
         Self::apply_claims(entry, &mut self.state);
         if let Some(pass) = self.evidence.and_then(|e| e.pass) {
             pass.floors
@@ -678,7 +693,7 @@ impl<'a> DerivedFloors<'a> {
         } else if self.evidence.is_none() {
             self.publish(&entry.id(), &self.state).await?;
         }
-        Ok(())
+        Ok(Decision::Accepted)
     }
 }
 
@@ -689,7 +704,6 @@ pub(crate) async fn proof_status(
     evidence: Option<ScopedEvidence<'_>>,
 ) -> Result<VerificationStatus> {
     if let Some(evidence) = evidence {
-        use crate::database::scoped::Decision;
         Ok(match evidence.shared(backend, tree, id).await? {
             Some(Decision::Accepted) => VerificationStatus::Verified,
             Some(Decision::Invalid(_)) => VerificationStatus::Failed,

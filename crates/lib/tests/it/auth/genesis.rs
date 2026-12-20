@@ -880,10 +880,10 @@ async fn test_scoped_mixed_genesis_checks_signer_despite_missing_pointer() {
     )
     .await;
     let missing_pointer = delegation(unrelated.root_id(), vec![withheld.id()]);
-    let pending = Decision::Pending(vec![Need::Shared {
+    let pointer_need = Need::Shared {
         database: unrelated.root_id().clone(),
         entry: withheld.id(),
-    }]);
+    };
     let mut policy = AuthSettings::new();
     policy
         .add_key(
@@ -955,7 +955,7 @@ async fn test_scoped_mixed_genesis_checks_signer_despite_missing_pointer() {
                 match (*authorized, with_missing) {
                     (false, _) => Decision::Invalid(Rejection::HistoricalAuthority),
                     (true, false) => Decision::Accepted,
-                    (true, true) => pending.clone(),
+                    (true, true) => Decision::Pending(vec![pointer_need.clone()]),
                 },
             ));
         }
@@ -964,6 +964,47 @@ async fn test_scoped_mixed_genesis_checks_signer_despite_missing_pointer() {
             "unrelated pointer missing: {with_missing}"
         );
     }
+
+    // A missing signer snapshot adds a requirement, not a replacement for
+    // the configured pointer. Arrival of just one does not authorize a write.
+    let claim = raw_child(
+        &instance,
+        &identity,
+        "data",
+        Doc::new(),
+        Some((&owner, SigKey::from_pubkey(&owner.public_key()))),
+    )
+    .await;
+    let path = delegation(identity.root_id(), vec![claim.id()]);
+    policy.add_delegated_tree(missing_pointer).unwrap();
+    let entry = raw_genesis(policy, Some((&owner, delegated_identity(&path, &owner))));
+    let id = entry.id();
+    instance.backend().put(entry).await.unwrap();
+    let db = Database::open(&instance, &id).await.unwrap();
+    let cut = Snapshot::from([id.clone()]);
+    let mut needs = vec![
+        pointer_need.clone(),
+        Need::Shared {
+            database: identity.root_id().clone(),
+            entry: claim.id(),
+        },
+    ];
+    needs.sort_unstable();
+    for (source, child, expected) in [
+        (&identity, claim, Decision::Pending(needs)),
+        (&unrelated, withheld, Decision::Pending(vec![pointer_need])),
+    ] {
+        let report = db.verify_scoped(&cut, Selection::All).await.unwrap();
+        assert_eq!(report.entries[&id].shared, expected);
+        let tip = child.id();
+        instance.backend().put(child).await.unwrap();
+        source
+            .verify_scoped(&Snapshot::from([tip]), Selection::All)
+            .await
+            .unwrap();
+    }
+    let report = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert_eq!(report.entries[&id].shared, Decision::Accepted);
 }
 
 #[tokio::test]
