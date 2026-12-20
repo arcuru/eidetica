@@ -2117,6 +2117,12 @@ impl Database {
                         VerificationStatus::Verified | VerificationStatus::Failed => continue,
                         VerificationStatus::Unverified => {
                             let entry = backend.get(&id).await?;
+                            // Parent IDs resolve globally, but this pass only owns
+                            // the locked tree. Validate a foreign edge on its child
+                            // without walking or changing the foreign entry.
+                            if entry.root().as_ref().unwrap_or(&id) != self.root_id() {
+                                continue;
+                            }
                             for p in entry.parents().unwrap_or_default() {
                                 queue.push_back(p);
                             }
