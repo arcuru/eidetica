@@ -1322,6 +1322,14 @@ async fn verify_file_owner(
         }
         .into());
     }
+    // A matching witness that hashes to the row's CID can be an inline
+    // payload, not proof of file ownership. Size metadata may be corrupt.
+    if ID::from_bytes(id.as_bytes()).to_string() == cid {
+        return Err(BackendError::StateInconsistency {
+            reason: format!("inline payload is not an ownership witness for blob file {id}"),
+        }
+        .into());
+    }
     // Compare paths, not just raw strings: corrupted rows can use a UUID alias
     // that older readers would resolve to the same canonical file name.
     let peer: Option<i64> = sqlx::query_scalar(
