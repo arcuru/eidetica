@@ -102,11 +102,21 @@ impl StateReader<'_> {
                         unchanged(store),
                     )
                     .await?;
-                let registration = index
-                    .get(store)
-                    .ok_or(StateError::StoreNotFound)?
-                    .as_doc()
-                    .ok_or(StateError::UnsupportedProjection)?;
+                // Match Registry's literal and legacy path lookup on the
+                // pinned Index, without accepting either row if both exist.
+                let literal = index.get_literal(store);
+                let legacy = if store.contains('.') {
+                    index.get(store)
+                } else {
+                    None
+                };
+                let registration = match (literal, legacy) {
+                    (Some(_), Some(_)) => return Err(StateError::UnsupportedProjection.into()),
+                    (Some(row), None) | (None, Some(row)) => row,
+                    (None, None) => return Err(StateError::StoreNotFound.into()),
+                }
+                .as_doc()
+                .ok_or(StateError::UnsupportedProjection)?;
                 if registration
                     .get("type")
                     .and_then(Value::as_text)
@@ -247,6 +257,7 @@ impl CaptureBudget {
         store: &str,
         base: &Snapshot,
     ) -> Result<(usize, Snapshot)> {
+        let tip_allowance = *self.tips();
         let mut tips = HashSet::new();
         let mut remaining = base.len();
         let mut prefix = 0;
@@ -256,6 +267,10 @@ impl CaptureBudget {
             charge(&mut self.0.max_edges, parents.len())?;
             for parent in parents {
                 tips.remove(&parent);
+            }
+            // A wide intermediate prefix can collapse to a small final cut.
+            if tips.len() >= tip_allowance {
+                return Err(StateError::Limit.into());
             }
             tips.insert(entry.id());
             if base.binary_search(entry.id_ref()).is_ok() {
