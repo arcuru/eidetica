@@ -17,8 +17,8 @@ use eidetica::{
     },
 };
 use std::{
-    path::PathBuf,
-    process::{Child, Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -154,14 +154,13 @@ struct DaemonChild {
     process: Child,
     socket: PathBuf,
     log_path: PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl DaemonChild {
     fn spawn(binary: &str, ticket: &DatabaseTicket, args: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let socket = dir.path().join("service.sock");
         assert!(
             Command::new(binary)
                 .args(["daemon", "--data-dir"])
@@ -171,26 +170,36 @@ impl DaemonChild {
                 .unwrap()
                 .success()
         );
+        let ticket = ticket.to_string();
+        let mut startup = vec!["--sync-ticket", ticket.as_str()];
+        startup.extend_from_slice(args);
+        Self::start(binary, dir, &startup)
+    }
+
+    fn start(binary: &str, dir: tempfile::TempDir, args: &[&str]) -> Self {
+        let socket = dir.path().join("service.sock");
         let log_path = dir.path().join("daemon.log");
-        let log = std::fs::File::create(&log_path).unwrap();
-        let process = Command::new(binary)
-            .args(["daemon", "--data-dir"])
-            .arg(&data)
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--sync-ticket")
-            .arg(ticket.to_string())
-            .args(args)
-            .stdout(log.try_clone().unwrap())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap();
+        let process = Self::launch(binary, dir.path(), args);
         Self {
             process,
             socket,
             log_path,
-            _dir: dir,
+            dir,
         }
+    }
+
+    fn launch(binary: &str, dir: &Path, args: &[&str]) -> Child {
+        let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
+        Command::new(binary)
+            .args(["daemon", "--data-dir"])
+            .arg(dir.join("data"))
+            .arg("--socket")
+            .arg(dir.join("service.sock"))
+            .args(args)
+            .stdout(log.try_clone().unwrap())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap()
     }
 
     fn log(&self) -> String {
@@ -224,14 +233,24 @@ impl DaemonChild {
         );
     }
 
-    async fn wait(&mut self) {
+    async fn exit_status(&mut self) -> ExitStatus {
         loop {
             if let Some(status) = self.process.try_wait().unwrap() {
-                assert!(status.success(), "{}", self.log());
-                return;
+                return status;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    async fn wait(&mut self) {
+        assert!(self.exit_status().await.success(), "{}", self.log());
+    }
+
+    async fn restart(&mut self, binary: &str, args: &[&str]) -> Instance {
+        self.terminate();
+        self.wait().await;
+        self.process = Self::launch(binary, self.dir.path(), args);
+        self.connect().await
     }
 }
 
@@ -240,6 +259,88 @@ impl Drop for DaemonChild {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+async fn seed_inmemory_daemon() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let (instance, _admin) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    instance
+        .backend()
+        .local_engine()
+        .unwrap()
+        .as_any()
+        .downcast_ref::<InMemory>()
+        .unwrap()
+        .save_to_file(data.join("eidetica.json"))
+        .unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn daemon_inmemory_blob_put_and_gc_survive_restart() {
+    let binary = std::env::var("NEXTEST_BIN_EXE_eidetica")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_eidetica").into());
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let args = ["--backend", "inmemory", "--cache-backend", "inmemory"];
+        let mut daemon = DaemonChild::start(&binary, seed_inmemory_daemon().await, &args);
+        let bytes = b"persisted blob".to_vec();
+        let client = daemon.connect().await;
+        let _admin = client.login_account("admin", "").await.unwrap();
+        let cid = client.put_blob(bytes.clone()).await.unwrap();
+
+        let client = daemon.restart(&binary, &args).await;
+        let _admin = client.login_account("admin", "").await.unwrap();
+        assert_eq!(client.get_blob(&cid).await.unwrap(), Some(bytes));
+        let report = client
+            .gc_blobs(eidetica::GcOptions {
+                min_age_ms: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.evicted_count, 1);
+
+        let client = daemon.restart(&binary, &args).await;
+        let _admin = client.login_account("admin", "").await.unwrap();
+        assert!(client.get_blob(&cid).await.unwrap().is_none());
+        daemon.terminate();
+        daemon.wait().await;
+    })
+    .await
+    .expect("in-memory daemon restart must be bounded");
+}
+
+#[tokio::test]
+async fn daemon_inmemory_blob_shutdown_reports_save_error() {
+    let binary = std::env::var("NEXTEST_BIN_EXE_eidetica")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_eidetica").into());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let args = ["--backend", "inmemory", "--cache-backend", "inmemory"];
+        let mut daemon = DaemonChild::start(&binary, seed_inmemory_daemon().await, &args);
+        let client = daemon.connect().await;
+        let admin = client.login_account("admin", "").await.unwrap();
+        client
+            .put_blob(b"must not report a successful shutdown".to_vec())
+            .await
+            .unwrap();
+        let snapshot = daemon.dir.path().join("data/eidetica.json");
+        let original = std::fs::read(&snapshot).unwrap();
+        std::fs::create_dir(snapshot.with_extension("json.tmp")).unwrap();
+        drop(admin);
+        drop(client);
+        daemon.terminate();
+        assert!(!daemon.exit_status().await.success(), "{}", daemon.log());
+        assert!(daemon.log().contains("Is a directory"), "{}", daemon.log());
+        assert!(!daemon.log().contains("Daemon shut down"));
+        assert_eq!(std::fs::read(snapshot).unwrap(), original);
+    })
+    .await
+    .expect("in-memory daemon shutdown must be bounded");
 }
 
 #[tokio::test]
