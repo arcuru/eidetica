@@ -1,4 +1,4 @@
-use super::{IndexedAuthority, lookup};
+use super::{IndexedAuthority, lookup, require_read, with_member};
 use crate::{
     Database, Entry, Error, ID, Instance, NewAccount, PrivateKey, Result,
     auth::{
@@ -46,6 +46,10 @@ async fn instance() -> Result<Instance> {
     )
 }
 
+async fn never_evaluate(_: &mut IndexedAuthority<'_>, _: Entry) -> Result<bool> {
+    panic!("evaluated without settled Read and membership");
+}
+
 #[tokio::test]
 async fn direct_lookup_checks_both_trees_before_revealing_size_or_membership() -> Result<()> {
     let instance = instance().await?;
@@ -57,6 +61,18 @@ async fn direct_lookup_checks_both_trees_before_revealing_size_or_membership() -
     let missing = ID::from_bytes("missing");
     let read =
         async |id: &ID, cap| lookup(&instance, &member, &identity, tree, id, 65536, cap).await;
+    let evaluate = async |id: &ID| {
+        with_member(
+            IndexedAuthority::for_point(&instance, 65536)?,
+            &member,
+            &identity,
+            tree,
+            id,
+            65536,
+            never_evaluate,
+        )
+        .await
+    };
     assert!(matches!(
         read(&missing, 0).await,
         Err(Error::State(StateError::Denied))
@@ -68,6 +84,7 @@ async fn direct_lookup_checks_both_trees_before_revealing_size_or_membership() -
         .await?;
     grant.commit().await?;
     assert!(read(&missing, 0).await.unwrap_err().is_not_found());
+    assert!(evaluate(&missing).await.unwrap_err().is_not_found());
     for id in [tree, &tip] {
         let expected = db.get_entry(id).await?.canonical_bytes()?;
         assert_eq!(read(id, expected.len()).await?.canonical_bytes()?, expected);
@@ -87,15 +104,26 @@ async fn direct_lookup_checks_both_trees_before_revealing_size_or_membership() -
             Err(Error::State(StateError::Denied))
         ));
     }
+    assert!(matches!(
+        evaluate(&other).await,
+        Err(Error::State(StateError::Denied))
+    ));
     let accessible = Database::create(&instance, reader, Doc::new()).await?;
     assert!(
         matches!(read(accessible.root_id(), 65536).await, Err(Error::Instance(err)) if matches!(*err, InstanceError::EntryNotInDatabase { .. }))
+    );
+    assert!(
+        matches!(evaluate(accessible.root_id()).await, Err(Error::Instance(err)) if matches!(*err, InstanceError::EntryNotInDatabase { .. }))
     );
     let revoke = db.new_transaction().await?;
     revoke.get_settings()?.revoke_auth_key(&member).await?;
     revoke.commit().await?;
     assert!(matches!(
         read(&tip, 65536).await,
+        Err(Error::State(StateError::Denied))
+    ));
+    assert!(matches!(
+        evaluate(&tip).await,
         Err(Error::State(StateError::Denied))
     ));
     Ok(())
@@ -114,7 +142,7 @@ async fn unsettled_point_read_is_not_a_signature_verdict() -> Result<()> {
     let invalid = entry.with_auth(|auth| auth.signature = Some(signature));
     let other = invalid.id();
     let mut authority = IndexedAuthority::for_point(&instance, 65536)?;
-    super::require_read(&mut authority, &member, &identity, tree).await?;
+    require_read(&mut authority, &member, &identity, tree).await?;
     instance.require_local_engine()?.put(invalid).await?;
     assert!(matches!(
         authority.recheck().await,
@@ -130,6 +158,111 @@ async fn unsettled_point_read_is_not_a_signature_verdict() -> Result<()> {
             lookup(&instance, &member, &identity, tree, id, 65536, 65536).await,
             Err(Error::State(StateError::UnavailableHistory))
         ));
+        assert!(matches!(
+            with_member(
+                IndexedAuthority::for_point(&instance, 65536)?,
+                &member,
+                &identity,
+                tree,
+                id,
+                65536,
+                never_evaluate,
+            )
+            .await,
+            Err(Error::State(StateError::UnavailableHistory))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_raw_sibling_blocks_point_evaluation() -> Result<()> {
+    let instance = instance().await?;
+    let (admin, member) = generate_keypair();
+    let identity = SigKey::from_pubkey(&member);
+    let db = Database::create(&instance, admin, Doc::new()).await?;
+    let tree = db.root_id();
+    let tip = append(&db, 1).await?;
+    let incomplete = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .add_parent(ID::from_bytes("missing sibling parent"))
+        .set_subtree_data("content", "incomplete")
+        .build()?;
+    instance.require_local_engine()?.put(incomplete).await?;
+    assert!(matches!(
+        with_member(
+            IndexedAuthority::for_point(&instance, 65536)?,
+            &member,
+            &identity,
+            tree,
+            &tip,
+            65536,
+            never_evaluate,
+        )
+        .await,
+        Err(Error::State(StateError::UnavailableHistory))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn point_evaluation_rechecks_cuts_before_returning_any_result() -> Result<()> {
+    let instance = instance().await?;
+    let (admin, member) = generate_keypair();
+    let identity = SigKey::from_pubkey(&member);
+    let db = Database::create(&instance, admin.clone(), Doc::new()).await?;
+    let tree = db.root_id();
+    let tip = append(&db, 1).await?;
+    let backend = instance.require_local_engine()?;
+    for verdict in [Some(true), Some(false), None] {
+        let dependency = Database::create(&instance, admin.clone(), Doc::new()).await?;
+        let dep = dependency.root_id();
+        let raw = Entry::builder(dep.clone())
+            .add_parent(dep.clone())
+            .set_subtree_data("content", "raw")
+            .build()?;
+        let mut evaluated = false;
+        let result = with_member(
+            IndexedAuthority::for_point(&instance, 65536)?,
+            &member,
+            &identity,
+            tree,
+            &tip,
+            65536,
+            async |authority, entry| {
+                assert_eq!(entry.id_ref(), &tip);
+                require_read(authority, &member, &identity, dep).await?;
+                for guarded in [tree, dep] {
+                    assert!(instance.tree_lock(guarded).try_lock_owned().is_err());
+                }
+                // Lower-level ingestion bypasses the held Instance guard.
+                backend.put(raw).await?;
+                evaluated = true;
+                verdict.ok_or_else(|| StateError::Denied.into())
+            },
+        )
+        .await;
+        assert!(evaluated);
+        assert!(matches!(
+            result,
+            Err(Error::State(StateError::UnavailableHistory))
+        ));
+    }
+    // A settled member can still return either sentinel, not a native verdict.
+    for verdict in [true, false] {
+        assert_eq!(
+            with_member(
+                IndexedAuthority::for_point(&instance, 65536)?,
+                &member,
+                &identity,
+                tree,
+                &tip,
+                65536,
+                async |_, _| Ok(verdict),
+            )
+            .await?,
+            verdict
+        );
     }
     Ok(())
 }
