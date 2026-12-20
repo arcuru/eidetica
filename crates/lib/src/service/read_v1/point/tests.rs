@@ -12,7 +12,8 @@ use crate::{
         validation::delegation::{MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
     },
     backend::{BackendError, BackendImpl, VerificationStatus, database::InMemory},
-    crdt::Doc,
+    constants::SETTINGS,
+    crdt::{Codec, Doc},
     database::{DatabaseKey, store_tips::StoreTipObservation},
     instance::InstanceError,
     service::read_v1::{ReadClient, ReadError, ReadServer},
@@ -87,6 +88,65 @@ async fn delegate_write(db: &Database, dependency: &Database) -> Result<Delegati
         .await?;
     tx.commit().await?;
     Ok(step)
+}
+
+#[tokio::test]
+async fn expired_point_work_never_returns_a_ready_result() {
+    use crate::service::read_v1::{server::point_result, wire::*};
+    let reads = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    for ready in [
+        entry_result::Outcome::SignatureValid(false),
+        entry_result::Outcome::Data(vec![1]),
+        entry_result::Outcome::Miss(EntryMiss {}),
+    ] {
+        let permit = reads.clone().try_acquire_owned().unwrap();
+        let frame = point_result(permit, tokio::time::Instant::now(), async { Ok(ready) })
+            .await
+            .unwrap();
+        assert!(
+            matches!(frame.frame, Some(entry_frame::Frame::Result(EntryResult {
+            outcome: Some(entry_result::Outcome::Failure(code)),
+        })) if code == Outcome::Limit as i32)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelling_point_work_releases_authority_and_admission() -> Result<()> {
+    use crate::service::read_v1::server::point_result;
+    let instance = instance().await?;
+    let (admin, member) = generate_keypair();
+    let identity = SigKey::from_pubkey(&member);
+    let db = Database::create(&instance, admin, Doc::new()).await?;
+    let tree = db.root_id();
+    let reads = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    {
+        let permit = reads.clone().try_acquire_owned().unwrap();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let work = with_member(
+            IndexedAuthority::for_point(&instance, 65536)?,
+            &member,
+            &identity,
+            tree,
+            tree,
+            65536,
+            async move |_, _| {
+                started.send(()).unwrap();
+                std::future::pending().await
+            },
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut response = std::pin::pin!(point_result(permit, deadline, work));
+        tokio::select! {
+            result = &mut response => panic!("unexpected completion: {result:?}"),
+            started = waiting => started.unwrap(),
+        }
+        assert!(instance.tree_lock(tree).try_lock_owned().is_err());
+        assert_eq!(reads.available_permits(), 0);
+    }
+    let _permit = reads.try_acquire_owned().unwrap();
+    lookup(&instance, &member, &identity, tree, tree, 65536, 65536).await?;
+    Ok(())
 }
 
 async fn never_evaluate(_: &mut IndexedAuthority<'_>, _: Entry) -> Result<bool> {
@@ -471,6 +531,116 @@ async fn delegated_lookup_matches_native_current_authority() -> Result<()> {
     Ok(())
 }
 
+async fn check_live_settings_height(
+    db: &Database,
+    caller: &DatabaseKey,
+    expected_permission: Permission,
+    settings_db: &Database,
+    settings_owner: &DatabaseKey,
+) -> Result<()> {
+    let instance = db.instance()?;
+    let backend = instance.require_local_engine()?;
+    let tree = db.root_id();
+    let settings_tree = settings_db.root_id();
+    let before = settings_db.snapshot().await?;
+    assert_eq!(before.len(), 1);
+    let parent = &before.tips()[0];
+    let tip = append(db, 1).await?;
+    let native = db.clone().with_key(caller.clone());
+    let max = i64::MAX as u64;
+
+    for height in [max, max + 1] {
+        // Verified Settings inherit their main height. Keep these siblings off
+        // the probe's historical ancestry so only live Read sees the heights.
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "settings_tips": [parent],
+            "entropy": null,
+        }))?;
+        let entry = Entry::builder(settings_tree.clone())
+            .set_parents(vec![parent.clone()])
+            .set_metadata(metadata)
+            .set_height(height)
+            .set_subtree_parents(SETTINGS, vec![parent.clone()])
+            .set_subtree_data(SETTINGS, Doc::new().encode()?)
+            .build()?
+            .with_auth(|auth| auth.key = settings_owner.identity().clone())
+            .sign(settings_owner.signing_key())?;
+        let id = entry.id();
+        instance.put_remote_entries(settings_tree, vec![entry]).await?;
+        assert!(
+            backend
+                .verified_snapshot(settings_tree)
+                .await?
+                .tips()
+                .contains(&id),
+            "Settings sibling at height {height} must be a Verified tip"
+        );
+
+        let expected = if height == max {
+            assert_eq!(native.current_permission().await?, expected_permission);
+            let bytes = native.get_entry(&tip).await?.canonical_bytes()?;
+            let verdict = native.verify_entry_signature(&tip).await?;
+            assert!(verdict);
+            Some((bytes, verdict))
+        } else {
+            None
+        };
+        with_point_socket(&instance, async |client| {
+            let entry = client.get_entry(caller, tree, &tip).await;
+            let signature = client.verify_entry_signature(caller, tree, &tip).await;
+            if let Some((bytes, verdict)) = expected {
+                assert_eq!(entry.unwrap().unwrap().canonical_bytes().unwrap(), bytes);
+                assert_eq!(signature.unwrap(), verdict);
+            } else {
+                assert!(matches!(entry, Err(ReadError::Refused)), "{entry:?}");
+                assert!(matches!(signature, Err(ReadError::Refused)), "{signature:?}");
+            }
+        })
+        .await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn point_reads_enforce_owner_live_settings_height() -> Result<()> {
+    let instance = instance().await?;
+    let owner = PrivateKey::generate();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let owner = DatabaseKey::new(owner);
+    check_live_settings_height(&db, &owner, Permission::Admin(0), &db, &owner).await
+}
+
+#[tokio::test]
+async fn point_reads_enforce_dependency_live_settings_height() -> Result<()> {
+    let instance = instance().await?;
+    let db = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+    let owner = PrivateKey::generate();
+    let dependency = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let (reader, member) = generate_keypair();
+    let grant = dependency.new_transaction().await?;
+    grant
+        .get_settings()?
+        .set_auth_key(&member, AuthKey::active(None, Permission::Read))
+        .await?;
+    grant.commit().await?;
+    let step = delegate_write(&db, &dependency).await?;
+    let caller = DatabaseKey::with_identity(
+        reader,
+        SigKey::Delegation {
+            path: vec![step],
+            hint: KeyHint::from_pubkey(&member),
+        },
+    );
+    check_live_settings_height(
+        &db,
+        &caller,
+        Permission::Read,
+        &dependency,
+        &DatabaseKey::new(owner),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn historical_signature_checks_pins_and_charges_parent_evidence() -> Result<()> {
     let instance = instance().await?;
@@ -517,6 +687,42 @@ async fn historical_signature_checks_pins_and_charges_parent_evidence() -> Resul
         super::historical(&mut authority, &member, &identity, missing).await,
         Err(Error::State(StateError::UnavailableHistory))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn excessive_signature_candidates_are_not_a_negative_verdict() -> Result<()> {
+    let instance = instance().await?;
+    let (admin, member) = generate_keypair();
+    let identity = SigKey::from_pubkey(&member);
+    let db = Database::create(&instance, admin, Doc::new()).await?;
+    for count in [64, 1] {
+        let tx = db.new_transaction().await?;
+        let settings = tx.get_settings()?;
+        for _ in 0..count {
+            settings
+                .set_auth_key(
+                    &generate_keypair().1,
+                    AuthKey::active(Some("device"), Permission::Read),
+                )
+                .await?;
+        }
+        tx.commit().await?;
+        let id = append(&db, count).await?;
+        let invalid = db.get_entry(&id).await?.with_auth(|auth| {
+            auth.key = SigKey::Direct {
+                hint: KeyHint::from_name("device"),
+            };
+        });
+        let mut authority = IndexedAuthority::for_verdict(&instance, 65536)?;
+        require_read(&mut authority, &member, &identity, db.root_id()).await?;
+        let verdict = super::historical(&mut authority, &member, &identity, invalid).await;
+        if count == 64 {
+            assert!(!verdict?);
+        } else {
+            assert!(matches!(verdict, Err(Error::State(StateError::Limit))));
+        }
+    }
     Ok(())
 }
 
