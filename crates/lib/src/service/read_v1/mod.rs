@@ -4,6 +4,14 @@
 //! watches or peer operations. Every read proves a caller-held signer. Results
 //! identify the serving incarnation within the locally trusted socket, not an
 //! independently authenticated remote or an independently verified replica.
+//!
+//! `GetEntry` and `VerifyEntrySignature` are independently negotiated current-Read
+//! operations. Neither falls back to bulk history or the legacy service. The
+//! historical verdict requires readable proof dependencies and settled local
+//! history. It limits each proof closure to 64 Entries and 1024 links, and
+//! each call to 256 evidence reads and a 32 MiB evidence budget. The target
+//! Entry is capped at 131060 canonical bytes. Exhausted limits and incomplete
+//! history do not produce a negative signature verdict.
 
 mod client;
 mod point;
@@ -36,6 +44,8 @@ pub enum ReadError {
     InvalidBoundary,
     #[error("requested history is unavailable")]
     UnavailableHistory,
+    #[error("Entry not found")]
+    EntryNotFound,
     #[error("unsupported read request or service revision")]
     Unsupported,
     #[error("local read limit exceeded")]

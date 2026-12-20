@@ -47,7 +47,6 @@ pub(super) async fn lookup(
 }
 
 /// Historical authentication is independent of the member's local status.
-#[allow(dead_code)] // Internal evaluator; not yet a negotiated socket operation.
 pub(super) async fn verify(
     instance: &Instance,
     pubkey: &PublicKey,

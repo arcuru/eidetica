@@ -101,6 +101,12 @@ pub(super) struct Plan {
     pub identity: SigKey,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum EntryOp {
+    GetEntry,
+    VerifyEntrySignature,
+}
+
 impl Plan {
     pub fn parse(request: Query) -> Result<Self, ReadError> {
         // Tonic's message limit applies to the ReadInput payload, including
@@ -181,20 +187,23 @@ impl Plan {
         self.proof(challenge, None)
     }
 
-    pub fn entry_transcript(&self, challenge: &Challenge, id: &ID) -> Vec<u8> {
-        self.proof(challenge, Some(id))
+    pub fn entry_transcript(&self, challenge: &Challenge, op: EntryOp, id: &ID) -> Vec<u8> {
+        self.proof(challenge, Some((op, id)))
     }
 
-    fn proof(&self, challenge: &Challenge, entry: Option<&ID>) -> Vec<u8> {
+    fn proof(&self, challenge: &Challenge, entry: Option<(EntryOp, &ID)>) -> Vec<u8> {
         fn field(dst: &mut Vec<u8>, data: &[u8]) {
             dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
             dst.extend_from_slice(data);
         }
-        let mut dst = if entry.is_some() {
-            b"eidetica.service.v1/Reads/GetEntry\0".to_vec()
-        } else {
-            b"eidetica.service.v1/Reads/Read\0".to_vec()
+        let domain: &[u8] = match entry {
+            None => b"eidetica.service.v1/Reads/Read\0",
+            Some((EntryOp::GetEntry, _)) => b"eidetica.service.v1/Reads/GetEntry\0",
+            Some((EntryOp::VerifyEntrySignature, _)) => {
+                b"eidetica.service.v1/Reads/VerifyEntrySignature\0"
+            }
         };
+        let mut dst = domain.to_vec();
         dst.extend_from_slice(&REVISION.to_be_bytes());
         field(&mut dst, &challenge.producer);
         field(&mut dst, &challenge.nonce);
@@ -217,7 +226,7 @@ impl Plan {
         for step in path {
             field(&mut dst, step.tree.to_string().as_bytes());
         }
-        if let Some(id) = entry {
+        if let Some((_, id)) = entry {
             field(&mut dst, id.to_string().as_bytes());
         } else {
             dst.push(1); // Capture has no caller-supplied fields.

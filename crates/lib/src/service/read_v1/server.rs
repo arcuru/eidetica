@@ -15,7 +15,7 @@ use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, tra
 use tower::util::MapRequestLayer;
 
 use crate::{
-    Error, Instance,
+    Error, ID, Instance,
     auth::generate_challenge,
     backend::BackendError,
     instance::InstanceError,
@@ -98,6 +98,7 @@ fn checked_request_body(body: Body) -> Body {
 }
 
 type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
+type EntryFrames = Pin<Box<dyn Stream<Item = Result<EntryFrame, Status>> + Send>>;
 
 struct ReadService {
     instance: Instance,
@@ -109,6 +110,8 @@ struct ReadService {
 #[tonic::async_trait]
 impl reads_server::Reads for ReadService {
     type ReadStream = ReadFrames;
+    type GetEntryStream = EntryFrames;
+    type VerifyEntrySignatureStream = EntryFrames;
 
     async fn get_capabilities(
         &self,
@@ -118,72 +121,27 @@ impl reads_server::Reads for ReadService {
             revision: REVISION,
             producer: self.producer.to_vec(),
             get_entry: true,
+            verify_entry_signature: true,
         }))
     }
-
-    type GetEntryStream = Pin<Box<dyn Stream<Item = Result<EntryFrame, Status>> + Send>>;
 
     async fn get_entry(
         &self,
         request: Request<Streaming<EntryInput>>,
     ) -> Result<Response<Self::GetEntryStream>, Status> {
-        use entry_input::Frame as Input;
-        let Ok(permit) = self.reads.clone().try_acquire_owned() else {
-            let frames = futures_util::stream::iter([entry_failure(ReadError::Limit)]);
-            return Ok(Response::new(Box::pin(frames)));
-        };
-        let mut input = request.into_inner();
-        let instance = self.instance.clone();
-        let admission = self.admission.clone();
-        let producer = self.producer;
-        let query_lease = InputLease::new(permit);
-        let response = async_stream::try_stream! {
-            let query = match query_lease.next_input(&mut input, |m| m.frame).await? {
-                Some(Input::Query(q)) => q,
-                _ => Err(Status::invalid_argument("expected Entry query"))?,
-            };
-            let (plan, id) = match Plan::entry(query) {
-                Ok(parsed) => parsed,
-                Err(error) => { yield entry_failure(error)?; return; }
-            };
-            let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
-            let proof_lease = InputLease::new(query_lease.take()?);
-            yield EntryFrame { frame: Some(entry_frame::Frame::Challenge(challenge.clone())) };
-            let signature = match proof_lease.next_input(&mut input, |m| m.frame).await? {
-                Some(Input::Signature(signature)) => signature,
-                _ => Err(Status::invalid_argument("expected Entry proof"))?,
-            };
-            let verified = plan.key.verify(&plan.entry_transcript(&challenge, &id), &signature).is_ok();
-            proof_lease.check_deadline()?;
-            if !verified {
-                yield entry_failure(ReadError::Denied)?;
-                return;
-            }
-            if proof_lease.next_input(&mut input, |m| m.frame).await?.is_some() {
-                Err(Status::invalid_argument("request must end after proof"))?;
-            }
-            drop(input);
-            let _permit = proof_lease.take()?;
-            if admission.is_some_and(|admit| !admit(&plan.database, StateOperation::GetEntry { id: &id })) {
-                yield entry_failure(ReadError::Refused)?;
-                return;
-            }
-            let work = super::point::lookup(&instance, &plan.key, &plan.identity, &plan.database, &id, CAPTURE_BYTES, ENTRY_BYTES);
-            let result = match timeout_at(Instant::now() + WORK_TIMEOUT, work).await {
-                Ok(Ok(entry)) => {
-                    let bytes = entry.canonical_bytes().map_err(|_| Status::internal("Entry encoding failed"))?;
-                    if bytes.len() > ENTRY_BYTES {
-                        entry_failure(ReadError::Limit)?
-                    } else {
-                        entry_terminal(entry_result::Outcome::Data(bytes))
-                    }
-                }
-                Ok(Err(error)) => entry_error(error)?,
-                Err(_) => entry_failure(ReadError::Limit)?,
-            };
-            yield result;
-        };
-        Ok(Response::new(Box::pin(response)))
+        Ok(Response::new(
+            self.point(EntryOp::GetEntry, request.into_inner()),
+        ))
+    }
+
+    async fn verify_entry_signature(
+        &self,
+        request: Request<Streaming<EntryInput>>,
+    ) -> Result<Response<Self::VerifyEntrySignatureStream>, Status> {
+        Ok(Response::new(self.point(
+            EntryOp::VerifyEntrySignature,
+            request.into_inner(),
+        )))
     }
 
     async fn read(
@@ -311,6 +269,108 @@ impl Drop for InputLease {
 
 fn proof_timed_out() -> Status {
     Status::deadline_exceeded("read proof timed out")
+}
+
+impl ReadService {
+    fn point(&self, op: EntryOp, mut input: Streaming<EntryInput>) -> EntryFrames {
+        use entry_input::Frame as Input;
+        let Ok(permit) = self.reads.clone().try_acquire_owned() else {
+            return Box::pin(futures_util::stream::iter([entry_failure(
+                ReadError::Limit,
+            )]));
+        };
+        let instance = self.instance.clone();
+        let admission = self.admission.clone();
+        let producer = self.producer;
+        let query_lease = InputLease::new(permit);
+        Box::pin(async_stream::try_stream! {
+            let query = match query_lease.next_input(&mut input, |m| m.frame).await? {
+                Some(Input::Query(q)) => q,
+                _ => Err(Status::invalid_argument("expected Entry query"))?,
+            };
+            let (plan, id) = match Plan::entry(query) {
+                Ok(parsed) => parsed,
+                Err(error) => { yield entry_failure(error)?; return; }
+            };
+            let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
+            let proof_lease = InputLease::new(query_lease.take()?);
+            yield EntryFrame { frame: Some(entry_frame::Frame::Challenge(challenge.clone())) };
+            let signature = match proof_lease.next_input(&mut input, |m| m.frame).await? {
+                Some(Input::Signature(signature)) => signature,
+                _ => Err(Status::invalid_argument("expected Entry proof"))?,
+            };
+            let verified = plan.key.verify(&plan.entry_transcript(&challenge, op, &id), &signature).is_ok();
+            proof_lease.check_deadline()?;
+            if !verified {
+                yield entry_failure(ReadError::Denied)?;
+                return;
+            }
+            if proof_lease.next_input(&mut input, |m| m.frame).await?.is_some() {
+                Err(Status::invalid_argument("request must end after proof"))?;
+            }
+            drop(input);
+            let _permit = proof_lease.take()?;
+            let operation = match op {
+                EntryOp::GetEntry => StateOperation::GetEntry { id: &id },
+                EntryOp::VerifyEntrySignature => StateOperation::VerifyEntrySignature { id: &id },
+            };
+            if admission.is_some_and(|admit| !admit(&plan.database, operation)) {
+                yield entry_failure(ReadError::Refused)?;
+                return;
+            }
+            let deadline = Instant::now() + WORK_TIMEOUT;
+            yield match timeout_at(deadline, evaluate_point(&instance, op, &plan, &id)).await {
+                Ok(Ok(outcome)) => entry_terminal(outcome),
+                Ok(Err(error)) => entry_error(error)?,
+                Err(_) => entry_failure(ReadError::Limit)?,
+            };
+        })
+    }
+}
+
+async fn evaluate_point(
+    instance: &Instance,
+    op: EntryOp,
+    plan: &Plan,
+    id: &ID,
+) -> crate::Result<entry_result::Outcome> {
+    let Plan {
+        key,
+        identity,
+        database,
+    } = plan;
+    match op {
+        EntryOp::GetEntry => {
+            let entry = super::point::lookup(
+                instance,
+                key,
+                identity,
+                database,
+                id,
+                CAPTURE_BYTES,
+                ENTRY_BYTES,
+            )
+            .await?;
+            let bytes = entry.canonical_bytes()?;
+            if bytes.len() > ENTRY_BYTES {
+                return Err(StateError::Limit.into());
+            }
+            Ok(entry_result::Outcome::Data(bytes))
+        }
+        EntryOp::VerifyEntrySignature => {
+            let valid = super::point::verify(
+                instance,
+                key,
+                identity,
+                database,
+                id,
+                CAPTURE_BYTES,
+                ENTRY_BYTES,
+            )
+            .await?;
+            Ok(entry_result::Outcome::SignatureValid(valid))
+        }
+    }
 }
 
 fn entry_terminal(outcome: entry_result::Outcome) -> EntryFrame {
