@@ -38,10 +38,21 @@ an HTTP listener, and listener availability through the final sync flush.
 The `standalone_dashboard` tests cover a socket client's write becoming visible
 in the separate dashboard. They use both workspace binaries, or the packaged
 executables selected by `EIDETICA_TEST_DAEMON` and `EIDETICA_TEST_DASHBOARD`.
-The Nix dashboard integration uses the packaged pair. To select both suites:
+Run the packaged pair with the external daemon fixtures, including the graceful
+JSON restart check:
 
 ```bash
-cargo nextest run --workspace --all-features -E 'binary(=external_daemon) | binary(=standalone_dashboard)'
+nix build --no-link -L .#integration.service
+```
+
+Selecting `external_daemon` with nextest alone is not sufficient. The inbound
+case returns early without `EIDETICA_EXTERNAL_SOCKET` and needs
+`EIDETICA_EXTERNAL_HTTP_BIND`; the other cases return early without `EIDETICA_BIN`.
+For local dashboard tests, build both binaries in the same workspace rather
+than relying on a sibling daemon left by an earlier package build:
+
+```bash
+cargo nextest run --workspace --all-features -E 'binary(=standalone_dashboard)'
 ```
 
 ## Backend Matrix Testing
