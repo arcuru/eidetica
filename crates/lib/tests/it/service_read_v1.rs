@@ -7,7 +7,7 @@ use eidetica::{
     auth::{AuthKey, KeyHint, Permission, PrivateKey, SigKey},
     crdt::Doc,
     service::read_v1::{ReadClient, ReadError, ReadServer},
-    state::{StateError, StateOperation, ReadScope, StateReader},
+    state::{ReadScope, StateError, StateOperation, StateReader},
     store::DocStore,
 };
 use tokio::{sync::watch, time::timeout};
@@ -126,14 +126,24 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
 
     for id in [root, &tip] {
         let expected = db.get_entry(id).await?;
-        let entry = client
-            .get_entry(&member, root, id)
-            .await?
-            .expect("authorized entry should exist");
-        assert_eq!(entry.canonical_bytes()?, expected.canonical_bytes()?);
         assert!(db.verify_entry_signature(id).await?);
-        assert!(client.verify_entry_signature(&member, root, id).await?);
+        for key in [&member, &combined] {
+            let entry = client
+                .get_entry(key, root, id)
+                .await?
+                .expect("authorized entry should exist");
+            assert_eq!(entry.canonical_bytes()?, expected.canonical_bytes()?);
+            assert!(client.verify_entry_signature(key, root, id).await?);
+        }
     }
+    assert!(matches!(
+        client.get_entry(&mismatch, root, root).await,
+        Err(ReadError::Denied)
+    ));
+    assert!(matches!(
+        client.verify_entry_signature(&mismatch, root, root).await,
+        Err(ReadError::Denied)
+    ));
     let missing = ID::from_dagcbor_bytes(b"missing read-v1 entry");
     assert!(client.get_entry(&member, root, &missing).await?.is_none());
     assert!(matches!(
