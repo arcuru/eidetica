@@ -42,7 +42,7 @@ use super::{
 mod tests;
 
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const CONNECTION_AGE: Duration = Duration::from_secs(300);
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(303);
 // Query, signature and half-close each have their own input wait.
 pub(super) const READ_CALL_TIMEOUT: Duration = Duration::from_secs(
     3 * PROOF_TIMEOUT.as_secs() + WORK_TIMEOUT.as_secs() + CALL_SLACK.as_secs(),
@@ -105,15 +105,15 @@ impl ReadServer {
             loop {
                 yield self.socket.listener.accept().await.map(|(socket, _)| Connection {
                     socket,
-                    hard_stop: Box::pin(sleep(CONNECTION_AGE + drain)),
+                    hard_stop: Box::pin(sleep(CONNECTION_LIFETIME)),
                 });
             }
         };
         Server::builder()
             .max_concurrent_streams(16)
             // Tonic 0.14.9 skips GOAWAY if max_connection_age_grace is set.
-            // Let tonic start draining at age and bound the socket separately.
-            .max_connection_age(CONNECTION_AGE)
+            // Start draining one call budget before the independent socket cap.
+            .max_connection_age(CONNECTION_LIFETIME - drain)
             .layer(MapRequestLayer::new(|request: http::Request<Body>| {
                 request.map(checked_request_body)
             }))

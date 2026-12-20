@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use futures_util::StreamExt;
+use hyper_util::rt::TokioIo;
 use prost::{Message, bytes::Buf};
 use tokio::{
-    io::copy_bidirectional,
+    io::{AsyncReadExt, copy_bidirectional},
     net::{UnixListener, UnixStream},
     sync::{Notify, mpsc, oneshot, watch},
     time::{advance, pause, resume},
@@ -19,10 +20,7 @@ use crate::{
     backend::{BackendImpl, VerificationStatus, database::InMemory},
     crdt::Doc,
     instance::WriteSource,
-    service::read_v1::{
-        ReadClient, ReadServer,
-        server::{CONNECTION_AGE, ReadService},
-    },
+    service::read_v1::{ReadClient, ReadServer, server::ReadService},
     store::DocStore,
 };
 
@@ -492,6 +490,138 @@ async fn test_v1_submit_sdk_waits_past_old_deadline_for_reply() {
 }
 
 #[tokio::test]
+async fn test_v1_connection_age_drains_inflight_capture_in_both_modes() {
+    for (submit, retire_at) in [(true, 205), (false, 259)] {
+        timeout(Duration::from_secs(retire_at + 1) + TEST_TIMEOUT, async {
+            let (instance, db, key, _) = fixture().await;
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("read.sock");
+            let mut server = ReadServer::bind(instance, &socket).await.unwrap();
+            if submit {
+                server = server.with_signed_submission();
+            }
+            let (stop, shutdown) = watch::channel(());
+            let task = tokio::spawn(server.run(shutdown));
+
+            // Pin the generated client to one socket, as the SDK does.
+            let mut socket = Some(UnixStream::connect(socket).await.unwrap());
+            let channel = Endpoint::from_static("http://[::]")
+                .connect_with_connector(tower::service_fn(move |_| {
+                    std::future::ready(
+                        socket
+                            .take()
+                            .map(TokioIo::new)
+                            .ok_or_else(|| std::io::Error::other("connection retired")),
+                    )
+                }))
+                .await
+                .unwrap();
+            let mut rpc = reads_client::ReadsClient::new(channel);
+            rpc.get_capabilities(CapabilityRequest {}).await.unwrap();
+            elapse(Duration::from_secs(retire_at - 1)).await;
+
+            let db_key = DatabaseKey::new(key.clone());
+            let public = db_key.public_key();
+            let query = Query {
+                revision: REVISION,
+                database: db.root_id().to_string(),
+                public_key: public.to_prefixed_string(),
+                identity: Some(wire::identity(db_key.identity(), &public).unwrap()),
+                require: Vec::new(),
+                operation: Some(query::Operation::Capture(Capture {})),
+            };
+            let plan = Plan::parse(query.clone()).unwrap();
+            let (send, recv) = mpsc::channel(1);
+            send.send(ReadInput {
+                frame: Some(read_input::Frame::Query(query)),
+            })
+            .await
+            .unwrap();
+            let mut body = rpc
+                .read(ReceiverStream::new(recv))
+                .await
+                .unwrap()
+                .into_inner();
+            let Some(read_frame::Frame::Challenge(challenge)) =
+                body.message().await.unwrap().unwrap().frame
+            else {
+                panic!("expected a Capture challenge just before retirement");
+            };
+
+            // Cross the retirement boundary while waiting on proof, without
+            // crossing the proof deadline or the independent hard stop.
+            elapse(Duration::from_secs(2)).await;
+            send.send(ReadInput {
+                frame: Some(read_input::Frame::Signature(
+                    key.sign(&plan.transcript(&challenge)),
+                )),
+            })
+            .await
+            .unwrap();
+            drop(send);
+            assert!(matches!(
+                body.message().await.unwrap().unwrap().frame,
+                Some(read_frame::Frame::Start(_))
+            ));
+            let Some(read_frame::Frame::End(end)) = body.message().await.unwrap().unwrap().frame
+            else {
+                panic!("expected clean Capture completion during drain");
+            };
+            assert_eq!(end.outcome, i32::from(Outcome::Complete));
+            assert!(body.message().await.unwrap().is_none());
+            assert!(
+                rpc.get_capabilities(CapabilityRequest {}).await.is_err(),
+                "new RPC on retired connection (Submit enabled: {submit})"
+            );
+            drop(stop);
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .expect("Capture retirement sequence timed out");
+    }
+}
+
+#[tokio::test]
+async fn test_v1_connection_hard_stop_closes_stalled_handshake_in_both_modes() {
+    for submit in [true, false] {
+        timeout(Duration::from_secs(304) + TEST_TIMEOUT, async {
+            let (instance, _, _, _) = fixture().await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("read.sock");
+            let mut server = ReadServer::bind(instance, &path).await.unwrap();
+            if submit {
+                server = server.with_signed_submission();
+            }
+            let (stop, shutdown) = watch::channel(());
+            let task = tokio::spawn(server.run(shutdown));
+            let mut socket = UnixStream::connect(path).await.unwrap();
+
+            // Wait for server SETTINGS (which proves accept) but never send
+            // the client preface. GOAWAY cannot finish a stalled handshake.
+            socket.read_u8().await.unwrap();
+            let mut rest = Vec::new();
+            let mut eof = std::pin::pin!(socket.read_to_end(&mut rest));
+            elapse(Duration::from_secs(302)).await;
+            assert!(
+                timeout(Duration::from_millis(25), eof.as_mut())
+                    .await
+                    .is_err(),
+                "socket closed before 303s (Submit enabled: {submit})"
+            );
+            elapse(Duration::from_secs(2)).await;
+            timeout(Duration::from_millis(250), eof)
+                .await
+                .unwrap_or_else(|_| panic!("socket survived 303s (Submit enabled: {submit})"))
+                .unwrap();
+            drop(stop);
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .expect("hard connection expiry sequence timed out");
+    }
+}
+
+#[tokio::test]
 async fn test_v1_submit_connection_age_drains_inflight_admission() {
     let (instance, db, key, entry) = fixture().await;
     let dir = tempfile::tempdir().unwrap();
@@ -514,7 +644,7 @@ async fn test_v1_submit_connection_age_drains_inflight_admission() {
         }
     });
     let client = ReadClient::connect(&socket).await.unwrap();
-    elapse(CONNECTION_AGE - TEST_TIMEOUT).await;
+    elapse(Duration::from_secs(200)).await;
     let id = entry.id();
     let drain = async {
         timeout(TEST_TIMEOUT, ready.notified()).await.unwrap();
