@@ -329,12 +329,18 @@ async fn unsigned_first_delegation_requires_independent_source_proof() {
     let other_source = Database::create(&instance, PrivateKey::generate(), Doc::new())
         .await
         .unwrap();
-    // Swap which root has the foreign tip, not just insertion order.
-    for (first_tip, second_tip) in [(id.clone(), x.clone()), (x, id.clone())] {
-        let mixed = first(&[
-            delegation(source.root_id(), vec![first_tip]),
-            delegation(other_source.root_id(), vec![second_tip]),
-        ]);
+    // Swap which root has the foreign tip, and combine both tips on one root.
+    for mixed in [
+        first(&[
+            delegation(source.root_id(), vec![x.clone()]),
+            delegation(other_source.root_id(), vec![id.clone()]),
+        ]),
+        first(&[
+            delegation(source.root_id(), vec![id.clone()]),
+            delegation(other_source.root_id(), vec![x.clone()]),
+        ]),
+        first(&[delegation(source.root_id(), vec![x, id.clone()])]),
+    ] {
         let mixed_id = mixed.id();
         instance.backend().put(mixed).await.unwrap();
         let cut = Snapshot::from([mixed_id.clone()]);

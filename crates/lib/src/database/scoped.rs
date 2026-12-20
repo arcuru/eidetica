@@ -35,6 +35,21 @@ pub enum Need {
     Store { entry: ID, store: String },
 }
 
+impl Need {
+    pub(crate) fn delegated(error: AuthError) -> Result<Vec<Self>> {
+        let AuthError::DelegatedTreeUnsynced { tree_id, missing } = error else {
+            return Err(error.into());
+        };
+        Ok(missing
+            .into_iter()
+            .map(|entry| Self::Shared {
+                database: tree_id.clone(),
+                entry,
+            })
+            .collect())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Rejection {
     Frame,
@@ -57,7 +72,7 @@ pub enum Decision {
 }
 
 impl Decision {
-    fn pending(mut needs: Vec<Need>) -> Self {
+    pub(crate) fn pending(mut needs: Vec<Need>) -> Self {
         needs.sort_unstable();
         needs.dedup();
         Self::Pending(needs)
@@ -1221,6 +1236,13 @@ async fn shared(
     let settings_parents = writes_settings
         .then(|| entry.subtree_parents(SETTINGS).map(Snapshot::from))
         .transpose()?;
+    // Both signed sets must equal the same causal frontier, even when
+    // unrelated missing ancestry prevents computing that frontier yet.
+    if let (Some(pin), Some(parents)) = (&pin, &settings_parents)
+        && pin != parents
+    {
+        return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
+    }
     if !needs.is_empty() {
         // More main ancestry may replace a known Settings tip but cannot make
         // the frontier empty. An unrelated missing branch cannot repair this.
@@ -1250,8 +1272,7 @@ async fn shared(
             .ok_or(ScopedError::UnavailableView)?
             .clone()
     };
-    if pin.as_ref() != Some(&expected) || settings_parents.as_ref().is_some_and(|p| p != &expected)
-    {
+    if pin.as_ref() != Some(&expected) {
         return Ok(Decision::Invalid(Rejection::HistoricalAuthority));
     }
     let settings = pass.document(engine, database, &expected).await?;
@@ -1266,20 +1287,8 @@ async fn shared(
         .validate_entry_with_evidence(entry, &auth, Some(instance), Some(evidence))
         .await;
     match check {
-        Ok(true) => Ok(Decision::Accepted),
-        Ok(false) => Ok(Decision::Invalid(Rejection::HistoricalAuthority)),
-        Err(Error::Auth(e)) => match *e {
-            AuthError::DelegatedTreeUnsynced { tree_id, missing } => Ok(Decision::pending(
-                missing
-                    .into_iter()
-                    .map(|entry| Need::Shared {
-                        database: tree_id.clone(),
-                        entry,
-                    })
-                    .collect(),
-            )),
-            other => Err(other.into()),
-        },
+        Ok(decision) => Ok(decision),
+        Err(Error::Auth(e)) => Ok(Decision::pending(Need::delegated(*e)?)),
         Err(e) => Err(e),
     }
 }

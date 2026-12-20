@@ -1,7 +1,7 @@
 //! Disposable, per-entry authorization frontiers. Only locally Verified parents
 //! can contribute to a child's floor; the cache is never an authority.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +18,7 @@ use crate::{
     },
     constants::SETTINGS,
     crdt::doc::Value,
-    database::scoped::{ScopedEvidence, in_database, strict_settings},
+    database::scoped::{Need, ScopedEvidence, in_database, strict_settings},
     entry::ID,
 };
 
@@ -413,8 +413,8 @@ impl<'a> DerivedFloors<'a> {
             .map(|step| (step.tree.clone(), Snapshot::from(&step.tips)))
     }
 
-    fn active(settings: &AuthSettings) -> Result<HashMap<ID, DelegatedTreeRef>> {
-        let mut active = HashMap::new();
+    fn active(settings: &AuthSettings) -> Result<BTreeMap<ID, DelegatedTreeRef>> {
+        let mut active = BTreeMap::new();
         let Some(value) = settings.as_doc().get("delegations") else {
             return Ok(active);
         };
@@ -467,11 +467,51 @@ impl<'a> DerivedFloors<'a> {
         }
     }
 
+    async fn check_pointer(
+        &self,
+        root: &ID,
+        pointer: &Snapshot,
+        needs: &mut Vec<Need>,
+    ) -> Result<()> {
+        if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
+            return Err(AuthError::DelegationTipsTooMany {
+                tree_id: root.clone(),
+                len: pointer.len(),
+                max: super::delegation::MAX_DELEGATION_TIPS,
+            }
+            .into());
+        }
+        let result = Self::proof_on_with(self.backend.as_ref(), root, pointer, self.evidence).await;
+        // Only exact scoped verification collects dependencies. Legacy callers
+        // still get the original retry error, and a bad pointer always fails.
+        if self.evidence.is_none_or(ScopedEvidence::allows_legacy) {
+            return result;
+        }
+        let Err(Error::Auth(error)) = result else {
+            return result;
+        };
+        if pointer.len() > 1 && error.is_delegated_tree_unsynced() {
+            // A batch traversal can stop at its first missing tip, hiding a
+            // foreign sibling. Split only incomplete proofs, never warm ones.
+            for tip in pointer.iter() {
+                let single = Snapshot::from([tip.clone()]);
+                match Self::proof_on_with(self.backend.as_ref(), root, &single, self.evidence).await
+                {
+                    Err(Error::Auth(error)) => needs.extend(Need::delegated(*error)?),
+                    other => other?,
+                }
+            }
+        } else {
+            needs.extend(Need::delegated(*error)?);
+        }
+        Ok(())
+    }
+
     async fn transition(
         &self,
         entry: &Entry,
         mut state: State,
-        check_pointer: bool,
+        mut pointer_needs: Option<&mut Vec<Need>>,
     ) -> Result<State> {
         let settings = self.settings_at(entry).await?;
         let active = Self::active(&settings)?;
@@ -481,17 +521,8 @@ impl<'a> DerivedFloors<'a> {
         if entry.in_subtree(SETTINGS) || entry.parents()?.is_empty() {
             for (root, reference) in &active {
                 let pointer = Snapshot::from(reference.tree.tips.clone());
-                if check_pointer {
-                    if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
-                        return Err(AuthError::DelegationTipsTooMany {
-                            tree_id: root.clone(),
-                            len: pointer.len(),
-                            max: super::delegation::MAX_DELEGATION_TIPS,
-                        }
-                        .into());
-                    }
-                    Self::proof_on_with(self.backend.as_ref(), root, &pointer, self.evidence)
-                        .await?;
+                if let Some(needs) = pointer_needs.as_deref_mut() {
+                    self.check_pointer(root, &pointer, needs).await?;
                 }
                 let old = state.direct.remove(root).unwrap_or_default();
                 state.direct.insert(
@@ -507,7 +538,7 @@ impl<'a> DerivedFloors<'a> {
         }
         // Cold Verified parents already passed their signature gate. For the
         // entry being validated, keep inherited tips until its claim is checked.
-        if !check_pointer {
+        if pointer_needs.is_none() {
             Self::apply_claims(entry, &mut state);
         }
         Ok(state)
@@ -565,7 +596,7 @@ impl<'a> DerivedFloors<'a> {
                     .iter()
                     .map(|p| built.get(p).expect("verified parent was built")),
             );
-            let state = self.transition(&entry, state, false).await?;
+            let state = self.transition(&entry, state, None).await?;
             if let Some(pass) = pass {
                 pass.floors
                     .lock()
@@ -602,19 +633,24 @@ impl<'a> DerivedFloors<'a> {
 
     /// Load all immediate-parent states, then account for this entry's
     /// resulting settings before checking its signed claims.
-    pub(crate) async fn prepare(&mut self, entry: &Entry) -> Result<()> {
+    pub(crate) async fn prepare(&mut self, entry: &Entry) -> Result<Vec<Need>> {
         let mut parents = Vec::new();
         for parent in entry.parents()? {
             parents.push(self.parent_state(&parent).await?);
         }
         let inherited = self.join(parents.iter());
         let inherited_direct = inherited.direct.clone();
-        self.state = self.transition(entry, inherited, true).await?;
+        let mut needs = Vec::new();
+        let state = self.transition(entry, inherited, Some(&mut needs)).await?;
+        if !needs.is_empty() {
+            return Ok(needs);
+        }
+        self.state = state;
         self.removed_direct = inherited_direct
             .into_iter()
             .filter(|(root, _)| !self.state.direct.contains_key(root))
             .collect();
-        Ok(())
+        Ok(needs)
     }
 
     pub(crate) fn floor_for(&self, root: &ID) -> Snapshot {

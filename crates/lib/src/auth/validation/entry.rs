@@ -16,7 +16,7 @@ use crate::{
         types::{Operation, ResolvedAuth, SigKey},
     },
     constants::SETTINGS,
-    database::scoped::ScopedEvidence,
+    database::scoped::{Decision, Rejection, ScopedEvidence},
 };
 
 /// Authentication validator for validating entries and resolving auth information
@@ -66,7 +66,10 @@ impl AuthValidator {
     ) -> Result<bool> {
         // The shared resolver can reconstruct delegated floors and Settings;
         // don't inline its whole future into every legacy transaction.
-        Box::pin(self.validate_entry_with_evidence(entry, auth_settings, instance, None)).await
+        let decision =
+            Box::pin(self.validate_entry_with_evidence(entry, auth_settings, instance, None))
+                .await?;
+        Ok(decision == Decision::Accepted)
     }
 
     pub(crate) async fn validate_entry_with_evidence(
@@ -75,11 +78,12 @@ impl AuthValidator {
         auth_settings: &AuthSettings,
         instance: Option<&Instance>,
         evidence: Option<ScopedEvidence<'_>>,
-    ) -> Result<bool> {
+    ) -> Result<Decision> {
+        let invalid = Decision::Invalid(Rejection::HistoricalAuthority);
         // Malformed entries fail validation
         if entry.auth().malformed_reason().is_some() {
             debug!("Malformed entry detected");
-            return Ok(false);
+            return Ok(invalid);
         }
 
         // Delegation-only databases are authenticated too, at genesis and later.
@@ -91,16 +95,16 @@ impl AuthValidator {
         // write still has to prove the pointers in its resulting state.
         let unsigned = entry.auth().is_unsigned();
         if unsigned == has_auth {
-            return Ok(false);
+            return Ok(invalid);
         }
         let operation = if entry.in_subtree(SETTINGS) {
             // Settings replay must follow the causal pre-write state.
             if entry.subtree_height(SETTINGS)? != entry.height() {
-                return Ok(false);
+                return Ok(invalid);
             }
             Operation::WriteSettings
         } else if unsigned {
-            return Ok(true);
+            return Ok(Decision::Accepted);
         } else {
             Operation::WriteData
         };
@@ -113,9 +117,10 @@ impl AuthValidator {
                     Err(Error::Auth(e)) if e.is_delegated_tree_unsynced() => {
                         return Err(Error::Auth(e));
                     }
-                    Err(Error::Auth(_)) => return Ok(false),
+                    Err(Error::Auth(_)) => return Ok(invalid),
                     Err(e) => return Err(e),
-                    Ok(()) => {}
+                    Ok(needs) if !needs.is_empty() => return Ok(Decision::pending(needs)),
+                    Ok(_) => {}
                 }
                 Some(floors)
             } else {
@@ -125,10 +130,10 @@ impl AuthValidator {
         if unsigned {
             // Without a local engine we cannot establish the post-write floors.
             let Some(floors) = floors.as_mut() else {
-                return Ok(false);
+                return Ok(invalid);
             };
             floors.finish(entry).await?;
-            return Ok(true);
+            return Ok(Decision::Accepted);
         }
 
         // Resolve matching keys against the signature's pinned snapshots,
@@ -156,7 +161,7 @@ impl AuthValidator {
             }
             Err(Error::Auth(e)) => {
                 debug!("Key resolution failed: {:?}", e);
-                return Ok(false);
+                return Ok(invalid);
             }
             Err(e) => return Err(e),
         };
@@ -169,7 +174,7 @@ impl AuthValidator {
                     Ok(required) => required,
                     Err(e) => {
                         debug!("Undecodable settings delta: {:?}", e);
-                        return Ok(false);
+                        return Ok(invalid);
                     }
                 }
             }
@@ -195,7 +200,7 @@ impl AuthValidator {
                     if let Some(floors) = floors.as_mut() {
                         floors.finish(entry).await?;
                     }
-                    return Ok(true);
+                    return Ok(Decision::Accepted);
                 }
                 debug!("Signature valid but insufficient permissions, trying next key");
                 // Continue to try other keys that might have higher permissions
@@ -204,7 +209,7 @@ impl AuthValidator {
 
         // No key verified with sufficient permissions
         debug!("Entry invalid: no key verified with sufficient permissions");
-        Ok(false)
+        Ok(invalid)
     }
 
     /// Resolve authentication identifier to concrete authentication information

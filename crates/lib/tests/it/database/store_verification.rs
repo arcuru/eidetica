@@ -969,7 +969,12 @@ async fn test_scoped_omitted_settings_is_invalid_even_with_a_missing_parent() {
             .unwrap(),
         );
     });
-    for entry in [&valid, &empty_pin, &empty_settings_parents, &unequal_settings] {
+    for entry in [
+        &valid,
+        &empty_pin,
+        &empty_settings_parents,
+        &unequal_settings,
+    ] {
         f.instance.backend().put(entry.clone()).await.unwrap();
     }
     let valid_cut = Snapshot::from([valid.id()]);
