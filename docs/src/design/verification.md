@@ -395,7 +395,7 @@ replace Doc's deterministic conflict resolution.
 ## Persistence, restart and forward migration
 
 SQL `schema_version` and InMemory JSON `_v` are **independent internal integer
-format revision counters**. SQL uses `7` and InMemory uses `4`; they are not release
+format revision counters**. SQL uses `9` and InMemory uses `4`; they are not release
 versions, SemVer or a stability scale. A format change requiring migration
 advances the relevant counter and supplies an explicit supported forward path.
 Do not renumber existing data or infer a migration merely from integer ordering.
@@ -403,16 +403,18 @@ The current supported matrix is:
 
 | Stored format                                             | Open/load behavior                                                                                                        |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Fresh SQL database (no version row)                       | Initialize schema `7`. This does not repair populated unversioned databases.                                              |
+| Fresh SQL database (no version row)                       | Initialize schema `9`. This does not repair populated unversioned databases.                                              |
 | Mainline SQL `0`                                          | Conservatively repair Verified state and build the non-Failed frontier; rebuild raw tips.                                 |
 | SQL `2`                                                   | Backfill cache accounting, add empty native account storage, build the non-Failed frontier and rebuild raw tips.          |
 | SQL `3`                                                   | Add empty native account storage, build the non-Failed frontier and rebuild raw tips without cache backfill.              |
 | Mainline SQL `4`                                          | Build the non-Failed frontier and rebuild raw tips; preserve local accounts, cache accounting and trust state.            |
 | SQL `5`                                                   | Rebuild raw main and Store tips, then backfill verified index ancestry.                                                   |
 | SQL `6`                                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
-| SQL `7`                                                   | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
+| SQL `7`                                                   | Backfill Verified Store tips without changing trust decisions.                                                            |
+| SQL `8`                                                   | Refuse the incompatible experimental scoped verification layout.                                                          |
+| SQL `9`                                                   | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
 | SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
-| SQL above `7`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
+| SQL above `9`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
 | InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `4`.                  |
 | InMemory `_v: 2`                                          | Reconstruct only the non-Failed frontier and child counts; next save writes `4` with empty local-account storage.         |
 | Mainline InMemory `_v: 3`                                 | Reconstruct only the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `4`. |
@@ -426,7 +428,7 @@ schema transaction, not on the observation path. It adds no tables or indexes an
 does not change trust decisions or Verified tips; only the v0 upgrade repairs those.
 Native local-account records survive upgrades, cache clearing and trust reset.
 
-All supported SQL upgrades to v7 derive `verified_index_parents` once from immutable
+All supported SQL upgrades through v7 derive `verified_index_parents` once from immutable
 main edges. InMemory rebuilds this index on load. Each Verified Entry records the
 first ancestor with an `_index` payload on each main path, not the Store parents.
 Promotion maintains these links atomically with verification. A lookup checks the
@@ -453,7 +455,21 @@ Keep an offline backup and follow the
 rather than editing markers or dropping tables to bypass refusal. Downgrading a
 binary does not undo persisted migrations; restore a compatible backup instead.
 
-SQLite's history file uses schema v7 with native local accounts and the retained
+The v9 upgrade enumerates the ancestor-closed Verified prefix and checks its
+main frontier against persisted tips before publishing `verified_store_tips`.
+A mismatch or incomplete Verified ancestry rolls back the upgrade. InMemory
+reconstructs these disposable Store tips on load without changing the file format.
+Each participating Entry, even one without a payload, consumes only its named
+Store parents. Demotion rebuilds from surviving Verified Entries. The retained
+sets can grow as wide as the history if writers never consume earlier tips.
+
+A transaction can use these tips only when its entire nonempty main snapshot
+matches the Verified frontier in the same backend view. Pending raw children
+do not hide Verified Store tips. Historical cuts still use their own ancestry;
+raw reads remain raw. This is not a proof of an arbitrary supplied snapshot,
+and the observation API still requires matching raw and Verified frontiers.
+
+SQLite's history file uses schema v9 with native local accounts and the retained
 non-Failed frontier. Separating Derived storage does not require an additional
 history schema revision. Old in-history Derived rows may be reclaimed; all
 Authoritative records and local credentials stay durable. The

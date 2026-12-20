@@ -354,8 +354,9 @@ format counters, not release versions or stability levels. Check the
 [supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
 for your stored format before upgrading. SQL schema, version and any label or tip
 changes commit together. The SQL v7 upgrade backfills verified index ancestry;
-subsequent opens use the persisted frontiers and index. InMemory rebuilds the
-index on load and still writes JSON `_v: 4`. Format migration does not reverify history.
+v9 adds Verified Store tips. Rehearse on an offline copy first. An inconsistent
+Verified prefix aborts the upgrade; preserve the backup rather than rewriting
+labels. InMemory rebuilds both indexes on load and still writes JSON `_v: 4`. Format migration does not reverify history.
 
 A matching version number does not make a candidate layout a supported mainline
 format. The divergent experimental SQL `4` and InMemory JSON `3` layouts are
@@ -382,7 +383,7 @@ in-place version-1 conversion or automatic deletion is provided.
 
 Stop all users of the backend and retain a consistent offline backup before
 upgrading. Existing tips-only SQL version `2` databases migrate atomically to the
-current schema (`7`). The upgrade adds `size_bytes` and `last_access_tick` when
+current schema (`9`). The upgrade adds `size_bytes` and `last_access_tick` when
 absent and backfills record sizes once. It does not change trust labels or
 Verified tips and does not require a trust reset.
 
