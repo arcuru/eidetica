@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     Registered,
     backend::RecordMutations,
-    store::{Table, table::TableWindow},
+    store::{Registry, Table, table::TableWindow},
 };
 use std::cmp::Ordering;
 
@@ -337,11 +337,9 @@ impl Read<'_> {
     async fn table_ids(&mut self, cut: &Snapshot, store: &str) -> Result<Vec<ID>> {
         let index = self.fold_metadata(cut, INDEX).await?;
         let metadata = index.get(store).ok_or(StateError::StoreNotFound)?;
-        let declared = metadata
-            .as_doc()
-            .and_then(|d| d.get("type"))
-            .and_then(Value::as_text);
-        if !matches!(declared, Some(t) if t == Table::<()>::type_id()) {
+        let entry = Registry::decode_entry(INDEX, store, metadata)
+            .map_err(|_| StateError::UnsupportedProjection)?;
+        if !Table::<()>::supports_type_id(&entry.type_id) {
             return Err(StateError::UnsupportedProjection.into());
         }
         self.ordered_ids(cut, store).await
