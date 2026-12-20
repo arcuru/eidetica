@@ -63,6 +63,59 @@ async fn registration(tx: &Transaction, store: &str) -> Doc {
 }
 
 #[tokio::test]
+async fn mixed_structured_history_never_publishes_even_with_a_shared_codec() {
+    use crate::{
+        crdt::Lww,
+        store::{StructuredStore, StoreError, schema::{StructuredState, StructuredType}},
+    };
+
+    struct A;
+    struct B;
+    impl StructuredType for A {
+        const TYPE_ID: &'static str = "subject:v0.1";
+        type Data = Lww<u64>;
+        fn grammar(_: &[Doc]) -> crate::Result<Doc> {
+            Ok(Doc::new())
+        }
+    }
+    impl StructuredType for B {
+        const TYPE_ID: &'static str = "subject:v0.2";
+        type Data = Lww<u64>;
+        fn grammar(_: &[Doc]) -> crate::Result<Doc> {
+            Ok(Doc::new())
+        }
+    }
+
+    let (instance, db, key) = database().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<StructuredStore<A>>("x").await.unwrap();
+    let seed = Snapshot::from([tx.commit().await.unwrap()]);
+    let tx = db.new_transaction_at(&seed).await.unwrap();
+    let b = StructuredStore::<B>::declare(&tx, "x", Doc::new()).await.unwrap();
+    b.apply(Lww::Set(2)).await.unwrap();
+    let changed = tx.commit().await.unwrap();
+    // An offline writer still sees A. At the join the displayed row is B.
+    let tx = db.new_transaction_at(&seed).await.unwrap();
+    let a = StructuredStore::<A>::load(&tx, "x".into()).await.unwrap();
+    a.apply(Lww::Set(1)).await.unwrap();
+    let offline = tx.commit().await.unwrap();
+    let joined = ReadContext::at(db.root_id().clone(), Snapshot::from([changed, offline]), ReadScope::Verified);
+    let tx = db.new_transaction_at(joined.snapshot()).await.unwrap();
+    let b = StructuredStore::<B>::load(&tx, "x".into()).await.unwrap();
+    assert!(matches!(b.read().await, Err(crate::Error::Store(e))
+        if matches!(&*e, StoreError::UnresolvedType { reason, .. } if reason.contains("unsupported Type"))));
+    let row = registration(&tx, "x").await;
+    assert_eq!(row.get("type").unwrap().as_text(), Some(B::TYPE_ID));
+    let mut fold = StoreFold::<StructuredState<B>>::new(
+        StateReader::new(&instance, &key), db.root_id().clone(), "x".into(), row, None,
+    );
+    assert!(matches!(fold.read(&joined, limits(), limits()).await,
+        Err(ReadError::InvalidData("unsupported Store model"))));
+    assert!(fold.committed.tips.is_empty());
+    assert!(!fold.committed.state.has_source());
+}
+
+#[tokio::test]
 async fn encrypted_one_then_zero_and_corrupt_ciphertext_is_atomic() {
     const PASSWORD: &str = "fold fixture password";
     let (instance, db, key) = database().await;
