@@ -26,7 +26,10 @@ use tower::util::MapResponseLayer;
 
 use crate::{
     Database, DatabaseKey, Entry, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
-    auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
+    auth::{
+        DelegationStep, KeyHint, SigKey,
+        validation::delegation::{MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
+    },
     backend::database::InMemory,
     crdt::Doc,
 };
@@ -562,6 +565,57 @@ async fn point_operations_negotiate_independently_without_fallback() {
         .await;
     }
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn point_calls_bound_native_delegation_before_wire_projection() {
+    let id = ID::parse(FIXTURE_DB).unwrap();
+    let signer = key();
+    let at_limit = DelegationStep {
+        tree: id.clone(),
+        tips: vec![id.clone(); MAX_DELEGATION_TIPS],
+    };
+    let bounded = vec![at_limit.clone(); MAX_DELEGATION_STEPS];
+    let mut excess_steps = bounded.clone();
+    excess_steps.push(at_limit);
+    let mut excess_tips = bounded.clone();
+    excess_tips.last_mut().unwrap().tips.push(id.clone());
+
+    for (path, allowed) in [(bounded, true), (excess_tips, false), (excess_steps, false)] {
+        let key = DatabaseKey::with_identity(
+            signer.signing_key().clone(),
+            SigKey::Delegation {
+                hint: KeyHint::from_pubkey(&signer.public_key()),
+                path,
+            },
+        );
+        let lookup = scripted(
+            Script::Entry(EntryReply::Terminal(
+                Some(entry_result::Outcome::Miss(EntryMiss {})),
+                EntryTail::Clean,
+            )),
+            async |client| client.get_entry(&key, &id, &id).await,
+        )
+        .await;
+        let verify = scripted(
+            Script::Verify(verdict(false, EntryTail::Clean)),
+            async |client| client.verify_entry_signature(&key, &id, &id).await,
+        )
+        .await;
+        if allowed {
+            assert!(matches!(lookup, Ok(None)), "lookup: {lookup:?}");
+            assert!(matches!(verify, Ok(false)), "verify: {verify:?}");
+        } else {
+            assert!(
+                matches!(lookup, Err(ReadError::LocalLimit)),
+                "lookup: {lookup:?}"
+            );
+            assert!(
+                matches!(verify, Err(ReadError::LocalLimit)),
+                "verify: {verify:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
