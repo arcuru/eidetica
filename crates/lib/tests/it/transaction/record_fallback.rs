@@ -188,8 +188,8 @@ impl<B: BackendImpl> BackendImpl for Recordless<B> {
         self.0.delete_blob(cid).await
     }
 
-    async fn evict_blob(&self, cid: &ID) -> Result<bool> {
-        self.0.evict_blob(cid).await
+    async fn evict_blob(&self, observed: &BlobMeta) -> Result<bool> {
+        self.0.evict_blob(observed).await
     }
 
     async fn all_blob_meta(&self) -> Result<Vec<BlobMeta>> {

@@ -781,8 +781,8 @@ impl BackendImpl for Counting {
     async fn delete_blob(&self, cid: &ID) -> eidetica::Result<bool> {
         self.inner.delete_blob(cid).await
     }
-    async fn evict_blob(&self, cid: &ID) -> eidetica::Result<bool> {
-        self.inner.evict_blob(cid).await
+    async fn evict_blob(&self, observed: &eidetica::backend::BlobMeta) -> eidetica::Result<bool> {
+        self.inner.evict_blob(observed).await
     }
     async fn all_blob_meta(&self) -> eidetica::Result<Vec<eidetica::backend::BlobMeta>> {
         self.inner.all_blob_meta().await

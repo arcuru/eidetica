@@ -1291,9 +1291,14 @@ impl BackendImpl for InMemory {
         Ok(storage::delete_blob(&mut inner, cid))
     }
 
-    async fn evict_blob(&self, cid: &ID) -> Result<bool> {
+    async fn evict_blob(&self, observed: &crate::backend::BlobMeta) -> Result<bool> {
         let mut inner = self.inner.write().unwrap();
-        if inner.blob_pins.iter().any(|(_, _, pinned)| pinned == cid) {
+        let cid = &observed.cid;
+        if observed.generation.is_some()
+            || inner.blobs.get(cid).map(|bytes| bytes.len() as u64) != Some(observed.size)
+            || inner.blob_accessed.get(cid).copied().unwrap_or(0) != observed.last_accessed
+            || inner.blob_pins.iter().any(|(_, _, pinned)| pinned == cid)
+        {
             return Ok(false);
         }
         Ok(storage::delete_blob(&mut inner, cid))

@@ -5,7 +5,7 @@
 //! `Database` represents a single, independent history of data entries, analogous to a table or branch.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -19,7 +19,9 @@ use crate::{
     Clock, Database, Entry, Result, SystemClock,
     account::AccountSession,
     auth::crypto::{PrivateKey, PublicKey},
-    backend::{BackendError, BackendImpl, InstanceMetadata, InstanceSecrets, VerificationStatus},
+    backend::{
+        BackendError, BackendImpl, BlobMeta, InstanceMetadata, InstanceSecrets, VerificationStatus,
+    },
     entry::ID,
     snapshot::Snapshot,
     sync::{Sync, handler::SpentRequestNonces},
@@ -1414,8 +1416,17 @@ impl Instance {
         let now = self.inner.clock.now_millis() as i64;
 
         let pinned = engine.pinned_cids().await?;
-        let mut metas = engine.all_blob_meta().await?;
+        let metas = engine.all_blob_meta().await?;
+        Self::sweep_blob_candidates(engine.as_ref(), now, opts, pinned, metas).await
+    }
 
+    async fn sweep_blob_candidates(
+        engine: &dyn BackendImpl,
+        now: i64,
+        opts: GcOptions,
+        pinned: HashSet<ID>,
+        mut metas: Vec<BlobMeta>,
+    ) -> Result<GcReport> {
         // Validate the aggregate before the first deletion. Reclaimed and
         // pinned sizes below sum subsets of this same bounded total.
         let total_bytes = metas
@@ -1447,7 +1458,7 @@ impl Instance {
             {
                 break;
             }
-            if engine.evict_blob(&m.cid).await? {
+            if engine.evict_blob(m).await? {
                 current_total = current_total.saturating_sub(m.size);
                 reclaimed_bytes += m.size;
                 evicted_count += 1;

@@ -795,9 +795,9 @@ impl BackendImpl for GatedBackend {
         self.pass().await?;
         self.inner.delete_blob(cid).await
     }
-    async fn evict_blob(&self, cid: &ID) -> Result<bool> {
+    async fn evict_blob(&self, observed: &crate::backend::BlobMeta) -> Result<bool> {
         self.pass().await?;
-        self.inner.evict_blob(cid).await
+        self.inner.evict_blob(observed).await
     }
     async fn all_blob_meta(&self) -> Result<Vec<crate::backend::BlobMeta>> {
         self.pass().await?;

@@ -1587,11 +1587,11 @@ impl BackendImpl for SqlxBackend {
     }
 
     async fn delete_blob(&self, cid: &ID) -> Result<bool> {
-        storage::delete_blob(self, cid, false).await
+        storage::delete_blob(self, cid, None).await
     }
 
-    async fn evict_blob(&self, cid: &ID) -> Result<bool> {
-        storage::delete_blob(self, cid, true).await
+    async fn evict_blob(&self, observed: &crate::backend::BlobMeta) -> Result<bool> {
+        storage::delete_blob(self, &observed.cid, Some(observed)).await
     }
 
     async fn all_blob_meta(&self) -> Result<Vec<crate::backend::BlobMeta>> {

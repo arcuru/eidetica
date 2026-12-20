@@ -412,8 +412,7 @@ pub(crate) fn verify_blob_size(cid: &ID, declared: u64, actual: u64) -> Result<(
     Ok(())
 }
 
-/// Metadata for one locally-held blob — the per-blob input to GC's LRU sweep
-///. Carries no bytes; `size`/`last_accessed` are the cached columns.
+/// Metadata for one locally-held blob — the per-blob input to GC's LRU sweep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobMeta {
     /// The blob's content address (raw-codec `0x55` CID).
@@ -422,6 +421,8 @@ pub struct BlobMeta {
     pub size: u64,
     /// Last access time (epoch ms): stamped on put and on every local read hit.
     pub last_accessed: i64,
+    /// Opaque generation witness for a blob stored outside the engine, if any.
+    pub generation: Option<String>,
 }
 
 /// Validate the complete raw BLAKE3-256 CIDv1 envelope, including absent blobs.
@@ -1240,11 +1241,13 @@ pub trait BackendImpl: Send + Sync + Any {
     /// existed. Does not touch pins; GC uses [`Self::evict_blob`] instead.
     async fn delete_blob(&self, cid: &ID) -> Result<bool>;
 
-    /// Delete an unpinned blob, atomically with respect to pin mutations.
-    /// Returns `false` if the blob is absent or retained by a pin.
-    async fn evict_blob(&self, cid: &ID) -> Result<bool>;
+    /// Delete a GC candidate only if it is still unpinned and its metadata
+    /// matches the observed snapshot. Both conditions and the delete are atomic
+    /// with respect to pin, access and publication changes. Returns `false` if
+    /// absent, pinned, or changed since selection.
+    async fn evict_blob(&self, observed: &BlobMeta) -> Result<bool>;
 
-    /// Enumerate `(cid, size, last_accessed)` for every locally-held blob — the
+    /// Enumerate the metadata for every locally-held blob — the
     /// GC sweep input. Engine-internal; not exposed over the wire.
     async fn all_blob_meta(&self) -> Result<Vec<BlobMeta>>;
 

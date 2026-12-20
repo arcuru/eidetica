@@ -1685,10 +1685,13 @@ async fn stamp_blob_accessed<'e>(
     Ok(result.rows_affected())
 }
 
-/// Delete a blob's row and backing bytes without changing any pins. GC asks
-/// for a conditional delete so a pin established after candidate selection
-/// still retains the blob.
-pub async fn delete_blob(backend: &SqlxBackend, cid: &ID, only_unpinned: bool) -> Result<bool> {
+/// Delete a blob's row and backing bytes without changing any pins. GC deletes
+/// only the still-unpinned generation it observed when choosing the candidate.
+pub async fn delete_blob(
+    backend: &SqlxBackend,
+    cid: &ID,
+    observed: Option<&BlobMeta>,
+) -> Result<bool> {
     let _files = backend.blob_files.write().await;
     let mut conn = blob_write_connection(backend).await?;
     let mut tx = if backend.is_sqlite() {
@@ -1698,7 +1701,7 @@ pub async fn delete_blob(backend: &SqlxBackend, cid: &ID, only_unpinned: bool) -
             .await
     }
     .sql_context("Failed to begin blob delete")?;
-    if only_unpinned && backend.is_postgres() {
+    if observed.is_some() && backend.is_postgres() {
         // Wait out any concurrent pin writers and exclude new ones until
         // commit, then let DELETE take a fresh snapshot. SQLite serializes
         // writers for the DELETE itself.
@@ -1707,21 +1710,30 @@ pub async fn delete_blob(backend: &SqlxBackend, cid: &ID, only_unpinned: bool) -
             .await
             .sql_context("Failed to lock blob retention roots")?;
     }
-    let retention = if only_unpinned {
-        " AND NOT EXISTS (SELECT 1 FROM blob_pins WHERE blob_cid = $1)"
+    let condition = if observed.is_some() {
+        " AND size = $2 AND last_accessed = $3
+          AND (file_id = $4 OR (file_id IS NULL AND $4 IS NULL))
+          AND NOT EXISTS (SELECT 1 FROM blob_pins WHERE blob_cid = $1)"
     } else {
         ""
     };
     let witness = blob_witness_match(backend);
     let cid = cid.to_string();
-    // SAFETY: retention and witness are static SQL fragments; the CID is bound.
-    let row: Option<(Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM blobs WHERE cid = $1{retention} RETURNING file_id, {witness}"
+    // SAFETY: condition and witness are static SQL fragments; values are bound.
+    let mut delete = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM blobs WHERE cid = $1{condition} RETURNING file_id, {witness}"
     )))
-    .bind(&cid)
-    .fetch_optional(&mut *tx)
-    .await
-    .sql_context("Failed to delete blob")?;
+    .bind(&cid);
+    if let Some(observed) = observed {
+        delete = delete
+            .bind(i64::try_from(observed.size).ok())
+            .bind(observed.last_accessed)
+            .bind(observed.generation.as_deref());
+    }
+    let row: Option<(Option<String>, i64)> = delete
+        .fetch_optional(&mut *tx)
+        .await
+        .sql_context("Failed to delete blob")?;
     let Some((file_id, witness_matches)) = row else {
         return Ok(false);
     };
@@ -1744,24 +1756,24 @@ pub async fn delete_blob(backend: &SqlxBackend, cid: &ID, only_unpinned: bool) -
     Ok(true)
 }
 
-/// Enumerate every locally-held blob's `(cid, size, last_accessed)` — the GC
-/// sweep input. This trusted engine substrate is not exposed as an Instance
-/// method or service inventory operation.
+/// Enumerate the GC sweep input, including the physical generation witness.
+/// Not exposed as an Instance method or service inventory operation.
 pub async fn all_blob_meta(backend: &SqlxBackend) -> Result<Vec<BlobMeta>> {
     let pool = backend.pool();
-    let rows: Vec<(String, i64, i64)> =
-        sqlx::query_as("SELECT cid, size, last_accessed FROM blobs")
+    let rows: Vec<(String, i64, i64, Option<String>)> =
+        sqlx::query_as("SELECT cid, size, last_accessed, file_id FROM blobs")
             .fetch_all(pool)
             .await
             .sql_context("Failed to list blob metadata")?;
     rows.into_iter()
-        .map(|(cid, size, last_accessed)| {
+        .map(|(cid, size, last_accessed, generation)| {
             let cid = ID::parse(&cid)?;
             let size = blob_size(&cid, size)?;
             Ok(BlobMeta {
                 cid,
                 size,
                 last_accessed,
+                generation,
             })
         })
         .collect()

@@ -2934,7 +2934,8 @@ async fn sqlite_blob_unlink_requires_durable_commit() {
         .await
         .unwrap();
 
-    let error = backend.evict_blob(&cid).await.unwrap_err().to_string();
+    let observed = backend.all_blob_meta().await.unwrap().pop().unwrap();
+    let error = backend.evict_blob(&observed).await.unwrap_err().to_string();
     assert!(
         error.contains("Failed to commit blob delete") && error.contains("FOREIGN KEY"),
         "{error}"
@@ -2946,9 +2947,42 @@ async fn sqlite_blob_unlink_requires_durable_commit() {
         .execute("DELETE FROM blob_commit_guard")
         .await
         .unwrap();
-    assert!(backend.evict_blob(&cid).await.unwrap());
+    assert!(backend.evict_blob(&observed).await.unwrap());
     assert!(!file.exists());
     assert_eq!(backend.get_blob(&cid).await.unwrap(), None);
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_gc_rechecks_disk_generation_and_inline_recency() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let disk = vec![67; 40_000];
+    let disk_cid = crate::ID::from_bytes(&disk);
+    let inline = b"inline GC recheck".to_vec();
+    let inline_cid = crate::ID::from_bytes(&inline);
+    backend.put_blob(&disk_cid, disk.clone()).await.unwrap();
+    backend.put_blob(&inline_cid, inline.clone()).await.unwrap();
+    let observed = backend.all_blob_meta().await.unwrap();
+    backend.put_blob(&disk_cid, disk.clone()).await.unwrap();
+    backend
+        .touch_blob_accessed(&inline_cid, 1_000)
+        .await
+        .unwrap();
+    for meta in observed {
+        assert!(!backend.evict_blob(&meta).await.unwrap());
+    }
+    assert_eq!(backend.get_blob(&disk_cid).await.unwrap(), Some(disk));
+    assert_eq!(backend.get_blob(&inline_cid).await.unwrap(), Some(inline));
+    for meta in backend.all_blob_meta().await.unwrap() {
+        assert!(backend.evict_blob(&meta).await.unwrap());
+    }
+    assert!(backend.all_blob_meta().await.unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     db.close_backend(backend).await;
     db.cleanup().await;
 }
