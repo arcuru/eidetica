@@ -10,18 +10,24 @@ use crate::{
         validation::{
             AuthValidator,
             delegation::{DelegationResolver, MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
-            floors::{DerivedFloors, causal_settings_frontier},
+            floors::{DerivedFloors, causal_settings_frontier_with_work},
             indexed::IndexedAuthority,
             permissions::resolve_indexed_identity_permission,
         },
     },
     backend::database::sorting,
     constants::SETTINGS,
-    database::fold_settings_entries,
+    database::fold_settings_entries_with_work,
     instance::InstanceError,
     state::StateError,
     transaction::EntryMetadata,
 };
+
+pub(super) struct PointLimits {
+    pub deadline: tokio::time::Instant,
+    pub evidence_bytes: usize,
+    pub entry_bytes: usize,
+}
 
 /// The caller must prove possession of `pubkey` before lookup. The requested
 /// database and any distinct owner share one authority budget and guard set.
@@ -31,16 +37,15 @@ pub(super) async fn lookup(
     identity: &SigKey,
     tree: &ID,
     id: &ID,
-    max_evidence_bytes: usize,
-    max_entry_bytes: usize,
+    limits: PointLimits,
 ) -> Result<Entry> {
     with_member(
-        IndexedAuthority::for_point(instance, max_evidence_bytes)?,
+        IndexedAuthority::for_point(instance, limits.evidence_bytes, limits.deadline)?,
         pubkey,
         identity,
         tree,
         id,
-        max_entry_bytes,
+        limits.entry_bytes,
         async |_, entry| Ok(entry),
     )
     .await
@@ -53,16 +58,15 @@ pub(super) async fn verify(
     identity: &SigKey,
     tree: &ID,
     id: &ID,
-    max_evidence_bytes: usize,
-    max_entry_bytes: usize,
+    limits: PointLimits,
 ) -> Result<bool> {
     with_member(
-        IndexedAuthority::for_verdict(instance, max_evidence_bytes)?,
+        IndexedAuthority::for_verdict(instance, limits.evidence_bytes, limits.deadline)?,
         pubkey,
         identity,
         tree,
         id,
-        max_entry_bytes,
+        limits.entry_bytes,
         async |authority, entry| historical(authority, pubkey, identity, entry).await,
     )
     .await
@@ -74,6 +78,8 @@ async fn historical(
     identity: &SigKey,
     entry: Entry,
 ) -> Result<bool> {
+    let work = authority.work;
+    work.checkpoint()?;
     if let SigKey::Delegation { path, .. } = &entry.auth().key {
         // Match connected verification: bound the entire path before any
         // per-hop queries and gate even a later, unreachable hop.
@@ -112,11 +118,13 @@ async fn historical(
         .checked_sub(stores.len())
         .ok_or(StateError::Limit)?;
     for store in stores {
+        work.checkpoint()?;
         let links = entry.subtree_parents(&store)?;
         remaining = remaining
             .checked_sub(links.len())
             .ok_or(StateError::Limit)?;
         for id in links {
+            work.checkpoint()?;
             let Some(parent) = ancestry.iter().find(|e| e.id_ref() == &id) else {
                 return Ok(false);
             };
@@ -127,7 +135,7 @@ async fn historical(
             }
         }
     }
-    let expected = match causal_settings_frontier(&ancestry, &parents) {
+    let expected = match causal_settings_frontier_with_work(&ancestry, &parents, work) {
         Err(Error::Auth(_)) => return Ok(false),
         other => other?,
     };
@@ -155,14 +163,15 @@ async fn historical(
         settings.push(entry.clone());
     }
     sorting::sort_entries_by_store_height(SETTINGS, &mut settings);
-    let auth = fold_settings_entries(&settings)?;
-    if let Some(verdict) = AuthValidator::precheck(&entry, &auth)? {
+    let auth = fold_settings_entries_with_work(&settings, work)?;
+    work.checkpoint()?;
+    if let Some(verdict) = AuthValidator::precheck(&entry, &auth, work)? {
         return Ok(verdict);
     }
     let mut floors = DerivedFloors::for_entry(authority.instance().require_local_engine()?, &entry);
     // Settings writes prove all resulting active pointers, even for a
     // direct signature. No historical pointer grants live Read.
-    let pointers = match floors.prepare_bounded(&ancestry, &entry) {
+    let pointers = match floors.prepare_bounded(&ancestry, &entry, work) {
         Err(Error::Auth(e)) if !e.is_delegated_tree_unsynced() => return Ok(false),
         other => other?,
     };
@@ -178,14 +187,16 @@ async fn historical(
     }
     let mut validator = AuthValidator::new();
     let resolution = match &entry.auth().key {
-        SigKey::Direct { hint } => validator.resolver.resolve_direct_key(hint, &auth),
+        SigKey::Direct { hint } => validator
+            .resolver
+            .resolve_direct_key_with_work(hint, &auth, work),
         SigKey::Delegation { path, hint } => {
             DelegationResolver::new()
                 .resolve_historical(path, hint, &auth, authority, &floors)
                 .await
         }
     };
-    validator.validate_resolved(&entry, &auth, resolution)
+    validator.validate_resolved(&entry, &auth, resolution, work)
 }
 
 /// Evaluate only after live Read and bounded membership, using the same
@@ -204,11 +215,14 @@ async fn with_member<T>(
     let result = async {
         // Metadata only routes authorization. Even a size error must not
         // precede the actual owner's Read gate.
+        authority.work.checkpoint()?;
         let owner = backend.entry_owner(id).await?;
         if &owner != tree {
             require_read(&mut authority, pubkey, identity, &owner).await?;
         }
+        authority.work.checkpoint()?;
         let (entry, _) = backend.get_bounded(id, max_entry_bytes).await?;
+        authority.work.checkpoint()?;
         if entry.id_ref() != id || entry.root().as_ref().unwrap_or(id) != &owner {
             return Err(StateError::UnavailableHistory.into());
         }
@@ -223,7 +237,9 @@ async fn with_member<T>(
     }
     .await;
     // Recheck all dependencies before disclosing any result, including errors.
+    authority.work.checkpoint()?;
     authority.recheck().await?;
+    authority.work.checkpoint()?;
     result
 }
 
@@ -245,6 +261,7 @@ async fn require_read(
             Error::Auth(_) => Error::from(StateError::Denied),
             other => other,
         })?;
+    authority.work.checkpoint()?;
     authority.record_read(tree);
     Ok(())
 }

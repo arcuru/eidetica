@@ -265,6 +265,13 @@ impl DelegationResolver {
             .into());
         }
 
+        let work = match &authority {
+            AuthorityState::CurrentIndexed(indexed) => indexed.work,
+            #[cfg(all(unix, feature = "service-read-v1"))]
+            AuthorityState::Historical(indexed, _) => indexed.work,
+            _ => super::ValidationWork::default(),
+        };
+        work.checkpoint()?;
         // Iterate through delegation steps
         let mut current_auth_settings = auth_settings.clone();
         let current_backend = instance.require_local_engine()?;
@@ -272,6 +279,7 @@ impl DelegationResolver {
 
         // Process all delegation steps (tree traversal)
         for step in steps {
+            work.checkpoint()?;
             // Bound the wire-supplied claimed tips before any backend traversal.
             if step.tips.len() > MAX_DELEGATION_TIPS {
                 return Err(AuthError::DelegationTipsTooMany {
@@ -378,6 +386,7 @@ impl DelegationResolver {
                 let inherited = floors.floor_for(&root_id);
                 let mut regressed = false;
                 for target in floor.iter().chain(inherited.iter()) {
+                    work.checkpoint()?;
                     if !entries.iter().any(|e| e.id_ref() == target) {
                         indexed.proof_entry(&root_id, target).await?;
                         regressed = true;
@@ -390,7 +399,8 @@ impl DelegationResolver {
                     }
                     .into());
                 }
-                current_auth_settings = crate::database::fold_settings_entries(&entries)?;
+                current_auth_settings =
+                    crate::database::fold_settings_entries_with_work(&entries, work)?;
                 continue;
             }
             let directly_referenced = Snapshot::from(
@@ -540,7 +550,7 @@ impl DelegationResolver {
         }
 
         // After traversing all steps, resolve the final hint in the last tree's auth settings
-        let mut matches = current_auth_settings.resolve_hint(final_hint)?;
+        let mut matches = current_auth_settings.resolve_hint_with_work(final_hint, work)?;
         if matches.is_empty() {
             return Err(AuthError::KeyNotFound {
                 key_name: format!("hint({:?})", final_hint.hint_type()),

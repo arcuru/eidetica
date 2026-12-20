@@ -7,13 +7,13 @@ use std::{
 
 use tokio::sync::OwnedMutexGuard;
 
-use super::delegation::MAX_DELEGATION_TIPS;
+use super::{ValidationWork, delegation::MAX_DELEGATION_TIPS};
 use crate::{
     Entry, Error, ID, Instance, Result, Snapshot,
     auth::settings::AuthSettings,
     backend::{BackendImpl, VerificationStatus, database::sorting},
     constants::SETTINGS,
-    database::fold_settings_entries,
+    database::fold_settings_entries_with_work,
     state::StateError,
 };
 
@@ -32,6 +32,7 @@ pub(crate) struct IndexedAuthority<'a> {
     instance: &'a Instance,
     backend: Arc<dyn BackendImpl>,
     authority: HashMap<ID, AuthorityCut>,
+    pub(crate) work: ValidationWork,
     remaining_evidence_bytes: Option<usize>,
     #[cfg(all(unix, feature = "service-read-v1"))]
     remaining_proof_entries: Option<usize>,
@@ -43,6 +44,7 @@ impl<'a> IndexedAuthority<'a> {
             instance,
             backend: instance.require_local_engine()?,
             authority: HashMap::new(),
+            work: ValidationWork::default(),
             remaining_evidence_bytes: None,
             #[cfg(all(unix, feature = "service-read-v1"))]
             remaining_proof_entries: None,
@@ -51,8 +53,13 @@ impl<'a> IndexedAuthority<'a> {
 
     /// Bound the cuts and cumulative Entry evidence for one point request.
     #[cfg(all(unix, feature = "service-read-v1"))]
-    pub(crate) fn for_point(instance: &'a Instance, max_evidence_bytes: usize) -> Result<Self> {
+    pub(crate) fn for_point(
+        instance: &'a Instance,
+        max_evidence_bytes: usize,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self> {
         let mut authority = Self::new(instance)?;
+        authority.work.deadline = Some(deadline);
         authority.remaining_evidence_bytes = Some(max_evidence_bytes);
         Ok(authority)
     }
@@ -60,8 +67,12 @@ impl<'a> IndexedAuthority<'a> {
     /// Historical validation also replays cold floor transitions, so bound
     /// work independently of byte size, including repeated dependency reads.
     #[cfg(all(unix, feature = "service-read-v1"))]
-    pub(crate) fn for_verdict(instance: &'a Instance, max_evidence_bytes: usize) -> Result<Self> {
-        let mut authority = Self::for_point(instance, max_evidence_bytes)?;
+    pub(crate) fn for_verdict(
+        instance: &'a Instance,
+        max_evidence_bytes: usize,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self> {
+        let mut authority = Self::for_point(instance, max_evidence_bytes, deadline)?;
         authority.remaining_proof_entries = Some(256);
         Ok(authority)
     }
@@ -83,6 +94,7 @@ impl<'a> IndexedAuthority<'a> {
         if self.remaining_proof_entries.is_none() {
             return Err(StateError::Refused.into());
         }
+        self.work.checkpoint()?;
         let owner = self.backend.entry_owner(id).await.map_err(|error| {
             if error.is_not_found() {
                 StateError::UnavailableHistory.into()
@@ -138,6 +150,7 @@ impl<'a> IndexedAuthority<'a> {
         sorting::sort_entries_by_height(&mut entries);
         let mut heights = HashMap::new();
         for entry in &entries {
+            self.work.checkpoint()?;
             for parent in entry.parents()? {
                 if !heights
                     .get(&parent)
@@ -171,6 +184,7 @@ impl<'a> IndexedAuthority<'a> {
     }
 
     pub(crate) async fn indexed(&self, tree: &ID, store: &str) -> Result<(Snapshot, Snapshot)> {
+        self.work.checkpoint()?;
         let boundary = if self.remaining_evidence_bytes.is_some() {
             self.backend
                 .try_verified_store_boundary_with_limits(
@@ -185,6 +199,7 @@ impl<'a> IndexedAuthority<'a> {
                 .try_verified_store_boundary_bounded(tree, store)
                 .await?
         };
+        self.work.checkpoint()?;
         let (main, tips) = boundary.ok_or(StateError::UnavailableHistory)?;
         if main.is_empty() || tips.is_empty() {
             return Err(StateError::UnavailableHistory.into());
@@ -200,6 +215,7 @@ impl<'a> IndexedAuthority<'a> {
                 error
             }
         }
+        self.work.checkpoint()?;
         #[cfg(all(unix, feature = "service-read-v1"))]
         if let Some(remaining) = &mut self.remaining_proof_entries {
             *remaining = remaining.checked_sub(1).ok_or(StateError::Limit)?;
@@ -218,6 +234,7 @@ impl<'a> IndexedAuthority<'a> {
         };
         #[cfg(not(all(unix, feature = "service-read-v1")))]
         let entry = self.backend.get(id).await.map_err(missing)?;
+        self.work.checkpoint()?;
         let owning_tree = entry.root().unwrap_or_else(|| entry.id());
         if entry.id_ref() != id
             || &owning_tree != tree
@@ -230,6 +247,7 @@ impl<'a> IndexedAuthority<'a> {
         {
             return Err(StateError::UnavailableHistory.into());
         }
+        self.work.settings(&entry)?;
         Ok(entry)
     }
 
@@ -313,6 +331,9 @@ impl<'a> IndexedAuthority<'a> {
             // Settings Store order (including the ID tie break).
             sorting::sort_entries_by_store_height(SETTINGS, &mut entries);
         }
-        fold_settings_entries(&entries).map_err(|_| StateError::UnavailableHistory.into())
+        fold_settings_entries_with_work(&entries, self.work).map_err(|error| match error {
+            Error::State(_) => error,
+            _ => StateError::UnavailableHistory.into(),
+        })
     }
 }

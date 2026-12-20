@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use tracing::debug;
 
-use super::{floors::DerivedFloors, resolver::KeyResolver};
+use super::{ValidationWork, floors::DerivedFloors, resolver::KeyResolver};
 use crate::{
     Entry, Error, Instance, Result,
     auth::{
@@ -63,13 +63,17 @@ impl AuthValidator {
         auth_settings: &AuthSettings,
         instance: Option<&Instance>,
     ) -> Result<bool> {
-        if let Some(verdict) = Self::precheck(entry, auth_settings)? {
+        if let Some(verdict) = Self::precheck(entry, auth_settings, ValidationWork::default())? {
             return Ok(verdict);
         }
         self.validate_signed(entry, auth_settings, instance).await
     }
 
-    pub(crate) fn precheck(entry: &Entry, auth_settings: &AuthSettings) -> Result<Option<bool>> {
+    pub(crate) fn precheck(
+        entry: &Entry,
+        auth_settings: &AuthSettings,
+        work: ValidationWork,
+    ) -> Result<Option<bool>> {
         // Malformed entries fail validation
         if entry.auth().malformed_reason().is_some() {
             debug!("Malformed entry detected");
@@ -77,8 +81,8 @@ impl AuthValidator {
         }
 
         // Delegation-only databases are authenticated too, at genesis and later.
-        let has_auth = !auth_settings.get_all_keys()?.is_empty()
-            || !auth_settings.get_all_delegated_trees()?.is_empty()
+        let has_auth = !auth_settings.keys_with_work(None, work)?.is_empty()
+            || !auth_settings.delegated_trees_with_work(work)?.is_empty()
             || auth_settings.has_global_permission();
 
         // Handle unsigned entries
@@ -139,7 +143,8 @@ impl AuthValidator {
                     .await
             }
         };
-        let valid = self.validate_resolved(entry, auth_settings, resolution)?;
+        let valid =
+            self.validate_resolved(entry, auth_settings, resolution, ValidationWork::default())?;
         if valid && let Some(floors) = floors.as_mut() {
             floors.finish(entry).await?;
         }
@@ -151,7 +156,9 @@ impl AuthValidator {
         entry: &Entry,
         auth_settings: &AuthSettings,
         resolution: Result<Vec<ResolvedAuth>>,
+        work: ValidationWork,
     ) -> Result<bool> {
+        work.checkpoint()?;
         let resolved_auths = match resolution {
             Ok(auths) => auths,
             // Not a verdict: the history needed to decide is not held locally.
@@ -199,7 +206,9 @@ impl AuthValidator {
         };
 
         // Try signature verification + permission check against each candidate
+        work.candidates(resolved_auths.len())?;
         for resolved_auth in resolved_auths {
+            work.checkpoint()?;
             // Skip keys that do not currently grant access
             if !resolved_auth.grants_access() {
                 debug!("Skipping inactive key: {:?}", resolved_auth.key_status);

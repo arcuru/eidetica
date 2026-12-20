@@ -22,7 +22,7 @@ use crate::{
         errors::AuthError,
         settings::AuthSettings,
         types::{AuthKey, Permission, SigKey},
-        validation::AuthValidator,
+        validation::{AuthValidator, ValidationWork},
     },
     backend::VerificationStatus,
     constants::{ROOT, SETTINGS},
@@ -78,8 +78,16 @@ enum PinnedSettings {
 /// delegated snapshot resolution so both paths classify missing history and
 /// deserialize settings identically.
 pub(crate) fn fold_settings_entries(entries: &[Entry]) -> Result<AuthSettings> {
+    fold_settings_entries_with_work(entries, ValidationWork::default())
+}
+
+pub(crate) fn fold_settings_entries_with_work(
+    entries: &[Entry],
+    work: ValidationWork,
+) -> Result<AuthSettings> {
     let mut settings_doc = Doc::default();
     for entry in entries {
+        work.settings(entry)?;
         if let Ok(data) = entry.data(SETTINGS) {
             let part = Doc::decode(data)?;
             settings_doc = settings_doc.merge(&part)?;

@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::ValidationWork;
+
 use crate::{
     Entry, Error, Result, Snapshot,
     auth::{
@@ -42,13 +44,26 @@ pub(crate) struct DerivedFloors {
 /// `entries` must be a complete, root-first main ancestry for those tips.
 /// A signed settings write must consume exactly its main parents' frontier.
 pub(crate) fn causal_settings_frontier(entries: &[Entry], tips: &[ID]) -> Result<Snapshot> {
-    fn prune(candidates: Vec<ID>, nodes: &HashMap<ID, &Entry>) -> Result<Snapshot> {
+    causal_settings_frontier_with_work(entries, tips, ValidationWork::default())
+}
+
+pub(crate) fn causal_settings_frontier_with_work(
+    entries: &[Entry],
+    tips: &[ID],
+    work: ValidationWork,
+) -> Result<Snapshot> {
+    fn prune(
+        candidates: Vec<ID>,
+        nodes: &HashMap<ID, &Entry>,
+        work: ValidationWork,
+    ) -> Result<Snapshot> {
         let candidates = Snapshot::from(candidates);
         if candidates.len() <= 1 {
             return Ok(candidates);
         }
         let mut dominated = HashSet::new();
         for tip in &candidates {
+            work.checkpoint()?;
             let mut stack = vec![tip.clone()];
             let mut seen = HashSet::new();
             while let Some(id) = stack.pop() {
@@ -75,6 +90,7 @@ pub(crate) fn causal_settings_frontier(entries: &[Entry], tips: &[ID]) -> Result
     let mut frontiers: HashMap<ID, Snapshot> = HashMap::new();
     let mut settings_nodes: HashMap<ID, &Entry> = HashMap::new();
     for node in entries {
+        work.checkpoint()?;
         let mut candidates = Vec::new();
         for parent in node.parents()? {
             let frontier =
@@ -85,7 +101,7 @@ pub(crate) fn causal_settings_frontier(entries: &[Entry], tips: &[ID]) -> Result
                     })?;
             candidates.extend(frontier.iter().cloned());
         }
-        let expected = prune(candidates, &settings_nodes)?;
+        let expected = prune(candidates, &settings_nodes, work)?;
         let frontier = if node.in_subtree(SETTINGS) {
             if Snapshot::from(node.subtree_parents(SETTINGS)?) != expected {
                 return Err(AuthError::InvalidAuthConfiguration {
@@ -109,7 +125,7 @@ pub(crate) fn causal_settings_frontier(entries: &[Entry], tips: &[ID]) -> Result
             })?;
         candidates.extend(frontier.iter().cloned());
     }
-    prune(candidates, &settings_nodes)
+    prune(candidates, &settings_nodes, work)
 }
 
 impl DerivedFloors {
@@ -139,7 +155,7 @@ impl DerivedFloors {
         for tip in cut {
             tips.push(floors.parent_state(tip).await?);
         }
-        floors.state = floors.join(tips.iter());
+        floors.state = floors.join(tips.iter(), ValidationWork::default())?;
         Ok(floors)
     }
 
@@ -375,7 +391,10 @@ impl DerivedFloors {
             .map(|step| (step.tree.clone(), Snapshot::from(&step.tips)))
     }
 
-    fn active(settings: &AuthSettings) -> Result<HashMap<ID, DelegatedTreeRef>> {
+    fn active(
+        settings: &AuthSettings,
+        work: ValidationWork,
+    ) -> Result<HashMap<ID, DelegatedTreeRef>> {
         let mut active = HashMap::new();
         let Some(value) = settings.as_doc().get("delegations") else {
             return Ok(active);
@@ -387,6 +406,7 @@ impl DerivedFloors {
             .into());
         };
         for (key, value) in delegations.iter() {
+            work.checkpoint()?;
             let root = ID::parse(key).map_err(|_| AuthError::InvalidAuthConfiguration {
                 reason: "delegation key must be a tree root ID".to_string(),
             })?;
@@ -431,14 +451,20 @@ impl DerivedFloors {
 
     async fn transition(&self, entry: &Entry, state: State, check_pointer: bool) -> Result<State> {
         let settings = self.settings_at(entry).await?;
-        let active = Self::active(&settings)?;
+        let active = Self::active(&settings, ValidationWork::default())?;
         if check_pointer && (entry.in_subtree(SETTINGS) || entry.parents()?.is_empty()) {
             for (root, reference) in &active {
                 let pointer = Self::checked_pointer(root, reference)?;
                 Self::proof_on(self.backend.as_ref(), root, &pointer).await?;
             }
         }
-        Self::advance(entry, state, &active, check_pointer)
+        Self::advance(
+            entry,
+            state,
+            &active,
+            check_pointer,
+            ValidationWork::default(),
+        )
     }
 
     fn checked_pointer(root: &ID, reference: &DelegatedTreeRef) -> Result<Snapshot> {
@@ -459,12 +485,14 @@ impl DerivedFloors {
         mut state: State,
         active: &HashMap<ID, DelegatedTreeRef>,
         candidate: bool,
+        work: ValidationWork,
     ) -> Result<State> {
         // Only the direct component is reset by effective absence. A nested
         // observation of that same root is independent of the direct grant.
         state.direct.retain(|root, _| active.contains_key(root));
         if entry.in_subtree(SETTINGS) || entry.parents()?.is_empty() {
             for (root, reference) in active {
+                work.checkpoint()?;
                 let pointer = Snapshot::from(reference.tree.tips.clone());
                 let old = state.direct.remove(root).unwrap_or_default();
                 state.direct.insert(
@@ -528,7 +556,8 @@ impl DerivedFloors {
                 parents
                     .iter()
                     .map(|p| built.get(p).expect("verified parent was built")),
-            );
+                ValidationWork::default(),
+            )?;
             let state = self.transition(&entry, state, false).await?;
             self.publish(&current, &state).await?;
             built.insert(current, state);
@@ -538,7 +567,11 @@ impl DerivedFloors {
             .ok_or_else(|| self.unsynced(vec![id.clone()]))
     }
 
-    fn join<'b>(&self, parents: impl Iterator<Item = &'b State>) -> State {
+    fn join<'b>(
+        &self,
+        parents: impl Iterator<Item = &'b State>,
+        work: ValidationWork,
+    ) -> Result<State> {
         let mut state = State::default();
         for parent in parents {
             for (ours, theirs) in [
@@ -546,6 +579,7 @@ impl DerivedFloors {
                 (&mut state.nested, &parent.nested),
             ] {
                 for (root, tips) in theirs {
+                    work.checkpoint()?;
                     let old = ours.remove(root).unwrap_or_default();
                     ours.insert(
                         root.clone(),
@@ -554,7 +588,7 @@ impl DerivedFloors {
                 }
             }
         }
-        state
+        Ok(state)
     }
 
     /// Load all immediate-parent states, then account for this entry's
@@ -564,7 +598,7 @@ impl DerivedFloors {
         for parent in entry.parents()? {
             parents.push(self.parent_state(&parent).await?);
         }
-        let inherited = self.join(parents.iter());
+        let inherited = self.join(parents.iter(), ValidationWork::default())?;
         let inherited_direct = inherited.direct.clone();
         self.state = self.transition(entry, inherited, true).await?;
         self.removed_direct = inherited_direct
@@ -582,6 +616,7 @@ impl DerivedFloors {
         &mut self,
         ancestry: &[Entry],
         entry: &Entry,
+        work: ValidationWork,
     ) -> Result<Vec<(ID, Snapshot)>> {
         let mut states = HashMap::new();
         let mut closures: HashMap<ID, HashSet<ID>> = HashMap::new();
@@ -589,8 +624,9 @@ impl DerivedFloors {
         // retained once per descendant despite a small input byte count.
         let mut replay_bytes = 32 * 1024 * 1024;
         for node in ancestry.iter().chain([entry]) {
+            work.checkpoint()?;
             let parents = node.parents()?;
-            let inherited = self.join(parents.iter().map(|id| &states[id]));
+            let inherited = self.join(parents.iter().map(|id| &states[id]), work)?;
             let mut closure: HashSet<_> = parents
                 .iter()
                 .flat_map(|id| closures[id].iter().cloned())
@@ -600,6 +636,7 @@ impl DerivedFloors {
             // closure reachable from the node's Settings frontier.
             let mut settings = Vec::new();
             for contribution in ancestry.iter().chain([entry]) {
+                work.checkpoint()?;
                 if closure.contains(contribution.id_ref()) && contribution.in_subtree(SETTINGS) {
                     replay_bytes -= contribution
                         .bounded_canonical_len(replay_bytes)
@@ -607,10 +644,11 @@ impl DerivedFloors {
                     settings.push(contribution.clone());
                 }
             }
-            let active = Self::active(&crate::database::fold_settings_entries(&settings)?)?;
+            let auth = crate::database::fold_settings_entries_with_work(&settings, work)?;
+            let active = Self::active(&auth, work)?;
             let candidate = node.id_ref() == entry.id_ref();
             let previous = candidate.then(|| inherited.direct.clone());
-            let state = Self::advance(node, inherited, &active, candidate)?;
+            let state = Self::advance(node, inherited, &active, candidate, work)?;
             if let Some(previous) = previous {
                 self.state = state;
                 self.removed_direct = previous
@@ -620,6 +658,7 @@ impl DerivedFloors {
                 let mut pointers = Vec::new();
                 if entry.in_subtree(SETTINGS) || parents.is_empty() {
                     for (root, reference) in active {
+                        work.checkpoint()?;
                         let pointer = Self::checked_pointer(&root, &reference)?;
                         pointers.push((root, pointer));
                     }

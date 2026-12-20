@@ -133,10 +133,19 @@ pub(crate) async fn resolve_permission(
             // already proved possession of `pubkey` (session keyset check on
             // the wire path, signature verification locally), so accepting the
             // wildcard level is the structural intent of a global grant.
-            if let Ok(candidates) = auth_settings.resolve_hint(hint)
-                && let Some(permission) = select_effective_permission(&candidates, pubkey)
-            {
-                return Ok(permission);
+            let work = match authority {
+                Authority::Indexed(indexed) => indexed.work,
+                _ => super::ValidationWork::default(),
+            };
+            match auth_settings.resolve_hint_with_work(hint, work) {
+                // Resource exhaustion must not fall through to wildcard access.
+                Err(error @ Error::State(_)) => return Err(error),
+                Ok(candidates) => {
+                    if let Some(permission) = select_effective_permission(&candidates, pubkey) {
+                        return Ok(permission);
+                    }
+                }
+                Err(_) => {}
             }
             if let Ok(global) = auth_settings.get_global_key()
                 && global.is_active()
