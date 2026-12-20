@@ -23,6 +23,10 @@
 
 mod cache;
 mod index_parents;
+#[cfg(test)]
+mod login_cancel;
+#[cfg(test)]
+mod login_tests;
 #[cfg(feature = "sqlite")]
 mod maintenance;
 mod non_failed;
