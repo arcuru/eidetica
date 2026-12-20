@@ -845,6 +845,128 @@ async fn explicit_mixed_genesis_requires_verified_owner_pointer_even_for_direct_
 }
 
 #[tokio::test]
+async fn test_scoped_mixed_genesis_checks_signer_despite_missing_pointer() {
+    use eidetica::{
+        Snapshot,
+        database::scoped::{Decision, Need, Rejection, Selection},
+    };
+
+    let instance = test_local_instance().await;
+    let owner = PrivateKey::generate();
+    let reader = PrivateKey::generate();
+    let unknown = PrivateKey::generate();
+    let identity = Database::create(&instance, owner.clone(), Doc::new())
+        .await
+        .unwrap();
+    let unrelated = Database::create(&instance, owner.clone(), Doc::new())
+        .await
+        .unwrap();
+    let valid_path = delegation(identity.root_id(), vec![identity.root_id().clone()]);
+    let foreign_path = delegation(identity.root_id(), vec![unrelated.root_id().clone()]);
+    identity
+        .verify_scoped(
+            &Snapshot::from([identity.root_id().clone()]),
+            Selection::All,
+        )
+        .await
+        .unwrap();
+
+    let withheld = raw_child(
+        &instance,
+        &unrelated,
+        "data",
+        Doc::new(),
+        Some((&owner, SigKey::from_pubkey(&owner.public_key()))),
+    )
+    .await;
+    let missing_pointer = delegation(unrelated.root_id(), vec![withheld.id()]);
+    let pending = Decision::Pending(vec![Need::Shared {
+        database: unrelated.root_id().clone(),
+        entry: withheld.id(),
+    }]);
+    let mut policy = AuthSettings::new();
+    policy
+        .add_key(
+            &owner.public_key(),
+            AuthKey::active(None, Permission::Admin(0)),
+        )
+        .unwrap();
+    policy
+        .add_key(
+            &reader.public_key(),
+            AuthKey::active(None, Permission::Read),
+        )
+        .unwrap();
+    policy.add_delegated_tree(valid_path.clone()).unwrap();
+
+    let cases = [
+        (
+            "authorized direct signer",
+            &owner,
+            SigKey::from_pubkey(&owner.public_key()),
+            true,
+        ),
+        (
+            "authorized delegated signer",
+            &owner,
+            delegated_identity(&valid_path, &owner),
+            true,
+        ),
+        (
+            "unknown direct signer",
+            &unknown,
+            SigKey::from_pubkey(&unknown.public_key()),
+            false,
+        ),
+        (
+            "read-only direct signer",
+            &reader,
+            SigKey::from_pubkey(&reader.public_key()),
+            false,
+        ),
+        (
+            "foreign delegated claim",
+            &owner,
+            delegated_identity(&foreign_path, &owner),
+            false,
+        ),
+    ];
+    // First establish each signer's verdict without the unrelated pointer.
+    for with_missing in [false, true] {
+        let mut auth = policy.clone();
+        if with_missing {
+            auth.add_delegated_tree(missing_pointer.clone()).unwrap();
+        }
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (label, signer, sigkey, authorized) in &cases {
+            let entry = raw_genesis(auth.clone(), Some((signer, sigkey.clone())));
+            verify_entry_signature(&entry, &signer.public_key()).unwrap();
+            let id = entry.id();
+            instance.backend().put(entry).await.unwrap();
+            let db = Database::open(&instance, &id).await.unwrap();
+            let report = db
+                .verify_scoped(&Snapshot::from([id.clone()]), Selection::All)
+                .await
+                .unwrap();
+            actual.push((*label, report.entries[&id].shared.clone()));
+            expected.push((
+                *label,
+                match (*authorized, with_missing) {
+                    (false, _) => Decision::Invalid(Rejection::HistoricalAuthority),
+                    (true, false) => Decision::Accepted,
+                    (true, true) => pending.clone(),
+                },
+            ));
+        }
+        assert_eq!(
+            actual, expected,
+            "unrelated pointer missing: {with_missing}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn raw_direct_and_mixed_genesis_protect_owner_after_bootstrap() {
     let instance = test_local_instance().await;
     let owner = PrivateKey::generate();

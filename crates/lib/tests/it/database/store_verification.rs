@@ -940,6 +940,11 @@ async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
 
 #[tokio::test]
 async fn test_scoped_omitted_settings_is_invalid_even_with_a_missing_parent() {
+    use eidetica::auth::{
+        AuthSettings,
+        types::{DelegatedTreeRef, PermissionBounds, TreeReference},
+    };
+
     let f = Fixture::new().await;
     let a = f.first().await;
     let missing = f.entry(&[f.db.root_id().clone()], "other", &[], 2, None);
@@ -992,6 +997,49 @@ async fn test_scoped_omitted_settings_is_invalid_even_with_a_missing_parent() {
         );
         assert_eq!(report.outcome, ScopedOutcome::InvalidContext);
     }
+
+    // The exact scoped rejection above is already conclusive for a dependent
+    // database, even though walking the source's full history would fail.
+    let mut auth = AuthSettings::new();
+    auth.add_key(
+        &f.key.public_key(),
+        AuthKey::active(None, Permission::Admin(0)),
+    )
+    .unwrap();
+    auth.add_delegated_tree(DelegatedTreeRef {
+        tree: TreeReference {
+            root: root.clone(),
+            tips: vec![unequal_settings.id()],
+        },
+        permission_bounds: PermissionBounds {
+            min: None,
+            max: Permission::Read,
+        },
+    })
+    .unwrap();
+    let mut settings = Doc::new();
+    settings.set("auth", auth.as_doc().clone());
+    let dependent = Entry::root_builder()
+        .set_metadata(br#"{"settings_tips":[],"entropy":null}"#)
+        .set_subtree_data(SETTINGS, serde_json::to_vec(&settings).unwrap())
+        .build()
+        .unwrap()
+        .with_auth(|auth| auth.key = SigKey::from_pubkey(&f.key.public_key()))
+        .sign(&f.key)
+        .unwrap();
+    verify_entry_signature(&dependent, &f.key.public_key()).unwrap();
+    let dependent_id = dependent.id();
+    f.instance.backend().put(dependent).await.unwrap();
+    let db = Database::open(&f.instance, &dependent_id).await.unwrap();
+    let report = db
+        .verify_scoped(&Snapshot::from([dependent_id.clone()]), Selection::All)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.entries[&dependent_id].shared,
+        Decision::Invalid(Rejection::HistoricalAuthority)
+    );
+
     f.ingest(&missing, VerificationStatus::Verified).await;
     let settled =
         f.db.verify_scoped(&valid_cut, Selection::All)
