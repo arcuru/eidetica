@@ -9,7 +9,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status, Streaming, transport::Channel};
+use tonic::{Request, Response, Status, Streaming};
 
 use crate::{
     Entry, Error, ID, Instance,
@@ -323,7 +323,7 @@ fn receipt(producer: [u8; 16], header: SubmitHeader) -> SubmitReceipt {
 }
 
 pub(super) async fn send(
-    mut rpc: writes_client::WritesClient<Channel>,
+    mut rpc: writes_client::WritesClient<super::client::framing::CheckedChannel>,
     producer: [u8; 16],
     chunk: usize,
     max: usize,

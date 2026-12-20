@@ -12,7 +12,7 @@ use tokio::{
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{
     codegen::http,
-    transport::{Endpoint, Server},
+    transport::{Channel, Endpoint, Server},
 };
 
 use crate::{
