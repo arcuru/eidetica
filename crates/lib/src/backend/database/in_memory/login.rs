@@ -102,7 +102,7 @@ impl InMemory {
             Ok(())
         })
         .await
-        .map_err(|_| AccountError::ProvisionOutcomeUnknown)?
+        .map_err(|_| BackendError::LocalLoginOutcomeUnknown)?
     }
 
     pub(super) async fn check_login(&self, name: &str, bytes: &[u8]) -> Result<()> {

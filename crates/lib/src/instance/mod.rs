@@ -1172,14 +1172,9 @@ impl Instance {
     /// Get the _users database
     ///
     /// This constructs a Database instance on-the-fly to avoid circular references.
-    /// On a local instance the device signing key is attached so users-table
-    /// writes (e.g., the local `create_account` path) can sign. On a remote
-    /// instance the device key lives on the daemon side and isn't available
-    /// locally, so no key is attached — the returned handle is read-only.
-    /// Write paths on a remote instance must instead go through
-    /// [`Instance::users_db_for_session`], which attaches the caller's
-    /// session signing key (e.g. admin's key on the `InstanceAdmin`
-    /// `create_account` path) and routes through `Database::open_remote`.
+    /// The device key signs the initial local admin grant. On remote instances
+    /// this handle is read-only: the device key lives on the daemon. Session
+    /// operations use [`Instance::users_db_for_session`] instead.
     pub(crate) async fn users_db(&self) -> Result<Database> {
         let db = Database::open(self, &self.inner.metadata.users_db).await?;
         #[cfg(all(unix, feature = "service"))]
@@ -1240,7 +1235,7 @@ impl Instance {
     ///
     /// Parallel to `users_db()` — opens the instance's database-registry
     /// system DB with the device signing key attached. Used by the
-    /// instance-admin bootstrap path (`system_databases::create_account`) to add
+    /// instance-admin bootstrap path (`create_internal`) to add
     /// the first user's pubkey as `Admin(0)` on the registry, so subsequent
     /// admin-gated instance ops (e.g., `SetInstanceMetadata`) can authorize
     /// against the user's key instead of the device key.
@@ -1588,42 +1583,62 @@ impl Instance {
         &self,
         install: crate::backend::ValidatedInstall,
     ) -> Result<()> {
-        use crate::account::AccountError;
         let permit = self.inner.login_writer.clone().lock_owned().await;
         let owner = self.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let engine = owner.require_local_engine()?;
-            let root = install.genesis().map(Entry::id);
-            let guard = match &root {
-                Some(id) => Some(owner.tree_lock(id).lock_owned().await),
-                None => None,
-            };
-            let mut result = engine.install_local_login(&install).await;
-            if matches!(&result, Err(crate::Error::Account(e)) if matches!(**e, AccountError::ProvisionOutcomeUnknown)) {
-                // A negative read is inconclusive. Only exact durable evidence
-                // resolves a lost COMMIT acknowledgement.
-                let (name, bytes) = install.record();
-                if matches!(engine.local_account_record(name).await, Ok(Some(row)) if row == bytes)
-                    && match &root {
-                        Some(id) => matches!(engine.get_verification_status(id).await, Ok(VerificationStatus::Verified)),
-                        None => true,
-                    }
-                { result = Ok(()); }
-            }
-            if let (Some(id), Some(guard)) = (root, guard) {
-                if result.is_ok() {
-                    return owner.publish_write(guard, &id, WriteSource::Local, true).await
-                        .map_err(|err| err.after_database_creation(&id));
+            owner.install_and_publish(&install).await
+        })
+        .await
+        .map_err(|_| BackendError::LocalLoginOutcomeUnknown)?
+    }
+
+    async fn install_and_publish(&self, install: &crate::backend::ValidatedInstall) -> Result<()> {
+        let engine = self.require_local_engine()?;
+        let root = install.genesis().map(Entry::id);
+        let guard = match &root {
+            Some(id) => Some(self.tree_lock(id).lock_owned().await),
+            None => None,
+        };
+        let mut result = engine.install_local_login(install).await;
+        if matches!(&result, Err(crate::Error::Backend(e)) if matches!(**e, BackendError::LocalLoginOutcomeUnknown))
+        {
+            // A negative read is inconclusive. Only exact durable evidence
+            // resolves a lost COMMIT acknowledgement.
+            let (name, bytes) = install.record();
+            if matches!(engine.local_account_record(name).await, Ok(Some(row)) if row == bytes)
+                && match &root {
+                    Some(id) => matches!(
+                        engine.get_verification_status(id).await,
+                        Ok(VerificationStatus::Verified)
+                    ),
+                    None => true,
                 }
-                drop(guard);
-                let mut locks = owner.inner.tree_locks.lock().unwrap_or_else(|p| p.into_inner());
-                if locks.get(&id).is_some_and(|lock| Arc::strong_count(lock) == 1) {
-                    locks.remove(&id);
-                }
+            {
+                result = Ok(());
             }
-            result
-        }).await.map_err(|_| AccountError::ProvisionOutcomeUnknown)?
+        }
+        if let (Some(id), Some(guard)) = (root, guard) {
+            if result.is_ok() {
+                return self
+                    .publish_write(guard, &id, WriteSource::Local, true)
+                    .await
+                    .map_err(|err| err.after_database_creation(&id));
+            }
+            drop(guard);
+            let mut locks = self
+                .inner
+                .tree_locks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if locks
+                .get(&id)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                locks.remove(&id);
+            }
+        }
+        result
     }
 
     /// Serialize mutation, selected-frontier publication and watch registration.

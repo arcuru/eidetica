@@ -446,6 +446,8 @@ pub trait BackendImpl: Send + Sync + Any {
 
     /// Atomically recheck required cuts, pins and directory, install a fresh
     /// Verified genesis if supplied, and insert login and empty state.
+    /// Return [`BackendError::LocalLoginOutcomeUnknown`] for ambiguous commits;
+    /// all other errors must leave the pair uninstalled.
     async fn install_local_login(&self, _install: &ValidatedInstall) -> Result<()> {
         Err(BackendError::LocalAccountStorageUnsupported.into())
     }

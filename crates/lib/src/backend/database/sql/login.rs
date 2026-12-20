@@ -6,7 +6,7 @@ use sqlx::{Any, AnyPool, Connection, Transaction, pool::PoolConnection};
 
 use super::{DbKind, SqlxBackend, SqlxResultExt, login_scan, storage, verified};
 use crate::{
-    Error, ID, Result,
+    ID, Result,
     account::{AccountError, local_logins::directory},
     backend::{BackendError, ValidatedInstall, VerificationStatus},
 };
@@ -80,14 +80,6 @@ impl SqlxBackend {
             _ => None,
         };
         let write = prepare();
-        let is_install = matches!(&write, LoginWrite::Install(_));
-        let outcome_unknown = move || -> Error {
-            if is_install {
-                AccountError::ProvisionOutcomeUnknown.into()
-            } else {
-                BackendError::LocalLoginOutcomeUnknown.into()
-            }
-        };
 
         // Cancellation now detaches the caller, never the transaction. Keep
         // SQLite ownership even if it was the last backend handle. PostgreSQL
@@ -117,7 +109,9 @@ impl SqlxBackend {
                 }
             };
             if matches!(outcome, Ok(true)) {
-                tx.commit().await.map_err(|_| outcome_unknown())?;
+                tx.commit()
+                    .await
+                    .map_err(|_| BackendError::LocalLoginOutcomeUnknown)?;
             } else {
                 tx.rollback().await.sql_context("Roll back login write")?;
             }
@@ -125,7 +119,7 @@ impl SqlxBackend {
             outcome
         })
         .await
-        .map_err(|_| outcome_unknown())?
+        .map_err(|_| BackendError::LocalLoginOutcomeUnknown)?
     }
 }
 

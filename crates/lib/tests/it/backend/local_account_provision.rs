@@ -333,6 +333,74 @@ async fn provision_promotion_and_state_faults_roll_back_genesis() {
 }
 
 #[tokio::test]
+async fn provision_failed_commit_returns_only_uncertain_intent() {
+    let db = ProvisionDb::new(Layout::Direct).await;
+    let before = db.persisted().await;
+    let mut sql = db.connect().await;
+    sqlx::query("CREATE TABLE commit_probe (missing TEXT REFERENCES local_accounts(name) DEFERRABLE INITIALLY DEFERRED)").execute(&mut sql).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_commit AFTER INSERT ON local_accounts BEGIN INSERT INTO commit_probe VALUES ('missing'); END").execute(&mut sql).await.unwrap();
+    sql.close().await.unwrap();
+    let expected = {
+        let instance = db.open().await;
+        let owner = instance.login_account("owner", "").await.unwrap();
+        let admin = owner.admin().await.unwrap();
+        let prepared = admin
+            .prepare_account(NewAccount::with_password("uncertain", "test secret"))
+            .await
+            .unwrap();
+        let expected = prepared.intent().clone();
+        let err = admin.install_prepared(prepared).await.unwrap_err();
+        assert!(err.created_database_id().is_none());
+        assert!(!format!("{err:?}").contains("test secret"));
+        assert!(
+            matches!(err, Error::Account(ref e) if matches!(e.as_ref(), AccountError::ProvisionOutcomeUnknown { intent } if **intent == expected))
+        );
+        expected
+    };
+    let instance = db.open().await;
+    assert!(expected.login(&instance, "test secret").await.is_err());
+    let after = db.persisted().await;
+    assert_eq!(before.roots, after.roots);
+    assert_eq!(before.verified_tips, after.verified_tips);
+    assert!(before.local_rows == after.local_rows);
+}
+
+#[tokio::test]
+async fn provision_login_race_owns_only_one_root_and_exact_receipt() {
+    let db = ProvisionDb::new(Layout::Direct).await;
+    let before = db.persisted().await;
+    let (winner, other) = {
+        let instance = db.open().await;
+        let owner = instance.login_account("owner", "").await.unwrap();
+        let admin = owner.admin().await.unwrap();
+        let login = NewAccount::passwordless("contested");
+        let first = admin.prepare_account(login.clone()).await.unwrap();
+        let second = admin.prepare_account(login).await.unwrap();
+        let a = first.intent().clone();
+        let b = second.intent().clone();
+        let results = tokio::join!(
+            admin.install_prepared(first),
+            admin.install_prepared(second)
+        );
+        match results {
+            (Ok(receipt), Err(_)) if receipt == a => (a, b),
+            (Err(_), Ok(receipt)) if receipt == b => (b, a),
+            _ => panic!("expected exactly one committed pair"),
+        }
+    };
+    let after = db.persisted().await;
+    assert_eq!(after.roots.len(), before.roots.len() + 1);
+    assert_eq!(after.local_rows.len(), before.local_rows.len() + 2);
+    let instance = db.open().await;
+    assert!(other.login(&instance, "").await.is_err());
+    assert!(after.local_rows == db.persisted().await.local_rows);
+    assert_eq!(
+        winner.login(&instance, "").await.unwrap().account().id(),
+        &winner.root
+    );
+}
+
+#[tokio::test]
 async fn provision_large_directory() {
     let db = ProvisionDb::new(Layout::Direct).await;
     let mut sql = db.connect().await;

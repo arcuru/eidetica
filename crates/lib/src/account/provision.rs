@@ -272,7 +272,17 @@ impl PreparedLogin {
         admin: &PublicKey,
     ) -> Result<(ProvisionIntent, AccountInfo)> {
         let install = self.validate(instance, admin).await?;
-        instance.install_login(install).await?;
+        match instance.install_login(install).await {
+            Err(crate::Error::Backend(err))
+                if matches!(*err, crate::backend::BackendError::LocalLoginOutcomeUnknown) =>
+            {
+                return Err(AccountError::ProvisionOutcomeUnknown {
+                    intent: Box::new(self.intent),
+                }
+                .into());
+            }
+            result => result?,
+        }
         Ok((self.intent, self.info))
     }
 }

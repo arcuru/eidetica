@@ -53,7 +53,13 @@ impl BackendImpl for FaultBackend {
     }
 
     async fn install_local_login(&self, install: &crate::backend::ValidatedInstall) -> Result<()> {
-        self.inner.install_local_login(install).await
+        self.inner.install_local_login(install).await?;
+        if self.fault.lock().unwrap().as_ref().is_some_and(|(op, id)| {
+            matches!(op, Fault::AckTree) && install.genesis().map(Entry::id_ref) == Some(id)
+        }) {
+            return Err(crate::backend::BackendError::LocalLoginOutcomeUnknown.into());
+        }
+        Ok(())
     }
 
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
@@ -297,6 +303,50 @@ async fn destination(
     .await?;
     let sync = Sync::new(instance.clone()).await?;
     Ok((instance, sync, fault))
+}
+
+#[tokio::test]
+async fn provision_ack_loss_and_watch_failure_keep_one_usable_pair_and_hook() -> Result<()> {
+    let (instance, _sync, fault) = destination(Arc::new(InMemory::new())).await?;
+    let owner = instance.login_account("client", "").await?;
+    let admin = owner.admin().await?;
+    let (send, mut hooks) = mpsc::unbounded_channel();
+    instance.register_global_write_callback(move |source, db| {
+        let _ = send.send((source, db.root_id().clone()));
+        std::future::ready(Ok(()))
+    });
+    for (op, name) in [(Fault::AckTree, "ack"), (Fault::WatchSnapshot, "watch")] {
+        let prepared = admin
+            .prepare_account(NewAccount::passwordless(name))
+            .await?;
+        let expected = prepared.intent().clone();
+        let root = &expected.root;
+        let db = Database::from_parts(
+            root.clone(),
+            instance.downgrade(),
+            instance.backend().clone(),
+        )
+        .allow_unverified();
+        let _watch = db.on_write(|_, _| async { Ok(()) }).await?;
+        *fault.lock().unwrap() = Some((op, root.clone()));
+        let result = admin.install_prepared(prepared).await;
+        *fault.lock().unwrap() = None;
+        if matches!(op, Fault::AckTree) {
+            // The owner can confirm an exact match before releasing the guard.
+            assert_eq!(result?, expected);
+        } else {
+            assert_eq!(result.unwrap_err().created_database_id(), Some(root));
+        }
+        assert_eq!(
+            hooks.try_recv().unwrap(),
+            (WriteSource::Local, root.clone())
+        );
+        assert!(hooks.try_recv().is_err());
+        assert_eq!(expected.login(&instance, "").await?.account().id(), root);
+        // First login can separately grant the device Read.
+        while hooks.try_recv().is_ok() {}
+    }
+    Ok(())
 }
 
 fn bootstrap(tree: &ID, entries: &[Entry]) -> SyncResponse {
