@@ -28,6 +28,8 @@ mod maintenance;
 mod non_failed;
 #[cfg(feature = "sqlite")]
 mod sqlite_cache;
+#[cfg(all(test, feature = "sqlite", unix))]
+mod sqlite_ownership_tests;
 mod storage;
 mod traversal;
 mod verified;
@@ -163,11 +165,34 @@ impl Drop for SqlxBackend {
 
 enum StorageOwner {
     #[cfg(feature = "sqlite")]
-    Sqlite { _lock: File, path: PathBuf },
+    Sqlite {
+        _lock: SqliteOwnerLock,
+        path: PathBuf,
+    },
     #[cfg(feature = "postgres")]
     Postgres {
         _connection: tokio::sync::Mutex<AnyConnection>,
     },
+}
+
+#[cfg(feature = "sqlite")]
+struct SqliteOwnerLock {
+    _file: File,
+    #[cfg(unix)]
+    owner_pid: u32,
+}
+
+#[cfg(all(feature = "sqlite", unix))]
+impl Drop for SqliteOwnerLock {
+    fn drop(&mut self) {
+        // A pre-exec child can still hold the open file description after we
+        // close our fd. Unlock explicitly, but never from an inherited guard:
+        // that would also unlock the live parent's claim.
+        if std::process::id() == self.owner_pid {
+            // Closing the file remains the fallback if explicit unlock fails.
+            let _ = self._file.unlock();
+        }
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -209,7 +234,11 @@ fn prepare_sqlite(url: &str) -> Result<Option<StorageOwner>> {
         })?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(StorageOwner::Sqlite {
-            _lock: lock,
+            _lock: SqliteOwnerLock {
+                _file: lock,
+                #[cfg(unix)]
+                owner_pid: std::process::id(),
+            },
             path: database_path,
         })),
         Err(TryLockError::WouldBlock) => Err(BackendError::StorageAlreadyOwned {
