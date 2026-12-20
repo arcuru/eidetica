@@ -12,6 +12,7 @@ use eidetica::{
     account::{AccountError, ProvisionIntent, ProvisionKind},
     auth::{AuthKey, AuthSettings, Permission, crypto::PrivateKey},
     backend::{VerificationStatus, database::Sqlite},
+    instance::InstanceError,
     service::{
         ServiceServer,
         protocol::{read_frame, write_frame},
@@ -381,6 +382,14 @@ async fn interrupted_install(cancel: bool) -> Result<()> {
             sent = timeout(WAIT, dispatched) => sent.expect("provision did not reach daemon socket").unwrap(),
         }
         drop(install);
+        // The original client cannot certify that the daemon has finished,
+        // even while its connection is still open and the reply is withheld.
+        let error = timeout(WAIT, client.drain_login_installations())
+            .await
+            .expect("connected drain did not return")
+            .unwrap_err();
+        assert!(matches!(&error, Error::Instance(source)
+            if matches!(source.as_ref(), InstanceError::OperationNotSupported { .. })));
         cancelled.send(()).unwrap();
     } else {
         let error = timeout(WAIT, install)

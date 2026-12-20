@@ -1571,10 +1571,16 @@ impl Instance {
         }
     }
 
-    /// Wait for previously dispatched native installations, including publication.
-    /// Stop new submissions before using this as a shutdown barrier.
-    pub async fn drain_login_installations(&self) {
+    /// Wait for native login installations admitted by this local owner (or its
+    /// clones), including publication. Stop submitters before using this as a
+    /// shutdown barrier: this does not prevent future submissions.
+    ///
+    /// Returns [`InstanceError::OperationNotSupported`] on a connected Instance.
+    /// Reconnecting does not wait for the daemon's admitted installations.
+    pub async fn drain_login_installations(&self) -> Result<()> {
+        self.require_local_engine()?;
         drop(self.inner.login_writer.lock().await);
+        Ok(())
     }
 
     /// The caller may disappear after admission. Keep the owner (including its

@@ -288,7 +288,7 @@ async fn provision_postgres_cancel_prepared_install_and_reconcile() {
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         lock.rollback().await.unwrap();
-        instance.drain_login_installations().await;
+        instance.drain_login_installations().await.unwrap();
         drop(instance);
 
         let instance = reopen(&url, &schema).await;

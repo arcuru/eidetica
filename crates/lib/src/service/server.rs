@@ -409,9 +409,8 @@ impl ServiceServer {
         while handlers.join_next().await.is_some() {}
         // Aborting a handler drops its waiter, not an admitted owner commit.
         // Once all submitters have stopped, drain publication before returning.
-        self.instance.drain_login_installations().await;
-
-        result
+        let drained = self.instance.drain_login_installations().await;
+        result.and(drained)
     }
 }
 

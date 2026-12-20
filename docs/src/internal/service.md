@@ -238,6 +238,7 @@ There is no first-admin RPC, automatic grant or fallback to `SubmitSignedEntry` 
 Both operations use the same [native directory admission rules](account_credentials.md#admission-and-historical-records). A used name, a login ID already owned by any record (including disabled or locked logins), an occupied state slot, or an invalid directory refuses installation without modifying history. `NameTaken` and `InvalidState` distinguish name conflicts and invalid directory/slot state; `Storage` reports a storage failure without returning SQL details. The native directory has no aggregate cap: 64 MiB limits an individual wire frame, not installation history.
 The SDK sizes the JSON request and worst-case login challenge including its response envelope against the existing frame limit; the daemon checks challenge size before installing.
 `Installed` identifies the exact root, login ID and key, and reports any postcommit publication failure. `InstallationFailed` uses fixed codes. An unknown outcome, missing or mismatched receipt requires [reconciliation](../user_guide/linked_accounts.md), not replay.
+On shutdown the daemon stops connection handlers before draining admitted installations and their publication on its local owner. This barrier is not available on a connected Instance; a new connection does not drain outstanding work.
 
 `AuthenticatedDbRequest` carries an identity claim that the server validates against the connection's session keyset before dispatch:
 

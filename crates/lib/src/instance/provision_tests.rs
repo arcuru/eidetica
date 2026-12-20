@@ -141,7 +141,7 @@ async fn provision_prepare_and_cancel_embedded_install_after_publication() -> Re
                 _ = future::ready(()) => {}
             }
             resume.notify_one();
-            drain.await;
+            drain.await?;
         }
         assert!(
             finished.load(Ordering::Relaxed),
@@ -208,7 +208,7 @@ async fn provision_repeated_same_name_install_refuses_without_hooks_or_lock_leak
                         if username == USER)),
                 "expected same-name refusal, got {error:?}"
             );
-            instance.drain_login_installations().await;
+            instance.drain_login_installations().await?;
             assert!(engine.get(&refused).await.unwrap_err().is_not_found());
             let locks = instance.inner.tree_locks.lock().unwrap();
             assert!(
