@@ -2710,7 +2710,17 @@ async fn blob_retry_repairs_existing_tier_after_reopen() {
     db.close_backend(backend).await;
 
     let backend = db.open().await.unwrap().with_blob_dir(dir.path());
-    assert_eq!(std::fs::read(file).unwrap(), disk);
+    let current: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+        .bind(disk_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_ne!(dir.path().join(&current), file);
+    assert!(
+        !file.exists(),
+        "successful retry must retire the old generation"
+    );
+    assert_eq!(std::fs::read(dir.path().join(current)).unwrap(), disk);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     for (cid, bytes) in [(inline_id, inline), (disk_id, disk)] {
         assert!(backend.pinned_cids().await.unwrap().contains(&cid));
@@ -3037,8 +3047,7 @@ async fn sql_blob_put_commit_failure_preserves_existing_and_hides_new() {
     assert!(!intact.3.is_empty());
     assert_eq!(intact.3, crate::blob::bao::compute_outboard(&pinned));
     assert_eq!(intact.4, 123);
-    // Give the retry a real metadata repair to roll back. Whole reads still
-    // verify the original file, independently of this damaged outboard.
+    // Give the retry distinguishable metadata AND bytes to preserve on rollback.
     sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
         .bind(Vec::<u8>::new())
         .bind(pinned_cid.to_string())
@@ -3047,6 +3056,8 @@ async fn sql_blob_put_commit_failure_preserves_existing_and_hides_new() {
         .unwrap();
     let before = pinned_row().await;
     let pinned_path = blob_dir.join(&before.0);
+    let damaged = vec![75u8; pinned.len()];
+    std::fs::write(&pinned_path, &damaged).unwrap();
 
     // Both write statements and the file publication finish, but the guard's
     // foreign key is checked only at COMMIT.
@@ -3108,10 +3119,9 @@ async fn sql_blob_put_commit_failure_preserves_existing_and_hides_new() {
     let reopened = db.open().await.unwrap().with_blob_dir(&blob_dir);
     assert!(!reopened.has_blob(&fresh_cid).await.unwrap());
     assert_eq!(reopened.get_blob(&fresh_cid).await.unwrap(), None);
-    assert_eq!(
-        reopened.get_blob(&pinned_cid).await.unwrap(),
-        Some(pinned.clone())
-    );
+    assert_eq!(std::fs::read(&pinned_path).unwrap(), damaged);
+    assert!(matches!(reopened.get_blob(&pinned_cid).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobHashMismatch { .. })));
     assert_eq!(pinned_row().await, before);
     let guard_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob_put_guard")
         .fetch_one(&db.pool)
@@ -3127,16 +3137,22 @@ async fn sql_blob_put_commit_failure_preserves_existing_and_hides_new() {
         pinned.len() as u64
     );
 
-    // Only the existing file and the complete newly published orphan can remain.
+    // The old generation remains; any orphan belongs to a failed publication.
     let files: Vec<_> = std::fs::read_dir(&blob_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(files.len(), 2);
-    assert_eq!(std::fs::read(&pinned_path).unwrap(), pinned);
-    let orphan = files.iter().find(|path| **path != pinned_path).unwrap();
-    assert!(uuid::Uuid::parse_str(orphan.file_name().unwrap().to_str().unwrap()).is_ok());
-    assert_eq!(std::fs::read(orphan).unwrap(), fresh);
+    let mut orphan_bytes = Vec::new();
+    for path in files.iter().filter(|path| **path != pinned_path) {
+        assert!(uuid::Uuid::parse_str(path.file_name().unwrap().to_str().unwrap()).is_ok());
+        orphan_bytes.push(std::fs::read(path).unwrap());
+    }
+    assert!(orphan_bytes.len() <= 2);
+    assert!(
+        orphan_bytes
+            .iter()
+            .all(|bytes| bytes == &fresh || bytes == &pinned)
+    );
 
     for (cid, bytes) in [(&fresh_cid, &fresh), (&pinned_cid, &pinned)] {
         sqlx::query("INSERT INTO blob_put_parent VALUES ($1)")
@@ -3150,12 +3166,220 @@ async fn sql_blob_put_commit_failure_preserves_existing_and_hides_new() {
             Some(bytes.as_slice())
         );
     }
-    assert_eq!(pinned_row().await, intact);
+    let repaired = pinned_row().await;
+    assert_ne!(repaired.0, intact.0);
+    assert_eq!(
+        (&repaired.1, &repaired.2, &repaired.3, &repaired.4),
+        (&intact.1, &intact.2, &intact.3, &intact.4)
+    );
+    assert!(!pinned_path.exists());
+    assert_eq!(std::fs::read(blob_dir.join(repaired.0)).unwrap(), pinned);
     assert_eq!(
         reopened.pinned_cids().await.unwrap(),
         [pinned_cid].into_iter().collect()
     );
     db.close_backend(reopened).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_ambiguous_file_owner_refuses_repair_delete_and_gc() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let peer_bytes = vec![81; 40_000];
+    let peer = instance.put_blob(peer_bytes.clone()).await.unwrap();
+    let retry_bytes = vec![82; 40_000];
+    let target = instance.put_blob(retry_bytes.clone()).await.unwrap();
+    engine.pin_blob("owner", "db", &peer).await.unwrap();
+    let peer_file: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+        .bind(peer.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    // Exercise duplicates, and a noncanonical spelling of the same path.
+    for target_file in [peer_file.clone(), format!("{{{peer_file}}}")] {
+        sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+            .bind(&target_file)
+            .bind(target.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        for operation in ["retry", "delete", "gc"] {
+            let result = match operation {
+                "retry" => instance.put_blob(retry_bytes.clone()).await.map(|_| ()),
+                "delete" => engine.delete_blob(&target).await.map(|_| ()),
+                _ => instance
+                    .gc_blobs(crate::GcOptions {
+                        max_total_bytes: Some(0),
+                        min_age_ms: 0,
+                    })
+                    .await
+                    .map(|_| ()),
+            };
+            assert!(
+                matches!(result, Err(crate::Error::Backend(e))
+                if matches!(*e, BackendError::StateInconsistency { .. })),
+                "{operation}"
+            );
+            assert_eq!(
+                engine.get_blob(&peer).await.unwrap().as_deref(),
+                Some(peer_bytes.as_slice())
+            );
+            assert!(engine.pinned_cids().await.unwrap().contains(&peer));
+        }
+        let actual: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+            .bind(target.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(actual, target_file);
+    }
+    // A canonical target can also be ambiguous when the other row uses an alias.
+    sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+        .bind(format!("urn:uuid:{peer_file}"))
+        .bind(peer.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+        .bind(&peer_file)
+        .bind(target.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(engine.delete_blob(&target).await.is_err());
+    assert_eq!(
+        std::fs::read(dir.path().join(peer_file)).unwrap(),
+        peer_bytes
+    );
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_generation_switch_keeps_readers_and_independent_database_live() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let other_db = TestDatabase::new().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let other = other_db.open().await.unwrap().with_blob_dir(dir.path());
+    let bytes = vec![87; 40_000];
+    let cid = crate::ID::from_bytes(&bytes);
+    backend.put_blob(&cid, bytes.clone()).await.unwrap();
+    other.put_blob(&cid, bytes.clone()).await.unwrap();
+
+    let read = async {
+        for _ in 0..8 {
+            assert_eq!(
+                backend.get_blob(&cid).await.unwrap().as_deref(),
+                Some(bytes.as_slice())
+            );
+        }
+    };
+    let retry = async {
+        for _ in 0..4 {
+            backend.put_blob(&cid, bytes.clone()).await.unwrap();
+        }
+    };
+    tokio::join!(read, retry);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert!(backend.delete_blob(&cid).await.unwrap());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(other.get_blob(&cid).await.unwrap(), Some(bytes));
+    db.close_backend(backend).await;
+    db.cleanup().await;
+    other_db.close_backend(other).await;
+    other_db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_instance_stamp_failure_rolls_back_publication() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let sqlite = engine.is_sqlite();
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let bytes = vec![91; 40_000];
+    let cid = instance.put_blob(bytes.clone()).await.unwrap();
+    engine.pin_blob("owner", "db", &cid).await.unwrap();
+    engine.touch_blob_accessed(&cid, 123).await.unwrap();
+    let row = async || {
+        sqlx::query_as::<_, (String, i64, Vec<u8>)>(
+            "SELECT file_id, last_accessed, outboard FROM blobs WHERE cid = $1",
+        )
+        .bind(cid.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let (file, _, _) = row().await;
+    let path = dir.path().join(file);
+    let damaged = vec![92; bytes.len()];
+    std::fs::write(&path, &damaged).unwrap();
+    sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+        .bind(Vec::<u8>::new())
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let before = row().await;
+    // Fault only the timestamp mutation, not raw backend publication.
+    if sqlite {
+        db.pool
+            .execute(
+                "CREATE TRIGGER forbid_stamp BEFORE UPDATE OF last_accessed ON blobs
+            BEGIN SELECT RAISE(ABORT, 'refused blob stamp'); END",
+            )
+            .await
+            .unwrap();
+    } else {
+        db.pool
+            .execute(
+                "CREATE FUNCTION forbid_stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'refused blob stamp'; END $$",
+            )
+            .await
+            .unwrap();
+        db.pool
+            .execute(
+                "CREATE TRIGGER forbid_stamp BEFORE UPDATE OF last_accessed ON blobs
+            FOR EACH ROW EXECUTE FUNCTION forbid_stamp()",
+            )
+            .await
+            .unwrap();
+    }
+    let fresh = vec![93; 40_000];
+    let fresh_id = crate::ID::from_bytes(&fresh);
+    for input in [fresh, bytes.clone()] {
+        let error = instance.put_blob(input).await.unwrap_err();
+        assert!(error.to_string().contains("refused blob stamp"), "{error}");
+    }
+    assert!(!engine.has_blob(&fresh_id).await.unwrap());
+    assert_eq!(row().await, before);
+    assert_eq!(std::fs::read(path).unwrap(), damaged);
+    assert!(engine.pinned_cids().await.unwrap().contains(&cid));
+    engine.put_blob(&cid, bytes.clone()).await.unwrap();
+    assert_eq!(row().await.1, 123, "raw puts do not stamp recency");
+    assert_eq!(engine.get_blob(&cid).await.unwrap(), Some(bytes));
+    drop(admin);
+    drop(instance);
     db.cleanup().await;
 }
 

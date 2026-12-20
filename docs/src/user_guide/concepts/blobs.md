@@ -36,6 +36,8 @@ InMemory keeps blob bytes in memory and includes them in its saved snapshots.
 SQLite and PostgreSQL persist blob metadata and Bao outboards in SQL.
 SQL backends with a blob directory keep bytes up to 16 KiB inline and larger blobs in files owned by individual SQL rows.
 File publication flushes and syncs a temporary file, atomically renames it and syncs the blob directory and its ancestors before committing its SQL row.
+Re-storing a file-backed blob can repair its bytes and metadata on the same tier: the old file is retired only after the row durably points at the new file.
+If a file ID is noncanonical or another row claims that file, replacement and eviction refuse to touch it.
 The backend process must be able to open and sync each of those directories for publication to succeed.
 Independent databases sharing a directory do not share physical files, even when they store the same CID.
 Back up the SQL database and its blob directory together while the backend is stopped; a restored copy must use its own copy of the files.
@@ -68,6 +70,7 @@ println!("{} bytes reclaimed", report.reclaimed_bytes);
 `max_total_bytes: None` collects every eligible blob.
 Otherwise GC evicts eligible blobs in least-recently-used order until the total is at or below the target, or only protected blobs remain.
 The default grace window is 60 seconds since the last put or successful read.
+Built-in engines record an Instance put's recency as part of publication.
 GC shares a lock with publication, reads and access stamping, so it cannot collect a blob between reading its bytes and refreshing its recency.
 Candidate selection is not final: the engine rechecks pins at eviction so a newly pinned blob is kept.
 For file-backed blobs the engine commits the row deletion durably before unlinking its file.

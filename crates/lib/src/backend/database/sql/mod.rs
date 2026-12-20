@@ -141,6 +141,8 @@ pub struct SqlxBackend {
     /// [`open_sqlite`](Self::open_sqlite) seeds a sensible default
     /// (`<db>.blobs`). In-memory SQLite leaves it `None` (nothing is on disk).
     blob_dir: Option<std::path::PathBuf>,
+    /// Keep a selected file generation live until a raw backend range read finishes.
+    blob_files: tokio::sync::RwLock<()>,
     _owner: Option<StorageOwner>,
     #[cfg(all(feature = "postgres", feature = "testing"))]
     postgres_token: Option<String>,
@@ -904,6 +906,7 @@ impl SqlxBackend {
             #[cfg(test)]
             boundary_rows: Default::default(),
             blob_dir: None,
+            blob_files: Default::default(),
         };
 
         let cache_url = if let Some(url) = fixed_cache_url {
@@ -1196,6 +1199,7 @@ impl SqlxBackend {
             // Attach an on-disk blob tier via `with_blob_dir`; bare connections
             // keep blobs inline (Postgres TOASTs large BYTEA out of line).
             blob_dir: None,
+            blob_files: Default::default(),
         };
 
         // Initialize schema (tables will be created in the current search_path)
@@ -1547,9 +1551,11 @@ impl BackendImpl for SqlxBackend {
     }
 
     async fn put_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()> {
-        crate::backend::validate_blob_size(data.len())?;
-        crate::backend::verify_blob_cid(cid, &data)?;
-        storage::put_blob(self, cid, data).await
+        storage::put_blob(self, cid, data, None).await
+    }
+
+    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, now_ms: i64) -> Result<()> {
+        storage::put_blob(self, cid, data, Some(now_ms)).await
     }
 
     async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>> {

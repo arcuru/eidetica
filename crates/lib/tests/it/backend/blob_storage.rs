@@ -419,21 +419,25 @@ async fn test_blob_hybrid_disk_tier() {
     assert_eq!(crate::helpers::only_blob_file(&blob_dir), big_file);
     assert_eq!(backend.get_blob(&small_cid).await.unwrap(), Some(small));
 
-    // Re-storing uses the same CID and file.
+    // Re-storing keeps the CID but publishes a new file generation.
     backend.put_blob(&big_cid, big.clone()).await.unwrap();
-    assert_eq!(crate::helpers::only_blob_file(&blob_dir), big_file);
+    let replacement = crate::helpers::only_blob_file(&blob_dir);
+    assert_ne!(replacement, big_file);
+    assert!(!big_file.exists());
     assert_eq!(backend.get_blob(&big_cid).await.unwrap(), Some(big.clone()));
 
     // An existing file is not proof of a completed durable publication. A put
     // must publish its verified input even if the prior file was damaged.
-    std::fs::write(&big_file, b"damaged earlier publication").unwrap();
+    std::fs::write(&replacement, b"damaged earlier publication").unwrap();
     backend.put_blob(&big_cid, big.clone()).await.unwrap();
+    assert!(!replacement.exists());
+    let repaired = crate::helpers::only_blob_file(&blob_dir);
     assert_eq!(backend.get_blob(&big_cid).await.unwrap(), Some(big));
 
     // --- Delete unlinks the on-disk file ---
     assert!(backend.delete_blob(&big_cid).await.unwrap());
     assert!(
-        !big_file.exists(),
+        !repaired.exists(),
         "deleting an on-disk blob removes its file"
     );
     assert!(backend.get_blob(&big_cid).await.unwrap().is_none());

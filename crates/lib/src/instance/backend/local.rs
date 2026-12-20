@@ -165,8 +165,8 @@ impl Backend for LocalBackend {
         Ok(())
     }
 
-    async fn put_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()> {
-        self.0.put_blob(cid, data).await
+    async fn put_blob(&self, cid: &ID, data: Vec<u8>, now_ms: i64) -> Result<()> {
+        self.0.put_blob_accessed(cid, data, now_ms).await
     }
 
     async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>> {
