@@ -6,6 +6,22 @@ In Eidetica, all modifications to the data stored within a `Database`'s `Store`s
 
 A `Transaction` bundles multiple Store operations (which affect individual subtrees) into a single atomic Entry that gets committed to the database.
 
+## Require current authority on one database
+
+Use `txn.commit_if_current().await?` instead of `txn.commit().await?` when a direct-key write must still be authorized at publication.
+Start a transaction on an existing database and stage all related changes together (for example, a settings value and an access grant).
+The storage owner compares the signed main parents with the entire local Verified frontier under the same database lock used for validation, insertion and publication.
+The signer needs Admin for settings (including sufficient priority for each changed grant), or Write for data.
+The Unix service also requires current Read on that database for the handle identity.
+
+Any intervening change to the Verified frontier, even an unrelated write, causes validation to fail before insertion.
+Re-read the database and reconsider the operation in a new transaction; never retry with ordinary `commit()`.
+As with ordinary commits, a storage failure or lost reply can follow insertion, so reconcile with stored state before retrying.
+An older daemon that does not support the request cannot perform a conditional commit; upgrade it before use.
+
+This check does not order writes across databases or peers, support delegated signers, or invalidate historical entries.
+Ordinary `commit()` still permits concurrent branches authorized by their causal history.
+
 ## Optional commit timestamps
 
 Automatic commit timestamps are off unless a database explicitly enables them.

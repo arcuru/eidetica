@@ -245,6 +245,7 @@ Every storage operation rides a single `DatabaseOp` enum carried in `Authenticat
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `BeginTransaction { stores, scope }`            | Acquire parent tips, settings tips, and merged settings needed to build+sign a transaction locally for `stores`, parents drawn from `scope`'s snapshot. Read.                    |
 | `SubmitSignedEntry { entry }`                   | Submit a finished, client-signed entry. Server stores it `Unverified` and runs its own verification pass. **Verification-gated, not session-gated** (see below).                 |
+| `CommitIfCurrent { entry }`                     | Require session Read on an existing database and validate a direct-key write against its current Verified frontier before insertion.                                             |
 | `GetSnapshot { scope }`                         | Database's selected-frontier tips. Read.                                                                                                                                         |
 | `GetStoreState { store }`                       | Server-materialized merged state of an **unencrypted** store, against the server's Verified frontier. Returns a `WireCrdtValue`. Read.                                           |
 | `GetStoreEntries { store, tips, scope }`        | Replay opaque Entries from explicit Store tips. The legacy `scope` field does not select or verify them. Read.                                                                   |
@@ -387,6 +388,15 @@ Authenticated requests pass three gates before dispatch:
 3. **Gate 3 — cross-tree admin**: `SetInstanceMetadata` rewrites daemon-global pointers, so its gate ignores the request's `root_id` and is applied against `_databases.auth_settings` requiring `Admin`. The dispatcher special-cases this variant; it fails closed if `_databases` is unreadable (D8).
 
 Authorization for entry-id-keyed writes is being hardened separately (tracked as D1); see V1 Limitations.
+
+### Conditional commit
+
+`CommitIfCurrent` is an additive v0.1 operation, not a flag on `SubmitSignedEntry` that an older daemon could ignore.
+An unsupported request fails without fallback.
+The daemon checks the entry root against the session-authorized database and compares the main parents with its retained Verified frontier under the database write lock.
+It independently reconstructs the causal settings pin and verifies the signature and permissions before storing anything, holding the lock through frontier publication.
+Staging first would allow a refused entry to become Verified in a later historical verification pass.
+See [conditional commit semantics](../user_guide/transactions.md#require-current-authority-on-one-database).
 
 ### Verification-gated submit
 

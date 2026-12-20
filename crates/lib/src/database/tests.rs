@@ -997,6 +997,37 @@ async fn setup_height_test() -> (Instance, Database, PrivateKey, Entry, Entry) {
     (instance, db, signing_key, tip, parent)
 }
 
+#[tokio::test]
+async fn conditional_commit_validates_signed_input_before_storage() -> Result<()> {
+    let (_source, original, _, tip, parent) = setup_height_test().await;
+    let (receiver, _admin) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await?;
+    let history = original
+        .get_all_entries()
+        .await?
+        .into_iter()
+        .filter(|e| e.id() != tip.id())
+        .collect();
+    receiver
+        .put_remote_entries(original.root_id(), history)
+        .await?;
+    let db = Database::open(&receiver, original.root_id()).await?;
+    assert_eq!(db.snapshot().await?, Snapshot::from([parent.id()]));
+    let count = db.get_all_entries().await?.len();
+    let wrong_signer = tip.clone().sign(&PrivateKey::generate())?;
+    let unsigned = tip.clone().with_auth(|auth| *auth = Default::default());
+    for invalid in [wrong_signer, unsigned] {
+        assert!(db.commit_if_current(invalid).await.is_err());
+        assert_eq!(db.get_all_entries().await?.len(), count);
+    }
+    db.commit_if_current(tip.clone()).await?;
+    assert_eq!(db.snapshot().await?, Snapshot::from([tip.id()]));
+    Ok(())
+}
+
 async fn ingest_status(instance: &Instance, db: &Database, entry: Entry) -> VerificationStatus {
     let id = entry.id();
     instance

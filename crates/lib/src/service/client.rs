@@ -1218,6 +1218,29 @@ impl RemoteConnection {
         }
     }
 
+    /// Commit a client-signed entry only if its parents match the server's
+    /// current Verified frontier.
+    pub(crate) async fn commit_if_current(
+        &self,
+        root_id: ID,
+        identity: SigKey,
+        entry: Entry,
+    ) -> crate::Result<()> {
+        let resp = self
+            .db_request(
+                root_id,
+                identity,
+                DatabaseOp::CommitIfCurrent {
+                    entry: Box::new(entry),
+                },
+            )
+            .await?;
+        match resp {
+            ServiceResponse::Ok => Ok(()),
+            other => Err(unexpected_response("Ok", &other)),
+        }
+    }
+
     /// Fetch a single database entry by id.
     ///
     /// Gated post-fetch by the entry's owning tree, so the caller must hold

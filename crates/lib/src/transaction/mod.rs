@@ -166,6 +166,12 @@ pub(crate) struct EntryMetadata {
     ts: Option<u64>,
 }
 
+enum CommitMode {
+    Ordinary,
+    IfCurrent,
+    Locked(tokio::sync::OwnedMutexGuard<()>),
+}
+
 /// Represents a single, atomic transaction for modifying a `Database`.
 ///
 /// An `Transaction` encapsulates a mutable `EntryBuilder` being constructed. Users interact with
@@ -1541,7 +1547,20 @@ impl Transaction {
     /// A `Result<ID>` containing the ID of the committed entry.
     pub async fn commit(self) -> Result<ID> {
         // Committing is already near the limit of a 2 MiB stack in deep callers.
-        Box::pin(self.commit_inner(None)).await
+        Box::pin(self.commit_inner(CommitMode::Ordinary)).await
+    }
+
+    /// Publish a direct-key write only if its main parents still equal this
+    /// database's entire local Verified frontier. Even unrelated writes can
+    /// cause refusal. The owning Instance (daemon for a connected client)
+    /// checks the signed entry against that frontier under its write lock.
+    ///
+    /// For existing databases only. No cross-database or peer ordering is
+    /// implied. A stale frontier fails validation before insertion. As with
+    /// [`Self::commit`], storage or transport errors do not imply rollback:
+    /// read back before retrying and never fall back to ordinary commit.
+    pub async fn commit_if_current(self) -> Result<ID> {
+        Box::pin(self.commit_inner(CommitMode::IfCurrent)).await
     }
 
     /// Commit while the caller holds this database's per-tree write lock.
@@ -1552,10 +1571,10 @@ impl Transaction {
         self,
         guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<ID> {
-        Box::pin(self.commit_inner(Some(guard))).await
+        Box::pin(self.commit_inner(CommitMode::Locked(guard))).await
     }
 
-    async fn commit_inner(mut self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
+    async fn commit_inner(mut self, mode: CommitMode) -> Result<ID> {
         let structured = self.freeze_staging()?;
         {
             let staged = self.logical_record_mutations.lock().unwrap().clone();
@@ -1944,25 +1963,29 @@ impl Transaction {
         let id = entry.id();
 
         // Write entry through Instance which handles backend storage and callback dispatch
-        if let Some(guard) = guard {
-            instance
-                .put_entry_under_tree_lock(
-                    guard,
-                    self.db.root_id(),
-                    verification_status,
-                    entry.clone(),
-                    WriteSource::Local,
-                )
-                .await?;
-        } else {
-            instance
-                .put_entry(
-                    self.db.root_id(),
-                    verification_status,
-                    entry.clone(),
-                    WriteSource::Local,
-                )
-                .await?;
+        match mode {
+            CommitMode::IfCurrent => Box::pin(self.db.commit_if_current(entry)).await?,
+            CommitMode::Locked(guard) => {
+                instance
+                    .put_entry_under_tree_lock(
+                        guard,
+                        self.db.root_id(),
+                        verification_status,
+                        entry,
+                        WriteSource::Local,
+                    )
+                    .await?
+            }
+            CommitMode::Ordinary => {
+                instance
+                    .put_entry(
+                        self.db.root_id(),
+                        verification_status,
+                        entry,
+                        WriteSource::Local,
+                    )
+                    .await?
+            }
         }
 
         Ok(id)

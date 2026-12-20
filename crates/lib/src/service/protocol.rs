@@ -178,6 +178,10 @@ pub enum DatabaseOp {
     /// verification pass against the tree's pinned auth is the boundary). The
     /// `required_permission()` value below is advisory only for this variant.
     SubmitSignedEntry { entry: Box<Entry> },
+    /// Commit a client-signed entry only if its parents match the current
+    /// Verified frontier. Requires session Read on an existing database;
+    /// the database independently validates the signed entry.
+    CommitIfCurrent { entry: Box<Entry> },
     /// The selected frontier (server runs `Database::snapshot` in `scope`).
     /// Gate Read; no client-supplied verification labels.
     GetSnapshot { scope: ReadScope },
@@ -258,6 +262,7 @@ impl DatabaseOp {
             // Cancellation is authorized by ownership, not current tree Read.
             DatabaseOp::UnsubscribeWrites { .. } => Permission::Read,
             DatabaseOp::BeginTransaction { .. }
+            | DatabaseOp::CommitIfCurrent { .. }
             | DatabaseOp::GetSnapshot { .. }
             | DatabaseOp::GetStoreState { .. }
             | DatabaseOp::GetStoreEntries { .. }
@@ -625,6 +630,7 @@ const DATABASE_OP_VARIANTS: &[&str] = &[
     "StoreStateRecordScan",
     "BeginTransaction",
     "SubmitSignedEntry",
+    "CommitIfCurrent",
     "GetSnapshot",
     "GetStoreState",
     "GetStoreEntries",

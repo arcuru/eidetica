@@ -52,10 +52,12 @@
 //!
 //! ## Write Coordination
 //!
-//! Client writes travel as `DatabaseOp::SubmitSignedEntry` — the daemon stores
+//! Ordinary client writes travel as `DatabaseOp::SubmitSignedEntry` — the daemon stores
 //! the entry `Unverified`, then runs its own verification pass before the
 //! entry is exposed on any default read. A successful acknowledgment requires
 //! that exact Entry to become Verified; an error does not roll back stored input.
+//! `DatabaseOp::CommitIfCurrent` instead checks the signed write against the
+//! current Verified frontier before insertion, under the daemon's tree lock.
 //!
 //! The daemon is the sole publisher for connected watches. Each
 //! [`Database::on_write`](crate::Database::on_write) registration sends a

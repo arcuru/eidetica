@@ -149,7 +149,7 @@ async fn check_admin_downgrade(client: Client) -> Result<()> {
         .await?;
     let granted = PrivateKey::generate().public_key();
     set_permission(&tx, &granted, Permission::Write(10)).await?;
-    let installed = tx.commit().await?; // conditional
+    let installed = tx.commit_if_current().await?;
     assert!(
         Database::can_access(&f.host, f.owner.root_id(), &granted, &Permission::Write(10)).await?
     );
@@ -176,7 +176,7 @@ async fn check_admin_downgrade(client: Client) -> Result<()> {
     let before = f.owner.snapshot().await?;
     let entry_count = f.owner.get_all_entries().await?.len();
 
-    let result = staged.commit().await; // conditional
+    let result = staged.commit_if_current().await;
     assert_refused(result.expect_err("stale Admin must not install settings or grant Write"));
     assert_eq!(f.owner.snapshot().await?, before);
     assert_eq!(f.owner.get_all_entries().await?.len(), entry_count);
@@ -221,7 +221,7 @@ async fn check_write_loss(client: Client) -> Result<()> {
     let f = Fixture::new(client, Permission::Write(10)).await?;
     let tx = f.actor.new_transaction().await?;
     stage_issue(&tx, "issue-1", "published").await?;
-    let published = tx.commit().await?; // conditional
+    let published = tx.commit_if_current().await?;
     assert_issue_readback(&f.owner).await?;
 
     let staged = f.actor.new_transaction().await?;
@@ -232,7 +232,7 @@ async fn check_write_loss(client: Client) -> Result<()> {
     let before = f.owner.snapshot().await?;
     let entry_count = f.owner.get_all_entries().await?.len();
 
-    let result = staged.commit().await; // conditional
+    let result = staged.commit_if_current().await;
     assert_refused(result.expect_err("stale Write must not publish an Issue or index row"));
     assert_eq!(f.owner.snapshot().await?, before);
     assert_eq!(f.owner.get_all_entries().await?.len(), entry_count);
@@ -250,6 +250,29 @@ async fn test_current_authority_commit_admin_downgrade_direct() -> Result<()> {
 #[tokio::test]
 async fn test_current_authority_commit_write_loss_direct() -> Result<()> {
     check_write_loss(Client::Direct).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn conditional_writers_share_one_frontier_across_direct_and_unix() -> Result<()> {
+    let f = Fixture::new(Client::Unix, Permission::Write(10)).await?;
+    let direct = f.owner.new_transaction().await?;
+    let unix = f.actor.new_transaction().await?;
+    stage_issue(&direct, "first", "direct").await?;
+    stage_issue(&unix, "second", "unix").await?;
+    let count = f.owner.get_all_entries().await?.len();
+    let results = tokio::join!(direct.commit_if_current(), unix.commit_if_current());
+    let (winner, refused) = match results {
+        (Ok(id), Err(error)) | (Err(error), Ok(id)) => (id, error),
+        _ => panic!("exactly one writer should advance the shared frontier"),
+    };
+    assert_refused(refused);
+    assert_eq!(f.owner.get_all_entries().await?.len(), count + 1);
+    assert_eq!(
+        f.actor.snapshot().await?,
+        eidetica::Snapshot::from([winner])
+    );
+    f.stop().await
 }
 
 #[cfg(all(unix, feature = "service"))]

@@ -31,6 +31,7 @@ use crate::{
     instance::{WriteCallback, WriteSource, backend::Backend, errors::InstanceError},
     store::{SettingsStore, Store},
     sync::DatabaseTicket,
+    transaction::TransactionError,
 };
 
 pub(crate) mod store_tips;
@@ -1757,6 +1758,68 @@ impl Database {
                 reason: "No signing key configured for this database".to_string(),
             })?;
         self.validate_key(key).await
+    }
+
+    /// The same check runs on the storage owner for embedded and Unix writes.
+    /// A refusal must not even stage an Unverified entry: a later verification
+    /// pass could legitimately promote it under its historical authority.
+    pub(crate) async fn commit_if_current(&self, entry: Entry) -> Result<()> {
+        let instance = self.instance()?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = instance.remote_connection() {
+            return conn
+                .commit_if_current(self.root.clone(), self.ops().remote_identity(), entry)
+                .await;
+        }
+
+        let root = self.root_id();
+        if entry.root().as_ref() != Some(root)
+            || entry.auth().is_unsigned()
+            || !matches!(entry.auth().key, SigKey::Direct { .. })
+        {
+            return Err(TransactionError::EntryValidationFailed.into());
+        }
+        entry.validate()?;
+        let parents = Snapshot::from(entry.parents()?);
+        let guard = instance.tree_lock(root).lock_owned().await;
+        // Do not use snapshot(): it can auto-verify (re-entering this lock)
+        // or include Unverified entries on a diagnostic handle.
+        if parents.is_empty()
+            || parents
+                != instance
+                    .require_local_engine()?
+                    .verified_snapshot(root)
+                    .await?
+        {
+            return Err(TransactionError::EntryValidationFailed.into());
+        }
+
+        // Parent equality makes the independently proven causal settings pin
+        // current. Never trust a client's pin, signature or permission claim.
+        // Keep proof failures opaque to the submitting client: validation can
+        // consult delegated history the transport identity cannot read.
+        let Ok(PinnedSettings::Complete(settings)) =
+            self.get_historical_settings_for_entry(&entry).await
+        else {
+            return Err(TransactionError::EntryValidationFailed.into());
+        };
+        if !matches!(
+            AuthValidator::new()
+                .validate_entry(&entry, &settings, Some(&instance))
+                .await,
+            Ok(true)
+        ) {
+            return Err(TransactionError::EntryValidationFailed.into());
+        }
+        instance
+            .put_entry_under_tree_lock(
+                guard,
+                root,
+                VerificationStatus::Verified,
+                entry,
+                WriteSource::Local,
+            )
+            .await
     }
 
     /// Reconstruct the `_settings` auth config an entry's signature is pinned

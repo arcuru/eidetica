@@ -1076,8 +1076,8 @@ async fn dispatch_inner(
 
             // Signed submits, computed State and tip observation have their own gates. Watch
             // cancellation drops a connection-, root- and identity-bound handle
-            // without needing an active Read grant. Private cache staging and
-            // indexed reads require Read, not create-flow passthrough.
+            // without needing an active Read grant. Private cache staging,
+            // indexed reads and conditional commits require Read on an existing tree.
             if is_set_metadata {
                 gate_tree_permission(
                     instance,
@@ -1100,6 +1100,7 @@ async fn dispatch_inner(
                         | DatabaseOp::AbortStoreState { .. }
                         | DatabaseOp::TryVerifiedStoreSnapshot { .. }
                         | DatabaseOp::VerifiedIndexParents { .. }
+                        | DatabaseOp::CommitIfCurrent { .. }
                 );
                 gate_tree_permission(
                     instance,
@@ -1483,6 +1484,14 @@ async fn dispatch_database_op(
             {
                 return Err(crate::transaction::TransactionError::EntryValidationFailed.into());
             }
+            Ok(ServiceResponse::Ok)
+        }
+
+        DatabaseOp::CommitIfCurrent { entry } => {
+            Database::open(instance, &root_id)
+                .await?
+                .commit_if_current(*entry)
+                .await?;
             Ok(ServiceResponse::Ok)
         }
 
