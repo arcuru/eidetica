@@ -7,7 +7,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Streaming, transport::Endpoint};
+use tonic::{Response, Streaming, transport::Endpoint};
 
 use crate::{
     Entry, ID,
@@ -153,7 +153,7 @@ impl ReadClient {
         let mut request = tonic::Request::new(ReceiverStream::new(recv));
         request.set_timeout(CALL_TIMEOUT);
         let mut rpc = self.rpc.clone();
-        let mut body = timeout_at(deadline, async {
+        let response = timeout_at(deadline, async {
             match op {
                 EntryOp::GetEntry => rpc.get_entry(request).await,
                 EntryOp::VerifyEntrySignature => rpc.verify_entry_signature(request).await,
@@ -161,8 +161,8 @@ impl ReadClient {
         })
         .await
         .map_err(|_| ReadError::Incomplete)?
-        .map_err(|_| ReadError::Incomplete)?
-        .into_inner();
+        .map_err(|_| ReadError::Incomplete)?;
+        let mut body = stream_body(response)?;
         let challenge = match entry_frame(&mut body, deadline).await? {
             Frame::Challenge(challenge) => challenge,
             Frame::Result(result) => {
@@ -231,12 +231,7 @@ impl ReadClient {
             .await
             .map_err(|_| ReadError::Incomplete)?
             .map_err(|_| ReadError::Incomplete)?;
-        // Tonic treats an initial status as trailers-only and then does not
-        // validate the final status. Capture requires frames and OK trailers.
-        if response.metadata().contains_key("grpc-status") {
-            return Err(ReadError::Incomplete);
-        }
-        let mut body = response.into_inner();
+        let mut body = stream_body(response)?;
         let challenge = match receive(&mut body, deadline).await? {
             Some(read_frame::Frame::Challenge(challenge)) => challenge,
             Some(read_frame::Frame::End(end)) => {
@@ -331,6 +326,15 @@ async fn entry_frame(
         .ok_or(ReadError::Incomplete)?
         .frame
         .ok_or(ReadError::InvalidData("unknown Entry frame"))
+}
+
+fn stream_body<T>(response: Response<Streaming<T>>) -> Result<Streaming<T>, ReadError> {
+    // Tonic treats an initial status as trailers-only and does not validate
+    // the final status in that case. These RPCs require frames and OK trailers.
+    if response.metadata().contains_key("grpc-status") {
+        return Err(ReadError::Incomplete);
+    }
+    Ok(response.into_inner())
 }
 
 async fn message<T>(body: &mut Streaming<T>, deadline: Instant) -> Result<Option<T>, ReadError> {

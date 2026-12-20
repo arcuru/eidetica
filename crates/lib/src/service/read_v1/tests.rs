@@ -93,7 +93,7 @@ enum EntryTail {
 }
 
 #[derive(Clone, Copy)]
-struct ScriptedRead;
+struct ScriptedStream;
 
 #[derive(Clone, Copy, Debug)]
 enum ResponseFraming {
@@ -282,7 +282,7 @@ impl reads_server::Reads for Script {
             }
         });
         let mut response = Response::new(stream);
-        response.extensions_mut().insert(ScriptedRead);
+        response.extensions_mut().insert(ScriptedStream);
         Ok(response)
     }
 
@@ -317,51 +317,56 @@ impl Script {
             }
             _ => return Err(Status::unimplemented("point operation disabled")),
         };
-        Ok(Response::new(Box::pin(async_stream::try_stream! {
-            let frame = |frame| EntryFrame { frame: Some(frame) };
-            let Some(entry_input::Frame::Query(query)) = input.message().await?.and_then(|m| m.frame) else {
-                Err(Status::invalid_argument("expected entry query"))?;
-                return;
-            };
-            if matches!(reply, EntryReply::EarlyVerdict) {
-                yield frame(Frame::Result(EntryResult {
-                    outcome: Some(entry_result::Outcome::SignatureValid(false)),
-                }));
+        let stream: <Self as reads_server::Reads>::GetEntryStream = Box::pin(
+            async_stream::try_stream! {
+                let frame = |frame| EntryFrame { frame: Some(frame) };
+                let Some(entry_input::Frame::Query(query)) = input.message().await?.and_then(|m| m.frame) else {
+                    Err(Status::invalid_argument("expected entry query"))?;
+                    return;
+                };
+                if matches!(reply, EntryReply::EarlyVerdict) {
+                    yield frame(Frame::Result(EntryResult {
+                        outcome: Some(entry_result::Outcome::SignatureValid(false)),
+                    }));
+                    let tail = input.message().await?;
+                    assert!(tail.is_none());
+                    return;
+                }
+                let (plan, id) = Plan::entry(query).unwrap();
+                let challenge = Challenge {
+                    producer: PRODUCER.to_vec(),
+                    nonce: (16..48).collect(),
+                };
+                yield frame(Frame::Challenge(challenge.clone()));
+                let Some(entry_input::Frame::Signature(proof)) = input.message().await?.and_then(|m| m.frame) else {
+                    Err(Status::invalid_argument("expected entry proof"))?;
+                    return;
+                };
+                plan.key.verify(&plan.entry_transcript(&challenge, op, &id), &proof).unwrap();
                 let tail = input.message().await?;
                 assert!(tail.is_none());
-                return;
-            }
-            let (plan, id) = Plan::entry(query).unwrap();
-            let challenge = Challenge {
-                producer: PRODUCER.to_vec(),
-                nonce: (16..48).collect(),
-            };
-            yield frame(Frame::Challenge(challenge.clone()));
-            let Some(entry_input::Frame::Signature(proof)) = input.message().await?.and_then(|m| m.frame) else {
-                Err(Status::invalid_argument("expected entry proof"))?;
-                return;
-            };
-            plan.key.verify(&plan.entry_transcript(&challenge, op, &id), &proof).unwrap();
-            let tail = input.message().await?;
-            assert!(tail.is_none());
-            let EntryReply::Terminal(outcome, tail) = reply else {
-                return;
-            };
-            yield frame(Frame::Result(EntryResult { outcome }));
-            match tail {
-                EntryTail::Clean => {}
-                EntryTail::ExtraTerminal => {
-                    yield frame(Frame::Result(EntryResult {
-                        outcome: Some(entry_result::Outcome::Miss(EntryMiss {})),
-                    }));
+                let EntryReply::Terminal(outcome, tail) = reply else {
+                    return;
+                };
+                yield frame(Frame::Result(EntryResult { outcome }));
+                match tail {
+                    EntryTail::Clean => {}
+                    EntryTail::ExtraTerminal => {
+                        yield frame(Frame::Result(EntryResult {
+                            outcome: Some(entry_result::Outcome::Miss(EntryMiss {})),
+                        }));
+                    }
+                    EntryTail::LostTrailers => {
+                        // Flush the hit before injecting a non-OK final status.
+                        tokio::task::yield_now().await;
+                        Err(Status::unavailable("injected loss after entry result"))?;
+                    }
                 }
-                EntryTail::LostTrailers => {
-                    // Flush the hit before injecting a non-OK final status.
-                    tokio::task::yield_now().await;
-                    Err(Status::unavailable("injected loss after entry result"))?;
-                }
-            }
-        })))
+            },
+        );
+        let mut response = Response::new(stream);
+        response.extensions_mut().insert(ScriptedStream);
+        Ok(response)
     }
 }
 
@@ -425,7 +430,7 @@ async fn scripted_response<T>(
             // from the service's gRPC response before encoding it.
             .layer(MapResponseLayer::new(
                 move |mut response: http::Response<Body>| {
-                    if response.extensions().get::<ScriptedRead>().is_some() {
+                    if response.extensions().get::<ScriptedStream>().is_some() {
                         if matches!(initial, ResponseStatus::HttpError) {
                             *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
                         }
@@ -557,6 +562,33 @@ async fn point_operations_negotiate_independently_without_fallback() {
         .await;
     }
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn entry_lookup_rejects_initial_ok_without_trailers() {
+    let (id, data) = entry_fixture().await;
+    let key = key();
+    let script = Script::Entry(EntryReply::Terminal(
+        Some(entry_result::Outcome::Data(data)),
+        EntryTail::Clean,
+    ));
+    let result = scripted_response(script, ResponseStatus::SingleOk, ResponseStatus::MissingTrailers, ResponseFraming::Original, async |client| {
+        client.get_entry(&key, &id, &id).await
+    })
+    .await;
+    assert!(matches!(result, Err(ReadError::Incomplete)));
+}
+
+#[tokio::test]
+async fn signature_verdict_rejects_initial_ok_with_failed_trailers() {
+    let id = ID::parse(FIXTURE_DB).unwrap();
+    let key = key();
+    let script = Script::Verify(verdict(false, EntryTail::LostTrailers));
+    let result = scripted_response(script, ResponseStatus::SingleOk, ResponseStatus::Original, ResponseFraming::Original, async |client| {
+        client.verify_entry_signature(&key, &id, &id).await
+    })
+    .await;
+    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
 }
 
 fn verdict(valid: bool, tail: EntryTail) -> EntryReply {
@@ -738,7 +770,7 @@ async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
         Script::LimitAfterStart,
     ] {
         let result = scripted_capture_response(
-            script,
+            script.clone(),
             key(),
             ResponseStatus::Original,
             ResponseStatus::Original,
@@ -798,7 +830,7 @@ async fn capture_rejects_status_before_messages() {
         (Script::LimitAfterStart, Details, Original),
     ] {
         let result = scripted_capture_response(
-            script,
+            script.clone(),
             key(),
             initial,
             completion,
@@ -831,7 +863,7 @@ async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
             Details,
         ] {
             let result = scripted_capture_response(
-                script,
+                script.clone(),
                 key(),
                 Original,
                 completion,
