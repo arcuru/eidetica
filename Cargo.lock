@@ -1490,6 +1490,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-inbox"
+version = "0.2.0"
+dependencies = [
+ "eidetica",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "example-mergelab"
 version = "0.2.0"
 dependencies = [

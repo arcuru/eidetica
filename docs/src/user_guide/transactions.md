@@ -531,6 +531,11 @@ A slow callback does not hold up commits or another registration on the same tre
 The callback receives a read-only Database with the registering handle's view and service acting identity; capture a keyed handle separately if you need to write.
 Errors and panics are logged. They do not acknowledge processing, retry automatically, or move your checkpoint for you.
 
+The [Live Inbox example](https://github.com/arcuru/eidetica/blob/main/examples/inbox/README.md)
+keeps the previous view and checkpoint when rendering fails. It then drops the
+registration and rebuilds from a new registration's initial Snapshot, without
+waiting for another write or replaying missed updates.
+
 Dropping the `WriteCallback` cancels local pending and in-flight work.
 `.detach()` leaves it registered until the Instance drops.
 Connected registrations each have a distinct wire ID, even for the same tree or visibility.
