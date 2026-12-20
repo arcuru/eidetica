@@ -1,4 +1,5 @@
 pub mod crypto;
+mod current_authority_commit;
 pub mod delegated_trees;
 mod entry_signatures;
 pub mod error_handling_tests;
