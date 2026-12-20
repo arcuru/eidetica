@@ -2354,9 +2354,7 @@ async fn test_structured_wrapped_type_budget_boundary_and_compatibility() {
 fn legacy_wrapped_cipher(salt: &str) -> aes_gcm::Aes256Gcm {
     use aes_gcm::{Aes256Gcm, KeyInit};
     use argon2::{Argon2, Params};
-    use eidetica::store::{
-        DEFAULT_ARGON2_M_COST, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST,
-    };
+    use eidetica::store::{DEFAULT_ARGON2_M_COST, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST};
 
     let params = Params::new(
         DEFAULT_ARGON2_M_COST,

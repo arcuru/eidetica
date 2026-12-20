@@ -94,7 +94,10 @@ pub const MAX_ARGON2_T_COST: u32 = 10;
 /// Maximum accepted Argon2 parallelism, checked before derivation.
 pub const MAX_ARGON2_P_COST: u32 = 16;
 
-/// Encryption metadata stored in _index config (plaintext)
+/// Encryption metadata stored in `_index` (plaintext).
+///
+/// Rust struct literals for legacy v0 metadata must specify `salt_encoding: None`
+/// to retain the original text-salt behavior. Persisted v0 records may omit the field.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EncryptionInfo {
     /// Encryption algorithm ("aes-256-gcm").
@@ -119,7 +122,10 @@ pub struct EncryptionInfo {
     pub argon2_p_cost: Option<u32>,
 }
 
-/// Configuration stored in _index for PasswordStore.
+/// Configuration stored in `_index` for [`PasswordStore`].
+///
+/// Rust struct literals for legacy v0 configurations must specify `wrapped_key: None`.
+/// Persisted v0 records may omit the field.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PasswordStoreConfig {
     /// Encryption parameters (stored in plaintext in _index).
@@ -703,7 +709,9 @@ impl Encryptor for PasswordEncryptor {
         let config = PasswordStoreConfig::try_from(outer_config).map_err(|_| unavailable())?;
         // A rewrap changes the KDF but not the data key. Authenticate historical
         // metadata with that key; never run a derivation chosen by an old Entry.
-        let plaintext = config.wrapped_config.decrypt(self.key.as_bytes(), &self.subtree_name)
+        let plaintext = config
+            .wrapped_config
+            .decrypt(self.key.as_bytes(), &self.subtree_name)
             .map_err(|_| unavailable())?;
         let info: WrappedStoreInfo =
             serde_json::from_slice(plaintext.as_bytes()).map_err(|_| unavailable())?;
@@ -1203,20 +1211,23 @@ impl<S: Store> PasswordStore<S> {
     /// Open (unlock) the encrypted store with a password
     ///
     /// This derives from the stored KDF parameters, unlocks the data key and
-    /// authenticates the wrapped Store configuration. It never changes the
-    /// envelope; use `needs_rehash()` and explicitly call `upgrade_kdf()`.
+    /// authenticates the wrapped Store configuration. Legacy v0 envelopes retain
+    /// their original text-salt derivation, subject to the same work ceilings as v1.
+    /// Opening never changes the envelope; use `needs_rehash()` and explicitly
+    /// call `upgrade_kdf()`.
     /// The password is retained only for an explicit KDF upgrade.
     ///
     /// # Arguments
     /// * `password` - Password to decrypt the store
     ///
     /// # Returns
-    /// Ok(()) if password is correct, Err otherwise
+    /// `Ok(())` if the envelope is valid and authenticates with the password.
     ///
     /// # Errors
     /// - Returns error if store is Uninitialized (use `initialize()` first)
     /// - Returns error if store is already Unlocked
     /// - Returns error if password is incorrect
+    /// - Returns error if the envelope is invalid or exceeds the KDF work ceilings
     ///
     /// # Security
     /// The password is cached in memory (with zeroization on drop) for
@@ -1312,7 +1323,11 @@ impl<S: Store> PasswordStore<S> {
         let plaintext =
             wrapped_info::<T>(&wrapped_config).map_err(|_| invalid("invalid wrapped config"))?;
         let config = PasswordStoreConfig {
-            wrapped_config: EncryptedFragment::encrypt(key.as_bytes(), plaintext.as_bytes(), &self.name)?,
+            wrapped_config: EncryptedFragment::encrypt(
+                key.as_bytes(),
+                plaintext.as_bytes(),
+                &self.name,
+            )?,
             ..config.clone()
         };
         drop(plaintext);
@@ -1383,8 +1398,14 @@ impl<S: Store> PasswordStore<S> {
     /// fresh handle and call `open()` before retrying. This does not coordinate
     /// with other transactions or other operations that modify the registry.
     ///
-    /// The transaction must be committed to persist it. The data key, encrypted
-    /// history and cached rows are unchanged; only its password wrapping changes.
+    /// Await staging before starting the commit, including on transaction clones.
+    /// Argon2 runs synchronously while this async method is being polled; plan
+    /// caller scheduling and bound concurrency across Stores and transactions.
+    /// KDF work ceilings apply per derivation, not across concurrent calls.
+    ///
+    /// Commit the transaction to persist the upgrade. The data key, encrypted
+    /// history, and existing cache bytes are unchanged, but a read at new tips may
+    /// rebuild derived state rather than reuse a warm cache generation.
     /// This is not password rotation: old history retains old KDF metadata.
     pub async fn upgrade_kdf(&mut self) -> Result<bool> {
         let needs_rehash = self.needs_rehash()?;

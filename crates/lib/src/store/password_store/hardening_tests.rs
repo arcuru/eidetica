@@ -320,15 +320,20 @@ async fn database_on(backend: Box<dyn BackendImpl>) -> (Instance, crate::Databas
 }
 
 async fn write_config(db: &crate::Database, config: Doc) {
+    write_config_with_type(
+        db,
+        <PasswordStore<DocStore> as Registered>::type_id(),
+        config,
+    )
+    .await;
+}
+
+async fn write_config_with_type(db: &crate::Database, type_id: &str, config: Doc) {
     let tx = db.new_transaction().await.unwrap();
     tx.get_index()
         .await
         .unwrap()
-        .set_entry(
-            "secrets",
-            <PasswordStore<DocStore> as Registered>::type_id(),
-            config,
-        )
+        .set_entry("secrets", type_id, config)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -1049,9 +1054,9 @@ async fn existing_initialized_config_fixture_still_opens() {
             salt: String::from_utf8(hex::decode(CONFIG_FIXTURE_SALT_HEX).unwrap()).unwrap(),
             version: "v0".to_string(),
             salt_encoding: None,
-            argon2_m_cost: Some(DEFAULT_ARGON2_M_COST),
-            argon2_t_cost: Some(DEFAULT_ARGON2_T_COST),
-            argon2_p_cost: Some(DEFAULT_ARGON2_P_COST),
+            argon2_m_cost: Some(19456),
+            argon2_t_cost: Some(2),
+            argon2_p_cost: Some(1),
         },
         wrapped_config: EncryptedFragment {
             ciphertext: hex::decode(
@@ -1064,7 +1069,7 @@ async fn existing_initialized_config_fixture_still_opens() {
     }
     .into();
     let (_instance, db) = database().await;
-    write_config(&db, config).await;
+    write_config_with_type(&db, "encrypted:password:v0", config).await;
     let tx = db.new_transaction().await.unwrap();
     let mut store = tx
         .get_store::<PasswordStore<DocStore>>("secrets")

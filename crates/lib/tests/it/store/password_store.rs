@@ -1316,6 +1316,43 @@ async fn test_password_store_new_envelope_uses_raw_salt() {
     use argon2::{Algorithm, Argon2, Params, Version, password_hash::SaltString};
     use eidetica::store::PasswordStoreConfig;
 
+    // Independent of the Store's derivation and unwrap code, so a matching
+    // writer and reader bug cannot make this test pass.
+    fn unwrap_data_key(config: &PasswordStoreConfig, raw_salt: &[u8]) -> Vec<u8> {
+        let e = &config.encryption;
+        assert_eq!(e.version, "v1");
+        assert_eq!(e.salt_encoding.as_deref(), Some("raw"));
+        assert_eq!(raw_salt.len(), 16);
+        let mut wrapping_key = [0; 32];
+        Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(
+                e.argon2_m_cost.unwrap(),
+                e.argon2_t_cost.unwrap(),
+                e.argon2_p_cost.unwrap(),
+                Some(32),
+            )
+            .unwrap(),
+        )
+        .hash_password_into(b"password", raw_salt, &mut wrapping_key)
+        .unwrap();
+        let wrapped_key = config.wrapped_key.as_ref().unwrap();
+        let data_key = Aes256Gcm::new_from_slice(&wrapping_key)
+            .unwrap()
+            .decrypt(
+                Nonce::from_slice(&wrapped_key.nonce),
+                wrapped_key.ciphertext.as_slice(),
+            )
+            .unwrap();
+        assert_eq!(data_key.len(), 32);
+        assert!(
+            data_key != wrapping_key,
+            "data key must differ from wrapping key"
+        );
+        data_key
+    }
+
     let (_instance, database) = setup_tree().await;
     let tx = database.new_transaction().await.unwrap();
     let mut store = tx
@@ -1326,39 +1363,11 @@ async fn test_password_store_new_envelope_uses_raw_salt() {
     assert!(!store.needs_rehash().unwrap());
     assert!(!store.upgrade_kdf().await.unwrap());
     let config: PasswordStoreConfig = store.get_config().await.unwrap().try_into().unwrap();
-    assert_eq!(config.encryption.version, "v1");
-    assert_eq!(config.encryption.salt_encoding.as_deref(), Some("raw"));
-    // Independent derivation/unwrap detects a writer+reader both accidentally
-    // keeping the old text-salt behavior, unlike a self round-trip alone.
-    let e = &config.encryption;
-    let salt = SaltString::from_b64(&e.salt).unwrap();
+    let salt = SaltString::from_b64(&config.encryption.salt).unwrap();
     let mut buffer = [0; 64];
     let salt = salt.decode_b64(&mut buffer).unwrap();
-    assert_eq!(salt.len(), 16);
-    let mut wrapping_key = [0; 32];
-    Argon2::new(
-        Algorithm::Argon2id,
-        Version::V0x13,
-        Params::new(
-            e.argon2_m_cost.unwrap(),
-            e.argon2_t_cost.unwrap(),
-            e.argon2_p_cost.unwrap(),
-            Some(32),
-        )
-        .unwrap(),
-    )
-    .hash_password_into(b"password", salt, &mut wrapping_key)
-    .unwrap();
+    let data_key = unwrap_data_key(&config, salt);
     let wrapped_key = config.wrapped_key.as_ref().unwrap();
-    let data_key = Aes256Gcm::new_from_slice(&wrapping_key)
-        .unwrap()
-        .decrypt(
-            Nonce::from_slice(&wrapped_key.nonce),
-            wrapped_key.ciphertext.as_slice(),
-        )
-        .unwrap();
-    assert_eq!(data_key.len(), 32);
-    assert_ne!(data_key, wrapping_key);
     let metadata = Aes256Gcm::new_from_slice(&data_key)
         .unwrap()
         .decrypt(
@@ -1405,6 +1414,15 @@ async fn test_password_store_new_envelope_uses_raw_salt() {
         .unwrap();
     store.open("password").unwrap();
     assert!(!store.needs_rehash().unwrap());
+    let upgraded: PasswordStoreConfig = store.get_config().await.unwrap().try_into().unwrap();
+    let upgraded_salt = SaltString::from_b64(&upgraded.encryption.salt).unwrap();
+    let mut upgraded_buffer = [0; 64];
+    let upgraded_salt = upgraded_salt.decode_b64(&mut upgraded_buffer).unwrap();
+    assert!(upgraded_salt != salt, "upgrade must use a fresh salt");
+    assert!(
+        unwrap_data_key(&upgraded, upgraded_salt) == data_key,
+        "upgrade must preserve the data key"
+    );
 }
 
 #[tokio::test]
@@ -1459,6 +1477,8 @@ async fn test_password_table_kdf_upgrade_keeps_cached_rows() {
         .await
         .unwrap();
     assert_eq!(before.records.len(), 1);
+    // The old view stays readable and unchanged; a read at the upgraded tips
+    // may resolve a different generation. This is not a warm-hit test.
     assert!(store.upgrade_kdf().await.unwrap());
     assert_eq!(table.get("row").await.unwrap().value, 1);
     tx.commit().await.unwrap();

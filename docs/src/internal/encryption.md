@@ -52,9 +52,10 @@ Argon2id version 0x13 produces a 32-byte key using the stored costs:
 | parallelism   | 1                 | 16                   |
 | output length | 32 bytes          | 32 bytes             |
 
-Legacy v0 configurations without explicit costs always mean 19456/2/1, independently of future
-initialization defaults. v1 requires explicit costs. Costs must satisfy Argon2's minimums and the
-fixed decrypt-side maxima before any derivation or Argon2 workspace allocation. Above-limit
+Legacy v0 configurations remain readable within the work ceilings. Omitted v0 costs mean
+19456/2/1, independently of future initialization defaults. v1 requires explicit costs. Costs
+must satisfy Argon2's minimums and the fixed decrypt-side maxima before any derivation or Argon2
+workspace allocation. Above-limit
 configurations are refused even with the correct password. These are per-derivation limits, not a
 limit on concurrent opens or an application-wide resource budget.
 
@@ -75,18 +76,28 @@ transactions or other registry writes.
 `upgrade_kdf().await` explicitly stages a v1 envelope with a fresh raw salt, costs at least as high
 as both the old values and current defaults, and the **same data key** wrapped under the new
 derived key. The wrapped metadata ciphertext, Entry history, row-key mapping, and existing cache
-envelopes do not change. The atomic configuration update and registry type change persist only
-when the caller commits the transaction. An already-current Store is a no-op; a locked or
-uninitialized Store cannot report an authenticated upgrade or perform one.
+bytes do not change, but reads at the new tips may build a different derived generation rather
+than reuse a warm one. Finish staging before starting `commit()`, including on transaction clones.
+The configuration update and registry type change persist only on commit. An already-current
+Store is a no-op; a locked or uninitialized Store cannot report an authenticated upgrade or perform
+one. Argon2 runs synchronously when the async upgrade is polled. Plan where that work runs and
+bound caller concurrency across Stores and transactions; the work ceilings are per derivation.
+
+When committed sibling upgrades of a structured Store start from the same authenticated origin
+and use the same defaults, they choose the same costs but generate independent salts and wraps.
+The join deterministically selects one complete envelope. It does not compute a componentwise
+maximum across different KDF policies.
 
 KDF upgrades do not rotate passwords or retroactively strengthen history. Old immutable
 `_index` Entries and backups still expose the old password wrapping or v0 derivation
 for the same data key. Upgrading does not revoke those copies, erase old metadata, or prevent an
 offline attack using their old KDF costs.
 
-Derivation happens once during initialization/open; data operations do not re-derive the key.
-Errors about malformed decrypted metadata use fixed text without a parser error; a wrapped
-`TypeMismatch` does not echo the decrypted wrapped type. Cleanup ownership is described below.
+Derivation happens during initialization, open, and explicit upgrade; data operations do not
+re-derive the key. The wrapper's decrypted metadata and row-envelope decoders use fixed errors
+for malformed plaintext rather than forwarding parser errors; the wrapper's `TypeMismatch` does
+not echo the decrypted wrapped type. This does not cover errors from the inner Store or
+application. Cleanup ownership is described below.
 
 ## Memory ownership
 
@@ -132,9 +143,12 @@ Entries, opaque cached state, and projected row caches.
 
 ### `_index` configuration
 
-New `_index` registry entries have type `encrypted:password:v1`; loading also accepts
-`encrypted:password:v0`. Structured Store upgrades declare the new outer Type and patch only
-`encryption` and `wrapped_key`, so the original inner Type declaration remains attributable.
+New or upgraded `_index` registrations pair `encrypted:password:v1` with a v1 envelope;
+historical registrations paired `encrypted:password:v0` with v0. Loading accepts either registry
+type and dispatches KDF decoding on the stored `encryption.version` and `salt_encoding`, without
+requiring the type suffix to match the envelope version. Structured Store upgrades declare the new
+outer Type and patch only `encryption` and `wrapped_key`, so the original inner Type declaration
+remains attributable.
 Historical lookup authenticates `wrapped_config` with the unlocked data key, without deriving
 keys from historical KDF parameters. The complete configuration is an atomic `Doc`
 with this logical shape:
@@ -169,6 +183,11 @@ another random nonce. Both use AES-256-GCM. The nonce and ciphertext are separat
 base64-encoded only because they live inside a `Doc`. These calls supply no additional
 authenticated data. v0 has no `wrapped_key` and normally no `salt_encoding`; its cost fields may
 also be absent. Readers that only support v0 reject the new registry type.
+
+Rust callers constructing `EncryptionInfo` or `PasswordStoreConfig` with struct literals must
+supply the new `salt_encoding` and `wrapped_key` fields, respectively. Use `None` for both when
+building an original text-salt v0 fixture; persisted v0 records can still omit them. For new
+Stores, use `PasswordStore::initialize` to generate the v1 fields.
 
 ### Entry payloads
 
