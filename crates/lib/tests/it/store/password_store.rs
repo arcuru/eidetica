@@ -1155,7 +1155,8 @@ async fn install_legacy_password_config(database: &eidetica::Database, name: &st
 
 #[tokio::test]
 async fn test_password_store_kdf_upgrade_preserves_history() {
-    let (_instance, database) = setup_tree().await;
+    // Use the system clock on every backend and own the service-side cache.
+    let (fixture, database) = super::structured::setup_tree().await;
     let legacy = legacy_password_config::<DocStore>(None, None, None);
     install_legacy_password_config(&database, "upgrade", legacy.clone()).await;
     let tx = database.new_transaction().await.unwrap();
@@ -1252,9 +1253,9 @@ async fn test_password_store_kdf_upgrade_preserves_history() {
         old_entry
     );
 
-    database
+    fixture
+        .source
         .backend()
-        .unwrap()
         .clear_derived_store_state()
         .await
         .unwrap();
