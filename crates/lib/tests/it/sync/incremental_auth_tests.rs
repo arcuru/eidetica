@@ -1311,3 +1311,279 @@ async fn protected_reverse_sync_requires_recipient_read() -> eidetica::Result<()
     assert!(!second.has_entry(&after[0]).await);
     Ok(())
 }
+
+#[tokio::test]
+async fn protected_sends_distinguish_suppression_from_proof_failure() -> eidetica::Result<()> {
+    use std::{
+        net::Ipv4Addr,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
+
+    use super::delegated_dependencies_tests::{delegate, delegated_write};
+    use eidetica::{
+        Database, Error,
+        backend::VerificationStatus,
+        crdt::Doc,
+        sync::{
+            Address, PeerId, SyncError,
+            handler::SyncHandlerImpl,
+            transports::{
+                SyncTransport, http::HttpTransport, iroh::IrohTransport, shared::JsonHandler,
+            },
+        },
+        testing::set_global_auth_key,
+    };
+    use iroh::{
+        Endpoint, EndpointAddr, NetReportConfig,
+        endpoint::{BindOpts, PortmapperConfig, presets},
+    };
+    use iroh_tickets::{Ticket, endpoint::EndpointTicket};
+    use tokio::task::JoinSet;
+
+    struct Recorder {
+        handler: SyncHandlerImpl,
+        submitted: Mutex<Vec<ID>>,
+        probes: AtomicUsize,
+        reset_proof: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl SyncHandler for Recorder {
+        async fn handle_request(
+            &self,
+            request: &SyncRequest,
+            context: &RequestContext,
+        ) -> SyncResponse {
+            if let SyncRequest::SendEntries(entries) = request {
+                // Observe submission before any ingest or authorization could reject it.
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .extend(entries.iter().map(Entry::id));
+                return if entries.len() <= 1 {
+                    SyncResponse::Ack
+                } else {
+                    SyncResponse::Count(entries.len())
+                };
+            }
+            self.handler.handle_request(request, context).await
+        }
+    }
+
+    let (origin, sender) = helpers::setup().await;
+    let (replica, receiver) = helpers::setup().await;
+    for sync in [&sender, &receiver] {
+        sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+            .await?;
+    }
+    sender.accept_connections().await?;
+    let origin_address = Address::http(sender.get_server_address_for("http").await?);
+    let http = HttpTransport::builder().bind("127.0.0.1:0").build_sync()?;
+    let recorder = Arc::new(Recorder {
+        handler: helpers::create_test_sync_handler(&receiver),
+        submitted: Mutex::default(),
+        probes: AtomicUsize::new(0),
+        reset_proof: AtomicBool::new(false),
+    });
+    http.start_server(recorder.clone()).await?;
+    let http_address = Address::http(http.get_server_address()?);
+    let device = replica.id();
+    assert_eq!(sender.connect_to_peer(&http_address).await?, device);
+    sender
+        .add_peer_address(&device, http_address.clone())
+        .await?;
+    receiver.register_peer(&origin.id(), None).await?;
+    receiver
+        .add_peer_address(&origin.id(), origin_address)
+        .await?;
+
+    let private = Database::create(&origin, origin.signing_key()?.clone(), Doc::new()).await?;
+    let tree = private.root_id();
+    grant_read(&private, &device).await;
+    helpers::enable_sync_for_instance_database(&sender, tree).await?;
+    receiver.sync_tree_with_peer(&origin.id(), tree).await?;
+    helpers::enable_sync_for_instance_database(&receiver, tree).await?;
+    write_secret(&private).await;
+    let private_tip = private.snapshot().await?.tips()[0].clone();
+    assert!(!replica.has_entry(&private_tip).await);
+
+    // A successful ordinary handshake is not proof on the send channel.
+    sender.sync_tree_with_peer(&device, tree).await?;
+    assert!(recorder.submitted.lock().unwrap().is_empty());
+
+    let public = Database::create(&origin, origin.signing_key()?.clone(), Doc::new()).await?;
+    set_global_auth_key(&public, AuthKey::active(None, Permission::Read)).await?;
+    let public_tip = public.snapshot().await?.tips()[0].clone();
+    let batch = vec![
+        public.get_entry(&public_tip).await?,
+        private.get_entry(&private_tip).await?,
+    ];
+    let error = sender
+        .send_entries(&batch, &http_address)
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, Error::Sync(e) if matches!(**e, SyncError::PermissionDenied(_))));
+    assert!(
+        recorder.submitted.lock().unwrap().is_empty(),
+        "a direct mixed batch is refused as a whole"
+    );
+
+    // Queue admission instead separates work by database. Only the protected
+    // entry is discarded, and lack of proof support is not a transient retry.
+    sender.flush().await?;
+    sender
+        .send_entries_to_peer(&PeerId::from(&device), batch)
+        .await?;
+    let error = sender.flush().await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(message)
+            if message == "Flush incomplete: 1 discarded entries, 0 entries scheduled for retry")),
+        "unexpected queue accounting: {error}"
+    );
+    assert_eq!(
+        std::mem::take(&mut *recorder.submitted.lock().unwrap()).as_slice(),
+        std::slice::from_ref(&public_tip)
+    );
+    sender.flush().await?;
+
+    // The real QUIC stream can finish empty or reset. Keep ordinary requests
+    // on the same endpoint and delegate them to the regular sync handler.
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .portmapper_config(PortmapperConfig::Disabled)
+        .net_report_config(NetReportConfig::minimal())
+        .bind_addr_with_opts(
+            (Ipv4Addr::LOCALHOST, 0),
+            BindOpts::default().set_prefix_len(8),
+        )
+        .unwrap()
+        .alpns(vec![b"eidetica/v0".to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let socket = endpoint.bound_sockets()[0];
+    let ticket = EndpointTicket::new(EndpointAddr::new(endpoint.id()).with_ip_addr(socket));
+    let iroh_address = Address::iroh(ticket.encode_string());
+    let server = tokio::spawn({
+        let endpoint = endpoint.clone();
+        let recorder = recorder.clone();
+        async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    incoming = endpoint.accept() => {
+                        let Some(incoming) = incoming else { break };
+                        let recorder = recorder.clone();
+                        connections.spawn(async move {
+                            let conn = incoming.await.unwrap();
+                            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                                let bytes = recv.read_to_end(1024 * 1024).await.unwrap();
+                                if bytes == b"eidetica:push-recipient:v1" {
+                                    recorder.probes.fetch_add(1, Ordering::Relaxed);
+                                    if recorder.reset_proof.load(Ordering::Relaxed) {
+                                        send.reset(1u32.into()).unwrap();
+                                    } else {
+                                        send.finish().unwrap();
+                                    }
+                                    continue;
+                                }
+                                let request = JsonHandler::deserialize_request(&bytes).unwrap();
+                                let peer_pubkey = match &request {
+                                    SyncRequest::SyncTree(request) => request.peer_pubkey.clone(),
+                                    _ => None,
+                                };
+                                let context = RequestContext { remote_address: None, peer_pubkey };
+                                let response = recorder.handle_request(&request, &context).await;
+                                send.write_all(&JsonHandler::serialize_response(&response).unwrap()).await.unwrap();
+                                send.finish().unwrap();
+                            }
+                        });
+                    }
+                    Some(result) = connections.join_next() => result.unwrap(),
+                }
+            }
+        }
+    });
+    sender
+        .register_transport("iroh", IrohTransport::builder().loopback_for_tests(0))
+        .await?;
+    sender.add_peer_address(&device, iroh_address).await?;
+    assert!(sender.remove_peer_address(&device, &http_address).await?);
+
+    sender.sync_tree_with_peer(&device, tree).await?;
+    assert_eq!(
+        recorder.probes.load(Ordering::Relaxed),
+        1,
+        "granted device reached proof exchange"
+    );
+    assert!(recorder.submitted.lock().unwrap().is_empty());
+
+    // Remove only the grant. The stale remote cut still serves the pull,
+    // but the current local cut denies the push before attempting the proof.
+    let tx = private.new_transaction().await?;
+    tx.get_settings()?.revoke_auth_key(&device).await?;
+    tx.commit().await?;
+    sender.sync_tree_with_peer(&device, tree).await?;
+    assert_eq!(
+        recorder.probes.load(Ordering::Relaxed),
+        1,
+        "denied device must not reach proof exchange"
+    );
+    assert!(recorder.submitted.lock().unwrap().is_empty());
+    grant_read(&private, &device).await;
+
+    // Each pull has a new delegated entry whose proof must be acquired from
+    // the peer. Only the subsequent reverse proof stream is reset.
+    recorder.reset_proof.store(true, Ordering::Relaxed);
+    let incoming = Database::open(&replica, tree)
+        .await?
+        .with_key(origin.signing_key()?.clone());
+    for authenticated in [false, true] {
+        let key = PrivateKey::generate();
+        let dependency = Database::create(&replica, key.clone(), Doc::new()).await?;
+        let step = delegate(&incoming, &dependency).await;
+        let tip = delegated_write(&incoming, &key, vec![step], "remote").await;
+        assert!(!origin.has_entry(&tip).await);
+        assert!(!origin.has_database(dependency.root_id()).await);
+        sender.remove_tree_sync(&device, tree).await?;
+        assert!(!sender.get_peer_trees(&device).await?.contains(tree));
+
+        let result = if authenticated {
+            sender
+                .sync_tree_with_peer_auth(&device, tree, None, None, None, None)
+                .await
+        } else {
+            sender.sync_tree_with_peer(&device, tree).await
+        };
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(message)
+                if message.starts_with("Failed to read recipient channel proof:"))),
+            "expected a reverse proof stream error, got {error}"
+        );
+        assert!(
+            origin.has_database(dependency.root_id()).await,
+            "pull must acquire the missing dependency before reporting the reverse failure"
+        );
+        assert_eq!(
+            origin.backend().get_verification_status(&tip).await?,
+            VerificationStatus::Verified
+        );
+        let trees = sender.get_peer_trees(&device).await?;
+        assert!(
+            trees.contains(tree) && trees.contains(dependency.root_id()),
+            "the verified pull must publish its relationship despite reverse failure (authenticated={authenticated})"
+        );
+        assert!(recorder.submitted.lock().unwrap().is_empty());
+    }
+    assert_eq!(recorder.probes.load(Ordering::Relaxed), 3);
+
+    endpoint.close().await;
+    server.await.unwrap();
+    http.stop_server().await?;
+    sender.stop_server().await?;
+    Ok(())
+}
