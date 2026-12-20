@@ -75,12 +75,14 @@ enum Script {
     LostTrailers,
     EntryDisabled(Arc<AtomicUsize>),
     Entry(EntryReply),
+    Verify(EntryReply),
 }
 
 #[derive(Clone, Debug)]
 enum EntryReply {
     MissingTerminal,
-    Data(Vec<u8>, EntryTail),
+    EarlyVerdict,
+    Terminal(Option<entry_result::Outcome>, EntryTail),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,6 +200,7 @@ impl HttpBody for FramedBody {
 impl reads_server::Reads for Script {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
     type GetEntryStream = Pin<Box<dyn Stream<Item = Result<EntryFrame, Status>> + Send>>;
+    type VerifyEntrySignatureStream = Self::GetEntryStream;
 
     async fn get_capabilities(
         &self,
@@ -207,6 +210,7 @@ impl reads_server::Reads for Script {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
             get_entry: matches!(self, Self::Entry(_)),
+            verify_entry_signature: matches!(self, Self::Verify(_)),
         }))
     }
 
@@ -286,39 +290,64 @@ impl reads_server::Reads for Script {
         &self,
         request: Request<Streaming<EntryInput>>,
     ) -> Result<Response<Self::GetEntryStream>, Status> {
+        self.point(EntryOp::GetEntry, request.into_inner())
+    }
+
+    async fn verify_entry_signature(
+        &self,
+        request: Request<Streaming<EntryInput>>,
+    ) -> Result<Response<Self::VerifyEntrySignatureStream>, Status> {
+        self.point(EntryOp::VerifyEntrySignature, request.into_inner())
+    }
+}
+
+impl Script {
+    fn point(
+        &self,
+        op: EntryOp,
+        mut input: Streaming<EntryInput>,
+    ) -> Result<Response<<Self as reads_server::Reads>::GetEntryStream>, Status> {
         use entry_frame::Frame;
-        let reply = match self {
-            Self::Entry(reply) => reply.clone(),
-            Self::EntryDisabled(calls) => {
+        let reply = match (op, self) {
+            (EntryOp::GetEntry, Self::Entry(reply))
+            | (EntryOp::VerifyEntrySignature, Self::Verify(reply)) => reply.clone(),
+            (_, Self::EntryDisabled(calls)) => {
                 calls.fetch_add(1, Ordering::Relaxed);
-                return Err(Status::unimplemented("unexpected GetEntry call"));
+                return Err(Status::unimplemented("unexpected point read"));
             }
-            _ => return Err(Status::unimplemented("expected Capture")),
+            _ => return Err(Status::unimplemented("point operation disabled")),
         };
-        let mut input = request.into_inner();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
             let frame = |frame| EntryFrame { frame: Some(frame) };
-            let Some(entry_input::Frame::Query(_)) = input.message().await?.and_then(|m| m.frame) else {
+            let Some(entry_input::Frame::Query(query)) = input.message().await?.and_then(|m| m.frame) else {
                 Err(Status::invalid_argument("expected entry query"))?;
                 return;
             };
-            yield frame(Frame::Challenge(Challenge {
+            if matches!(reply, EntryReply::EarlyVerdict) {
+                yield frame(Frame::Result(EntryResult {
+                    outcome: Some(entry_result::Outcome::SignatureValid(false)),
+                }));
+                let tail = input.message().await?;
+                assert!(tail.is_none());
+                return;
+            }
+            let (plan, id) = Plan::entry(query).unwrap();
+            let challenge = Challenge {
                 producer: PRODUCER.to_vec(),
                 nonce: (16..48).collect(),
-            }));
+            };
+            yield frame(Frame::Challenge(challenge.clone()));
             let Some(entry_input::Frame::Signature(proof)) = input.message().await?.and_then(|m| m.frame) else {
                 Err(Status::invalid_argument("expected entry proof"))?;
                 return;
             };
-            assert!(!proof.is_empty());
+            plan.key.verify(&plan.entry_transcript(&challenge, op, &id), &proof).unwrap();
             let tail = input.message().await?;
             assert!(tail.is_none());
-            let EntryReply::Data(bytes, tail) = reply else {
+            let EntryReply::Terminal(outcome, tail) = reply else {
                 return;
             };
-            yield frame(Frame::Result(EntryResult {
-                outcome: Some(entry_result::Outcome::Data(bytes)),
-            }));
+            yield frame(Frame::Result(EntryResult { outcome }));
             match tail {
                 EntryTail::Clean => {}
                 EntryTail::ExtraTerminal => {
@@ -464,6 +493,7 @@ async fn entry_fixture() -> (ID, Vec<u8>) {
 
 #[test]
 fn entry_proof_is_specific_to_operation_target_and_challenge() {
+    use EntryOp::*;
     let key = key();
     let root = ID::parse(FIXTURE_DB).unwrap();
     let id = ID::from_dagcbor_bytes(b"entry");
@@ -472,26 +502,103 @@ fn entry_proof_is_specific_to_operation_target_and_challenge() {
         producer: PRODUCER.to_vec(),
         nonce: (16..48).collect(),
     };
-    let transcript = plan.entry_transcript(&challenge, &id);
+    let transcript = plan.entry_transcript(&challenge, GetEntry, &id);
     assert_ne!(transcript, plan.transcript(&challenge));
-    assert_ne!(transcript, plan.entry_transcript(&challenge, &root));
+    assert_ne!(
+        transcript,
+        plan.entry_transcript(&challenge, VerifyEntrySignature, &id)
+    );
+    assert_ne!(
+        transcript,
+        plan.entry_transcript(&challenge, GetEntry, &root)
+    );
     let other = Plan::parse(query(&key, &id)).unwrap();
-    assert_ne!(transcript, other.entry_transcript(&challenge, &id));
+    assert_ne!(
+        transcript,
+        other.entry_transcript(&challenge, GetEntry, &id)
+    );
     let mut changed = challenge.clone();
     changed.producer[0] ^= 1;
-    assert_ne!(transcript, plan.entry_transcript(&changed, &id));
+    assert_ne!(transcript, plan.entry_transcript(&changed, GetEntry, &id));
     let mut changed = challenge;
     changed.nonce[0] ^= 1;
-    assert_ne!(transcript, plan.entry_transcript(&changed, &id));
+    assert_ne!(transcript, plan.entry_transcript(&changed, GetEntry, &id));
 }
 
 #[tokio::test]
-async fn get_entry_disabled_does_not_call_read_rpcs() {
+async fn point_operations_negotiate_independently_without_fallback() {
     let calls = Arc::new(AtomicUsize::new(0));
     let id = ID::parse(FIXTURE_DB).unwrap();
-    let result = scripted_entry(Script::EntryDisabled(calls.clone()), &id, &id).await;
-    assert!(matches!(result, Err(ReadError::Unsupported)), "{result:?}");
+    let key = key();
+    for script in [
+        Script::EntryDisabled(calls.clone()),
+        Script::Entry(EntryReply::Terminal(
+            Some(entry_result::Outcome::Miss(EntryMiss {})),
+            EntryTail::Clean,
+        )),
+        Script::Verify(verdict(false, EntryTail::Clean)),
+    ] {
+        let lookup = matches!(script, Script::Entry(_));
+        let verify = matches!(script, Script::Verify(_));
+        scripted(script, async |client| {
+            let result = client.get_entry(&key, &id, &id).await;
+            if lookup {
+                assert!(matches!(result, Ok(None)), "{result:?}");
+            } else {
+                assert!(matches!(result, Err(ReadError::Unsupported)), "{result:?}");
+            }
+            let result = client.verify_entry_signature(&key, &id, &id).await;
+            if verify {
+                assert!(matches!(result, Ok(false)), "{result:?}");
+            } else {
+                assert!(matches!(result, Err(ReadError::Unsupported)), "{result:?}");
+            }
+        })
+        .await;
+    }
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+fn verdict(valid: bool, tail: EntryTail) -> EntryReply {
+    EntryReply::Terminal(Some(entry_result::Outcome::SignatureValid(valid)), tail)
+}
+
+#[tokio::test]
+async fn signature_verdict_requires_proof_one_explicit_outcome_and_clean_trailers() {
+    let id = ID::parse(FIXTURE_DB).unwrap();
+    let key = key();
+    let call = async |reply| {
+        scripted(Script::Verify(reply), async |client| {
+            client.verify_entry_signature(&key, &id, &id).await
+        })
+        .await
+    };
+    for valid in [false, true] {
+        assert_eq!(call(verdict(valid, EntryTail::Clean)).await.unwrap(), valid);
+        assert!(matches!(
+            call(verdict(valid, EntryTail::ExtraTerminal)).await,
+            Err(ReadError::InvalidData(_))
+        ));
+        assert!(matches!(
+            call(verdict(valid, EntryTail::LostTrailers)).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+    assert!(matches!(
+        call(EntryReply::MissingTerminal).await,
+        Err(ReadError::Incomplete)
+    ));
+    for reply in [
+        EntryReply::EarlyVerdict,
+        EntryReply::Terminal(None, EntryTail::Clean),
+        EntryReply::Terminal(Some(entry_result::Outcome::Data(vec![1])), EntryTail::Clean),
+    ] {
+        let result = call(reply).await;
+        assert!(
+            matches!(result, Err(ReadError::InvalidData(_))),
+            "{result:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -499,7 +606,10 @@ async fn get_entry_requires_one_terminal_and_clean_trailers() {
     let (root, bytes) = entry_fixture().await;
     let hit = async |tail| {
         scripted_entry(
-            Script::Entry(EntryReply::Data(bytes.clone(), tail)),
+            Script::Entry(EntryReply::Terminal(
+                Some(entry_result::Outcome::Data(bytes.clone())),
+                tail,
+            )),
             &root,
             &root,
         )
@@ -532,7 +642,10 @@ async fn get_entry_rejects_invalid_payloads() {
         ("wrong owner", &other, &root, bytes),
     ] {
         let result = scripted_entry(
-            Script::Entry(EntryReply::Data(bytes, EntryTail::Clean)),
+            Script::Entry(EntryReply::Terminal(
+                Some(entry_result::Outcome::Data(bytes)),
+                EntryTail::Clean,
+            )),
             database,
             id,
         )
@@ -734,7 +847,7 @@ async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
 }
 
 #[tokio::test]
-async fn capture_denies_replayed_proof_before_admission() {
+async fn replay_and_cross_operation_proofs_are_denied_before_admission() {
     let (instance, _) = Instance::create_backend(
         Box::new(InMemory::new()),
         NewAccount::passwordless("v1-admin"),
@@ -844,6 +957,55 @@ async fn capture_denies_replayed_proof_before_admission() {
         assert!(response.message().await.unwrap().is_none());
     }
     assert_eq!(admitted.load(Ordering::Relaxed), 1);
+
+    let entry = EntryQuery {
+        revision: query.revision,
+        database: query.database.clone(),
+        public_key: query.public_key,
+        identity: query.identity,
+        id: query.database,
+    };
+    let (plan, id) = Plan::entry(entry.clone()).unwrap();
+    for op in [EntryOp::GetEntry, EntryOp::VerifyEntrySignature] {
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(EntryInput {
+            frame: Some(entry_input::Frame::Query(entry.clone())),
+        })
+        .unwrap();
+        let mut request = Request::new(ReceiverStream::new(recv));
+        request.set_timeout(Duration::from_secs(5));
+        let mut response = client
+            .verify_entry_signature(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(entry_frame::Frame::Challenge(challenge)) =
+            response.message().await.unwrap().unwrap().frame
+        else {
+            panic!("expected signature verdict challenge");
+        };
+        let signature = key
+            .signing_key()
+            .sign(&plan.entry_transcript(&challenge, op, &id));
+        send.send(EntryInput {
+            frame: Some(entry_input::Frame::Signature(signature)),
+        })
+        .await
+        .unwrap();
+        drop(send);
+        let Some(entry_frame::Frame::Result(result)) =
+            response.message().await.unwrap().unwrap().frame
+        else {
+            panic!("expected signature verdict terminal");
+        };
+        let expected = match op {
+            EntryOp::GetEntry => entry_result::Outcome::Failure(Outcome::Denied.into()),
+            EntryOp::VerifyEntrySignature => entry_result::Outcome::SignatureValid(true),
+        };
+        assert_eq!(result.outcome, Some(expected));
+        assert!(response.message().await.unwrap().is_none());
+    }
+    assert_eq!(admitted.load(Ordering::Relaxed), 2);
     drop((client, stop));
     timeout(Duration::from_secs(5), task)
         .await

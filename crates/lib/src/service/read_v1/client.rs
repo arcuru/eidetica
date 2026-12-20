@@ -18,7 +18,7 @@ use crate::{
 use super::{
     ReadError, Source,
     wire::{
-        self, Challenge, End, EntryFrame, EntryInput, EntryQuery, EntryResult, Outcome, Plan,
+        self, Challenge, End, EntryFrame, EntryInput, EntryOp, EntryQuery, Outcome, Plan,
         ReadFrame, ReadInput, entry_frame, entry_input, entry_result, read_frame, read_input,
         reads_client::ReadsClient,
     },
@@ -36,6 +36,7 @@ pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
     get_entry: bool,
+    verify_entry_signature: bool,
 }
 
 impl ReadClient {
@@ -82,6 +83,7 @@ impl ReadClient {
             rpc,
             producer,
             get_entry: capabilities.get_entry,
+            verify_entry_signature: capabilities.verify_entry_signature,
         })
     }
 
@@ -94,8 +96,43 @@ impl ReadClient {
         database: &ID,
         id: &ID,
     ) -> Result<Option<Entry>, ReadError> {
+        let outcome = self.point(EntryOp::GetEntry, key, database, id).await?;
+        decode_entry(outcome, database, id)
+    }
+
+    /// Re-evaluate one stored Entry's historical signature under current Read
+    /// on its owning database and any required proof dependencies. `false`
+    /// is a completed negative verdict, not missing or unavailable history.
+    /// Neither verdict is a claim about the Entry's stored Verified status.
+    pub async fn verify_entry_signature(
+        &self,
+        key: &DatabaseKey,
+        database: &ID,
+        id: &ID,
+    ) -> Result<bool, ReadError> {
+        match self
+            .point(EntryOp::VerifyEntrySignature, key, database, id)
+            .await?
+        {
+            entry_result::Outcome::SignatureValid(valid) => Ok(valid),
+            entry_result::Outcome::Miss(_) => Err(ReadError::EntryNotFound),
+            _ => Err(ReadError::InvalidData("invalid signature result")),
+        }
+    }
+
+    async fn point(
+        &self,
+        op: EntryOp,
+        key: &DatabaseKey,
+        database: &ID,
+        id: &ID,
+    ) -> Result<entry_result::Outcome, ReadError> {
         use entry_frame::Frame;
-        if !self.get_entry {
+        let supported = match op {
+            EntryOp::GetEntry => self.get_entry,
+            EntryOp::VerifyEntrySignature => self.verify_entry_signature,
+        };
+        if !supported {
             return Err(ReadError::Unsupported);
         }
         let public = key.public_key();
@@ -115,11 +152,17 @@ impl ReadClient {
         .map_err(|_| ReadError::Incomplete)?;
         let mut request = tonic::Request::new(ReceiverStream::new(recv));
         request.set_timeout(CALL_TIMEOUT);
-        let mut body = timeout_at(deadline, self.rpc.clone().get_entry(request))
-            .await
-            .map_err(|_| ReadError::Incomplete)?
-            .map_err(|_| ReadError::Incomplete)?
-            .into_inner();
+        let mut rpc = self.rpc.clone();
+        let mut body = timeout_at(deadline, async {
+            match op {
+                EntryOp::GetEntry => rpc.get_entry(request).await,
+                EntryOp::VerifyEntrySignature => rpc.verify_entry_signature(request).await,
+            }
+        })
+        .await
+        .map_err(|_| ReadError::Incomplete)?
+        .map_err(|_| ReadError::Incomplete)?
+        .into_inner();
         let challenge = match entry_frame(&mut body, deadline).await? {
             Frame::Challenge(challenge) => challenge,
             Frame::Result(result) => {
@@ -134,7 +177,7 @@ impl ReadClient {
         self.check_challenge(&challenge)?;
         let proof = key
             .signing_key()
-            .sign(&plan.entry_transcript(&challenge, &id));
+            .sign(&plan.entry_transcript(&challenge, op, &id));
         timeout_at(
             deadline,
             send.send(EntryInput {
@@ -149,7 +192,11 @@ impl ReadClient {
             return Err(ReadError::InvalidData("duplicate challenge"));
         };
         clean_end(&mut body, deadline).await?;
-        decode_entry(result, database, &id)
+        match result.outcome {
+            Some(entry_result::Outcome::Failure(code)) => Err(failure_code(code)),
+            Some(outcome) => Ok(outcome),
+            None => Err(ReadError::InvalidData("missing Entry outcome")),
+        }
     }
 
     fn check_challenge(&self, challenge: &Challenge) -> Result<(), ReadError> {
@@ -250,12 +297,15 @@ fn local_error(error: ReadError) -> ReadError {
     }
 }
 
-fn decode_entry(result: EntryResult, database: &ID, id: &ID) -> Result<Option<Entry>, ReadError> {
+fn decode_entry(
+    outcome: entry_result::Outcome,
+    database: &ID,
+    id: &ID,
+) -> Result<Option<Entry>, ReadError> {
     use entry_result::Outcome::*;
-    let bytes = match result.outcome {
-        Some(Miss(_)) => return Ok(None),
-        Some(Failure(code)) => return Err(failure_code(code)),
-        Some(Data(bytes)) if bytes.len() <= wire::ENTRY_BYTES => bytes,
+    let bytes = match outcome {
+        Miss(_) => return Ok(None),
+        Data(bytes) if bytes.len() <= wire::ENTRY_BYTES => bytes,
         _ => return Err(ReadError::InvalidData("invalid Entry result")),
     };
     let entry: Entry = serde_ipld_dagcbor::from_slice(&bytes)

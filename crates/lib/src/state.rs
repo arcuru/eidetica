@@ -120,6 +120,10 @@ pub enum StateOperation<'a> {
     GetEntry {
         id: &'a ID,
     },
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    VerifyEntrySignature {
+        id: &'a ID,
+    },
     ReadDoc {
         store: &'a str,
     },

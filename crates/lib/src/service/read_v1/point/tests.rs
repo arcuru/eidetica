@@ -1,3 +1,5 @@
+use std::{os::unix::fs::PermissionsExt, time::Duration};
+
 use super::{IndexedAuthority, lookup, require_read, with_member};
 use crate::{
     Database, Entry, Error, ID, Instance, NewAccount, PrivateKey, Result,
@@ -9,13 +11,15 @@ use crate::{
         },
         validation::delegation::{MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
     },
-    backend::{BackendError, BackendImpl, database::InMemory},
+    backend::{BackendError, BackendImpl, VerificationStatus, database::InMemory},
     crdt::Doc,
     database::{DatabaseKey, store_tips::StoreTipObservation},
     instance::InstanceError,
+    service::read_v1::{ReadClient, ReadError, ReadServer},
     state::StateError,
     store::DocStore,
 };
+use tokio::{sync::watch, time::timeout};
 
 async fn append(db: &Database, value: i64) -> Result<ID> {
     let tx = db.new_transaction().await?;
@@ -44,6 +48,23 @@ async fn instance() -> Result<Instance> {
             .await?
             .0,
     )
+}
+
+async fn with_point_socket(instance: &Instance, test: impl AsyncFnOnce(&ReadClient)) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance.clone(), &path).await.unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(path).await.unwrap();
+    test(&client).await;
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 async fn delegate_write(db: &Database, dependency: &Database) -> Result<DelegationStep> {
@@ -156,6 +177,7 @@ async fn unsettled_point_read_is_not_a_signature_verdict() -> Result<()> {
     let instance = instance().await?;
     let (admin, member) = generate_keypair();
     let identity = SigKey::from_pubkey(&member);
+    let caller = DatabaseKey::new(admin.clone());
     let db = Database::create(&instance, admin, Doc::new()).await?;
     let tree = db.root_id();
     let tip = append(&db, 1).await?;
@@ -194,6 +216,34 @@ async fn unsettled_point_read_is_not_a_signature_verdict() -> Result<()> {
             Err(Error::State(StateError::UnavailableHistory))
         ));
     }
+
+    with_point_socket(&instance, async |client| {
+        for id in [&tip, &other] {
+            assert!(matches!(
+                client.verify_entry_signature(&caller, tree, id).await,
+                Err(ReadError::UnavailableHistory)
+            ));
+        }
+        // Simulate a stale/incorrect local index without changing production
+        // validation. A settled cut permits the read, but does not make a
+        // bad signature valid, even if the backend labels it Verified.
+        instance
+            .require_local_engine()
+            .unwrap()
+            .update_verification_status(&other, VerificationStatus::Verified)
+            .await
+            .unwrap();
+        for (id, valid) in [(&tip, true), (&other, false)] {
+            assert_eq!(
+                client
+                    .verify_entry_signature(&caller, tree, id)
+                    .await
+                    .unwrap(),
+                valid
+            );
+        }
+    })
+    .await;
     Ok(())
 }
 
@@ -499,6 +549,7 @@ async fn direct_settings_signature_requires_live_pointer_read() -> Result<()> {
     let instance = instance().await?;
     let (admin, member) = generate_keypair();
     let identity = SigKey::from_pubkey(&member);
+    let caller = DatabaseKey::new(admin.clone());
     let db = Database::create(&instance, admin, Doc::new()).await?;
     let other = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
     delegate_write(&db, &other).await?;
@@ -519,11 +570,19 @@ async fn direct_settings_signature_requires_live_pointer_read() -> Result<()> {
         check().await,
         Err(Error::State(StateError::Denied))
     ));
-    let tx = other.new_transaction().await?;
-    tx.get_settings()?
-        .set_auth_key(&member, AuthKey::active(None, Permission::Read))
-        .await?;
-    tx.commit().await?;
+    with_point_socket(&instance, async |client| {
+        let socket = || client.verify_entry_signature(&caller, db.root_id(), &tip);
+        assert!(matches!(socket().await, Err(ReadError::Denied)));
+        let tx = other.new_transaction().await.unwrap();
+        tx.get_settings()
+            .unwrap()
+            .set_auth_key(&member, AuthKey::active(None, Permission::Read))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(socket().await.unwrap());
+    })
+    .await;
     assert!(check().await?);
     Ok(())
 }

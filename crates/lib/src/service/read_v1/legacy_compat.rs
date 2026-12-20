@@ -12,7 +12,7 @@ mod legacy {
 }
 
 #[test]
-fn capabilities_cross_decode_with_get_entry() {
+fn capabilities_cross_decode_with_independent_point_flags() {
     let old = legacy::Capabilities {
         revision: REVISION,
         producer: PRODUCER.to_vec(),
@@ -22,6 +22,7 @@ fn capabilities_cross_decode_with_get_entry() {
         revision: REVISION,
         producer: PRODUCER.to_vec(),
         get_entry: false,
+        verify_entry_signature: false,
     };
 
     assert_eq!(
@@ -50,6 +51,49 @@ fn capabilities_cross_decode_with_get_entry() {
     assert_eq!(
         legacy::Capabilities::decode(current_bytes.as_slice()).unwrap(),
         old
+    );
+    assert_eq!(
+        wire::Capabilities::decode(current_bytes.as_slice()).unwrap(),
+        current
+    );
+
+    current.get_entry = false;
+    let explicit_false = [old_bytes.as_slice(), &[0xc8, 0x01, 0x00]].concat();
+    assert_eq!(
+        wire::Capabilities::decode(explicit_false.as_slice()).unwrap(),
+        current
+    );
+    current.verify_entry_signature = true;
+    let current_bytes = current.encode_to_vec();
+    assert_eq!(
+        current_bytes,
+        [old_bytes.as_slice(), &[0xc8, 0x01, 0x01]].concat()
+    );
+    assert_eq!(
+        legacy::Capabilities::decode(current_bytes.as_slice()).unwrap(),
+        old
+    );
+    assert_eq!(
+        wire::Capabilities::decode(current_bytes.as_slice()).unwrap(),
+        current
+    );
+}
+
+#[test]
+fn negative_signature_verdict_has_explicit_wire_presence() {
+    let result = wire::EntryResult {
+        outcome: Some(wire::entry_result::Outcome::SignatureValid(false)),
+    };
+    assert_eq!(result.encode_to_vec(), [0x20, 0x00]);
+    assert_eq!(
+        wire::EntryResult::decode(result.encode_to_vec().as_slice()).unwrap(),
+        result
+    );
+    assert!(
+        wire::EntryResult::decode(&[][..])
+            .unwrap()
+            .outcome
+            .is_none()
     );
 }
 

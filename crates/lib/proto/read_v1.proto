@@ -11,6 +11,8 @@ service Reads {
   // Query, RPC-local Challenge, signature and half-close. Exactly one
   // terminal result and OK trailers. Early failure needs no proof.
   rpc GetEntry(stream EntryInput) returns (stream EntryFrame);
+  // Same framing, but a distinct proof domain and an explicit verdict.
+  rpc VerifyEntrySignature(stream EntryInput) returns (stream EntryFrame);
 }
 message EntryInput {
   oneof frame {
@@ -37,6 +39,7 @@ message EntryResult {
     EntryMiss miss = 1;
     bytes data = 2; // Canonical DAG-CBOR including signature, not a Verified verdict.
     Outcome failure = 3; // Never COMPLETE.
+    bool signature_valid = 4; // VerifyEntrySignature only; false is present on the wire.
   }
 }
 
@@ -46,6 +49,7 @@ message Capabilities {
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
   bool get_entry = 24; // Protocol support, not permission or availability.
+  bool verify_entry_signature = 25;
 }
 
 message ReadInput {

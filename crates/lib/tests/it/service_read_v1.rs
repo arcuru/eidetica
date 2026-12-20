@@ -7,7 +7,7 @@ use eidetica::{
     auth::{AuthKey, KeyHint, Permission, PrivateKey, SigKey},
     crdt::Doc,
     service::read_v1::{ReadClient, ReadError, ReadServer},
-    state::{ReadScope, StateError, StateReader},
+    state::{StateError, StateOperation, ReadScope, StateReader},
     store::DocStore,
 };
 use tokio::{sync::watch, time::timeout};
@@ -31,7 +31,9 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
     let blocked_root = blocked.root_id().clone();
     let server = ReadServer::bind(instance.clone(), &path)
         .await?
-        .with_state_admission(Arc::new(move |tree, _| tree != &blocked_root));
+        .with_state_admission(Arc::new(move |tree, op| {
+            tree != &blocked_root || matches!(op, StateOperation::GetEntry { .. })
+        }));
     let (stop, rx) = watch::channel(());
     let task = tokio::spawn(server.run(rx));
     let client = ReadClient::connect(&path).await?;
@@ -39,9 +41,15 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
         client.capture(&owner, blocked.root_id()).await,
         Err(ReadError::Refused)
     ));
-    assert!(matches!(
+    assert!(
         client
             .get_entry(&owner, blocked.root_id(), blocked.root_id())
+            .await?
+            .is_some()
+    );
+    assert!(matches!(
+        client
+            .verify_entry_signature(&owner, blocked.root_id(), blocked.root_id())
             .await,
         Err(ReadError::Refused)
     ));
@@ -123,12 +131,34 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
             .await?
             .expect("authorized entry should exist");
         assert_eq!(entry.canonical_bytes()?, expected.canonical_bytes()?);
+        assert!(db.verify_entry_signature(id).await?);
+        assert!(client.verify_entry_signature(&member, root, id).await?);
     }
     let missing = ID::from_dagcbor_bytes(b"missing read-v1 entry");
     assert!(client.get_entry(&member, root, &missing).await?.is_none());
+    assert!(matches!(
+        client.verify_entry_signature(&member, root, &missing).await,
+        Err(ReadError::EntryNotFound)
+    ));
+    assert!(matches!(
+        client
+            .verify_entry_signature(&owner, root, blocked.root_id())
+            .await,
+        Err(ReadError::InvalidBoundary)
+    ));
+    assert!(matches!(
+        client
+            .verify_entry_signature(&member, root, blocked.root_id())
+            .await,
+        Err(ReadError::Denied)
+    ));
     // Read on the requested database does not expose an Entry owned by the users DB.
     assert!(matches!(
         client.get_entry(&member, root, &users).await,
+        Err(ReadError::Denied)
+    ));
+    assert!(matches!(
+        client.verify_entry_signature(&member, root, &users).await,
         Err(ReadError::Denied)
     ));
     let key = member.public_key();
@@ -146,6 +176,12 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
         client.get_entry(&member, root, root).await,
         Err(ReadError::Denied)
     ));
+    for id in [root, &missing] {
+        assert!(matches!(
+            client.verify_entry_signature(&member, root, id).await,
+            Err(ReadError::Denied)
+        ));
+    }
 
     let tx = db.new_transaction().await?;
     tx.get_store::<DocStore>("content")
@@ -155,6 +191,12 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
     let oversized = tx.commit().await?;
     assert!(matches!(
         client.get_entry(&owner, root, &oversized).await,
+        Err(ReadError::Limit)
+    ));
+    assert!(matches!(
+        client
+            .verify_entry_signature(&owner, root, &oversized)
+            .await,
         Err(ReadError::Limit)
     ));
     drop((client, stop));
