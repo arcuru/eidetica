@@ -1172,8 +1172,9 @@ async fn test_scoped_authoring_pins_named_tips_not_other_accepted_branches() {
     assert_eq!(store.get_string("from_scope").await.unwrap(), "yes");
     store.set("follow_up", "also yes").await.unwrap();
     let second = f.db.get_entry(tx.commit().await.unwrap()).await.unwrap();
-    assert_eq!(second.parents().unwrap(), [result.clone()]);
-    assert_eq!(second.subtree_parents("data").unwrap(), [result.clone()]);
+    let expected_parent = std::slice::from_ref(&result);
+    assert_eq!(second.parents().unwrap(), expected_parent);
+    assert_eq!(second.subtree_parents("data").unwrap(), expected_parent);
 
     let cut = Snapshot::from([second.id()]);
     let view =
