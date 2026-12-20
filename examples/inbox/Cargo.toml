@@ -1,0 +1,13 @@
+[package]
+name = "example-inbox"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Recover a live inbox from an Eidetica snapshot without replay"
+publish = false
+
+[dependencies]
+eidetica = { path = "../../crates/lib", default-features = false, features = ["sqlite"] }
+tempfile = { workspace = true }
+tokio = { workspace = true }
