@@ -1,0 +1,165 @@
+use std::{
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
+
+use http_body::{Body as HttpBody, Frame};
+use tonic::{
+    Status,
+    body::Body,
+    codegen::{Bytes, http::Response},
+    transport::Channel,
+};
+use tower::util::MapResponse;
+
+pub(super) type CheckedChannel = MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
+
+pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
+    response.map(|inner| CheckedBody {
+        inner,
+        header: [0; 5],
+        filled: 0,
+        remaining: 0,
+    })
+}
+
+// Tonic can accept OK trailers while still waiting for part of a message.
+// Track only gRPC boundaries; tonic still checks compression, limits and status.
+pub(super) struct CheckedBody {
+    inner: Body,
+    header: [u8; 5],
+    filled: usize,
+    remaining: usize,
+}
+
+impl CheckedBody {
+    fn observe(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            if self.remaining != 0 {
+                let n = self.remaining.min(data.len());
+                self.remaining -= n;
+                data = &data[n..];
+                continue;
+            }
+            let n = (self.header.len() - self.filled).min(data.len());
+            self.header[self.filled..self.filled + n].copy_from_slice(&data[..n]);
+            self.filled += n;
+            data = &data[n..];
+            if self.filled == self.header.len() {
+                let [_, a, b, c, d] = self.header;
+                self.remaining = u32::from_be_bytes([a, b, c, d]) as usize;
+                self.filled = 0;
+            }
+        }
+    }
+}
+
+impl HttpBody for CheckedBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx)).transpose()?;
+        if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
+            self.observe(data);
+        } else if self.filled != 0 || self.remaining != 0 {
+            return Poll::Ready(Some(Err(Status::internal("truncated gRPC message"))));
+        }
+        Poll::Ready(frame.map(Ok))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use http_body::{Body as HttpBody, Frame};
+    use tokio::time::Instant;
+    use tonic::{
+        Status, Streaming,
+        codec::Codec,
+        codegen::{Bytes, http},
+    };
+    use tonic_prost::ProstCodec;
+
+    use super::super::{CALL_TIMEOUT, ReadError, ReadFrame, clean_end, read_frame};
+    use super::{Body, checked};
+
+    const START: &[u8] = &[0, 0, 0, 0, 2, 0x12, 0]; // Start with empty Context
+    const END: &[u8] = &[0, 0, 0, 0, 4, 0x22, 2, 8, 2]; // End with REFUSED
+
+    struct Frames(std::vec::IntoIter<Frame<Bytes>>);
+
+    impl HttpBody for Frames {
+        type Data = Bytes;
+        type Error = Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+            Poll::Ready(self.0.next().map(Ok))
+        }
+    }
+
+    fn stream(chunks: &[&[u8]], status: Option<&'static str>) -> Streaming<ReadFrame> {
+        let mut frames: Vec<_> = chunks
+            .iter()
+            .map(|chunk| Frame::data(Bytes::copy_from_slice(chunk)))
+            .collect();
+        if let Some(status) = status {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static(status));
+            frames.push(Frame::trailers(trailers));
+        }
+        let response = http::Response::new(Body::new(Frames(frames.into_iter())));
+        let (parts, body) = checked(response).into_parts();
+        let decoder = ProstCodec::<ReadFrame, ReadFrame>::default().decoder();
+        Streaming::new_response(decoder, body, parts.status, None, None)
+    }
+
+    async fn finish(mut body: Streaming<ReadFrame>) -> Result<(), ReadError> {
+        let end = body.message().await.unwrap().unwrap();
+        assert!(matches!(end.frame, Some(read_frame::Frame::End(_))));
+        clean_end(&mut body, Instant::now() + CALL_TIMEOUT).await
+    }
+
+    #[tokio::test]
+    async fn complete_split_and_coalesced_messages() {
+        let joined = [START, END].concat();
+        for split in 0..=joined.len() {
+            let mut body = stream(&[&joined[..split], &joined[split..]], Some("0"));
+            let start = body.message().await.unwrap().unwrap();
+            assert!(matches!(start.frame, Some(read_frame::Frame::Start(_))));
+            finish(body).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ok_trailers_do_not_hide_truncation() {
+        for n in 1..END.len() {
+            let result = finish(stream(&[END, &END[..n]], Some("0"))).await;
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "suffix length {n}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_and_error_trailers_are_incomplete() {
+        for status in [None, Some("13")] {
+            let result = finish(stream(&[END], status)).await;
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "status {status:?}: {result:?}"
+            );
+        }
+    }
+}

@@ -7,10 +7,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{
-    Streaming,
-    transport::{Channel, Endpoint},
-};
+use tonic::{Streaming, transport::Endpoint};
 
 use crate::{
     ID,
@@ -26,6 +23,8 @@ use super::{
     },
 };
 
+mod framing;
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 
@@ -33,7 +32,7 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 /// signer is stored in the connection. Each RPC proves its supplied key.
 #[derive(Clone)]
 pub struct ReadClient {
-    rpc: ReadsClient<Channel>,
+    rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
 }
 
@@ -58,6 +57,7 @@ impl ReadClient {
                 }
             }))
             .await?;
+        let channel = framing::CheckedChannel::new(channel, framing::checked);
         let mut rpc = ReadsClient::new(channel)
             .max_decoding_message_size(wire::MESSAGE_BYTES)
             .max_encoding_message_size(wire::MESSAGE_BYTES);

@@ -14,7 +14,7 @@ default = ["full"]
 full = ["y-crdt", "sqlite", "postgres", "service"]
 service = []
 # Optional Unix gRPC adapter for authenticated Capture; not part of `full`.
-service-read-v1 = ["service", "dep:async-stream", "dep:hyper-util", "dep:prost", "dep:tokio-stream", "dep:tonic", "dep:tonic-prost", "dep:tower", "dep:protox", "dep:tonic-prost-build"]
+service-read-v1 = ["service", "dep:async-stream", "dep:http-body", "dep:hyper-util", "dep:prost", "dep:tokio-stream", "dep:tonic", "dep:tonic-prost", "dep:tower", "dep:protox", "dep:tonic-prost-build"]
 y-crdt = ["dep:yrs"]
 sqlite = ["dep:sqlx"]
 postgres = ["dep:sqlx"]
@@ -77,6 +77,7 @@ normal = ["time", "postcard", "postcard-derive", "z32", "instability"]
 
 [target.'cfg(unix)'.dependencies]
 async-stream = { version = "0.3", optional = true }
+http-body = { version = "1", optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 prost = { version = "0.14", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
@@ -94,7 +95,6 @@ tempfile = { workspace = true }
 criterion = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 ctor = { workspace = true }
-http-body = "1"
 
 # The integration suite reaches for hooks that only exist under `testing`, so it
 # is declared explicitly rather than auto-discovered: without the feature cargo
