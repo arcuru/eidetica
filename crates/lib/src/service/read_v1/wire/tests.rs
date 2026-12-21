@@ -1,8 +1,12 @@
 use std::time::Duration;
 
+use prost::Message;
 use tokio::{sync::watch, time::timeout};
 
-use super::{MAX_DELEGATION_STEPS, MESSAGE_BYTES, identity};
+use super::{
+    Capture, MAX_DELEGATION_STEPS, MESSAGE_BYTES, Query, REVISION, ReadInput, identity, query,
+    read_input,
+};
 use crate::{
     Database, DatabaseKey, Error, Instance, NewAccount, PrivateKey,
     auth::{
@@ -215,4 +219,55 @@ fn capture_bounds_identity_before_query_serialization() {
     let name = identity(&SigKey::from_name("n".repeat(MESSAGE_BYTES)), &public);
     assert!(matches!(path, Err(ReadError::LocalLimit)), "path: {path:?}");
     assert!(matches!(name, Err(ReadError::LocalLimit)), "oversized name");
+}
+
+#[tokio::test]
+async fn capture_bounds_the_full_query_envelope() {
+    with_capture(|instance, db, client| async move {
+        let signing_key = PrivateKey::generate();
+        let public = signing_key.public_key();
+        let root = db.root_id();
+        let encoded_len = |name: &str| {
+            ReadInput {
+                frame: Some(read_input::Frame::Query(Query {
+                    revision: REVISION,
+                    database: root.to_string(),
+                    public_key: public.to_prefixed_string(),
+                    identity: Some(identity(&SigKey::from_name(name), &public).unwrap()),
+                    require: Vec::new(),
+                    operation: Some(query::Operation::Capture(Capture {})),
+                })),
+            }
+            .encoded_len()
+        };
+        // Start close enough that the nested length delimiters have the same
+        // width after resizing. Measure the actual message, not just the name.
+        let mut name = "n".repeat(MESSAGE_BYTES - 1);
+        name.truncate(name.len() - (encoded_len(&name) - MESSAGE_BYTES));
+        assert_eq!(encoded_len(&name), MESSAGE_BYTES);
+
+        let fitting = DatabaseKey::with_identity(signing_key.clone(), SigKey::from_name(&name));
+        let grant = AuthKey::active(Some(&name), Permission::Read);
+        name.push('n');
+        assert_eq!(encoded_len(&name), MESSAGE_BYTES + 1);
+        let overflowing = DatabaseKey::with_identity(signing_key, SigKey::from_name(name));
+
+        db.with_transaction(
+            |tx| async move { tx.get_settings()?.set_auth_key(&public, grant).await },
+        )
+        .await?;
+        let native = StateReader::new(&instance, &fitting)
+            .capture(root, ReadScope::Verified)
+            .await?;
+        let result = client.capture(&fitting, root).await;
+        assert!(
+            matches!(&result, Ok(source) if source.at == native),
+            "{result:?}"
+        );
+
+        let result = client.capture(&overflowing, root).await;
+        assert!(matches!(result, Err(ReadError::LocalLimit)), "{result:?}");
+        Ok(())
+    })
+    .await;
 }
