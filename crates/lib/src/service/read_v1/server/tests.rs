@@ -18,7 +18,8 @@ use super::{
 use crate::{Database, NewAccount, backend::database::InMemory, crdt::Doc};
 
 // Closing the sender supplies request EOF independently of response polling.
-struct Input(mpsc::Receiver<Frame<Bytes>>);
+type InputFrame = Result<Frame<Bytes>, Status>;
+struct Input(mpsc::Receiver<InputFrame>);
 
 impl Body for Input {
     type Data = Bytes;
@@ -28,7 +29,7 @@ impl Body for Input {
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        self.0.poll_recv(cx).map(|frame| frame.map(Ok))
+        self.0.poll_recv(cx)
     }
 }
 
@@ -41,7 +42,7 @@ fn message(frame: read_input::Frame) -> Bytes {
 }
 
 struct Call {
-    send: mpsc::Sender<Frame<Bytes>>,
+    send: mpsc::Sender<InputFrame>,
     response: ReadFrames,
     proof: Bytes,
     reads: Arc<Semaphore>,
@@ -77,7 +78,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         })),
     };
     let (send, recv) = mpsc::channel(3);
-    send.try_send(Frame::data(message(read_input::Frame::Query(query))))
+    send.try_send(Ok(Frame::data(message(read_input::Frame::Query(query)))))
         .unwrap();
     let input = Streaming::new_request(
         ProstCodec::<ReadFrame, ReadInput>::default().decoder(),
@@ -114,17 +115,17 @@ async fn check_request_end(extra: usize, ordinary_trailers: bool) {
         admitted,
         ..
     } = challenged().await;
-    send.try_send(Frame::data(proof.clone())).unwrap();
+    send.try_send(Ok(Frame::data(proof.clone()))).unwrap();
     assert!(response.next().now_or_never().is_none());
     assert_eq!(admitted.load(Ordering::Relaxed), 0);
     if extra != 0 {
-        send.try_send(Frame::data(proof.slice(..extra.min(proof.len()))))
+        send.try_send(Ok(Frame::data(proof.slice(..extra.min(proof.len())))))
             .unwrap();
     }
     if ordinary_trailers {
         let mut trailers = http::HeaderMap::new();
         trailers.insert("x-fixture", http::HeaderValue::from_static("done"));
-        send.try_send(Frame::trailers(trailers)).unwrap();
+        send.try_send(Ok(Frame::trailers(trailers))).unwrap();
     }
     drop(send);
     let result = response.next().await.unwrap();
@@ -140,6 +141,28 @@ async fn check_request_end(extra: usize, ordinary_trailers: bool) {
             "extra bytes: {extra}, result: {result:?}"
         );
         assert!(result.is_err());
+    }
+}
+
+#[tokio::test]
+async fn cancellation_is_not_half_close() {
+    for extra in [0, 4, 6] {
+        let mut call = challenged().await;
+        call.send
+            .try_send(Ok(Frame::data(call.proof.clone())))
+            .unwrap();
+        if extra != 0 {
+            call.send
+                .try_send(Ok(Frame::data(call.proof.slice(..extra))))
+                .unwrap();
+        }
+        call.send
+            .try_send(Err(Status::cancelled("request cancelled")))
+            .unwrap();
+        let result = call.response.next().await.unwrap();
+        assert_eq!(call.admitted.load(Ordering::Relaxed), 0, "{result:?}");
+        assert!(result.is_err());
+        assert_eq!(call.reads.available_permits(), ACTIVE_READS);
     }
 }
 
@@ -180,7 +203,7 @@ async fn proof_deadline_reclaims_permit_without_response_polling() {
     tokio::time::sleep(PROOF_TIMEOUT + Duration::from_millis(1)).await;
     assert_eq!(call.reads.available_permits(), ACTIVE_READS);
     // Buffered input does not let an expired proof proceed to Capture.
-    call.send.try_send(Frame::data(call.proof)).unwrap();
+    call.send.try_send(Ok(Frame::data(call.proof))).unwrap();
     drop(call.send);
     let resumed = Instant::now();
     let error = call.response.next().await.unwrap().unwrap_err();
@@ -194,7 +217,7 @@ async fn proof_deadline_reclaims_permit_without_response_polling() {
 async fn proof_and_half_close_share_deadline() {
     let mut call = challenged().await;
     tokio::time::sleep(PROOF_TIMEOUT / 2).await;
-    call.send.try_send(Frame::data(call.proof)).unwrap();
+    call.send.try_send(Ok(Frame::data(call.proof))).unwrap();
     assert!(call.response.next().now_or_never().is_none());
 
     tokio::time::sleep(PROOF_TIMEOUT / 2 + Duration::from_millis(1)).await;
@@ -224,7 +247,7 @@ async fn dropping_response_cancels_pending_capture() {
     let _connection = pool.acquire().await.unwrap();
     tokio::time::pause();
     let idle = Arc::strong_count(&engine);
-    call.send.try_send(Frame::data(call.proof)).unwrap();
+    call.send.try_send(Ok(Frame::data(call.proof))).unwrap();
     drop(call.send);
     assert!(call.response.next().now_or_never().is_none());
     assert_eq!(call.admitted.load(Ordering::Relaxed), 1);
