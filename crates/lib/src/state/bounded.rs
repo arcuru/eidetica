@@ -13,10 +13,13 @@ use crate::{
     },
     backend::{
         BackendError, BackendImpl, VerificationStatus,
-        database::sorting::{sort_entries_by_height, sort_entries_by_store_height},
+        database::sorting::{
+            sort_entries_by_height, sort_entries_by_store_height, sort_ids_by_height,
+        },
     },
     constants::SETTINGS,
     crdt::{CRDT, Codec, Doc, doc::Value},
+    database::fold_settings_data,
 };
 
 mod read;
@@ -54,7 +57,12 @@ pub(crate) struct CaptureBudget(CaptureLimits, Option<usize>);
 #[derive(Default)]
 struct VerifiedWalk {
     edges: HashMap<ID, (u64, Vec<ID>)>,
-    entries: Vec<Entry>,
+}
+
+struct SettingsDelta {
+    height: u64,
+    parents: Vec<ID>,
+    data: Option<Vec<u8>>,
 }
 
 impl VerifiedWalk {
@@ -98,13 +106,34 @@ impl StateReader<'_> {
             .verified_snapshot_bounded(database, limits.max_tips)
             .await
             .map_err(backend_failure)?;
-        let mut walk = budget
-            .verified_walk(backend.as_ref(), database, &pinned, Some(max_object))
+        let mut settings = HashMap::new();
+        // Keep the original CID for tie-breaking, including for data-less
+        // members. Never retain a mixed Entry's unrelated Store payloads.
+        let mut retained = max_object;
+        let mut retained_edges = limits.max_edges;
+        let walk = budget
+            .verified_walk(backend.as_ref(), database, &pinned, max_object, |entry| {
+                if entry.in_subtree(SETTINGS) {
+                    let data = entry.data(SETTINGS).ok();
+                    charge(&mut retained, data.map_or(0, Vec::len))?;
+                    let parents = entry.subtree_parents(SETTINGS)?;
+                    charge(&mut retained_edges, parents.len())?;
+                    settings.insert(
+                        entry.id(),
+                        SettingsDelta {
+                            height: store_height(&entry, SETTINGS)?,
+                            parents,
+                            data: data.cloned(),
+                        },
+                    );
+                }
+                Ok(())
+            })
             .await
             .map_err(mask)?;
         // Committed identity folds retain full entries, unlike the main walk.
         budget.0.max_bytes = budget.0.max_bytes.min(max_object);
-        let auth = budget.target_settings(&mut walk.entries).await?;
+        let auth = budget.history_settings(&settings).map_err(mask)?;
         let current = self.authorize_settings(&mut budget, &auth).await;
         budget.checkpoint()?;
         match current {
@@ -113,11 +142,9 @@ impl StateReader<'_> {
                 on_cut_mask(true);
                 let order = walk.ancestry(at).map_err(|_| StateError::Denied)?;
                 let selected: HashSet<_> = order.iter().collect();
-                walk.entries
-                    .retain(|entry| selected.contains(entry.id_ref()));
+                settings.retain(|id, _| selected.contains(id));
                 let historical = budget
-                    .target_settings(&mut walk.entries)
-                    .await
+                    .history_settings(&settings)
                     .map_err(|_| StateError::Denied)?;
                 self.authorize_settings(&mut budget, &historical)
                     .await
@@ -233,6 +260,16 @@ fn auth_settings(settings: &Doc) -> AuthSettings {
         .into()
 }
 
+fn store_height(entry: &Entry, store: &str) -> Result<u64> {
+    let height = entry.subtree_height(store)?;
+    // SQL's merge-base and merge-path queries compare signed heights.
+    // Refuse the unsupported range on every backend before folding.
+    if height > i64::MAX as u64 {
+        return Err(StateError::Refused.into());
+    }
+    Ok(height)
+}
+
 impl CaptureBudget {
     // In-memory backend futures may all be immediately ready. Give the
     // transport and other requests a turn between loads and Doc merges.
@@ -275,10 +312,13 @@ impl CaptureBudget {
         tree: &ID,
         snapshot: &Snapshot,
     ) -> Result<Vec<Entry>> {
-        Ok(self
-            .verified_walk(backend, tree, snapshot, None)
-            .await?
-            .entries)
+        let mut entries = Vec::new();
+        self.verified_walk(backend, tree, snapshot, self.0.max_bytes, |entry| {
+            entries.push(entry);
+            Ok(())
+        })
+        .await?;
+        Ok(entries)
     }
 
     async fn verified_walk(
@@ -286,7 +326,8 @@ impl CaptureBudget {
         backend: &dyn BackendImpl,
         tree: &ID,
         snapshot: &Snapshot,
-        history_object_limit: Option<usize>,
+        max_object: usize,
+        mut retain: impl FnMut(Entry) -> Result<()>,
     ) -> Result<VerifiedWalk> {
         self.checkpoint()?;
         if snapshot.is_empty() {
@@ -299,8 +340,6 @@ impl CaptureBudget {
         let mut discovered: HashSet<_> = snapshot.iter().cloned().collect();
         let mut pending = snapshot.tips().to_vec();
         let mut walk = VerifiedWalk::default();
-        let max_object = history_object_limit.unwrap_or(self.0.max_bytes);
-        let mut retained = max_object;
         while let Some(id) = pending.pop() {
             self.cooperate().await?;
             charge(&mut self.0.max_entries, 1)?;
@@ -333,10 +372,7 @@ impl CaptureBudget {
                 }
             }
             walk.edges.insert(id, (entry.height(), parents));
-            if history_object_limit.is_none() || entry.in_subtree(SETTINGS) {
-                charge(&mut retained, size)?;
-                walk.entries.push(entry);
-            }
+            retain(entry)?;
         }
         if !walk.edges.contains_key(tree) {
             return Err(StateError::UnavailableHistory.into());
@@ -356,6 +392,41 @@ impl CaptureBudget {
         Ok(walk)
     }
 
+    fn history_settings(&mut self, settings: &HashMap<ID, SettingsDelta>) -> Result<AuthSettings> {
+        let mut order = Vec::with_capacity(settings.len());
+        for (id, delta) in settings {
+            self.check_store_edges(delta.height, &delta.parents, |parent| {
+                settings.get(parent).map(|row| row.height)
+            })?;
+            order.push((id.clone(), delta.height));
+        }
+        sort_ids_by_height(&mut order);
+        self.checkpoint()?;
+        let data = order
+            .iter()
+            .filter_map(|(id, _)| settings[id].data.as_deref());
+        let auth = fold_settings_data(data).map_err(|_| StateError::Denied)?;
+        self.checkpoint()?;
+        Ok(auth)
+    }
+
+    fn check_store_edges(
+        &mut self,
+        height: u64,
+        parents: &[ID],
+        parent_height: impl Fn(&ID) -> Option<u64>,
+    ) -> Result<()> {
+        self.checkpoint()?;
+        charge(&mut self.0.max_edges, parents.len())?;
+        for parent in parents {
+            self.checkpoint()?;
+            if !parent_height(parent).is_some_and(|h| h < height) {
+                return Err(StateError::UnavailableHistory.into());
+            }
+        }
+        Ok(())
+    }
+
     async fn target_settings(&mut self, entries: &mut [Entry]) -> Result<AuthSettings> {
         let settings = self.store_order(entries, SETTINGS).map_err(mask)?;
         self.fold_auth(settings).await
@@ -372,13 +443,7 @@ impl CaptureBudget {
             if !entry.in_subtree(store) {
                 continue;
             }
-            let height = entry.subtree_height(store)?;
-            // SQL's merge-base and merge-path queries compare signed heights.
-            // Refuse the unsupported range on every backend before folding.
-            if height > i64::MAX as u64 {
-                return Err(StateError::Refused.into());
-            }
-            heights.insert(entry.id(), height);
+            heights.insert(entry.id(), store_height(entry, store)?);
             entries.swap(members, i);
             members += 1;
         }
@@ -386,16 +451,9 @@ impl CaptureBudget {
         for entry in ordered.iter() {
             self.checkpoint()?;
             let parents = entry.subtree_parents(store)?;
-            charge(&mut self.0.max_edges, parents.len())?;
-            for parent in parents {
-                self.checkpoint()?;
-                if !heights
-                    .get(&parent)
-                    .is_some_and(|height| *height < heights[entry.id_ref()])
-                {
-                    return Err(StateError::UnavailableHistory.into());
-                }
-            }
+            self.check_store_edges(heights[entry.id_ref()], &parents, |parent| {
+                heights.get(parent).copied()
+            })?;
         }
 
         // With strict Store heights and closed Store edges, all members are
