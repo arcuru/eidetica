@@ -15,7 +15,7 @@ pub struct BlobFetchAttempt {
     pub absent: u32,
     /// Providers whose transport could not establish a connection.
     pub unreachable: u32,
-    /// Providers that connected and then stopped answering within the deadline.
+    /// Providers whose exchange or outbound command deadline expired.
     pub stalled: u32,
     /// Providers that returned bytes or a stream that failed verification.
     pub invalid: u32,

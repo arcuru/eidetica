@@ -115,6 +115,7 @@ let bytes = database.get_blob_range(cid, 4096..8192).await?;
 With sync enabled, no eligible providers, unreachable or stalled peers, unsupported transports and invalid streams are not absence: an unsuccessful read returns `SyncError::BlobUnavailable` with per-provider `BlobFetchAttempt` counters.
 Without sync, a local miss returns `SyncError::SyncNotEnabled`.
 Providers outside the bounded round are not covered by that observation.
+A provider round that runs out of time (120 seconds for network attempts) returns `SyncError::BlobUnavailable`, never absence.
 A connected Database performs the same read on its daemon and preserves those counters over the socket.
 Oversized service responses still fail within the existing 64 MiB frame cap; request smaller ranges when JSON encoding does not fit.
 
@@ -128,4 +129,5 @@ Naming a CID needs no peer-side blob or Database authorization; Database and Ent
 Blob commands run outside the Database sync command loop, with at most four active outbound blob commands per Instance.
 Capacity exhaustion is an error, not absence; a stalled transfer does not hold the sync engine.
 Transport connect and read deadlines and bounded response buffers remain in force.
+Each blob command has a 60-second deadline covering queue wait and reply; expiration returns `SyncError::BlobCommandTimeout` for direct peer calls and cancels any running transfer.
 There is no automatic fetching, wanted-set declaration, application retention, provider advertisement or inventory discovery API.

@@ -87,6 +87,11 @@ pub enum SyncError {
         attempt: crate::blob::BlobFetchAttempt,
     },
 
+    /// An outbound blob command ran out of time, including time in the local
+    /// command queue. Unlike a transport timeout, it does not prove reachability.
+    #[error("Blob request to {address} timed out after {elapsed:?}")]
+    BlobCommandTimeout { address: String, elapsed: Duration },
+
     /// Command channel send error.
     #[error("Failed to send command to background sync: {0}")]
     CommandSendError(String),
@@ -284,16 +289,18 @@ impl SyncError {
     /// fails, and callers classifying by this predicate should not have to
     /// learn about a new variant to keep treating it as one.
     pub fn is_network_error(&self) -> bool {
-        matches!(
-            self,
-            SyncError::Network(_) | SyncError::ConnectionFailed { .. } | SyncError::Timeout { .. }
-        )
+        self.is_timeout()
+            || matches!(
+                self,
+                SyncError::Network(_) | SyncError::ConnectionFailed { .. }
+            )
     }
 
     /// Check if this is a timeout, and if so in which phase.
     ///
     /// `Some(TimeoutPhase::Request)` means the peer was reachable and stopped
     /// answering; `Some(TimeoutPhase::Connect)` means it never answered at all.
+    /// An end-to-end blob command timeout has no known transport phase.
     pub fn timeout_phase(&self) -> Option<TimeoutPhase> {
         match self {
             SyncError::Timeout { phase, .. } => Some(*phase),
@@ -303,7 +310,7 @@ impl SyncError {
 
     /// Check if this is a timeout rather than a refusal or a protocol failure.
     pub fn is_timeout(&self) -> bool {
-        self.timeout_phase().is_some()
+        matches!(self, Self::Timeout { .. } | Self::BlobCommandTimeout { .. })
     }
 
     /// Check if this is a protocol error (unexpected response).

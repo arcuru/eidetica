@@ -195,3 +195,7 @@ Explicit `Sync` commands select the transport by the supplied address.
 Database reads select active peers from the existing Database/peer relation, not the Instance peer inventory, and try bounded address fallback.
 At most four outbound blob commands execute concurrently; admission refuses excess work rather than waiting inside the engine loop or accumulating background tasks.
 They run separately from Database synchronization and create no retry service or automatic publication path.
+Dropping the caller or shutting down the sync engine cancels outstanding blob work.
+One 60-second absolute deadline covers command admission and reply, on top of the transport phase limits.
+The Database provider network round has a 120-second absolute deadline, leaving room for address fallback after a stalled command.
+If the round expires, it counts the provider cut short as stalled, keeps earlier outcomes, and leaves remaining providers unqueried.

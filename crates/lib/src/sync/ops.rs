@@ -1,8 +1,11 @@
 //! Core sync operations for the sync system.
 
-use std::future::Future;
+use std::{future::Future, time::Duration};
 
-use tokio::sync::oneshot;
+use tokio::{
+    sync::oneshot,
+    time::{Instant, sleep_until},
+};
 use tracing::{Instrument, debug, info, warn};
 
 use super::{
@@ -666,6 +669,12 @@ impl Sync {
     /// Most usable addresses attempted for one provider in a blob read.
     const MAX_BLOB_ADDRESSES: usize = 16;
 
+    /// Longest built-in connect + request envelope (Iroh: 30s + 30s).
+    const BLOB_COMMAND_BUDGET: Duration = Duration::from_secs(60);
+
+    /// Allow fallback after a whole command stalls, not a full envelope per address.
+    const BLOB_ROUND_BUDGET: Duration = Duration::from_secs(120);
+
     /// Candidate blob providers for a Database: its existing sync peers.
     ///
     /// Blob fetching reuses the Database/peer relationship rather than asking
@@ -691,17 +700,51 @@ impl Sync {
     /// Send one blob command to the background engine and await its answer.
     async fn blob_command<T>(
         &self,
+        address: &Address,
+        round_deadline: Option<Instant>,
         command: impl FnOnce(oneshot::Sender<Result<T>>) -> SyncCommand,
     ) -> Result<T> {
-        let (tx, rx) = oneshot::channel();
-        self.background_tx
-            .get()
-            .ok_or(SyncError::NoTransportEnabled)?
-            .send(command(tx))
-            .await
-            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
-        rx.await
-            .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
+        let start = Instant::now();
+        let mut deadline = start + Self::BLOB_COMMAND_BUDGET;
+        if let Some(round_deadline) = round_deadline {
+            deadline = deadline.min(round_deadline);
+        }
+        let timed_out = || {
+            SyncError::BlobCommandTimeout {
+                address: address.address.clone(),
+                elapsed: start.elapsed(),
+            }
+            .into()
+        };
+        if start >= deadline {
+            return Err(timed_out());
+        }
+        let exchange = async {
+            let permit = self
+                .background_tx
+                .get()
+                .ok_or(SyncError::NoTransportEnabled)?
+                .reserve()
+                .await
+                .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+            if Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            let (tx, rx) = oneshot::channel();
+            permit.send(command(tx));
+            rx.await
+                .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
+        };
+        // Enqueue and reply share one deadline. Dropping the exchange closes the
+        // reply receiver, which also cancels any running transport future.
+        tokio::select! {
+            biased;
+            () = sleep_until(deadline) => Err(timed_out()),
+            result = exchange => {
+                // A busy executor or timer granularity can delay the timer poll.
+                if Instant::now() >= deadline { Err(timed_out()) } else { result }
+            }
+        }
     }
 
     /// Ask one peer address which of the named blobs it holds.
@@ -714,11 +757,9 @@ impl Sync {
         cids: &[ID],
     ) -> Result<Vec<bool>> {
         crate::sync::handler::check_blob_availability_request(cids)?;
-        let address = address.clone();
-        let cids = cids.to_vec();
-        self.blob_command(|response| SyncCommand::QueryBlobs {
-            address,
-            cids,
+        self.blob_command(address, None, |response| SyncCommand::QueryBlobs {
+            address: address.clone(),
+            cids: cids.to_vec(),
             response,
         })
         .await
@@ -736,14 +777,25 @@ impl Sync {
         cid: &ID,
         range: std::ops::Range<u64>,
     ) -> Result<Option<Vec<u8>>> {
+        self.fetch_blob_range_from_address(address, cid, range, None)
+            .await
+    }
+
+    async fn fetch_blob_range_from_address(
+        &self,
+        address: &Address,
+        cid: &ID,
+        range: std::ops::Range<u64>,
+        round_deadline: Option<Instant>,
+    ) -> Result<Option<Vec<u8>>> {
         crate::backend::validate_blob_cid(cid)?;
-        let address = address.clone();
-        let cid = cid.clone();
-        self.blob_command(|response| SyncCommand::FetchBlobRange {
-            address,
-            cid,
-            range,
-            response,
+        self.blob_command(address, round_deadline, |response| {
+            SyncCommand::FetchBlobRange {
+                address: address.clone(),
+                cid: cid.clone(),
+                range,
+                response,
+            }
         })
         .await
     }
@@ -754,7 +806,8 @@ impl Sync {
     /// order, until one gives a definite answer (bytes or "absent"). Addresses
     /// without a registered transport consume no network-attempt budget. A
     /// provider whose usable addresses all fail counts once, under its last
-    /// failure. Stops at the first verified answer. The
+    /// failure. The round deadline counts the provider cut short as stalled,
+    /// without asking or counting later providers. The
     /// attempt summary keeps "absent" distinct from unreachable, stalled,
     /// unsupported and invalid outcomes so a failure is never reported as an
     /// authoritative "no".
@@ -765,7 +818,8 @@ impl Sync {
         range: std::ops::Range<u64>,
     ) -> (Option<Vec<u8>>, crate::blob::BlobFetchAttempt) {
         let mut attempt = crate::blob::BlobFetchAttempt::default();
-        for provider in providers.iter().take(Self::MAX_BLOB_PROVIDERS) {
+        let deadline = Instant::now() + Self::BLOB_ROUND_BUDGET;
+        'round: for provider in providers.iter().take(Self::MAX_BLOB_PROVIDERS) {
             attempt.providers += 1;
             let mut outcome = BlobOutcome::Unsupported;
             let mut usable_attempts = 0;
@@ -774,7 +828,7 @@ impl Sync {
                     break;
                 }
                 match self
-                    .fetch_blob_range_from_peer(address, cid, range.clone())
+                    .fetch_blob_range_from_address(address, cid, range.clone(), Some(deadline))
                     .await
                 {
                     Ok(Some(bytes)) => return (Some(bytes), attempt),
@@ -784,6 +838,12 @@ impl Sync {
                     }
                     Err(e) => {
                         debug!(peer = %provider.id, address = %address.address, error = %e, "Blob fetch attempt failed");
+                        if matches!(&e, crate::Error::Sync(error) if matches!(**error, SyncError::BlobCommandTimeout { .. }))
+                            && Instant::now() >= deadline
+                        {
+                            attempt.stalled += 1;
+                            break 'round;
+                        }
                         if !matches!(&e, crate::Error::Sync(error) if matches!(**error, SyncError::NoTransportForAddress { .. }))
                         {
                             usable_attempts += 1;
@@ -1495,6 +1555,7 @@ impl BlobOutcome {
         use crate::backend::errors::BackendError;
         match error {
             crate::Error::Sync(e) => match **e {
+                SyncError::BlobCommandTimeout { .. } => Self::Stalled,
                 SyncError::Timeout { phase, .. } if phase.peer_reachable() => Self::Stalled,
                 SyncError::Timeout { .. } | SyncError::ConnectionFailed { .. } => Self::Unreachable,
                 SyncError::UnsupportedTransport { .. }
