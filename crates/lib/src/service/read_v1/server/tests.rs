@@ -162,6 +162,8 @@ async fn cancellation_is_not_half_close() {
         let result = call.response.next().await.unwrap();
         assert_eq!(call.admitted.load(Ordering::Relaxed), 0, "{result:?}");
         assert!(result.is_err());
+        // try_stream! yields the error before dropping its local lease.
+        assert!(call.response.next().await.is_none());
         assert_eq!(call.reads.available_permits(), ACTIVE_READS);
     }
 }
