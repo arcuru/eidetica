@@ -1082,11 +1082,11 @@ impl Database {
         crate::backend::validate_blob_cid(cid)?;
         let instance = self.instance()?;
         #[cfg(all(unix, feature = "service"))]
-        if let Some(conn) = instance.remote_connection() {
+        if let Some(conn) = self.ops().remote_connection() {
             return conn
                 .fetch_blob_range_remote(
                     self.root_id().clone(),
-                    self.auth_identity().cloned().unwrap_or_default(),
+                    self.ops().remote_identity(),
                     cid.clone(),
                     range,
                 )
