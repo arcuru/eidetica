@@ -70,23 +70,33 @@ pub trait SyncHandler: Send + std::marker::Sync {
     /// Returns the self-describing bao encoding for `range` of blob `cid` if held
     /// locally, or `None` if absent. Resolution is local-only, without Database
     /// authorization or recursive peer fetch. This is the binary blob path, separate from
-    /// the JSON `handle_request`. The default serves nothing.
+    /// the JSON `handle_request`. The default returns an unsupported error;
+    /// handlers that support blob reads must explicitly report absence.
     async fn serve_blob_range(
         &self,
-        _cid: &ID,
+        cid: &ID,
         _range: std::ops::Range<u64>,
     ) -> Result<Option<Vec<u8>>> {
-        Ok(None)
+        crate::backend::validate_blob_cid(cid)?;
+        Err(blob_serving_unsupported())
     }
 
     /// Answer a blind availability query for explicitly named blobs.
     ///
     /// Returns one entry per requested CID, in order, from local storage only.
-    /// The default holds nothing.
+    /// The default returns an unsupported error, not a negative answer.
     async fn blob_availability(&self, cids: &[ID]) -> Result<Vec<bool>> {
         check_blob_availability_request(cids)?;
-        Ok(vec![false; cids.len()])
+        Err(blob_serving_unsupported())
     }
+}
+
+fn blob_serving_unsupported() -> Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "handler does not serve blobs",
+    )
+    .into()
 }
 
 /// Each slot covers one range or availability response at the full blob cap

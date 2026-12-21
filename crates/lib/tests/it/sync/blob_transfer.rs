@@ -18,7 +18,7 @@ use eidetica::{
     account::AccountSession,
     auth::crypto::{PublicKey, generate_keypair},
     backend::BackendError,
-    crdt::Doc,
+    crdt::{Doc, doc::path},
     entry::ID,
     store::DocStore,
     sync::{
@@ -130,12 +130,12 @@ struct Daemon {
 
 #[cfg(all(unix, feature = "service"))]
 impl Daemon {
-    async fn connect(node: &Node) -> Self {
+    async fn connect(instance: &Instance) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.path().join("blob.sock");
-        let service = eidetica::service::ServiceServer::bind(node.instance.clone(), socket.clone())
+        let service = eidetica::service::ServiceServer::bind(instance.clone(), socket.clone())
             .await
             .unwrap();
         let (shutdown, rx) = tokio::sync::watch::channel(());
@@ -161,6 +161,69 @@ impl Daemon {
     }
 }
 
+async fn disabled_sync(daemon: bool) {
+    let (instance, mut account) =
+        Instance::create_backend(test_backend().await, NewAccount::passwordless("receiver"))
+            .await
+            .unwrap();
+    assert!(instance.sync().is_none());
+    let key = account.get_default_key().unwrap();
+    let database = account.create_database(Doc::new(), &key).await.unwrap();
+    let cid = instance.put_blob(b"local bytes".to_vec()).await.unwrap();
+    #[cfg(all(unix, feature = "service"))]
+    let connected = if daemon {
+        Some(Daemon::connect(&instance).await)
+    } else {
+        None
+    };
+    #[cfg(all(unix, feature = "service"))]
+    let database = if let Some(remote) = &connected {
+        remote
+            .client
+            .login_account("receiver", "")
+            .await
+            .unwrap()
+            .open_database(database.root_id())
+            .await
+            .unwrap()
+    } else {
+        database
+    };
+    #[cfg(not(all(unix, feature = "service")))]
+    assert!(!daemon);
+    assert_eq!(
+        database
+            .get_blob_range(&cid, 0..5)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"local".as_slice())
+    );
+    let error = database
+        .get_blob_range(&ID::from_bytes(b"missing"), 0..5)
+        .await
+        .unwrap_err();
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(remote) = connected {
+        remote.stop().await;
+    }
+    assert!(
+        matches!(&error, eidetica::Error::Sync(e) if matches!(**e, SyncError::SyncNotEnabled)),
+        "expected SyncNotEnabled, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn blob_embedded_read_without_sync_keeps_local_hit_and_typed_miss() {
+    disabled_sync(false).await;
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn blob_daemon_read_without_sync_keeps_local_hit_and_typed_miss() {
+    disabled_sync(true).await;
+}
+
 async fn transfer_scenario(transport: Transport, daemon: bool) {
     let mut holder = Node::new("holder", transport).await;
     if matches!(transport, Transport::Http) {
@@ -180,7 +243,7 @@ async fn transfer_scenario(transport: Transport, daemon: bool) {
     let cid = ID::from_bytes(&data);
     #[cfg(all(unix, feature = "service"))]
     let connected = if daemon {
-        Some(Daemon::connect(&receiver).await)
+        Some(Daemon::connect(&receiver.instance).await)
     } else {
         None
     };
@@ -480,6 +543,107 @@ async fn blob_database_peers_only_with_unrelated_positive_control_and_address_fa
     holder.sync.stop_server().await.unwrap();
 }
 
+#[tokio::test]
+async fn blob_provider_preparation_cutoff_is_not_absence() {
+    let mut receiver = Node::new("receiver", Transport::Http).await;
+    let database = receiver.database().await;
+    let absent = fake_peer(StatusCode::NOT_FOUND, Vec::new()).await;
+    let absent_key = generate_keypair().1;
+    link(
+        &receiver.sync,
+        &absent_key,
+        absent.address.clone(),
+        Some(database.root_id()),
+    )
+    .await;
+    let cid = ID::from_bytes(b"wanted");
+    let root = database.root_id().to_string();
+
+    // At exactly 256 stored entries, an actual negative from the only
+    // eligible peer is definitive. Invalid keys must consume the scan budget.
+    let mut entries = vec!["not a peer key".to_string(); 255];
+    entries.push(absent_key.to_string());
+    for truncated in [false, true] {
+        if truncated {
+            entries.push("uninspected".into());
+        }
+        let txn = receiver.sync.sync_tree().new_transaction().await.unwrap();
+        txn.get_store::<DocStore>("trees")
+            .await
+            .unwrap()
+            .set_path(
+                path!(&root, "peer_pubkeys"),
+                serde_json::to_string(&entries).unwrap(),
+            )
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let answer = database.get_blob_range(&cid, 0..5).await;
+        if truncated {
+            let summary = attempt(answer.unwrap_err());
+            assert_eq!((summary.providers, summary.absent), (1, 1));
+        } else {
+            assert_eq!(answer.unwrap(), None);
+        }
+    }
+    assert_eq!(absent.hits.load(Ordering::SeqCst), 2);
+    receiver.sync.stop_server().await.unwrap();
+}
+
+#[tokio::test]
+async fn blob_route_preparation_does_not_dial_past_raw_scan_limit() {
+    let mut receiver = Node::new("receiver", Transport::Http).await;
+    let database = receiver.database().await;
+    let absent = fake_peer(StatusCode::NOT_FOUND, Vec::new()).await;
+    let key = generate_keypair().1;
+    link(
+        &receiver.sync,
+        &key,
+        absent.address.clone(),
+        Some(database.root_id()),
+    )
+    .await;
+    let other = fake_peer(StatusCode::NOT_FOUND, Vec::new()).await;
+    link(
+        &receiver.sync,
+        &generate_keypair().1,
+        other.address.clone(),
+        Some(database.root_id()),
+    )
+    .await;
+    // A configured route after the scan cap isn't tried. Unregistered
+    // transports count toward that cap, as do unconfigured HTTP hints.
+    for transport in ["unsupported", "http"] {
+        let mut routes: Vec<_> = (0..256)
+            .map(|n| Address::new(transport, format!("unused-{n}")))
+            .collect();
+        routes.push(absent.address.clone());
+        let txn = receiver.sync.sync_tree().new_transaction().await.unwrap();
+        txn.get_store::<DocStore>("peers")
+            .await
+            .unwrap()
+            .set_path(
+                path!(&key.to_string(), "addresses"),
+                serde_json::to_string(&routes).unwrap(),
+            )
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let answer = database
+            .get_blob_range(&ID::from_bytes(b"wanted"), 0..5)
+            .await;
+        assert_eq!(absent.hits.load(Ordering::SeqCst), 0);
+        let summary = attempt(answer.unwrap_err());
+        let unsupported = u32::from(transport == "unsupported");
+        assert_eq!(
+            (summary.providers, summary.absent, summary.unsupported),
+            (1 + unsupported, 1, unsupported)
+        );
+    }
+    assert_eq!(other.hits.load(Ordering::SeqCst), 2);
+    receiver.sync.stop_server().await.unwrap();
+}
+
 async fn failure_outcomes(daemon: bool) {
     let mut receiver = Node::new("receiver", Transport::Http).await;
     let database = receiver.database().await;
@@ -501,7 +665,7 @@ async fn failure_outcomes(daemon: bool) {
     }
     #[cfg(all(unix, feature = "service"))]
     let connected = if daemon {
-        Some(Daemon::connect(&receiver).await)
+        Some(Daemon::connect(&receiver.instance).await)
     } else {
         None
     };
@@ -552,6 +716,85 @@ async fn blob_embedded_provider_failure_outcomes_are_not_absence() {
 #[tokio::test]
 async fn blob_daemon_provider_failure_outcomes_are_not_absence() {
     failure_outcomes(true).await;
+}
+
+/// Implements only the original request method, like a pre-blob handler.
+struct SyncOnlyHandler(SyncHandlerImpl);
+
+#[async_trait]
+impl SyncHandler for SyncOnlyHandler {
+    async fn handle_request(
+        &self,
+        request: &SyncRequest,
+        context: &RequestContext,
+    ) -> SyncResponse {
+        self.0.handle_request(request, context).await
+    }
+}
+
+async fn unsupported_blob_handler(transport: Transport) {
+    let holder = Node::new("holder", transport).await;
+    let asker = Node::new("asker", transport).await;
+    let sync_only = transport.build();
+    sync_only
+        .start_server(Arc::new(SyncOnlyHandler(SyncHandlerImpl::new(
+            holder.instance.clone(),
+            holder.sync.sync_tree_root_id().clone(),
+        ))))
+        .await
+        .unwrap();
+    let legacy = transport.address(sync_only.get_server_address().unwrap());
+    let cid = ID::from_bytes(b"missing");
+    let cids = std::slice::from_ref(&cid);
+    // Both transports still support normal sync requests on this listener.
+    assert_eq!(
+        asker.sync.connect_to_peer(&legacy).await.unwrap(),
+        holder.pubkey()
+    );
+    // A capable handler can distinguish explicit absence from failure.
+    assert_eq!(
+        asker
+            .sync
+            .fetch_blob_range_from_peer(&holder.address, &cid, 0..5)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        asker
+            .sync
+            .query_blob_availability(&holder.address, cids)
+            .await
+            .unwrap(),
+        [false]
+    );
+    let range = asker
+        .sync
+        .fetch_blob_range_from_peer(&legacy, &cid, 0..5)
+        .await;
+    let availability = asker.sync.query_blob_availability(&legacy, cids).await;
+    assert_eq!(
+        asker.sync.connect_to_peer(&legacy).await.unwrap(),
+        holder.pubkey()
+    );
+    sync_only.stop_server().await.unwrap();
+    holder.sync.stop_server().await.unwrap();
+    asker.sync.stop_server().await.unwrap();
+    assert!(
+        matches!(&range, Err(eidetica::Error::Sync(e)) if matches!(**e, SyncError::Network(_)))
+            && matches!(&availability, Err(eidetica::Error::Sync(e)) if matches!(**e, SyncError::Network(_))),
+        "expected transport failures, got range={range:?}, availability={availability:?}"
+    );
+}
+
+#[tokio::test]
+async fn blob_http_legacy_handler_fails_instead_of_reporting_absence() {
+    unsupported_blob_handler(Transport::Http).await;
+}
+
+#[tokio::test]
+async fn blob_iroh_legacy_handler_fails_instead_of_reporting_absence() {
+    unsupported_blob_handler(Transport::Iroh).await;
 }
 
 struct CountingBlobHandler {
@@ -1116,7 +1359,7 @@ async fn blob_daemon_peer_receive_still_refuses_oversized_json_frame_and_keeps_c
     // 17 MiB is below the blob cap, but its JSON number array exceeds 64 MiB.
     let data = vec![255; 17 * 1024 * 1024];
     let cid = holder.instance.put_blob(data.clone()).await.unwrap();
-    let connected = Daemon::connect(&receiver).await;
+    let connected = Daemon::connect(&receiver.instance).await;
     let database = connected
         .client
         .login_account("receiver", "")

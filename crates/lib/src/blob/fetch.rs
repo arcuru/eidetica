@@ -4,9 +4,8 @@ use serde::{Deserialize, Serialize};
 
 /// Per-provider outcomes of an unsuccessful bounded read for one blob.
 ///
-/// Each queried candidate provider contributes exactly one outcome. Only a round in
-/// which every queried provider answered "absent" is an authoritative "no
-/// provider we asked holds it"; any other failure leaves the answer unknown.
+/// Each queried candidate provider contributes exactly one outcome. The counts
+/// describe queried providers only, not candidates hidden by a preparation limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobFetchAttempt {
     /// Candidate providers queried in the round.
@@ -19,7 +18,7 @@ pub struct BlobFetchAttempt {
     pub stalled: u32,
     /// Providers that returned bytes or a stream that failed verification.
     pub invalid: u32,
-    /// Providers with no address this Instance has a transport for.
+    /// Providers with no tried address this Instance has a transport for.
     pub unsupported: u32,
     /// Providers that failed for another reason.
     pub failed: u32,
@@ -32,6 +31,7 @@ impl BlobFetchAttempt {
     }
 
     /// Whether every provider queried answered that it lacks the blob.
+    /// This can be true for an incomplete round that returned an error.
     pub fn absent_from_all_queried(&self) -> bool {
         self.providers > 0 && self.absent == self.providers
     }
