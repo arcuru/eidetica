@@ -12,7 +12,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use axum::{Router, http::StatusCode, routing::post};
+use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
 use eidetica::{
     Database, FixedClock, GcOptions, Instance, NewAccount, Result,
     account::AccountSession,
@@ -955,6 +955,15 @@ async fn blob_http_missing_endpoint_is_unsupported_and_server_checks_named_bound
 
 #[tokio::test]
 async fn blob_outbound_task_capacity_is_bounded_without_blocking_engine_commands() {
+    assert_blob_outbound_capacity(false).await;
+}
+
+#[tokio::test]
+async fn blob_availability_cancellation_releases_outbound_capacity() {
+    assert_blob_outbound_capacity(true).await;
+}
+
+async fn assert_blob_outbound_capacity(query: bool) {
     let receiver = Node::new("receiver", Transport::Http).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = Address::http(listener.local_addr().unwrap().to_string());
@@ -962,14 +971,22 @@ async fn blob_outbound_task_capacity_is_bounded_without_blocking_engine_commands
     let release = Arc::new(tokio::sync::Notify::new());
     let notify = release.clone();
     let router = Router::new().route(
-        "/api/v0/blob",
+        if query {
+            "/api/v0/blob/has"
+        } else {
+            "/api/v0/blob"
+        },
         post(move || {
             let started = started.clone();
             let notify = notify.clone();
             async move {
                 started.send(()).await.unwrap();
                 notify.notified().await;
-                (StatusCode::NOT_FOUND, [("x-eidetica-blob", "0")])
+                if query {
+                    Json(serde_json::json!({ "available": [] })).into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, [("x-eidetica-blob", "0")]).into_response()
+                }
             }
         }),
     );
@@ -981,8 +998,20 @@ async fn blob_outbound_task_capacity_is_bounded_without_blocking_engine_commands
         let sync = receiver.sync.clone();
         let address = address.clone();
         tasks.push(tokio::spawn(async move {
-            sync.fetch_blob_range_from_peer(&address, &ID::from_bytes(b"stall"), 0..10)
-                .await
+            if query {
+                assert!(
+                    sync.query_blob_availability(&address, &[])
+                        .await?
+                        .is_empty()
+                );
+            } else {
+                assert!(
+                    sync.fetch_blob_range_from_peer(&address, &ID::from_bytes(b"stall"), 0..10)
+                        .await?
+                        .is_none()
+                );
+            }
+            Ok::<_, eidetica::Error>(())
         }));
     }
     for _ in 0..4 {
@@ -1006,16 +1035,38 @@ async fn blob_outbound_task_capacity_is_bounded_without_blocking_engine_commands
         .await
         .unwrap()
         .unwrap();
+
+    let abandoned = tasks.pop().unwrap();
+    abandoned.abort();
+    assert!(abandoned.await.unwrap_err().is_cancelled());
+    // The transport's read timeout is longer than this probe. Keep the other
+    // requests stalled so only cancellation can make a slot available.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match receiver
+                .sync
+                .query_blob_availability(&receiver.address, &[])
+                .await
+            {
+                Ok(answer) => break assert!(answer.is_empty()),
+                Err(error) if error.to_string().contains("capacity reached") => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("healthy availability request failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("caller cancellation should release its blob slot before the stalled peer replies");
+    assert!(tasks.iter().all(|task| !task.is_finished()));
+
     release.notify_waiters();
     for task in tasks {
-        assert!(
-            tokio::time::timeout(WAIT, task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap()
-                .is_none()
-        );
+        tokio::time::timeout(WAIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
     // Permits are released on actual task completion, not on command launch.
     assert_eq!(
