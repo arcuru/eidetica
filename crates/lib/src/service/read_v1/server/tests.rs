@@ -57,6 +57,10 @@ async fn challenged() -> Call {
     )
     .await
     .unwrap();
+    challenge(instance, false).await
+}
+
+async fn challenge(instance: Instance, accept: bool) -> Call {
     let key = key();
     let db = Database::create(&instance, key.clone(), Doc::new())
         .await
@@ -69,10 +73,9 @@ async fn challenged() -> Call {
         instance,
         producer: [1; 16],
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
-        // Stop at admission; no snapshot work is needed to observe the boundary.
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
-            false
+            accept
         })),
     };
     let (send, recv) = mpsc::channel(2);
@@ -80,7 +83,7 @@ async fn challenged() -> Call {
         .unwrap();
     let input = Streaming::new_request(
         ProstCodec::<ReadFrame, ReadInput>::default().decoder(),
-        Input(recv),
+        checked_request_body(tonic::body::Body::new(Input(recv))),
         None,
         Some(MESSAGE_BYTES),
     );
@@ -165,16 +168,61 @@ async fn proof_deadline_reclaims_permit_without_response_polling() {
     let mut call = challenged().await;
     // Do not poll past the challenge until after measuring permit ownership.
     tokio::time::sleep(PROOF_TIMEOUT + Duration::from_millis(1)).await;
-    let available = call.reads.available_permits();
+    assert_eq!(call.reads.available_permits(), ACTIVE_READS);
+    // Buffered input does not let an expired proof proceed to Capture.
+    call.send.try_send(call.proof).unwrap();
+    drop(call.send);
     let resumed = Instant::now();
     let error = call.response.next().await.unwrap().unwrap_err();
     assert_eq!(error.code(), Code::DeadlineExceeded);
+    assert_eq!(resumed.elapsed(), Duration::ZERO);
     assert_eq!(call.reads.available_permits(), ACTIVE_READS);
     assert_eq!(call.admitted.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        available,
-        ACTIVE_READS,
-        "additional wait after resume: {:?}",
-        resumed.elapsed()
-    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn proof_and_half_close_share_deadline() {
+    let mut call = challenged().await;
+    tokio::time::sleep(PROOF_TIMEOUT / 2).await;
+    call.send.try_send(call.proof).unwrap();
+    assert!(call.response.next().now_or_never().is_none());
+
+    tokio::time::sleep(PROOF_TIMEOUT / 2 + Duration::from_millis(1)).await;
+    assert_eq!(call.reads.available_permits(), ACTIVE_READS);
+    drop(call.send);
+    let resumed = Instant::now();
+    let error = call.response.next().await.unwrap().unwrap_err();
+    assert_eq!(error.code(), Code::DeadlineExceeded);
+    assert_eq!(resumed.elapsed(), Duration::ZERO);
+    assert_eq!(call.admitted.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn dropping_response_cancels_pending_capture() {
+    use crate::backend::database::Sqlite;
+
+    let backend = Sqlite::in_memory().await.unwrap();
+    let pool = backend.pool().clone();
+    let (instance, _) =
+        Instance::create_backend(Box::new(backend), NewAccount::passwordless("v1-admin"))
+            .await
+            .unwrap();
+    let engine = instance.require_local_engine().unwrap();
+    let mut call = challenge(instance.clone(), true).await;
+    // Hold in-memory SQLite's only connection to suspend Capture's frontier read.
+    let _connection = pool.acquire().await.unwrap();
+    tokio::time::pause();
+    let idle = Arc::strong_count(&engine);
+    call.send.try_send(call.proof).unwrap();
+    drop(call.send);
+    assert!(call.response.next().now_or_never().is_none());
+    assert_eq!(call.admitted.load(Ordering::Relaxed), 1);
+    assert_eq!(Arc::strong_count(&engine), idle + 1);
+
+    tokio::time::sleep(PROOF_TIMEOUT + Duration::from_millis(1)).await;
+    assert_eq!(call.reads.available_permits(), ACTIVE_READS - 1);
+    drop(call.response);
+    assert_eq!(Arc::strong_count(&engine), idle);
+    assert_eq!(call.reads.available_permits(), ACTIVE_READS);
 }

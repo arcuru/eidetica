@@ -25,24 +25,40 @@ pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
     } else {
         response
     };
-    response.map(|inner| CheckedBody {
-        inner,
-        header: [0; 5],
-        filled: 0,
-        remaining: 0,
-    })
+    response.map(|inner| CheckedBody::new(inner, Direction::Response))
 }
 
-// Tonic can accept OK trailers while still waiting for part of a message.
-// Track only gRPC boundaries; Tonic still checks compression, limits and missing trailers.
-pub(super) struct CheckedBody {
+#[derive(Clone, Copy)]
+enum Direction {
+    Request,
+    Response,
+}
+
+// Check gRPC message boundaries in both directions and status in response
+// trailers only. Tonic still checks compression, limits and missing trailers.
+pub(in crate::service::read_v1) struct CheckedBody {
     inner: Body,
+    direction: Direction,
     header: [u8; 5],
     filled: usize,
     remaining: usize,
 }
 
 impl CheckedBody {
+    pub(in crate::service::read_v1) fn request(inner: Body) -> Self {
+        Self::new(inner, Direction::Request)
+    }
+
+    fn new(inner: Body, direction: Direction) -> Self {
+        Self {
+            inner,
+            direction,
+            header: [0; 5],
+            filled: 0,
+            remaining: 0,
+        }
+    }
+
     fn observe(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
             if self.remaining != 0 {
@@ -77,7 +93,9 @@ impl HttpBody for CheckedBody {
             self.observe(data);
         } else if self.filled != 0 || self.remaining != 0 {
             return Poll::Ready(Some(Err(Status::internal("truncated gRPC message"))));
-        } else if let Some(trailers) = frame.as_ref().and_then(Frame::trailers_ref) {
+        } else if matches!(self.direction, Direction::Response)
+            && let Some(trailers) = frame.as_ref().and_then(Frame::trailers_ref)
+        {
             // Tonic reads only the first status. Details are only valid for
             // non-OK status; never let Tonic decode them on this path either.
             if !trailers.get_all(Status::GRPC_STATUS).iter().eq(["0"])

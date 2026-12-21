@@ -23,7 +23,7 @@ use super::{
     },
 };
 
-mod framing;
+pub(super) mod framing;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
