@@ -1,11 +1,18 @@
-use std::{path::PathBuf, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::Stream;
 use tokio::{
-    sync::{Semaphore, watch},
-    time::{Instant, timeout},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    task::JoinHandle,
+    time::{Instant, sleep_until, timeout_at},
 };
-use tonic::{Request, Response, Status, Streaming, transport::Server};
+use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, transport::Server};
+use tower::util::MapRequestLayer;
 
 use crate::{
     Instance,
@@ -14,7 +21,7 @@ use crate::{
     state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
 };
 
-use super::{ReadError, wire::*};
+use super::{ReadError, client::framing::CheckedBody, wire::*};
 
 #[cfg(test)]
 mod tests;
@@ -69,6 +76,9 @@ impl ReadServer {
             .max_concurrent_streams(16)
             .max_connection_age(Duration::from_secs(300))
             .max_connection_age_grace(PROOF_TIMEOUT)
+            .layer(MapRequestLayer::new(|request: http::Request<Body>| {
+                request.map(checked_request_body)
+            }))
             .add_service(
                 reads_server::ReadsServer::new(self.service)
                     .max_decoding_message_size(MESSAGE_BYTES)
@@ -79,6 +89,10 @@ impl ReadServer {
             })
             .await
     }
+}
+
+fn checked_request_body(body: Body) -> Body {
+    Body::new(CheckedBody::request(body))
 }
 
 type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
@@ -120,11 +134,9 @@ impl reads_server::Reads for ReadService {
         let instance = self.instance.clone();
         let admission = self.admission.clone();
         let producer = self.producer;
+        let query_lease = InputLease::new(permit);
         let response = async_stream::try_stream! {
-            // This is the response body future, not a detached producer. A
-            // reset/drop releases the permit and abandons the backend work.
-            let _permit = permit;
-            let query = match next_input(&mut input).await? {
+            let query = match query_lease.next_input(&mut input).await? {
                 Some(read_input::Frame::Query(q)) => q,
                 _ => Err(Status::invalid_argument("expected read query"))?,
             };
@@ -133,19 +145,25 @@ impl reads_server::Reads for ReadService {
                 Err(error) => { yield failure(error)?; return; }
             };
             let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
+            let proof_lease = InputLease::new(query_lease.take()?);
             yield frame(read_frame::Frame::Challenge(challenge.clone()));
-            let signature = match next_input(&mut input).await? {
+            let signature = match proof_lease.next_input(&mut input).await? {
                 Some(read_input::Frame::Signature(signature)) => signature,
                 _ => Err(Status::invalid_argument("expected proof"))?,
             };
-            if plan.key.verify(&plan.transcript(&challenge), &signature).is_err() {
+            let verified = plan.key.verify(&plan.transcript(&challenge), &signature).is_ok();
+            proof_lease.check_deadline()?;
+            if !verified {
                 yield failure(ReadError::Denied)?;
                 return;
             }
-            if next_input(&mut input).await?.is_some() {
+            if proof_lease.next_input(&mut input).await?.is_some() {
                 Err(Status::invalid_argument("request must end after proof"))?;
             }
             drop(input);
+            // Once admitted, only the response stream owns the permit and
+            // backend future. Dropping it cancels work and releases the slot.
+            let _permit = proof_lease.take()?;
             let deadline = Instant::now() + WORK_TIMEOUT;
             let context = match capture(&instance, admission.as_deref(), producer, plan, deadline).await {
                 Ok(context) => context,
@@ -162,15 +180,71 @@ impl reads_server::Reads for ReadService {
     }
 }
 
-async fn next_input(input: &mut Streaming<ReadInput>) -> Result<Option<read_input::Frame>, Status> {
-    timeout(PROOF_TIMEOUT, input.message())
-        .await
-        .map_err(|_| Status::deadline_exceeded("read proof timed out"))??
-        .map(|m| {
-            m.frame
-                .ok_or_else(|| Status::invalid_argument("unknown input frame"))
-        })
-        .transpose()
+// Output flow control can stop polling the response while it owns a slot.
+// Only permit expiry runs separately; request and backend work stay in the stream.
+struct InputLease {
+    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    deadline: Instant,
+    timer: JoinHandle<()>,
+}
+
+impl InputLease {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        let permit = Arc::new(Mutex::new(Some(permit)));
+        let deadline = Instant::now() + PROOF_TIMEOUT;
+        let weak = Arc::downgrade(&permit);
+        let timer = tokio::spawn(async move {
+            sleep_until(deadline).await;
+            if let Some(permit) = weak.upgrade() {
+                drop(permit.lock().unwrap().take());
+            }
+        });
+        Self {
+            permit,
+            deadline,
+            timer,
+        }
+    }
+
+    fn check_deadline(&self) -> Result<(), Status> {
+        if Instant::now() >= self.deadline {
+            return Err(proof_timed_out());
+        }
+        Ok(())
+    }
+
+    async fn next_input(
+        &self,
+        input: &mut Streaming<ReadInput>,
+    ) -> Result<Option<read_input::Frame>, Status> {
+        self.check_deadline()?;
+        let message = timeout_at(self.deadline, input.message()).await;
+        self.check_deadline()?;
+        message
+            .map_err(|_| proof_timed_out())??
+            .map(|m| {
+                m.frame
+                    .ok_or_else(|| Status::invalid_argument("unknown input frame"))
+            })
+            .transpose()
+    }
+
+    fn take(self) -> Result<OwnedSemaphorePermit, Status> {
+        let mut permit = self.permit.lock().unwrap();
+        self.check_deadline()?;
+        permit.take().ok_or_else(proof_timed_out)
+    }
+}
+
+impl Drop for InputLease {
+    fn drop(&mut self) {
+        self.timer.abort();
+        drop(self.permit.lock().unwrap().take());
+    }
+}
+
+fn proof_timed_out() -> Status {
+    Status::deadline_exceeded("read proof timed out")
 }
 
 fn frame(frame: read_frame::Frame) -> ReadFrame {
