@@ -78,21 +78,12 @@ enum PinnedSettings {
 /// delegated snapshot resolution so both paths classify missing history and
 /// deserialize settings identically.
 pub(crate) fn fold_settings_entries(entries: &[Entry]) -> Result<AuthSettings> {
-    fold_settings_data(
-        entries
-            .iter()
-            .filter_map(|entry| entry.data(SETTINGS).ok().map(Vec::as_slice)),
-    )
-}
-
-/// Fold the same ordered deltas when the caller retains only Settings data.
-pub(crate) fn fold_settings_data<'a>(
-    deltas: impl Iterator<Item = &'a [u8]>,
-) -> Result<AuthSettings> {
     let mut settings_doc = Doc::default();
-    for data in deltas {
-        let part = Doc::decode(data)?;
-        settings_doc = settings_doc.merge(&part)?;
+    for entry in entries {
+        if let Ok(data) = entry.data(SETTINGS) {
+            let part = Doc::decode(data)?;
+            settings_doc = settings_doc.merge(&part)?;
+        }
     }
     Ok(match settings_doc.get("auth") {
         Some(crate::crdt::doc::Value::Doc(auth_doc)) => auth_doc.clone().into(),
