@@ -130,6 +130,89 @@ mod tests {
         clean_end(&mut body, Instant::now() + CALL_TIMEOUT).await
     }
 
+    // Exercise Tonic's initial header parser as well as its streaming decoder.
+    async fn completion(
+        initial: bool,
+        statuses: &[&'static str],
+        details: bool,
+    ) -> Result<(), ReadError> {
+        use super::super::ReadsClient;
+
+        let mut metadata = http::HeaderMap::new();
+        for status in statuses {
+            metadata.append("grpc-status", http::HeaderValue::from_static(status));
+        }
+        if details {
+            metadata.insert(
+                "grpc-status-details-bin",
+                http::HeaderValue::from_static("!"),
+            );
+        }
+        let service = tower::service_fn(move |_| {
+            let mut frames = vec![Frame::data(Bytes::from_static(END))];
+            if !initial {
+                frames.push(Frame::trailers(metadata.clone()));
+            }
+            let mut response = http::Response::new(Body::new(Frames(frames.into_iter())));
+            if initial {
+                *response.headers_mut() = metadata.clone();
+            }
+            std::future::ready(Ok::<_, Status>(checked(response)))
+        });
+        let response = ReadsClient::new(service)
+            .read(tokio_stream::empty())
+            .await
+            .map_err(|_| ReadError::Incomplete)?;
+        finish(response.into_inner()).await
+    }
+
+    #[tokio::test]
+    async fn duplicate_ok_is_incomplete() {
+        assert!(matches!(
+            completion(false, &["0", "0"], false).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+
+    #[tokio::test]
+    async fn conflicting_status_is_incomplete() {
+        assert!(matches!(
+            completion(false, &["0", "13"], false).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_initial_details_are_incomplete() {
+        assert!(matches!(
+            completion(true, &["0"], true).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_trailer_details_are_incomplete() {
+        assert!(matches!(
+            completion(false, &["0"], true).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_a_single_ok_trailer_completes() {
+        completion(false, &["0"], false).await.unwrap();
+        for statuses in [&[][..], &["00"], &["0,13"], &["13", "0"]] {
+            assert!(matches!(
+                completion(false, statuses, false).await,
+                Err(ReadError::Incomplete)
+            ));
+        }
+        assert!(matches!(
+            completion(true, &["0"], false).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+
     #[tokio::test]
     async fn complete_split_and_coalesced_messages() {
         let joined = [START, END].concat();
