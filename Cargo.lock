@@ -1329,6 +1329,7 @@ dependencies = [
  "getrandom 0.4.3",
  "handle_trait",
  "hex",
+ "http-body",
  "hyper-util",
  "instability",
  "ipld-core",

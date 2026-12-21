@@ -1,6 +1,11 @@
-use std::{pin::Pin, time::Duration};
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use futures_util::Stream;
+use http_body::{Body as HttpBody, Frame};
 use tokio::{
     net::UnixListener,
     sync::{mpsc, oneshot, watch},
@@ -10,7 +15,7 @@ use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{
     Request, Response, Status, Streaming,
     body::Body,
-    codegen::http,
+    codegen::{Bytes, http},
     transport::{Endpoint, Server},
 };
 use tower::util::MapResponseLayer;
@@ -48,7 +53,7 @@ fn query(key: &DatabaseKey, database: &ID) -> Query {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Script {
     Complete,
     ChangedProducer,
@@ -57,12 +62,66 @@ enum Script {
     MissingStartCut,
     EarlyLimit,
     EarlyLimitLostTrailers,
+    DeniedAfterProof,
+    LimitAfterStart,
     MissingTerminal,
     LostTrailers,
 }
 
 #[derive(Clone, Copy)]
 struct ScriptedRead;
+
+#[derive(Clone, Copy, Debug)]
+enum ResponseFraming {
+    Original,
+    Chunked,
+    PartialHeader,
+    PartialPayload,
+}
+
+struct FramedBody {
+    inner: Body,
+    queued: Option<Frame<Bytes>>,
+    framing: ResponseFraming,
+}
+
+impl HttpBody for FramedBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        if let Some(frame) = self.queued.take() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        let mut frame = match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => frame,
+            other => return other,
+        };
+        if let Some(data) = frame.data_mut().filter(|data| data.len() > 2) {
+            // Split within the gRPC header to exercise reassembly across DATA frames.
+            let head = Frame::data(data.split_to(2));
+            self.queued = Some(frame);
+            frame = head;
+        } else if let Some(trailers) = frame.trailers_ref() {
+            assert_eq!(trailers["grpc-status"], "0");
+            // Preserve Tonic's genuine OK trailers, inserting only DATA before them.
+            let suffix: &'static [u8] = match self.framing {
+                ResponseFraming::Original => unreachable!(),
+                ResponseFraming::Chunked => &[],
+                ResponseFraming::PartialHeader => &[0, 0],
+                ResponseFraming::PartialPayload => &[0, 0, 0, 0, 2, 0x0a],
+            };
+            if !suffix.is_empty() {
+                self.queued = Some(frame);
+                frame = Frame::data(Bytes::from_static(suffix));
+            }
+        }
+        Poll::Ready(Some(Ok(frame)))
+    }
+}
 
 #[tonic::async_trait]
 impl reads_server::Reads for Script {
@@ -113,6 +172,10 @@ impl reads_server::Reads for Script {
             assert_eq!(hex::encode(proof), CAPTURE_PROOF);
             let tail = input.message().await?;
             assert!(tail.is_none());
+            if matches!(script, Script::DeniedAfterProof) {
+                yield frame(Frame::End(End { outcome: Outcome::Denied.into(), context: None }));
+                return;
+            }
             let mut context = plan.wire_context(PRODUCER, &Cut::from([plan.database.clone()]));
             match script {
                 Script::OversizedStart => {
@@ -124,6 +187,10 @@ impl reads_server::Reads for Script {
             }
             yield frame(Frame::Start(context.clone()));
             if matches!(script, Script::MissingTerminal) {
+                return;
+            }
+            if matches!(script, Script::LimitAfterStart) {
+                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
                 return;
             }
             yield frame(Frame::End(End { outcome: Outcome::Complete.into(), context: Some(context) }));
@@ -156,6 +223,23 @@ async fn scripted_capture_with_status(
     initial_ok: bool,
     omit_trailers: bool,
 ) -> Result<super::Source, ReadError> {
+    scripted_capture_response(
+        script,
+        key,
+        initial_ok,
+        omit_trailers,
+        ResponseFraming::Original,
+    )
+    .await
+}
+
+async fn scripted_capture_response(
+    script: Script,
+    key: DatabaseKey,
+    initial_ok: bool,
+    omit_trailers: bool,
+    framing: ResponseFraming,
+) -> Result<super::Source, ReadError> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -176,6 +260,15 @@ async fn scripted_capture_with_status(
                             response = response.map(|body| {
                                 let data = axum::body::Body::new(body).into_data_stream();
                                 Body::new(axum::body::Body::from_stream(data))
+                            });
+                        }
+                        if !matches!(framing, ResponseFraming::Original) {
+                            response = response.map(|inner| {
+                                Body::new(FramedBody {
+                                    inner,
+                                    queued: None,
+                                    framing,
+                                })
                             });
                         }
                     }
@@ -269,6 +362,56 @@ async fn capture_requires_terminal_and_clean_trailers() {
     }
     let result = scripted_capture_with_status(Script::EarlyLimit, key(), false, true).await;
     assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+}
+
+async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
+    use crate::state::{ReadContext, ReadScope};
+
+    let database = ID::parse(FIXTURE_DB).unwrap();
+    let at = ReadContext::at(database.clone(), Cut::from([database]), ReadScope::Verified);
+    let mut mismatches = Vec::new();
+    for script in [
+        Script::Complete,
+        Script::EarlyLimit,
+        Script::DeniedAfterProof,
+        Script::LimitAfterStart,
+    ] {
+        let result = scripted_capture_response(script, key(), false, false, framing).await;
+        let (expected, matches) = if matches!(framing, ResponseFraming::Chunked) {
+            match script {
+                Script::Complete => (
+                    "the exact captured source",
+                    matches!(&result, Ok(source) if source.at == at && source.producer == PRODUCER),
+                ),
+                Script::EarlyLimit | Script::LimitAfterStart => {
+                    ("Limit", matches!(result, Err(ReadError::Limit)))
+                }
+                Script::DeniedAfterProof => ("Denied", matches!(result, Err(ReadError::Denied))),
+                _ => unreachable!(),
+            }
+        } else {
+            ("Incomplete", matches!(result, Err(ReadError::Incomplete)))
+        };
+        if !matches {
+            mismatches.push(format!(
+                "{framing:?}, {script:?}: expected {expected}, got {result:?}"
+            ));
+        }
+    }
+    mismatches
+}
+
+#[tokio::test]
+async fn capture_accepts_complete_chunked_responses() {
+    let mismatches = capture_framing_mismatches(ResponseFraming::Chunked).await;
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[tokio::test]
+async fn capture_rejects_incomplete_framing_with_ok_trailers() {
+    let mut mismatches = capture_framing_mismatches(ResponseFraming::PartialHeader).await;
+    mismatches.extend(capture_framing_mismatches(ResponseFraming::PartialPayload).await);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[tokio::test]
