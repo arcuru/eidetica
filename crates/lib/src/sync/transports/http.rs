@@ -137,6 +137,7 @@ fn timeout_error(error: &reqwest::Error, address: &str) -> Option<SyncError> {
 /// overhead for any realistic blob, so a response larger than this is a
 /// misbehaving peer and is rejected rather than buffered unbounded.
 const BAO_STREAM_SLACK: u64 = 1024 * 1024;
+const BLOB_AVAILABILITY_RESPONSE_BUDGET: u64 = 64 * 1024;
 
 // Distinguish a blob miss from an older peer's missing HTTP endpoint.
 const BLOB_PROTOCOL_HEADER: &str = "x-eidetica-blob";
@@ -150,6 +151,27 @@ pub(super) fn blob_stream_budget(range: &Range<u64>) -> u64 {
         .saturating_sub(range.start)
         .min(crate::backend::DEFAULT_MAX_BLOB_BYTES as u64)
         .saturating_add(BAO_STREAM_SLACK)
+}
+
+#[derive(Debug)]
+enum BlobBodyError {
+    OverBudget,
+    Read(reqwest::Error),
+}
+
+/// Read the body under its cumulative wire limit, before decoding any payload.
+async fn read_blob_body(
+    mut response: reqwest::Response,
+    budget: u64,
+) -> std::result::Result<Vec<u8>, BlobBodyError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(BlobBodyError::Read)? {
+        if (body.len() as u64).saturating_add(chunk.len() as u64) > budget {
+            return Err(BlobBodyError::OverBudget);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Persistable configuration for the HTTP transport.
@@ -463,7 +485,7 @@ impl SyncTransport for HttpTransport {
             end: range.end,
         };
 
-        let mut response = self.client.post(url).json(&req).send().await.map_err(|e| {
+        let response = self.client.post(url).json(&req).send().await.map_err(|e| {
             timeout_error(&e, &address.address).unwrap_or_else(|| SyncError::ConnectionFailed {
                 address: address.address.clone(),
                 reason: e.to_string(),
@@ -493,29 +515,21 @@ impl SyncTransport for HttpTransport {
             .into());
         }
 
-        // Bounded read: the verified stream for this range is at most the range
-        // length (capped at the blob limit) plus bao overhead. A chunk-by-chunk
-        // budget bounds memory even if the peer misbehaves. This is the
-        // *only* peer blob-fetch path — whole-blob fetches ride it with a
-        // `0..cap` range — so the receive is always bounded (no unbounded
-        // whole-blob buffering, the memory-DoS that the removed JSON blob path
-        // had).
-        let budget = blob_stream_budget(&range);
-        let mut buf: Vec<u8> = Vec::new();
-        // A peer that stalls mid-stream hits the shared read timeout here and
-        // is reported as a timeout, as for `send_request`.
-        while let Some(chunk) = response.chunk().await.map_err(|e| {
-            timeout_error(&e, &address.address)
-                .unwrap_or_else(|| SyncError::Network(format!("Failed to read blob stream: {e}")))
-        })? {
-            if buf.len() as u64 + chunk.len() as u64 > budget {
-                return Err(crate::backend::errors::BackendError::BlobStreamInvalid {
-                    cid: cid.clone(),
+        let buf = read_blob_body(response, blob_stream_budget(&range))
+            .await
+            .map_err(|error| -> crate::Error {
+                match error {
+                    BlobBodyError::OverBudget => {
+                        crate::backend::errors::BackendError::BlobStreamInvalid { cid: cid.clone() }
+                            .into()
+                    }
+                    BlobBodyError::Read(e) => timeout_error(&e, &address.address)
+                        .unwrap_or_else(|| {
+                            SyncError::Network(format!("Failed to read blob stream: {e}"))
+                        })
+                        .into(),
                 }
-                .into());
-            }
-            buf.extend_from_slice(&chunk);
-        }
+            })?;
 
         // Decode + verify against the CID; tampered/wrong bytes are rejected.
         let bytes = crate::blob::bao::decode_range(cid, range, &buf)?;
@@ -531,7 +545,7 @@ impl SyncTransport for HttpTransport {
         }
         crate::sync::handler::check_blob_availability_request(cids)?;
         let url = http_endpoint(&address.address, "/api/v0/blob/has")?;
-        let mut response = self
+        let response = self
             .client
             .post(url)
             .json(&BlobAvailabilityRequest {
@@ -552,18 +566,15 @@ impl SyncTransport for HttpTransport {
             ))
             .into());
         }
-        let mut payload = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| {
-            timeout_error(&e, &address.address).unwrap_or_else(|| SyncError::Network(e.to_string()))
-        })? {
-            if payload.len().saturating_add(chunk.len()) > 64 * 1024 {
-                return Err(SyncError::InvalidData(
+        let payload = read_blob_body(response, BLOB_AVAILABILITY_RESPONSE_BUDGET)
+            .await
+            .map_err(|error| match error {
+                BlobBodyError::OverBudget => SyncError::InvalidData(
                     "blob availability response exceeded its receive budget".into(),
-                )
-                .into());
-            }
-            payload.extend_from_slice(&chunk);
-        }
+                ),
+                BlobBodyError::Read(e) => timeout_error(&e, &address.address)
+                    .unwrap_or_else(|| SyncError::Network(e.to_string())),
+            })?;
         let answer: BlobAvailabilityResponse = serde_json::from_slice(&payload)
             .map_err(|e| SyncError::SerializationError(e.to_string()))?;
         check_availability_answer(cids, answer)
@@ -897,15 +908,70 @@ mod blob_budget_tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    #[test]
+    fn blob_range_with_unbounded_end_still_has_a_receive_cap() {
+        let cap = crate::backend::DEFAULT_MAX_BLOB_BYTES as u64;
+        assert_eq!(blob_stream_budget(&(100..107)), 7 + BAO_STREAM_SLACK);
+        assert_eq!(blob_stream_budget(&(100..u64::MAX)), cap + BAO_STREAM_SLACK);
+    }
+
     #[tokio::test]
-    async fn blob_range_with_unbounded_end_still_has_a_receive_cap() {
+    async fn blob_body_limit_is_cumulative_and_checked_before_decoding() {
+        use axum::body::{Body, Bytes};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v0/blob", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/api/v0/blob",
+            post(|| async {
+                Body::from_stream(futures_util::stream::iter(
+                    [b"abc", b"def"]
+                        .map(|chunk| Ok::<_, std::io::Error>(Bytes::from_static(chunk))),
+                ))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = build_client().unwrap();
+        let read = |budget| {
+            let (client, url) = (&client, &url);
+            async move {
+                let response = client.post(url).send().await.unwrap();
+                read_blob_body(response, budget).await
+            }
+        };
+        let (exact, over) = tokio::time::timeout(Duration::from_secs(5), async {
+            (read(6).await, read(5).await)
+        })
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(exact.unwrap(), b"abcdef");
+        assert!(
+            matches!(over, Err(BlobBodyError::OverBudget)),
+            "expected cumulative over-budget rejection, got {over:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn blob_availability_budget_is_distinct_from_json_and_cardinality() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = Address::http(listener.local_addr().unwrap().to_string());
-        // An intentionally invalid stream whose zero size would decode as
-        // empty. The receive budget must reject it before Bao is consulted.
-        let body =
-            vec![0u8; crate::backend::DEFAULT_MAX_BLOB_BYTES + BAO_STREAM_SLACK as usize + 1];
-        let router = Router::new().route("/api/v0/blob", post(move || async move { body }));
+        let exact_cid = ID::from_bytes(b"exact");
+        let exact = exact_cid.clone();
+        let router = Router::new().route(
+            "/api/v0/blob/has",
+            post(
+                move |ExtractJson(req): ExtractJson<BlobAvailabilityRequest>| async move {
+                    // Valid JSON with one answer in both cases; only the wire size differs.
+                    let len = 64 * 1024 + usize::from(req.cids != [exact]);
+                    let mut body = br#"{"available":[true]}"#.to_vec();
+                    body.resize(len, b' ');
+                    body
+                },
+            ),
+        );
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
@@ -914,18 +980,21 @@ mod blob_budget_tests {
             bind_address: None,
             client: build_client().unwrap(),
         };
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            transport.fetch_blob_range(&address, &ID::from_bytes(b"blob"), 0..u64::MAX),
-        )
-        .await;
+        let (exact, over) = tokio::time::timeout(Duration::from_secs(5), async {
+            (
+                transport.query_blobs(&address, &[exact_cid]).await,
+                transport
+                    .query_blobs(&address, &[ID::from_bytes(b"over")])
+                    .await,
+            )
+        })
+        .await
+        .unwrap();
         server.abort();
-        let error = result
-            .expect("bounded receive finishes")
-            .expect_err("over-cap body must be refused");
+        assert_eq!(exact.unwrap(), [true]);
         assert!(
-            matches!(error, crate::Error::Backend(ref e) if matches!(**e, crate::backend::errors::BackendError::BlobStreamInvalid { .. })),
-            "{error:?}"
+            matches!(&over, Err(crate::Error::Sync(e)) if matches!(e.as_ref(), SyncError::InvalidData(reason) if reason == "blob availability response exceeded its receive budget")),
+            "{over:?}"
         );
     }
 }

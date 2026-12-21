@@ -767,15 +767,13 @@ async fn invalid_streams(transport: Transport) {
             .unwrap(),
         Some(vec![37; 100])
     );
+    let wrong_cid = ID::from_bytes(b"wrong logical CID");
+    let wrong = client
+        .fetch_blob_range(&address, &wrong_cid, 40_000..40_100)
+        .await;
     assert!(
-        client
-            .fetch_blob_range(
-                &address,
-                &ID::from_bytes(b"wrong logical CID"),
-                40_000..40_100
-            )
-            .await
-            .is_err()
+        matches!(&wrong, Err(eidetica::Error::Backend(e)) if matches!(e.as_ref(), BackendError::BlobStreamInvalid { cid: rejected } if rejected == &wrong_cid)),
+        "{transport:?}: {wrong:?}"
     );
     good.stop_server().await.unwrap();
     let mut tampered = valid.clone();
@@ -785,19 +783,18 @@ async fn invalid_streams(transport: Transport) {
     let truncated = valid[..valid.len() - 1].to_vec();
     // An unproved short size must not turn a requested nonempty range into
     // successful empty bytes. The declared size itself needs CID authentication.
-    for stream in [
-        0u64.to_le_bytes().to_vec(),
-        1u64.to_le_bytes().to_vec(),
-        tampered,
-        size,
-        truncated,
-        vec![0; 1_048_677],
+    for (stream, too_large) in [
+        (0u64.to_le_bytes().to_vec(), false),
+        (1u64.to_le_bytes().to_vec(), false),
+        (tampered, false),
+        (size, true),
+        (truncated, false),
     ] {
         let server = transport.build();
         server
             .start_server(Arc::new(BadHandler {
                 stream,
-                available: vec![true, false],
+                available: Vec::new(),
             }))
             .await
             .unwrap();
@@ -807,43 +804,63 @@ async fn invalid_streams(transport: Transport) {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, eidetica::Error::Backend(ref e) if matches!(**e, BackendError::BlobStreamInvalid {..} | BackendError::BlobTooLarge {..})),
+            matches!(&error, eidetica::Error::Backend(e) if match e.as_ref() {
+                BackendError::BlobTooLarge { .. } => too_large,
+                BackendError::BlobStreamInvalid { cid: rejected } => !too_large && rejected == &cid,
+                _ => false,
+            }),
             "{transport:?}: {error:?}"
-        );
-        assert!(
-            client
-                .query_blobs(&address, std::slice::from_ref(&cid))
-                .await
-                .is_err(),
-            "extra availability result must be refused"
         );
         server.stop_server().await.unwrap();
     }
+    // The same oversize declaration would be BlobTooLarge if passed to Bao.
+    // Padding beyond the wire budget must instead be rejected by the transport.
+    let mut over_budget = u64::MAX.to_le_bytes().to_vec();
+    over_budget.resize(1024 * 1024 + 100 + 1, 0);
     let oversized = transport.build();
     oversized
         .start_server(Arc::new(BadHandler {
-            stream: Vec::new(),
-            available: vec![true; 20_000],
+            stream: over_budget,
+            available: Vec::new(),
         }))
         .await
         .unwrap();
     let address = transport.address(oversized.get_server_address().unwrap());
+    let result = client
+        .fetch_blob_range(&address, &cid, 40_000..40_100)
+        .await;
     assert!(
-        client
-            .query_blobs(&address, std::slice::from_ref(&cid))
-            .await
-            .is_err()
+        matches!(&result, Err(eidetica::Error::Backend(e)) if matches!(e.as_ref(), BackendError::BlobStreamInvalid { cid: rejected } if rejected == &cid)),
+        "{transport:?}: expected wire-budget rejection, got {result:?}"
     );
     oversized.stop_server().await.unwrap();
+
+    let extra_answers = transport.build();
+    extra_answers
+        .start_server(Arc::new(BadHandler {
+            stream: Vec::new(),
+            available: vec![true, false],
+        }))
+        .await
+        .unwrap();
+    let address = transport.address(extra_answers.get_server_address().unwrap());
+    let result = client
+        .query_blobs(&address, std::slice::from_ref(&cid))
+        .await;
+    assert!(
+        matches!(&result, Err(eidetica::Error::Sync(e)) if matches!(e.as_ref(), SyncError::UnexpectedResponse { .. })),
+        "extra availability result must be refused: {result:?}"
+    );
+    extra_answers.stop_server().await.unwrap();
     client.stop_server().await.unwrap();
     holder.sync.stop_server().await.unwrap();
 }
 #[tokio::test]
-async fn blob_http_rejects_proof_size_truncation_receive_limit_and_extra_answers() {
+async fn blob_http_distinguishes_receive_limit_proof_and_cardinality_errors() {
     invalid_streams(Transport::Http).await;
 }
 #[tokio::test]
-async fn blob_iroh_rejects_proof_size_truncation_receive_limit_and_extra_answers() {
+async fn blob_iroh_distinguishes_receive_limit_proof_and_cardinality_errors() {
     invalid_streams(Transport::Iroh).await;
 }
 

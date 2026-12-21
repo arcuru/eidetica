@@ -241,7 +241,7 @@ pub(crate) fn decode_range(cid: &ID, range: Range<u64>, encoded: &[u8]) -> Resul
     let iter = DecodeResponseIter::new(root, tree, std::io::Cursor::new(body), &ranges);
 
     // Buffer only the verified chunk-aligned proof window (one final leaf
-    // for empty reads), then slice out the requested bytes.
+    // for empty reads), then trim it to the requested bytes.
     let window_start = chunk_floor(proof.start);
     let mut window: Vec<u8> = Vec::new();
     for item in iter {
@@ -271,7 +271,17 @@ pub(crate) fn decode_range(cid: &ID, range: Range<u64>, encoded: &[u8]) -> Resul
     }
     let lo = (start - window_start) as usize;
     let hi = (end - window_start) as usize;
-    Ok(window[lo..hi].to_vec())
+    Ok(trim_verified_window(window, lo..hi))
+}
+
+/// Return the requested bytes without allocating another buffer for them.
+fn trim_verified_window(mut window: Vec<u8>, range: Range<usize>) -> Vec<u8> {
+    let len = range.len();
+    if range.start != 0 {
+        window.copy_within(range, 0);
+    }
+    window.truncate(len);
+    window
 }
 
 /// Largest chunk-group boundary at or below `pos` (bytes).
@@ -305,6 +315,18 @@ mod tests {
         let encoded = encode_range(&data, range.clone());
         let got = decode_range(&cid, range.clone(), &encoded).unwrap();
         assert_eq!(got, &data[range.start as usize..range.end as usize]);
+    }
+
+    #[test]
+    fn trim_reuses_the_verified_window_allocation() {
+        for range in [0..64, 0..13, 11..23] {
+            let window = blob(64);
+            let expected = window[range.clone()].to_vec();
+            let ptr = window.as_ptr();
+            let trimmed = trim_verified_window(window, range);
+            assert_eq!(trimmed, expected);
+            assert_eq!(trimmed.as_ptr(), ptr);
+        }
     }
 
     #[test]

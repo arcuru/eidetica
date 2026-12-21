@@ -849,14 +849,14 @@ impl IrohTransport {
 
     /// Send one blob-protocol request and read at most `limit` payload bytes.
     ///
-    /// Returns the status byte and payload. One deadline covers the exchange,
+    /// Returns the status-prefixed payload. One deadline covers the exchange,
     /// so a peer that stalls mid-stream is reported as a request timeout.
     async fn blob_exchange(
         &self,
         address: &Address,
         request: &BlobWireRequest,
         limit: u64,
-    ) -> Result<(u8, Vec<u8>)> {
+    ) -> Result<Vec<u8>> {
         let conn = self.connect(address, BLOB_ALPN).await?;
         let request_bytes = serde_json::to_vec(request)
             .map_err(|e| SyncError::SerializationError(e.to_string()))?;
@@ -885,16 +885,13 @@ impl IrohTransport {
         })
         .await;
         conn.close(0u32.into(), b"done");
-        let mut response = exchange.map_err(|_| SyncError::Timeout {
-            address: address.address.clone(),
-            phase: TimeoutPhase::Request,
-            elapsed: REQUEST_TIMEOUT,
-        })??;
-        if response.is_empty() {
-            return Err(SyncError::Network("empty blob response".to_string()).into());
-        }
-        let status = response.remove(0);
-        Ok((status, response))
+        exchange
+            .map_err(|_| SyncError::Timeout {
+                address: address.address.clone(),
+                phase: TimeoutPhase::Request,
+                elapsed: REQUEST_TIMEOUT,
+            })?
+            .map_err(Into::into)
     }
 
     /// Handle an incoming bidirectional stream.
@@ -1065,7 +1062,7 @@ impl SyncTransport for IrohTransport {
         });
         // An over-budget stream fails the bounded read, which is reported the
         // same way as a stream that does not verify.
-        let (status, stream) = match self.blob_exchange(address, &request, budget).await {
+        let response = match self.blob_exchange(address, &request, budget).await {
             Err(crate::Error::Sync(e)) if matches!(*e, SyncError::Network(ref m) if *m == BLOB_RESPONSE_OVER_BUDGET) =>
             {
                 return Err(crate::backend::errors::BackendError::BlobStreamInvalid {
@@ -1075,8 +1072,9 @@ impl SyncTransport for IrohTransport {
             }
             other => other?,
         };
+        let (status, stream) = split_blob_response(&response)?;
         match status {
-            blob_status::OK => Ok(Some(crate::blob::bao::decode_range(cid, range, &stream)?)),
+            blob_status::OK => Ok(Some(crate::blob::bao::decode_range(cid, range, stream)?)),
             blob_status::ABSENT => Ok(None),
             other => Err(blob_status_error(other)),
         }
@@ -1087,13 +1085,14 @@ impl SyncTransport for IrohTransport {
         let request = BlobWireRequest::Availability(BlobAvailabilityRequest {
             cids: cids.to_vec(),
         });
-        let (status, payload) = self
+        let response = self
             .blob_exchange(address, &request, MAX_BLOB_REQUEST_BYTES as u64)
             .await?;
+        let (status, payload) = split_blob_response(&response)?;
         if status != blob_status::OK {
             return Err(blob_status_error(status));
         }
-        let answer: BlobAvailabilityResponse = serde_json::from_slice(&payload)
+        let answer: BlobAvailabilityResponse = serde_json::from_slice(payload)
             .map_err(|e| SyncError::SerializationError(e.to_string()))?;
         super::http::check_availability_answer(cids, answer)
     }
@@ -1105,6 +1104,14 @@ impl SyncTransport for IrohTransport {
     fn get_server_address(&self) -> Result<String> {
         self.server_state.get_address().map_err(|e| e.into())
     }
+}
+
+/// Borrow the payload in place rather than shifting it past the status byte.
+fn split_blob_response(response: &[u8]) -> Result<(u8, &[u8])> {
+    let (&status, payload) = response
+        .split_first()
+        .ok_or_else(|| SyncError::Network("empty blob response".to_string()))?;
+    Ok((status, payload))
 }
 
 /// The error for a non-success blob-protocol status byte.
@@ -1120,6 +1127,102 @@ fn blob_status_error(status: u8) -> crate::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entry::ID;
+
+    /// Pair one real client exchange with a loopback reply under the blob ALPN.
+    async fn with_blob_reply<T>(
+        endpoint: &Endpoint,
+        reply: &[u8],
+        client: impl Future<Output = T>,
+    ) -> T {
+        let peer = async {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            recv.read_to_end(MAX_BLOB_REQUEST_BYTES).await.unwrap();
+            send.write_all(reply).await.unwrap();
+            send.finish().unwrap();
+            // Keep the connection alive until the client has read or refused the reply.
+            let _ = send.stopped().await;
+        };
+        let ((), result) = timeout(Duration::from_secs(10), async {
+            tokio::join!(peer, client)
+        })
+        .await
+        .unwrap();
+        result
+    }
+
+    async fn blob_budget_peer() -> (Endpoint, Address) {
+        let peer = IrohTransport::builder()
+            .loopback_for_tests(0)
+            .build()
+            .unwrap();
+        let endpoint = peer.ensure_endpoint().await.unwrap();
+        let ticket = EndpointTicket::new(peer.advertised_endpoint_addr(&endpoint));
+        (endpoint, Address::iroh(ticket.encode_string()))
+    }
+
+    #[tokio::test]
+    async fn blob_range_budget_excludes_status_and_precedes_bao() {
+        let (peer, address) = blob_budget_peer().await;
+        let client = IrohTransport::builder()
+            .loopback_for_tests(0)
+            .build()
+            .unwrap();
+        let request = BlobWireRequest::Range(BlobRangeRequest {
+            cid: ID::from_bytes(b"blob"),
+            start: 0,
+            end: 4,
+        });
+        let exchange =
+            |reply| with_blob_reply(&peer, reply, client.blob_exchange(&address, &request, 4));
+        let exact = exchange(&[blob_status::OK, 1, 2, 3, 4]).await.unwrap();
+        let (status, payload) = split_blob_response(&exact).unwrap();
+        assert_eq!(status, blob_status::OK);
+        assert_eq!(payload, [1, 2, 3, 4]);
+        assert_eq!(payload.as_ptr(), exact[1..].as_ptr());
+
+        let over = exchange(&[blob_status::OK, 1, 2, 3, 4, 5]).await;
+        assert!(
+            matches!(&over, Err(crate::Error::Sync(e)) if matches!(e.as_ref(), SyncError::Network(reason) if reason == BLOB_RESPONSE_OVER_BUDGET)),
+            "{over:?}"
+        );
+        let absent = exchange(&[blob_status::ABSENT]).await.unwrap();
+        assert_eq!(
+            split_blob_response(&absent).unwrap(),
+            (blob_status::ABSENT, &[][..])
+        );
+        let empty = exchange(&[]).await.unwrap();
+        let error = split_blob_response(&empty).unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(reason) if reason == "empty blob response")),
+            "{error:?}"
+        );
+        peer.close().await;
+    }
+
+    #[tokio::test]
+    async fn blob_availability_budget_is_distinct_from_json_and_cardinality() {
+        let (peer, address) = blob_budget_peer().await;
+        let client = IrohTransport::builder()
+            .loopback_for_tests(0)
+            .build()
+            .unwrap();
+        let cids = [ID::from_bytes(b"blob")];
+        let mut reply = vec![blob_status::OK];
+        reply.extend_from_slice(br#"{"available":[true]}"#);
+        // Valid JSON with one answer in both cases; only the wire size differs.
+        reply.resize(1 + 64 * 1024, b' ');
+        let exact = with_blob_reply(&peer, &reply, client.query_blobs(&address, &cids)).await;
+        assert_eq!(exact.unwrap(), [true]);
+        reply.push(b' ');
+        let over = with_blob_reply(&peer, &reply, client.query_blobs(&address, &cids)).await;
+        assert!(
+            matches!(&over, Err(crate::Error::Sync(e)) if matches!(e.as_ref(), SyncError::Network(reason) if reason == BLOB_RESPONSE_OVER_BUDGET)),
+            "{over:?}"
+        );
+        peer.close().await;
+    }
 
     // Iroh exposes these settings through Builder's Debug, but has no getters.
     // Inspect only configuration markers, without binding or printing key material.
