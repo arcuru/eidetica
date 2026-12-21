@@ -6,6 +6,47 @@ use eidetica::{
 };
 
 #[tokio::test]
+async fn blob_fetch_range_uses_the_opened_handle_connection_and_identity() -> eidetica::Result<()> {
+    let (socket, _shutdown, server, _dir) = start_test_server().await;
+    let mut owner = server.login_account("admin", "").await?;
+    let login_key = owner.get_default_key()?;
+    let other_key = owner.add_private_key(None).await?;
+    assert_ne!(login_key, other_key);
+    let ordinary = owner.create_database(Doc::new(), &login_key).await?;
+    let other = owner.create_database(Doc::new(), &other_key).await?;
+    let cid = server.put_blob(b"held locally".to_vec()).await?;
+
+    let url = format!("unix://{}", socket.display());
+    let client = Instance::connect(&url).await?;
+    let account = client.login_account("admin", "").await?;
+    let ordinary = account.open_database(ordinary.root_id()).await?;
+    assert_eq!(
+        ordinary.get_blob_range(&cid, 0..4).await?,
+        Some(b"held".to_vec())
+    );
+
+    // Register the per-Database key only on the connection used by the handle.
+    let second = Instance::connect(&url).await?;
+    let account = second.login_account("admin", "").await?;
+    let signed = account
+        .open_database_with_key(other.root_id(), &other_key)
+        .await?;
+    let read_handle = Database::open_remote(
+        &client,
+        second.remote_connection().unwrap(),
+        other.root_id(),
+        signed.auth_identity().unwrap().clone(),
+    )
+    .await?;
+    assert!(read_handle.auth_identity().is_none());
+    assert_eq!(
+        read_handle.get_blob_range(&cid, 0..4).await?,
+        Some(b"held".to_vec())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn blob_fetch_range_keeps_session_identity_and_database_read_gates() {
     let (socket, _shutdown, server, _dir) = start_test_server().await;
     let (_client, root, identity) = setup_db(&server, &socket, "alice").await;
