@@ -577,7 +577,7 @@ impl BackgroundSync {
                 address,
                 cid,
                 range,
-                response,
+                mut response,
             } => {
                 // A blob transfer can run for the whole transport deadline;
                 // like `SendRequest`, it runs in its own task so a stalled
@@ -593,8 +593,14 @@ impl BackgroundSync {
                         };
                         tokio::spawn(async move {
                             let _slot = slot;
-                            let result = transport.fetch_blob_range(&address, &cid, range).await;
-                            let _ = response.send(result);
+                            tokio::select! {
+                                // If the caller is already gone, never poll the transport.
+                                biased;
+                                () = response.closed() => {}
+                                result = transport.fetch_blob_range(&address, &cid, range) => {
+                                    let _ = response.send(result);
+                                }
+                            }
                         });
                     }
                     None => {
@@ -607,7 +613,7 @@ impl BackgroundSync {
             SyncCommand::QueryBlobs {
                 address,
                 cids,
-                response,
+                mut response,
             } => match self.transport_manager.handle_for_address(&address) {
                 Some(transport) => {
                     let Ok(slot) = self.blob_slots.clone().try_acquire_owned() else {
@@ -619,8 +625,13 @@ impl BackgroundSync {
                     };
                     tokio::spawn(async move {
                         let _slot = slot;
-                        let result = transport.query_blobs(&address, &cids).await;
-                        let _ = response.send(result);
+                        tokio::select! {
+                            biased;
+                            () = response.closed() => {}
+                            result = transport.query_blobs(&address, &cids) => {
+                                let _ = response.send(result);
+                            }
+                        }
                     });
                 }
                 None => {
