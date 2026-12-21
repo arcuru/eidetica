@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     NewAccount,
     backend::database::InMemory,
-    sync::{Sync, handler::SyncHandler, peer_types::PeerInfo},
+    sync::{PeerId, Sync, handler::SyncHandler, peer_manager::BlobProvider},
 };
 
 const COMMAND_BUDGET: Duration = Duration::from_secs(60);
@@ -260,10 +260,11 @@ async fn blob_deadline_releases_slots_for_both_commands() {
     );
 }
 
-fn provider(instance: &Instance, addresses: &[&str]) -> PeerInfo {
-    let mut info = PeerInfo::new_at(instance.id(), None, String::new());
-    info.addresses = addresses.iter().map(|name| address(name)).collect();
-    info
+fn provider(instance: &Instance, addresses: &[&str]) -> BlobProvider {
+    BlobProvider {
+        id: PeerId::new(instance.id()),
+        addresses: addresses.iter().map(|name| address(name)).collect(),
+    }
 }
 
 #[tokio::test(start_paused = true)]

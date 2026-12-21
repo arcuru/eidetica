@@ -13,7 +13,7 @@ use super::{
     account_sync_manager::AccountSyncManager,
     background::SyncCommand,
     operation::SyncOperation,
-    peer_manager::PeerManager,
+    peer_manager::{BlobProvider, BlobProviders, PeerManager},
     peer_types,
     protocol::{self, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
 };
@@ -669,6 +669,9 @@ impl Sync {
     /// Most usable addresses attempted for one provider in a blob read.
     const MAX_BLOB_ADDRESSES: usize = 16;
 
+    /// Candidate work is bounded independently of usable network attempts.
+    const MAX_BLOB_SCAN_ENTRIES: usize = Self::MAX_BLOB_PROVIDERS * Self::MAX_BLOB_ADDRESSES;
+
     /// Longest built-in connect + request envelope (Iroh: 30s + 30s).
     const BLOB_COMMAND_BUDGET: Duration = Duration::from_secs(60);
 
@@ -680,21 +683,36 @@ impl Sync {
     /// Blob fetching reuses the Database/peer relationship rather than asking
     /// every peer this Instance knows or consulting any content directory.
     /// Peers without eligible outbound routes are skipped.
-    pub(crate) async fn blob_providers(&self, database: &ID) -> Result<Vec<peer_types::PeerInfo>> {
+    pub(super) async fn blob_providers(&self, database: &ID) -> Result<BlobProviders> {
         let txn = self.sync_tree.new_transaction().await?;
-        let manager = PeerManager::new(&txn);
-        let mut providers = Vec::new();
-        for peer in manager.get_tree_peers(database).await? {
-            if let Some(mut info) = manager.get_peer_info(peer.public_key()).await?
-                && info.status == crate::sync::peer_types::PeerStatus::Active
-            {
-                info.addresses = manager.outbound_addresses(peer.public_key()).await?;
-                if !info.addresses.is_empty() {
-                    providers.push(info);
-                }
+        PeerManager::new(&txn)
+            .blob_providers(
+                database,
+                Self::MAX_BLOB_PROVIDERS,
+                Self::MAX_BLOB_SCAN_ENTRIES,
+            )
+            .await
+    }
+
+    pub(crate) async fn fetch_blob_for_database(
+        &self,
+        database: &ID,
+        cid: &ID,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        let prepared = self.blob_providers(database).await?;
+        let (bytes, attempt) = self
+            .fetch_blob_from_providers(&prepared.providers, cid, range)
+            .await;
+        match bytes {
+            Some(bytes) => Ok(Some(bytes)),
+            None if !prepared.incomplete && attempt.absent_from_all_queried() => Ok(None),
+            None => Err(SyncError::BlobUnavailable {
+                cid: cid.clone(),
+                attempt,
             }
+            .into()),
         }
-        Ok(providers)
     }
 
     /// Send one blob command to the background engine and await its answer.
@@ -811,9 +829,9 @@ impl Sync {
     /// attempt summary keeps "absent" distinct from unreachable, stalled,
     /// unsupported and invalid outcomes so a failure is never reported as an
     /// authoritative "no".
-    pub(crate) async fn fetch_blob_from_providers(
+    pub(super) async fn fetch_blob_from_providers(
         &self,
-        providers: &[peer_types::PeerInfo],
+        providers: &[BlobProvider],
         cid: &ID,
         range: std::ops::Range<u64>,
     ) -> (Option<Vec<u8>>, crate::blob::BlobFetchAttempt) {

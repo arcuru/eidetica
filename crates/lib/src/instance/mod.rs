@@ -1428,9 +1428,9 @@ impl Instance {
     /// that Database's peers. Check a local hit before stamping recency, or
     /// check received bytes before returning them without storing them.
     ///
-    /// `Ok(None)` only when the blob is not local and every provider asked
-    /// answered that it lacks it. Any other failure — no providers, or some
-    /// unreachable, stalled, unsupported or invalid — is
+    /// `Ok(None)` only after complete provider preparation for the bounded
+    /// round and an absent answer from every provider asked. No providers,
+    /// incomplete preparation, or provider failures result in
     /// [`SyncError::BlobUnavailable`](crate::sync::SyncError::BlobUnavailable).
     pub(crate) async fn fetch_blob_range_for_database(
         &self,
@@ -1446,20 +1446,11 @@ impl Instance {
             return Ok(Some(bytes));
         }
         let sync = self.sync().ok_or(crate::sync::SyncError::SyncNotEnabled)?;
-        let providers = sync.blob_providers(database).await?;
-        let (bytes, attempt) = sync.fetch_blob_from_providers(&providers, cid, range).await;
-        match bytes {
-            Some(bytes) => {
-                check(&bytes)?;
-                Ok(Some(bytes))
-            }
-            None if attempt.absent_from_all_queried() => Ok(None),
-            None => Err(crate::sync::SyncError::BlobUnavailable {
-                cid: cid.clone(),
-                attempt,
-            }
-            .into()),
+        let bytes = sync.fetch_blob_for_database(database, cid, range).await?;
+        if let Some(bytes) = &bytes {
+            check(bytes)?;
         }
+        Ok(bytes)
     }
 
     // === Local blob garbage collection ===

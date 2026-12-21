@@ -1071,8 +1071,8 @@ impl Database {
     /// Reads local storage first; otherwise asks this Database's peers, not
     /// every peer the Instance knows. The range is verified against `cid`
     /// and returned without being stored, since a range is not the whole
-    /// blob. `Ok(None)` only when every peer asked said it lacks the blob;
-    /// otherwise a failed fetch is
+    /// blob. `Ok(None)` requires complete preparation for the bounded round and
+    /// an absent answer from every peer asked; an inconclusive round returns
     /// [`SyncError::BlobUnavailable`](crate::sync::SyncError::BlobUnavailable).
     pub async fn get_blob_range(
         &self,

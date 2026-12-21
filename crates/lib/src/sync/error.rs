@@ -79,8 +79,8 @@ pub enum SyncError {
     #[error("Network error: {0}")]
     Network(String),
 
-    /// No queried provider delivered a blob, and not every provider said it
-    /// was absent, so its absence is unknown rather than established.
+    /// No provider delivered a blob, and the bounded round could not establish
+    /// absence. This includes preparation cutoffs that hid candidate providers.
     #[error("Blob {cid} could not be fetched from the database's peers: {attempt:?}")]
     BlobUnavailable {
         cid: ID,
