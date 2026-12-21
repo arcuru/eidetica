@@ -24,7 +24,10 @@ use crate::{
     },
     entry::ID,
     snapshot::Snapshot,
-    sync::{Sync, handler::SpentRequestNonces},
+    sync::{
+        Sync,
+        handler::{SpentRequestNonces, new_inbound_blob_slots},
+    },
 };
 #[cfg(all(unix, feature = "service"))]
 use crate::{auth::SigKey, service::client::RemoteConnection};
@@ -192,6 +195,8 @@ pub(crate) struct InstanceInternal {
     /// its pin/access snapshot stays valid until deletion (including unlink).
     /// coding: global lock; use per-CID locking if blob throughput warrants it.
     blob_lock: tokio::sync::Mutex<()>,
+    /// Shared by independently started peer listeners on this Instance.
+    inbound_blob_slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -784,6 +789,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             blob_lock: tokio::sync::Mutex::new(()),
+            inbound_blob_slots: Default::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -981,6 +987,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             blob_lock: tokio::sync::Mutex::new(()),
+            inbound_blob_slots: Default::default(),
         });
         Ok(Self { inner })
     }
@@ -1038,6 +1045,7 @@ impl Instance {
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
                 blob_lock: tokio::sync::Mutex::new(()),
+                inbound_blob_slots: Default::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1072,6 +1080,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             blob_lock: tokio::sync::Mutex::new(()),
+            inbound_blob_slots: Default::default(),
         });
 
         let instance = Self { inner };
@@ -1350,6 +1359,12 @@ impl Instance {
             .into());
         }
         Ok(())
+    }
+
+    pub(crate) fn inbound_blob_slots(&self) -> &Arc<tokio::sync::Semaphore> {
+        self.inner
+            .inbound_blob_slots
+            .get_or_init(new_inbound_blob_slots)
     }
 
     /// Encode a range for a peer from local storage only, without refreshing

@@ -1271,6 +1271,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn get_blob_header(&self, cid: &ID) -> Result<Option<(u64, Vec<u8>)>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("get_blob_header"));
         let inner = self.inner.read().unwrap();
         Ok(storage::get_blob_header(&inner, cid))
     }

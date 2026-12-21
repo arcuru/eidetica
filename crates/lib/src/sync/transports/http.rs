@@ -9,14 +9,16 @@ use std::{net::SocketAddr, ops::Range, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use axum::{
     Router,
-    extract::{ConnectInfo, Json as ExtractJson, State},
+    body::Bytes,
+    extract::{ConnectInfo, Json as ExtractJson, Request, State},
     http::{StatusCode, header::CONTENT_TYPE},
+    middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::post,
 };
 use reqwest::{Client, ClientBuilder, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use super::{SyncTransport, TransportBuilder, TransportConfig, shared::*};
 use crate::{
@@ -138,6 +140,8 @@ fn timeout_error(error: &reqwest::Error, address: &str) -> Option<SyncError> {
 /// misbehaving peer and is rejected rather than buffered unbounded.
 const BAO_STREAM_SLACK: u64 = 1024 * 1024;
 const BLOB_AVAILABILITY_RESPONSE_BUDGET: u64 = 64 * 1024;
+pub(super) const MAX_BLOB_RESPONSE_BYTES: u64 =
+    crate::backend::DEFAULT_MAX_BLOB_BYTES as u64 + BAO_STREAM_SLACK;
 
 // Distinguish a blob miss from an older peer's missing HTTP endpoint.
 const BLOB_PROTOCOL_HEADER: &str = "x-eidetica-blob";
@@ -300,10 +304,11 @@ impl HttpTransport {
     /// use `Router::into_make_service_with_connect_info::<SocketAddr>()`.
     pub fn create_router(handler: Arc<dyn SyncHandler>) -> Router {
         Router::new()
-            .route("/api/v0", post(handle_sync_request))
             .route("/api/v0/blob", post(handle_blob_request))
             .route("/api/v0/blob/has", post(handle_blob_availability))
-            .with_state(handler)
+            .route_layer(middleware::from_fn(blob_request_deadline))
+            .route("/api/v0", post(handle_sync_request))
+            .with_state(ServerHandler::new(handler))
     }
 }
 
@@ -591,7 +596,7 @@ impl SyncTransport for HttpTransport {
 
 /// Handler for the /api/v0 endpoint - accepts JSON SyncRequest and returns JSON SyncResponse.
 async fn handle_sync_request(
-    State(handler): State<Arc<dyn SyncHandler>>,
+    State(server): State<ServerHandler>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     ExtractJson(request): ExtractJson<SyncRequest>,
 ) -> Json<SyncResponse> {
@@ -611,20 +616,64 @@ async fn handle_sync_request(
     };
 
     // Call handler directly (Transaction is now Send since it uses Arc<Mutex>)
-    let response = handler.handle_request(&request, &context).await;
+    let response = server.handler.handle_request(&request, &context).await;
 
     Json(response)
 }
 
+/// Bound request extraction and preparation, not the lifetime of the body.
+async fn blob_request_deadline(request: Request, next: Next) -> Response {
+    tokio::time::timeout(REQUEST_TIMEOUT, next.run(request))
+        .await
+        .unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response())
+}
+
+/// The HTTP stack may retain or slice these bytes after the handler returns.
+/// Keep the slot until the last reference drops, not until the body yields
+/// its frame. Copies already made into transport or socket buffers are outside
+/// the application payload budget; no acknowledgement from the peer is implied.
+struct BlobResponseBytes {
+    payload: Vec<u8>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BlobResponseBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.payload
+    }
+}
+
+fn blob_response(
+    content_type: &'static str,
+    payload: Vec<u8>,
+    slot: OwnedSemaphorePermit,
+) -> Response {
+    if payload.len() as u64 > MAX_BLOB_RESPONSE_BYTES {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let bytes = Bytes::from_owner(BlobResponseBytes {
+        payload,
+        _slot: slot,
+    });
+    ([(CONTENT_TYPE, content_type)], bytes).into_response()
+}
+
 /// Handler for `/api/v0/blob` — serves a verified bao stream of a blob range as
-/// `application/octet-stream`. `404` when the blob isn't held; `500` on error.
+/// `application/octet-stream`. `404` when absent and `503` when overloaded.
 /// Blob reads are global and deliberately unauthorized.
 async fn handle_blob_request(
-    State(handler): State<Arc<dyn SyncHandler>>,
+    State(server): State<ServerHandler>,
     ExtractJson(req): ExtractJson<BlobRangeRequest>,
 ) -> Response {
-    match handler.serve_blob_range(&req.cid, req.start..req.end).await {
-        Ok(Some(stream)) => ([(CONTENT_TYPE, "application/octet-stream")], stream).into_response(),
+    let Ok(slot) = server.blob_slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match server
+        .handler
+        .serve_blob_range(&req.cid, req.start..req.end)
+        .await
+    {
+        Ok(Some(stream)) => blob_response("application/octet-stream", stream, slot),
         Ok(None) => (StatusCode::NOT_FOUND, [(BLOB_PROTOCOL_HEADER, "0")]).into_response(),
         Err(e) => {
             tracing::warn!(cid = %req.cid, error = %e, "Failed to serve blob range");
@@ -636,14 +685,20 @@ async fn handle_blob_request(
 /// Handler for `/api/v0/blob/has` — a blind availability answer covering
 /// exactly the requested CIDs. `400` for an oversized or non-blob query.
 async fn handle_blob_availability(
-    State(handler): State<Arc<dyn SyncHandler>>,
+    State(server): State<ServerHandler>,
     ExtractJson(req): ExtractJson<BlobAvailabilityRequest>,
 ) -> Response {
     if crate::sync::handler::check_blob_availability_request(&req.cids).is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match handler.blob_availability(&req.cids).await {
-        Ok(available) => Json(BlobAvailabilityResponse { available }).into_response(),
+    let Ok(slot) = server.blob_slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match server.handler.blob_availability(&req.cids).await {
+        Ok(available) => match serde_json::to_vec(&BlobAvailabilityResponse { available }) {
+            Ok(payload) => blob_response("application/json", payload, slot),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
         Err(e) => {
             tracing::warn!(error = %e, "Failed to answer blob availability");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -906,7 +961,207 @@ mod tests {
 #[cfg(test)]
 mod blob_budget_tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use crate::{
+        Instance, NewAccount,
+        backend::database::{InMemory, ReadEvent},
+        sync::{handler::SyncHandlerImpl, transports::iroh::IrohTransport},
+    };
+    use futures_util::StreamExt;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+        sync::Notify,
+        time::timeout,
+    };
+
+    #[tokio::test]
+    async fn blob_http_backing_bytes_hold_shared_slot_before_inmemory_preparation() {
+        timeout(Duration::from_secs(10), async {
+            let (instance, _) = Instance::create_backend(
+                Box::new(InMemory::new()),
+                NewAccount::passwordless("source"),
+            )
+            .await
+            .unwrap();
+            let engine = instance.backend().local_engine().unwrap();
+            let backend = engine.as_any().downcast_ref::<InMemory>().unwrap();
+            let payload = vec![23; 16 * 1024];
+            let cid = instance.put_blob(payload.clone()).await.unwrap();
+            let missing = ID::from_bytes(b"missing");
+            instance.enable_sync().await.unwrap();
+            let sync = instance.sync().unwrap();
+            sync.register_transport("iroh", IrohTransport::builder().loopback_for_tests(0))
+                .await
+                .unwrap();
+            sync.accept_connections_on("iroh").await.unwrap();
+            let address = Address::iroh(sync.get_server_address_for("iroh").await.unwrap());
+            let iroh = IrohTransport::builder().loopback_for_tests(0).build().unwrap();
+            // Independently constructed handler, as with a separate listener start.
+            let http = ServerHandler::new(Arc::new(SyncHandlerImpl::new(
+                instance.clone(),
+                sync.sync_tree_root_id().clone(),
+            )));
+            assert_eq!(http.blob_slots.available_permits(), 4);
+            let _reserved = http.blob_slots.clone().try_acquire_many_owned(3).unwrap();
+            let range = 111..122;
+            let headers_read = || backend.take_read_trace().into_iter()
+                .filter(|event| *event == ReadEvent::General("get_blob_header"))
+                .count();
+            backend.start_read_trace();
+            let request = |cid| ExtractJson(BlobRangeRequest {
+                cid,
+                start: range.start,
+                end: range.end,
+            });
+            let names = || ExtractJson(BlobAvailabilityRequest { cids: vec![cid.clone()] });
+            let reply = handle_blob_request(State(http.clone()), request(cid.clone())).await;
+            assert_eq!(reply.status(), StatusCode::OK);
+            let mut body = reply.into_body().into_data_stream();
+            let bytes = body.next().await.unwrap().unwrap();
+            assert!(body.next().await.is_none());
+            drop(body);
+            let slice = bytes.slice(..);
+            drop(bytes);
+            assert_eq!(
+                crate::blob::bao::decode_range(&cid, range.clone(), &slice).unwrap(),
+                payload[111..122],
+            );
+
+            let overloaded = handle_blob_request(State(http.clone()), request(cid.clone())).await;
+            assert_eq!(overloaded.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                handle_blob_request(State(http.clone()), request(missing.clone())).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+            assert_eq!(
+                handle_blob_availability(State(http.clone()), names()).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+            for name in [&cid, &missing] {
+                let error = iroh.fetch_blob_range(&address, name, range.clone()).await.unwrap_err();
+                let crate::Error::Sync(error) = error else { panic!("{error:?}") };
+                assert!(matches!(*error, SyncError::Network(ref reason) if reason == "peer failed the blob request (status 3)"));
+            }
+            let error = iroh.query_blobs(&address, std::slice::from_ref(&cid)).await.unwrap_err();
+            let crate::Error::Sync(error) = error else { panic!("{error:?}") };
+            assert!(matches!(*error, SyncError::Network(ref reason) if reason == "peer failed the blob request (status 3)"));
+            assert_eq!(headers_read(), 1, "overload must skip outboard preparation");
+            backend.start_read_trace();
+
+            drop(slice);
+            let availability = handle_blob_availability(State(http.clone()), names()).await;
+            assert_eq!(availability.status(), StatusCode::OK);
+            assert_eq!(http.blob_slots.available_permits(), 0);
+            drop(availability);
+
+            let failed = handle_blob_request(State(http.clone()), request(sync.sync_tree_root_id().clone())).await;
+            assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let absent = handle_blob_request(State(http.clone()), request(missing.clone())).await;
+            assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+            assert_eq!(absent.headers()[BLOB_PROTOCOL_HEADER], "0");
+            assert!(iroh.fetch_blob_range(&address, &missing, range.clone()).await.unwrap().is_none());
+            // A QUIC acknowledgement can follow the client's read, not precede it.
+            drop(http.blob_slots.acquire().await.unwrap());
+            assert_eq!(iroh.fetch_blob_range(&address, &cid, range).await.unwrap().unwrap(), payload[111..122]);
+            assert_eq!(headers_read(), 3);
+        }).await.unwrap();
+    }
+
+    struct PendingBlobHandler {
+        entered: Notify,
+        stalled: ID,
+    }
+
+    #[async_trait]
+    impl SyncHandler for PendingBlobHandler {
+        async fn handle_request(&self, _: &SyncRequest, _: &RequestContext) -> SyncResponse {
+            SyncResponse::Ack
+        }
+
+        async fn serve_blob_range(&self, cid: &ID, _: Range<u64>) -> Result<Option<Vec<u8>>> {
+            if cid == &self.stalled {
+                self.entered.notify_one();
+                std::future::pending().await
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_http_deadline_covers_body_and_handler_and_releases_custom_slots() {
+        timeout(REQUEST_TIMEOUT + Duration::from_secs(10), async {
+            let handler = Arc::new(PendingBlobHandler {
+                entered: Notify::new(),
+                stalled: ID::from_bytes(b"stalled"),
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}/api/v0");
+            let reading = Arc::new(Notify::new());
+            let started = reading.clone();
+            let router = HttpTransport::create_router(handler.clone()).layer(middleware::from_fn(
+                move |request: Request, next: Next| {
+                    let started = started.clone();
+                    async move {
+                        if request.uri().path() == "/api/v0/blob/has" {
+                            started.notify_one();
+                        }
+                        next.run(request).await
+                    }
+                },
+            ));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await.unwrap()
+            });
+            let client = Client::builder()
+                .timeout(Duration::from_secs(90))
+                .build()
+                .unwrap();
+            let send = |cid| {
+                client
+                    .post(format!("{url}/blob"))
+                    .json(&BlobRangeRequest {
+                        cid,
+                        start: 0,
+                        end: 4,
+                    })
+                    .send()
+            };
+            let mut pending = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                pending.spawn(send(handler.stalled.clone()));
+                handler.entered.notified().await;
+            }
+            let missing = ID::from_bytes(b"missing");
+            assert_eq!(
+                send(missing.clone()).await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            let sync = client.post(&url).json(&SyncRequest::SendEntries(vec![])).send().await.unwrap();
+            assert_eq!(sync.json::<SyncResponse>().await.unwrap(), SyncResponse::Ack);
+            let mut partial = TcpStream::connect(addr).await.unwrap();
+            partial.write_all(b"POST /api/v0/blob/has HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{").await.unwrap();
+            reading.notified().await;
+            tokio::time::pause();
+            tokio::time::advance(REQUEST_TIMEOUT).await;
+            tokio::time::resume();
+            while let Some(reply) = pending.join_next().await {
+                assert_eq!(
+                    reply.unwrap().unwrap().status(),
+                    StatusCode::GATEWAY_TIMEOUT
+                );
+            }
+            let mut status_line = String::new();
+            BufReader::new(partial).read_line(&mut status_line).await.unwrap();
+            assert!(status_line.starts_with("HTTP/1.1 504 "), "{status_line:?}");
+            assert_eq!(send(missing).await.unwrap().status(), StatusCode::NOT_FOUND);
+            server.abort();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn blob_range_with_unbounded_end_still_has_a_receive_cap() {
