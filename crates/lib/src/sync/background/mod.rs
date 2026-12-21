@@ -8,6 +8,7 @@ use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{mpsc, oneshot},
+    task::JoinSet,
     time::interval,
 };
 use tracing::{Instrument, debug, info, info_span, trace};
@@ -221,8 +222,8 @@ pub struct BackgroundSync {
     // Communication
     command_rx: mpsc::Receiver<SyncCommand>,
 
-    // Blob tasks leave the command loop immediately but cannot grow without bound.
-    blob_slots: Arc<tokio::sync::Semaphore>,
+    // Blob work runs off the command loop but cannot outlive the engine.
+    blob_tasks: JoinSet<()>,
 }
 
 /// How many peers may be synced at once, and so how many outbound connections a
@@ -254,7 +255,7 @@ impl BackgroundSync {
             peer_state,
             retry_queue: Vec::new(),
             command_rx: rx,
-            blob_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BLOB_COMMANDS)),
+            blob_tasks: JoinSet::new(),
         };
 
         // Spawn background sync as a regular tokio task
@@ -386,6 +387,9 @@ impl BackgroundSync {
                         }
                     }
 
+                    // Blob results are sent directly to their callers.
+                    _ = self.blob_tasks.join_next(), if !self.blob_tasks.is_empty() => {}
+
                     // Drain sync queue (batched entries)
                     _ = queue_check.tick() => {
                         self.process_queue().await;
@@ -420,6 +424,7 @@ impl BackgroundSync {
                 }
             }
             info!("Background sync engine shutting down");
+            self.blob_tasks.shutdown().await;
         }
         .instrument(info_span!("background_sync"))
         .await
@@ -579,67 +584,18 @@ impl BackgroundSync {
                 address,
                 cid,
                 range,
-                mut response,
-            } => {
-                // A blob transfer can run for the whole transport deadline;
-                // like `SendRequest`, it runs in its own task so a stalled
-                // provider never holds up Database sync.
-                match self.transport_manager.handle_for_address(&address) {
-                    Some(transport) => {
-                        let Ok(slot) = self.blob_slots.clone().try_acquire_owned() else {
-                            let _ = response.send(Err(SyncError::Network(
-                                "blob transfer capacity reached".into(),
-                            )
-                            .into()));
-                            return Ok(());
-                        };
-                        tokio::spawn(async move {
-                            let _slot = slot;
-                            tokio::select! {
-                                // If the caller is already gone, never poll the transport.
-                                biased;
-                                () = response.closed() => {}
-                                result = transport.fetch_blob_range(&address, &cid, range) => {
-                                    let _ = response.send(result);
-                                }
-                            }
-                        });
-                    }
-                    None => {
-                        let _ =
-                            response.send(Err(SyncError::NoTransportForAddress { address }.into()));
-                    }
-                }
-            }
+                response,
+            } => self.spawn_blob_command(address, response, |transport, address| async move {
+                transport.fetch_blob_range(&address, &cid, range).await
+            }),
 
             SyncCommand::QueryBlobs {
                 address,
                 cids,
-                mut response,
-            } => match self.transport_manager.handle_for_address(&address) {
-                Some(transport) => {
-                    let Ok(slot) = self.blob_slots.clone().try_acquire_owned() else {
-                        let _ = response.send(Err(SyncError::Network(
-                            "blob transfer capacity reached".into(),
-                        )
-                        .into()));
-                        return Ok(());
-                    };
-                    tokio::spawn(async move {
-                        let _slot = slot;
-                        tokio::select! {
-                            biased;
-                            () = response.closed() => {}
-                            result = transport.query_blobs(&address, &cids) => {
-                                let _ = response.send(result);
-                            }
-                        }
-                    });
-                }
-                None => {
-                    let _ = response.send(Err(SyncError::NoTransportForAddress { address }.into()));
-                }
-            },
+                response,
+            } => self.spawn_blob_command(address, response, |transport, address| async move {
+                transport.query_blobs(&address, &cids).await
+            }),
 
             SyncCommand::Flush { response } => {
                 // Process retry queue first (old failures), then main queue (new entries)
@@ -665,6 +621,45 @@ impl BackgroundSync {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    fn spawn_blob_command<
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T>> + Send + 'static,
+    >(
+        &mut self,
+        address: Address,
+        mut response: oneshot::Sender<Result<T>>,
+        exchange: impl FnOnce(Arc<dyn SyncTransport>, Address) -> F,
+    ) {
+        if response.is_closed() {
+            return;
+        }
+        let Some(transport) = self.transport_manager.handle_for_address(&address) else {
+            let _ = response.send(Err(SyncError::NoTransportForAddress { address }.into()));
+            return;
+        };
+        // A ready command may win the select over completed tasks. Reap them
+        // before admission so completed work neither consumes nor accumulates slots.
+        while self.blob_tasks.try_join_next().is_some() {}
+        if self.blob_tasks.len() >= MAX_CONCURRENT_BLOB_COMMANDS {
+            let _ = response.send(Err(SyncError::Network(
+                "blob transfer capacity reached".into(),
+            )
+            .into()));
+            return;
+        }
+        let exchange = exchange(transport, address);
+        self.blob_tasks.spawn(async move {
+            tokio::select! {
+                // If the caller is already gone, never poll the transport.
+                biased;
+                () = response.closed() => {}
+                result = exchange => {
+                    let _ = response.send(result);
+                }
+            }
+        });
     }
 
     /// Select among already-filtered outbound addresses, proving the expected identity.
