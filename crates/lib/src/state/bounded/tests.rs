@@ -116,6 +116,70 @@ async fn settings_sibling(
 }
 
 #[tokio::test]
+async fn history_retains_only_settings_from_mixed_entries() -> Result<()> {
+    const OBJECT: usize = 8 * 1024;
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let (member, pubkey) = generate_keypair();
+    let db = Database::create(&instance, owner, Doc::new()).await?;
+    let root = db.root_id();
+    let key = DatabaseKey::new(member);
+    let reader = StateReader::new(&instance, &key);
+    let mut cuts = Vec::new();
+    for grant in [true, false] {
+        let pubkey = pubkey.clone();
+        db.with_transaction(|tx| async move {
+            let settings = tx.get_settings()?;
+            if grant {
+                settings
+                    .set_auth_key(&pubkey, AuthKey::active(None, Permission::Read))
+                    .await?;
+            } else {
+                settings.revoke_auth_key(&pubkey).await?;
+            }
+            let body = if grant { "x" } else { "y" };
+            tx.get_store::<DocStore>("notes")
+                .await?
+                .set("body", body.repeat(5000))
+                .await
+        })
+        .await?;
+        let cut = db.snapshot().await?;
+        let entry = instance.require_local_engine()?.get(&cut.tips()[0]).await?;
+        assert!(entry.data("notes")?.len() > OBJECT / 2);
+        assert!(entry.data(SETTINGS)?.len() < OBJECT / 4);
+        assert!(entry.canonical_bytes()?.len() < OBJECT);
+        cuts.push(cut);
+    }
+    // The pinned frontier includes both writes. Only the older cut grants Read.
+    let mut masked = Vec::new();
+    let ids = reader
+        .history_bounded(root, &cuts[0], limits(), OBJECT, |hide| masked.push(hide))
+        .await?;
+    assert_eq!(ids, [cuts[0].tips()[0].clone(), root.clone()]);
+    assert_eq!(masked, [true, false]);
+    assert!(matches!(
+        reader
+            .history_bounded(root, &cuts[1], limits(), OBJECT, |_| {})
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
+
+    // Settings payloads themselves still have a cumulative retention bound.
+    for c in ["a", "b"] {
+        db.with_transaction(|tx| async move { tx.get_settings()?.set_name(&c.repeat(5000)).await })
+            .await?;
+    }
+    assert!(matches!(
+        reader
+            .history_bounded(root, &cuts[0], limits(), OBJECT, |_| {})
+            .await,
+        Err(Error::State(StateError::Limit))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn target_settings_fork_and_merge_use_height_order() -> Result<()> {
     let instance = instance().await?;
     let (owner, _) = generate_keypair();
