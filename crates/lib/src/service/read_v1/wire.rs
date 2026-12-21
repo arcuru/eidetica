@@ -7,6 +7,9 @@ use crate::{
 
 use super::ReadError;
 
+#[cfg(test)]
+mod tests;
+
 // Keep the generated transport DTOs out of the Rust SDK surface.
 pub(super) mod pb {
     tonic::include_proto!("eidetica.service.v1");
