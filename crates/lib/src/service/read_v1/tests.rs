@@ -79,10 +79,54 @@ enum ResponseFraming {
     PartialPayload,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ResponseStatus {
+    Original,
+    MissingTrailers,
+    MissingCode,
+    SingleOk,
+    DuplicateOk,
+    Conflicting,
+    NonOk,
+    Details,
+}
+
+impl ResponseStatus {
+    fn apply(self, headers: &mut http::HeaderMap) {
+        let value = http::HeaderValue::from_static;
+        match self {
+            Self::Original | Self::MissingTrailers => {}
+            Self::MissingCode => {
+                headers.remove(Status::GRPC_STATUS);
+                headers.insert("x-fixture", value("done"));
+            }
+            Self::SingleOk => {
+                headers.insert(Status::GRPC_STATUS, value("0"));
+            }
+            Self::DuplicateOk => {
+                headers.insert(Status::GRPC_STATUS, value("0"));
+                headers.append(Status::GRPC_STATUS, value("0"));
+            }
+            Self::Conflicting => {
+                headers.insert(Status::GRPC_STATUS, value("0"));
+                headers.append(Status::GRPC_STATUS, value("13"));
+            }
+            Self::NonOk => {
+                headers.insert(Status::GRPC_STATUS, value("13"));
+            }
+            Self::Details => {
+                // Base64-encoded gRPC Status { code: 13, message: "test" }.
+                headers.insert(Status::GRPC_STATUS_DETAILS, value("CA0SBHRlc3Q"));
+            }
+        }
+    }
+}
+
 struct FramedBody {
     inner: Body,
     queued: Option<Frame<Bytes>>,
     framing: ResponseFraming,
+    completion: ResponseStatus,
 }
 
 impl HttpBody for FramedBody {
@@ -100,17 +144,21 @@ impl HttpBody for FramedBody {
             Poll::Ready(Some(Ok(frame))) => frame,
             other => return other,
         };
-        if let Some(data) = frame.data_mut().filter(|data| data.len() > 2) {
+        if let Some(data) = frame
+            .data_mut()
+            .filter(|data| data.len() > 2 && !matches!(self.framing, ResponseFraming::Original))
+        {
             // Split within the gRPC header to exercise reassembly across DATA frames.
             let head = Frame::data(data.split_to(2));
             self.queued = Some(frame);
             frame = head;
-        } else if let Some(trailers) = frame.trailers_ref() {
-            assert_eq!(trailers["grpc-status"], "0");
-            // Preserve Tonic's genuine OK trailers, inserting only DATA before them.
+        } else if let Some(trailers) = frame.trailers_mut() {
+            if matches!(self.completion, ResponseStatus::MissingTrailers) {
+                return Poll::Ready(None);
+            }
+            self.completion.apply(trailers);
             let suffix: &'static [u8] = match self.framing {
-                ResponseFraming::Original => unreachable!(),
-                ResponseFraming::Chunked => &[],
+                ResponseFraming::Original | ResponseFraming::Chunked => &[],
                 ResponseFraming::PartialHeader => &[0, 0],
                 ResponseFraming::PartialPayload => &[0, 0, 0, 0, 2, 0x0a],
             };
@@ -214,20 +262,11 @@ async fn scripted_capture_with(
     script: Script,
     key: DatabaseKey,
 ) -> Result<super::Source, ReadError> {
-    scripted_capture_with_status(script, key, false, false).await
-}
-
-async fn scripted_capture_with_status(
-    script: Script,
-    key: DatabaseKey,
-    initial_ok: bool,
-    omit_trailers: bool,
-) -> Result<super::Source, ReadError> {
     scripted_capture_response(
         script,
         key,
-        initial_ok,
-        omit_trailers,
+        ResponseStatus::Original,
+        ResponseStatus::Original,
         ResponseFraming::Original,
     )
     .await
@@ -236,8 +275,8 @@ async fn scripted_capture_with_status(
 async fn scripted_capture_response(
     script: Script,
     key: DatabaseKey,
-    initial_ok: bool,
-    omit_trailers: bool,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
     let dir = tempfile::tempdir().unwrap();
@@ -251,23 +290,16 @@ async fn scripted_capture_response(
             .layer(MapResponseLayer::new(
                 move |mut response: http::Response<Body>| {
                     if response.extensions().get::<ScriptedRead>().is_some() {
-                        if initial_ok {
-                            response
-                                .headers_mut()
-                                .insert("grpc-status", http::HeaderValue::from_static("0"));
-                        }
-                        if omit_trailers {
-                            response = response.map(|body| {
-                                let data = axum::body::Body::new(body).into_data_stream();
-                                Body::new(axum::body::Body::from_stream(data))
-                            });
-                        }
-                        if !matches!(framing, ResponseFraming::Original) {
+                        initial.apply(response.headers_mut());
+                        if !matches!(framing, ResponseFraming::Original)
+                            || !matches!(completion, ResponseStatus::Original)
+                        {
                             response = response.map(|inner| {
                                 Body::new(FramedBody {
                                     inner,
                                     queued: None,
                                     framing,
+                                    completion,
                                 })
                             });
                         }
@@ -360,8 +392,6 @@ async fn capture_requires_terminal_and_clean_trailers() {
         let result = scripted_capture(script).await;
         assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
     }
-    let result = scripted_capture_with_status(Script::EarlyLimit, key(), false, true).await;
-    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
 }
 
 async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
@@ -376,7 +406,14 @@ async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
         Script::DeniedAfterProof,
         Script::LimitAfterStart,
     ] {
-        let result = scripted_capture_response(script, key(), false, false, framing).await;
+        let result = scripted_capture_response(
+            script,
+            key(),
+            ResponseStatus::Original,
+            ResponseStatus::Original,
+            framing,
+        )
+        .await;
         let (expected, matches) = if matches!(framing, ResponseFraming::Chunked) {
             match script {
                 Script::Complete => (
@@ -415,15 +452,64 @@ async fn capture_rejects_incomplete_framing_with_ok_trailers() {
 }
 
 #[tokio::test]
-async fn capture_rejects_initial_ok_without_trailers() {
-    let result = scripted_capture_with_status(Script::EarlyLimit, key(), true, true).await;
-    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+async fn capture_rejects_status_before_messages() {
+    use ResponseStatus::*;
+
+    for (script, initial, completion) in [
+        (Script::EarlyLimit, SingleOk, MissingTrailers),
+        (Script::LostTrailers, SingleOk, Original),
+        (Script::EarlyLimit, DuplicateOk, Original),
+        (Script::Complete, Conflicting, Original),
+        (Script::DeniedAfterProof, NonOk, Original),
+        (Script::LimitAfterStart, Details, Original),
+    ] {
+        let result = scripted_capture_response(
+            script,
+            key(),
+            initial,
+            completion,
+            ResponseFraming::Original,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ReadError::Incomplete)),
+            "{script:?}, {initial:?}, {completion:?}: {result:?}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn capture_rejects_initial_ok_with_failed_trailers() {
-    let result = scripted_capture_with_status(Script::LostTrailers, key(), true, false).await;
-    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
+    use ResponseStatus::*;
+
+    for script in [
+        Script::Complete,
+        Script::EarlyLimit,
+        Script::DeniedAfterProof,
+        Script::LimitAfterStart,
+    ] {
+        for completion in [
+            MissingTrailers,
+            MissingCode,
+            DuplicateOk,
+            Conflicting,
+            NonOk,
+            Details,
+        ] {
+            let result = scripted_capture_response(
+                script,
+                key(),
+                Original,
+                completion,
+                ResponseFraming::Original,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "{script:?}, {completion:?}: {result:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
