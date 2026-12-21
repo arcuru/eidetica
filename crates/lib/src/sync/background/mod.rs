@@ -34,6 +34,8 @@ use crate::{
 pub(crate) mod conn;
 
 #[cfg(test)]
+mod blob_lifecycle_tests;
+#[cfg(test)]
 mod periodic_tests;
 
 /// Commands that can be sent to the background sync engine
