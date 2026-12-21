@@ -121,6 +121,8 @@ Without sync, a local miss returns `SyncError::SyncNotEnabled`.
 Providers outside the bounded round are not covered by that observation.
 A provider round that runs out of time (120 seconds for network attempts) returns `SyncError::BlobUnavailable`, never absence.
 A connected Database performs the same read on its daemon and preserves those counters over the socket.
+The daemon processes requests in connection order, so later requests on that connection wait for the provider round even if the caller stops waiting.
+To keep unrelated requests off that queue, open a separate connection and authenticate it independently. Cloning the handle shares the same connection.
 Oversized service responses still fail within the existing 64 MiB frame cap; request smaller ranges when JSON encoding does not fit.
 
 For an explicit peer address, `Sync::fetch_blob_range_from_peer` receives bytes without a Database relationship, and `Sync::query_blob_availability` checks up to `MAX_BLOB_AVAILABILITY_BATCH` (64) named CIDs.
