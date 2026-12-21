@@ -16,6 +16,9 @@ use crate::{
 
 use super::{ReadError, wire::*};
 
+#[cfg(test)]
+mod tests;
+
 const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const CAPTURE_ENTRIES: usize = 2048;

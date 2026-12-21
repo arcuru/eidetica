@@ -37,11 +37,11 @@ const CAPTURE_PROOF: &str = concat!(
     "5563bef807de2cd5e78c85a9390ff5254dccaa6cc88518765bde143c164e01",
 );
 
-fn key() -> DatabaseKey {
+pub(super) fn key() -> DatabaseKey {
     DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x53; 32]).unwrap())
 }
 
-fn query(key: &DatabaseKey, database: &ID) -> Query {
+pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
     let public = key.public_key();
     Query {
         revision: REVISION,
