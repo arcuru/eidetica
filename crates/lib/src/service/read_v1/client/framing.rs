@@ -15,13 +15,15 @@ use tower::util::MapResponse;
 pub(super) type CheckedChannel = MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
 
 pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
-    // Both RPCs require a message. An initial status makes Tonic skip trailer
+    // Tonic accepts OK trailers even on HTTP errors. Both RPCs require a
+    // successful HTTP response. An initial status makes Tonic skip trailer
     // validation, and 0.14.9 can panic decoding status details before polling
     // the body. Deliver a local error instead of forwarding those headers.
-    let response = if response.headers().contains_key(Status::GRPC_STATUS)
+    let response = if response.status() != tonic::codegen::http::StatusCode::OK
+        || response.headers().contains_key(Status::GRPC_STATUS)
         || response.headers().contains_key(Status::GRPC_STATUS_DETAILS)
     {
-        Status::internal("unexpected initial gRPC status").into_http()
+        Status::internal("invalid initial gRPC response").into_http()
     } else {
         response
     };
@@ -88,7 +90,17 @@ impl HttpBody for CheckedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx)).transpose()?;
+        let frame = match ready!(Pin::new(&mut self.inner).poll_frame(cx)) {
+            // Tonic's request decoder treats Cancelled as clean EOF. Capture
+            // needs a real half-close after proof before it can admit work.
+            Some(Err(status))
+                if matches!(self.direction, Direction::Request)
+                    && status.code() == tonic::Code::Cancelled =>
+            {
+                return Poll::Ready(Some(Err(Status::internal("interrupted gRPC request"))));
+            }
+            frame => frame.transpose()?,
+        };
         if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
             self.observe(data);
         } else if self.filled != 0 || self.remaining != 0 {
