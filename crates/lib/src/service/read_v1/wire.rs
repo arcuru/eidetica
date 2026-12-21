@@ -1,7 +1,8 @@
 use crate::{
     ID, Snapshot as Cut,
     auth::{
-        DelegationStep, KeyHint, PublicKey, SigKey, validation::delegation::MAX_DELEGATION_STEPS,
+        DelegationStep, KeyHint, PublicKey, SigKey,
+        validation::delegation::{MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
     },
 };
 
@@ -54,27 +55,41 @@ pub(super) fn snapshot(at: &Cut) -> Snapshot {
 
 pub(super) fn identity(value: &SigKey, pubkey: &PublicKey) -> Result<SignerIdentity, ReadError> {
     use signer_identity::Hint;
+    let path = match value {
+        SigKey::Direct { .. } => &[][..],
+        SigKey::Delegation { path, .. } if path.is_empty() => {
+            return Err(ReadError::InvalidData("empty delegation path"));
+        }
+        SigKey::Delegation { path, .. } => path.as_slice(),
+    };
+    if path.len() > MAX_DELEGATION_STEPS {
+        return Err(ReadError::LocalLimit);
+    }
+    // Native resolution bounds claimed tips even when only committed pointers
+    // supply authority. Validate the original counts before dropping the tips.
+    if path
+        .iter()
+        .any(|step| step.tips.len() > MAX_DELEGATION_TIPS)
+    {
+        return Err(ReadError::Denied);
+    }
     let hint = value.hint();
     if hint.pubkey.as_ref().is_some_and(|k| k != pubkey) {
         return Err(ReadError::Denied);
     }
     let hint = match (&hint.pubkey, &hint.name, hint.is_global) {
-        (_, None, true) => Hint::Global(true),
+        (_, _, true) => Hint::Global(true),
         // Native lookup prefers a public key over a name when both are set.
         (Some(key), _, false) => Hint::Key(key.to_prefixed_string()),
+        (None, Some(name), false) if name.len() >= MESSAGE_BYTES => {
+            return Err(ReadError::LocalLimit);
+        }
         (None, Some(name), false) => Hint::Name(name.clone()),
         _ => return Err(ReadError::InvalidData("invalid signer hint")),
     };
-    let delegation = match value {
-        SigKey::Direct { .. } => Vec::new(),
-        SigKey::Delegation { path, .. } if path.is_empty() => {
-            return Err(ReadError::InvalidData("empty delegation path"));
-        }
-        SigKey::Delegation { path, .. } => path.iter().map(|step| step.tree.to_string()).collect(),
-    };
     Ok(SignerIdentity {
         hint: Some(hint),
-        delegation,
+        delegation: path.iter().map(|step| step.tree.to_string()).collect(),
     })
 }
 
@@ -86,6 +101,16 @@ pub(super) struct Plan {
 
 impl Plan {
     pub fn parse(request: Query) -> Result<Self, ReadError> {
+        // Tonic's message limit applies to the ReadInput payload, including
+        // the Query field tag and length, not just the inner Query.
+        let frame = read_input::Frame::Query(request);
+        if frame.encoded_len() > MESSAGE_BYTES {
+            return Err(ReadError::Limit);
+        }
+        let read_input::Frame::Query(request) = frame else {
+            unreachable!();
+        };
+
         // Unshipped and unknown operation tags decode to an absent operation.
         if request.revision != REVISION
             || !request.require.is_empty()
@@ -106,9 +131,7 @@ impl Plan {
         use signer_identity::Hint;
         let hint = match identity.hint {
             Some(Hint::Key(k)) if k == request.public_key => KeyHint::from_pubkey(&key),
-            Some(Hint::Name(name)) if !name.is_empty() && name.len() <= 256 && name != "*" => {
-                KeyHint::from_name(name)
-            }
+            Some(Hint::Name(name)) => KeyHint::from_name(name),
             Some(Hint::Global(true)) if identity.delegation.is_empty() => KeyHint::global(&key),
             _ => return Err(ReadError::Denied),
         };
