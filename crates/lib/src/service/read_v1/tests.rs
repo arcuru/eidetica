@@ -82,6 +82,7 @@ enum ResponseFraming {
 #[derive(Clone, Copy, Debug)]
 enum ResponseStatus {
     Original,
+    HttpError,
     MissingTrailers,
     MissingCode,
     SingleOk,
@@ -95,7 +96,7 @@ impl ResponseStatus {
     fn apply(self, headers: &mut http::HeaderMap) {
         let value = http::HeaderValue::from_static;
         match self {
-            Self::Original | Self::MissingTrailers => {}
+            Self::Original | Self::HttpError | Self::MissingTrailers => {}
             Self::MissingCode => {
                 headers.remove(Status::GRPC_STATUS);
                 headers.insert("x-fixture", value("done"));
@@ -290,6 +291,9 @@ async fn scripted_capture_response(
             .layer(MapResponseLayer::new(
                 move |mut response: http::Response<Body>| {
                     if response.extensions().get::<ScriptedRead>().is_some() {
+                        if matches!(initial, ResponseStatus::HttpError) {
+                            *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
+                        }
                         initial.apply(response.headers_mut());
                         if !matches!(framing, ResponseFraming::Original)
                             || !matches!(completion, ResponseStatus::Original)
@@ -456,6 +460,9 @@ async fn capture_rejects_status_before_messages() {
     use ResponseStatus::*;
 
     for (script, initial, completion) in [
+        (Script::Complete, HttpError, Original),
+        (Script::EarlyLimit, HttpError, Original),
+        (Script::DeniedAfterProof, HttpError, Original),
         (Script::EarlyLimit, SingleOk, MissingTrailers),
         (Script::LostTrailers, SingleOk, Original),
         (Script::EarlyLimit, DuplicateOk, Original),
