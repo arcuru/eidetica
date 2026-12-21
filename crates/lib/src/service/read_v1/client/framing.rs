@@ -15,6 +15,16 @@ use tower::util::MapResponse;
 pub(super) type CheckedChannel = MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
 
 pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
+    // Both RPCs require a message. An initial status makes Tonic skip trailer
+    // validation, and 0.14.9 can panic decoding status details before polling
+    // the body. Deliver a local error instead of forwarding those headers.
+    let response = if response.headers().contains_key(Status::GRPC_STATUS)
+        || response.headers().contains_key(Status::GRPC_STATUS_DETAILS)
+    {
+        Status::internal("unexpected initial gRPC status").into_http()
+    } else {
+        response
+    };
     response.map(|inner| CheckedBody {
         inner,
         header: [0; 5],
@@ -24,7 +34,7 @@ pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
 }
 
 // Tonic can accept OK trailers while still waiting for part of a message.
-// Track only gRPC boundaries; tonic still checks compression, limits and status.
+// Track only gRPC boundaries; Tonic still checks compression, limits and missing trailers.
 pub(super) struct CheckedBody {
     inner: Body,
     header: [u8; 5],
@@ -67,6 +77,14 @@ impl HttpBody for CheckedBody {
             self.observe(data);
         } else if self.filled != 0 || self.remaining != 0 {
             return Poll::Ready(Some(Err(Status::internal("truncated gRPC message"))));
+        } else if let Some(trailers) = frame.as_ref().and_then(Frame::trailers_ref) {
+            // Tonic reads only the first status. Details are only valid for
+            // non-OK status; never let Tonic decode them on this path either.
+            if !trailers.get_all(Status::GRPC_STATUS).iter().eq(["0"])
+                || trailers.contains_key(Status::GRPC_STATUS_DETAILS)
+            {
+                return Poll::Ready(Some(Err(Status::internal("invalid gRPC completion"))));
+            }
         }
         Poll::Ready(frame.map(Ok))
     }
