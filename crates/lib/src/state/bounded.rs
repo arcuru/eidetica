@@ -19,7 +19,6 @@ use crate::{
     },
     constants::SETTINGS,
     crdt::{CRDT, Codec, Doc, doc::Value},
-    database::fold_settings_data,
 };
 
 mod read;
@@ -28,6 +27,7 @@ mod read;
 thread_local! {
     // Observe the fold without introducing a scheduling point in the producer.
     pub(crate) static BULK_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static HISTORY_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Input allowances shared by all stages of one explicit State read.
@@ -133,7 +133,7 @@ impl StateReader<'_> {
             .map_err(mask)?;
         // Committed identity folds retain full entries, unlike the main walk.
         budget.0.max_bytes = budget.0.max_bytes.min(max_object);
-        let auth = budget.history_settings(&settings).map_err(mask)?;
+        let auth = budget.history_settings(&settings).await.map_err(mask)?;
         let current = self.authorize_settings(&mut budget, &auth).await;
         budget.checkpoint()?;
         match current {
@@ -145,6 +145,7 @@ impl StateReader<'_> {
                 settings.retain(|id, _| selected.contains(id));
                 let historical = budget
                     .history_settings(&settings)
+                    .await
                     .map_err(|_| StateError::Denied)?;
                 self.authorize_settings(&mut budget, &historical)
                     .await
@@ -392,7 +393,10 @@ impl CaptureBudget {
         Ok(walk)
     }
 
-    fn history_settings(&mut self, settings: &HashMap<ID, SettingsDelta>) -> Result<AuthSettings> {
+    async fn history_settings(
+        &mut self,
+        settings: &HashMap<ID, SettingsDelta>,
+    ) -> Result<AuthSettings> {
         let mut order = Vec::with_capacity(settings.len());
         for (id, delta) in settings {
             self.check_store_edges(delta.height, &delta.parents, |parent| {
@@ -405,7 +409,18 @@ impl CaptureBudget {
         let data = order
             .iter()
             .filter_map(|(id, _)| settings[id].data.as_deref());
-        let auth = fold_settings_data(data).map_err(|_| StateError::Denied)?;
+        let mut settings_doc = Doc::default();
+        for delta in data {
+            let part = Doc::decode(delta).map_err(|_| StateError::Denied)?;
+            settings_doc = settings_doc.merge(&part).map_err(|_| StateError::Denied)?;
+            #[cfg(test)]
+            HISTORY_MERGES.set(HISTORY_MERGES.get() + 1);
+            self.checkpoint()?;
+            // Each merge clones the accumulated Doc. Let the delivery watchdog
+            // cancel between merges even when backend loads were all ready.
+            self.cooperate().await?;
+        }
+        let auth = auth_settings(&settings_doc);
         self.checkpoint()?;
         Ok(auth)
     }
