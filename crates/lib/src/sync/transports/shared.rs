@@ -3,14 +3,34 @@
 //! This module provides common functionality used across different transport
 //! implementations to reduce code duplication and ensure consistency.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::sync::{
     error::SyncError,
+    handler::{SyncHandler, new_inbound_blob_slots},
     protocol::{SyncRequest, SyncResponse},
 };
+
+/// Listener state separates inbound blob admission from ordinary sync traffic.
+#[derive(Clone)]
+pub(super) struct ServerHandler {
+    pub handler: Arc<dyn SyncHandler>,
+    pub blob_slots: Arc<Semaphore>,
+}
+
+impl ServerHandler {
+    pub fn new(handler: Arc<dyn SyncHandler>) -> Self {
+        let blob_slots = handler
+            .inbound_blob_slots()
+            .unwrap_or_else(new_inbound_blob_slots);
+        Self {
+            handler,
+            blob_slots,
+        }
+    }
+}
 
 /// Manages server state common to all transport implementations.
 ///

@@ -6,10 +6,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap, hash_map},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
+use tokio::sync::Semaphore;
 use tracing::{Instrument, debug, error, info, info_span, trace, warn};
 
 use super::{
@@ -57,6 +58,13 @@ pub trait SyncHandler: Send + std::marker::Sync {
     async fn handle_request(&self, request: &SyncRequest, context: &RequestContext)
     -> SyncResponse;
 
+    /// Allow built-in listeners to share the Instance's inbound blob allowance.
+    /// Custom handlers default to an independent allowance per listener.
+    #[doc(hidden)]
+    fn inbound_blob_slots(&self) -> Option<Arc<Semaphore>> {
+        None
+    }
+
     /// Serve a verified bao stream for a byte range of a blob.
     ///
     /// Returns the self-describing bao encoding for `range` of blob `cid` if held
@@ -79,6 +87,13 @@ pub trait SyncHandler: Send + std::marker::Sync {
         check_blob_availability_request(cids)?;
         Ok(vec![false; cids.len()])
     }
+}
+
+/// Each slot covers one range or availability response at the full blob cap
+/// plus Bao slack (4 × 65 MiB in total). This is a logical payload budget,
+/// not an RSS bound: preparation, allocation and transport buffers cost extra.
+pub(crate) fn new_inbound_blob_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(4))
 }
 
 /// Reject an availability query that is too large or names a non-blob CID.
@@ -148,6 +163,7 @@ impl SpentRequestNonces {
 pub struct SyncHandlerImpl {
     instance: WeakInstance,
     sync_tree_id: ID,
+    blob_slots: Arc<Semaphore>,
 }
 
 impl SyncHandlerImpl {
@@ -160,6 +176,7 @@ impl SyncHandlerImpl {
         Self {
             instance: instance.downgrade(),
             sync_tree_id,
+            blob_slots: instance.inbound_blob_slots().clone(),
         }
     }
 
@@ -679,6 +696,10 @@ impl SyncHandler for SyncHandlerImpl {
         }
     }
 
+    fn inbound_blob_slots(&self) -> Option<Arc<Semaphore>> {
+        Some(self.blob_slots.clone())
+    }
+
     /// Serve a verified bao stream of a blob range by CID — the sole way a peer
     /// fetches blob bytes (both partial reads and, via a `0..cap` range, whole
     /// blobs go through here).
@@ -697,10 +718,9 @@ impl SyncHandler for SyncHandlerImpl {
         cid: &ID,
         range: std::ops::Range<u64>,
     ) -> Result<Option<Vec<u8>>> {
-        // Local-only (no recursion into peer-fetch, which would amplify and
-        // could loop). `encode_blob_range_local` codec-gates to raw blobs and
-        // reads only the requested window plus the persisted outboard — a
-        // range serve of a large blob never whole-loads or re-hashes it.
+        // Local only: never recurse into peer fetch or refresh retention.
+        // SQL reads the persisted outboard and chunk-aligned window; InMemory
+        // rehashes the whole resident blob to derive its outboard.
         let instance = self.instance()?;
         instance.encode_blob_range_for_peer(cid, range).await
     }
