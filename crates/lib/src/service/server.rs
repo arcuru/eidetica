@@ -31,9 +31,10 @@ use crate::entry::ID;
 use crate::instance::{WriteCallback, WriteSource};
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
-    AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MergeState, Notification,
-    PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServerFrame, ServiceRequest, ServiceResponse,
-    TicketBootstrapOutcome, TicketBootstrapRequest, read_frame, write_frame,
+    AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MAX_FRAME_SIZE, MergeState,
+    Notification, PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServerFrame, ServiceRequest,
+    ServiceResponse, TicketBootstrapOutcome, TicketBootstrapRequest, read_frame, write_frame,
+    write_frame_payload,
 };
 use crate::state::{StateAdmission, StateError, StateReader};
 use crate::sync::{SyncError, protocol::SyncTreeRequest};
@@ -786,13 +787,32 @@ async fn write_connection(
             }
         };
         last_was_response = matches!(frame, ServerFrame::Response(_));
-        if let Err(error) = write_frame(writer, &frame).await {
+        if let Err(error) = write_server_frame(writer, frame).await {
             responses.close();
             // Dispatch can keep the read half alive. Signal EOF to the SDK now.
             let _ = writer.shutdown().await;
             return Err(error);
         }
     }
+}
+
+async fn write_server_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: ServerFrame,
+) -> crate::Result<()> {
+    let is_entries = matches!(&frame, ServerFrame::Response(response) if matches!(**response, ServiceResponse::Entries(_)));
+    let payload = serde_json::to_vec(&frame)?;
+    drop(frame);
+    let encoded_bytes = payload.len();
+    if is_entries && encoded_bytes > MAX_FRAME_SIZE as usize {
+        // No bytes have been written: reply in the same FIFO slot instead of
+        // retiring the connection for a history response that cannot fit.
+        drop(payload);
+        let error = BackendError::RecordTooLarge { encoded_bytes }.into();
+        let response = ServiceResponse::Error(ServiceError::from(&error));
+        return write_frame(writer, &ServerFrame::Response(Box::new(response))).await;
+    }
+    write_frame_payload(writer, &payload).await
 }
 
 /// Dispatch a service request to the appropriate Instance/Backend method.

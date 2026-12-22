@@ -796,15 +796,23 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     value: &T,
 ) -> crate::Result<()> {
     let payload = serde_json::to_vec(value)?;
-    let len = payload.len() as u32;
-    if len > MAX_FRAME_SIZE {
+    write_frame_payload(writer, &payload).await
+}
+
+/// Write an already serialized JSON payload, checking the cap before any I/O.
+pub(super) async fn write_frame_payload(
+    writer: &mut (impl AsyncWrite + Unpin),
+    payload: &[u8],
+) -> crate::Result<()> {
+    let len = payload.len();
+    if len > MAX_FRAME_SIZE as usize {
         return Err(crate::Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("frame too large: {len} bytes (max {MAX_FRAME_SIZE})"),
         )));
     }
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&payload).await?;
+    writer.write_all(&(len as u32).to_be_bytes()).await?;
+    writer.write_all(payload).await?;
     writer.flush().await?;
     Ok(())
 }
@@ -1407,13 +1415,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_max_size_rejection_on_write() {
-        let (client, _server) = tokio::io::duplex(1024);
-        let (_read, mut write) = tokio::io::split(client);
-
-        // Create a payload that's too large
+        let mut written = Vec::new();
         let huge_string = "x".repeat(MAX_FRAME_SIZE as usize + 1);
-        let result = write_frame(&mut write, &huge_string).await;
-        assert!(result.is_err());
+        let result = write_frame(&mut written, &huge_string).await;
+        assert!(matches!(
+            result,
+            Err(crate::Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert!(written.is_empty(), "size check must precede the prefix");
     }
 
     #[tokio::test]
