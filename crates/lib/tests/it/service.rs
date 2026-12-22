@@ -798,6 +798,110 @@ async fn test_database_get_store_entries() {
 }
 
 #[tokio::test]
+async fn test_get_store_entries_oversized_response_keeps_connection() -> eidetica::Result<()> {
+    use eidetica::{backend::BackendError, service::protocol::MAX_FRAME_SIZE};
+
+    let (socket_path, _shutdown, server, _dir) = start_test_server().await;
+    let (instance, root_id, identity) = setup_db(&server, &socket_path, "alice").await;
+    let server_user = server.login_account("alice", "").await?;
+    let signing_key = server_user.get_signing_key(&server_user.get_default_key()?)?;
+    let db = Database::open(&server, &root_id)
+        .await?
+        .with_key(signing_key);
+    let store = "entries";
+
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>(store)
+        .await?
+        .set("key", "value")
+        .await?;
+    let small_id = tx.commit().await?;
+    let small_cut = server
+        .backend()
+        .store_snapshot_at(&root_id, store, &db.snapshot().await?)
+        .await?;
+
+    // Each `x` in the Doc delta becomes `120,` in the Entry's JSON byte array.
+    // Two ~8.25 MiB commits therefore yield ~66 MiB on the wire in aggregate.
+    for key in ["first", "second"] {
+        let tx = db.new_transaction().await?;
+        tx.get_store::<DocStore>(store)
+            .await?
+            .set(key, "x".repeat(8 * 1024 * 1024 + 256 * 1024))
+            .await?;
+        tx.commit().await?;
+    }
+    let large_cut = server
+        .backend()
+        .store_snapshot_at(&root_id, store, &db.snapshot().await?)
+        .await?;
+
+    // Measure the actual Entry serialization. Their sum is a lower bound on
+    // the complete Entries frame, without allocating another aggregate buffer.
+    let limit = MAX_FRAME_SIZE as usize;
+    let mut entries_bytes = 0;
+    for entry in db
+        .get_store_entries(store, large_cut.tips(), ReadScope::Verified)
+        .await?
+    {
+        let bytes = serde_json::to_vec(&entry)?.len();
+        assert!(bytes < limit, "individual Entry is {bytes} bytes");
+        entries_bytes += bytes;
+    }
+    assert!(
+        entries_bytes > limit,
+        "aggregate Entries are {entries_bytes} bytes"
+    );
+
+    create_user_via_admin(&server, "bob").await;
+    let bob = Instance::connect(format!("unix://{}", socket_path.display())).await?;
+    let bob_user = bob.login_account("bob", "").await?;
+    let denied = remote_conn(&bob)
+        .get_store_entries(
+            root_id.clone(),
+            SigKey::from_pubkey(&bob_user.get_default_key()?),
+            store.into(),
+            large_cut.tips().to_vec(),
+            ReadScope::Verified,
+        )
+        .await
+        .expect_err("unauthorized history must not reach the Entries writer");
+    assert!(
+        matches!(&denied, Error::Io(e) if e.to_string().starts_with("[auth::PermissionDenied]")),
+        "expected permission denial, got {denied:?}"
+    );
+
+    let conn = remote_conn(&instance);
+    let (large, small) = tokio::join!(
+        biased;
+        conn.get_store_entries(
+            root_id.clone(),
+            identity.clone(),
+            store.into(),
+            large_cut.into_tips(),
+            ReadScope::Verified,
+        ),
+        conn.get_store_entries(
+            root_id,
+            identity,
+            store.into(),
+            small_cut.into_tips(),
+            ReadScope::Verified,
+        ),
+    );
+    let Err(err) = large else {
+        panic!("oversized Entries response succeeded");
+    };
+    assert!(
+        matches!(&err, Error::Backend(error) if matches!(error.as_ref(), BackendError::RecordTooLarge { .. })),
+        "expected RecordTooLarge, got {err:?}"
+    );
+    let ids: Vec<_> = small?.iter().map(Entry::id).collect();
+    assert_eq!(ids, vec![small_id]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_get_store_entries_retries_late_parent() -> eidetica::Result<()> {
     use eidetica::{Error, backend::BackendError};
 
