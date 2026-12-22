@@ -1689,16 +1689,18 @@ fn bounded_page(
     let mut keep = 0usize;
     for record in &page.records {
         let record_size = serde_json::to_vec(record)?.len();
-        if record_size > limit {
+        // Even a single record needs the surrounding JSON array brackets.
+        if record_size + 2 > limit {
             return Err(crate::backend::BackendError::RecordTooLarge {
                 encoded_bytes: record_size,
             }
             .into());
         }
-        if size + record_size > limit {
+        let separator = usize::from(keep != 0);
+        if size + separator + record_size > limit {
             break;
         }
-        size += record_size;
+        size += separator + record_size;
         keep += 1;
     }
     if keep < page.records.len() {

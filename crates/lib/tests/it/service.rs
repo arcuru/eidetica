@@ -2131,6 +2131,72 @@ async fn publish_remote_state(
         .unwrap()
 }
 
+#[tokio::test]
+async fn remote_record_scan_counts_array_bytes_and_resumes_exclusively() -> eidetica::Result<()> {
+    let (socket, _stop, server, _dir) = start_test_server().await;
+    let (client, root, identity) = setup_db(&server, &socket, "alice").await;
+    let conn = remote_conn(&client);
+    let token = conn
+        .begin_store_state_staging(identity.clone(), derived_request(&root, "rows"))
+        .await?;
+    let rows = [(vec![1u8], vec![7u8]), (vec![2], vec![8])];
+    conn.stage_store_state_records(
+        root.clone(),
+        identity.clone(),
+        token.clone(),
+        0,
+        rows.clone().map(|(k, v)| (k, Some(v))).into(),
+    )
+    .await?;
+    let view = conn
+        .publish_store_state(root.clone(), identity.clone(), token)
+        .await?;
+    let scan = |after, bytes| {
+        conn.store_state_record_scan(
+            root.clone(),
+            identity.clone(),
+            view.clone(),
+            Default::default(),
+            after,
+            2,
+            bytes,
+        )
+    };
+    let one = serde_json::to_vec(&rows[..1])?.len() as u32;
+    let both = serde_json::to_vec(&rows)?.len() as u32;
+    // Missing even one bracket must not look like exhaustion.
+    assert!(matches!(
+        scan(None, one - 1).await.unwrap_err(),
+        Error::Backend(error) if matches!(*error, eidetica::backend::BackendError::RecordTooLarge { .. })
+    ));
+    // The comma between records also counts against the page budget.
+    let first = scan(None, both - 1).await?;
+    assert_eq!(first.records, rows[..1]);
+    assert_eq!(first.next, Some(vec![1]));
+    let (other, _, other_identity) = setup_db(&server, &socket, "bob").await;
+    let denied = remote_conn(&other)
+        .store_state_record_scan(
+            root.clone(),
+            other_identity,
+            view.clone(),
+            Default::default(),
+            first.next.clone(),
+            2,
+            one,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        denied.to_string().contains("[auth::PermissionDenied]"),
+        "{denied}"
+    );
+    let last = scan(first.next, one).await?;
+    assert_eq!(last.records, rows[1..]);
+    assert_eq!(last.next, None);
+    assert_eq!(scan(None, both).await?.records, rows);
+    Ok(())
+}
+
 /// A request nothing has published resolves to no view.
 #[tokio::test]
 async fn test_remote_store_state_miss_returns_none() {
