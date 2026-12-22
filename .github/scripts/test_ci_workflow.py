@@ -133,9 +133,16 @@ class Workflow(Stubbed):
         self.assertEqual(set(self.ci["on"]), {"push", "pull_request", "workflow_dispatch"})
         self.assertEqual(set(self.jobs), {"ci-arm", "ci", "main", "publish"})
         arm = self.jobs["ci-arm"]
-        self.assertEqual(arm["name"], "CI (aarch64-linux)")
+        self.assertEqual(self.ci["on"]["push"], {"branches": ["main"]})
+        self.assertEqual(self.ci["on"]["pull_request"], {
+            "types": ["opened", "synchronize", "reopened", "edited"],
+        })
+        self.assertEqual(arm["if"], "github.event.action != 'edited' || github.event.changes.base")
+        self.assertEqual(expression(arm["name"]), (
+            "${{ github.event.action == 'edited' && !github.event.changes.base && "
+            "'PR metadata only' || 'CI (aarch64-linux)' }}"
+        ))
         self.assertEqual(arm["runs-on"], ZINC)
-        self.assertNotIn("if", arm)
         self.assertNotIn("needs", arm)
         self.assertEqual(arm["timeout-minutes"], "60")
         self.assertEqual(self.jobs["ci"]["name"], "CI (x86_64-linux)")

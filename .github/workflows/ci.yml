@@ -4,7 +4,7 @@ on:
   push:
     branches: ["main"]
   pull_request:
-    branches: ["main"]
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 permissions:
@@ -12,24 +12,32 @@ permissions:
 
 # Main CI and its dependent dev publisher share one native queue: finish the
 # active pipeline and keep one replaceable pending pipeline. PRs only supersede
-# their own checks; other branches cannot displace main.
+# their own checks; other branches cannot displace main. Isolate metadata
+# edits even from pending checks: concurrency applies before job conditions.
 concurrency:
   group: >-
     ${{ github.repository_owner == 'arcuru' && github.ref == 'refs/heads/main' &&
         (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
         'ci-dev-main' ||
+        (github.event.action == 'edited' && !github.event.changes.base &&
+          format('ci-metadata-{0}', github.run_id)) ||
         format('ci-{0}-{1}', github.event_name, github.event.pull_request.number || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Every event checks on the persistent native ARM64 runner registered to this
+  # Checks run on the persistent native ARM64 runner registered to this
   # repository. Its one listener runs one job at a time and its Nix store
   # persists across jobs, so unchanged outputs are reused rather than rebuilt.
   # Its preinstalled daemon owns substituters and build limits; jobs are
   # untrusted clients with no publishing credentials, and nothing built there
   # is signed or uploaded.
   ci-arm:
-    name: CI (aarch64-linux)
+    # Only a base edit needs a new merge check. Give skipped edits a distinct
+    # name so they cannot report success under the real ARM check's name.
+    name: >-
+      ${{ github.event.action == 'edited' && !github.event.changes.base &&
+          'PR metadata only' || 'CI (aarch64-linux)' }}
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: [self-hosted, Linux, ARM64, zinc, nix]
     # Room for a cold store; later runs reuse its outputs.
     timeout-minutes: 60
