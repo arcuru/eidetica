@@ -27,13 +27,16 @@ The primary CI runs on GitHub with these workflows. Main CI and its dependent de
 - **[dependency-hold.yml](https://github.com/arcuru/eidetica/blob/main/.github/workflows/dependency-hold.yml)**: Merge gate for dependency PRs
 - **[update-hold.yml](https://github.com/arcuru/eidetica/blob/main/.github/workflows/update-hold.yml)**: Automatic hold expiry
 
-Ordinary pull requests run formatting (treefmt), lint (including Clippy), module evaluation, the debug binary build and the complete SQLite backend test suite (`legacyPackages.aarch64-linux.ci-pr`) as `CI (aarch64-linux)`.
+#### Pull requests and manual CI
+
+GitHub PR CI only runs for pull requests targeting `main`. A stacked PR based on another topic branch may show no CI checks until it is retargeted to `main`. PRs targeting `main` run formatting (treefmt), lint (including Clippy), module evaluation, the debug binary build and the complete SQLite backend test suite (`legacyPackages.aarch64-linux.ci-pr`) as `CI (aarch64-linux)`.
 SQLite is selected at runtime with `TEST_BACKEND=sqlite`; the test binaries still use all features.
 Standalone API documentation, doctests and minimal-feature tests are excluded from this lean PR target.
 Main pushes and manual CI runs retain all checks, including documentation, doctests, minimal-feature tests and the full backend suite, on both platforms, plus x86 integration tests.
 The full `checks` and `legacyPackages.<system>.ci` targets, individual backend/platform/integration targets and their dependency artifacts are unchanged.
-To test a PR's branch with the full suite, select that branch in the CI workflow's **Run workflow** branch selector.
-The manual run checks the selected branch head, not a synthetic merge with main.
+Before merge, use manual full CI on the topic branch only for a named risk the PR checks and smaller targeted checks cannot cover, such as a cross-platform or cross-backend change that needs the combined matrix. Record the reason. Don't dispatch full CI automatically for a PR, stack or handoff. Explicit project check requirements and workflow approval rules still apply.
+
+With authorization and write access to `arcuru/eidetica`, use **Actions → CI → Run workflow** and select the topic branch, not `main`. The run checks that branch's head, not a synthetic merge with `main`. Confirm both check jobs succeeded and the run's head SHA matches the exact PR head under review. A run on an older SHA does not satisfy this check.
 
 Every CI run checks ARM on the persistent native ARM64 runner described below.
 On main pushes and manual main runs, the hosted x86 job starts only after the ARM job succeeds; it then checks x86 and integration and publishes the outputs it checked from that same store (see [Cache Push Isolation](#cache-push-isolation)).
