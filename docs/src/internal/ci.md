@@ -29,7 +29,10 @@ The primary CI runs on GitHub with these workflows. Main CI and its dependent de
 
 #### Pull requests and manual CI
 
-GitHub PR CI only runs for pull requests targeting `main`. A stacked PR based on another topic branch may show no CI checks until it is retargeted to `main`. PRs targeting `main` run formatting (treefmt), lint (including Clippy), module evaluation, the debug binary build and the complete SQLite backend test suite (`legacyPackages.aarch64-linux.ci-pr`) as `CI (aarch64-linux)`.
+GitHub checks the merge candidate for every base branch, including stacked and draft PRs, when you open or reopen a PR, push changes to its head branch or change its base branch.
+After retargeting, look for a fresh `CI (aarch64-linux)` result against the new base. Title or body edits alone produce a skipped `PR metadata only` job without replacing or cancelling that check.
+
+`CI (aarch64-linux)` runs formatting (treefmt), lint (including Clippy), module evaluation, the debug binary build and the complete SQLite backend test suite (`legacyPackages.aarch64-linux.ci-pr`).
 SQLite is selected at runtime with `TEST_BACKEND=sqlite`; the test binaries still use all features.
 Standalone API documentation, doctests and minimal-feature tests are excluded from this lean PR target.
 Main pushes and manual CI runs retain all checks, including documentation, doctests, minimal-feature tests and the full backend suite, on both platforms, plus x86 integration tests.
@@ -38,7 +41,7 @@ Before merge, use manual full CI on the topic branch only for a named risk the P
 
 With authorization and write access to `arcuru/eidetica`, use **Actions → CI → Run workflow** and select the topic branch, not `main`. The run checks that branch's head, not a synthetic merge with `main`. Confirm both check jobs succeeded and the run's head SHA matches the exact PR head under review. A run on an older SHA does not satisfy this check.
 
-Every CI run checks ARM on the persistent native ARM64 runner described below.
+ARM checks run on the persistent native ARM64 runner described below.
 On main pushes and manual main runs, the hosted x86 job starts only after the ARM job succeeds; it then checks x86 and integration and publishes the outputs it checked from that same store (see [Cache Push Isolation](#cache-push-isolation)).
 A failed, cancelled or skipped ARM job stops x86 checks, cache publication and the dev publisher.
 Manual runs of other branches check x86 on a hosted runner alongside ARM, without credentials or publication.

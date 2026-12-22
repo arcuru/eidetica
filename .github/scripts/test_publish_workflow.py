@@ -18,6 +18,8 @@ TRUSTED_MAIN = (
 )
 MAIN_QUEUE = (
     f"${{{{ {TRUSTED_MAIN} && 'ci-dev-main' || "
+    "(github.event.action == 'edited' && !github.event.changes.base && "
+    "format('ci-metadata-{0}', github.run_id)) || "
     "format('ci-{0}-{1}', github.event_name, "
     "github.event.pull_request.number || github.run_id) }}"
 )
