@@ -3,14 +3,15 @@
 //! reads fall back to folding history instead of failing.
 //!
 //! `Recordless` wraps a real engine and forwards every entry-addressed method,
-//! deliberately leaving the record methods at their defaults — the shape of an
-//! old custom [`BackendImpl`](eidetica::backend::BackendImpl).
+//! defaulting to unsupported record methods — the shape of an old custom
+//! [`BackendImpl`](eidetica::backend::BackendImpl). With test state it forwards
+//! record methods too, allowing faults to be injected at the record boundary.
 
 use std::{
     any::Any,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -31,14 +32,17 @@ use eidetica::{
 static ENCRYPTED_FALLBACK_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const MISSING_INDEXED_TIP: &str = "missing_indexed_tip";
 const MISSING_PINNED_ENTRY: &str = "missing_pinned_entry";
+const BYTE_TRIMMED_SCAN: u8 = 9;
 
-/// A pre-record-substrate backend: full entry storage, no record support.
+/// Full entry storage, with record support only when test state is supplied.
 struct Recordless<B>(B, Option<Arc<StaleThenUnsupported>>);
 
+#[derive(Default)]
 struct StaleThenUnsupported {
     phase: AtomicU8,
     get: AtomicU8,
     scan: AtomicU8,
+    fetched_rows: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -313,6 +317,22 @@ impl<B: BackendImpl> BackendImpl for Recordless<B> {
                     .store_state_record_scan(view, range, after, limit)
                     .await;
             }
+            BYTE_TRIMMED_SCAN => {
+                let mut page = self
+                    .0
+                    .store_state_record_scan(view, range, after, limit)
+                    .await?;
+                // Model equal-sized rows with two per service byte budget.
+                stale.scan.fetch_add(1, Ordering::SeqCst);
+                stale
+                    .fetched_rows
+                    .fetch_add(page.records.len(), Ordering::SeqCst);
+                if page.records.len() > 2 {
+                    page.records.truncate(2);
+                    page.next = page.records.last().map(|(key, _)| key.clone());
+                }
+                return Ok(page);
+            }
             6 => {
                 return Err(BackendError::StateInconsistency {
                     reason: "injected real read failure".into(),
@@ -416,6 +436,54 @@ async fn state_reader_distinguishes_indexed_and_pinned_history_misses() -> Resul
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 struct TableRow {
     value: u32,
+}
+
+#[tokio::test]
+async fn table_scan_limits_overfetch_after_byte_trimmed_batches() {
+    const LIMIT: usize = 32;
+    let state = Arc::new(StaleThenUnsupported::default());
+    #[cfg(feature = "sqlite")]
+    let backend = eidetica::backend::database::SqlxBackend::sqlite_in_memory()
+        .await
+        .unwrap();
+    #[cfg(not(feature = "sqlite"))]
+    let backend = InMemory::new();
+    let (instance, _) = Instance::create_backend(
+        Box::new(Recordless(backend, Some(state.clone()))),
+        NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let (key, _) = generate_keypair();
+    let database = Database::create(&instance, key, Doc::new()).await.unwrap();
+
+    let tx = database.new_transaction().await.unwrap();
+    let table = tx.get_store::<Table<TableRow>>("rows").await.unwrap();
+    let expected = (0..=LIMIT as u32)
+        .map(|value| (format!("row-{value:02}"), TableRow { value }))
+        .collect::<Vec<_>>();
+    for (key, row) in expected.iter().rev() {
+        table.set(key, row.clone()).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let tx = database.new_transaction().await.unwrap();
+    let table = tx.get_store::<Table<TableRow>>("rows").await.unwrap();
+    state.phase.store(BYTE_TRIMMED_SCAN, Ordering::SeqCst);
+    let first = table.scan_page(None, LIMIT).await.unwrap();
+    let fetched = state.fetched_rows.load(Ordering::SeqCst);
+    let scans = state.scan.load(Ordering::SeqCst);
+    eprintln!("first page: {fetched} backend rows before trimming in {scans} scans");
+    assert_eq!(scans, 17, "two rows per scan plus one lookahead");
+    assert_eq!(first.rows, expected[..LIMIT]);
+    let cursor = first.next.expect("first page must have a continuation");
+    let second = table.scan_page(Some(&cursor), LIMIT).await.unwrap();
+    assert_eq!(second.rows, expected[LIMIT..]);
+    assert!(second.next.is_none());
+    assert!(
+        (LIMIT + 1..=4 * LIMIT).contains(&fetched),
+        "first page should fetch through lookahead without repeated full-size requests: fetched {fetched} rows"
+    );
 }
 
 /// Table keeps its historical behavior when a custom backend does not implement
@@ -540,11 +608,7 @@ async fn table_dotted_json_rows_match_fresh_and_historical_projection() {
 /// supports record reads; both get and scan must take the normal history path.
 #[tokio::test]
 async fn stale_record_view_retries_fallback_to_history() {
-    let state = Arc::new(StaleThenUnsupported {
-        phase: AtomicU8::new(0),
-        get: AtomicU8::new(0),
-        scan: AtomicU8::new(0),
-    });
+    let state = Arc::new(StaleThenUnsupported::default());
     let (instance, _admin) = Instance::create_backend(
         Box::new(Recordless(InMemory::new(), Some(state.clone()))),
         NewAccount::passwordless("admin"),
@@ -619,11 +683,7 @@ async fn scan_pages_after(
 #[tokio::test]
 async fn encrypted_table_history_fallback_preserves_physical_pagination() {
     let _guard = ENCRYPTED_FALLBACK_TEST.lock().await;
-    let state = Arc::new(StaleThenUnsupported {
-        phase: AtomicU8::new(0),
-        get: AtomicU8::new(0),
-        scan: AtomicU8::new(0),
-    });
+    let state = Arc::new(StaleThenUnsupported::default());
     let (instance, _admin) = Instance::create_backend(
         Box::new(Recordless(InMemory::new(), Some(state.clone()))),
         NewAccount::passwordless("admin"),
@@ -820,11 +880,7 @@ async fn disabled_and_oversized_real_backends_read_rows_and_opaque_history() {
 
 #[tokio::test]
 async fn second_invalidated_view_uses_history_and_partial_pages_restart() {
-    let state = Arc::new(StaleThenUnsupported {
-        phase: AtomicU8::new(0),
-        get: AtomicU8::new(0),
-        scan: AtomicU8::new(0),
-    });
+    let state = Arc::new(StaleThenUnsupported::default());
     let (instance, _) = Instance::create_backend(
         Box::new(Recordless(InMemory::new(), Some(state.clone()))),
         NewAccount::passwordless("admin"),
@@ -879,11 +935,7 @@ async fn second_invalidated_view_uses_history_and_partial_pages_restart() {
 
 #[tokio::test]
 async fn cache_read_errors_are_not_optional_misses() {
-    let state = Arc::new(StaleThenUnsupported {
-        phase: AtomicU8::new(0),
-        get: AtomicU8::new(0),
-        scan: AtomicU8::new(0),
-    });
+    let state = Arc::new(StaleThenUnsupported::default());
     let (instance, _) = Instance::create_backend(
         Box::new(Recordless(InMemory::new(), Some(state.clone()))),
         NewAccount::passwordless("admin"),
@@ -914,11 +966,7 @@ async fn cache_read_errors_are_not_optional_misses() {
 #[tokio::test]
 async fn corrupt_encrypted_cached_row_is_not_a_history_miss() {
     let _guard = ENCRYPTED_FALLBACK_TEST.lock().await;
-    let state = Arc::new(StaleThenUnsupported {
-        phase: AtomicU8::new(0),
-        get: AtomicU8::new(0),
-        scan: AtomicU8::new(0),
-    });
+    let state = Arc::new(StaleThenUnsupported::default());
     let (instance, _) = Instance::create_backend(
         Box::new(Recordless(InMemory::new(), Some(state.clone()))),
         NewAccount::passwordless("admin"),
@@ -959,11 +1007,7 @@ async fn corrupt_encrypted_cached_row_is_not_a_history_miss() {
 
 #[tokio::test]
 async fn docstore_optional_preserves_backend_errors() {
-    let state = Arc::new(StaleThenUnsupported {
-        phase: AtomicU8::new(0),
-        get: AtomicU8::new(0),
-        scan: AtomicU8::new(0),
-    });
+    let state = Arc::new(StaleThenUnsupported::default());
     let (instance, _) = Instance::create_backend(
         Box::new(Recordless(InMemory::new(), Some(state.clone()))),
         NewAccount::passwordless("admin"),

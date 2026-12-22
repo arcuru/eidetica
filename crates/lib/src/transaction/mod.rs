@@ -786,6 +786,7 @@ impl Transaction {
             .collect::<BTreeMap<_, _>>();
         let mut backend_after = after.map(ToOwned::to_owned);
         let mut backend_has_more = true;
+        let mut batch = limit;
         while backend_has_more {
             let page = self
                 .db
@@ -794,9 +795,17 @@ impl Transaction {
                     view,
                     &RecordRange::default(),
                     backend_after.as_deref(),
-                    limit.max(1),
+                    batch,
                 )
                 .await?;
+            // The service can trim a fetched batch to its byte budget. Avoid
+            // repeatedly fetching the discarded tail, but ramp back up if
+            // subsequent rows are smaller. Only `next` signals continuation.
+            batch = if page.records.len() < batch {
+                page.records.len().max(1)
+            } else {
+                batch.saturating_mul(2).min(limit)
+            };
             for (physical_key, value) in page.records {
                 let (logical_key, _) = self.decrypt_record(store, &physical_key, &value)?;
                 if !logical_mutations.keys().any(|staged_key| {
