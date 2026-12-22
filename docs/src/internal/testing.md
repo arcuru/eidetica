@@ -15,10 +15,12 @@ The module structure in `tests/it/` mirrors `src/`. Each module has:
 ## Running Tests
 
 ```bash
-just test                              # Run all tests with nextest
-cargo test --all-features --test it    # Run integration tests
-cargo test --all-features auth::       # Run specific module tests
+just test                                             # Run the SQLite suite with nextest
+just test sqlite test_table_basic_crud_operations     # Filter to a test on SQLite
+just test service test_table_basic_crud_operations    # Filter to a test over service RPC
 ```
+
+Pass the backend before the filter. `just test <filter>` without a backend does not set `TEST_BACKEND`. Use the smallest test that exercises the changed path on the affected backend. An in-process service test exercises RPC, but not daemon startup or packaging; use `just nix integration service` when the change needs that smoke test.
 
 The `it` target declares `required-features = ["testing"]`, because it uses
 internal hooks — `FixedClock`, `Instance::*_with_clock`, the `testing` module —

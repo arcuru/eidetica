@@ -27,7 +27,8 @@ just   # See all available commands
 | `just build`           | Build all targets explicitly                    |
 | `just test`            | Run tests with cargo nextest                    |
 | `just lint`            | Linting (clippy, audit, etc.)                   |
-| `just fmt`             | Multi-language formatting                       |
+| `just fmt`             | Multi-language formatting (writes files)        |
+| `just fmt check`       | Nonmutating format and spelling checks          |
 | `just ci`              | Full local check-only pipeline                  |
 | `just ci nix`          | Push-CI graph: checks and all integrations      |
 | `just nix test sqlite` | Hermetic SQLite check only                      |
@@ -110,12 +111,12 @@ unsupported versions explicitly and test that rejection. Preserve stored history
 and data integrity without weakening authorization or verification. Document
 [upgrade steps](../index.md#upgrading-eidetica) and remaining limitations.
 
-1. Enter the dev shell: `nix develop` or use direnv.
-2. Make changes and run `just dev` for SQLite tests and Clippy. Nextest builds the test binaries, and Clippy checks all targets, so a separate `just build` is not needed for routine validation.
-3. During iteration, run a focused test with `just test <filter>`; use `just test service` for service-backend changes. These use Cargo's incremental cache in the current worktree.
-4. Run `just ci` for the full local check-only pipeline (format, lint, API docs, tests, doc tests and book links). Run `just fix` separately when fixes are needed; `just ci` does not edit the tree.
-5. Use `just ci nix` for the reproducible push-CI graph before delivery: all checks and integration tests, including the real daemon smoke test. The release binary is built as an integration dependency; there is no separate binary-build pass.
+1. Enter the dev shell with `nix develop` or direnv. While editing, run [focused tests](testing.md#running-tests) for the affected behavior and backend in the same worktree.
+2. For an ordinary Rust candidate, run `just dev` once (SQLite tests and all-target Clippy), plus `just fmt check`. No separate `just build` is needed. For backend-specific changes, add only the coverage missing from those checks: the smallest test that exercises the affected backend or integration.
+3. For docs-only changes, check Markdown formatting with Prettier on the changed files and check the links. `just doc links` checks the rendered book offline, including links to generated API docs. If runnable examples change, test those examples too.
+
+Record the commands, results and tested revision at handoff. Reuse results when the checked inputs are unchanged; after edits or a rebase, rerun the checks affected by the delta. Don't repeat checks just because the change was handed off.
 
 ## CI Integration
 
-The same checks that run locally also run in CI. See [CI/Build Infrastructure](ci.md) for details on the CI systems.
+`just ci` and `just ci nix` are broader checks, not routine follow-ups to `just dev`. See [CI/Build Infrastructure](ci.md#pull-requests-and-manual-ci) for PR coverage and when to request full CI.
