@@ -107,7 +107,7 @@ async fn test_native_store_tip_listing_decodes_tracked_rows_once() -> Result<()>
             for row in listing.databases() {
                 assert!(remaining.remove(&row.database_id));
                 let tips = listing
-                    .try_verified_store_tips(&row.database_id, "content")
+                    .try_verified_store_tips(&session, &row.database_id, "content")
                     .await?;
                 assert_genesis_tip(&row.database_id, tips);
             }

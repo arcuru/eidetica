@@ -600,12 +600,12 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
     }
 
     let listings = [
-        session.store_tip_listing().await?,
-        remote_session.store_tip_listing().await?,
+        (&session, session.store_tip_listing().await?),
+        (&remote_session, remote_session.store_tip_listing().await?),
     ];
-    for listing in &listings {
+    for (bound, listing) in &listings {
         let tips = listing
-            .try_verified_store_tips(db.root_id(), "content")
+            .try_verified_store_tips(bound, db.root_id(), "content")
             .await?
             .unwrap();
         assert_eq!(tips.len(), 1);
@@ -633,10 +633,10 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
         &[db.root_id(), &delegate],
         2,
     );
-    for listing in &listings {
+    for (bound, listing) in &listings {
         assert_eq!(
             listing
-                .try_verified_store_tips(db.root_id(), "content")
+                .try_verified_store_tips(bound, db.root_id(), "content")
                 .await?,
             None
         );
@@ -664,10 +664,10 @@ async fn verified_store_tips_delegation_uses_current_indexed_authority() -> Resu
                 .is_permission_denied()
         );
     }
-    for listing in listings {
+    for (bound, listing) in listings {
         assert!(
             listing
-                .try_verified_store_tips(db.root_id(), "content")
+                .try_verified_store_tips(bound, db.root_id(), "content")
                 .await
                 .unwrap_err()
                 .is_permission_denied()
@@ -755,7 +755,7 @@ async fn store_tip_listing_rejects_untrack_during_selection() -> Result<()> {
 
     let observed = change_after_tip_selection(
         db.root_id(),
-        listing.try_verified_store_tips(db.root_id(), "content"),
+        listing.try_verified_store_tips(&session, db.root_id(), "content"),
         other.untrack_database(db.root_id()),
     )
     .await?;
@@ -783,7 +783,7 @@ async fn store_tip_listing_rejects_remap_during_selection_and_reloads_mapping() 
     // but has no wildcard grant for the remapped identity.
     let observed = change_after_tip_selection(
         db.root_id(),
-        listing.try_verified_store_tips(db.root_id(), "content"),
+        listing.try_verified_store_tips(&session, db.root_id(), "content"),
         other.map_key(&key, db.root_id(), SigKey::global(&key)),
     )
     .await?;
@@ -798,7 +798,7 @@ async fn store_tip_listing_rejects_remap_during_selection_and_reloads_mapping() 
     let fresh = session.store_tip_listing().await?;
     assert!(
         fresh
-            .try_verified_store_tips(db.root_id(), "content")
+            .try_verified_store_tips(&session, db.root_id(), "content")
             .await
             .unwrap_err()
             .is_permission_denied()

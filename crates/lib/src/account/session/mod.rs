@@ -26,6 +26,7 @@
 //! Manage your personal list of tracked databases:
 //!
 //! - **`databases()`** - List all tracked databases
+//! - **`store_tip_listing()`** - Capture an owned inventory for per-Store observations
 //! - **`database()`** - Get a specific tracked database
 //! - **`tracked_database()`** - Read one tracking row, distinguishing absence from failure
 //! - **`track_database()`** - Add or update a tracked database (upsert)
@@ -51,7 +52,7 @@ use std::sync::Arc;
 use super::{Account, AccountKeyManager, admin::InstanceAdmin, types::AccountInfo};
 use crate::{
     Database, Error, Instance, Result, Store, Transaction,
-    account::{AccountError, SyncSettings, TrackedDatabase},
+    account::{AccountError, AccountKey, SyncSettings, TrackedDatabase},
     auth::{Permission, SigKey, crypto::PublicKey},
     crdt::Doc,
     database::{DatabaseKey, VerifiedStoreTip},
@@ -77,7 +78,8 @@ pub use builder::DatabaseBuilder;
 /// The AccountSession struct provides access to key management, tracked databases, and
 /// bootstrap approval operations.
 pub struct AccountSession {
-    /// Separate even two caller-held sessions using the same key and Instance.
+    /// Unique per session, even across logins to the same Account or sessions
+    /// opened with the same caller-held credentials.
     writer_scope: uuid::Uuid,
     /// Stable internal account UUID (Table primary key)
     login_id: String,
@@ -744,17 +746,22 @@ impl AccountSession {
     /// # Returns
     /// Some(key_id) if a suitable key is found, None if no keys can access this database
     pub fn find_key(&self, database_id: &ID) -> Result<Option<PublicKey>> {
-        // Iterate through all keys and find ones with SigKey mappings for this database
-        for key_id in self.key_manager.list_key_ids() {
-            if let Some(metadata) = self.key_manager.get_key_metadata(&key_id)
-                && metadata.database_sigkeys.contains_key(database_id)
-            {
-                return Ok(Some(key_id));
-            }
-        }
+        Ok(self
+            .find_held_key_mapping(database_id, |key| self.key_manager.get_key_metadata(key))
+            .map(|(key, _)| key))
+    }
 
-        // No key found with mapping for this database
-        Ok(None)
+    // Select in held-key order, but let the caller choose the mapping source.
+    // A present mapping with a None identity still selects the key.
+    fn find_held_key_mapping<'a>(
+        &self,
+        database_id: &ID,
+        mut metadata_for: impl FnMut(&PublicKey) -> Option<&'a AccountKey>,
+    ) -> Option<(PublicKey, &'a Option<SigKey>)> {
+        self.key_manager.list_key_ids().into_iter().find_map(|key| {
+            let identity = metadata_for(&key)?.database_sigkeys.get(database_id)?;
+            Some((key, identity))
+        })
     }
 
     /// Get the resolved SigKey mapping for a key in a specific database.

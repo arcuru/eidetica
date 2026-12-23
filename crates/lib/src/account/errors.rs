@@ -8,7 +8,7 @@ pub enum AccountError {
     #[error("Invalid installation-local account state")]
     InvalidLocalState,
 
-    #[error("Account inventory changed; restart the listing")]
+    #[error("Account inventory changed or belongs to a different session; restart the listing")]
     StaleInventory,
 
     #[error("Account not found: {username}")]

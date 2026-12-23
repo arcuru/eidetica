@@ -54,16 +54,23 @@ For a list view, decode tracking and signer mappings once per request:
 ```rust
 # async fn list(account: &eidetica::AccountSession) -> eidetica::Result<()> {
 let listing = account.store_tip_listing().await?;
+let mut observations = Vec::new();
 for row in listing.databases() {
-    let tips = listing.try_verified_store_tips(&row.database_id, "content").await?;
-    println!("{}: {tips:?}", row.database_id);
+    let tips = listing.try_verified_store_tips(account, &row.database_id, "content").await?;
+    observations.push((&row.database_id, tips));
+}
+for (root, tips) in observations {
+    println!("{root}: {tips:?}");
 }
 # Ok(())
 # }
 ```
 
-Each probe checks current Account and target Read independently, using only keys held by this session.
-The rows are a snapshot, not a live view. On `AccountError::StaleInventory`, discard partial results and restart the listing.
+The owned listing does not borrow the session, so callers can release a session lock between probes.
+Each probe must use the session that created the listing and checks current Account and target Read independently, using only keys held by that session.
+The rows are a snapshot, not a live view.
+If the inventory changes or the caller supplies a different session (even another login to the same Account), the probe returns `AccountError::StaleInventory`.
+Discard the listing and any partial results, then call `store_tip_listing()` again on the session that will perform the probes.
 Native sessions compare the full local record before and after each successful observation, including over the service connection.
 This saves decoding, not transfer volume. Caller-held sessions compare immutable session state instead.
 

@@ -526,10 +526,10 @@ async fn split_access_bookkeeping_preserves_intervening_tracked_row() -> Result<
     Ok(())
 }
 
-/// Exercise a complete request on the selected backend, then change the
-/// native inventory independently of the listing session.
 #[tokio::test]
-async fn store_tip_listing_tracks_one_inventory() -> Result<()> {
+async fn store_tip_listing_survives_relocking_but_not_inventory_changes() -> Result<()> {
+    use eidetica::account::AccountError;
+
     let instance = setup_instance().await;
     crate::helpers::create_account(&instance, "reader", "").await?;
     let mut user = login_account(&instance, "reader", "").await;
@@ -541,23 +541,53 @@ async fn store_tip_listing_tracks_one_inventory() -> Result<()> {
         .set("v", 1)
         .await?;
     let tip = tx.commit().await?;
-    let mut other = login_account(&instance, "reader", "").await;
-    let listing = user.store_tip_listing().await?;
-    let mut seen = Vec::new();
-    for row in listing.databases() {
+    let user = tokio::sync::Mutex::new(user);
+    let listing = user.lock().await.store_tip_listing().await?;
+    let roots: Vec<_> = listing.databases().map(|row| &row.database_id).collect();
+    assert_eq!(roots, [db.root_id()]);
+
+    for _ in 0..2 {
+        let guard = user.lock().await;
         let tips = listing
-            .try_verified_store_tips(&row.database_id, "content")
+            .try_verified_store_tips(&guard, roots[0], "content")
             .await?
-            .unwrap();
-        seen.push((row.database_id.clone(), tips[0].id.clone()));
+            .expect("verified content tips");
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].id, tip);
     }
-    assert_eq!(seen, [(db.root_id().clone(), tip)]);
-    other.untrack_database(db.root_id()).await?;
+
+    user.lock().await.untrack_database(roots[0]).await?;
+    let guard = user.lock().await;
     assert!(
-        matches!(listing.try_verified_store_tips(db.root_id(), "content").await,
-        Err(Error::Account(e)) if matches!(*e, eidetica::account::AccountError::StaleInventory))
+        matches!(listing.try_verified_store_tips(&guard, roots[0], "content").await,
+        Err(Error::Account(e)) if matches!(*e, AccountError::StaleInventory))
     );
-    assert_eq!(user.store_tip_listing().await?.databases().count(), 0);
+    assert_eq!(guard.store_tip_listing().await?.databases().count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_tip_listing_rejects_another_login_to_the_same_account() -> Result<()> {
+    use eidetica::account::AccountError;
+
+    let instance = setup_instance().await;
+    crate::helpers::create_account(&instance, "reader", "").await?;
+    let mut user = login_account(&instance, "reader", "").await;
+    let key = user.get_default_key()?;
+    let db = user.create_database(Doc::new(), &key).await?;
+    let other = login_account(&instance, "reader", "").await;
+    assert_eq!(user.login_id(), other.login_id());
+    let listing = user.store_tip_listing().await?;
+    assert!(
+        listing
+            .try_verified_store_tips(&user, db.root_id(), "_settings")
+            .await?
+            .is_some()
+    );
+    assert!(matches!(
+        listing.try_verified_store_tips(&other, db.root_id(), "_settings").await,
+        Err(Error::Account(e)) if matches!(*e, AccountError::StaleInventory)
+    ));
     Ok(())
 }
 
@@ -583,7 +613,7 @@ async fn store_tip_listing_rechecks_caller_account_read() -> Result<()> {
     let listing = caller.store_tip_listing().await?;
     assert!(
         listing
-            .try_verified_store_tips(target.root_id(), "_settings")
+            .try_verified_store_tips(&caller, target.root_id(), "_settings")
             .await?
             .is_some()
     );
@@ -598,7 +628,7 @@ async fn store_tip_listing_rechecks_caller_account_read() -> Result<()> {
     );
     assert!(
         listing
-            .try_verified_store_tips(target.root_id(), "_settings")
+            .try_verified_store_tips(&caller, target.root_id(), "_settings")
             .await
             .unwrap_err()
             .is_permission_denied()
