@@ -297,10 +297,14 @@ async fn structured_historical_cache_does_not_admit_an_out_of_cut_store_parent()
 
     // Normal admission does not allow this edge: the two contributions are
     // main siblings, but the injected sibling consumes `outside` in the Store.
+    // Consume the declaration's Store branch directly too. Otherwise it
+    // remains an extra tip in the narrow cut where `outside` is absent.
+    let mut parents = outside.subtree_parents("subject").unwrap();
+    parents.push(outside.id());
     let entry = Entry::builder(db.root_id().clone())
         .add_parent(declaration)
         .set_height(outside.height())
-        .add_subtree_parent("subject", outside.id())
+        .set_subtree_parents("subject", parents)
         .set_subtree_height(
             "subject",
             Some(outside.subtree_height("subject").unwrap() + 1),
