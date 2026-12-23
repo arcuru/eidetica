@@ -10,6 +10,7 @@
 //!   the backend is empty.
 
 use std::{
+    future::Future,
     net::SocketAddr,
     sync::{
         Arc,
@@ -19,12 +20,14 @@ use std::{
 };
 
 use axum::{
+    Router,
     extract::State,
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
 use tokio::{
+    net::TcpListener,
     signal::unix::{SignalKind, signal},
     sync::RwLock,
     task::JoinHandle,
@@ -154,7 +157,6 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         (listener, app)
     });
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
     let mut sigterm = signal(SignalKind::terminate()).expect("failed to set up SIGTERM handler");
     let mut sigint = signal(SignalKind::interrupt()).expect("failed to set up SIGINT handler");
 
@@ -169,6 +171,34 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     println!();
     println!("Press Ctrl+C to shutdown");
 
+    serve_until_shutdown(
+        &instance,
+        &args.backend_config,
+        server,
+        web,
+        dashboard,
+        shared_http_sync,
+        async {
+            tokio::select! {
+                _ = sigterm.recv() => {},
+                _ = sigint.recv() => {},
+            }
+        },
+    )
+    .await
+}
+
+async fn serve_until_shutdown(
+    instance: &Instance,
+    config: &BackendConfig,
+    server: ServiceServer,
+    web: Option<(TcpListener, Router)>,
+    dashboard: Arc<DashboardAdmission>,
+    shared_http_sync: bool,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sync = instance.sync().ok_or("Sync not enabled on instance")?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
     let mut server =
         tokio::spawn(async move { server.run(shutdown_rx).await.map_err(|e| e.to_string()) });
     let (web_shutdown_tx, web_shutdown) = tokio::sync::watch::channel(());
@@ -194,9 +224,8 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let stopped = tokio::select! {
         result = &mut server => Some(("service", result)),
         result = &mut web_server => Some(("dashboard", result)),
-        _ = sigterm.recv() => None,
-        _ = sigint.recv() => None,
-        never = crate::backend::sqlite_maintenance(&instance) => match never {},
+        () = shutdown => None,
+        never = crate::backend::sqlite_maintenance(instance) => match never {},
     };
     drop(shutdown_tx);
     let drain = Duration::from_secs(10);
@@ -259,24 +288,41 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Ok(())
     };
-    let sync_stop = sync.stop_server().await;
+    let inmemory = matches!(config.backend, Backend::Inmemory);
+    let sync_stop = if inmemory {
+        // Do not let the loop select a new periodic sync or retry between
+        // stopping its listeners and exiting. Wait for loop closure before
+        // starting the timeout for independently admitted peer work.
+        sync.stop_server_for_shutdown().await
+    } else {
+        sync.stop_server().await
+    };
     // A listener's own error is returned after the service has joined its
     // handlers. A panic or forced abort does not prove that they stopped.
     let service_quiescent = service_result.is_ok()
         && stopped
             .as_ref()
             .is_none_or(|(name, result)| *name != "service" || result.is_ok());
-    let sync_quiescence = if matches!(args.backend_config.backend, Backend::Inmemory) {
-        tokio::time::timeout(drain, sync.quiesce_for_shutdown())
+    let sync_quiescence = if inmemory {
+        tokio::time::timeout(drain, sync.drain_peer_work_for_shutdown())
             .await
             .map_err(|_| "sync writers did not drain before snapshot".to_string())
     } else {
         Ok(())
     };
-    // Admission is already closed. A request that outlived the initial drain
-    // can still finish during listener teardown; keep its timeout diagnostic.
-    let dashboard_quiescent = dashboard.active.try_write().is_ok();
-    let writers_quiescent = service_quiescent && dashboard_quiescent && sync_quiescence.is_ok();
+    // Closed admission makes a successful drain conclusive. If the first
+    // timed out, use a bounded fair wait rather than racing rejected requests
+    // for the lock, and keep the initial timeout diagnostic either way.
+    let dashboard_quiescence = if inmemory && dashboard_result.is_err() {
+        dashboard
+            .drain(drain)
+            .await
+            .map_err(|_| "dashboard writers did not drain before snapshot".to_string())
+    } else {
+        Ok(())
+    };
+    let writers_quiescent =
+        service_quiescent && dashboard_quiescence.is_ok() && sync_quiescence.is_ok();
     let early_exit = stopped.map_or(Ok(()), |(name, result)| {
         result
             .map_err(|e| format!("{name} listener task failed: {e}"))?
@@ -284,8 +330,8 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         Err(format!("{name} listener stopped unexpectedly"))
     });
     finish_shutdown(
-        &instance,
-        &args.backend_config,
+        instance,
+        config,
         writers_quiescent,
         [
             service_result.flatten(),
@@ -296,6 +342,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
             sync_flush.map_err(|e| format!("sync flush: {e}")),
             sync_stop.map_err(|e| format!("sync listener stop: {e}")),
             sync_quiescence,
+            dashboard_quiescence,
         ],
     )?;
     println!("Daemon shut down");
@@ -347,9 +394,13 @@ impl DashboardAdmission {
     async fn close_and_drain(&self, drain: Duration) -> Result<(), String> {
         // Close admission independently of the cancellable wait for handlers.
         self.closed.store(true, Ordering::Release);
-        let _drained = tokio::time::timeout(drain, self.active.write())
+        self.drain(drain)
             .await
-            .map_err(|_| "dashboard requests did not drain before sync flush".to_string())?;
+            .map_err(|_| "dashboard requests did not drain before sync flush".to_string())
+    }
+
+    async fn drain(&self, timeout: Duration) -> Result<(), tokio::time::error::Elapsed> {
+        let _drained = tokio::time::timeout(timeout, self.active.write()).await?;
         Ok(())
     }
 }
@@ -470,6 +521,13 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use eidetica::sync::{
+        Address, PeerId, SyncError,
+        handler::SyncHandler,
+        protocol::{SyncRequest, SyncResponse},
+        transports::{SyncTransport, TransportBuilder},
+    };
+    use eidetica::{auth::crypto::PrivateKey, crdt::Doc};
 
     fn daemon_args(data_dir: &std::path::Path, socket: &std::path::Path) -> DaemonArgs {
         DaemonArgs {
@@ -535,10 +593,67 @@ mod tests {
         assert!(!dir.path().join("eidetica.json").exists());
     }
 
-    #[tokio::test]
-    async fn daemon_inmemory_blob_shutdown_preserves_state_after_failed_flush() {
+    #[derive(Default)]
+    struct DelayedPeer(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl TransportBuilder for DelayedPeer {
+        type Transport = Self;
+
+        async fn build(self, _: Doc) -> eidetica::Result<(Self, Option<Doc>)> {
+            Ok((self, None))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SyncTransport for DelayedPeer {
+        fn transport_type(&self) -> &'static str {
+            "delayed"
+        }
+
+        fn can_handle_address(&self, address: &Address) -> bool {
+            address.transport_type == self.transport_type()
+        }
+
+        async fn start_server(&self, _: Arc<dyn SyncHandler>) -> eidetica::Result<()> {
+            Ok(())
+        }
+
+        async fn stop_server(&self) -> eidetica::Result<()> {
+            self.0.store(true, Ordering::Relaxed);
+            // The loop returns from stop with its periodic sync tick overdue.
+            tokio::time::advance(Duration::from_secs(300)).await;
+            Err(SyncError::Network("injected listener stop failure".into()).into())
+        }
+
+        async fn send_request(
+            &self,
+            _: &Address,
+            _: &SyncRequest,
+        ) -> eidetica::Result<SyncResponse> {
+            if self.0.load(Ordering::Relaxed) {
+                // A new round after stop would wait for the route deadline.
+                std::future::pending().await
+            } else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Err(SyncError::Network("peer did not accept flush".into()).into())
+            }
+        }
+
+        fn is_server_running(&self) -> bool {
+            !self.0.load(Ordering::Relaxed)
+        }
+
+        fn get_server_address(&self) -> eidetica::Result<String> {
+            Ok("local".into())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_inmemory_blob_shutdown_reopens_after_delayed_peer() {
         let dir = tempfile::tempdir().unwrap();
-        let config = daemon_args(dir.path(), &dir.path().join("service.sock")).backend_config;
+        let socket = dir.path().join("service.sock");
+        let config = daemon_args(dir.path(), &socket).backend_config;
         let backend = create_backend(&config).await.unwrap();
         let (instance, _) = Instance::create_backend(backend, NewAccount::passwordless("admin"))
             .await
@@ -546,16 +661,69 @@ mod tests {
         save_inmemory_snapshot(&instance, &config).unwrap();
         let bytes = b"local blob after the initial snapshot".to_vec();
         let cid = instance.put_blob(bytes.clone()).await.unwrap();
-        let failed_flush = || [Err("sync flush: injected send failure".into())];
-        let error = finish_shutdown(&instance, &config, true, failed_flush()).unwrap_err();
-        assert!(
-            error.to_string().contains("injected send failure"),
-            "{error}"
-        );
+
+        instance.enable_sync().await.unwrap();
+        let sync = instance.sync().unwrap();
+        sync.register_transport("delayed", DelayedPeer::default())
+            .await
+            .unwrap();
+        sync.accept_connections_on("delayed").await.unwrap();
+        let peer = PrivateKey::generate().public_key();
+        sync.register_peer(&peer, None).await.unwrap();
+        sync.add_peer_address(&peer, Address::new("delayed", "peer"))
+            .await
+            .unwrap();
+        let root = sync.sync_tree_root_id();
+        sync.add_tree_sync(&peer, root).await.unwrap();
+        sync.queue_entry_for_sync(&PeerId::new(peer), root, root)
+            .unwrap();
+
+        let service = ServiceServer::bind(instance.clone(), &socket)
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(360),
+            serve_until_shutdown(
+                &instance,
+                &config,
+                service,
+                None,
+                Arc::default(),
+                false,
+                async {},
+            ),
+        )
+        .await
+        .expect("daemon shutdown must complete")
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Flush had failures"), "{error}");
+        assert!(error.contains("injected listener stop failure"), "{error}");
         let reopened = open_instance(&config, create_backend(&config).await.unwrap())
             .await
             .unwrap();
-        assert_eq!(reopened.get_blob_local(&cid).await.unwrap(), Some(bytes));
+        assert_eq!(
+            reopened.get_blob_local(&cid).await.unwrap(),
+            Some(bytes),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_inmemory_blob_shutdown_reports_snapshot_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = daemon_args(dir.path(), &dir.path().join("service.sock")).backend_config;
+        let backend = create_backend(&config).await.unwrap();
+        let (instance, _) = Instance::create_backend(backend, NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+        save_inmemory_snapshot(&instance, &config).unwrap();
+        instance
+            .put_blob(b"local blob before snapshot".to_vec())
+            .await
+            .unwrap();
+        let snapshot = dir.path().join("eidetica.json");
+        let failed_flush = || [Err("sync flush: injected send failure".into())];
 
         // A failed send must not hide a simultaneous snapshot failure.
         let staging = dir.path().join("eidetica.json.tmp");
@@ -566,9 +734,7 @@ mod tests {
         assert!(message.contains("Is a directory"), "{message}");
 
         std::fs::remove_dir(&staging).unwrap();
-        let snapshot = dir.path().join("eidetica.json");
         let persisted = std::fs::read(&snapshot).unwrap();
-        instance.put_blob(b"unsaved".to_vec()).await.unwrap();
         let error =
             finish_shutdown(&instance, &config, false, [Err("drain failed".into())]).unwrap_err();
         assert!(error.to_string().contains("snapshot not saved"), "{error}");
@@ -765,8 +931,16 @@ mod tests {
                     .unwrap(),
                 eidetica::sync::protocol::SyncResponse::Ack
             ));
-            release.add_permits(1);
-            assert_eq!(browser.await.unwrap().status(), StatusCode::OK);
+            let (drained, response) = tokio::join!(
+                biased;
+                admission.drain(Duration::from_secs(1)),
+                async {
+                    release.add_permits(1);
+                    browser.await.unwrap()
+                },
+            );
+            drained.expect("the second drain must wait for the admitted writer");
+            assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 http.post(format!("{url}/login"))
                     .header("Origin", &url)

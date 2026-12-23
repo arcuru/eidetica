@@ -28,20 +28,40 @@ impl Sync {
     /// # Returns
     /// A Result indicating success or failure of server shutdown.
     pub async fn stop_server(&self) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
+        self.stop_server_impl(false).await
+    }
 
-        self.background_tx
+    /// Stop all sync listeners and wait for the background engine to exit,
+    /// even if listener shutdown reports an error. Sync cannot be restarted
+    /// on this instance. Call after attempting the final outbound flush.
+    pub async fn stop_server_for_shutdown(&self) -> Result<()> {
+        self.stop_server_impl(true).await
+    }
+
+    async fn stop_server_impl(&self, terminal: bool) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        let background = self
+            .background_tx
             .get()
-            .ok_or(SyncError::NoTransportEnabled)?
-            .send(SyncCommand::StopServer {
+            .ok_or(SyncError::NoTransportEnabled)?;
+        let command = if terminal {
+            SyncCommand::Shutdown { response: tx }
+        } else {
+            SyncCommand::StopServer {
                 name: None, // Stop all transports
                 response: tx,
-            })
+            }
+        };
+        background
+            .send(command)
             .await
             .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
 
-        rx.await
-            .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
+        let result = rx.await;
+        if terminal {
+            background.closed().await;
+        }
+        result.map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?
     }
 
     /// Start accepting incoming connections on all registered transports.
