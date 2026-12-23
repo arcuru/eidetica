@@ -143,6 +143,17 @@ async fn read_state_classifies_dotted_stores_at_the_requested_cut()
     let owner = DatabaseKey::new(PrivateKey::generate());
     let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
     let reader = StateReader::new(&instance, &owner);
+    db.with_transaction(|tx| async move {
+        let mut config = Doc::new();
+        config.set("type", DocStore::type_id());
+        config.set("notes.type", DocStore::type_id());
+        let index = tx.get_index().await?;
+        index.set_entry("a", DocStore::type_id(), config).await?;
+        index
+            .set_entry("a.b", DocStore::type_id(), Doc::new())
+            .await
+    })
+    .await?;
     let absent = reader.capture(db.root_id(), ReadScope::Verified).await?;
     db.with_transaction(|tx| async move {
         StructuredStore::<Notes>::declare(&tx, "team.notes", Doc::new()).await?;
@@ -156,6 +167,27 @@ async fn read_state_classifies_dotted_stores_at_the_requested_cut()
     let task = tokio::spawn(server.run(rx));
     let client = ReadClient::connect(&path).await?;
     const MAX_BYTES: usize = 64 * 1024;
+    let outsider = DatabaseKey::new(PrivateKey::generate());
+    for cut in [&literal, &absent] {
+        for name in ["a.", ".a", "a..b", "a.config", "a.config.notes"] {
+            let result = client.read_state(&owner, cut, name, MAX_BYTES).await;
+            assert!(
+                matches!(result, Err(ReadError::Unsupported)),
+                "{name}: {result:?}"
+            );
+            assert!(matches!(
+                client.read_state(&outsider, cut, name, MAX_BYTES).await,
+                Err(ReadError::Denied)
+            ));
+        }
+        assert!(
+            client
+                .read_state(&owner, cut, "a.b", MAX_BYTES)
+                .await?
+                .value
+                .is_empty()
+        );
+    }
     assert!(matches!(
         client
             .read_state(&owner, &literal, "team.notes", MAX_BYTES)

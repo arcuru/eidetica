@@ -730,6 +730,66 @@ async fn dotted_store_classification_uses_the_pinned_index() -> Result<()> {
 }
 
 #[tokio::test]
+async fn projection_paths_reject_aliases_and_registry_config() -> Result<()> {
+    let instance = instance().await?;
+    let owner = DatabaseKey::new(generate_keypair().0);
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let reader = StateReader::new(&instance, &owner);
+    db.with_transaction(|tx| async move {
+        let mut config = Doc::new();
+        config.set("type", DocStore::type_id());
+        config.set("notes.type", DocStore::type_id());
+        let index = tx.get_index().await?;
+        index.set_entry("a", DocStore::type_id(), config).await?;
+        index
+            .set_entry("a.b", DocStore::type_id(), Doc::new())
+            .await?;
+        tx.get_store::<DocStore>("config.notes")
+            .await?
+            .set("text", "valid first segment")
+            .await
+    })
+    .await?;
+    let historical = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let outsider = DatabaseKey::new(generate_keypair().0);
+    let outsider = StateReader::new(&instance, &outsider);
+    let check = |cut| {
+        let reader = &reader;
+        let outsider = &outsider;
+        async move {
+            for name in ["a.", ".a", "a..b", "a.config", "a.config.notes"] {
+                compare_doc_error(reader, cut, name, StateError::UnsupportedProjection).await;
+                compare_doc_error(outsider, cut, name, StateError::Denied).await;
+            }
+            compare_doc_error(reader, cut, "a.missing", StateError::StoreNotFound).await;
+            for name in ["a", "a.b", "config.notes"] {
+                let native = reader.read_doc(cut, name).await?;
+                let bounded = reader.read_doc_bounded(cut, name, limits()).await?;
+                assert_eq!(bounded.value, native.value);
+                if name == "config.notes" {
+                    assert_eq!(
+                        bounded.value.get_as::<&str>("text"),
+                        Some("valid first segment")
+                    );
+                }
+            }
+            Ok::<_, Error>(())
+        }
+    };
+    check(&historical).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("new.registration").await?;
+        Ok(())
+    })
+    .await?;
+    let latest = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_ne!(latest, historical);
+    // The new registration makes the current Index unusable for this cut.
+    check(&historical).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn bounded_doc_read_distinguishes_empty_and_missing_only_after_authorization() -> Result<()> {
     let instance = instance().await?;
     let (owner, _) = generate_keypair();
