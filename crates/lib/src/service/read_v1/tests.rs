@@ -415,6 +415,7 @@ enum Script {
     EmptyStart,
     MissingStartCut,
     EarlyLimit,
+    EarlyRefusal,
     EarlyLimitLostTrailers,
     DeniedAfterProof,
     LimitAfterStart,
@@ -601,8 +602,9 @@ impl reads_server::Reads for Script {
             let history = matches!(query.operation, Some(query::Operation::History(_)));
             let plan = Plan::parse(query).unwrap();
             let frame = |frame| ReadFrame { frame: Some(frame) };
-            if matches!(script, Script::EarlyLimit | Script::EarlyLimitLostTrailers) {
-                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+            if matches!(script, Script::EarlyLimit | Script::EarlyLimitLostTrailers | Script::EarlyRefusal) {
+                let outcome = if matches!(script, Script::EarlyRefusal) { Outcome::Refused } else { Outcome::Limit };
+                yield frame(Frame::End(End { outcome: outcome.into(), context: None }));
                 let tail = input.message().await?;
                 assert!(tail.is_none());
                 if matches!(script, Script::EarlyLimitLostTrailers) {
@@ -681,6 +683,10 @@ impl reads_server::Reads for Script {
                 }
                 for byte in car {
                     yield frame(Frame::Data(vec![byte].into()));
+                }
+                if matches!(script, Script::LateRefusal) {
+                    yield frame(Frame::End(End { outcome: Outcome::Refused.into(), context: None }));
+                    return;
                 }
                 if matches!(script, Script::LateLimit | Script::LateLimitLostTrailers) {
                     yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
@@ -1329,19 +1335,106 @@ async fn history_remote_limit_requires_clean_trailers() {
 }
 
 #[tokio::test]
-async fn history_rejects_initial_ok_without_trailers() {
+async fn history_rejects_initial_grpc_status() {
+    use ResponseStatus::*;
     let cut = ReadContext::at(
         ID::parse(FIXTURE_DB).unwrap(),
         Cut::from([ID::parse(FIXTURE_TIP).unwrap()]),
         ReadScope::Verified,
     );
-    let result = scripted_with_status(
-        Script::Complete,
-        ResponseStatus::SingleOk,
-        ResponseStatus::MissingTrailers,
-        ResponseFraming::Original,
-        async |client| client.history(&key(), &cut).await?.collect_complete().await,
-    )
-    .await;
-    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+    for (initial, completion) in [
+        (SingleOk, MissingTrailers),
+        (DuplicateOk, Original),
+        (MalformedDetails, Original),
+        (Details, Original),
+        (HttpError, Original),
+    ] {
+        for script in [Script::Complete, Script::EarlyRefusal] {
+            let result = scripted_with_status(
+                script,
+                initial,
+                completion,
+                ResponseFraming::Original,
+                async |client| client.history(&key(), &cut).await.map(|_| ()),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "{initial:?}, {script:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn history_requires_unambiguous_terminal_framing() {
+    use ResponseFraming::{Chunked, PartialHeader, PartialPayload};
+    use ResponseStatus::*;
+    let cut = ReadContext::at(
+        ID::parse(FIXTURE_DB).unwrap(),
+        Cut::from([ID::parse(FIXTURE_TIP).unwrap()]),
+        ReadScope::Verified,
+    );
+    for (framing, status) in [
+        (Chunked, Original),
+        (PartialHeader, Original),
+        (PartialPayload, Original),
+        (Chunked, DuplicateOk),
+        (Chunked, Conflicting),
+        (Chunked, Details),
+        (Chunked, MalformedCode),
+        (Chunked, MalformedDetails),
+        (Chunked, MissingTrailers),
+    ] {
+        let clean = matches!((framing, status), (Chunked, Original));
+        let check = |case: &str, refusal: bool, result: Result<(), ReadError>| {
+            assert!(
+                matches!(
+                    (clean, refusal, &result),
+                    (true, false, Ok(()))
+                        | (true, true, Err(ReadError::Refused))
+                        | (false, _, Err(ReadError::Incomplete))
+                ),
+                "{framing:?}, {status:?}, {case}: {result:?}"
+            );
+        };
+        let (end, finish) = scripted_with_status(
+            Script::Complete,
+            Original,
+            status,
+            framing,
+            async |client| {
+                let mut stream = client.history(&key(), &cut).await.unwrap();
+                for id in [FIXTURE_TIP, FIXTURE_DB] {
+                    let entry = stream.next_entry().await.unwrap().unwrap();
+                    assert_eq!(entry.id().to_string(), id);
+                }
+                let end = stream
+                    .next_entry()
+                    .await
+                    .map(|entry| assert!(entry.is_none()));
+                let finish = stream.finish().map(|source| assert_eq!(source.at, cut));
+                (end, finish)
+            },
+        )
+        .await;
+        check("stream exhaustion", false, end);
+        check("finish", false, finish);
+        for (case, script) in [
+            ("collect", Script::Complete),
+            ("early refusal", Script::EarlyRefusal),
+            ("terminal refusal", Script::LateRefusal),
+        ] {
+            let result = scripted_with_status(script, Original, status, framing, async |client| {
+                let stream = client.history(&key(), &cut).await?;
+                assert!(!matches!(script, Script::EarlyRefusal));
+                let delivered = stream.collect_complete().await?;
+                assert_eq!(delivered.context.at, cut);
+                assert_eq!(delivered.value.len(), 2);
+                Ok(())
+            })
+            .await;
+            check(case, !matches!(script, Script::Complete), result);
+        }
+    }
 }
