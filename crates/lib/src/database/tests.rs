@@ -1028,6 +1028,135 @@ async fn conditional_commit_validates_signed_input_before_storage() -> Result<()
     Ok(())
 }
 
+struct ConditionalPermissionFixture {
+    receiver: Instance,
+    db: Database,
+    reader: PrivateKey,
+    allowed: Entry,
+}
+
+impl ConditionalPermissionFixture {
+    async fn new() -> Result<Self> {
+        let (receiver, reader_account) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            crate::NewAccount::passwordless("reader"),
+        )
+        .await?;
+        let reader = reader_account.default_signing_key()?;
+        let (source, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            crate::NewAccount::passwordless("admin"),
+        )
+        .await?;
+        let original = Database::create(&source, PrivateKey::generate(), Doc::new()).await?;
+        let grant = original.new_transaction().await?;
+        grant
+            .get_settings()?
+            .set_auth_key(
+                &reader.public_key(),
+                AuthKey::active(None, Permission::Read),
+            )
+            .await?;
+        grant.commit().await?;
+
+        // Capture the exact frontier and settings before building the data write.
+        receiver
+            .put_remote_entries(original.root_id(), original.get_all_entries().await?)
+            .await?;
+        let db = Database::open(&receiver, original.root_id()).await?;
+        let tx = original.new_transaction().await?;
+        tx.get_store::<DocStore>("data")
+            .await?
+            .set("k", "v")
+            .await?;
+        let allowed = source.get(&tx.commit_if_current().await?).await?;
+        Ok(Self {
+            receiver,
+            db,
+            reader,
+            allowed,
+        })
+    }
+
+    async fn assert_owner_checks_write_permission(&self, submitter: Database) -> Result<()> {
+        let submitter = submitter.with_key(self.reader.clone());
+        assert_eq!(submitter.current_permission().await?, Permission::Read);
+        let before = self.db.snapshot().await?;
+        assert_eq!(submitter.snapshot().await?, before);
+
+        // Keep the data, parents and settings pin identical to the allowed control.
+        let reader = self.reader.public_key();
+        let refused = self
+            .allowed
+            .clone()
+            .with_auth(|auth| auth.key = SigKey::from_pubkey(&reader))
+            .sign(&self.reader)?;
+        refused.validate()?;
+        crate::auth::crypto::verify_entry_signature(&refused, &reader)?;
+        assert_eq!(Snapshot::from(refused.parents()?), before);
+        let refused_id = refused.id();
+        let error = submitter.commit_if_current(refused).await.unwrap_err();
+        assert!(
+            matches!(error, crate::Error::Transaction(ref cause)
+            if matches!(**cause, TransactionError::EntryValidationFailed)),
+            "{error}"
+        );
+        assert!(
+            self.receiver
+                .get(&refused_id)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+        assert_eq!(self.db.snapshot().await?, before);
+
+        submitter.commit_if_current(self.allowed.clone()).await?;
+        assert_eq!(
+            self.db.snapshot().await?,
+            Snapshot::from([self.allowed.id()])
+        );
+        assert_eq!(
+            self.db
+                .get_store_viewer::<DocStore>("data")
+                .await?
+                .try_get("k")
+                .await?,
+            Some("v".into())
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn conditional_commit_owner_requires_write_permission_direct() -> Result<()> {
+    let f = ConditionalPermissionFixture::new().await?;
+    f.assert_owner_checks_write_permission(f.db.clone()).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn conditional_commit_owner_requires_write_permission_unix() -> Result<()> {
+    let f = ConditionalPermissionFixture::new().await?;
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("conditional.sock");
+    let server = crate::service::ServiceServer::bind(f.receiver.clone(), &socket).await?;
+    let (shutdown, rx) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = Instance::connect(format!("unix://{}", socket.display())).await?;
+    let _login = client.login_account("reader", "").await?;
+    let db = Database::open_remote(
+        &client,
+        client.remote_connection().expect("Unix connection"),
+        f.db.root_id(),
+        SigKey::from_pubkey(&f.reader.public_key()),
+    )
+    .await?;
+    let result = f.assert_owner_checks_write_permission(db).await;
+    drop(shutdown);
+    task.await.expect("service task")?;
+    result
+}
+
 async fn ingest_status(instance: &Instance, db: &Database, entry: Entry) -> VerificationStatus {
     let id = entry.id();
     instance

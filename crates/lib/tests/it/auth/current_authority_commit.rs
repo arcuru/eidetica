@@ -256,6 +256,10 @@ async fn test_current_authority_commit_write_loss_direct() -> Result<()> {
 #[tokio::test]
 async fn conditional_writers_share_one_frontier_across_direct_and_unix() -> Result<()> {
     let f = Fixture::new(Client::Unix, Permission::Write(10)).await?;
+    let control = f.owner.new_transaction().await?;
+    stage_issue(&control, "control", "direct control").await?;
+    control.commit_if_current().await?;
+
     let direct = f.owner.new_transaction().await?;
     let unix = f.actor.new_transaction().await?;
     stage_issue(&direct, "first", "direct").await?;
