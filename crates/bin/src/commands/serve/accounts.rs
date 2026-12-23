@@ -464,7 +464,7 @@ async fn data_preview(
         return Ok(Some(html));
     };
     let _ = write!(html, "<h3>{}</h3>", escape(store));
-    if !Table::<Value>::supports_type_id(&index.get_entry(store).await?.type_id) {
+    if !Table::<Value>::supports_type_id(&index.get_resolved_entry(store).await?.type_id) {
         html.push_str("<p>This store type does not have a preview.</p>");
         return Ok(Some(html));
     }
