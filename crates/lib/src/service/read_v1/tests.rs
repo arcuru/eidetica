@@ -728,7 +728,7 @@ enum Script {
     Table(TableScript),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TableScript {
     Complete,
     InvalidCaps,
