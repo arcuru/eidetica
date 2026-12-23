@@ -105,9 +105,11 @@ stage entries separately from verification. If verification cannot start,
 staged entries remain `Unverified`; retry after capacity becomes available.
 
 At shutdown the daemon stops local writers and waits for outstanding
-publications, including detached hooks, before flushing sync. The drain and
-flush share a deadline. A timeout fails shutdown but does not skip listener
-cleanup.
+publications, including detached hooks, before flushing sync. New inbound
+sync work does not extend this drain. The drain and flush share a deadline.
+The daemon attempts listener shutdown even on timeout. If the sync loop
+cannot acknowledge shutdown within a separate deadline, the daemon exits
+with an error and runtime teardown releases remaining listeners.
 
 An interrupted mutation can leave durable changes (including an Unverified
 entry after failed promotion). If publication is abandoned, both scopes lose

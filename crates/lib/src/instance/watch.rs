@@ -380,9 +380,27 @@ mod tests {
             futures_util::poll!(&mut drain).is_pending(),
             "drained before detached hook finished"
         );
-        drop(slots.try_acquire().unwrap());
+        // Inbound sync is still accepting publications. A later operation
+        // must not extend this drain, even if another drain starts as well.
+        let guard = instance.tree_lock(root).lock_owned().await;
+        let late_release = Arc::new(Notify::new());
+        let gate = late_release.clone();
+        let mut late =
+            Box::pin(
+                instance.run_publication(guard, root, move |_, _guard| async move {
+                    gate.notified().await;
+                    Ok(())
+                }),
+            );
+        assert!(futures_util::poll!(&mut late).is_pending());
+        let mut second = Box::pin(instance.drain_publications());
+        assert!(futures_util::poll!(&mut second).is_pending());
         release.notify_one();
         timeout(budget, drain).await.unwrap();
+        assert!(futures_util::poll!(&mut second).is_pending());
+        late_release.notify_one();
+        timeout(budget, late).await.unwrap().unwrap();
+        timeout(budget, second).await.unwrap();
         assert_eq!(slots.available_permits(), capacity);
         instance
             .put_entry(

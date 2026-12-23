@@ -191,9 +191,9 @@ pub(crate) struct InstanceInternal {
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
     /// Bounds owned publication tasks, including hooks after tree unlock.
     publications: Arc<tokio::sync::Semaphore>,
-    /// One receiver per permit owner. Waiting for zero receivers doesn't
-    /// reserve permits that a reentrant hook may need to finish.
-    active_publications: tokio::sync::watch::Sender<()>,
+    /// One receiver per permit owner. Only the last generation admits new
+    /// publications; earlier ones remain visible to overlapping drains.
+    active_publications: Mutex<Vec<tokio::sync::watch::Sender<()>>>,
 }
 
 fn publication_budget() -> Arc<tokio::sync::Semaphore> {
@@ -755,7 +755,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             publications: publication_budget(),
-            active_publications: tokio::sync::watch::Sender::new(()),
+            active_publications: Mutex::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -953,7 +953,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             publications: publication_budget(),
-            active_publications: tokio::sync::watch::Sender::new(()),
+            active_publications: Mutex::default(),
         });
         Ok(Self { inner })
     }
@@ -1011,7 +1011,7 @@ impl Instance {
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
                 publications: publication_budget(),
-                active_publications: tokio::sync::watch::Sender::new(()),
+                active_publications: Mutex::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1046,7 +1046,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             publications: publication_budget(),
-            active_publications: tokio::sync::watch::Sender::new(()),
+            active_publications: Mutex::default(),
         });
 
         let instance = Self { inner };
@@ -1470,12 +1470,27 @@ impl Instance {
         self.inner.sync.get().map(Arc::clone)
     }
 
-    /// Wait for local tree publications and their internal sync hooks, even
-    /// when the submitting task has gone away. This does not close admission
-    /// or wait for application watch callbacks. At shutdown, stop writers
-    /// first and bound the wait before calling [`Self::flush_sync`].
+    /// Wait for publications active at first poll and their internal sync
+    /// hooks, even when the submitting task has gone away. This does not wait
+    /// for later admissions or application watch callbacks. At shutdown, stop
+    /// local writers first and bound the wait before calling [`Self::flush_sync`].
     pub async fn drain_publications(&self) {
-        self.inner.active_publications.closed().await;
+        let pending = {
+            let mut generations = self
+                .inner
+                .active_publications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // Keep at most one generation per active permit plus the new one.
+            // Never reserve permits: hooks can themselves submit writes.
+            generations.retain(|generation| !generation.is_closed());
+            let pending = generations.clone();
+            generations.push(tokio::sync::watch::Sender::new(()));
+            pending
+        };
+        for generation in pending {
+            generation.closed().await;
+        }
     }
 
     /// Flush all pending sync operations.
@@ -1876,7 +1891,17 @@ impl Instance {
         };
         // Register before spawning: shutdown can outlive the waiter even
         // before the runtime polls the owned operation for the first time.
-        let active = self.inner.active_publications.subscribe();
+        let active = {
+            let mut generations = self
+                .inner
+                .active_publications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if generations.is_empty() {
+                generations.push(tokio::sync::watch::Sender::new(()));
+            }
+            generations.last().unwrap().subscribe()
+        };
         let operation = run(self.clone(), publication);
         tokio::spawn(async move {
             let _active = active;

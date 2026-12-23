@@ -260,7 +260,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Ok(())
     };
-    let sync_stop = sync.stop_server().await;
+    let sync_stop = stop_sync(sync.stop_server(), drain).await;
     service_result?;
     web_result?;
     shared_web_result?;
@@ -381,6 +381,17 @@ async fn flush_after_publications(
         eidetica::sync::SyncError::Network(
             "Timed out draining publications or flushing daemon sync during shutdown".into(),
         )
+    })?
+}
+
+async fn stop_sync(
+    stop: impl Future<Output = eidetica::Result<()>>,
+    timeout: Duration,
+) -> eidetica::Result<()> {
+    // Flush and stop share one command loop. If it is wedged, return an
+    // error so the daemon runtime can drop the remaining listener tasks.
+    tokio::time::timeout(timeout, stop).await.map_err(|_| {
+        eidetica::sync::SyncError::Network("Timed out stopping daemon sync listeners".into())
     })?
 }
 
@@ -604,6 +615,43 @@ mod tests {
             .unwrap();
         assert!(result.is_err());
         assert!(!socket.exists());
+    }
+
+    #[test]
+    fn daemon_shutdown_stalled_sync_loop_releases_listener_at_runtime_exit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let address = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // The command loop owns the listener and cannot acknowledge stop
+            // while an earlier flush is stalled, even after its caller times out.
+            tokio::spawn(async move {
+                std::future::pending::<()>().await;
+                drop(listener);
+                let _ = tx.send(());
+            });
+            let budget = Duration::from_secs(1);
+            let stop = stop_sync(
+                async {
+                    rx.await.unwrap();
+                    Ok(())
+                },
+                budget,
+            );
+            let err = tokio::time::timeout(budget * 2, stop)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(err.to_string().contains("Timed out"));
+            address
+        });
+        drop(runtime);
+        std::net::TcpListener::bind(address).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
