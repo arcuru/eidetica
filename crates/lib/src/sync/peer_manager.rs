@@ -999,9 +999,67 @@ impl<'a> PeerManager<'a> {
 mod tests {
     use super::*;
     use crate::{
-        Database, Instance, NewAccount, auth::crypto::PrivateKey, backend::database::InMemory,
-        crdt::Doc,
+        Database, Instance, NewAccount,
+        auth::crypto::PrivateKey,
+        backend::database::InMemory,
+        crdt::{Doc, doc::Value},
     };
+
+    #[tokio::test]
+    async fn blob_preparation_distinguishes_missing_and_invalid_peer_status() -> Result<()> {
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+                .await?;
+        let sync = crate::sync::Sync::new(instance.clone()).await?;
+        let database = ID::from_bytes("blob database");
+        let txn = sync.sync_tree.new_transaction().await?;
+        let trees = txn.get_store::<DocStore>(TREES_SUBTREE).await?;
+        let peer = PrivateKey::generate().public_key().to_string();
+        trees
+            .set_path(
+                path!(&database.to_string(), "peer_pubkeys"),
+                serde_json::to_string(&[&peer]).unwrap(),
+            )
+            .await?;
+        let peers = txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+        peers.set_path(path!(&peer, "pubkey"), peer.clone()).await?;
+        let address = Address::iroh("fixture");
+        peers
+            .set_path(
+                path!(&peer, "addresses"),
+                serde_json::to_string(&[&address]).unwrap(),
+            )
+            .await?;
+        txn.commit().await?;
+
+        let legacy = sync.blob_providers(&database).await?;
+        assert_eq!(legacy.providers.len(), 1);
+        assert_eq!(legacy.providers[0].addresses, [address]);
+
+        for (status, eligible) in [
+            (Value::from("active"), Some(true)),
+            (Value::from("inactive"), Some(false)),
+            (Value::from("blocked"), Some(false)),
+            (Value::from("unrecognized"), None),
+            (Value::from(17i64), None),
+        ] {
+            let txn = sync.sync_tree.new_transaction().await?;
+            let peers = txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+            peers
+                .set_path(path!(&peer, "status"), status.clone())
+                .await?;
+            txn.commit().await?;
+            let result = sync.blob_providers(&database).await;
+            match eligible {
+                Some(eligible) => assert_eq!(result?.providers.len(), usize::from(eligible)),
+                None => assert!(
+                    result.is_err(),
+                    "invalid status {status:?} must fail preparation"
+                ),
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn blob_preparation_counts_raw_entries_and_stops_after_sixteen_providers() -> Result<()> {
