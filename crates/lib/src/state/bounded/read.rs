@@ -307,6 +307,9 @@ impl Read<'_> {
                 return Err(StateError::UnavailableHistory.into());
             }
             walk.extend(parents.clone(), self.budget)?;
+            // Match the full-entry walk: charge edge validation separately
+            // from discovery, including repeated references.
+            charge(&mut self.budget.0.max_edges, parents.len())?;
             require_below(self.budget, &mut main_bounds, parents, entry.height())?;
             if let Some(store) = store
                 && entry.in_subtree(store)
