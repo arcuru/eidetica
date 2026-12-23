@@ -825,9 +825,21 @@ mod tests {
         assert!(historical.next.is_none());
 
         let ghost = ID::from_dagcbor_bytes(b"unreachable cut");
-        let invalid = ReadContext::at(
+        let missing = ReadContext::at(
             db.root_id().clone(),
             Snapshot::from([ghost.clone()]),
+            ReadScope::Verified,
+        );
+        let partially_reached = ReadContext::at(
+            db.root_id().clone(),
+            Snapshot::new(
+                before
+                    .snapshot()
+                    .iter()
+                    .cloned()
+                    .chain([ghost.clone()])
+                    .collect(),
+            ),
             ReadScope::Verified,
         );
         let foreign = ReadContext::at(ghost, after.snapshot().clone(), ReadScope::Verified);
@@ -837,7 +849,8 @@ mod tests {
             ReadScope::AllowUnverified,
         );
         for (other, error) in [
-            (&invalid, StateError::InvalidBoundary),
+            (&missing, StateError::UnavailableHistory),
+            (&partially_reached, StateError::UnavailableHistory),
             (&raw, StateError::UnsupportedProjection),
             (&denied, StateError::Denied),
             (&current, StateError::Denied),
