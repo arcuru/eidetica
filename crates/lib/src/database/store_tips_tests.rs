@@ -805,6 +805,71 @@ async fn verified_store_tips_discard_boundary_changed_during_selection() -> Resu
 }
 
 #[tokio::test]
+async fn verified_store_boundaries_deny_scoped_rebuild_obligations() -> Result<()> {
+    check_scoped_rebuild_boundary(Box::new(InMemory::new())).await?;
+    #[cfg(feature = "sqlite")]
+    check_scoped_rebuild_boundary(Box::new(
+        crate::backend::database::Sqlite::in_memory().await?,
+    ))
+    .await?;
+    #[cfg(feature = "postgres")]
+    if std::env::var("TEST_BACKEND").as_deref() == Ok("postgres") {
+        let url = std::env::var("TEST_POSTGRES_URL").expect("Postgres test URL is required");
+        check_scoped_rebuild_boundary(Box::new(
+            crate::backend::database::SqlxBackend::connect_postgres_isolated(&url).await?,
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+async fn check_scoped_rebuild_boundary(
+    backend: Box<dyn crate::backend::BackendImpl>,
+) -> Result<()> {
+    let (instance, db, _) = fixture(backend).await?;
+    let engine = instance.require_local_engine()?;
+    let root = db.root_id();
+    let tip = append(&db, 1).await?;
+    let cut = crate::Snapshot::from([tip.clone()]);
+    let expected = Some((cut.clone(), cut.clone()));
+    let check = async |expected| -> Result<()> {
+        assert_eq!(
+            engine.try_verified_store_boundary(root, "content").await?,
+            expected
+        );
+        assert_eq!(
+            engine
+                .try_verified_store_boundary_bounded(root, "content")
+                .await?,
+            expected
+        );
+        Ok(())
+    };
+
+    db.verify_scoped(&cut, super::scoped::Selection::All)
+        .await?;
+    check(expected.clone()).await?;
+
+    instance.demote_to_unverified(root, &tip).await?;
+    // Restore the legacy frontier without clearing the scoped obligation.
+    engine
+        .update_verification_status(&tip, VerificationStatus::Verified)
+        .await?;
+    assert_eq!(engine.verified_snapshot(root).await?, cut);
+    assert!(
+        !engine
+            .scoped_required_snapshot(root, engine.scoped_generation().await?)
+            .await?
+            .is_empty()
+    );
+    check(None).await?;
+
+    db.verify_scoped(&cut, super::scoped::Selection::All)
+        .await?;
+    check(expected).await
+}
+
+#[tokio::test]
 #[cfg_attr(miri, ignore)] // Many real forks for the width boundary
 async fn verified_store_tips_bound_boundary_materialization() -> Result<()> {
     check_boundary_widths(Box::new(InMemory::new())).await?;
