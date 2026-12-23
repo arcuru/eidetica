@@ -316,6 +316,43 @@ async fn daemon_inmemory_blob_put_and_gc_survive_restart() {
 }
 
 #[tokio::test]
+async fn daemon_inmemory_blob_restart_with_backpressured_shared_http() {
+    use eidetica::sync::protocol::BlobRangeRequest;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let binary = std::env::var("EIDETICA_BIN")
+        .or_else(|_| std::env::var("NEXTEST_BIN_EXE_eidetica"))
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_eidetica").into());
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let args = ["--backend", "inmemory", "--cache-backend", "inmemory", "--dashboard", "--dashboard-port", "0", "--http-sync-bind", "127.0.0.1:0"];
+        let mut daemon = DaemonChild::start(&binary, seed_inmemory_daemon().await, &args);
+        let client = daemon.connect().await;
+        let _admin = client.login_account("admin", "").await.unwrap();
+        assert!(daemon.log().contains("shared dashboard listener"));
+        let addr = daemon.log().lines().find_map(|line| line.strip_prefix("Dashboard listening on http://")).unwrap().parse().unwrap();
+        let len = 8 * 1024 * 1024;
+        let cid = client.put_blob(vec![7; len]).await.unwrap();
+        let request = serde_json::to_string(&BlobRangeRequest { cid, start: 0, end: len as u64 }).unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(8192).unwrap();
+        let mut peer = socket.connect(addr).await.unwrap();
+        peer.write_all(format!("POST /api/v0/blob HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request}", request.len()).as_bytes()).await.unwrap();
+        let mut peer = BufReader::new(peer);
+        let mut status = String::new();
+        peer.read_line(&mut status).await.unwrap();
+        assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+        let bytes = b"acknowledged while HTTP is blocked".to_vec();
+        let saved = client.put_blob(bytes.clone()).await.unwrap();
+        let reopened = daemon.restart(&binary, &args).await;
+        let _admin = reopened.login_account("admin", "").await.unwrap();
+        assert_eq!(reopened.get_blob(&saved).await.unwrap(), Some(bytes));
+        drop(peer);
+        daemon.terminate();
+        daemon.wait().await;
+    }).await.expect("stalled blob reader must not block daemon restart");
+}
+
+#[tokio::test]
 async fn daemon_inmemory_blob_shutdown_reports_save_error() {
     let binary = std::env::var("NEXTEST_BIN_EXE_eidetica")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_eidetica").into());
