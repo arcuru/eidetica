@@ -84,6 +84,7 @@ async fn challenge(instance: Instance, accept: bool, query_delay: Duration) -> C
         mode: ReadMode::CaptureOnly,
         producer: [1; 16],
         work_timeout: WORK_TIMEOUT,
+        table_delivery: false,
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
@@ -327,7 +328,11 @@ async fn watchdog_never_blocks_runtime_on_active_poll() {
     let response = async_stream::stream! {
         entered.send(()).unwrap();
         wait.recv_timeout(Duration::from_secs(2)).expect("watchdog blocked runtime");
-        yield Ok(terminal(Outcome::Complete, None));
+        yield Ok(frame(read_frame::Frame::End(End {
+            outcome: Outcome::Complete.into(),
+            context: None,
+            table: None,
+        })));
     };
     let mut guarded = guard_delivery(Box::pin(response), timer);
     // Poll on a separate thread so the only runtime worker can run the timer.
