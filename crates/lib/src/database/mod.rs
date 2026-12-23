@@ -22,7 +22,7 @@ use crate::{
         errors::AuthError,
         settings::AuthSettings,
         types::{AuthKey, Permission, SigKey},
-        validation::AuthValidator,
+        validation::{AuthValidator, permissions::select_effective_permission},
     },
     backend::VerificationStatus,
     constants::{ROOT, SETTINGS},
@@ -1716,6 +1716,8 @@ impl Database {
     /// Check that `signer` authenticated this Verified entry and still has
     /// Write or Admin through the entry's signed identity in this database.
     ///
+    /// A separate grant cannot substitute for the signed identity. In
+    /// particular, a direct key or name hint cannot fall back to a global grant.
     /// Uses locally accepted authority at every delegation hop, not the
     /// historical tips or the reader's permission. Service callers need Read
     /// on the target and every claimed proof database. Only `Ok(true)` is
@@ -1757,10 +1759,17 @@ impl Database {
         {
             return Ok(false);
         }
-        Ok(self
-            .live_permission(signer, &entry.auth().key)
-            .await?
-            .can_write())
+        let identity = &entry.auth().key;
+        match identity {
+            SigKey::Direct { hint } => {
+                // Check the signed hint itself, without general live access's global fallback.
+                let candidates = self.live_auth_settings().await?.resolve_hint(hint)?;
+                Ok(select_effective_permission(&candidates, signer).is_some_and(|p| p.can_write()))
+            }
+            SigKey::Delegation { .. } => {
+                Ok(self.live_permission(signer, identity).await?.can_write())
+            }
+        }
     }
 
     async fn validate_historical_entry(

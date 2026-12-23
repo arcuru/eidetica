@@ -263,7 +263,9 @@ The Entry must belong to the requested database; the session-keyset-validated ac
 The 10-step/64-tip bounds are checked before delegated Read queries.
 The verdict does not set verification status, acquire missing evidence or fall back to privileged reads; access gates may still perform their normal opportunistic verification.
 `Database::verify_entry_writer` additionally requires a locally Verified Entry and restricts historical validation to the supplied public key.
-Only then does the daemon resolve that key through the Entry's signed identity against current accepted settings and delegation bounds, as for `Database::current_permission`.
+Only then does the daemon resolve that key through the Entry's signed identity against current accepted settings and delegation bounds.
+A direct public key or name hint must still authorize the same active signer; it cannot fall back to a global grant as general access checks can.
+An Entry signed with an explicit global hint checks the current global grant instead.
 Only `Ok(true)` establishes Write or Admin at check time. An older daemon returning `Unsupported` is not an affirmative result; upgrade it rather than substituting historical validation.
 Legacy v0 peers must upgrade before using these operations.
 
