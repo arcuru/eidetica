@@ -780,8 +780,17 @@ impl<'a> PeerManager<'a> {
             let Some(value) = peers.try_get_path(path!(&key, "pubkey")).await? else {
                 continue;
             };
-            if Self::peer_status(&peers, &key).await != PeerStatus::Active {
-                continue;
+            let status = peers.try_get_path(path!(&key, "status")).await?;
+            match status.as_ref().map(<&str>::try_from).transpose()? {
+                // Only a genuinely missing legacy field defaults to active.
+                None | Some("active") => {}
+                Some("inactive" | "blocked") => continue,
+                Some(_) => {
+                    return Err(SyncError::SerializationError(
+                        "invalid blob provider status".into(),
+                    )
+                    .into());
+                }
             }
             let id = PeerId::new(PublicKey::from_prefixed_string(<&str>::try_from(&value)?)?);
             let Some(value) = peers.try_get_path(path!(&key, "addresses")).await? else {

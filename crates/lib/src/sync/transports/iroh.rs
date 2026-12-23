@@ -1167,6 +1167,11 @@ fn split_blob_response(response: &[u8]) -> Result<(u8, &[u8])> {
     let (&status, payload) = response
         .split_first()
         .ok_or_else(|| SyncError::Network("empty blob response".to_string()))?;
+    if status == blob_status::ABSENT && !payload.is_empty() {
+        return Err(
+            SyncError::InvalidData("unexpected payload in absent blob response".into()).into(),
+        );
+    }
     Ok((status, payload))
 }
 
