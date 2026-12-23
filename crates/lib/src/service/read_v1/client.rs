@@ -34,7 +34,7 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
-    metadata_rpc: ReadsClient<framing::CheckedChannel>,
+    unary_rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
     instance_metadata: bool,
 }
@@ -66,10 +66,10 @@ impl ReadClient {
                 .max_decoding_message_size(wire::MESSAGE_BYTES)
                 .max_encoding_message_size(wire::MESSAGE_BYTES)
         };
-        let mut rpc = rpc_for(framing::checked);
+        let mut unary_rpc = rpc_for(framing::checked_unary);
         let capabilities = timeout_at(
             Instant::now() + CALL_TIMEOUT,
-            rpc.get_capabilities(wire::CapabilityRequest {}),
+            unary_rpc.get_capabilities(wire::CapabilityRequest {}),
         )
         .await
         .map_err(|_| ReadError::Incomplete)?
@@ -83,8 +83,8 @@ impl ReadClient {
             .try_into()
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
         Ok(Self {
-            rpc,
-            metadata_rpc: rpc_for(framing::checked_metadata),
+            rpc: rpc_for(framing::checked),
+            unary_rpc,
             producer,
             instance_metadata: capabilities.instance_metadata,
         })
@@ -104,7 +104,7 @@ impl ReadClient {
             producer: self.producer.to_vec(),
         });
         request.set_timeout(wire::METADATA_TIMEOUT);
-        let mut rpc = self.metadata_rpc.clone();
+        let mut rpc = self.unary_rpc.clone();
         let reply = timeout_at(
             Instant::now() + wire::METADATA_TIMEOUT,
             rpc.get_instance_metadata(request),

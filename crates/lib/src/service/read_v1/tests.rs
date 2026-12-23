@@ -82,10 +82,14 @@ enum MetadataScript {
 #[derive(Clone, Copy)]
 struct ScriptedRead;
 
+#[derive(Clone, Copy)]
+struct ScriptedCapabilities;
+
 #[derive(Clone, Copy, Debug)]
 enum ResponseFraming {
     Original,
     Chunked,
+    ExtraCapabilities,
     ExtraMetadata,
     PartialHeader,
     PartialPayload,
@@ -161,9 +165,18 @@ impl HttpBody for FramedBody {
             .data_mut()
             .filter(|data| data.len() > 2 && !matches!(self.framing, ResponseFraming::Original))
         {
+            if matches!(self.framing, ResponseFraming::ExtraCapabilities) {
+                append_reply(
+                    data,
+                    Capabilities {
+                        revision: REVISION,
+                        producer: PRODUCER.to_vec(),
+                        instance_metadata: false,
+                    },
+                );
+            }
             if matches!(self.framing, ResponseFraming::ExtraMetadata) {
                 // Contradict a clean absence with a second, valid reply.
-                use prost::Message;
                 let reply = InstanceMetadataReply {
                     revision: REVISION,
                     producer: PRODUCER.to_vec(),
@@ -176,11 +189,7 @@ impl HttpBody for FramedBody {
                         },
                     )),
                 };
-                let mut joined = data.to_vec();
-                joined.push(0);
-                joined.extend(u32::try_from(reply.encoded_len()).unwrap().to_be_bytes());
-                reply.encode(&mut joined).unwrap();
-                *data = joined.into();
+                append_reply(data, reply);
             }
             // Split within the gRPC header to exercise reassembly across DATA frames.
             let head = Frame::data(data.split_to(2));
@@ -194,6 +203,7 @@ impl HttpBody for FramedBody {
             let suffix: &'static [u8] = match self.framing {
                 ResponseFraming::Original
                 | ResponseFraming::Chunked
+                | ResponseFraming::ExtraCapabilities
                 | ResponseFraming::ExtraMetadata => &[],
                 ResponseFraming::PartialHeader => &[0, 0],
                 ResponseFraming::PartialPayload => &[0, 0, 0, 0, 2, 0x0a],
@@ -207,6 +217,14 @@ impl HttpBody for FramedBody {
     }
 }
 
+fn append_reply(data: &mut Bytes, reply: impl prost::Message) {
+    let mut joined = data.to_vec();
+    joined.push(0);
+    joined.extend(u32::try_from(reply.encoded_len()).unwrap().to_be_bytes());
+    reply.encode(&mut joined).unwrap();
+    *data = joined.into();
+}
+
 #[tonic::async_trait]
 impl reads_server::Reads for Script {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
@@ -215,11 +233,13 @@ impl reads_server::Reads for Script {
         &self,
         _: Request<CapabilityRequest>,
     ) -> Result<Response<Capabilities>, Status> {
-        Ok(Response::new(Capabilities {
+        let mut response = Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
             instance_metadata: matches!(self, Self::Metadata(_)),
-        }))
+        });
+        response.extensions_mut().insert(ScriptedCapabilities);
+        Ok(response)
     }
 
     async fn get_instance_metadata(
@@ -353,6 +373,7 @@ async fn scripted_capture_response(
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
     let (_dir, client, stop, task) = scripted_server(script, initial, completion, framing).await;
+    let client = client.unwrap();
     let db = ID::parse(FIXTURE_DB).unwrap();
     let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
         .await
@@ -373,7 +394,7 @@ async fn scripted_server(
     framing: ResponseFraming,
 ) -> (
     tempfile::TempDir,
-    ReadClient,
+    Result<ReadClient, ReadError>,
     oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
 ) {
@@ -387,7 +408,13 @@ async fn scripted_server(
             // from the service's gRPC response before encoding it.
             .layer(MapResponseLayer::new(
                 move |mut response: http::Response<Body>| {
-                    if response.extensions().get::<ScriptedRead>().is_some() {
+                    let extensions = response.extensions();
+                    let scripted = if matches!(framing, ResponseFraming::ExtraCapabilities) {
+                        extensions.get::<ScriptedCapabilities>().is_some()
+                    } else {
+                        extensions.get::<ScriptedRead>().is_some()
+                    };
+                    if scripted {
                         if matches!(initial, ResponseStatus::HttpError) {
                             *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
                         }
@@ -413,7 +440,9 @@ async fn scripted_server(
                 let _ = shutdown.await;
             }),
     );
-    let client = ReadClient::connect(path).await.unwrap();
+    let client = timeout(Duration::from_secs(5), ReadClient::connect(path))
+        .await
+        .unwrap();
     (dir, client, stop, task)
 }
 
@@ -463,6 +492,36 @@ async fn missing_start_cut_is_invalid_data() {
 }
 
 #[tokio::test]
+async fn capabilities_require_one_ok_reply() {
+    for framing in [
+        ResponseFraming::Original,
+        ResponseFraming::ExtraCapabilities,
+    ] {
+        let (_dir, result, stop, task) = scripted_server(
+            Script::Metadata(MetadataScript::Absent),
+            ResponseStatus::Original,
+            ResponseStatus::SingleOk,
+            framing,
+        )
+        .await;
+        if matches!(framing, ResponseFraming::ExtraCapabilities) {
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "accepted conflicting capability replies"
+            );
+        } else {
+            assert!(result.is_ok(), "rejected a single capability reply");
+        }
+        drop((result, stop));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn metadata_rejects_contradictory_ok_replies() {
     for framing in [ResponseFraming::Chunked, ResponseFraming::ExtraMetadata] {
         let (_dir, client, stop, task) = scripted_server(
@@ -472,6 +531,7 @@ async fn metadata_rejects_contradictory_ok_replies() {
             framing,
         )
         .await;
+        let client = client.unwrap();
         let result = client.get_instance_metadata().await;
         if matches!(framing, ResponseFraming::ExtraMetadata) {
             assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
@@ -507,6 +567,7 @@ async fn metadata_distinguishes_absence_from_failure() {
             ResponseFraming::Original,
         )
         .await;
+        let client = client.unwrap();
         let result = client.get_instance_metadata().await;
         match script {
             MetadataScript::Absent => assert!(result.unwrap().is_none()),

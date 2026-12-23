@@ -59,6 +59,8 @@ impl ReadServer {
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
                 metadata_calls: None,
+                #[cfg(test)]
+                metadata_lookups: Default::default(),
             },
         })
     }
@@ -113,6 +115,9 @@ struct ReadRequests<S> {
     metadata_calls: Option<Arc<Semaphore>>,
 }
 
+#[derive(Clone, Copy)]
+struct MetadataDeadline(Instant);
+
 impl<S> Service<http::Request<Body>> for ReadRequests<S>
 where
     S: Service<http::Request<Body>, Response = http::Response<Body>>,
@@ -126,7 +131,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+    fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
         if request.uri().path() != METADATA_PATH {
             return Either::Left(self.inner.call(request.map(checked_request_body)));
         }
@@ -146,6 +151,7 @@ where
         // Tonic decodes and drains the request before invoking the handler.
         // Bound that work and the lookup with the same permit and deadline.
         let deadline = Instant::now() + METADATA_TIMEOUT;
+        request.extensions_mut().insert(MetadataDeadline(deadline));
         let response = self
             .inner
             .call(request.map(|body| Body::new(CheckedBody::unary_request(body))));
@@ -171,6 +177,8 @@ struct ReadService {
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
     metadata_calls: Option<Arc<Semaphore>>,
+    #[cfg(test)]
+    metadata_lookups: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[tonic::async_trait]
@@ -194,6 +202,11 @@ impl reads_server::Reads for ReadService {
     ) -> Result<Response<InstanceMetadataReply>, Status> {
         use instance_metadata_reply::Result as MetadataResult;
 
+        let deadline = request
+            .extensions()
+            .get::<MetadataDeadline>()
+            .ok_or_else(|| Status::internal("missing instance metadata admission"))?
+            .0;
         let request = request.into_inner();
         if request.revision != REVISION {
             return Err(Status::unimplemented("unsupported service revision"));
@@ -203,7 +216,14 @@ impl reads_server::Reads for ReadService {
                 "unrecognized metadata producer",
             ));
         }
+        // timeout_at polls the handler first, even when the timer is ready.
+        if Instant::now() >= deadline {
+            return Err(Status::deadline_exceeded("instance metadata timed out"));
+        }
         let backend = self.instance.backend();
+        #[cfg(test)]
+        self.metadata_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let metadata = backend
             .get_instance_metadata()
             .await

@@ -18,7 +18,7 @@ pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
     checked_response(response, Cardinality::Streaming)
 }
 
-pub(super) fn checked_metadata(response: Response<Body>) -> Response<CheckedBody> {
+pub(super) fn checked_unary(response: Response<Body>) -> Response<CheckedBody> {
     checked_response(response, Cardinality::Unary { seen: false })
 }
 

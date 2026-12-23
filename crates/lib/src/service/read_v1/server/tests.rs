@@ -82,6 +82,54 @@ async fn metadata_rejects_duplicate_requests() {
         .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn metadata_does_not_start_lookup_after_decode_deadline() {
+    let (_dir, server, _, request) = metadata_server().await;
+    let lookups = server.service.metadata_lookups.clone();
+    let calls = server.service.metadata_calls.clone().unwrap();
+    let unadmitted = server
+        .service
+        .get_instance_metadata(Request::new(request.clone()))
+        .await;
+    assert_eq!(unadmitted.unwrap_err().code(), Code::Internal);
+    assert_eq!(lookups.load(Ordering::Relaxed), 0);
+
+    let mut rpc = ReadRequests {
+        metadata_calls: Some(calls.clone()),
+        inner: reads_server::ReadsServer::new(server.service),
+    };
+
+    for expired in [false, true] {
+        let (send, recv) = mpsc::channel(1);
+        let mut data = vec![0];
+        data.extend(u32::try_from(request.encoded_len()).unwrap().to_be_bytes());
+        request.encode(&mut data).unwrap();
+        send.try_send(Ok(Frame::data(data.into()))).unwrap();
+        let http_request = http::Request::post(METADATA_PATH)
+            .header("content-type", "application/grpc")
+            .body(tonic::body::Body::new(Input(recv)))
+            .unwrap();
+        let mut response = Box::pin(rpc.call(http_request));
+        assert!(response.as_mut().now_or_never().is_none());
+        assert_eq!(calls.available_permits(), ACTIVE_METADATA_CALLS - 1);
+        if expired {
+            // Resume the service only once a clean EOF and the original
+            // deadline are both ready. The outer timeout polls the service first.
+            tokio::time::advance(METADATA_TIMEOUT).await;
+        }
+        drop(send);
+        let response = response.await.unwrap();
+        let status = response.headers().get(Status::GRPC_STATUS);
+        if expired {
+            assert_eq!(status.unwrap(), "4");
+        } else {
+            assert!(status.is_none(), "live call failed: {status:?}");
+        }
+        assert_eq!(lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.available_permits(), ACTIVE_METADATA_CALLS);
+    }
+}
+
 #[tokio::test]
 async fn metadata_bounds_decode_and_releases_cancelled_calls() {
     let (_dir, server, channel, request) = metadata_server().await;
@@ -185,6 +233,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         instance,
         producer: [1; 16],
         metadata_calls: None,
+        metadata_lookups: Default::default(),
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
