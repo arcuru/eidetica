@@ -429,6 +429,12 @@ async fn compute_doc(
 }
 
 fn check_projection(index: &Doc, store: &str) -> Result<()> {
+    // Doc paths drop empty segments and can descend into registration config.
+    // Neither lookup names a legacy Store.
+    let mut path = store.split('.');
+    if path.next() == Some("") || path.any(|segment| matches!(segment, "" | "config")) {
+        return Err(StateError::UnsupportedProjection.into());
+    }
     // Structured Stores use literal keys. A dotted literal row is unsupported
     // even if a legacy path row would otherwise allow projecting the same bytes.
     if store.contains('.') && index.get_literal(store).is_some() {
