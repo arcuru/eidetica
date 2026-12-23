@@ -49,7 +49,8 @@ if let Some(tips) = account.try_verified_store_tips(root, "content").await? {
 # }
 ```
 
-For a list view, decode tracking and signer mappings once per request:
+For a large embedded list view, `store_tip_listing()` decodes tracking and signer mappings once per request.
+Prefer individual probes for short lists or native logins over the service unless you need a consistent inventory.
 
 ```rust
 # async fn list(account: &eidetica::AccountSession) -> eidetica::Result<()> {
@@ -71,8 +72,11 @@ Each probe must use the session that created the listing and checks current Acco
 The rows are a snapshot, not a live view.
 If the inventory changes or the caller supplies a different session (even another login to the same Account), the probe returns `AccountError::StaleInventory`.
 Discard the listing and any partial results, then call `store_tip_listing()` again on the session that will perform the probes.
+
 Native sessions compare the full local record before and after each successful observation, including over the service connection.
 This saves decoding, not transfer volume. Caller-held sessions compare immutable session state instead.
+The extra reads and Account checks can cost more than decoding: in the `store_tip_listing_profile` comparison, the listing was faster for 256 targets on embedded SQLite, but slower for 3, 16 and 64 targets and at all four sizes over a Unix socket.
+Measure with your own inventory and transport before switching.
 
 To select the signer and identity explicitly, use `AccountSigner::try_verified_store_tips` with an embedded instance or an authenticated service connection.
 Neither tracking nor binding a signer grants access on its own.
