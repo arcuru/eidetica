@@ -334,7 +334,10 @@ enum ResponseStatus {
     DuplicateOk,
     Conflicting,
     NonOk,
+    MalformedCode,
     Details,
+    MalformedDetails,
+    DuplicateDetails,
 }
 
 impl ResponseStatus {
@@ -360,9 +363,19 @@ impl ResponseStatus {
             Self::NonOk => {
                 headers.insert(Status::GRPC_STATUS, value("13"));
             }
-            Self::Details => {
+            Self::MalformedCode => {
+                headers.insert(Status::GRPC_STATUS, value("invalid"));
+            }
+            Self::Details | Self::DuplicateDetails => {
                 // Base64-encoded gRPC Status { code: 13, message: "test" }.
-                headers.insert(Status::GRPC_STATUS_DETAILS, value("CA0SBHRlc3Q"));
+                let details = value("CA0SBHRlc3Q");
+                headers.insert(Status::GRPC_STATUS_DETAILS, details.clone());
+                if matches!(self, Self::DuplicateDetails) {
+                    headers.append(Status::GRPC_STATUS_DETAILS, details);
+                }
+            }
+            Self::MalformedDetails => {
+                headers.insert(Status::GRPC_STATUS_DETAILS, value("!"));
             }
         }
     }
@@ -534,24 +547,15 @@ async fn scripted_capture_with(
     script: Script,
     key: DatabaseKey,
 ) -> Result<super::Source, ReadError> {
-    scripted_capture_response(
+    scripted_read_with(
         script,
         key,
+        None,
         ResponseStatus::Original,
         ResponseStatus::Original,
         ResponseFraming::Original,
     )
     .await
-}
-
-async fn scripted_capture_response(
-    script: Script,
-    key: DatabaseKey,
-    initial: ResponseStatus,
-    completion: ResponseStatus,
-    framing: ResponseFraming,
-) -> Result<super::Source, ReadError> {
-    scripted_read_with(script, key, None, initial, completion, framing).await
 }
 
 async fn scripted_read(script: Script, state: bool) -> Result<super::Source, ReadError> {
@@ -735,21 +739,30 @@ async fn capture_requires_terminal_and_clean_trailers() {
     }
 }
 
-async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
+// (script, State rather than Capture). Late failures follow a decodable Data frame.
+const TERMINAL_SCRIPTS: [(Script, bool); 9] = [
+    (Script::Complete, false),
+    (Script::EarlyLimit, false),
+    (Script::DeniedAfterProof, false),
+    (Script::LimitAfterStart, false),
+    (Script::Complete, true),
+    (Script::EarlyLimit, true),
+    (Script::DeniedAfterProof, true),
+    (Script::LateLimit, true),
+    (Script::LateRefusal, true),
+];
+
+async fn read_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
     use crate::state::{ReadContext, ReadScope};
 
     let database = ID::parse(FIXTURE_DB).unwrap();
     let at = ReadContext::at(database.clone(), Cut::from([database]), ReadScope::Verified);
     let mut mismatches = Vec::new();
-    for script in [
-        Script::Complete,
-        Script::EarlyLimit,
-        Script::DeniedAfterProof,
-        Script::LimitAfterStart,
-    ] {
-        let result = scripted_capture_response(
+    for (script, state) in TERMINAL_SCRIPTS {
+        let result = scripted_read_with(
             script,
             key(),
+            state.then_some(1024),
             ResponseStatus::Original,
             ResponseStatus::Original,
             framing,
@@ -758,13 +771,14 @@ async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
         let (expected, matches) = if matches!(framing, ResponseFraming::Chunked) {
             match script {
                 Script::Complete => (
-                    "the exact captured source",
+                    "the exact source",
                     matches!(&result, Ok(source) if source.at == at && source.producer == PRODUCER),
                 ),
-                Script::EarlyLimit | Script::LimitAfterStart => {
+                Script::EarlyLimit | Script::LimitAfterStart | Script::LateLimit => {
                     ("Limit", matches!(result, Err(ReadError::Limit)))
                 }
                 Script::DeniedAfterProof => ("Denied", matches!(result, Err(ReadError::Denied))),
+                Script::LateRefusal => ("Refused", matches!(result, Err(ReadError::Refused))),
                 _ => unreachable!(),
             }
         } else {
@@ -772,7 +786,7 @@ async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
         };
         if !matches {
             mismatches.push(format!(
-                "{framing:?}, {script:?}: expected {expected}, got {result:?}"
+                "{framing:?}, {script:?}, state={state}: expected {expected}, got {result:?}"
             ));
         }
     }
@@ -780,20 +794,20 @@ async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn capture_accepts_complete_chunked_responses() {
-    let mismatches = capture_framing_mismatches(ResponseFraming::Chunked).await;
+async fn read_accepts_complete_chunked_responses() {
+    let mismatches = read_framing_mismatches(ResponseFraming::Chunked).await;
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[tokio::test]
-async fn capture_rejects_incomplete_framing_with_ok_trailers() {
-    let mut mismatches = capture_framing_mismatches(ResponseFraming::PartialHeader).await;
-    mismatches.extend(capture_framing_mismatches(ResponseFraming::PartialPayload).await);
+async fn read_rejects_incomplete_framing_with_ok_trailers() {
+    let mut mismatches = read_framing_mismatches(ResponseFraming::PartialHeader).await;
+    mismatches.extend(read_framing_mismatches(ResponseFraming::PartialPayload).await);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[tokio::test]
-async fn capture_rejects_status_before_messages() {
+async fn read_rejects_status_before_messages() {
     use ResponseStatus::*;
 
     for (script, initial, completion) in [
@@ -806,43 +820,48 @@ async fn capture_rejects_status_before_messages() {
         (Script::Complete, Conflicting, Original),
         (Script::DeniedAfterProof, NonOk, Original),
         (Script::LimitAfterStart, Details, Original),
+        (Script::Complete, MalformedCode, Original),
+        (Script::Complete, MalformedDetails, Original),
+        (Script::Complete, DuplicateDetails, Original),
     ] {
-        let result = scripted_capture_response(
-            script,
-            key(),
-            initial,
-            completion,
-            ResponseFraming::Original,
-        )
-        .await;
-        assert!(
-            matches!(result, Err(ReadError::Incomplete)),
-            "{script:?}, {initial:?}, {completion:?}: {result:?}"
-        );
+        for state in [false, true] {
+            let result = scripted_read_with(
+                script,
+                key(),
+                state.then_some(1024),
+                initial,
+                completion,
+                ResponseFraming::Original,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "{script:?}, {initial:?}, {completion:?}, state={state}: {result:?}"
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
+async fn read_requires_one_clean_ok_trailer_for_terminal_outcomes() {
     use ResponseStatus::*;
 
-    for script in [
-        Script::Complete,
-        Script::EarlyLimit,
-        Script::DeniedAfterProof,
-        Script::LimitAfterStart,
-    ] {
+    for (script, state) in TERMINAL_SCRIPTS {
         for completion in [
             MissingTrailers,
             MissingCode,
             DuplicateOk,
             Conflicting,
             NonOk,
+            MalformedCode,
             Details,
+            MalformedDetails,
+            DuplicateDetails,
         ] {
-            let result = scripted_capture_response(
+            let result = scripted_read_with(
                 script,
                 key(),
+                state.then_some(1024),
                 Original,
                 completion,
                 ResponseFraming::Original,
@@ -850,7 +869,7 @@ async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
             .await;
             assert!(
                 matches!(result, Err(ReadError::Incomplete)),
-                "{script:?}, {completion:?}: {result:?}"
+                "{script:?}, {completion:?}, state={state}: {result:?}"
             );
         }
     }
