@@ -983,8 +983,10 @@ async fn drop_watch_releases_registration_and_slot_while_same_channel_capture_is
             );
         }
         assert_eq!(instance.write_callback_count(root), ACTIVE_WATCHES);
+        // A separate SDK connection can still hit the server-wide limit.
+        let other = ReadClient::connect(&path).await.unwrap();
         assert!(matches!(
-            client
+            other
                 .watch_snapshot(&owner, root, ReadScope::Verified)
                 .await,
             Err(ReadError::Limit)
@@ -1135,6 +1137,89 @@ fn assert_no_unbounded_frontier_reads(memory: &InMemory) {
             "unbounded frontier selection: {selection}"
         );
     }
+}
+
+#[tokio::test]
+async fn sdk_watch_bodies_stay_bounded_after_repeated_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        server,
+        ..
+    } = gated_capture(&path).await;
+    let root = watched.root_id();
+    let backend = instance.require_local_engine().unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let clone = client.clone();
+    let scope = ReadScope::AllowUnverified;
+    let budget = Duration::from_secs(5);
+    let mut tips = Vec::new();
+    for i in 0..MAX_TIPS {
+        let entry = watch_child(root, i);
+        tips.push(entry.id());
+        backend.put(entry).await.unwrap();
+    }
+    let initial = Cut::new(tips);
+
+    let mut unread = Vec::new();
+    for i in 0..ACTIVE_WATCHES {
+        let stream = client.watch_snapshot(&owner, root, scope).await.unwrap();
+        assert_eq!(stream.initial().at.snapshot(), &initial);
+        assert_eq!(instance.write_callback_count(root), 1);
+        let extra = watch_child(root, MAX_TIPS + i);
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Unverified,
+                extra.clone(),
+                WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+        // Eviction must release the server registration before the SDK reads End.
+        assert_eq!(instance.write_callback_count(root), 0);
+        unread.push(stream);
+        instance
+            .put_entry(root, VerificationStatus::Failed, extra, WriteSource::Remote)
+            .await
+            .unwrap();
+    }
+
+    let error = timeout(budget, clone.watch_snapshot(&owner, root, scope))
+        .await
+        .expect("SDK must reject at capacity without waiting")
+        .err();
+    assert!(matches!(error, Some(ReadError::LocalLimit)), "{error:?}");
+    let captured = timeout(budget, clone.capture(&owner, root))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured.at.snapshot(), &Cut::from([root.clone()]));
+
+    drop(unread.pop().unwrap());
+    let after_drop = clone.watch_snapshot(&owner, root, scope).await.unwrap();
+    assert_eq!(after_drop.initial().at.snapshot(), &initial);
+
+    // Consuming End and trailers releases the body even if the watch handle stays alive.
+    let error = timeout(budget, unread[0].next_snapshot()).await.unwrap();
+    assert!(matches!(error, Err(ReadError::Limit)), "{error:?}");
+    let after_error = clone.watch_snapshot(&owner, root, scope).await.unwrap();
+    assert_eq!(after_error.initial().at.snapshot(), &initial);
+    assert_eq!(instance.write_callback_count(root), 2);
+    let error = timeout(budget, client.watch_snapshot(&owner, root, scope))
+        .await
+        .unwrap()
+        .err();
+    assert!(matches!(error, Some(ReadError::LocalLimit)), "{error:?}");
+
+    drop((unread, after_drop, after_error, clone, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(instance.write_callback_count(root), 0);
 }
 
 #[tokio::test]

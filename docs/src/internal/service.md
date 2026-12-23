@@ -105,6 +105,11 @@ update retains the same database, producer, and scope. Use notifications to wake
 authorized reads, not as replay or a checkpoint. Advance an application
 checkpoint only after processing the read result.
 
+Each `ReadClient` connection and its clones share a separate four-watch limit.
+Opening calls and unread response bodies count even after server eviction.
+At capacity, the SDK returns `LocalLimit` without waiting, leaving room for
+Capture. Drop the watch or consume its terminal error to free the slot.
+
 Dropping a watch cancels that call without retiring the channel. Quiet watches
 have no event deadline; the SDK uses HTTP/2 keepalive to detect transport
 silence. A silent loss can strand a slot until the server observes the reset or

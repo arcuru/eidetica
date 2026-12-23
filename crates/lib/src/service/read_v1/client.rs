@@ -1,9 +1,9 @@
-use std::{io, path::Path, time::Duration};
+use std::{io, path::Path, sync::Arc, time::Duration};
 
 use hyper_util::rt::TokioIo;
 use tokio::{
     net::UnixStream,
-    sync::mpsc,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     time::{Instant, timeout_at},
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -37,6 +37,7 @@ pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
     snapshot_watches: bool,
+    watch_bodies: Arc<Semaphore>,
 }
 
 impl ReadClient {
@@ -89,6 +90,7 @@ impl ReadClient {
             rpc,
             producer,
             snapshot_watches: capabilities.snapshot_watches,
+            watch_bodies: Arc::new(Semaphore::new(wire::ACTIVE_WATCHES)),
         })
     }
 
@@ -118,6 +120,8 @@ impl ReadClient {
 
     /// Prove current Verified Read and open a live watch of the selected view.
     /// The initial cut is pinned separately from any coalesced updates.
+    /// Returns [`ReadError::LocalLimit`] if this connection and its clones
+    /// already have four watch calls opening or still holding their response bodies.
     pub async fn watch_snapshot(
         &self,
         key: &DatabaseKey,
@@ -127,6 +131,13 @@ impl ReadClient {
         if !self.snapshot_watches {
             return Err(ReadError::Unsupported);
         }
+        // The server can evict a watch before the client drains its body. Keep
+        // the SDK's bodies within the watch share of the connection window.
+        let permit = self
+            .watch_bodies
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ReadError::LocalLimit)?;
         let (body, start, _) = self
             .start(
                 key,
@@ -138,7 +149,10 @@ impl ReadClient {
             .await?;
         let initial = source(&start, scope)?;
         Ok(WatchStream {
-            body: Some(body),
+            body: Some(WatchBody {
+                stream: body,
+                _permit: permit,
+            }),
             start,
             initial,
             end: None,
@@ -267,10 +281,15 @@ fn source(context: &Context, scope: ReadScope) -> Result<Source, ReadError> {
 
 /// A live Snapshot subscription, not a replay cursor. Drop cancels just this call.
 pub struct WatchStream {
-    body: Option<Streaming<ReadFrame>>,
+    body: Option<WatchBody>,
     start: Context,
     initial: Source,
     end: Option<(Instant, End)>,
+}
+
+struct WatchBody {
+    stream: Streaming<ReadFrame>,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl WatchStream {
@@ -296,7 +315,7 @@ impl WatchStream {
     }
 
     async fn next_update(&mut self) -> Result<Source, ReadError> {
-        let body = self.body.as_mut().ok_or(ReadError::Incomplete)?;
+        let body = &mut self.body.as_mut().ok_or(ReadError::Incomplete)?.stream;
         if self.end.is_none() {
             match receive_frame(body).await? {
                 Some(read_frame::Frame::Update(mut update)) => {
