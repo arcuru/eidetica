@@ -838,6 +838,79 @@ async fn historical_work_limit_is_not_a_negative_signature() -> Result<()> {
 }
 
 #[tokio::test]
+async fn historical_signature_bounds_mixed_proof_links() -> Result<()> {
+    let instance = instance().await?;
+    let caller = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&instance, caller.signing_key().clone(), Doc::new()).await?;
+    let tree = db.root_id();
+    let data = Doc::new().encode()?;
+    let mut settings_tip = tree.clone();
+    let mut parents = vec![tree.clone()];
+    let mut entries = Vec::new();
+    let build = |parents: &[ID], height, settings_tip: &ID, store, links| {
+        Entry::builder(tree.clone())
+            .set_parents(parents.to_vec())
+            .set_height(height)
+            .set_metadata(serde_json::to_vec(&serde_json::json!({
+                "settings_tips": [settings_tip],
+                "entropy": null,
+            }))?)
+            .set_subtree_data(store, data.clone())
+            .set_subtree_parents(store, links)
+            .build()?
+            .with_auth(|auth| auth.key = caller.identity().clone())
+            .sign(caller.signing_key())
+    };
+    for height in 1..=44 {
+        let (store, links) = if height <= 2 {
+            (SETTINGS, vec![settings_tip.clone()])
+        } else {
+            ("content", vec![])
+        };
+        let entry = build(&parents, height, &settings_tip, store, links)?;
+        if store == SETTINGS {
+            settings_tip = entry.id();
+        }
+        parents.push(entry.id());
+        entries.push(entry);
+    }
+    // 990 ancestor main links + 2 ancestor Settings links + 31 target main
+    // links + 1 target Store link = 1024. Both Store parents are valid.
+    let mut targets = Vec::new();
+    for count in 1..=2 {
+        let target = build(
+            &parents[14..],
+            45,
+            &settings_tip,
+            "content",
+            parents[43..43 + count].to_vec(),
+        )?;
+        targets.push(target.id());
+        entries.push(target);
+    }
+    let count = entries.len();
+    let report = instance.put_remote_entries(tree, entries).await?;
+    assert_eq!(report.verified, count, "{report:?}");
+    for id in &targets {
+        assert!(db.verify_entry_signature(id).await?);
+    }
+    with_point_socket(&instance, async |client| {
+        assert!(
+            client
+                .verify_entry_signature(&caller, tree, &targets[0])
+                .await
+                .unwrap()
+        );
+        let over = client
+            .verify_entry_signature(&caller, tree, &targets[1])
+            .await;
+        assert!(matches!(over, Err(ReadError::Limit)), "{over:?}");
+    })
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn direct_settings_signature_requires_live_pointer_read() -> Result<()> {
     let instance = instance().await?;
     let (admin, member) = generate_keypair();
