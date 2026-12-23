@@ -11,7 +11,7 @@ use crate::{
     constants::INDEX,
     crdt::{Codec, Doc},
     database::DatabaseKey,
-    store::DocStore,
+    store::{DocStore, Registered},
 };
 
 pub(super) fn limits() -> CaptureLimits {
@@ -646,6 +646,86 @@ async fn bounded_historical_doc_read_after_unrelated_store_registration() -> Res
     assert_eq!(pinned_a.store, "a");
     assert_eq!(pinned_a.value, reader.read_doc(&cut, "a").await?.value);
     assert_eq!(pinned_a.value, bounded.value);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dotted_store_classification_uses_the_pinned_index() -> Result<()> {
+    let instance = instance().await?;
+    let owner = DatabaseKey::new(generate_keypair().0);
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let reader = StateReader::new(&instance, &owner);
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("legacy.notes")
+            .await?
+            .set("value", "kept")
+            .await
+    })
+    .await?;
+    for i in 0..8 {
+        db.with_transaction(|tx| async move {
+            tx.get_store::<DocStore>("noise")
+                .await?
+                .set("value", i.to_string())
+                .await
+        })
+        .await?;
+    }
+    let absent = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_index()
+            .await?
+            .set_literal_entry("team.notes", "test:notes", Doc::new())
+            .await
+    })
+    .await?;
+    let literal = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    // This budget fits the indexed lookup, but not a walk of the noise prefix.
+    let indexed_only = || CaptureLimits {
+        max_entries: 8,
+        ..limits()
+    };
+    assert!(matches!(
+        reader
+            .read_doc_bounded(&literal, "team.notes", indexed_only())
+            .await,
+        Err(Error::State(StateError::UnsupportedProjection))
+    ));
+
+    // A metadata-only update introduces the other spelling without writing Store data.
+    db.with_transaction(|tx| async move {
+        tx.get_index()
+            .await?
+            .set_entry("team.notes", DocStore::type_id(), Doc::new())
+            .await
+    })
+    .await?;
+    let ambiguous = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert!(matches!(
+        reader
+            .read_doc_bounded(&ambiguous, "team.notes", indexed_only())
+            .await,
+        Err(Error::State(StateError::UnsupportedProjection))
+    ));
+    assert!(matches!(
+        reader
+            .read_doc_bounded(&literal, "team.notes", indexed_only())
+            .await,
+        Err(Error::State(StateError::Limit))
+    ));
+
+    for (cut, expected) in [
+        (&absent, StateError::StoreNotFound),
+        (&literal, StateError::UnsupportedProjection),
+        (&ambiguous, StateError::UnsupportedProjection),
+    ] {
+        compare_doc_error(&reader, cut, "team.notes", expected).await;
+        let supported = reader
+            .read_doc_bounded(cut, "legacy.notes", limits())
+            .await?;
+        assert_eq!(supported.value.get_as::<&str>("value"), Some("kept"));
+    }
     Ok(())
 }
 
