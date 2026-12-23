@@ -19,6 +19,22 @@ use crate::{
 
 const MAX_SETTINGS_ENTRIES: usize = 64;
 
+/// Count stored links once per historical closure, not on each replay visit.
+#[cfg(all(unix, feature = "service-read-v1"))]
+pub(crate) struct ProofLinks(usize);
+
+#[cfg(all(unix, feature = "service-read-v1"))]
+impl ProofLinks {
+    pub(crate) fn new() -> Self {
+        Self(1024)
+    }
+
+    pub(crate) fn charge(&mut self, count: usize) -> Result<()> {
+        self.0 = self.0.checked_sub(count).ok_or(StateError::Limit)?;
+        Ok(())
+    }
+}
+
 struct AuthorityCut {
     main: Snapshot,
     settings: Snapshot,
@@ -116,10 +132,22 @@ impl<'a> IndexedAuthority<'a> {
         Ok(entry)
     }
 
-    /// Complete root-first main closure for an already Read-gated tree.
-    /// Never follow a Store link or load an unbounded backend projection.
+    /// A dependency closure has its own link budget.
     #[cfg(all(unix, feature = "service-read-v1"))]
     pub(crate) async fn history(&mut self, tree: &ID, tips: &Snapshot) -> Result<Vec<Entry>> {
+        self.history_with_links(tree, tips, &mut ProofLinks::new())
+            .await
+    }
+
+    /// Complete root-first main closure for an already Read-gated tree.
+    /// Account for Settings links without following them as evidence sources.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) async fn history_with_links(
+        &mut self,
+        tree: &ID,
+        tips: &Snapshot,
+        links: &mut ProofLinks,
+    ) -> Result<Vec<Entry>> {
         if !self.authority.get(tree).is_some_and(|cut| cut.readable) || tips.is_empty() {
             return Err(StateError::UnavailableHistory.into());
         }
@@ -129,14 +157,16 @@ impl<'a> IndexedAuthority<'a> {
         let mut pending = tips.tips().to_vec();
         let mut seen: HashSet<_> = pending.iter().cloned().collect();
         let mut entries = Vec::new();
-        let mut edges = 1024usize;
         while let Some(id) = pending.pop() {
             let entry = self.proof_entry(tree, &id).await?;
             let parents = entry.parents()?;
             if (id == *tree && !entry.is_root()) || (id != *tree && parents.is_empty()) {
                 return Err(StateError::UnavailableHistory.into());
             }
-            edges = edges.checked_sub(parents.len()).ok_or(StateError::Limit)?;
+            links.charge(parents.len())?;
+            if entry.in_subtree(SETTINGS) {
+                links.charge(entry.subtree_parents(SETTINGS)?.len())?;
+            }
             for parent in parents {
                 if seen.insert(parent.clone()) {
                     if seen.len() > MAX_DELEGATION_TIPS {

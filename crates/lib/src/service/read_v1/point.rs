@@ -11,7 +11,7 @@ use crate::{
             AuthValidator,
             delegation::{DelegationResolver, MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
             floors::{DerivedFloors, causal_settings_frontier_with_work},
-            indexed::IndexedAuthority,
+            indexed::{IndexedAuthority, ProofLinks},
             permissions::resolve_indexed_identity_permission,
         },
     },
@@ -94,11 +94,28 @@ async fn historical(
     }
     let tree = entry.root().unwrap_or_else(|| entry.id());
     let parents = entry.parents()?;
+    let mut links = ProofLinks::new();
+    links.charge(parents.len())?;
+    let stores = entry.subtrees();
+    // Cap target Store work separately: even a Store with no links costs work.
+    let mut remaining = 1024usize
+        .checked_sub(stores.len())
+        .ok_or(StateError::Limit)?;
+    let mut store_parents = Vec::with_capacity(stores.len());
+    for store in stores {
+        work.checkpoint()?;
+        let parents = entry.subtree_parents(&store)?;
+        remaining = remaining
+            .checked_sub(parents.len())
+            .ok_or(StateError::Limit)?;
+        links.charge(parents.len())?;
+        store_parents.push((store, parents));
+    }
     let ancestry = if parents.is_empty() {
         Vec::new()
     } else {
         match authority
-            .history(&tree, &Snapshot::from(parents.clone()))
+            .history_with_links(&tree, &Snapshot::from(parents.clone()), &mut links)
             .await
         {
             Err(Error::Auth(e)) if !e.is_delegated_tree_unsynced() => return Ok(false),
@@ -113,17 +130,8 @@ async fn historical(
     {
         return Ok(false);
     }
-    let stores = entry.subtrees();
-    let mut remaining = 1024usize
-        .checked_sub(stores.len())
-        .ok_or(StateError::Limit)?;
-    for store in stores {
-        work.checkpoint()?;
-        let links = entry.subtree_parents(&store)?;
-        remaining = remaining
-            .checked_sub(links.len())
-            .ok_or(StateError::Limit)?;
-        for id in links {
+    for (store, parents) in store_parents {
+        for id in parents {
             work.checkpoint()?;
             let Some(parent) = ancestry.iter().find(|e| e.id_ref() == &id) else {
                 return Ok(false);
