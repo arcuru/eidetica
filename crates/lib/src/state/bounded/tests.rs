@@ -559,8 +559,10 @@ async fn bounded_historical_doc_read_after_unrelated_store_registration() -> Res
     let key = DatabaseKey::new(owner);
     let reader = StateReader::new(&instance, &key);
     db.with_transaction(|tx| async move {
-        tx.get_store::<DocStore>("a").await?;
-        Ok(())
+        tx.get_store::<DocStore>("a")
+            .await?
+            .set("value", "first A")
+            .await
     })
     .await?;
     let value = "x".repeat(64 * 1024);
@@ -589,14 +591,29 @@ async fn bounded_historical_doc_read_after_unrelated_store_registration() -> Res
     reader.read_doc_bounded(&latest, "a", one_pass()).await?;
     reader.read_doc_bounded(&latest, "b", one_pass()).await?;
 
+    // One suffix edge, two pinned main edges followed and then checked,
+    // and one Store parent checked. Settings and the pinned Index have no edges.
+    const EXACT_EDGES: usize = 6;
+    let edge_limits = |max_edges| CaptureLimits {
+        max_edges,
+        ..one_pass()
+    };
     let native = reader.read_doc(&cut, "a").await?;
     let bounded = reader
-        .read_doc_bounded(&cut, "a", one_pass())
+        .read_doc_bounded(&cut, "a", edge_limits(EXACT_EDGES))
         .await
         .expect("historical Index and Store share one pinned traversal");
     assert_eq!(bounded.context, cut);
     assert_eq!(bounded.store, "a");
     assert_eq!(bounded.value, native.value);
+    let one_short = reader
+        .read_doc_bounded(&cut, "a", edge_limits(EXACT_EDGES - 1))
+        .await;
+    assert!(
+        matches!(one_short, Err(Error::State(StateError::Limit))),
+        "one edge short: {:?}",
+        one_short.map(|doc| doc.store)
+    );
     assert!(matches!(
         reader.read_doc_bounded(&cut, "b", one_pass()).await,
         Err(Error::State(StateError::StoreNotFound))
