@@ -288,6 +288,32 @@ async fn adopt(target: &Database, child: &Database, cut: Snapshot) -> crate::Res
         .await
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn watchdog_never_blocks_runtime_on_active_poll() {
+    let (budget, timer) = watch::channel(Budget::proof());
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let response = async_stream::stream! {
+        entered.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(2)).expect("watchdog blocked runtime");
+        yield Ok(terminal(Outcome::Complete, None));
+    };
+    let mut guarded = guard_delivery(Box::pin(response), timer);
+    // Poll on a separate thread so the only runtime worker can run the timer.
+    let poll = std::thread::spawn(move || guarded.next().now_or_never());
+    started.await.unwrap();
+    budget.send_replace(Budget {
+        deadline: Instant::now(),
+        phase: Phase::MaskedCut,
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    resume.send(()).unwrap();
+    let end = poll.join().unwrap().unwrap().unwrap().unwrap();
+    assert!(
+        matches!(end.frame, Some(read_frame::Frame::End(end)) if end.outcome == i32::from(Outcome::Denied))
+    );
+}
+
 #[tokio::test]
 async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result<()> {
     let (instance, _) =
@@ -333,7 +359,7 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
             },
         };
         let response_instance = instance.clone();
-        let (mut entered, mut release) = memory.pause_bounded_read(grant.tips()[0].clone());
+        let (entered, mut release) = memory.pause_bounded_read(grant.tips()[0].clone());
         let deadline = Instant::now() + Duration::from_secs(1);
         let (budget, timer) = watch::channel(Budget {
             deadline,
@@ -346,10 +372,10 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
             }
         };
         let mut guarded = guard_delivery(Box::pin(response), timer);
-        assert!(futures_util::poll!(guarded.next()).is_pending());
-        entered
-            .try_recv()
-            .expect("did not reach delegated authority load");
+        tokio::select! {
+            result = entered => result.expect("did not reach delegated authority load"),
+            frame = guarded.next() => panic!("unexpected frame before delegated load: {frame:?}"),
+        }
         if resume {
             release.send(()).unwrap();
             assert!(matches!(

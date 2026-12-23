@@ -56,6 +56,8 @@ With `service-read-v1`, `ReadServer` serves Capture and State on the same protec
 
 Call `client.read_state(&key, &source.at, store, max_bytes)` with a captured or otherwise known Verified root cut. The signer proof binds the Store, `eidetica/doc:v0` projection and normalized root tips. The engine charges one budget across authorization, boundary checks and folding: 64 frontier IDs, 2,048 Entry loads, 32 MiB of Entry bytes, 8,192 discoveries and 8,192 edges. Its 30-second deadline includes delivery. The server caps encoded output separately at 32 MiB, in chunks of at most 64 KiB.
 
+The 64 IDs are cumulative, not a maximum width per frontier. Repeated probes of the same main and Store tips count again, so even width five can exhaust the budget. A changed Store or Index, or pending verification that prevents use of the index, can require walking the full pinned history. That walk and earlier attempts together can exceed 2,048 loads even for a small result. The server never recaptures a newer cut to fit the budget.
+
 Only matching Start and Complete contexts followed by clean gRPC termination yield a `DeliveredDoc`. Use `value` for DocStore or `table_rows::<T>()` for ordered plaintext Table rows. An authorized missing registration yields `StoreNotFound`, not an empty Doc. `LocalLimit` stops local collection; `Limit` is a server outcome. Loss, refusal or denial never publishes provisional data or retries at another cut.
 
 ## Wire Protocol

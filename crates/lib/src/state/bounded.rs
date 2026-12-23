@@ -16,10 +16,16 @@ use crate::{
         database::sorting::{sort_entries_by_height, sort_entries_by_store_height},
     },
     constants::SETTINGS,
-    database::fold_settings_entries,
+    crdt::{CRDT, Codec, Doc, doc::Value},
 };
 
 mod read;
+
+#[cfg(test)]
+thread_local! {
+    // Observe the fold without introducing a scheduling point in the producer.
+    pub(crate) static BULK_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Input allowances shared by all stages of one explicit State read.
 #[derive(Clone, Copy, Debug)]
@@ -127,7 +133,44 @@ fn charge(remaining: &mut usize, amount: usize) -> Result<()> {
     Ok(())
 }
 
+fn auth_settings(settings: &Doc) -> AuthSettings {
+    settings
+        .get("auth")
+        .and_then(Value::as_doc)
+        .cloned()
+        .unwrap_or_default()
+        .into()
+}
+
 impl CaptureBudget {
+    // In-memory backend futures may all be immediately ready. Give the
+    // transport and other requests a turn between loads and Doc merges.
+    async fn cooperate(&self) -> Result<()> {
+        tokio::task::yield_now().await;
+        self.checkpoint()
+    }
+
+    async fn fold_ordered(&self, entries: &[Entry], store: &str) -> Result<Doc> {
+        let mut doc = Doc::new();
+        for entry in entries {
+            self.cooperate().await?;
+            if let Ok(data) = entry.data(store) {
+                doc = doc.merge(&Doc::decode(data)?)?;
+                #[cfg(test)]
+                if store == "bulk" {
+                    BULK_MERGES.set(BULK_MERGES.get() + 1);
+                }
+            }
+        }
+        Ok(doc)
+    }
+
+    async fn fold_auth(&self, entries: &[Entry]) -> Result<AuthSettings> {
+        let settings = self.fold_ordered(entries, SETTINGS).await.map_err(mask)?;
+        self.checkpoint()?;
+        Ok(auth_settings(&settings))
+    }
+
     fn checkpoint(&self) -> Result<()> {
         if Instant::now() >= self.0.deadline {
             return Err(StateError::Limit.into());
@@ -154,7 +197,7 @@ impl CaptureBudget {
         let mut entries = Vec::new();
         let mut heights = HashMap::new();
         while let Some(id) = pending.pop() {
-            self.checkpoint()?;
+            self.cooperate().await?;
             charge(&mut self.0.max_entries, 1)?;
             let (entry, size) = backend
                 .get_bounded(&id, self.0.max_bytes)
@@ -218,10 +261,7 @@ impl CaptureBudget {
             .await
             .map_err(mask)?;
         let settings = self.store_order(&mut entries, SETTINGS).map_err(mask)?;
-        self.checkpoint()?;
-        let auth = fold_settings_entries(settings).map_err(|_| StateError::Denied)?;
-        self.checkpoint()?;
-        Ok(auth)
+        self.fold_auth(settings).await
     }
 
     // Partition in place so another Store can use the same verified closure
@@ -286,10 +326,7 @@ impl CaptureBudget {
         // Committed delegation uses the historical validation fold, NOT the
         // target Transaction's Store-height fold.
         sort_entries_by_height(&mut entries);
-        self.checkpoint()?;
-        let auth = fold_settings_entries(&entries).map_err(|_| StateError::Denied)?;
-        self.checkpoint()?;
-        Ok(auth)
+        self.fold_auth(&entries).await
     }
 }
 

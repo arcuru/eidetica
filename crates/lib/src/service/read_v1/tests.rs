@@ -91,6 +91,78 @@ async fn prove(
     response
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn same_channel_progress_during_state_fold() {
+    use crate::state::bounded::BULK_MERGES;
+
+    const COUNT: usize = 128;
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    for i in 0..COUNT {
+        db.with_transaction(|tx| async move {
+            tx.get_store::<DocStore>("bulk")
+                .await?
+                .set(&i.to_string(), "value")
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    let mut state = query(&key, db.root_id());
+    state.require.push(STATE.into());
+    state.operation = Some(query::Operation::State(State {
+        at: Some(snapshot(&db.snapshot().await.unwrap())),
+        store: "bulk".into(),
+        projection: ComputedDoc::PROJECTION.into(),
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path).await.unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = reads_client::ReadsClient::new(channel);
+    let mut probe = client.clone();
+    BULK_MERGES.set(0);
+    timeout(Duration::from_secs(10), async {
+        let (_, mut response) = tokio::join!(
+            async {
+                while BULK_MERGES.get() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                probe.get_capabilities(CapabilityRequest {}).await.unwrap();
+                assert!(
+                    BULK_MERGES.get() < COUNT,
+                    "probe starved until fold finished"
+                );
+            },
+            prove(&mut client, &key, state)
+        );
+        assert_eq!(BULK_MERGES.get(), COUNT);
+        while let Some(frame) = response.message().await.unwrap() {
+            if let Some(read_frame::Frame::End(end)) = frame.frame {
+                assert_eq!(end.outcome, i32::from(Outcome::Complete));
+                return;
+            }
+        }
+        panic!("missing Complete");
+    })
+    .await
+    .unwrap();
+    drop(stop);
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
     const WORK: Duration = Duration::from_secs(3);
