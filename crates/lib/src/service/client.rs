@@ -538,7 +538,8 @@ impl RemoteConnection {
             #[cfg(feature = "testing")]
             {
                 self.inner.requests_sent.fetch_add(1, Ordering::Relaxed);
-                if matches!(&req, ServiceRequest::AuthenticatedDb(db) if matches!(db.op, DatabaseOp::GetEntry { .. })) {
+                if matches!(&req, ServiceRequest::AuthenticatedDb(db) if matches!(db.op, DatabaseOp::GetEntry { .. }))
+                {
                     self.inner.entry_requests.fetch_add(1, Ordering::Relaxed);
                 }
             }

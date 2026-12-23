@@ -158,6 +158,7 @@ impl<'de> Deserialize<'de> for InMemory {
             tips: serializable.tips,
             verified: serializable.verified,
             verified_index_parents: HashMap::new(),
+            store_tip_memo: Default::default(),
             non_failed: serializable.non_failed.unwrap_or_default(),
         };
         // v0 files predate the retained verified state: rebuild every

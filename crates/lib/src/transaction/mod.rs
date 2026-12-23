@@ -1155,6 +1155,15 @@ impl Transaction {
             .map(Snapshot::into_tips)
     }
 
+    #[cfg(test)]
+    async fn pause_snapshot(&self) {
+        let pause = self.snapshot_pause.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.send(());
+            let _ = resume.await;
+        }
+    }
+
     /// Initialize subtree parents if this is the first time accessing this subtree
     /// in this transaction.
     pub(crate) async fn init_subtree_parents(&self, subtree_name: &str) -> Result<()> {
@@ -1172,13 +1181,7 @@ impl Transaction {
         };
 
         #[cfg(test)]
-        {
-            let pause = self.snapshot_pause.lock().unwrap().take();
-            if let Some((entered, resume)) = pause {
-                let _ = entered.send(());
-                let _ = resume.await;
-            }
-        }
+        self.pause_snapshot().await;
         let tips = self.get_subtree_tips(subtree_name, &main_parents).await?;
 
         let mut builder_ref = self.entry_builder.lock().unwrap();

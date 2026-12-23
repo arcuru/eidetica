@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use eidetica::{
     Snapshot,
-    backend::{BackendImpl, VerificationStatus},
+    backend::{BackendImpl, VerificationStatus, database::InMemory},
     constants::SETTINGS,
     entry::{Entry, ID},
 };
@@ -58,6 +58,19 @@ async fn test_store_snapshot_at_matches_full_cut_through_verification_changes() 
     // InMemory; this scenario does not claim RPC coverage.
     let backend = test_backend().await;
     let backend = &*backend;
+    let walks = || {
+        if let Some(memory) = backend.as_any().downcast_ref::<InMemory>() {
+            return memory.main_history_read_counts().1;
+        }
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        if let Some(sql) = backend
+            .as_any()
+            .downcast_ref::<eidetica::backend::database::SqlxBackend>()
+        {
+            return sql.main_ancestry_walks();
+        }
+        unreachable!("unexpected backend")
+    };
     let root = Entry::root_builder()
         .set_subtree_data(DATA, b"first tree")
         .set_subtree_data(SETTINGS, b"initial settings")
@@ -139,7 +152,13 @@ async fn test_store_snapshot_at_matches_full_cut_through_verification_changes() 
         .await
         .unwrap();
     assert_verified_cut(backend, &tree, siblings.tips(), "both siblings verified").await;
+    let before = walks();
     assert_store_cut(backend, &tree, &right_cut, "proper subset of siblings").await;
+    assert_eq!(
+        walks(),
+        before,
+        "the old Verified cut was warm while raw join was pending"
+    );
     backend.put_verified(join).await.unwrap();
     assert_verified_cut(backend, &tree, join_cut.tips(), "join verified").await;
     let repair = backend.repair_verification(&tree).await.unwrap();
@@ -184,6 +203,9 @@ async fn test_store_snapshot_at_matches_full_cut_through_verification_changes() 
         .update_verification_status(&right_id, VerificationStatus::Failed)
         .await
         .unwrap();
+    let before = walks();
+    assert_store_cut(backend, &tree, &right_cut, "old right cut after failure").await;
+    assert!(walks() > before, "a failed cut needs full traversal");
     assert_verified_cut(
         backend,
         &tree,

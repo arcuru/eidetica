@@ -49,13 +49,20 @@ pub(super) struct WriterKey {
     literal: bool,
 }
 
-// One immutable parent cut per active Store and projection. No staged data,
+struct Witnesses {
+    key: WriterKey,
+    main: Snapshot,
+    tips: Snapshot,
+    ids: Vec<ID>,
+}
+
+// One writer checkpoint and a bounded history of read witnesses. No staged data,
 // decrypted configs, encoder decisions or verification verdicts are cached.
 // SigKey has structural equality but no Hash; keep a small recency queue.
 #[derive(Default)]
 pub(crate) struct WriterCache {
     writers: Mutex<VecDeque<(WriterKey, ID, WriterCut)>>,
-    samples: Mutex<VecDeque<(WriterKey, Snapshot, Vec<ID>)>>,
+    samples: Mutex<VecDeque<Witnesses>>,
 }
 
 impl WriterCache {
@@ -81,22 +88,43 @@ impl WriterCache {
 
     // One contribution per distinct registration frontier, not an assertion
     // about Type compatibility. Re-read and interpret each on a warm hit.
-    pub(super) fn samples(&self, key: &WriterKey, tips: &Snapshot) -> Option<Vec<ID>> {
-        self.samples
-            .lock()
-            .unwrap()
+    pub(super) fn samples(
+        &self,
+        key: &WriterKey,
+        main: &Snapshot,
+        tips: &Snapshot,
+        current: bool,
+    ) -> Option<(Snapshot, Vec<ID>)> {
+        let entries = self.samples.lock().unwrap();
+        let mut matching = entries
             .iter()
-            .find(|(k, t, _)| k == key && t == tips)
-            .map(|(_, _, ids)| ids.clone())
+            .rev()
+            .filter(|w| &w.key == key && &w.tips == tips);
+        // Only the live Verified frontier can cover a different, still
+        // Verified cut. Historical reads require an exact match.
+        matching
+            .clone()
+            .find(|w| &w.main == main)
+            .or_else(|| if current { matching.next() } else { None })
+            .map(|w| (w.main.clone(), w.ids.clone()))
     }
 
-    pub(super) fn remember(&self, key: WriterKey, tips: Snapshot, ids: Vec<ID>) {
+    pub(super) fn remember(&self, key: WriterKey, main: Snapshot, tips: Snapshot, ids: Vec<ID>) {
+        // Never truncate a frontier or its witnesses to fit the cache.
+        if main.len() > 256 || tips.len() > 64 || ids.len() > 256 {
+            return;
+        }
         let mut samples = self.samples.lock().unwrap();
-        samples.retain(|(k, _, _)| k != &key);
+        samples.retain(|w| w.key != key || w.main != main);
         if samples.len() == 128 {
             samples.pop_front();
         }
-        samples.push_back((key, tips, ids));
+        samples.push_back(Witnesses {
+            key,
+            main,
+            tips,
+            ids,
+        });
     }
 }
 

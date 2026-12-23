@@ -3185,7 +3185,13 @@ async fn test_structured_warm_reads_bound_history_and_service_io() {
             memory.main_history_read_counts().1
         } else {
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
-            { engine.as_any().downcast_ref::<eidetica::backend::database::SqlxBackend>().unwrap().main_ancestry_walks() }
+            {
+                engine
+                    .as_any()
+                    .downcast_ref::<eidetica::backend::database::SqlxBackend>()
+                    .unwrap()
+                    .main_ancestry_walks()
+            }
             #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
             unreachable!()
         };
@@ -3221,7 +3227,10 @@ async fn test_structured_warm_reads_bound_history_and_service_io() {
         let before = counts();
         let result = count_attribution_entry_loads(read(cut)).await;
         let after = counts();
-        (result, std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]))
+        (
+            result,
+            std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]),
+        )
     };
 
     let warm = read(None).await;
@@ -3249,7 +3258,9 @@ async fn test_structured_warm_reads_bound_history_and_service_io() {
         ("historical", historical),
     ];
     for (phase, ((_, loads), [walks, gets, frames])) in &samples {
-        eprintln!("{phase}: attribution loads={loads}, backend walks={walks}, GetEntry frames={gets}, total frames={frames}");
+        eprintln!(
+            "{phase}: attribution loads={loads}, backend walks={walks}, GetEntry frames={gets}, total frames={frames}"
+        );
     }
 
     let service = std::env::var("TEST_BACKEND").as_deref() == Ok("service");
@@ -3263,6 +3274,67 @@ async fn test_structured_warm_reads_bound_history_and_service_io() {
         assert!(frames <= 32, "{phase}: total frames={frames}");
     }
     assert_eq!(read(None).await.unwrap().0, ["seed", "next"]);
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn test_structured_historical_witness_does_not_survive_read_revocation() {
+    use eidetica::auth::types::{AuthKey, Permission};
+
+    if std::env::var("TEST_BACKEND").as_deref() != Ok("service") {
+        return;
+    }
+    let (fixture, db) = setup_tree().await;
+    let (_, dir) = fixture._service.as_ref().unwrap();
+    crate::helpers::create_account(&fixture.source, "reader", "")
+        .await
+        .unwrap();
+    let client = eidetica::Instance::connect(format!(
+        "unix://{}",
+        dir.path().join("structured.sock").display()
+    ))
+    .await
+    .unwrap();
+    let user = client.login_account("reader", "").await.unwrap();
+    let public = user.get_default_key().unwrap();
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_auth_key(&public, AuthKey::active(None, Permission::Read))
+        .await
+        .unwrap();
+    tx.get_store::<S>("subject")
+        .await
+        .unwrap()
+        .apply(events("seed"))
+        .await
+        .unwrap();
+    let cut = Snapshot::from([tx.commit().await.unwrap()]);
+    let reader = Database::open(&client, db.root_id())
+        .await
+        .unwrap()
+        .with_key(user.get_signing_key(&public).unwrap());
+    let tx = reader.new_transaction_at(&cut).await.unwrap();
+    let store = S::<A>::load(&tx, "subject".into()).await.unwrap();
+    assert_eq!(store.read().await.unwrap().into_value(), events("seed"));
+    write_doc(&db, "noise", 1).await;
+    assert_eq!(store.read().await.unwrap().into_value(), events("seed"));
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .revoke_auth_key(&public)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let denied = store
+        .read()
+        .await
+        .err()
+        .expect("retained handle still needs Read");
+    assert!(
+        denied.to_string().contains("[auth::PermissionDenied]"),
+        "{denied}"
+    );
 }
 
 #[tokio::test]

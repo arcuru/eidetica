@@ -67,6 +67,13 @@ async fn seed(db: &Database, request: StoreStateRequest, bytes: Vec<u8>) {
     db.ops().publish_store_state(token).await.unwrap();
 }
 
+fn assert_history_unavailable(error: Error) {
+    assert!(
+        matches!(&error, Error::Store(e) if matches!(**e, StoreError::HistoryUnavailable { .. })),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn structured_present_empty_staging_is_not_absence() {
     let (_instance, db) = database().await;
@@ -274,6 +281,128 @@ async fn assert_public_config_writer_refused(with_data: bool) {
 }
 
 #[tokio::test]
+async fn structured_historical_cache_does_not_admit_an_out_of_cut_store_parent() {
+    let (_instance, db) = database().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<S>("subject").await.unwrap();
+    let declaration = tx.commit().await.unwrap();
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<S>("subject")
+        .await
+        .unwrap()
+        .apply(Lww::Set(7))
+        .await
+        .unwrap();
+    let outside = db.get_entry(&tx.commit().await.unwrap()).await.unwrap();
+
+    // Normal admission does not allow this edge: the two contributions are
+    // main siblings, but the injected sibling consumes `outside` in the Store.
+    let entry = Entry::builder(db.root_id().clone())
+        .add_parent(declaration)
+        .set_height(outside.height())
+        .add_subtree_parent("subject", outside.id())
+        .set_subtree_height(
+            "subject",
+            Some(outside.subtree_height("subject").unwrap() + 1),
+        )
+        .set_subtree_data("subject", dag_cbor::encode(&Lww::<u64>::NoOp).unwrap())
+        .build()
+        .unwrap();
+    let id = entry.id();
+    let narrow = Snapshot::from([id.clone()]);
+    let full = Snapshot::from([id.clone(), outside.id()]);
+    let engine = db.ops().local_engine().unwrap();
+    engine.put(entry).await.unwrap();
+    engine
+        .update_verification_status(&id, VerificationStatus::Verified)
+        .await
+        .unwrap();
+    assert_eq!(engine.verified_snapshot(db.root_id()).await.unwrap(), full);
+    for cut in [&full, &narrow] {
+        assert_eq!(
+            db.ops()
+                .store_snapshot_at(db.root_id(), "subject", cut)
+                .await
+                .unwrap(),
+            narrow,
+            "both main cuts must select the same Store tips"
+        );
+    }
+
+    let tx = db.new_transaction_at(&full).await.unwrap();
+    let store = S::<A>::load(&tx, "subject".into()).await.unwrap();
+    assert_eq!(store.read().await.unwrap().into_value(), Lww::Set(7));
+
+    let tx = db.new_transaction_at(&narrow).await.unwrap();
+    let req = request::<A>(&db, &tx, "subject", &narrow);
+    assert!(state::load_cached(db.ops(), &req).await.unwrap().is_some());
+    let store = S::<A>::load(&tx, "subject".into()).await.unwrap();
+    assert_history_unavailable(store.read().await.err().unwrap());
+}
+
+#[tokio::test]
+async fn structured_exact_historical_cache_matches_cold_joined_and_branch_reads() {
+    let (_instance, db) = database().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<S>("subject").await.unwrap();
+    let base = Snapshot::from([tx.commit().await.unwrap()]);
+    let mut branches = Vec::new();
+    for value in [3, 7] {
+        let tx = db.new_transaction_at(&base).await.unwrap();
+        tx.get_store::<S>("subject")
+            .await
+            .unwrap()
+            .apply(Lww::Set(value))
+            .await
+            .unwrap();
+        branches.push(tx.commit().await.unwrap());
+    }
+    // The siblings have equal Store height, so the later ID wins the replay.
+    // Read the other branch alone to distinguish its state from the join's.
+    let (branch_index, branch_value, joined_value) = if branches[0] < branches[1] {
+        (0, 3, 7)
+    } else {
+        (1, 7, 3)
+    };
+    let branch = Snapshot::from([branches[branch_index].clone()]);
+    let joined = Snapshot::from(branches);
+    assert_eq!(db.snapshot().await.unwrap(), joined);
+    let tx = db.new_transaction_at(&joined).await.unwrap();
+    tx.get_store::<S>("subject")
+        .await
+        .unwrap()
+        .apply(Lww::Set(9))
+        .await
+        .unwrap();
+    let latest = Snapshot::from([tx.commit().await.unwrap()]);
+    assert_eq!(db.snapshot().await.unwrap(), latest);
+
+    let engine = db.ops().local_engine().unwrap();
+    for (cut, expected) in [(&joined, joined_value), (&branch, branch_value)] {
+        let tx = db.new_transaction_at(cut).await.unwrap();
+        let store = S::<A>::load(&tx, "subject".into()).await.unwrap();
+        assert_eq!(store.read().await.unwrap().into_value(), Lww::Set(expected));
+        let req = request::<A>(&db, &tx, "subject", cut);
+        for warm in [true, false] {
+            if !warm {
+                engine.clear_derived_store_state().await.unwrap();
+            }
+            assert_eq!(
+                state::load_cached(db.ops(), &req).await.unwrap().is_some(),
+                warm
+            );
+            let tx = db.new_transaction_at(cut).await.unwrap();
+            let store = S::<A>::load(&tx, "subject".into()).await.unwrap();
+            assert_eq!(
+                store.read().await.unwrap().into_value(),
+                Lww::Set(expected),
+                "warm {warm}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn structured_warm_cache_cannot_replace_verified_history() {
     let (_instance, db) = database().await;
     let tx = db.new_transaction().await.unwrap();
@@ -295,33 +424,56 @@ async fn structured_warm_cache_cannot_replace_verified_history() {
     assert!(state::load_cached(db.ops(), &req).await.unwrap().is_some());
     // Warm the independent writer checkpoint at the very same tip.
     captured.check_settings_type("subject", true).await.unwrap();
-    db.ops()
-        .local_engine()
+    // Make this an exact historical hit. Demote the declaration after the
+    // witness loads and Store-tip check but before the final proof recheck.
+    let later = db.new_transaction().await.unwrap();
+    later
+        .get_store::<S>("subject")
+        .await
         .unwrap()
-        .update_verification_status(&declaration, VerificationStatus::Unverified)
+        .apply(Lww::Set(8))
         .await
         .unwrap();
+    later.commit().await.unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    *captured.snapshot_pause.lock().unwrap() = Some((entered_tx, resume_rx));
+    let demote = async {
+        entered_rx.await.unwrap();
+        db.ops()
+            .local_engine()
+            .unwrap()
+            .update_verification_status(&declaration, VerificationStatus::Unverified)
+            .await
+            .unwrap();
+        resume_tx.send(()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(store.read(), demote)
+    })
+    .await
+    .unwrap();
+    assert_history_unavailable(result.err().unwrap());
     assert!(
         state::load_cached(db.ops(), &req).await.unwrap().is_some(),
         "the optional cache still exists"
     );
-    let unavailable = |error: Error| {
-        assert!(
-            matches!(&error, Error::Store(e) if matches!(**e, StoreError::HistoryUnavailable { .. })),
-            "{error}"
-        );
-    };
-    unavailable(
+    assert_history_unavailable(
         captured
             .check_settings_type("subject", true)
             .await
             .unwrap_err(),
     );
-    unavailable(store.read().await.err().unwrap());
-    unavailable(S::<A>::open(&captured, "subject").await.err().unwrap());
-    unavailable(captured.get_store::<S>("absent").await.err().unwrap());
+    assert_history_unavailable(store.read().await.err().unwrap());
+    assert_history_unavailable(S::<A>::open(&captured, "subject").await.err().unwrap());
+    assert_history_unavailable(captured.get_store::<S>("absent").await.err().unwrap());
+    let fresh = db.new_transaction_at(&boundary).await.unwrap();
+    let store = S::<A>::load(&fresh, "subject".into()).await.unwrap();
+    for _ in 0..2 {
+        assert_history_unavailable(store.read().await.err().unwrap());
+    }
     // Incomplete proof is not reported as a Store that never had a Type.
-    unavailable(
+    assert_history_unavailable(
         captured
             .inspect_contribution("subject", &contribution)
             .await
