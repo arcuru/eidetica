@@ -2,17 +2,21 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
-use futures_util::Stream;
+use futures_util::{
+    Stream,
+    future::{BoxFuture, Either},
+};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, transport::Server};
-use tower::util::MapRequestLayer;
+use tower::{Service, layer::layer_fn};
 
 use crate::{
     Instance,
@@ -29,6 +33,7 @@ mod tests;
 const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIVE_METADATA_CALLS: usize = 4;
+const METADATA_PATH: &str = "/eidetica.service.v1.Reads/GetInstanceMetadata";
 const CAPTURE_ENTRIES: usize = 2048;
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const CAPTURE_DISCOVERED: usize = 8192;
@@ -81,12 +86,14 @@ impl ReadServer {
                 yield self.socket.listener.accept().await.map(|(socket, _)| socket);
             }
         };
+        let metadata_calls = self.service.metadata_calls.clone();
         Server::builder()
             .max_concurrent_streams(16)
             .max_connection_age(Duration::from_secs(300))
             .max_connection_age_grace(PROOF_TIMEOUT)
-            .layer(MapRequestLayer::new(|request: http::Request<Body>| {
-                request.map(checked_request_body)
+            .layer(layer_fn(move |inner| ReadRequests {
+                inner,
+                metadata_calls: metadata_calls.clone(),
             }))
             .add_service(
                 reads_server::ReadsServer::new(self.service)
@@ -97,6 +104,58 @@ impl ReadServer {
                 let _ = shutdown.changed().await;
             })
             .await
+    }
+}
+
+#[derive(Clone)]
+struct ReadRequests<S> {
+    inner: S,
+    metadata_calls: Option<Arc<Semaphore>>,
+}
+
+impl<S> Service<http::Request<Body>> for ReadRequests<S>
+where
+    S: Service<http::Request<Body>, Response = http::Response<Body>>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Either<S::Future, BoxFuture<'static, Result<Self::Response, Self::Error>>>;
+
+    fn poll_ready(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        if request.uri().path() != METADATA_PATH {
+            return Either::Left(self.inner.call(request.map(checked_request_body)));
+        }
+        let permit =
+            self.metadata_calls
+                .as_ref()
+                .ok_or_else(|| Status::unimplemented("instance metadata is disabled"))
+                .and_then(|calls| {
+                    calls.clone().try_acquire_owned().map_err(|_| {
+                        Status::resource_exhausted("instance metadata call limit reached")
+                    })
+                });
+        let permit = match permit {
+            Ok(permit) => permit,
+            Err(status) => return Either::Right(Box::pin(async move { Ok(status.into_http()) })),
+        };
+        // Tonic decodes and drains the request before invoking the handler.
+        // Bound that work and the lookup with the same permit and deadline.
+        let deadline = Instant::now() + METADATA_TIMEOUT;
+        let response = self
+            .inner
+            .call(request.map(|body| Body::new(CheckedBody::unary_request(body))));
+        Either::Right(Box::pin(async move {
+            let _permit = permit;
+            match timeout_at(deadline, response).await {
+                Ok(response) if Instant::now() < deadline => response,
+                _ => Ok(Status::deadline_exceeded("instance metadata timed out").into_http()),
+            }
+        }))
     }
 }
 
@@ -144,17 +203,10 @@ impl reads_server::Reads for ReadService {
                 "unrecognized metadata producer",
             ));
         }
-        let calls = self
-            .metadata_calls
-            .as_ref()
-            .ok_or_else(|| Status::unimplemented("instance metadata is disabled"))?;
-        let _permit = calls
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("instance metadata call limit reached"))?;
         let backend = self.instance.backend();
-        let metadata = timeout(METADATA_TIMEOUT, backend.get_instance_metadata())
+        let metadata = backend
+            .get_instance_metadata()
             .await
-            .map_err(|_| Status::deadline_exceeded("instance metadata timed out"))?
             .map_err(|_| Status::internal("instance metadata lookup failed"))?;
         let result = match metadata {
             Some(value) => MetadataResult::Metadata(

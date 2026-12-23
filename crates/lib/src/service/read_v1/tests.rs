@@ -464,21 +464,27 @@ async fn missing_start_cut_is_invalid_data() {
 
 #[tokio::test]
 async fn metadata_rejects_contradictory_ok_replies() {
-    let (_dir, client, stop, task) = scripted_server(
-        Script::Metadata(MetadataScript::Absent),
-        ResponseStatus::Original,
-        ResponseStatus::SingleOk,
-        ResponseFraming::ExtraMetadata,
-    )
-    .await;
-    let result = client.get_instance_metadata().await;
-    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
-    drop((client, stop));
-    timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    for framing in [ResponseFraming::Chunked, ResponseFraming::ExtraMetadata] {
+        let (_dir, client, stop, task) = scripted_server(
+            Script::Metadata(MetadataScript::Absent),
+            ResponseStatus::Original,
+            ResponseStatus::SingleOk,
+            framing,
+        )
+        .await;
+        let result = client.get_instance_metadata().await;
+        if matches!(framing, ResponseFraming::ExtraMetadata) {
+            assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+        } else {
+            assert!(result.unwrap().is_none());
+        }
+        drop((client, stop));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[tokio::test]

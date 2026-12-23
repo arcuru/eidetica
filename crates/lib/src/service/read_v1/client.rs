@@ -34,6 +34,7 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
+    metadata_rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
     instance_metadata: bool,
 }
@@ -59,10 +60,13 @@ impl ReadClient {
                 }
             }))
             .await?;
-        let channel = framing::CheckedChannel::new(channel, framing::checked);
-        let mut rpc = ReadsClient::new(channel)
-            .max_decoding_message_size(wire::MESSAGE_BYTES)
-            .max_encoding_message_size(wire::MESSAGE_BYTES);
+        // Both mappers use the same pinned transport, not a second connection.
+        let rpc_for = |check| {
+            ReadsClient::new(framing::CheckedChannel::new(channel.clone(), check))
+                .max_decoding_message_size(wire::MESSAGE_BYTES)
+                .max_encoding_message_size(wire::MESSAGE_BYTES)
+        };
+        let mut rpc = rpc_for(framing::checked);
         let capabilities = timeout_at(
             Instant::now() + CALL_TIMEOUT,
             rpc.get_capabilities(wire::CapabilityRequest {}),
@@ -80,6 +84,7 @@ impl ReadClient {
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
         Ok(Self {
             rpc,
+            metadata_rpc: rpc_for(framing::checked_metadata),
             producer,
             instance_metadata: capabilities.instance_metadata,
         })
@@ -99,7 +104,7 @@ impl ReadClient {
             producer: self.producer.to_vec(),
         });
         request.set_timeout(wire::METADATA_TIMEOUT);
-        let mut rpc = self.rpc.clone();
+        let mut rpc = self.metadata_rpc.clone();
         let reply = timeout_at(
             Instant::now() + wire::METADATA_TIMEOUT,
             rpc.get_instance_metadata(request),
