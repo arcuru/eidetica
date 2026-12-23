@@ -94,6 +94,13 @@ returns `UnavailableHistory`.
 Each live scope selects at most 64 tips before copying snapshots into watch
 mailboxes. Overflow or selection failure releases that scope's registrations
 and slots without waiting for the reader or failing the write on its behalf.
+Once a local mutation starts, dropping its caller does not cancel the in-flight
+write, frontier publication or eligible sync hooks. Batch ingestion and
+verification stop between mutations and publish the committed prefix. Each
+Instance allows up to 256 concurrent publications, including verification
+passes and hooks that run after tree unlock. At capacity a new pass fails with
+`WouldBlock` before mutating rather than waiting under the tree lock.
+
 An interrupted mutation can leave durable changes (including an Unverified
 entry after failed promotion). If publication is abandoned, both scopes lose
 their streams rather than silently missing a change. Treat interruption as

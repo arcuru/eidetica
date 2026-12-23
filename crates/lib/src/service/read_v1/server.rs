@@ -888,6 +888,83 @@ mod watch_tests {
         );
     }
 
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn cancelled_write_publishes_to_existing_native_watch_and_sync() {
+        use crate::backend::database::SqlxBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sql = SqlxBackend::open_sqlite(dir.path().join("watch.db"))
+            .await
+            .unwrap();
+        let (instance, _) =
+            Instance::create_backend(Box::new(sql), NewAccount::passwordless("watch"))
+                .await
+                .unwrap();
+        let db = Database::create(&instance, PrivateKey::generate(), Doc::new())
+            .await
+            .unwrap();
+        let root = db.root_id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let _watch = db
+            .on_write(move |snapshot, _| {
+                tx.send(snapshot.clone()).unwrap();
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout_at(deadline, updates.recv()).await.unwrap(),
+            Some(db.snapshot().await.unwrap())
+        );
+        let (tx, mut hooks) = tokio::sync::mpsc::unbounded_channel();
+        instance.register_global_write_callback(move |source, db| {
+            let lock = db.instance().unwrap().tree_lock(db.root_id());
+            let tx = tx.clone();
+            let root = db.root_id().clone();
+            async move {
+                drop(lock.lock().await);
+                tx.send((source, root)).unwrap();
+                Ok(())
+            }
+        });
+
+        let entry = watch_child(root, root.clone());
+        let expected = Snapshot::new(vec![entry.id()]);
+        let backend = instance.require_local_engine().unwrap();
+        let sql = backend.as_any().downcast_ref::<SqlxBackend>().unwrap();
+        let (pause, ready) = tokio::sync::oneshot::channel();
+        *sql.pause_put_commit.lock().unwrap() = Some(pause);
+        let mut write = Box::pin(instance.put_entry(
+            root,
+            VerificationStatus::Verified,
+            entry,
+            WriteSource::Local,
+        ));
+        let release = tokio::select! {
+            result = &mut write => panic!("write ended before commit gate: {result:?}"),
+            result = timeout_at(deadline, ready) => result.unwrap().unwrap(),
+        };
+        drop(write);
+        release.send(()).unwrap();
+        // Don't issue another write or auto-verifying read to wake the watch.
+        drop(
+            timeout_at(deadline, instance.tree_lock(root).lock_owned())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(backend.verified_snapshot(root).await.unwrap(), expected);
+        assert_eq!(
+            timeout_at(deadline, updates.recv()).await.unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            timeout_at(deadline, hooks.recv()).await.unwrap(),
+            Some((WriteSource::Local, root.clone()))
+        );
+    }
+
     #[tokio::test]
     async fn shutdown_releases_watch_resources_without_polling_consumer() {
         let (instance, db) = watch_database().await;

@@ -2064,8 +2064,6 @@ impl Database {
     }
 
     pub(crate) async fn verify_with_source(&self, source: WriteSource) -> Result<VerifyReport> {
-        use std::collections::{HashMap, HashSet, VecDeque};
-
         let instance = self.instance()?;
 
         // Hold the per-tree write lock through frontier publication so the
@@ -2075,7 +2073,22 @@ impl Database {
         // handler, release their own lock before calling verify.)
         let guard = instance.tree_lock(self.root_id()).lock_owned().await;
 
-        let guard = instance.begin_publication(guard, self.root_id());
+        let db = self.clone();
+        instance
+            .run_publication(guard, self.root_id(), move |instance, guard| async move {
+                db.verify_locked(instance, guard, source).await
+            })
+            .await
+    }
+
+    async fn verify_locked(
+        &self,
+        instance: Instance,
+        mut guard: crate::instance::Publication,
+        source: WriteSource,
+    ) -> Result<VerifyReport> {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
         // Suppress the access-time auto-verify hook for the whole pass:
         // validation reads the database (delegation → settings → tips) and
         // must not recurse back into verification.
@@ -2101,6 +2114,9 @@ impl Database {
                 let mut visited: HashSet<ID> = HashSet::new();
                 let mut queue: VecDeque<ID> = raw_tips.tips().iter().cloned().collect();
                 while let Some(id) = queue.pop_front() {
+                    if guard.cancelled() {
+                        return Ok(());
+                    }
                     if !visited.insert(id.clone()) {
                         continue;
                     }
@@ -2170,19 +2186,18 @@ impl Database {
                 //    logic as the legacy `get_tree`-walk verify, just
                 //    bounded to the Unverified region.
                 let mut dependencies: HashMap<ID, HashSet<ID>> = HashMap::new();
-                let update = |id: &ID, status| {
-                    let backend = backend.clone();
-                    let id = id.clone();
-                    guard.mutate(
-                        async move { backend.update_verification_status(&id, status).await },
-                    )
-                };
                 for id in &order {
+                    // Don't continue a cancelled pass, but always finish an
+                    // in-flight status change and publish the committed prefix.
+                    if guard.cancelled() {
+                        break;
+                    }
                     let entry = unverified.get(id).expect("topo id is in set");
+                    let update = |status| backend.update_verification_status(id, status);
                     match self.get_historical_settings_for_entry(entry).await? {
                         PinnedSettings::Incomplete => report.still_unverified += 1,
                         PinnedSettings::Invalid => {
-                            update(id, VerificationStatus::Failed).await?;
+                            guard.mutate(update(VerificationStatus::Failed)).await?;
                             report.failed += 1;
                         }
                         PinnedSettings::Complete(auth_settings) => {
@@ -2207,10 +2222,10 @@ impl Database {
                                 Err(e) => return Err(e),
                             };
                             if valid {
-                                update(id, VerificationStatus::Verified).await?;
+                                guard.mutate(update(VerificationStatus::Verified)).await?;
                                 report.verified += 1;
                             } else {
-                                update(id, VerificationStatus::Failed).await?;
+                                guard.mutate(update(VerificationStatus::Failed)).await?;
                                 report.failed += 1;
                             }
                         }
@@ -2239,7 +2254,10 @@ impl Database {
         // Status updates commit individually. Publish any earlier promotions
         // or rejections even if the pass hit a later error. Rejections can
         // move the opt-in frontier, but only promotions trigger sync hooks.
-        let publication = if verification.is_ok() || report.verified > 0 || report.failed > 0 {
+        let publication = if (verification.is_ok() && !guard.cancelled())
+            || report.verified > 0
+            || report.failed > 0
+        {
             instance
                 .publish_write(guard, self.root_id(), source, report.verified > 0)
                 .await

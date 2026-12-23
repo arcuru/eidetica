@@ -140,12 +140,17 @@ impl PerDbCallbackEntry {
 /// An error or cancelled future can leave durable changes behind, so a
 /// stream must not survive an abandoned publication as if it were current.
 pub(crate) struct Publication {
-    pub(super) lock: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    pub(super) _lock: tokio::sync::OwnedMutexGuard<()>,
+    pub(super) caller: oneshot::Sender<()>,
     pub(super) entries: super::PerDbCallbackVec,
+    pub(super) dirty: bool,
 }
 
 impl Drop for Publication {
     fn drop(&mut self) {
+        if !self.dirty {
+            return;
+        }
         for entry in &self.entries {
             if let Some((_, invalidate)) = &entry.stream {
                 invalidate(WatchFailure::Interrupted);
@@ -155,23 +160,21 @@ impl Drop for Publication {
 }
 
 impl Publication {
-    /// Dropping a SQL future cannot recall a submitted COMMIT. Let the
-    /// in-flight mutation settle even if its caller disappears. Drop still
-    /// retires existing streams, and replacement registrations must wait for
-    /// the last lock owner even when there were no streams at write time.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.caller.is_closed()
+    }
+
     pub(crate) async fn mutate(
-        &self,
-        mutation: impl Future<Output = crate::Result<()>> + Send + 'static,
+        &mut self,
+        mutation: impl Future<Output = crate::Result<()>>,
     ) -> crate::Result<()> {
-        let lock = self.lock.clone();
-        tokio::spawn(async move {
-            let _lock = lock;
-            mutation.await
-        })
-        .await
-        .map_err(|error| BackendError::StateInconsistency {
-            reason: format!("Tree mutation interrupted: {error}"),
-        })?
+        // Validation may have yielded since the last cancellation check.
+        // Once started, though, never race a mutation against caller loss.
+        if self.cancelled() {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        self.dirty = true;
+        mutation.await
     }
 
     pub(super) async fn publish(
@@ -281,6 +284,93 @@ mod tests {
         Instance, NewAccount, auth::crypto::PrivateKey, backend::database::InMemory, crdt::Doc,
         entry::ID,
     };
+
+    #[tokio::test]
+    async fn snapshot_watch_cancelled_writer_remains_bounded_through_sync_hook() {
+        use crate::{Entry, Error, WriteSource, backend::VerificationStatus};
+        use tokio::{sync::Notify, time::timeout};
+
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("watch"))
+                .await
+                .unwrap();
+        let db = Database::create(&instance, PrivateKey::generate(), Doc::new())
+            .await
+            .unwrap();
+        let root = db.root_id();
+        let slots = &instance.inner.publications;
+        let _reserved = slots
+            .try_acquire_many(slots.available_permits() as u32 - 1)
+            .unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        instance.register_global_write_callback({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_, _| {
+                entered.notify_one();
+                let release = release.clone();
+                async move {
+                    release.notified().await;
+                    Ok(())
+                }
+            }
+        });
+        let child = |value| {
+            Entry::builder(root.clone())
+                .add_parent(root.clone())
+                .set_height(1)
+                .set_subtree_data("data", [value])
+                .build()
+                .unwrap()
+        };
+        let budget = std::time::Duration::from_secs(5);
+        let mut write = Box::pin(instance.put_entry(
+            root,
+            VerificationStatus::Verified,
+            child(1),
+            WriteSource::Local,
+        ));
+        tokio::select! {
+            result = &mut write => panic!("returned before hook completed: {result:?}"),
+            result = timeout(budget, entered.notified()) => result.unwrap(),
+        }
+        drop(write);
+        let next = child(2);
+        let id = next.id();
+        let result = timeout(
+            budget,
+            instance.put_entry(
+                root,
+                VerificationStatus::Unverified,
+                next.clone(),
+                WriteSource::Remote,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(
+            instance
+                .require_local_engine()
+                .unwrap()
+                .get(&id)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+        release.notify_one();
+        drop(timeout(budget, slots.acquire()).await.unwrap().unwrap());
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Unverified,
+                next,
+                WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn snapshot_watch_mailbox_suppresses_unchanged_and_retains_only_latest() {
