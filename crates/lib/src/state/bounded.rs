@@ -237,7 +237,9 @@ impl CaptureBudget {
         // main edge was followed, and strictly decreasing heights exclude cycles.
         for entry in &entries {
             self.checkpoint()?;
-            for parent in entry.parents()? {
+            let parents = entry.parents()?;
+            charge(&mut self.0.max_edges, parents.len())?;
+            for parent in parents {
                 self.checkpoint()?;
                 if !heights
                     .get(&parent)
