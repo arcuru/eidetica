@@ -224,6 +224,85 @@ async fn blob_deadline_includes_queue_and_reply() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn blob_outbound_slots_are_shared_by_same_instance_engines() {
+    let (instance, original) = local_sync().await;
+    let loaded = Sync::load(instance.clone(), original.sync_tree_root_id())
+        .await
+        .unwrap();
+    let independent = Sync::new(instance.clone()).await.unwrap();
+    let early_clone = original.clone();
+    let mut starts = Vec::new();
+    for sync in [&original, &loaded, &independent, &early_clone] {
+        let (started, rx) = mpsc::unbounded_channel();
+        sync.add_transport("fixture", Box::new(Transport(started)))
+            .await
+            .unwrap();
+        starts.push(rx);
+    }
+
+    let cid = ID::from_bytes(b"held");
+    let mut tasks = Vec::new();
+    let mut dropped = Vec::new();
+    for i in 0..4 {
+        let (sync, cid) = (
+            if i % 2 == 0 { &original } else { &loaded }.clone(),
+            cid.clone(),
+        );
+        tasks.push(tokio::spawn(async move {
+            if i % 2 == 0 {
+                sync.fetch_blob_range_from_peer(&address("fetch"), &cid, 0..4)
+                    .await
+                    .map(|_| ())
+            } else {
+                sync.query_blob_availability(&address("query"), &[cid])
+                    .await
+                    .map(|_| ())
+            }
+        }));
+        dropped.push(
+            timeout(SHORT, starts[i % 2].recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+        );
+    }
+
+    for (sync, rx) in [&independent, &early_clone]
+        .into_iter()
+        .zip(&mut starts[2..])
+    {
+        let result = timeout(
+            SHORT,
+            sync.query_blob_availability(&address("extra"), std::slice::from_ref(&cid)),
+        )
+        .await;
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "a refused exchange must not poll the transport"
+        );
+        let error = result.unwrap().unwrap_err();
+        assert!(error.to_string().contains("capacity reached"), "{error}");
+    }
+
+    tasks.remove(0).abort();
+    assert!(timeout(SHORT, dropped.remove(0)).await.unwrap().is_err());
+    // Only one slot is free. A completed exchange must release it for the
+    // next engine without waiting for the other three callers.
+    for sync in [&early_clone, &independent] {
+        assert_eq!(
+            sync.fetch_blob_range_from_peer(&address("held"), &cid, 0..4)
+                .await
+                .unwrap(),
+            Some(b"held".to_vec()),
+        );
+    }
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn blob_deadline_releases_slots_for_both_commands() {
     let (instance, sync) = local_sync().await;
     let (commands, mut starts) = start_engine(&instance, &sync).await;

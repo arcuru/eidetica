@@ -1191,6 +1191,15 @@ mod tests {
     };
     use iroh::endpoint::{QuicTransportConfig, ReadError};
 
+    #[test]
+    fn blob_iroh_absence_response_has_no_payload() {
+        assert_eq!(
+            split_blob_response(&[blob_status::ABSENT]).unwrap(),
+            (blob_status::ABSENT, &[][..])
+        );
+        assert!(split_blob_response(&[blob_status::ABSENT, 0]).is_err());
+    }
+
     async fn flow_controlled_blob_client() -> Endpoint {
         IrohTransport::builder()
             .loopback_for_tests(0)
