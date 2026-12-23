@@ -10,15 +10,16 @@ use async_trait::async_trait;
 use axum::{
     Router,
     body::Bytes,
-    extract::{ConnectInfo, Json as ExtractJson, Request, State},
+    extract::{ConnectInfo, Json as ExtractJson, Request, State, connect_info::Connected},
     http::{StatusCode, header::CONTENT_TYPE},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::post,
+    serve::IncomingStream,
 };
 use reqwest::{Client, ClientBuilder, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 
 use super::{SyncTransport, TransportBuilder, TransportConfig, shared::*};
 use crate::{
@@ -299,9 +300,9 @@ impl HttpTransport {
 
     /// Create an axum router serving HTTP peer sync at `POST /api/v0`.
     ///
-    /// Requests require `ConnectInfo<SocketAddr>` for the peer address. When
-    /// serving this router (including after merging it into another router),
-    /// use `Router::into_make_service_with_connect_info::<SocketAddr>()`.
+    /// Serve this router (including after merging it into another router)
+    /// with [`Self::serve`] to support blob writes. `ConnectInfo<SocketAddr>`
+    /// alone still supports ordinary sync but cannot cancel a stalled write.
     pub fn create_router(handler: Arc<dyn SyncHandler>) -> Router {
         Router::new()
             .route("/api/v0/blob", post(handle_blob_request))
@@ -309,6 +310,40 @@ impl HttpTransport {
             .route_layer(middleware::from_fn(blob_request_deadline))
             .route("/api/v0", post(handle_sync_request))
             .with_state(ServerHandler::new(handler))
+    }
+
+    /// Serve the sync router, optionally merged with other routes. Keep Axum's
+    /// graceful drain for ordinary requests, but interrupt outstanding blob
+    /// writes when shutdown begins. The router still gets the peer address.
+    pub async fn serve(
+        listener: tokio::net::TcpListener,
+        router: Router,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let (stop, stopping) = watch::channel(());
+        let app = router.layer(middleware::map_request(
+            move |ConnectInfo(peer): ConnectInfo<HttpPeer>, mut request: Request| {
+                let stopping = stopping.clone();
+                async move {
+                    if let Some(socket) = peer.socket {
+                        request
+                            .extensions_mut()
+                            .insert(BlobWriter { socket, stopping });
+                    }
+                    request.extensions_mut().insert(ConnectInfo(peer.addr));
+                    request
+                }
+            },
+        ));
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<HttpPeer>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            drop(stop);
+        })
+        .await
     }
 }
 
@@ -374,13 +409,7 @@ impl SyncTransport for HttpTransport {
             // Signal that server is ready
             let _ = ready_tx.send(());
 
-            // Run server with graceful shutdown
-            // Convert router to service with ConnectInfo support
-            if let Err(error) = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
+            if let Err(error) = Self::serve(listener, router, async move {
                 let _ = shutdown_rx.await;
             })
             .await
@@ -621,11 +650,66 @@ async fn handle_sync_request(
     Json(response)
 }
 
-/// Bound request extraction and preparation, not the lifetime of the body.
+// Keep a handle to this exact socket, not an address that can be reused.
+// If duplication fails ordinary sync still works, but never start a blob
+// response we cannot interrupt after Hyper has taken ownership of its bytes.
+#[derive(Clone)]
+struct HttpPeer {
+    addr: SocketAddr,
+    socket: Option<Arc<socket2::Socket>>,
+}
+
+impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for HttpPeer {
+    fn connect_info(stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        let socket = socket2::SockRef::from(stream.io())
+            .try_clone()
+            .inspect_err(|error| tracing::warn!(%error, "Cannot arm HTTP blob write deadline"))
+            .ok()
+            .map(Arc::new);
+        Self {
+            addr: *stream.remote_addr(),
+            socket,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BlobWriter {
+    socket: Arc<socket2::Socket>,
+    stopping: watch::Receiver<()>,
+}
+
+#[derive(Clone)]
+struct BlobWrite(watch::Sender<()>);
+
 async fn blob_request_deadline(request: Request, next: Next) -> Response {
-    tokio::time::timeout(REQUEST_TIMEOUT, next.run(request))
-        .await
-        .unwrap_or_else(|_| StatusCode::GATEWAY_TIMEOUT.into_response())
+    let Some(mut writer) = request.extensions().get::<BlobWriter>().cloned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let mut response = tokio::select! {
+        _ = writer.stopping.changed() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        _ = tokio::time::sleep_until(deadline) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
+        response = next.run(request) => response,
+    };
+    if let Some(BlobWrite(write)) = response.extensions_mut().remove() {
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = write.closed() => return,
+                _ = writer.stopping.changed() => {},
+                () = tokio::time::sleep_until(deadline) => {},
+            }
+            // Interrupt the actual transport write. Only dropping the final
+            // backing Bytes, never the timer itself, releases the permit.
+            if !write.is_closed()
+                && let Err(error) = writer.socket.shutdown(std::net::Shutdown::Both)
+            {
+                tracing::warn!(%error, "Failed to interrupt HTTP blob write");
+            }
+        });
+    }
+    response
 }
 
 /// The HTTP stack may retain or slice these bytes after the handler returns.
@@ -635,6 +719,7 @@ async fn blob_request_deadline(request: Request, next: Next) -> Response {
 struct BlobResponseBytes {
     payload: Vec<u8>,
     _slot: OwnedSemaphorePermit,
+    _writing: watch::Receiver<()>,
 }
 
 impl AsRef<[u8]> for BlobResponseBytes {
@@ -651,11 +736,15 @@ fn blob_response(
     if payload.len() as u64 > MAX_BLOB_RESPONSE_BYTES {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    let (write, writing) = watch::channel(());
     let bytes = Bytes::from_owner(BlobResponseBytes {
         payload,
         _slot: slot,
+        _writing: writing,
     });
-    ([(CONTENT_TYPE, content_type)], bytes).into_response()
+    let mut response = ([(CONTENT_TYPE, content_type)], bytes).into_response();
+    response.extensions_mut().insert(BlobWrite(write));
+    response
 }
 
 /// Handler for `/api/v0/blob` — serves a verified bao stream of a blob range as
@@ -1174,7 +1263,7 @@ mod blob_budget_tests {
                 },
             ));
             let server = tokio::spawn(async move {
-                axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+                HttpTransport::serve(listener, router, std::future::pending())
                     .await.unwrap()
             });
             let client = Client::builder()

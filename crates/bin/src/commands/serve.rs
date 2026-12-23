@@ -4,7 +4,7 @@
 mod account_tests;
 pub(crate) mod accounts;
 
-use std::{future::IntoFuture, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Form, Router,
@@ -144,16 +144,11 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // Start server with graceful shutdown
     let serving_instance = instance.clone();
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let server = HttpTransport::serve(listener, app, async move {
         let instance = serving_instance;
         let mut sigterm =
             signal(SignalKind::terminate()).expect("failed to set up SIGTERM handler");
-        let mut sigint =
-            signal(SignalKind::interrupt()).expect("failed to set up SIGINT handler");
+        let mut sigint = signal(SignalKind::interrupt()).expect("failed to set up SIGINT handler");
 
         tokio::select! {
             _ = sigterm.recv() => tracing::info!("Received SIGTERM, initiating graceful shutdown..."),
@@ -168,8 +163,9 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
 
         // Save database on shutdown (only needed for InMemory backend)
         let engine = instance.backend().local_engine();
-        if let Some(in_memory_backend) =
-            engine.as_ref().and_then(|e| e.as_any().downcast_ref::<InMemory>())
+        if let Some(in_memory_backend) = engine
+            .as_ref()
+            .and_then(|e| e.as_any().downcast_ref::<InMemory>())
         {
             let json_path = data_dir.join("eidetica.json");
             match in_memory_backend.save_to_file(&json_path) {
@@ -185,7 +181,7 @@ pub async fn run(args: &ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     tokio::select! {
-        result = server.into_future() => result?,
+        result = server => result?,
         never = crate::backend::sqlite_maintenance(&instance) => match never {},
     }
 

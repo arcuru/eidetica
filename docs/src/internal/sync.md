@@ -177,6 +177,12 @@ Other errors remain errors.
 A batch contains at most 64 explicit raw-codec BLAKE3 CIDv1 addresses, never prefixes or an inventory query.
 Clients reject an answer with a different number of results and bound its body to 64 KiB.
 
+Serve a merged `HttpTransport::create_router` with `HttpTransport::serve` so the listener can interrupt stalled writes.
+With only `ConnectInfo<SocketAddr>`, ordinary sync still works but the blob endpoints return 503.
+The 30-second HTTP deadline covers request extraction, preparation and the lifetime of the response allocation.
+If the transport still holds the bytes at the deadline or listener shutdown, the server shuts down that TCP connection, including any other streams multiplexed on it.
+The serving slot stays with the backing bytes until the last reference drops, not until the handler returns or the timer fires.
+
 Iroh uses a separate `eidetica/blob/v0` ALPN, leaving `eidetica/v0` Entry sync unchanged.
 Each bidirectional stream carries one JSON `BlobWireRequest` (Availability or Range), capped at 64 KiB, followed by FIN.
 Responses start with one status byte: 0 absent, 1 success with payload, 2 invalid request, or 3 server failure.
