@@ -10,7 +10,7 @@ use crate::{
     auth::{
         errors::AuthError,
         settings::AuthSettings,
-        types::{DelegatedTreeRef, SigKey},
+        types::{DelegatedTreeRef, Permission, SigKey},
     },
     backend::{
         BackendError, BackendImpl, CacheScope, ProjectionDescriptor, RecordMutations,
@@ -34,6 +34,8 @@ pub(crate) struct State {
 
 pub(crate) struct DerivedFloors<'a> {
     pub(super) evidence: Option<ScopedEvidence<'a>>,
+    // Bound from the resolved prefix only. Never published in State.
+    pub(super) signer_ceiling: Option<Permission>,
     backend: std::sync::Arc<dyn BackendImpl>,
     tree: ID,
     state: State,
@@ -123,6 +125,7 @@ impl<'a> DerivedFloors<'a> {
     pub(crate) fn for_entry(backend: std::sync::Arc<dyn BackendImpl>, entry: &Entry) -> Self {
         Self {
             evidence: None,
+            signer_ceiling: None,
             backend,
             tree: entry.root().unwrap_or_else(|| entry.id()),
             state: State::default(),
@@ -139,6 +142,7 @@ impl<'a> DerivedFloors<'a> {
     ) -> Result<Self> {
         let mut floors = Self {
             evidence: None,
+            signer_ceiling: None,
             backend,
             tree: tree.clone(),
             state: State::default(),
@@ -278,6 +282,16 @@ impl<'a> DerivedFloors<'a> {
         tips: &Snapshot,
         evidence: Option<ScopedEvidence<'_>>,
     ) -> Result<Vec<Entry>> {
+        Self::checked_history(backend, root, tips, evidence, None).await
+    }
+
+    async fn checked_history(
+        backend: &dyn BackendImpl,
+        root: &ID,
+        tips: &Snapshot,
+        evidence: Option<ScopedEvidence<'_>>,
+        floor: Option<&Snapshot>,
+    ) -> Result<Vec<Entry>> {
         if tips.is_empty() {
             return Err(AuthError::InvalidDelegationTips {
                 tree_id: root.clone(),
@@ -309,12 +323,36 @@ impl<'a> DerivedFloors<'a> {
             }
             Err(e) => return Err(e),
         };
-        if pending.is_empty() && !entries.iter().any(|entry| entry.id() == *root) {
-            return Err(AuthError::InvalidDelegationTips {
+        if !entries.iter().any(|entry| entry.id_ref() == root) {
+            // A hole can hide the path to the mandatory root, not its
+            // identity. A complete walk must reach the root itself.
+            let invalid = || AuthError::InvalidDelegationTips {
                 tree_id: root.clone(),
                 claimed_tips: tips.tips().to_vec(),
+            };
+            if pending.is_empty() {
+                return Err(invalid().into());
             }
-            .into());
+            match proof_status(backend, root, root, evidence).await? {
+                VerificationStatus::Failed => return Err(invalid().into()),
+                VerificationStatus::Unverified => pending.push(root.clone()),
+                VerificationStatus::Verified => {}
+            }
+        }
+        // A complete walk proves noncoverage even if a target itself is
+        // missing or some held entries still await authentication. A hole
+        // in the claimed ancestry, by contrast, could hide the target.
+        if pending.is_empty()
+            && let Some(floor) = floor.filter(|f| !f.is_empty())
+        {
+            let covered: HashSet<_> = entries.iter().map(Entry::id_ref).collect();
+            if floor.iter().any(|id| !covered.contains(id)) {
+                return Err(AuthError::DelegationSnapshotRegressed {
+                    tree_id: Box::new(root.clone()),
+                    claimed_tips: tips.tips().to_vec(),
+                }
+                .into());
+            }
         }
         for entry in &entries {
             // A backend must not turn a foreign ancestor into a complete
@@ -475,6 +513,7 @@ impl<'a> DerivedFloors<'a> {
         &self,
         root: &ID,
         pointer: &Snapshot,
+        floor: Option<&Snapshot>,
         needs: &mut Vec<Need>,
     ) -> Result<()> {
         if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
@@ -485,7 +524,10 @@ impl<'a> DerivedFloors<'a> {
             }
             .into());
         }
-        let result = Self::proof_on_with(self.backend.as_ref(), root, pointer, self.evidence).await;
+        let result =
+            Self::checked_history(self.backend.as_ref(), root, pointer, self.evidence, floor)
+                .await
+                .map(|_| ());
         // Only exact scoped verification collects dependencies. Legacy callers
         // still get the original retry error, and a bad pointer always fails.
         if self.evidence.is_none_or(ScopedEvidence::allows_legacy) {
@@ -515,8 +557,13 @@ impl<'a> DerivedFloors<'a> {
                 }
                 .into());
             }
-            self.check_pointer(&step.tree, &Snapshot::from(&step.tips), needs)
-                .await?;
+            self.check_pointer(
+                &step.tree,
+                &Snapshot::from(&step.tips),
+                Some(&self.floor_for(&step.tree)),
+                needs,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -536,7 +583,7 @@ impl<'a> DerivedFloors<'a> {
             for (root, reference) in &active {
                 let pointer = Snapshot::from(reference.tree.tips.clone());
                 if let Some(needs) = pointer_needs.as_deref_mut() {
-                    self.check_pointer(root, &pointer, needs).await?;
+                    self.check_pointer(root, &pointer, None, needs).await?;
                 }
                 let old = state.direct.remove(root).unwrap_or_default();
                 state.direct.insert(

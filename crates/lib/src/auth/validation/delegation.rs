@@ -285,6 +285,11 @@ impl DelegationResolver {
                 },
                 None => bounds,
             });
+            // Later hops only tighten max. Even conflicting minima cannot
+            // exceed it: clamp_permission falls back to the maximum alone.
+            if let AuthorityState::ClaimedSnapshot(Some(floors)) = &mut authority {
+                floors.signer_ceiling = cumulative_bounds.as_ref().map(|bounds| bounds.max);
+            }
             if let AuthorityState::CurrentIndexed(indexed) = &mut authority {
                 current_auth_settings = indexed.current_auth(&root_id, Some(&floor)).await?;
                 continue;

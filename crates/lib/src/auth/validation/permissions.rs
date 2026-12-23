@@ -309,11 +309,12 @@ pub(crate) fn required_auth_change_permission(
 
 /// Check if a resolved authentication has sufficient permissions for an operation
 pub fn check_permissions(resolved: &ResolvedAuth, operation: &Operation) -> Result<bool> {
+    Ok(allows_operation(resolved.effective_permission, operation))
+}
+
+pub(super) fn allows_operation(permission: Permission, operation: &Operation) -> bool {
     match operation {
-        Operation::WriteData => {
-            Ok(resolved.effective_permission.can_write()
-                || resolved.effective_permission.can_admin())
-        }
-        Operation::WriteSettings => Ok(resolved.effective_permission.can_admin()),
+        Operation::WriteData => permission.can_write() || permission.can_admin(),
+        Operation::WriteSettings => permission.can_admin(),
     }
 }

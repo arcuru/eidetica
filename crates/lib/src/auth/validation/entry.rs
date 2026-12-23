@@ -152,7 +152,7 @@ impl AuthValidator {
             }
         };
         let resolved_auths = match resolution {
-            Ok(auths) => auths,
+            Ok(auths) => Some(auths),
             // Not a verdict: the history needed to decide is not held locally.
             // Surface it so the caller can keep the entry unverified and retry.
             Err(Error::Auth(e)) if e.is_delegated_tree_unsynced() => {
@@ -164,7 +164,7 @@ impl AuthValidator {
                 };
                 needs.extend(Need::delegated(*e)?);
                 match floors.check_claims(entry, &mut needs).await {
-                    Ok(()) => return Ok(Decision::pending(needs)),
+                    Ok(()) => None,
                     Err(Error::Auth(_)) => return Ok(invalid),
                     Err(e) => return Err(e),
                 }
@@ -189,6 +189,18 @@ impl AuthValidator {
                 }
             }
             _ => None,
+        };
+
+        let Some(resolved_auths) = resolved_auths else {
+            // Missing proof cannot give a signer more than the already
+            // established delegation ceiling, including for grant changes.
+            if let Some(max) = floors.as_ref().and_then(|f| f.signer_ceiling)
+                && (!super::permissions::allows_operation(max, &operation)
+                    || required_auth.is_some_and(|required| max < required))
+            {
+                return Ok(invalid);
+            }
+            return Ok(Decision::pending(needs));
         };
 
         // Try signature verification + permission check against each candidate

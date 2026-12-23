@@ -2,6 +2,10 @@
 //! legacy demotion nor a reset may leave decisions transitively depending on
 //! an older source tree's trust generation.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use futures_util::TryStreamExt;
+
 use super::{SqlxBackend, SqlxResultExt};
 use crate::{
     ID, Result, Snapshot,
@@ -101,6 +105,7 @@ pub(super) async fn write_decisions(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     entries: &[(ID, ScopedEntry)],
 ) -> Result<()> {
+    let mut removed: BTreeMap<String, BTreeSet<ID>> = BTreeMap::new();
     for (id, entry) in entries {
         let previous: Option<String> =
             sqlx::query_scalar("SELECT decision FROM scoped_decisions WHERE entry_id = $1")
@@ -114,7 +119,19 @@ pub(super) async fn write_decisions(
             .as_ref()
             .is_some_and(|old| old.shared == Decision::Accepted);
         let entry = if let Some(mut old) = previous {
+            let sources = old.sources.clone();
             old.extend(entry.clone());
+            if !sources.is_subset(&old.sources) {
+                let tree: String = sqlx::query_scalar("SELECT tree_id FROM entries WHERE id = $1")
+                    .bind(id.to_string())
+                    .fetch_one(&mut **tx)
+                    .await
+                    .sql_context("Read scoped dependent tree")?;
+                removed
+                    .entry(tree)
+                    .or_default()
+                    .extend(sources.difference(&old.sources).cloned());
+            }
             old
         } else {
             entry.clone()
@@ -148,6 +165,40 @@ pub(super) async fn write_decisions(
         .execute(&mut **tx)
         .await
         .sql_context("Write scoped verification decision")?;
+    }
+    // Edges belong to the tree, not the replaced decision. Scan each
+    // affected tree once against the final batch, under the generation lock.
+    for (tree, mut sources) in removed {
+        let mut rows = sqlx::query_scalar::<_, String>(
+            "SELECT d.decision FROM scoped_decisions d JOIN entries e ON e.id = d.entry_id
+             WHERE e.tree_id = $1",
+        )
+        .bind(&tree)
+        .fetch(&mut **tx);
+        while let Some(row) = rows
+            .try_next()
+            .await
+            .sql_context("Read scoped proof dependencies")?
+        {
+            let decision: ScopedEntry = serde_json::from_str(&row)?;
+            for source in &decision.sources {
+                sources.remove(source);
+            }
+            if sources.is_empty() {
+                break;
+            }
+        }
+        drop(rows);
+        for source in sources {
+            sqlx::query(
+                "DELETE FROM scoped_dependencies WHERE source_tree = $1 AND dependent_tree = $2",
+            )
+            .bind(source.to_string())
+            .bind(&tree)
+            .execute(&mut **tx)
+            .await
+            .sql_context("Remove obsolete scoped proof dependency")?;
+        }
     }
     Ok(())
 }
