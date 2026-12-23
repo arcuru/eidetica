@@ -12,9 +12,10 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     ID, Snapshot, Store,
+    constants::INDEX,
     crdt::{Codec, Doc},
     state::{ReadContext, ReadLimits, ReadScope, StateReader, StoreDifference},
-    store::PASSWORD_TYPE,
+    store::{PASSWORD_TYPE, PasswordStore, Registry, RegistryEntry},
     transaction::{Encryptor, merge_store_entry},
 };
 
@@ -23,11 +24,12 @@ use super::{ReadError, server::engine_error};
 /// `S` is the ordinary Store (the inner Store for password encryption).
 /// Like native ordinary open, this relies on the registered Store implementation
 /// to define one reducer for its data. A codec alone cannot make that promise.
+/// Its codec must round-trip state without sharing mutable state with the input.
 pub(super) struct StoreFold<'a, S: Store> {
     reader: StateReader<'a>,
     database: ID,
     store: String,
-    registration: Doc,
+    registration: Option<RegistryEntry>,
     decryptor: Option<Box<dyn Encryptor>>,
     committed: Replay<S::Data>,
 }
@@ -49,6 +51,7 @@ impl<'a, S: Store> StoreFold<'a, S> {
         registration: Doc,
         decryptor: Option<Box<dyn Encryptor>>,
     ) -> Self {
+        let registration = Registry::decode_row(INDEX, &store, &registration).ok();
         StoreFold {
             reader,
             database,
@@ -59,27 +62,18 @@ impl<'a, S: Store> StoreFold<'a, S> {
         }
     }
 
-    fn check_model(&self) -> Result<(), ReadError> {
+    fn check_model(&self, registration: &RegistryEntry) -> Result<(), ReadError> {
         // Structured reads need per-contribution Type and grammar attribution.
         // Neither a matching final row nor a successful decode establishes it.
         let unsupported = || ReadError::InvalidData("unsupported Store model");
         if S::uses_structured_history() || S::type_id() == PASSWORD_TYPE {
             return Err(unsupported());
         }
-        let outer = self
-            .registration
-            .get("type")
-            .and_then(|v| v.as_text())
-            .ok_or_else(unsupported)?;
+        let outer = registration.type_id.as_str();
         let matches = match (&self.decryptor, outer) {
             (Some(decryptor), PASSWORD_TYPE) => {
-                let config = self
-                    .registration
-                    .get("config")
-                    .and_then(|v| v.as_doc())
-                    .ok_or_else(unsupported)?;
                 let (inner, _) = decryptor
-                    .inner_registration(outer, config)
+                    .inner_registration(outer, &registration.config)
                     .map_err(|_| unsupported())?;
                 inner != PASSWORD_TYPE && S::supports_type_id(&inner)
             }
@@ -130,13 +124,27 @@ impl<'a, S: Store> StoreFold<'a, S> {
         terminal: impl Future<Output = Result<(), ReadError>>,
     ) -> Result<S::Data, ReadError> {
         checkpoint(budget.deadline)?;
+        let binding_mismatch = || ReadError::InvalidData("Store difference binding mismatch");
+        // Native open selects the outer PasswordStore's row when wrapped.
+        let literal = if self.decryptor.is_some() {
+            PasswordStore::<S>::uses_literal_registration()
+        } else {
+            S::uses_literal_registration()
+        };
         if &difference.context != at
             || difference.store != self.store
-            || difference.registration != self.registration
+            || (self.store.contains('.') && difference.registration_is_literal != literal)
         {
-            return Err(ReadError::InvalidData("Store difference binding mismatch"));
+            return Err(binding_mismatch());
         }
-        self.check_model()?;
+        // Compare the registration, not the surrounding Doc namespace; child
+        // Stores can change that Doc without rebinding this reducer.
+        let registration = Registry::decode_row(INDEX, &self.store, &difference.registration)
+            .map_err(|_| binding_mismatch())?;
+        if self.registration.as_ref() != Some(&registration) {
+            return Err(binding_mismatch());
+        }
+        self.check_model(&registration)?;
         charge(&mut budget.max_tips, at.snapshot().len())?;
         charge(&mut budget.max_tips, offered.len())?;
         charge(&mut budget.max_tips, difference.base.len())?;
@@ -169,6 +177,12 @@ impl<'a, S: Store> StoreFold<'a, S> {
             if !entry.in_tree(&self.database) || !entry.in_subtree(&self.store) {
                 return Err(ReadError::InvalidData("foreign Store contribution"));
             }
+            // id_ref can encode and hash a cold Entry. Bound that work first
+            // and charge the intact Entry exactly once, including other Stores.
+            let bytes = entry
+                .bounded_canonical_len(budget.max_bytes)
+                .ok_or(ReadError::LocalLimit)?;
+            charge(&mut budget.max_bytes, bytes)?;
             let id = entry.id_ref();
             let height = entry
                 .subtree_height(&self.store)
@@ -200,11 +214,6 @@ impl<'a, S: Store> StoreFold<'a, S> {
             staged.tips.insert(id.clone());
             staged.heights.insert(id.clone(), height);
             staged.last = Some((height, id.clone()));
-            let bytes = entry
-                .canonical_bytes()
-                .map_err(|_| ReadError::InvalidData("invalid canonical Entry"))?;
-            charge(&mut budget.max_bytes, bytes.len())?;
-            drop(bytes);
             checkpoint(budget.deadline)?;
             staged.state =
                 merge_store_entry(&staged.state, &entry, &self.store, |data| {

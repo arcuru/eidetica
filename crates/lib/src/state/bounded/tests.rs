@@ -516,13 +516,37 @@ async fn bounded_store_difference_accepts_a_literal_dotted_registration() -> Res
     let key = DatabaseKey::new(owner);
     let reader = StateReader::new(&instance, &key);
     let registration = dotted_store_registration(&db, true).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("plugin.name.child").await?;
+        Ok(())
+    })
+    .await?;
     let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
     let selected = reader
         .read_store_difference(&cut, "plugin.name", &Snapshot::EMPTY, limits())
         .await?;
     assert_eq!(selected.registration, registration);
-    assert_eq!(&selected.frontier, cut.snapshot());
+    assert!(selected.registration_is_literal);
     assert_eq!(selected.entries.len(), 1);
+    assert_eq!(
+        selected.frontier,
+        Snapshot::from([selected.entries[0].id()])
+    );
+
+    // A namespace alone is not a competing declaration, but a malformed
+    // type marker still must not make the selector choose a winner.
+    let mut index = Doc::new();
+    index.set("plugin.name.type", Doc::new());
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.commit().await?;
+    let malformed = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert!(matches!(
+        reader
+            .read_store_difference(&malformed, "plugin.name", &Snapshot::EMPTY, limits())
+            .await,
+        Err(Error::State(StateError::UnsupportedProjection))
+    ));
     Ok(())
 }
 
@@ -543,6 +567,7 @@ async fn bounded_store_difference_refuses_conflicting_dotted_registrations() -> 
         .read_store_difference(&legacy_cut, "plugin.name", &Snapshot::EMPTY, limits())
         .await?;
     assert_eq!(selected.registration, registration);
+    assert!(!selected.registration_is_literal);
     assert_eq!(&selected.frontier, legacy_cut.snapshot());
     assert_eq!(selected.entries.len(), 1);
 

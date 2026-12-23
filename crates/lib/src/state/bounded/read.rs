@@ -8,8 +8,9 @@ use crate::{
     store::Registry,
 };
 
-/// Selected, intact Entries in native Store replay order. This is a serving
-/// engine result, not a proof of completeness for an independent replica.
+/// Embedded-engine result, not available as a service v1 operation or a proof
+/// of completeness for an independent replica. Entries are in native Store
+/// replay order and remain intact, including any other Stores they touch.
 #[derive(Debug)]
 pub struct StoreDifference {
     pub context: ReadContext,
@@ -17,6 +18,9 @@ pub struct StoreDifference {
     /// Registration at the requested cut. Consumers must check compatibility
     /// with their private reducer and encryption context before extending.
     pub registration: Doc,
+    /// Whether the row was selected by its literal key. For an undotted name,
+    /// literal and path lookup address the same row.
+    pub registration_is_literal: bool,
     /// Agreed prefix. Empty means replay from scratch, not an empty root cut.
     pub base: Snapshot,
     pub frontier: Snapshot,
@@ -76,6 +80,7 @@ impl StateReader<'_> {
     /// Select the suffix only if `base` is exactly the frontier of a complete
     /// replay prefix. Otherwise select the whole Store under the same limits.
     /// The offered frontier never grants access or attests to consumer state.
+    /// This is an embedded-engine read; service v1 does not expose it.
     pub async fn read_store_difference(
         &self,
         context: &ReadContext,
@@ -113,6 +118,13 @@ impl StateReader<'_> {
                     && !path.clone().any(|segment| matches!(segment, "" | "config"))
                 {
                     match legacy_store_row(&index, first, path) {
+                        // A Doc without a type may just hold descendant Stores.
+                        // A present but malformed type still conflicts.
+                        Ok(Value::Doc(row))
+                            if literal.is_some() && row.get_literal("type").is_none() =>
+                        {
+                            None
+                        }
                         Ok(row) => Some(row),
                         Err(StateError::StoreNotFound) => None,
                         Err(StateError::UnsupportedProjection) if literal.is_some() => None,
@@ -141,6 +153,7 @@ impl StateReader<'_> {
                     context: context.clone(),
                     store: store.to_owned(),
                     registration: registration.clone(),
+                    registration_is_literal: literal.is_some(),
                     base: if prefix == 0 {
                         Snapshot::EMPTY
                     } else {

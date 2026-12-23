@@ -64,6 +64,154 @@ async fn registration(tx: &Transaction, store: &str) -> Doc {
 }
 
 #[tokio::test]
+async fn dotted_doc_replay_requires_the_native_registration_form() {
+    let (instance, db, key) = database().await;
+    let name = "plugin.name";
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>(name)
+        .await
+        .unwrap()
+        .set("value", "first")
+        .await
+        .unwrap();
+    let path_cut = at(&db, tx.commit().await.unwrap());
+    let tx = db.new_transaction_at(path_cut.snapshot()).await.unwrap();
+    let row = registration(&tx, name).await;
+    let new_fold = || {
+        StoreFold::<DocStore>::new(
+            StateReader::new(&instance, &key),
+            db.root_id().clone(),
+            name.into(),
+            row.clone(),
+            None,
+        )
+    };
+    let mut warm = new_fold();
+    let first = warm.read(&path_cut, limits(), limits()).await.unwrap();
+    assert_eq!(first.get("value").unwrap().as_text(), Some("first"));
+    // The raw row and Store value stay identical, but a native ordinary open
+    // no longer sees the path registration.
+    let mut patch = Doc::new();
+    patch.remove(name);
+    patch.set_literal(name, row.clone());
+    tx.update_subtree(INDEX, patch.encode().unwrap())
+        .await
+        .unwrap();
+    let literal_cut = at(&db, tx.commit().await.unwrap());
+    let native = db.new_transaction_at(literal_cut.snapshot()).await.unwrap();
+    assert!(native.get_store::<DocStore>(name).await.is_err());
+    let reader = StateReader::new(&instance, &key);
+    let raw = reader
+        .read_store_difference(&literal_cut, name, path_cut.snapshot(), limits())
+        .await
+        .unwrap();
+    assert_eq!(raw.registration, row);
+    assert!(raw.registration_is_literal);
+    assert_eq!(&raw.base, path_cut.snapshot());
+    assert_eq!(raw.entries.len(), 1);
+    assert!(raw.entries[0].data(name).is_err());
+
+    let mut cold = new_fold();
+    for fold in [&mut cold, &mut warm] {
+        assert!(matches!(
+            fold.read(&literal_cut, limits(), limits()).await,
+            Err(ReadError::InvalidData("Store difference binding mismatch"))
+        ));
+    }
+    assert!(cold.committed.tips.is_empty());
+    assert_eq!(warm.committed.state, first);
+    assert_eq!(
+        warm.read(&path_cut, limits(), limits()).await.unwrap(),
+        first
+    );
+}
+
+#[tokio::test]
+async fn child_registration_does_not_invalidate_its_parent_fold() {
+    let (instance, db, key) = database().await;
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("a")
+        .await
+        .unwrap()
+        .set("value", "first")
+        .await
+        .unwrap();
+    let first = at(&db, tx.commit().await.unwrap());
+    let tx = db.new_transaction().await.unwrap();
+    let reader = StateReader::new(&instance, &key);
+    let mut fold = StoreFold::<DocStore>::new(
+        StateReader::new(&instance, &key),
+        db.root_id().clone(),
+        "a".into(),
+        registration(&tx, "a").await,
+        None,
+    );
+    let initial = fold.read(&first, limits(), limits()).await.unwrap();
+    tx.get_store::<DocStore>("a.b").await.unwrap();
+    let child = at(&db, tx.commit().await.unwrap());
+    let one = ReadLimits {
+        max_entries: 1,
+        ..limits()
+    };
+    // The legacy Index patch references its top-level key "a", so native
+    // history has one new no-data member. The reducer binding has not changed.
+    let delta = reader
+        .read_store_difference(&child, "a", first.snapshot(), limits())
+        .await
+        .unwrap();
+    assert_eq!(&delta.base, first.snapshot());
+    assert_eq!(delta.entries.len(), 1);
+    assert!(delta.entries[0].data("a").is_err());
+    assert_eq!(fold.read(&child, limits(), one).await.unwrap(), initial);
+    let unchanged = ReadLimits {
+        max_entries: 0,
+        max_bytes: 0,
+        ..limits()
+    };
+    assert_eq!(
+        fold.read(&child, limits(), unchanged).await.unwrap(),
+        initial
+    );
+
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("a")
+        .await
+        .unwrap()
+        .set("value", "second")
+        .await
+        .unwrap();
+    let second = at(&db, tx.commit().await.unwrap());
+    let delta = reader
+        .read_store_difference(&second, "a", child.snapshot(), limits())
+        .await
+        .unwrap();
+    assert_eq!(&delta.base, child.snapshot());
+    assert_eq!(delta.entries.len(), 1);
+    let updated = fold.read(&second, limits(), one).await.unwrap();
+    assert_eq!(updated.get("value").unwrap().as_text(), Some("second"));
+
+    let tx = db.new_transaction().await.unwrap();
+    let mut config = Doc::new();
+    config.set("mode", "new");
+    tx.get_store::<DocStore>("a")
+        .await
+        .unwrap()
+        .set_config(config)
+        .await
+        .unwrap();
+    let changed = at(&db, tx.commit().await.unwrap());
+    assert!(matches!(
+        fold.read(&changed, limits(), unchanged).await,
+        Err(ReadError::InvalidData("Store difference binding mismatch"))
+    ));
+    assert_eq!(fold.committed.state, updated);
+    assert_eq!(
+        &fold.committed.last.as_ref().unwrap().1,
+        &second.snapshot().tips()[0]
+    );
+}
+
+#[tokio::test]
 async fn mixed_structured_history_never_publishes_even_with_a_shared_codec() {
     use crate::{
         crdt::Lww,
@@ -677,13 +825,6 @@ async fn malformed_difference_never_replaces_committed_prefix() {
         );
         assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
     }
-    let bytes = difference()
-        .await
-        .unwrap()
-        .entries
-        .iter()
-        .map(|entry| entry.canonical_bytes().unwrap().len())
-        .sum::<usize>();
     for local in [
         ReadLimits {
             max_discovered: 2,
@@ -691,10 +832,6 @@ async fn malformed_difference_never_replaces_committed_prefix() {
         },
         ReadLimits {
             max_edges: 1,
-            ..limits()
-        },
-        ReadLimits {
-            max_bytes: bytes - 1,
             ..limits()
         },
         ReadLimits {
@@ -712,14 +849,48 @@ async fn malformed_difference_never_replaces_committed_prefix() {
         ));
         assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
     }
-    assert_eq!(
-        *fold
-            .read(&third, limits(), limits())
-            .await
-            .unwrap()
-            .0
-            .lock()
-            .unwrap(),
-        ["first", "second", "third"]
-    );
+    let delta = difference().await.unwrap();
+    assert_eq!(delta.entries.len(), 2);
+    let bytes = delta
+        .entries
+        .iter()
+        .map(|e| e.canonical_bytes().unwrap().len())
+        .sum::<usize>();
+    // Deserialization does not retain the memo shared by id_ref and the
+    // length check. Both entries fit individually; the sum is the limit.
+    let cold_difference = async || {
+        let mut delta = difference().await.unwrap();
+        delta.entries =
+            serde_json::from_slice(&serde_json::to_vec(&delta.entries).unwrap()).unwrap();
+        delta
+    };
+    assert!(matches!(
+        fold.finish(
+            &third,
+            first.snapshot(),
+            cold_difference().await,
+            ReadLimits {
+                max_bytes: bytes - 1,
+                ..limits()
+            },
+            ready(Ok(())),
+        )
+        .await,
+        Err(ReadError::LocalLimit)
+    ));
+    assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
+    let replayed = fold
+        .finish(
+            &third,
+            first.snapshot(),
+            cold_difference().await,
+            ReadLimits {
+                max_bytes: bytes,
+                ..limits()
+            },
+            ready(Ok(())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(*replayed.0.lock().unwrap(), ["first", "second", "third"]);
 }
