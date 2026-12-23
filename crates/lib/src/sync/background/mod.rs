@@ -43,8 +43,10 @@ pub enum SyncCommand {
     SendEntries { peer: PeerId, entries: Vec<Entry> },
     /// Trigger immediate sync with a peer
     SyncWithPeer { peer: PeerId },
-    /// Shutdown the background engine
-    Shutdown,
+    /// Stop all sync listeners and exit without running another loop iteration.
+    Shutdown {
+        response: oneshot::Sender<Result<()>>,
+    },
 
     // Transport management
     /// Add a named transport to the transport manager
@@ -122,7 +124,7 @@ impl std::fmt::Debug for SyncCommand {
             Self::SyncWithPeer { peer } => {
                 f.debug_struct("SyncWithPeer").field("peer", peer).finish()
             }
-            Self::Shutdown => write!(f, "Shutdown"),
+            Self::Shutdown { .. } => write!(f, "Shutdown"),
             Self::AddTransport {
                 name, transport, ..
             } => f
@@ -550,7 +552,11 @@ impl BackgroundSync {
                 let _ = response.send(result);
             }
 
-            SyncCommand::Shutdown => return ControlFlow::Break(()),
+            SyncCommand::Shutdown { response } => {
+                let result = self.stop_server(None).await;
+                let _ = response.send(result);
+                return ControlFlow::Break(());
+            }
         }
         ControlFlow::Continue(())
     }

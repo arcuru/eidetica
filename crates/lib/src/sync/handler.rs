@@ -1484,18 +1484,17 @@ mod tests {
         ));
 
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let drain = sync.quiesce_for_shutdown();
+            sync.stop_server_for_shutdown().await?;
+            assert!(tx.is_closed());
+            let drain = sync.drain_peer_work_for_shutdown();
             tokio::pin!(drain);
-            tokio::select! {
-                _ = tx.closed() => {}
-                _ = &mut drain => panic!("shutdown completed with admitted peer work"),
-            }
             assert!(futures_util::poll!(&mut drain).is_pending());
             drop(active_peer);
             drain.await;
+            Ok::<(), crate::Error>(())
         })
         .await
-        .unwrap();
+        .unwrap()?;
         assert!(matches!(handler.handle_request(&request, &context).await,
             SyncResponse::Error(message) if message.contains("shutting down")));
         Ok(())

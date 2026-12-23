@@ -400,15 +400,10 @@ impl Sync {
         self.sync_tree.root_id()
     }
 
-    /// Stop background and transport-initiated sync work before a shutdown snapshot.
-    /// Callers must first drain local clients, flush outbound work and stop
-    /// the sync listeners. This waits for the background loop and for peer
-    /// handlers already admitted; it does not replace [`Self::stop_server`].
-    pub async fn quiesce_for_shutdown(&self) {
-        if let Some(tx) = self.background_tx.get() {
-            let _ = tx.send(SyncCommand::Shutdown).await;
-            tx.closed().await;
-        }
+    /// Close peer work admission and wait for already admitted requests and
+    /// detached handshakes. Call after [`Self::stop_server_for_shutdown`],
+    /// even if stopping the listeners failed, before taking a final snapshot.
+    pub async fn drain_peer_work_for_shutdown(&self) {
         *self.peer_work_closed.write().await = true;
     }
 
