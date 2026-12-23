@@ -139,6 +139,8 @@ struct RemoteSubscription {
 struct RemoteConnectionInner {
     #[cfg(feature = "testing")]
     requests_sent: std::sync::atomic::AtomicUsize,
+    #[cfg(feature = "testing")]
+    entry_requests: std::sync::atomic::AtomicUsize,
     /// An owned duplicate of the socket, used only for synchronous shutdown.
     /// It closes both directions even while a frame write holds `writer`.
     shutdown_socket: std::os::unix::net::UnixStream,
@@ -350,6 +352,12 @@ impl RemoteConnection {
         self.inner.requests_sent.load(Ordering::Relaxed)
     }
 
+    /// Number of complete `GetEntry` requests written by this connection.
+    #[cfg(feature = "testing")]
+    pub fn entry_requests(&self) -> usize {
+        self.inner.entry_requests.load(Ordering::Relaxed)
+    }
+
     /// Connect to a service server at the given socket path.
     ///
     /// Performs the protocol handshake, then spawns a background reader
@@ -395,6 +403,8 @@ impl RemoteConnection {
         let inner = Arc::new(RemoteConnectionInner {
             #[cfg(feature = "testing")]
             requests_sent: Default::default(),
+            #[cfg(feature = "testing")]
+            entry_requests: Default::default(),
             shutdown_socket,
             writer: Mutex::new(Some(writer)),
             pending: std::sync::Mutex::new(VecDeque::new()),
@@ -526,7 +536,12 @@ impl RemoteConnection {
             }
             write_frame(frame.writer.as_mut().ok_or_else(connection_aborted)?, &req).await?;
             #[cfg(feature = "testing")]
-            self.inner.requests_sent.fetch_add(1, Ordering::Relaxed);
+            {
+                self.inner.requests_sent.fetch_add(1, Ordering::Relaxed);
+                if matches!(&req, ServiceRequest::AuthenticatedDb(db) if matches!(db.op, DatabaseOp::GetEntry { .. })) {
+                    self.inner.entry_requests.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             frame.complete = true;
         }
         rx.await.map_err(|_| connection_aborted())
@@ -1810,6 +1825,8 @@ mod tests {
         let inner = Arc::new(RemoteConnectionInner {
             #[cfg(feature = "testing")]
             requests_sent: Default::default(),
+            #[cfg(feature = "testing")]
+            entry_requests: Default::default(),
             shutdown_socket,
             writer: Mutex::new(Some(writer)),
             pending: std::sync::Mutex::new(VecDeque::new()),

@@ -3175,6 +3175,97 @@ async fn test_attribution_loads_are_bounded_with_sparse_index_history() {
 }
 
 #[tokio::test]
+async fn test_structured_warm_reads_bound_history_and_service_io() {
+    use eidetica::backend::database::InMemory;
+
+    let (fixture, db) = setup_tree().await;
+    let engine = fixture.source.backend().engine();
+    let counts = || {
+        let walks = if let Some(memory) = engine.as_any().downcast_ref::<InMemory>() {
+            memory.main_history_read_counts().1
+        } else {
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            { engine.as_any().downcast_ref::<eidetica::backend::database::SqlxBackend>().unwrap().main_ancestry_walks() }
+            #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+            unreachable!()
+        };
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = fixture._client.backend().remote_connection() {
+            return [walks, conn.entry_requests(), conn.requests_sent()];
+        }
+        [walks, 0, 0]
+    };
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("unrelated").await.unwrap();
+    tx.get_store::<S>("subject")
+        .await
+        .unwrap()
+        .apply(events("seed"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let read = async |cut: Option<&Snapshot>| {
+        let tx = match cut {
+            Some(snapshot) => db.new_transaction_at(snapshot).await?,
+            None => db.new_transaction().await?,
+        };
+        S::<A>::load(&tx, "subject".into())
+            .await?
+            .read()
+            .await
+            .map(StructuredState::into_value)
+    };
+    // Include transaction setup and attribution, not just cached state loading.
+    let measure = async |cut: Option<&Snapshot>| {
+        let before = counts();
+        let result = count_attribution_entry_loads(read(cut)).await;
+        let after = counts();
+        (result, std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]))
+    };
+
+    let warm = read(None).await;
+    let baseline = measure(None).await;
+    // Grow main history while leaving the subject's data and declaration fixed.
+    for value in 0..64 {
+        write_doc(&db, "unrelated", value).await;
+    }
+    let grown = measure(None).await;
+    let cut = db.snapshot().await.unwrap();
+
+    let tx = db.new_transaction().await.unwrap();
+    S::<A>::load(&tx, "subject".into())
+        .await
+        .unwrap()
+        .apply(events("next"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let historical = measure(Some(&cut)).await;
+
+    let samples = [
+        ("baseline", baseline),
+        ("grown", grown),
+        ("historical", historical),
+    ];
+    for (phase, ((_, loads), [walks, gets, frames])) in &samples {
+        eprintln!("{phase}: attribution loads={loads}, backend walks={walks}, GetEntry frames={gets}, total frames={frames}");
+    }
+
+    let service = std::env::var("TEST_BACKEND").as_deref() == Ok("service");
+    assert_eq!(warm.unwrap(), events("seed"));
+    for (phase, ((state, loads), [walks, gets, frames])) in samples {
+        assert_eq!(state.unwrap(), events("seed"), "{phase}");
+        assert_eq!(gets > 0, service, "{phase}");
+        assert_eq!(walks, 0, "{phase}");
+        assert!(loads <= 16, "{phase}: attribution loads={loads}");
+        assert!(gets <= 16, "{phase}: GetEntry frames={gets}");
+        assert!(frames <= 32, "{phase}: total frames={frames}");
+    }
+    assert_eq!(read(None).await.unwrap().0, ["seed", "next"]);
+}
+
+#[tokio::test]
 async fn test_docstore_attribution_loads_are_incremental() {
     let (_fixture, db) = setup_tree().await;
     let mut writes = Vec::new();

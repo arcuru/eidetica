@@ -146,6 +146,8 @@ pub struct SqlxBackend {
     /// no-write-per-hit gate).
     #[cfg(feature = "testing")]
     pub(crate) recency_flushes: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "testing")]
+    main_ancestry_walks: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) boundary_rows: std::sync::Mutex<Vec<[usize; 3]>>,
 }
@@ -473,6 +475,12 @@ impl SqlxBackend {
     #[cfg(feature = "testing")]
     pub fn testing_set_derived_cache_policy(&self, policy: DerivedCachePolicy) {
         *self.derived_cache_policy.write().unwrap() = policy;
+    }
+
+    /// Full main ancestry queries, including historical Store-tip traversals.
+    #[cfg(feature = "testing")]
+    pub fn main_ancestry_walks(&self) -> usize {
+        self.main_ancestry_walks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Test-only count of durable recency flushes performed.
@@ -849,6 +857,8 @@ impl SqlxBackend {
             recency_flushes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             boundary_rows: Default::default(),
+            #[cfg(feature = "testing")]
+            main_ancestry_walks: Default::default(),
         };
 
         let cache_url = if let Some(url) = fixed_cache_url {
@@ -1138,6 +1148,8 @@ impl SqlxBackend {
             recency_flushes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             boundary_rows: Default::default(),
+            #[cfg(feature = "testing")]
+            main_ancestry_walks: Default::default(),
         };
 
         // Initialize schema (tables will be created in the current search_path)

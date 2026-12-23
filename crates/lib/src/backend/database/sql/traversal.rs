@@ -319,6 +319,8 @@ pub async fn store_snapshot_at(
 
     // Historical boundaries traverse immutable ancestry. Report a missing or
     // foreign ancestor instead of silently materializing partial settings.
+    #[cfg(feature = "testing")]
+    backend.main_ancestry_walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sql = store_snapshot_at_sql(main_entries.len());
 
     // SAFETY: the only generated fragment is a sequence of numbered bind
@@ -761,6 +763,8 @@ pub async fn get_tree_from_tips(
 
     let pool = backend.pool();
 
+    #[cfg(feature = "testing")]
+    backend.main_ancestry_walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Step 1: Validate all tips
     validate_tips_in_tree(backend, tree, tips).await?;
 
