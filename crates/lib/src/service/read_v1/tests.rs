@@ -1,11 +1,12 @@
 use std::{
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
 use futures_util::Stream;
 use http_body::{Body as HttpBody, Frame};
+use prost::Message;
 use tokio::{
     net::UnixListener,
     sync::{mpsc, oneshot, watch},
@@ -31,7 +32,14 @@ use crate::{
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
 
+#[cfg(feature = "sqlite")]
+use crate as eidetica;
+#[cfg(feature = "sqlite")]
+#[path = "../../../tests/it/service_read_v1/table_reference/fixture.rs"]
+mod table_fixture;
+
 const FIXTURE_DB: &str = "bafyr4iac6a3ogzhcoaxeyretr36jxbzuulsmniwbgqh34livdmfphskawq";
+const FIXTURE_TIP: &str = "bafyr4ibjn2smxkt2elzmt77eyz7ghe2xularxakepduwve3rml5kgjc4nu";
 const PRODUCER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 // OpenSSL signature over the canonical Capture transcript, not protobuf encoding.
 const CAPTURE_PROOF: &str = concat!(
@@ -41,6 +49,10 @@ const CAPTURE_PROOF: &str = concat!(
 
 pub(super) fn key() -> DatabaseKey {
     DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x53; 32]).unwrap())
+}
+
+fn verified(db: ID, cut: Cut) -> crate::state::ReadContext {
+    crate::state::ReadContext::at(db, cut, crate::state::ReadScope::Verified)
 }
 
 pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
@@ -334,6 +346,333 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
     .expect("shutdown left connection or read permit live");
 }
 
+fn table_query(mut query: Query, mode: TableMode) -> Query {
+    query.require = vec!["table-v1".into()];
+    query.operation = Some(query::Operation::Table(Box::new(TableQuery {
+        selection: Some(TableSelection {
+            mode: mode.into(),
+            projection: "eidetica/table/rows".into(),
+            projection_version: 0,
+            format: 22,
+            store: "rows".into(),
+            target: Some(Snapshot {
+                tips: vec![FIXTURE_TIP.into()],
+            }),
+            base: (mode == TableMode::Delta).then(|| Snapshot {
+                tips: vec![FIXTURE_DB.into()],
+            }),
+        }),
+        max_rows: 2,
+        max_body_bytes: 18,
+        resume: None,
+    })));
+    query
+}
+
+fn table(query: &mut Query) -> &mut TableQuery {
+    match query.operation.as_mut().unwrap() {
+        query::Operation::Table(table) => table,
+        _ => panic!("expected Table query"),
+    }
+}
+
+fn resume(query: &mut Query, after_key: Option<Vec<u8>>) {
+    let position = TablePosition {
+        version: 1,
+        database: query.database.clone(),
+        public_key: query.public_key.clone(),
+        identity: query.identity.clone(),
+        selection: table(query).selection.clone(),
+        after_key,
+    };
+    table(query).resume = Some(position);
+}
+
+#[test]
+fn table_capability_keeps_its_tag_alongside_state() {
+    // Generated bindings must continue to interpret the shared registry's
+    // independent State (14) and Table (22) bool fields.
+    for (bytes, enabled) in [(&[0x70, 1][..], false), (&[0x70, 1, 0xb0, 1, 1], true)] {
+        let caps = Capabilities::decode(bytes).unwrap();
+        assert!(caps.state_v1);
+        assert_eq!(caps.table_v1, enabled);
+        assert_eq!(caps.encode_to_vec(), bytes);
+    }
+}
+
+#[test]
+fn table_query_generated_oneof_and_exact_requirement() {
+    let capture = query(&key(), &id(FIXTURE_DB).unwrap());
+    let request = table_query(capture.clone(), TableMode::Page);
+    let bytes = request.encode_to_vec();
+    assert_eq!(Query::decode(&*bytes).unwrap(), request);
+    assert!(matches!(
+        Plan::parse(Query::decode(&*bytes).unwrap())
+            .unwrap()
+            .operation,
+        Operation::Table(_)
+    ));
+
+    // Prost keeps the last distinct oneof arm. Validate that arm, not an
+    // assumption that the incoming message contained only one raw tag.
+    let capture_arm = [0x32, 0x00];
+    for (parts, valid) in [
+        ([&bytes[..], &capture_arm[..]], false),
+        ([&capture_arm[..], &bytes[..]], true),
+    ] {
+        let decoded = Query::decode(parts.concat().as_slice()).unwrap();
+        assert_eq!(Plan::parse(decoded).is_ok(), valid);
+    }
+    for required in [vec![], vec![STATE.into()], vec![TABLE.into(), TABLE.into()]] {
+        assert!(matches!(
+            Plan::parse(Query {
+                require: required,
+                ..request.clone()
+            }),
+            Err(ReadError::Unsupported)
+        ));
+    }
+}
+
+#[test]
+fn table_query_transcript_binds_modes_cuts_position_budgets_and_challenge() {
+    let capture = query(&key(), &id(FIXTURE_DB).unwrap());
+    let challenge = Challenge {
+        producer: PRODUCER.to_vec(),
+        nonce: (16..48).collect(),
+    };
+    let transcript =
+        |request, challenge: &Challenge| Plan::parse(request).unwrap().transcript(challenge);
+    let prefix = transcript(capture.clone(), &challenge);
+    let page = table_query(capture.clone(), TableMode::Page);
+    let mut delta = table_query(capture, TableMode::Delta);
+    let mut positioned = page.clone();
+    resume(&mut positioned, Some(vec![]));
+
+    for (request, mode, base, key) in [
+        (page.clone(), 1, &b"\x00"[..], &b"\x00"[..]),
+        (positioned.clone(), 1, &b"\x00"[..], &b"\x01\0\0\0\0"[..]),
+        (
+            delta.clone(),
+            2,
+            &[&b"\x01\0\0\0\x01\0\0\0\x3b"[..], FIXTURE_DB.as_bytes()].concat(),
+            &b"\x00"[..],
+        ),
+    ] {
+        let expected = [
+            &prefix[..prefix.len() - 1],
+            &[22, mode],
+            b"\0\0\0\x13eidetica/table/rows\0\0\0\0\x16\0\0\0\x04rows",
+            b"\0\0\0\x01\0\0\0\x3b",
+            FIXTURE_TIP.as_bytes(),
+            base,
+            b"\0\0\0\x02\0\0\0\x12",
+            key,
+        ]
+        .concat();
+        assert_eq!(transcript(request, &challenge), expected);
+    }
+
+    let selection = table(&mut delta).selection.as_mut().unwrap();
+    selection.target.as_mut().unwrap().tips =
+        vec![FIXTURE_TIP.into(), FIXTURE_DB.into(), FIXTURE_TIP.into()];
+    resume(&mut delta, Some(vec![]));
+    let mut canonical = delta.clone();
+    table(&mut canonical)
+        .selection
+        .as_mut()
+        .unwrap()
+        .target
+        .as_mut()
+        .unwrap()
+        .tips = vec![FIXTURE_DB.into(), FIXTURE_TIP.into()];
+    let plan = Plan::parse(delta.clone()).unwrap();
+    let proof = key().signing_key().sign(&plan.transcript(&challenge));
+    let verify =
+        |query, challenge: &Challenge| plan.key.verify(&transcript(query, challenge), &proof);
+    verify(canonical, &challenge).unwrap();
+    for mutate in [
+        (|q| table(q).max_rows += 1) as fn(&mut Query),
+        |q| table(q).max_body_bytes += 1,
+        |q| table(q).resume.as_mut().unwrap().after_key = Some(b"a".to_vec()),
+        |q| table(q).resume = None,
+    ] {
+        let mut changed = delta.clone();
+        mutate(&mut changed);
+        assert!(verify(changed, &challenge).is_err());
+    }
+    for fresh in [
+        Challenge {
+            nonce: vec![0; 32],
+            ..challenge.clone()
+        },
+        Challenge {
+            producer: vec![0; 16],
+            ..challenge.clone()
+        },
+    ] {
+        assert!(verify(delta.clone(), &fresh).is_err());
+        let mut changed_limits = delta.clone();
+        table(&mut changed_limits).max_rows += 1;
+        table(&mut changed_limits).max_body_bytes += 1;
+        let plan = Plan::parse(changed_limits).unwrap();
+        let bytes = plan.transcript(&fresh);
+        plan.key
+            .verify(&bytes, &key().signing_key().sign(&bytes))
+            .unwrap();
+    }
+
+    let mut reversed = delta.clone();
+    let selection = table(&mut reversed).selection.as_mut().unwrap();
+    std::mem::swap(&mut selection.target, &mut selection.base);
+    resume(&mut reversed, Some(vec![]));
+    assert!(verify(reversed, &challenge).is_err());
+    let mut other_store = delta.clone();
+    table(&mut other_store).selection.as_mut().unwrap().store = "other".into();
+    resume(&mut other_store, Some(vec![]));
+    assert!(verify(other_store, &challenge).is_err());
+    assert!(verify(positioned, &challenge).is_err());
+}
+
+#[test]
+fn table_query_position_rejects_scope_changes_and_invalid_key() {
+    let mut request = table_query(query(&key(), &id(FIXTURE_DB).unwrap()), TableMode::Delta);
+    request.identity.as_mut().unwrap().delegation = vec![FIXTURE_DB.into(), FIXTURE_TIP.into()];
+    resume(&mut request, Some(vec![]));
+    assert!(Plan::parse(request.clone()).is_ok());
+    let mutate_scope: &[fn(&mut TablePosition)] = &[
+        |p| p.version += 1,
+        |p| p.database = FIXTURE_TIP.into(),
+        |p| {
+            p.public_key = DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x54; 32]).unwrap())
+                .public_key()
+                .to_prefixed_string()
+        },
+        |p| p.identity.as_mut().unwrap().hint = Some(signer_identity::Hint::Name("alice".into())),
+        |p| p.identity.as_mut().unwrap().delegation.reverse(),
+        |p| p.identity = None,
+        |p| p.selection.as_mut().unwrap().store = "other".into(),
+        |p| p.selection.as_mut().unwrap().projection = "eidetica/doc".into(),
+        |p| p.selection.as_mut().unwrap().projection_version = 1,
+        |p| p.selection.as_mut().unwrap().format = Format::Doc.into(),
+        |p| p.selection.as_mut().unwrap().target.as_mut().unwrap().tips[0] = FIXTURE_DB.into(),
+        |p| p.selection.as_mut().unwrap().base.as_mut().unwrap().tips[0] = FIXTURE_TIP.into(),
+        |p| {
+            let s = p.selection.as_mut().unwrap();
+            s.mode = TableMode::Page.into();
+            s.base = None;
+        },
+    ];
+    for mutate in mutate_scope {
+        let mut changed = request.clone();
+        mutate(table(&mut changed).resume.as_mut().unwrap());
+        assert!(Plan::parse(changed).is_err());
+    }
+    for key in [
+        None,
+        Some(vec![0xff]),
+        Some(b"a..b".to_vec()),
+        Some(vec![b'a'; 16 * 1024 + 1]),
+    ] {
+        let mut changed = request.clone();
+        resume(&mut changed, key);
+        assert!(Plan::parse(changed).is_err());
+    }
+}
+
+#[test]
+fn table_query_bounds_generated_controls_raw_tips_and_effective_budget() {
+    let mut request = table_query(query(&key(), &id(FIXTURE_DB).unwrap()), TableMode::Delta);
+    // Exercise the actual nested ReadInput with both cuts echoed in the
+    // position, using large canonical CIDs and maximum other control fields.
+    let tips = (0..MAX_TIPS as u8)
+        .map(|i| {
+            let hash = cid::multihash::Multihash::wrap(u64::MAX, &[i; 64]).unwrap();
+            cid::Cid::new_v1(0x71, hash).to_string()
+        })
+        .collect::<Vec<_>>();
+    let signer = request.identity.as_mut().unwrap();
+    signer.hint = Some(signer_identity::Hint::Name("n".repeat(256)));
+    signer.delegation = tips[..MAX_DELEGATION_STEPS].to_vec();
+    let op = table(&mut request);
+    op.max_rows = 4096;
+    op.max_body_bytes = OBJECT_BYTES as u32;
+    let selection = op.selection.as_mut().unwrap();
+    selection.store = "s".repeat(256);
+    selection.target = Some(Snapshot { tips: tips.clone() });
+    selection.base = Some(Snapshot { tips });
+    resume(&mut request, Some(vec![b'k'; 16 * 1024]));
+    let envelope = ReadInput {
+        frame: Some(read_input::Frame::Query(request.clone())),
+    };
+    assert!(envelope.encoded_len() <= MESSAGE_BYTES);
+    eprintln!(
+        "Table control ReadInput: {} / {MESSAGE_BYTES} protobuf bytes",
+        envelope.encoded_len()
+    );
+    let Some(read_input::Frame::Query(decoded)) =
+        ReadInput::decode(envelope.encode_to_vec().as_slice())
+            .unwrap()
+            .frame
+    else {
+        panic!("expected query");
+    };
+    assert!(Plan::parse(decoded).is_ok());
+    assert!(matches!(
+        Plan::parse_with_object_cap(request.clone(), OBJECT_BYTES - 1),
+        Err(ReadError::Limit)
+    ));
+
+    for mutate in [
+        (|q| table(q).max_rows = 0) as fn(&mut Query),
+        |q| table(q).max_rows = 4097,
+        |q| table(q).max_body_bytes = 0,
+        |q| table(q).max_body_bytes += 1,
+        |q| {
+            table(q)
+                .selection
+                .as_mut()
+                .unwrap()
+                .target
+                .as_mut()
+                .unwrap()
+                .tips = vec![FIXTURE_DB.into(); MAX_TIPS + 1]
+        },
+        |q| {
+            table(q)
+                .resume
+                .as_mut()
+                .unwrap()
+                .selection
+                .as_mut()
+                .unwrap()
+                .base
+                .as_mut()
+                .unwrap()
+                .tips
+                .push(FIXTURE_DB.into())
+        },
+        |q| table(q).resume.as_mut().unwrap().after_key = Some(vec![b'k'; MESSAGE_BYTES]),
+    ] {
+        let mut changed = request.clone();
+        mutate(&mut changed);
+        assert!(matches!(Plan::parse(changed), Err(ReadError::Limit)));
+    }
+    for mutate in [
+        (|s| s.mode = 127) as fn(&mut TableSelection),
+        |s| s.mode = TableMode::Page.into(), // Base still present.
+        |s| s.base = None,
+        |s| s.target.as_mut().unwrap().tips.clear(),
+        |s| s.store = "_system".into(),
+        |s| s.store = "rows.".into(),
+        |s| s.store.push('s'),
+    ] {
+        let mut changed = request.clone();
+        mutate(table(&mut changed).selection.as_mut().unwrap());
+        assert!(Plan::parse(changed).is_err());
+    }
+}
+
 #[test]
 fn state_proof_binds_store_and_normalized_cut() {
     let challenge = Challenge {
@@ -383,6 +722,25 @@ enum Script {
     LateLimit,
     LateRefusal,
     LateAbsence,
+    StrayTableStart,
+    StrayTableComplete,
+    StrayTableFailure,
+    Table(TableScript),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TableScript {
+    Complete,
+    InvalidCaps,
+    ChangedProducer,
+    WrongStart(fn(&mut Context)),
+    WrongEnd(fn(&mut End)),
+    BadData(&'static [u8]),
+    MissingTerminal,
+    ExtraFrame,
+    DuplicateTerminal,
+    LostTrailers,
+    Failure(Outcome),
 }
 
 #[derive(Clone, Copy)]
@@ -466,7 +824,7 @@ impl HttpBody for FramedBody {
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
         if let Some(frame) = self.queued.take() {
             return Poll::Ready(Some(Ok(frame)));
@@ -513,8 +871,13 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
-            state_v1: !matches!(self, Script::CaptureOnly),
-            chunk_bytes: CHUNK_BYTES as u32,
+            state_v1: !matches!(self, Script::CaptureOnly | Script::Table(_)),
+            table_v1: matches!(self, Script::Table(_)),
+            chunk_bytes: match self {
+                Script::Table(TableScript::InvalidCaps) => 0,
+                Script::Table(_) => 16,
+                _ => CHUNK_BYTES as u32,
+            },
             object_bytes: if matches!(self, Script::OversizedObject) {
                 1
             } else {
@@ -537,8 +900,12 @@ impl reads_server::Reads for Script {
             };
             let plan = Plan::parse(query).unwrap();
             let frame = |frame| ReadFrame { frame: Some(frame) };
-            if matches!(script, Script::EarlyLimit | Script::EarlyLimitLostTrailers) {
-                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+            if matches!(script, Script::EarlyLimit | Script::EarlyLimitLostTrailers | Script::StrayTableFailure) {
+                yield frame(Frame::End(End {
+                    outcome: Outcome::Limit.into(),
+                    context: None,
+                    table: matches!(script, Script::StrayTableFailure).then(TableCompletion::default),
+                }));
                 let tail = input.message().await?;
                 assert!(tail.is_none());
                 if matches!(script, Script::EarlyLimitLostTrailers) {
@@ -547,7 +914,7 @@ impl reads_server::Reads for Script {
                 return;
             }
             let mut challenge = Challenge { producer: PRODUCER.to_vec(), nonce: (16..48).collect() };
-            if matches!(script, Script::ChangedProducer) {
+            if matches!(script, Script::ChangedProducer | Script::Table(TableScript::ChangedProducer)) {
                 challenge.producer[0] ^= 1;
             }
             yield frame(Frame::Challenge(challenge.clone()));
@@ -563,10 +930,66 @@ impl reads_server::Reads for Script {
             let tail = input.message().await?;
             assert!(tail.is_none());
             if matches!(script, Script::DeniedAfterProof) {
-                yield frame(Frame::End(End { outcome: Outcome::Denied.into(), context: None }));
+                yield frame(Frame::End(End { outcome: Outcome::Denied.into(), context: None, table: None }));
                 return;
             }
             let mut context = plan.wire_context(PRODUCER, &Cut::from([plan.database.clone()]));
+            if let Script::Table(script) = script {
+                let Operation::Table(table) = plan.operation else { panic!("expected Table query") };
+                if let TableScript::WrongStart(mutate) = script {
+                    mutate(&mut context);
+                }
+                yield frame(Frame::Start(context.clone()));
+                let empty = table.selection.base.as_ref() == Some(&table.selection.target);
+                let first = table.after.is_none();
+                let bytes: &[u8] = if empty { b"" } else if first {
+                    b"\x08\x0a\x00\x1a\x04null" // insert empty key
+                } else {
+                    b"\x09\x0a\x01z\x12\x04null" // delete z
+                };
+                if let TableScript::BadData(bytes) = script {
+                    yield frame(Frame::Data(bytes.to_vec()));
+                } else {
+                    for chunk in bytes.chunks(1) {
+                        yield frame(Frame::Data(chunk.to_vec()));
+                    }
+                }
+                if matches!(script, TableScript::MissingTerminal) { return; }
+                let mut end = if let TableScript::Failure(outcome) = script {
+                    End { outcome: outcome.into(), context: None, table: None }
+                } else {
+                    use table_completion::Disposition;
+                    End {
+                        outcome: Outcome::Complete.into(),
+                        context: Some(context),
+                        table: Some(TableCompletion {
+                            row_count: u32::from(!empty),
+                            body_bytes: match script {
+                                TableScript::BadData(bytes) => bytes.len(),
+                                _ => bytes.len(),
+                            } as u32,
+                            disposition: Some(if first && !empty {
+                                Disposition::More(vec![])
+                            } else {
+                                Disposition::Exhausted(true)
+                            }),
+                        }),
+                    }
+                };
+                if let TableScript::WrongEnd(mutate) = script { mutate(&mut end); }
+                if matches!(script, TableScript::DuplicateTerminal) {
+                    yield frame(Frame::End(end.clone()));
+                }
+                yield frame(Frame::End(end));
+                if matches!(script, TableScript::ExtraFrame) {
+                    yield frame(Frame::Data(vec![0]));
+                }
+                if matches!(script, TableScript::LostTrailers) {
+                    tokio::task::yield_now().await;
+                    Err(Status::unavailable("injected loss after Table Complete"))?;
+                }
+                return;
+            }
             match script {
                 Script::OversizedStart => {
                     context.at.as_mut().unwrap().tips = vec![plan.database.to_string(); MAX_TIPS + 1];
@@ -575,6 +998,9 @@ impl reads_server::Reads for Script {
                 Script::MissingStartCut => context.at = None,
                 Script::WrongStore => context.store.push('x'),
                 _ => {}
+            }
+            if matches!(script, Script::StrayTableStart) {
+                context.table = Some(TableContext::default());
             }
             yield frame(Frame::Start(context.clone()));
             if matches!(plan.operation, Operation::State { .. }) {
@@ -587,7 +1013,7 @@ impl reads_server::Reads for Script {
                     _ => None,
                 };
                 if let Some(outcome) = failure {
-                    yield frame(Frame::End(End { outcome: outcome.into(), context: None }));
+                    yield frame(Frame::End(End { outcome: outcome.into(), context: None, table: None }));
                     return;
                 }
             }
@@ -595,10 +1021,14 @@ impl reads_server::Reads for Script {
                 return;
             }
             if matches!(script, Script::LimitAfterStart) {
-                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+                yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None, table: None }));
                 return;
             }
-            yield frame(Frame::End(End { outcome: Outcome::Complete.into(), context: Some(context) }));
+            yield frame(Frame::End(End {
+                outcome: Outcome::Complete.into(),
+                context: Some(context),
+                table: matches!(script, Script::StrayTableComplete).then(TableCompletion::default),
+            }));
             if matches!(script, Script::LostTrailers) {
                 // Make the terminal available before injecting non-OK trailers.
                 tokio::task::yield_now().await;
@@ -650,6 +1080,49 @@ async fn scripted_read_with(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
+    with_script_with_status(
+        script,
+        initial,
+        completion,
+        framing,
+        |client: ReadClient| async move {
+            let db = ID::parse(FIXTURE_DB).unwrap();
+            if let Some(max_bytes) = state_max_bytes {
+                let at = crate::state::ReadContext::at(
+                    db.clone(),
+                    Cut::from([db]),
+                    crate::state::ReadScope::Verified,
+                );
+                client
+                    .read_state(&key, &at, "table", max_bytes)
+                    .await
+                    .map(|doc| doc.source)
+            } else {
+                client.capture(&key, &db).await
+            }
+        },
+    )
+    .await
+}
+
+async fn with_script<T>(script: Script, run: impl AsyncFnOnce(ReadClient) -> T) -> T {
+    with_script_with_status(
+        script,
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+        run,
+    )
+    .await
+}
+
+async fn with_script_with_status<T>(
+    script: Script,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
+    framing: ResponseFraming,
+    run: impl AsyncFnOnce(ReadClient) -> T,
+) -> T {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -687,31 +1160,212 @@ async fn scripted_read_with(
             }),
     );
     let client = ReadClient::connect(path).await.unwrap();
-    let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), async {
-        if let Some(max_bytes) = state_max_bytes {
-            let at = crate::state::ReadContext::at(
-                db.clone(),
-                Cut::from([db]),
-                crate::state::ReadScope::Verified,
-            );
-            client
-                .read_state(&key, &at, "table", max_bytes)
-                .await
-                .map(|doc| doc.source)
-        } else {
-            client.capture(&key, &db).await
-        }
-    })
-    .await
-    .unwrap();
-    drop((client, stop));
+    let result = timeout(Duration::from_secs(5), run(client)).await.unwrap();
+    drop(stop);
     timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     result
+}
+
+const TABLE_BUDGET: super::TableBudget = super::TableBudget {
+    rows: 1,
+    bytes: 128,
+};
+
+fn table_cuts() -> (crate::state::ReadContext, crate::state::ReadContext) {
+    let db = ID::parse(FIXTURE_DB).unwrap();
+    (
+        verified(db.clone(), Cut::from([db.clone()])),
+        verified(db, Cut::from([ID::parse(FIXTURE_TIP).unwrap()])),
+    )
+}
+
+async fn scripted_table(script: Script) -> Result<super::TablePage, ReadError> {
+    with_script(script, |client: ReadClient| async move {
+        let (base, target) = table_cuts();
+        client
+            .read_table(&key(), &target, "rows", Some(&base), TABLE_BUDGET, None)
+            .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn table_sdk_requires_complete_framing_and_one_ok_status() {
+    use ResponseFraming::*;
+    use ResponseStatus::{Conflicting, DuplicateOk, MissingTrailers, Original as Clean};
+
+    for (initial, completion, framing, valid) in [
+        (Clean, Clean, Chunked, true),
+        (Clean, Clean, PartialHeader, false),
+        (Clean, Clean, PartialPayload, false),
+        (Clean, MissingTrailers, Original, false),
+        (Clean, DuplicateOk, Original, false),
+        (Clean, Conflicting, Original, false),
+        (DuplicateOk, Clean, Original, false),
+    ] {
+        let result = with_script_with_status(
+            Script::Table(TableScript::Complete),
+            initial,
+            completion,
+            framing,
+            |client: ReadClient| async move {
+                let (base, target) = table_cuts();
+                client
+                    .read_table(&key(), &target, "rows", Some(&base), TABLE_BUDGET, None)
+                    .await
+            },
+        )
+        .await;
+        if valid {
+            let page = result.unwrap();
+            assert_eq!(page.rows.len(), 1);
+            assert!(matches!(page.disposition, super::TableDisposition::More(_)));
+        } else {
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "{initial:?}, {completion:?}, {framing:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn table_sdk_resumes_exact_delta_with_changed_budget() {
+    use super::TableDisposition::{Exhausted, More};
+    let (base, target) = table_cuts();
+    let first = scripted_table(Script::Table(TableScript::Complete))
+        .await
+        .unwrap();
+    assert_eq!(first.source.at, target);
+    assert_eq!(first.source.producer, PRODUCER);
+    assert_eq!(first.base.as_ref(), Some(&base));
+    assert_eq!(first.body_bytes, 9);
+    let [row] = first.rows.as_slice() else {
+        panic!("expected one insertion")
+    };
+    assert_eq!(row.key, "");
+    assert_eq!(row.old_json, None);
+    assert_eq!(row.new_json.as_deref(), Some(b"null".as_slice()));
+    let More(position) = first.disposition else {
+        panic!("expected More at empty key")
+    };
+    with_script(
+        Script::Table(TableScript::Complete),
+        |client: ReadClient| async move {
+            let signer = key();
+            let other = DatabaseKey::new(PrivateKey::from_bytes("ed25519", &[0x54; 32]).unwrap());
+            for (signer, target, store, base) in [
+                (&signer, &target, "other", Some(&base)),
+                (&signer, &target, "rows", None),
+                (&signer, &base, "rows", Some(&base)),
+                (&signer, &target, "rows", Some(&target)),
+                (&other, &target, "rows", Some(&base)),
+            ] {
+                assert!(matches!(
+                    client
+                        .read_table(signer, target, store, base, TABLE_BUDGET, Some(&position))
+                        .await,
+                    Err(ReadError::InvalidData("Table position scope mismatch"))
+                ));
+            }
+            let budget = super::TableBudget { rows: 2, bytes: 10 };
+            let page = client
+                .read_table(
+                    &signer,
+                    &target,
+                    "rows",
+                    Some(&base),
+                    budget,
+                    Some(&position),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(page.disposition, Exhausted));
+            let [row] = page.rows.as_slice() else {
+                panic!("expected one deletion")
+            };
+            assert_eq!(row.key, "z");
+            assert_eq!(row.old_json.as_deref(), Some(b"null".as_slice()));
+            assert_eq!(row.new_json, None);
+            let empty = client
+                .read_table(&signer, &target, "rows", Some(&target), budget, None)
+                .await
+                .unwrap();
+            assert!(matches!(empty.disposition, Exhausted));
+            assert!(empty.rows.is_empty());
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn table_sdk_rejects_mismatched_context_and_completion() {
+    use TableScript::*;
+    use table_completion::Disposition;
+    for script in [
+        ChangedProducer,
+        WrongStart(|s| s.producer[0] ^= 1),
+        WrongStart(|s| s.store.push('x')),
+        WrongStart(|s| s.format = Format::Doc.into()),
+        WrongStart(|s| s.projection.push('x')),
+        WrongStart(|s| s.at = s.table.as_ref().unwrap().base.clone()),
+        WrongStart(|s| s.table.as_mut().unwrap().base = None),
+        WrongStart(|s| s.table.as_mut().unwrap().mode = TableMode::Page.into()),
+        WrongStart(|s| s.table.as_mut().unwrap().max_body_bytes -= 1),
+        WrongStart(|s| s.table.as_mut().unwrap().after_key = Some(vec![])),
+        WrongEnd(|e| e.context.as_mut().unwrap().store.push('x')),
+        WrongEnd(|e| e.table = None),
+        WrongEnd(|e| e.table.as_mut().unwrap().disposition = None),
+        WrongEnd(|e| e.table.as_mut().unwrap().disposition = Some(Disposition::Exhausted(false))),
+        WrongEnd(|e| {
+            e.table.as_mut().unwrap().disposition = Some(Disposition::More(b"z".to_vec()))
+        }),
+        WrongEnd(|e| e.table.as_mut().unwrap().body_bytes -= 1),
+        WrongEnd(|e| e.table.as_mut().unwrap().row_count = 0),
+        WrongEnd(|e| e.outcome = Outcome::Refused.into()),
+        BadData(b""),
+        BadData(b"\x80"),
+        BadData(b"\x88\x00\x0a\x00\x1a\x04null"),
+        BadData(b"\x09\x0a\x01\xff\x1a\x04null"),
+        BadData(b"\x08\x0a\x00\x1a\x04NULL"),
+        ExtraFrame,
+        DuplicateTerminal,
+        Failure(Outcome::StoreNotFound),
+    ] {
+        let result = scripted_table(Script::Table(script)).await;
+        assert!(
+            matches!(result, Err(ReadError::InvalidData(_))),
+            "{result:?}"
+        );
+    }
+    for script in [MissingTerminal, LostTrailers] {
+        assert!(matches!(
+            scripted_table(Script::Table(script)).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+    assert!(matches!(
+        scripted_table(Script::Table(BadData(&[1; 17]))).await,
+        Err(ReadError::LocalLimit)
+    ));
+    assert!(matches!(
+        scripted_table(Script::Table(Failure(Outcome::Refused))).await,
+        Err(ReadError::Refused)
+    ));
+    assert!(matches!(
+        scripted_table(Script::Table(Failure(Outcome::Limit))).await,
+        Err(ReadError::Limit)
+    ));
+    for script in [Script::Complete, Script::Table(InvalidCaps)] {
+        assert!(matches!(
+            scripted_table(script).await,
+            Err(ReadError::Unsupported)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -979,6 +1633,22 @@ async fn state_requires_negotiation_matching_context_and_clean_completion() {
 }
 
 #[tokio::test]
+async fn capture_and_state_reject_table_metadata() {
+    for state in [false, true] {
+        for script in [
+            Script::StrayTableStart,
+            Script::StrayTableComplete,
+            Script::StrayTableFailure,
+        ] {
+            assert!(matches!(
+                scripted_read(script, state).await,
+                Err(ReadError::InvalidData(_))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn capture_denies_replayed_proof_before_admission() {
     use std::sync::{
         Arc,
@@ -996,7 +1666,6 @@ async fn capture_denies_replayed_proof_before_admission() {
         .await
         .unwrap();
     let query = query(&key, db.root_id());
-    let plan = Plan::parse(query.clone()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let admitted = Arc::new(AtomicUsize::new(0));
@@ -1050,8 +1719,24 @@ async fn capture_denies_replayed_proof_before_admission() {
         assert!(response.message().await.unwrap().is_none());
     }
     let mut client = reads_client::ReadsClient::new(channel);
+    let caps = client
+        .get_capabilities(CapabilityRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(caps.state_v1);
+    assert!(!caps.table_v1);
     let mut proof = None;
-    for replay in [false, true] {
+    for (query, expected) in [
+        (query.clone(), Outcome::Complete),
+        (query.clone(), Outcome::Denied),
+        (
+            table_query(query.clone(), TableMode::Page),
+            Outcome::Unsupported,
+        ),
+        (table_query(query, TableMode::Delta), Outcome::Unsupported),
+    ] {
+        let plan = Plan::parse(query.clone()).unwrap();
         let (send, recv) = mpsc::channel(1);
         send.try_send(ReadInput {
             frame: Some(read_input::Frame::Query(query.clone())),
@@ -1065,31 +1750,34 @@ async fn capture_denies_replayed_proof_before_admission() {
         else {
             panic!("expected proof challenge");
         };
-        let signature =
-            proof.get_or_insert_with(|| key.signing_key().sign(&plan.transcript(&challenge)));
+        let signature = if expected == Outcome::Denied {
+            proof.clone().unwrap()
+        } else {
+            let signature = key.signing_key().sign(&plan.transcript(&challenge));
+            if expected == Outcome::Complete {
+                proof = Some(signature.clone());
+            }
+            signature
+        };
         send.send(ReadInput {
-            frame: Some(read_input::Frame::Signature(signature.clone())),
+            frame: Some(read_input::Frame::Signature(signature)),
         })
         .await
         .unwrap();
         drop(send);
         let reply = response.message().await.unwrap().unwrap().frame.unwrap();
-        let expected = if replay {
-            Outcome::Denied
-        } else {
+        let terminal = if expected == Outcome::Complete {
             assert!(matches!(reply, read_frame::Frame::Start(_)));
-            Outcome::Complete
-        };
-        let terminal = if replay {
-            reply
-        } else {
             response.message().await.unwrap().unwrap().frame.unwrap()
+        } else {
+            reply
         };
         let read_frame::Frame::End(end) = terminal else {
             panic!("expected {expected:?} terminal");
         };
         assert_eq!(end.outcome, i32::from(expected));
-        assert_eq!(end.context.is_some(), !replay);
+        assert_eq!(end.context.is_some(), expected == Outcome::Complete);
+        assert!(end.table.is_none());
         assert!(response.message().await.unwrap().is_none());
     }
     assert_eq!(admitted.load(Ordering::Relaxed), 1);
@@ -1099,4 +1787,817 @@ async fn capture_denies_replayed_proof_before_admission() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+async fn signed_frames(
+    client: &mut reads_client::ReadsClient<tonic::transport::Channel>,
+    key: &DatabaseKey,
+    query: Query,
+    producer: &[u8],
+) -> Vec<read_frame::Frame> {
+    let plan = Plan::parse(query.clone()).unwrap();
+    let (send, recv) = mpsc::channel(1);
+    send.try_send(ReadInput {
+        frame: Some(read_input::Frame::Query(query)),
+    })
+    .unwrap();
+    let mut request = Request::new(ReceiverStream::new(recv));
+    request.set_timeout(Duration::from_secs(5));
+    let mut body = client.read(request).await.unwrap().into_inner();
+    let Some(read_frame::Frame::Challenge(challenge)) =
+        body.message().await.unwrap().unwrap().frame
+    else {
+        panic!("expected proof challenge");
+    };
+    assert_eq!(challenge.producer, producer);
+    send.send(ReadInput {
+        frame: Some(read_input::Frame::Signature(
+            key.signing_key().sign(&plan.transcript(&challenge)),
+        )),
+    })
+    .await
+    .unwrap();
+    drop(send);
+    let mut frames = Vec::new();
+    while let Some(frame) = body.message().await.unwrap() {
+        assert!(frame.encoded_len() <= MESSAGE_BYTES);
+        frames.push(frame.frame.unwrap());
+    }
+    frames
+}
+
+#[tokio::test]
+async fn table_delivery_completes_signed_bounded_suffixes() -> crate::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    use crate::store::Table;
+
+    use super::table_body::{Budget, Completion, Decoder, Disposition, Mode};
+    use read_frame::Frame;
+    use table_completion::Disposition as WireDisposition;
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await?;
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+    let tx = db.new_transaction().await?;
+    let rows = tx.get_store::<Table<String>>("rows").await?;
+    for name in ["", "a"] {
+        rows.set(name, "x".into()).await?;
+    }
+    let before = Cut::from([tx.commit().await?]);
+    let tx = db.new_transaction().await?;
+    let rows = tx.get_store::<Table<String>>("rows").await?;
+    for name in ["", "a"] {
+        rows.set(name, "y".into()).await?;
+    }
+    let after = Cut::from([tx.commit().await?]);
+
+    let admissions_left = Arc::new(AtomicUsize::new(usize::MAX));
+    let remaining = admissions_left.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path)
+        .await?
+        .with_table_delivery()
+        .with_state_admission(Arc::new(move |_, _| remaining.fetch_sub(1, Relaxed) != 0));
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let sdk = ReadClient::connect(&path).await.unwrap();
+    let at = verified(db.root_id().clone(), before.clone());
+    let budget = super::TableBudget { rows: 2, bytes: 9 };
+    let first = sdk
+        .read_table(&key, &at, "rows", None, budget, None)
+        .await
+        .unwrap();
+    assert_eq!(first.source.at, at);
+    assert_eq!(first.rows.len(), 1);
+    let super::TableDisposition::More(position) = first.disposition else {
+        panic!("expected continuation at empty key");
+    };
+    let last = sdk
+        .read_table(&key, &at, "rows", None, budget, Some(&position))
+        .await
+        .unwrap();
+    assert_eq!(last.source.at, at);
+    assert_eq!(last.rows.len(), 1);
+    assert!(matches!(
+        last.disposition,
+        super::TableDisposition::Exhausted
+    ));
+    let cold_before = first.rows.into_iter().chain(last.rows);
+
+    let target = verified(db.root_id().clone(), after.clone());
+    let cold_after = sdk
+        .read_table(
+            &key,
+            &target,
+            "rows",
+            None,
+            super::TableBudget { rows: 2, bytes: 32 },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cold_after.source.at, target);
+    assert!(matches!(
+        cold_after.disposition,
+        super::TableDisposition::Exhausted
+    ));
+
+    let first = sdk
+        .read_table(
+            &key,
+            &target,
+            "rows",
+            Some(&at),
+            super::TableBudget { rows: 2, bytes: 14 },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.source.at, target);
+    assert_eq!(first.base.as_ref(), Some(&at));
+    assert_eq!(first.rows.len(), 1);
+    let super::TableDisposition::More(position) = first.disposition else {
+        panic!("expected Delta continuation at empty key");
+    };
+    drop(sdk);
+    let sdk = ReadClient::connect(&path).await.unwrap();
+    let last = sdk
+        .read_table(
+            &key,
+            &target,
+            "rows",
+            Some(&at),
+            super::TableBudget { rows: 1, bytes: 32 },
+            Some(&position),
+        )
+        .await
+        .unwrap();
+    assert_eq!(last.source.at, target);
+    assert_eq!(last.base.as_ref(), Some(&at));
+    assert_eq!(last.rows.len(), 1);
+    assert!(matches!(
+        last.disposition,
+        super::TableDisposition::Exhausted
+    ));
+    let delta = first.rows.into_iter().chain(last.rows);
+    assert_eq!(cold_after.rows.len(), 2);
+    for (((change, old), new), name) in delta.zip(cold_before).zip(cold_after.rows).zip(["", "a"]) {
+        assert_eq!(change.key, name);
+        assert_eq!(old.key, name);
+        assert_eq!(new.key, name);
+        assert_eq!(change.old_json, old.new_json);
+        assert_eq!(change.new_json, new.new_json);
+        assert_eq!(change.old_json.as_deref(), Some(b"\"x\"".as_slice()));
+        assert_eq!(change.new_json.as_deref(), Some(b"\"y\"".as_slice()));
+    }
+    drop(sdk);
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = reads_client::ReadsClient::new(channel);
+    let caps = client
+        .get_capabilities(CapabilityRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(caps.state_v1);
+    assert!(caps.table_v1);
+    let producer: [u8; 16] = caps.producer.try_into().unwrap();
+
+    for (base, mode, bytes) in [(None, Mode::Page, 9), (Some(&before), Mode::Delta, 14)] {
+        let mut request = table_query(
+            query(&key, db.root_id()),
+            if base.is_some() {
+                TableMode::Delta
+            } else {
+                TableMode::Page
+            },
+        );
+        let selection = table(&mut request).selection.as_mut().unwrap();
+        selection.target = Some(snapshot(if base.is_some() { &after } else { &before }));
+        selection.base = base.map(snapshot);
+        table(&mut request).max_body_bytes = bytes;
+
+        for (position, expected) in [
+            (None, Some(b"".as_slice())),
+            (Some(b"".as_slice()), Some(b"a".as_slice())),
+            (Some(b"a".as_slice()), None),
+        ] {
+            let mut request = request.clone();
+            if let Some(position) = position {
+                resume(&mut request, Some(position.to_vec()));
+            }
+            let plan = Plan::parse(request.clone()).unwrap();
+            let replies = signed_frames(&mut client, &key, request, &producer).await;
+            let [Frame::Start(start), data @ .., Frame::End(end)] = replies.as_slice() else {
+                panic!("expected Start and Complete, got {replies:?}");
+            };
+            assert_eq!(*start, plan.wire_context(producer, &after));
+            assert_eq!(
+                start.at,
+                Some(snapshot(if base.is_some() { &after } else { &before }))
+            );
+            assert_eq!(start.format, i32::from(Format::Table));
+            let table = start.table.as_ref().unwrap();
+            assert_eq!(
+                table.mode,
+                i32::from(if base.is_some() {
+                    TableMode::Delta
+                } else {
+                    TableMode::Page
+                })
+            );
+            assert_eq!(table.base, base.map(snapshot));
+            assert_eq!(table.max_rows, 2);
+            assert_eq!(table.max_body_bytes, bytes);
+            assert_eq!(table.after_key.as_deref(), position);
+            assert_eq!(end.outcome, i32::from(Outcome::Complete));
+            assert_eq!(end.context.as_ref(), Some(start));
+            let meta = end.table.as_ref().unwrap();
+            let disposition = if position.is_none() {
+                assert_eq!(meta.disposition, Some(WireDisposition::More(Vec::new())));
+                Disposition::More(Vec::new())
+            } else {
+                assert_eq!(meta.disposition, Some(WireDisposition::Exhausted(true)));
+                Disposition::Exhausted
+            };
+            let mut decoder = Decoder::new(
+                mode,
+                Budget {
+                    rows: 2,
+                    bytes: bytes as usize,
+                },
+                position,
+                OBJECT_BYTES,
+                CHUNK_BYTES,
+            )
+            .unwrap();
+            for frame in data {
+                let Frame::Data(chunk) = frame else {
+                    panic!("expected Data")
+                };
+                decoder.push(chunk).unwrap();
+            }
+            let rows = decoder
+                .finish(&Completion {
+                    rows: meta.row_count as usize,
+                    bytes: meta.body_bytes as usize,
+                    disposition,
+                })
+                .unwrap();
+            assert_eq!(rows.len(), usize::from(expected.is_some()));
+            if let Some(key) = expected {
+                assert_eq!(rows[0].key.as_deref(), Some(key));
+                assert_eq!(
+                    rows[0].old_json.as_deref(),
+                    base.map(|_| b"\"x\"".as_slice())
+                );
+                assert_eq!(
+                    rows[0].new_json.as_deref(),
+                    Some(if base.is_some() { b"\"y\"" } else { b"\"x\"" }.as_slice())
+                );
+            }
+        }
+
+        let mut too_small = request.clone();
+        table(&mut too_small).max_body_bytes = 7;
+        let replies = signed_frames(&mut client, &key, too_small, &producer).await;
+        let [Frame::End(end)] = replies.as_slice() else {
+            panic!("Limit must precede Start")
+        };
+        assert_eq!(end.outcome, i32::from(Outcome::Limit));
+        assert!(end.context.is_none() && end.table.is_none());
+
+        // Accept the native admission, adapter result, Start and single Data;
+        // withdraw permission at the check immediately before Complete.
+        admissions_left.store(4, Relaxed);
+        let replies = signed_frames(&mut client, &key, request, &producer).await;
+        let [Frame::Start(_), Frame::Data(_), Frame::End(end)] = replies.as_slice() else {
+            panic!("expected refusal after Data, got {replies:?}")
+        };
+        assert_eq!(end.outcome, i32::from(Outcome::Refused));
+        assert!(end.context.is_none() && end.table.is_none());
+    }
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn table_rejects_malformed_registry_at_either_cut_without_progress() -> crate::Result<()> {
+    use crate::{
+        Error,
+        backend::database::Sqlite,
+        constants::INDEX,
+        store::{StoreError, Table},
+    };
+
+    const STORE: &str = "team.rows";
+    let (instance, _) = Instance::create_backend(
+        Box::new(Sqlite::in_memory().await?),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await?;
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+    let tx = db.new_transaction().await?;
+    let rows = tx.get_store::<Table<String>>(STORE).await?;
+    rows.set("a", "old".into()).await?;
+    rows.set("b", "old".into()).await?;
+    let valid = Cut::from([tx.commit().await?]);
+
+    let mut malformed = Vec::new();
+    // Each fork keeps a valid type and payload but varies one metadata field.
+    for (path, value, reason) in [
+        ("config", "bad", "config is a non-empty Text"),
+        ("settings", "bad", "settings is not a Doc"),
+        (
+            "settings.height_strategy",
+            "bad",
+            "Failed to parse height_strategy",
+        ),
+    ] {
+        let tx = db.new_transaction_at(&valid).await?;
+        tx.get_store::<DocStore>(INDEX)
+            .await?
+            .set(format!("{STORE}.{path}"), value)
+            .await?;
+        let cut = Cut::from([tx.commit().await?]);
+        let native = table_fixture::cold_table::<String>(
+            &instance,
+            &db,
+            &verified(db.root_id().clone(), cut.clone()),
+            STORE,
+        )
+        .await;
+        assert!(
+            matches!(native, Err(Error::Store(e)) if matches!(e.as_ref(),
+                StoreError::DeserializationFailed { reason: actual, .. } if actual.contains(reason))),
+            "native Table should reject {path}"
+        );
+        malformed.push((path, cut));
+    }
+    let tx = db.new_transaction_at(&valid).await?;
+    tx.get_store::<DocStore>(INDEX)
+        .await?
+        .set(format!("{STORE}.config"), "{}")
+        .await?;
+    let legacy = Cut::from([tx.commit().await?]);
+    let native = table_fixture::cold_table::<String>(
+        &instance,
+        &db,
+        &verified(db.root_id().clone(), legacy.clone()),
+        STORE,
+    )
+    .await?;
+    assert_eq!(native.scan_page(None, 3).await?.rows.len(), 2);
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path)
+        .await?
+        .with_table_delivery();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = reads_client::ReadsClient::new(channel);
+    let caps = client
+        .get_capabilities(CapabilityRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let request = |target: &Cut, base: Option<&Cut>| {
+        let mode = if base.is_some() {
+            TableMode::Delta
+        } else {
+            TableMode::Page
+        };
+        let mut request = table_query(query(&key, db.root_id()), mode);
+        table(&mut request).max_rows = 1;
+        let selection = table(&mut request).selection.as_mut().unwrap();
+        selection.store = STORE.into();
+        selection.target = Some(snapshot(target));
+        selection.base = base.map(snapshot);
+        request
+    };
+    for (target, base) in [(&valid, None), (&legacy, None), (&legacy, Some(&valid))] {
+        let frames = signed_frames(&mut client, &key, request(target, base), &caps.producer).await;
+        assert!(
+            matches!(frames.as_slice(), [read_frame::Frame::Start(_), .., read_frame::Frame::End(end)]
+            if end.outcome == i32::from(Outcome::Complete) && end.table.is_some()),
+            "{frames:?}"
+        );
+    }
+    for (field, bad) in &malformed {
+        for (case, target, base) in [
+            ("Page", bad, None),
+            ("Delta target", bad, Some(&valid)),
+            ("Delta base", &valid, Some(bad)),
+        ] {
+            let frames =
+                signed_frames(&mut client, &key, request(target, base), &caps.producer).await;
+            assert!(
+                matches!(frames.as_slice(), [read_frame::Frame::End(end)]
+                if end.outcome == i32::from(Outcome::Unsupported)
+                    && end.context.is_none() && end.table.is_none()),
+                "{field} {case}: {frames:?}"
+            );
+        }
+    }
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn table_sdk_resumes_pinned_page_and_delta_after_sqlite_restart() -> crate::Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::{backend::database::Sqlite, state::ReadContext, store::Table};
+
+    use super::{TableBudget, TableDisposition, TableRow};
+
+    async fn cold_rows(
+        instance: &Instance,
+        db: &Database,
+        cut: &ReadContext,
+    ) -> crate::Result<BTreeMap<String, Vec<u8>>> {
+        instance
+            .require_local_engine()?
+            .clear_derived_store_state()
+            .await?;
+        let tx = db.new_transaction_at(cut.snapshot()).await?;
+        let rows = tx.get_store::<Table<String>>("rows").await?;
+        let scan = rows.scan_page(None, 4).await?;
+        assert!(scan.next.is_none(), "cold reference must be complete");
+        Ok(scan
+            .rows
+            .into_iter()
+            .map(|(key, value)| (key, serde_json::to_vec(&value).unwrap()))
+            .collect())
+    }
+
+    let dir = tempfile::tempdir()?;
+    let storage = dir.path().join("table.db");
+    let socket = dir.path().join("read.sock");
+    let key = key();
+    let (before, target, live, producer, prefixes) = {
+        let (instance, _) = Instance::create_backend(
+            Box::new(Sqlite::open(&storage).await?),
+            NewAccount::passwordless("v1-admin"),
+        )
+        .await?;
+        let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+        let tx = db.new_transaction().await?;
+        let rows = tx.get_store::<Table<String>>("rows").await?;
+        for (name, value) in [("b", "old"), ("c", "remove"), ("d", "stable")] {
+            rows.set(name, value.into()).await?;
+        }
+        let before = verified(db.root_id().clone(), Cut::from([tx.commit().await?]));
+        let tx = db.new_transaction().await?;
+        let rows = tx.get_store::<Table<String>>("rows").await?;
+        rows.set("", "add".into()).await?;
+        rows.set("b", "pinned".into()).await?;
+        assert!(rows.delete("c").await?);
+        let target = verified(db.root_id().clone(), Cut::from([tx.commit().await?]));
+
+        let server = ReadServer::bind(instance.clone(), &socket)
+            .await?
+            .with_table_delivery();
+        let (stop, shutdown) = watch::channel(());
+        let task = tokio::spawn(server.run(shutdown));
+        let sdk = ReadClient::connect(&socket).await.unwrap();
+        let head = sdk.capture(&key, db.root_id()).await.unwrap();
+        assert_eq!(head.at, target);
+        let mut prefixes = Vec::new();
+        for base in [None, Some(&before)] {
+            let first = sdk
+                .read_table(
+                    &key,
+                    &target,
+                    "rows",
+                    base,
+                    TableBudget { rows: 1, bytes: 32 },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.source, head);
+            assert_eq!(first.base.as_ref(), base);
+            assert_eq!(first.rows.len(), 1);
+            assert_eq!(first.rows[0].key, "");
+            let TableDisposition::More(position) = first.disposition else {
+                panic!("expected a saved continuation for base {base:?}");
+            };
+            prefixes.push((first.rows, position));
+        }
+
+        let tx = db.new_transaction().await?;
+        let rows = tx.get_store::<Table<String>>("rows").await?;
+        rows.set("b", "new live value".into()).await?;
+        rows.set("e", "only live".into()).await?;
+        let live = verified(db.root_id().clone(), Cut::from([tx.commit().await?]));
+
+        drop((sdk, stop));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // Keep only value data across the reopen, never a reader or storage handle.
+        (before, target, live, head.producer, prefixes)
+    };
+
+    let instance = Instance::open_backend(Box::new(Sqlite::open(&storage).await?)).await?;
+    // Resume against persisted history, with no derived Store state to reuse.
+    instance
+        .require_local_engine()?
+        .clear_derived_store_state()
+        .await?;
+    let server = ReadServer::bind(instance.clone(), &socket)
+        .await?
+        .with_table_delivery();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let sdk = ReadClient::connect(&socket).await.unwrap();
+    let head = sdk.capture(&key, target.database()).await.unwrap();
+    assert_eq!(head.at, live);
+    assert_ne!(head.at, target);
+    assert_ne!(head.producer, producer);
+
+    let mut completed = Vec::new();
+    for (base, (mut rows, position)) in [None, Some(&before)].into_iter().zip(prefixes) {
+        let suffix = sdk
+            .read_table(
+                &key,
+                &target,
+                "rows",
+                base,
+                TableBudget {
+                    rows: 2,
+                    bytes: 128,
+                },
+                Some(&position),
+            )
+            .await
+            .unwrap();
+        assert_eq!(suffix.source.producer, head.producer);
+        assert_eq!(suffix.source.at, target);
+        assert_eq!(suffix.base.as_ref(), base);
+        assert!(matches!(suffix.disposition, TableDisposition::Exhausted));
+        assert_eq!(suffix.rows.len(), 2);
+        rows.extend(suffix.rows);
+        completed.push(rows);
+    }
+    drop((sdk, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let db = Database::open(&instance, target.database())
+        .await?
+        .with_key(key);
+    let old = cold_rows(&instance, &db, &before).await?;
+    let new = cold_rows(&instance, &db, &target).await?;
+    let page = new
+        .iter()
+        .map(|(key, value)| TableRow {
+            key: key.clone(),
+            old_json: None,
+            new_json: Some(value.clone()),
+        })
+        .collect::<Vec<_>>();
+    let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+    let delta = keys
+        .into_iter()
+        .filter(|key| old.get(*key) != new.get(*key))
+        .map(|key| TableRow {
+            key: key.clone(),
+            old_json: old.get(key).cloned(),
+            new_json: new.get(key).cloned(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(completed, [page, delta]);
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn table_sdk_late_sibling_requires_complete_base_predicate()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    use crate::{backend::database::Sqlite, state::StateReader};
+
+    use super::{TableBudget, TableDisposition, TableRow};
+    use table_fixture::{STORE, TableFixture, changes, cold_table, pairs};
+
+    fn predicate(rows: &[(String, String)]) -> (usize, bool) {
+        (
+            rows.iter()
+                .filter(|(key, value)| key.ends_with("-final") && value == "match")
+                .count(),
+            rows.iter()
+                .any(|(key, value)| key == "z-receipt" && value == "recorded"),
+        )
+    }
+
+    // Test-only consumer evidence. A Page builds it from no position; a
+    // Delta may update a private copy only from the exact complete base.
+    fn apply(evidence: &mut (usize, bool), rows: &[TableRow]) {
+        for row in rows {
+            if row.key.ends_with("-final") {
+                evidence.0 -= usize::from(row.old_json.as_deref() == Some(b"\"match\""));
+                evidence.0 += usize::from(row.new_json.as_deref() == Some(b"\"match\""));
+            }
+            if row.key == "z-receipt" {
+                evidence.1 = row.new_json.as_deref() == Some(b"\"recorded\"");
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("read.sock");
+    let (instance, _) = Instance::create_backend(
+        Box::new(Sqlite::open(dir.path().join("table.db")).await?),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await?;
+    let remaining = Arc::new(AtomicUsize::new(usize::MAX));
+    let admissions = remaining.clone();
+    let server = ReadServer::bind(instance.clone(), &socket)
+        .await?
+        .with_table_delivery()
+        .with_state_admission(Arc::new(move |_, _| admissions.fetch_sub(1, Relaxed) != 0));
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let key = key();
+    let reader = StateReader::new(&instance, &key);
+    let engine = instance.require_local_engine()?;
+    let budget = TableBudget {
+        rows: 2,
+        bytes: 128,
+    };
+
+    for (duplicate, receipt) in [(false, false), (false, true), (true, false), (true, true)] {
+        let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+        let fixture = TableFixture::seed(&db, &reader, duplicate, receipt).await?;
+        let a = &fixture.before;
+        let sdk = ReadClient::connect(&socket).await?;
+        let head_a = sdk.capture(&key, db.root_id()).await?;
+        assert_eq!(&head_a.at, a);
+        engine.clear_derived_store_state().await?;
+        let first = sdk.read_table(&key, a, STORE, None, budget, None).await?;
+        assert_eq!(first.source, head_a);
+        let mut first = Some(first);
+        let b = fixture.add_late_sibling(&db, &reader).await?;
+        let cold_a = cold_table::<String>(&instance, &db, a, STORE)
+            .await?
+            .search(|_| true)
+            .await?;
+        let cold_b = cold_table::<String>(&instance, &db, &b, STORE)
+            .await?
+            .search(|_| true)
+            .await?;
+        let head_b = sdk.capture(&key, db.root_id()).await?;
+        assert_eq!(head_b.at, b);
+        drop(sdk);
+        let sdk = ReadClient::connect(&socket).await?;
+
+        let mut base_evidence = (0, false);
+        for (at, expected) in [(a, &cold_a), (&b, &cold_b)] {
+            let mut cursor = None;
+            let mut evidence = (0, false);
+            for (i, expected_rows) in expected.chunks(2).enumerate() {
+                engine.clear_derived_store_state().await?;
+                let page = if at == a && i == 0 {
+                    // Compare the saved A prefix before resuming it on B's live history.
+                    first.take().unwrap()
+                } else {
+                    sdk.read_table(&key, at, STORE, None, budget, cursor.as_ref())
+                        .await?
+                };
+                assert_eq!(&page.source.at, at);
+                assert_eq!(page.source.producer, head_b.producer);
+                assert!(page.base.is_none());
+                assert_eq!(
+                    page.rows,
+                    expected_rows
+                        .iter()
+                        .map(|(key, value)| TableRow {
+                            key: key.clone(),
+                            old_json: None,
+                            new_json: Some(serde_json::to_vec(value).unwrap()),
+                        })
+                        .collect::<Vec<_>>()
+                );
+                apply(&mut evidence, &page.rows);
+                cursor = match page.disposition {
+                    TableDisposition::More(next) => Some(next),
+                    TableDisposition::Exhausted => None,
+                };
+                assert_eq!(cursor.is_some(), (i + 1) * 2 < expected.len());
+            }
+            assert_eq!(evidence, predicate(expected));
+            if at == a {
+                base_evidence = evidence;
+            }
+        }
+
+        let mut checkpoint = (a, base_evidence);
+        let mut staged = checkpoint.1;
+        assert_eq!(staged, (usize::from(duplicate), receipt));
+        assert_eq!(
+            pairs(&cold_a)[..2],
+            [("m-update", "old"), ("n-delete", "remove me")]
+        );
+        let net = changes(&cold_a, &cold_b);
+        assert_eq!(
+            net,
+            [
+                ("a-input", None, Some("input")),
+                ("b-final", None, Some("match")),
+                ("m-update", Some("old"), Some("new")),
+                ("n-delete", Some("remove me"), None),
+            ]
+        );
+        let expected_delta = net
+            .iter()
+            .map(|(key, old, new)| TableRow {
+                key: (*key).into(),
+                old_json: old.map(|value| serde_json::to_vec(value).unwrap()),
+                new_json: new.map(|value| serde_json::to_vec(value).unwrap()),
+            })
+            .collect::<Vec<_>>();
+        engine.clear_derived_store_state().await?;
+        let prefix = sdk
+            .read_table(&key, &b, STORE, Some(a), budget, None)
+            .await?;
+        assert_eq!(prefix.source, head_b);
+        assert_eq!(prefix.base.as_ref(), Some(checkpoint.0));
+        assert_eq!(prefix.rows, expected_delta[..2]);
+        let TableDisposition::More(delta_position) = prefix.disposition else {
+            panic!("expected Delta continuation");
+        };
+        apply(&mut staged, &prefix.rows);
+        assert_ne!(staged, checkpoint.1);
+        drop(sdk);
+        let sdk = ReadClient::connect(&socket).await?;
+
+        // Refuse just before Complete, after the suffix's provisional Data.
+        engine.clear_derived_store_state().await?;
+        remaining.store(4, Relaxed);
+        assert!(matches!(
+            sdk.read_table(&key, &b, STORE, Some(a), budget, Some(&delta_position))
+                .await,
+            Err(ReadError::Refused)
+        ));
+        assert_eq!(checkpoint, (a, predicate(&cold_a)));
+
+        engine.clear_derived_store_state().await?;
+        let suffix = sdk
+            .read_table(&key, &b, STORE, Some(a), budget, Some(&delta_position))
+            .await?;
+        assert_eq!(suffix.source, head_b);
+        assert_eq!(suffix.base.as_ref(), Some(checkpoint.0));
+        assert_eq!(suffix.rows, expected_delta[2..]);
+        assert!(matches!(suffix.disposition, TableDisposition::Exhausted));
+        apply(&mut staged, &suffix.rows);
+        checkpoint = (&b, staged);
+        assert_eq!(checkpoint, (&b, predicate(&cold_b)));
+        assert_eq!(checkpoint.1, (1 + usize::from(duplicate), receipt));
+    }
+    drop(stop);
+    timeout(Duration::from_secs(5), task).await???;
+    Ok(())
 }

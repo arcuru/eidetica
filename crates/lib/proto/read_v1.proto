@@ -5,7 +5,7 @@ package eidetica.service.v1;
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
-  // Server: Challenge, then Start and provisional Data (State only), then End and clean OK trailers.
+  // Server: Challenge, then Start and provisional Data (State or Table), then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
 }
@@ -18,6 +18,7 @@ message Capabilities {
   uint32 object_bytes = 4;
   reserved 5, 6, 7, 8, 12;
   bool state_v1 = 14; // Supports state-v1 including authorized STORE_NOT_FOUND.
+  bool table_v1 = 22; // Not advertised until both Table modes are available.
 }
 
 message ReadInput {
@@ -36,15 +37,44 @@ message State {
   string store = 2;
   string projection = 3; // eidetica/doc:v0 (native Doc JSON).
 }
+enum TableMode {
+  TABLE_MODE_UNSPECIFIED = 0;
+  PAGE = 1;
+  DELTA = 2;
+}
+message TableSelection {
+  TableMode mode = 1;
+  string projection = 2; // eidetica/table/rows
+  uint32 projection_version = 3; // 0
+  Format format = 4; // TABLE
+  string store = 5;
+  Snapshot target = 6;
+  Snapshot base = 7; // Required for Delta, forbidden for Page.
+}
+message TablePosition {
+  uint32 version = 1;
+  string database = 2;
+  string public_key = 3;
+  SignerIdentity identity = 4;
+  TableSelection selection = 5;
+  optional bytes after_key = 6; // Exclusive; a present empty key is valid.
+}
+message TableQuery {
+  TableSelection selection = 1;
+  uint32 max_rows = 2;
+  uint32 max_body_bytes = 3;
+  TablePosition resume = 4;
+}
 message Query {
   uint32 revision = 1;
   string database = 2;
   string public_key = 3; // <algorithm>:<standard padded base64 of raw public key bytes>.
   SignerIdentity identity = 4;
-  repeated string require = 5; // Empty for Capture, exactly ["state-v1"] for State.
+  repeated string require = 5; // Empty for Capture; exactly ["state-v1"] or ["table-v1"] otherwise.
   oneof operation {
     Capture capture = 6;
     State state = 7;
+    TableQuery table = 22;
   }
   reserved 8;
 }
@@ -70,12 +100,22 @@ message Context {
   Format format = 4;
   string store = 5;
   string projection = 6;
+  TableContext table = 22;
+}
+message TableContext {
+  TableMode mode = 1;
+  Snapshot base = 2; // Delta only.
+  uint32 projection_version = 3;
+  uint32 max_rows = 4;
+  uint32 max_body_bytes = 5;
+  optional bytes after_key = 6;
 }
 enum Format {
   FORMAT_UNSPECIFIED = 0;
   SNAPSHOT = 1;
   DOC = 2;
   reserved 3;
+  TABLE = 22;
 }
 message ReadFrame {
   oneof frame {
@@ -88,6 +128,15 @@ message ReadFrame {
 message End {
   Outcome outcome = 1;
   Context context = 2; // Required and identical to Start for COMPLETE only.
+  TableCompletion table = 22; // COMPLETE for Table only.
+}
+message TableCompletion {
+  uint32 row_count = 1;
+  uint32 body_bytes = 2;
+  oneof disposition {
+    bool exhausted = 3; // Must be true.
+    bytes more = 4; // Last delivered key; may be empty.
+  }
 }
 enum Outcome {
   OUTCOME_UNSPECIFIED = 0;

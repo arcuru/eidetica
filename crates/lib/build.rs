@@ -10,6 +10,7 @@ fn main() {
         println!("cargo:rerun-if-changed={schema}");
         let descriptors = protox::compile([schema], ["proto"]).expect("compile read v1 schema");
         tonic_prost_build::configure()
+            .boxed(".eidetica.service.v1.Query.operation.table")
             .compile_fds(descriptors)
             .expect("generate read v1 adapter");
     }

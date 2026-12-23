@@ -24,6 +24,8 @@ use crate::{
     backend::database::InMemory,
     constants::SETTINGS,
     crdt::Doc,
+    service::read_v1::table_body::Budget as TableBudget,
+    store::Table,
 };
 
 // Closing the sender supplies request EOF independently of response polling.
@@ -81,6 +83,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         instance,
         producer: [1; 16],
         work_timeout: WORK_TIMEOUT,
+        table_delivery: false,
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
@@ -296,7 +299,11 @@ async fn watchdog_never_blocks_runtime_on_active_poll() {
     let response = async_stream::stream! {
         entered.send(()).unwrap();
         wait.recv_timeout(Duration::from_secs(2)).expect("watchdog blocked runtime");
-        yield Ok(terminal(Outcome::Complete, None));
+        yield Ok(frame(read_frame::Frame::End(End {
+            outcome: Outcome::Complete.into(),
+            context: None,
+            table: None,
+        })));
     };
     let mut guarded = guard_delivery(Box::pin(response), timer);
     // Poll on a separate thread so the only runtime worker can run the timer.
@@ -316,6 +323,16 @@ async fn watchdog_never_blocks_runtime_on_active_poll() {
 
 #[tokio::test]
 async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result<()> {
+    check_watchdog(None).await
+}
+
+#[tokio::test]
+async fn table_watchdog_masks_pending_historical_authorization() -> crate::Result<()> {
+    tokio::try_join!(check_watchdog(Some(false)), check_watchdog(Some(true)))?;
+    Ok(())
+}
+
+async fn check_watchdog(table_delta: Option<bool>) -> crate::Result<()> {
     let (instance, _) =
         Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
             .await?;
@@ -332,6 +349,16 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
         })
         .await?;
     let grant = child.snapshot().await?;
+    if table_delta.is_some() {
+        target
+            .with_transaction(|tx| async move {
+                tx.get_store::<Table<String>>("rows")
+                    .await?
+                    .set("a", "value".into())
+                    .await
+            })
+            .await?;
+    }
     adopt(&target, &child, grant.clone()).await?;
     let cut = target.snapshot().await?;
     let signer = SigKey::Delegation {
@@ -353,9 +380,23 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
             database: target.root_id().clone(),
             key: member.clone(),
             identity: signer.clone(),
-            operation: Operation::State {
-                at: cut.clone(),
-                store: SETTINGS.into(),
+            operation: match table_delta {
+                Some(delta) => Operation::Table(TablePlan {
+                    selection: TableCut {
+                        store: "rows".into(),
+                        target: cut.clone(),
+                        base: delta.then(|| cut.clone()),
+                    },
+                    budget: TableBudget {
+                        rows: 1,
+                        bytes: 128,
+                    },
+                    after: None,
+                }),
+                None => Operation::State {
+                    at: cut.clone(),
+                    store: SETTINGS.into(),
+                },
             },
         };
         let response_instance = instance.clone();
@@ -366,7 +407,7 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
             phase: Phase::Work,
         });
         let response = async_stream::try_stream! {
-            let mut frames = std::pin::pin!(produce(&response_instance, None, [0; 16], plan, &budget));
+            let mut frames = std::pin::pin!(produce(&response_instance, None, [0; 16], plan, &budget, table_delta.is_some()));
             while let Some(frame) = frames.next().await {
                 yield match frame { Ok(frame) => frame, Err(error) => failure(error)? };
             }
@@ -393,7 +434,7 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
         }
         let end = guarded.next().await.unwrap().unwrap();
         assert!(
-            matches!(end.frame, Some(read_frame::Frame::End(End { outcome, context: None })) if outcome == i32::from(expected)),
+            matches!(end.frame, Some(read_frame::Frame::End(End { outcome, context: None, .. })) if outcome == i32::from(expected)),
             "expected {expected:?}, got {end:?}"
         );
         assert!(guarded.next().await.is_none());

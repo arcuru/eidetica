@@ -3,9 +3,26 @@
 
 use super::*;
 use crate::{
+    backend::database::sorting::sort_ids_by_height,
     constants::INDEX,
     state::{ComputedDoc, check_projection},
 };
+
+mod table;
+pub(crate) use table::{Cursor, DeltaCursor, DeltaRequest, PageRequest};
+use table::{DeltaPage, Page};
+
+enum ProjectionRequest<'a> {
+    Doc,
+    Table(PageRequest<'a>),
+    Delta(&'a ReadContext, DeltaRequest<'a>),
+}
+
+enum Projection {
+    Doc(ComputedDoc),
+    Table(Page),
+    Delta(DeltaPage),
+}
 
 impl StateReader<'_> {
     /// Plaintext [`Self::read_doc`] with one cumulative input budget. An index
@@ -27,8 +44,25 @@ impl StateReader<'_> {
         context: &ReadContext,
         store: &str,
         limits: ReadLimits,
-        mut on_cut_mask: impl FnMut(bool),
+        on_cut_mask: impl FnMut(bool),
     ) -> Result<ComputedDoc> {
+        match self
+            .read_bounded_inner(context, store, limits, ProjectionRequest::Doc, on_cut_mask)
+            .await?
+        {
+            Projection::Doc(doc) => Ok(doc),
+            _ => unreachable!(),
+        }
+    }
+
+    async fn read_bounded_inner(
+        &self,
+        context: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+        request: ProjectionRequest<'_>,
+        mut on_cut_mask: impl FnMut(bool),
+    ) -> Result<Projection> {
         self.admit(context.database(), StateOperation::ReadDoc { store })?;
         let mut budget = CaptureBudget(limits, Some(limits.max_tips));
         budget.checkpoint()?;
@@ -59,39 +93,44 @@ impl StateReader<'_> {
                 anchor: &anchor,
                 budget: &mut budget,
             };
-            let settings = read.fold(&anchor, SETTINGS, true).await.map_err(mask)?;
+            let cold = !matches!(request, ProjectionRequest::Doc);
+            let settings = read.settings(&anchor, true, cold).await.map_err(mask)?;
             let current = self.allowed(&settings, read.budget).await?;
             if !current {
                 set_cut_mask(true);
             }
-            if context.scope() != ReadScope::Verified {
-                return Err(if current {
-                    StateError::UnsupportedProjection
-                } else {
-                    StateError::Denied
+            let (changed, historical) = self.prove_cut(&mut read, context, current, cold).await?;
+            if let ProjectionRequest::Delta(after, _) = &request {
+                self.prove_cut(&mut read, after, current, true).await?;
+            }
+            // A historical grant for one cut does not unmask anything
+            // about the other cut, including exhaustion during its proof.
+            if !current {
+                read.budget.checkpoint()?;
+                set_cut_mask(false);
+            }
+            match request {
+                ProjectionRequest::Table(request) => {
+                    return read
+                        .page(context, store, request)
+                        .await
+                        .map(Projection::Table);
                 }
-                .into());
+                ProjectionRequest::Delta(after, request) => {
+                    return read
+                        .table_delta(context, after, store, request)
+                        .await
+                        .map(Projection::Delta);
+                }
+                ProjectionRequest::Doc => {}
             }
             let cut = context.snapshot();
-            charge(read.budget.tips(), cut.len())?;
-            let changed = read.suffix(cut).await?;
             let unchanged =
                 |name: &str| changed.as_ref().is_some_and(|names| !names.contains(name));
             let settings = if unchanged(SETTINGS) {
-                if !current {
-                    return Err(StateError::Denied.into());
-                }
                 Some(settings)
-            } else if !current {
-                let historical = read.fold(cut, SETTINGS, false).await?;
-                if !self.allowed(&historical, read.budget).await? {
-                    return Err(StateError::Denied.into());
-                }
-                read.budget.checkpoint()?;
-                set_cut_mask(false);
-                Some(historical)
             } else {
-                None
+                historical
             };
             let value = match (store, settings) {
                 (SETTINGS, Some(doc)) => doc,
@@ -102,11 +141,11 @@ impl StateReader<'_> {
                         .await?
                 }
             };
-            Ok(ComputedDoc {
+            Ok(Projection::Doc(ComputedDoc {
                 context: context.clone(),
                 store: store.to_owned(),
                 value,
-            })
+            }))
         })
         .await;
         budget
@@ -119,6 +158,40 @@ impl StateReader<'_> {
                     error
                 }
             })
+    }
+
+    async fn prove_cut(
+        &self,
+        read: &mut Read<'_>,
+        context: &ReadContext,
+        current: bool,
+        cold: bool,
+    ) -> Result<(Option<HashSet<String>>, Option<Doc>)> {
+        if context.database() != read.tree {
+            return Err(StateError::InvalidBoundary.into());
+        }
+        if context.scope() != ReadScope::Verified {
+            return Err(StateError::UnsupportedProjection.into());
+        }
+        let cut = context.snapshot();
+        charge(read.budget.tips(), cut.len())?;
+        let changed = read.suffix(cut, cold).await?;
+        let historical = if current {
+            None
+        } else {
+            if changed
+                .as_ref()
+                .is_some_and(|names| !names.contains(SETTINGS))
+            {
+                return Err(StateError::Denied.into());
+            }
+            let settings = read.settings(cut, false, cold).await?;
+            if !self.allowed(&settings, read.budget).await? {
+                return Err(StateError::Denied.into());
+            }
+            Some(settings)
+        };
+        Ok((changed, historical))
     }
 
     async fn allowed(&self, settings: &Doc, budget: &mut CaptureBudget) -> Result<bool> {
@@ -181,9 +254,102 @@ impl Read<'_> {
         Ok(entry)
     }
 
+    /// Cold Store order at a pinned cut, keeping only ID/height metadata.
+    async fn ordered_ids(&mut self, cut: &Snapshot, store: &str) -> Result<Vec<ID>> {
+        self.walk_ids(cut, Some(store), None).await
+    }
+
+    async fn walk_ids(
+        &mut self,
+        cut: &Snapshot,
+        store: Option<&str>,
+        unresolved: Option<&mut Vec<&ID>>,
+    ) -> Result<Vec<ID>> {
+        self.budget.checkpoint()?;
+        if cut.is_empty() {
+            return Err(StateError::InvalidBoundary.into());
+        }
+        if cut.len() > self.budget.0.max_tips {
+            return Err(StateError::Limit.into());
+        }
+
+        let mut walk = Walk::new(cut, self.budget)?;
+        let mut main = HashMap::new();
+        let mut members = HashMap::new();
+        let mut main_bounds = HashMap::new();
+        let mut store_bounds = HashMap::new();
+        // All edges to a parent must descend, so only the lowest child
+        // height matters. Still charge every reference, including repeats.
+        fn require_below(
+            budget: &CaptureBudget,
+            bounds: &mut HashMap<ID, u64>,
+            parents: Vec<ID>,
+            child: u64,
+        ) -> Result<()> {
+            for parent in parents {
+                budget.checkpoint()?;
+                bounds
+                    .entry(parent)
+                    .and_modify(|bound| *bound = (*bound).min(child))
+                    .or_insert(child);
+            }
+            Ok(())
+        }
+        while let Some(id) = walk.pending.pop() {
+            let entry = self.load(&id).await?;
+            self.budget.checkpoint()?;
+            let parents = entry.parents()?;
+            if &id == self.tree {
+                if !entry.is_root() {
+                    return Err(StateError::InvalidBoundary.into());
+                }
+            } else if parents.is_empty() {
+                return Err(StateError::UnavailableHistory.into());
+            }
+            walk.extend(parents.clone(), self.budget)?;
+            // Match the full-entry walk: charge edge validation separately
+            // from discovery, including repeated references.
+            charge(&mut self.budget.0.max_edges, parents.len())?;
+            require_below(self.budget, &mut main_bounds, parents, entry.height())?;
+            if let Some(store) = store
+                && entry.in_subtree(store)
+            {
+                let height = entry.subtree_height(store)?;
+                if height > i64::MAX as u64 {
+                    return Err(StateError::Refused.into());
+                }
+                let parents = entry.subtree_parents(store)?;
+                charge(&mut self.budget.0.max_edges, parents.len())?;
+                require_below(self.budget, &mut store_bounds, parents, height)?;
+                members.insert(id.clone(), height);
+            }
+            main.insert(id, entry.height());
+        }
+        if !main.contains_key(self.tree) {
+            return Err(StateError::UnavailableHistory.into());
+        }
+        for (bounds, heights) in [(main_bounds, &main), (store_bounds, &members)] {
+            for (parent, child) in bounds {
+                self.budget.checkpoint()?;
+                if !heights.get(&parent).is_some_and(|height| *height < child) {
+                    return Err(StateError::UnavailableHistory.into());
+                }
+            }
+        }
+        if let Some(unresolved) = unresolved {
+            unresolved.retain(|id| !main.contains_key(*id));
+        }
+        let mut rows: Vec<_> = members.into_iter().collect();
+        self.budget.checkpoint()?;
+        sort_ids_by_height(&mut rows);
+        let ids = rows.into_iter().map(|(id, _)| id).collect();
+        self.budget.checkpoint()?;
+        Ok(ids)
+    }
+
     // Stop at the requested tips. A redundant ancestor may be hidden behind
     // another requested tip; in that case prove reachability on the cold path.
-    async fn suffix(&mut self, cut: &Snapshot) -> Result<Option<HashSet<String>>> {
+    async fn suffix(&mut self, cut: &Snapshot, cold: bool) -> Result<Option<HashSet<String>>> {
         if cut.is_empty() {
             return Err(StateError::InvalidBoundary.into());
         }
@@ -207,7 +373,12 @@ impl Read<'_> {
             changed.extend(entry.subtrees());
         }
         if reached != cut.len() {
-            let unresolved: Vec<_> = if reached != 0 {
+            let unresolved: Vec<_> = if reached != 0 && cold {
+                let mut unresolved = cut.iter().collect();
+                self.walk_ids(self.anchor, None, Some(&mut unresolved))
+                    .await?;
+                unresolved
+            } else if reached != 0 {
                 let all = self
                     .budget
                     .verified_entries(self.backend, self.tree, self.anchor)
@@ -315,6 +486,14 @@ impl Read<'_> {
         check_projection(&self.budget.fold_ordered(index, INDEX).await?, store)?;
         let ordered = self.budget.store_order(&mut entries, store)?;
         self.budget.fold_ordered(ordered, store).await
+    }
+
+    async fn settings(&mut self, cut: &Snapshot, current: bool, cold: bool) -> Result<Doc> {
+        if cold {
+            self.fold_metadata(cut, SETTINGS).await
+        } else {
+            self.fold(cut, SETTINGS, current).await
+        }
     }
 
     async fn fold(&mut self, cut: &Snapshot, store: &str, unchanged: bool) -> Result<Doc> {
@@ -474,6 +653,188 @@ impl Walk {
                 self.seen.insert(parent.clone());
                 self.pending.push(parent);
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ordered_ids_tests {
+    use super::super::tests::{instance, limits};
+    use super::*;
+    use crate::{
+        Database, auth::crypto::generate_keypair, backend::database::InMemory, store::Table,
+    };
+
+    #[tokio::test]
+    async fn matches_cold_order_at_current_and_historical_forks() -> Result<()> {
+        let instance = instance().await?;
+        let db = Database::create(&instance, generate_keypair().0, Doc::new()).await?;
+        let tx = db.new_transaction().await?;
+        tx.get_store::<Table<String>>("rows")
+            .await?
+            .set("base", "v".into())
+            .await?;
+        let base = Snapshot::from([tx.commit().await?]);
+        let mut siblings = Vec::new();
+        for key in ["left", "right"] {
+            let tx = db.new_transaction_at(&base).await?;
+            tx.get_store::<Table<String>>("rows")
+                .await?
+                .set(key, "v".into())
+                .await?;
+            siblings.push(tx.commit().await?);
+        }
+        let fork = Snapshot::new(siblings);
+        assert_eq!(db.snapshot().await?, fork);
+        let tx = db.new_transaction().await?;
+        tx.get_store::<Table<String>>("rows")
+            .await?
+            .set("latest", "v".into())
+            .await?;
+        tx.commit().await?;
+        let anchor = db.snapshot().await?;
+        assert_ne!(anchor, fork);
+        let backend = instance.require_local_engine()?;
+
+        for (cut, store, count) in [
+            (&anchor, "rows", 4),
+            (&fork, "rows", 3),
+            (&fork, "absent", 0),
+        ] {
+            let limits = limits();
+            let mut oracle = CaptureBudget(limits, None);
+            let mut entries = oracle
+                .verified_entries(backend.as_ref(), db.root_id(), cut)
+                .await?;
+            let expected: Vec<_> = oracle
+                .store_order(&mut entries, store)?
+                .iter()
+                .map(Entry::id)
+                .collect();
+            assert_eq!(expected.len(), count);
+            // Exact oracle cost fits; one less of any allowance must refuse.
+            // The fork charges each sibling's reference to the same parent.
+            let exact = ReadLimits {
+                max_entries: limits.max_entries - oracle.0.max_entries,
+                max_bytes: limits.max_bytes - oracle.0.max_bytes,
+                max_discovered: limits.max_discovered - oracle.0.max_discovered,
+                max_edges: limits.max_edges - oracle.0.max_edges,
+                ..limits
+            };
+            for label in ["exact", "entries", "bytes", "discovered", "edges"] {
+                let mut limits = exact;
+                match label {
+                    "exact" => (),
+                    "entries" => limits.max_entries -= 1,
+                    "bytes" => limits.max_bytes -= 1,
+                    "discovered" => limits.max_discovered -= 1,
+                    "edges" => limits.max_edges -= 1,
+                    _ => unreachable!(),
+                }
+                let mut budget = CaptureBudget(limits, Some(limits.max_tips));
+                let mut read = Read {
+                    backend: backend.as_ref(),
+                    tree: db.root_id(),
+                    anchor: &anchor,
+                    budget: &mut budget,
+                };
+                let result = read.ordered_ids(cut, store).await;
+                if label == "exact" {
+                    assert_eq!(result?, expected);
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::State(StateError::Limit))),
+                        "{label}: {result:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_inconsistent_verified_edges() -> Result<()> {
+        let backend = InMemory::new();
+        let root = Entry::root_builder().build()?;
+        let tree = root.id();
+        let parent = Entry::builder(tree.clone())
+            .set_parents(vec![tree.clone()])
+            .set_height(1)
+            .set_subtree_height("rows", Some(1))
+            .build()?;
+        let parent_id = parent.id();
+        for entry in [root, parent] {
+            let id = entry.id();
+            backend.put(entry).await?;
+            backend
+                .update_verification_status(&id, VerificationStatus::Verified)
+                .await?;
+        }
+        for (label, main_height, store_parent, store_height, expected) in [
+            (
+                "nonmember",
+                2,
+                tree.clone(),
+                2,
+                StateError::UnavailableHistory,
+            ),
+            (
+                "missing",
+                2,
+                ID::from_dagcbor_bytes(b"missing Store parent"),
+                2,
+                StateError::UnavailableHistory,
+            ),
+            (
+                "main height",
+                1,
+                parent_id.clone(),
+                2,
+                StateError::UnavailableHistory,
+            ),
+            (
+                "Store height",
+                2,
+                parent_id.clone(),
+                1,
+                StateError::UnavailableHistory,
+            ),
+            (
+                "Store range",
+                2,
+                parent_id.clone(),
+                i64::MAX as u64 + 1,
+                StateError::Refused,
+            ),
+        ] {
+            let entry = Entry::builder(tree.clone())
+                .set_parents(vec![parent_id.clone()])
+                .set_height(main_height)
+                .set_subtree_parents("rows", vec![store_parent])
+                .set_subtree_height("rows", Some(store_height))
+                .build()?;
+            let id = entry.id();
+            // Inject a Verified closure directly to exercise the reader's
+            // defensive checks rather than the normal admission path.
+            backend.put(entry).await?;
+            backend
+                .update_verification_status(&id, VerificationStatus::Verified)
+                .await?;
+            let cut = Snapshot::from([id]);
+            let limits = limits();
+            let mut budget = CaptureBudget(limits, Some(limits.max_tips));
+            let mut read = Read {
+                backend: &backend,
+                tree: &tree,
+                anchor: &cut,
+                budget: &mut budget,
+            };
+            let result = read.ordered_ids(&cut, "rows").await;
+            assert!(
+                matches!(result, Err(Error::State(error)) if error == expected),
+                "{label}: {result:?}"
+            );
         }
         Ok(())
     }
