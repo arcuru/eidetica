@@ -86,6 +86,7 @@ struct ScriptedRead;
 enum ResponseFraming {
     Original,
     Chunked,
+    ExtraMetadata,
     PartialHeader,
     PartialPayload,
 }
@@ -160,6 +161,27 @@ impl HttpBody for FramedBody {
             .data_mut()
             .filter(|data| data.len() > 2 && !matches!(self.framing, ResponseFraming::Original))
         {
+            if matches!(self.framing, ResponseFraming::ExtraMetadata) {
+                // Contradict a clean absence with a second, valid reply.
+                use prost::Message;
+                let reply = InstanceMetadataReply {
+                    revision: REVISION,
+                    producer: PRODUCER.to_vec(),
+                    result: Some(instance_metadata_reply::Result::Metadata(
+                        PublicInstanceMetadata {
+                            public_key: key().public_key().to_prefixed_string(),
+                            users_db: FIXTURE_DB.into(),
+                            databases_db: FIXTURE_DB.into(),
+                            sync_db: None,
+                        },
+                    )),
+                };
+                let mut joined = data.to_vec();
+                joined.push(0);
+                joined.extend(u32::try_from(reply.encoded_len()).unwrap().to_be_bytes());
+                reply.encode(&mut joined).unwrap();
+                *data = joined.into();
+            }
             // Split within the gRPC header to exercise reassembly across DATA frames.
             let head = Frame::data(data.split_to(2));
             self.queued = Some(frame);
@@ -170,7 +192,9 @@ impl HttpBody for FramedBody {
             }
             self.completion.apply(trailers);
             let suffix: &'static [u8] = match self.framing {
-                ResponseFraming::Original | ResponseFraming::Chunked => &[],
+                ResponseFraming::Original
+                | ResponseFraming::Chunked
+                | ResponseFraming::ExtraMetadata => &[],
                 ResponseFraming::PartialHeader => &[0, 0],
                 ResponseFraming::PartialPayload => &[0, 0, 0, 0, 2, 0x0a],
             };
@@ -436,6 +460,25 @@ async fn missing_start_cut_is_invalid_data() {
         matches!(result, Err(ReadError::InvalidData(_))),
         "{result:?}"
     );
+}
+
+#[tokio::test]
+async fn metadata_rejects_contradictory_ok_replies() {
+    let (_dir, client, stop, task) = scripted_server(
+        Script::Metadata(MetadataScript::Absent),
+        ResponseStatus::Original,
+        ResponseStatus::SingleOk,
+        ResponseFraming::ExtraMetadata,
+    )
+    .await;
+    let result = client.get_instance_metadata().await;
+    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

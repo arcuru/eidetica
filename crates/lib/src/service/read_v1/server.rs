@@ -67,7 +67,7 @@ impl ReadServer {
     /// Expose the native public instance metadata getter before login.
     /// Disabled by default; does not change Capture admission or authorization.
     pub fn with_instance_metadata(mut self) -> Self {
-        self.service.metadata_calls = Some(Semaphore::new(ACTIVE_METADATA_CALLS));
+        self.service.metadata_calls = Some(Arc::new(Semaphore::new(ACTIVE_METADATA_CALLS)));
         self
     }
 
@@ -111,7 +111,7 @@ struct ReadService {
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
-    metadata_calls: Option<Semaphore>,
+    metadata_calls: Option<Arc<Semaphore>>,
 }
 
 #[tonic::async_trait]

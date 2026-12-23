@@ -7,7 +7,14 @@ use futures_util::{FutureExt, StreamExt};
 use http_body::{Body, Frame};
 use prost::Message;
 use tokio::sync::mpsc;
-use tonic::{Code, codec::Codec, codegen::Bytes};
+use tokio::time::timeout;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{
+    Code,
+    codec::Codec,
+    codegen::Bytes,
+    transport::{Channel, Endpoint},
+};
 use tonic_prost::ProstCodec;
 
 use super::{
@@ -16,6 +23,112 @@ use super::{
     *,
 };
 use crate::{Database, NewAccount, backend::database::InMemory, crdt::Doc};
+
+// Bypass the SDK's deadline and unary encoder to control request EOF on the wire.
+async fn metadata_call(
+    channel: Channel,
+    input: impl Stream<Item = InstanceMetadataRequest> + Send + 'static,
+) -> Result<Response<InstanceMetadataReply>, Status> {
+    let mut rpc = tonic::client::Grpc::new(channel);
+    rpc.ready().await.unwrap();
+    rpc.client_streaming(
+        Request::new(input),
+        http::uri::PathAndQuery::from_static("/eidetica.service.v1.Reads/GetInstanceMetadata"),
+        ProstCodec::default(),
+    )
+    .await
+}
+
+async fn metadata_server() -> (
+    tempfile::TempDir,
+    ReadServer,
+    Channel,
+    InstanceMetadataRequest,
+) {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path)
+        .await
+        .unwrap()
+        .with_instance_metadata();
+    let request = InstanceMetadataRequest {
+        revision: REVISION,
+        producer: server.service.producer.to_vec(),
+    };
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect_lazy();
+    (dir, server, channel, request)
+}
+
+#[tokio::test]
+async fn metadata_rejects_duplicate_requests() {
+    let (_dir, server, channel, request) = metadata_server().await;
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let result = metadata_call(channel, tokio_stream::iter([request.clone(), request])).await;
+    assert_eq!(result.unwrap_err().code(), Code::InvalidArgument);
+    drop(stop);
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn metadata_bounds_decode_and_releases_cancelled_calls() {
+    let (_dir, server, channel, request) = metadata_server().await;
+    let calls = server.service.metadata_calls.clone().unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let mut held = Vec::new();
+    timeout(METADATA_TIMEOUT / 2, async {
+        for _ in 0..ACTIVE_METADATA_CALLS {
+            let (send, recv) = mpsc::channel(1);
+            send.try_send(request.clone()).unwrap();
+            let call = tokio::spawn(metadata_call(channel.clone(), ReceiverStream::new(recv)));
+            held.push((send, call));
+        }
+        while calls.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+        let overload = metadata_call(channel.clone(), tokio_stream::pending()).await;
+        assert_eq!(overload.unwrap_err().code(), Code::ResourceExhausted);
+        let (_send, victim) = held.pop().unwrap();
+        victim.abort();
+        assert!(victim.await.unwrap_err().is_cancelled());
+        while calls.available_permits() == 0 {
+            tokio::task::yield_now().await;
+        }
+        metadata_call(channel.clone(), tokio_stream::once(request))
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("admission and cancellation must precede natural timeout");
+
+    // Still waiting for half-close: shutdown must drain even with live senders.
+    drop(stop);
+    timeout(METADATA_TIMEOUT + Duration::from_secs(2), async {
+        for (_send, call) in held {
+            assert_eq!(
+                call.await.unwrap().unwrap_err().code(),
+                Code::DeadlineExceeded
+            );
+        }
+        task.await.unwrap().unwrap();
+        assert_eq!(calls.available_permits(), ACTIVE_METADATA_CALLS);
+    })
+    .await
+    .unwrap();
+}
 
 // Closing the sender supplies request EOF independently of response polling.
 type InputFrame = Result<Frame<Bytes>, Status>;
