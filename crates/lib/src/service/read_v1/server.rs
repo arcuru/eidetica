@@ -315,6 +315,7 @@ impl ReadService {
                 EntryOp::VerifyEntrySignature => StateOperation::VerifyEntrySignature { id: &id },
             };
             if admission.is_some_and(|admit| !admit(&plan.database, operation)) {
+                drop(permit);
                 yield entry_failure(ReadError::Refused)?;
                 return;
             }
