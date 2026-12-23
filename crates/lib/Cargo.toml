@@ -53,6 +53,7 @@ yrs = { workspace = true, optional = true }
 libc = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
+socket2 = "0.6"
 reqwest = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }

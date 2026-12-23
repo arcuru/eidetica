@@ -1371,6 +1371,7 @@ dependencies = [
  "serde_bytes",
  "serde_ipld_dagcbor",
  "serde_json",
+ "socket2",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
