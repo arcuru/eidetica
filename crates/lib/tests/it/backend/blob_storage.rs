@@ -94,11 +94,10 @@ async fn test_blob_snapshot_restore_cap() {
     backend.put_blob(&cid, data).await.unwrap();
     backend.touch_blob_accessed(&cid, 1234).await.unwrap();
     backend.pin_blob("owner", "db", &cid).await.unwrap();
-    let file = std::fs::File::create(&path).unwrap();
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, &backend).unwrap();
-    writer.flush().unwrap();
-    drop(writer);
+    backend.save_to_file(&path).unwrap();
+    // The compact v5 array for a cap-sized zero blob is two bytes per byte,
+    // plus a small amount for the rest of the document.
+    assert!(path.metadata().unwrap().len() < (2 * cap + 1024) as u64);
     drop(backend);
 
     let restored = InMemory::load_from_file(&path).await.unwrap();

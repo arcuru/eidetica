@@ -60,10 +60,13 @@ Do not run direct commands against a live service's owned files; use socket clie
 The daemon prints its socket path on startup and runs until interrupted (SIGINT/SIGTERM).
 
 With `--backend inmemory`, use the same backend and data directory for both
-`daemon init` and `daemon`. Initialization and clean shutdown save `eidetica.json`
-in that directory. The daemon waits for its listeners to stop before saving
-and reports a save failure as an error. Socket acknowledgements do not imply on-disk durability:
-a crash or forced stop can lose changes since the last snapshot.
+`daemon init` and `daemon`. Initialization and shutdown save `eidetica.json`
+in that directory. Once local and sync writers have stopped, the daemon saves
+local state even if the outbound sync flush failed or timed out. Shutdown still
+reports any sync or save errors. If the daemon cannot confirm that writers
+stopped, it reports that it skipped the save. Socket acknowledgements do not
+imply on-disk durability: a crash or forced stop can lose changes since the last
+snapshot.
 
 ### Standalone web dashboard
 

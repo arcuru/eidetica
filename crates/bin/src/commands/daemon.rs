@@ -42,7 +42,7 @@ use eidetica::sync::transports::iroh::IrohTransport;
 
 use super::serve::{http_sync_handler, web_router};
 use crate::backend::{create_backend, open_instance, save_inmemory_snapshot};
-use crate::cli::{BackendConfig, DaemonArgs, DaemonInitArgs};
+use crate::cli::{Backend, BackendConfig, DaemonArgs, DaemonInitArgs};
 
 /// Run the Eidetica daemon against an already-initialised backend.
 ///
@@ -209,7 +209,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let (service_result, web_result) = tokio::join!(
         async {
             if stopped.as_ref().is_some_and(|(name, _)| *name == "service") {
-                Ok(())
+                Ok(Ok(()))
             } else {
                 drain_listener(&mut server, "service", drain).await
             }
@@ -222,7 +222,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
             {
                 Ok(())
             } else {
-                drain_listener(&mut web_server, "dashboard", drain).await
+                drain_listener(&mut web_server, "dashboard", drain).await?
             }
         }
     );
@@ -253,28 +253,78 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .is_some_and(|(name, _)| *name == "dashboard")
     {
-        drain_listener(&mut web_server, "dashboard", drain).await
+        drain_listener(&mut web_server, "dashboard", drain)
+            .await
+            .flatten()
     } else {
         Ok(())
     };
     let sync_stop = sync.stop_server().await;
-    service_result?;
-    web_result?;
-    shared_web_result?;
-    dashboard_result?;
-    if let Some((name, result)) = stopped {
+    // A listener's own error is returned after the service has joined its
+    // handlers. A panic or forced abort does not prove that they stopped.
+    let service_quiescent = service_result.is_ok()
+        && stopped
+            .as_ref()
+            .is_none_or(|(name, result)| *name != "service" || result.is_ok());
+    let sync_quiescence = if matches!(args.backend_config.backend, Backend::Inmemory) {
+        tokio::time::timeout(drain, sync.quiesce_for_shutdown())
+            .await
+            .map_err(|_| "sync writers did not drain before snapshot".to_string())
+    } else {
+        Ok(())
+    };
+    // Admission is already closed. A request that outlived the initial drain
+    // can still finish during listener teardown; keep its timeout diagnostic.
+    let dashboard_quiescent = dashboard.active.try_write().is_ok();
+    let writers_quiescent = service_quiescent && dashboard_quiescent && sync_quiescence.is_ok();
+    let early_exit = stopped.map_or(Ok(()), |(name, result)| {
         result
             .map_err(|e| format!("{name} listener task failed: {e}"))?
             .map_err(|e| format!("{name} listener failed: {e}"))?;
-        return Err(format!("{name} listener stopped unexpectedly").into());
-    }
-    sync_flush?;
-    sync_stop?;
-
-    // Save only after the service handlers have stopped and sync has flushed.
-    save_inmemory_snapshot(&instance, &args.backend_config)?;
+        Err(format!("{name} listener stopped unexpectedly"))
+    });
+    finish_shutdown(
+        &instance,
+        &args.backend_config,
+        writers_quiescent,
+        [
+            service_result.flatten(),
+            web_result,
+            shared_web_result,
+            dashboard_result,
+            early_exit,
+            sync_flush.map_err(|e| format!("sync flush: {e}")),
+            sync_stop.map_err(|e| format!("sync listener stop: {e}")),
+            sync_quiescence,
+        ],
+    )?;
     println!("Daemon shut down");
     Ok(())
+}
+
+fn finish_shutdown(
+    instance: &Instance,
+    config: &BackendConfig,
+    writers_quiescent: bool,
+    outcomes: impl IntoIterator<Item = Result<(), String>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let save = if !matches!(config.backend, Backend::Inmemory) {
+        Ok(())
+    } else if writers_quiescent {
+        save_inmemory_snapshot(instance, config).map_err(|e| format!("InMemory snapshot: {e:?}"))
+    } else {
+        Err("InMemory snapshot not saved: writers did not quiesce".into())
+    };
+    let errors: Vec<_> = outcomes
+        .into_iter()
+        .chain([save])
+        .filter_map(Result::err)
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; ").into())
+    }
 }
 
 fn http_sync_shares_dashboard(
@@ -325,9 +375,9 @@ async fn drain_listener(
     task: &mut JoinHandle<Result<(), String>>,
     name: &str,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<Result<(), String>, String> {
     match tokio::time::timeout(timeout, &mut *task).await {
-        Ok(result) => result.map_err(|e| format!("{name} listener task failed: {e}"))?,
+        Ok(result) => result.map_err(|e| format!("{name} listener task failed: {e}")),
         Err(_) => {
             task.abort();
             let _ = task.await;
@@ -420,7 +470,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::cli::Backend;
 
     fn daemon_args(data_dir: &std::path::Path, socket: &std::path::Path) -> DaemonArgs {
         DaemonArgs {
@@ -484,6 +533,46 @@ mod tests {
             "{error:?}"
         );
         assert!(!dir.path().join("eidetica.json").exists());
+    }
+
+    #[tokio::test]
+    async fn daemon_inmemory_blob_shutdown_preserves_state_after_failed_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = daemon_args(dir.path(), &dir.path().join("service.sock")).backend_config;
+        let backend = create_backend(&config).await.unwrap();
+        let (instance, _) = Instance::create_backend(backend, NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+        save_inmemory_snapshot(&instance, &config).unwrap();
+        let bytes = b"local blob after the initial snapshot".to_vec();
+        let cid = instance.put_blob(bytes.clone()).await.unwrap();
+        let failed_flush = || [Err("sync flush: injected send failure".into())];
+        let error = finish_shutdown(&instance, &config, true, failed_flush()).unwrap_err();
+        assert!(
+            error.to_string().contains("injected send failure"),
+            "{error}"
+        );
+        let reopened = open_instance(&config, create_backend(&config).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reopened.get_blob_local(&cid).await.unwrap(), Some(bytes));
+
+        // A failed send must not hide a simultaneous snapshot failure.
+        let staging = dir.path().join("eidetica.json.tmp");
+        std::fs::create_dir(&staging).unwrap();
+        let error = finish_shutdown(&instance, &config, true, failed_flush()).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("injected send failure"), "{message}");
+        assert!(message.contains("Is a directory"), "{message}");
+
+        std::fs::remove_dir(&staging).unwrap();
+        let snapshot = dir.path().join("eidetica.json");
+        let persisted = std::fs::read(&snapshot).unwrap();
+        instance.put_blob(b"unsaved".to_vec()).await.unwrap();
+        let error =
+            finish_shutdown(&instance, &config, false, [Err("drain failed".into())]).unwrap_err();
+        assert!(error.to_string().contains("snapshot not saved"), "{error}");
+        assert_eq!(std::fs::read(snapshot).unwrap(), persisted);
     }
 
     #[test]
