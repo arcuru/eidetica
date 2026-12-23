@@ -13,8 +13,8 @@ description.workspace = true
 default = ["full"]
 full = ["y-crdt", "sqlite", "postgres", "service"]
 service = []
-# Optional Unix gRPC adapter for authenticated Capture and State; not part of `full`.
-service-read-v1 = ["service", "dep:async-stream", "dep:http-body", "dep:hyper-util", "dep:prost", "dep:tokio-stream", "dep:tonic", "dep:tonic-prost", "dep:tower", "dep:protox", "dep:tonic-prost-build"]
+# Optional Unix gRPC read adapter; not part of `full`.
+service-read-v1 = ["service", "dep:async-stream", "dep:http-body", "dep:hyper-util", "dep:prost", "dep:tokio-stream", "dep:tonic", "dep:tonic-prost", "dep:tower", "dep:unsigned-varint", "dep:protox", "dep:tonic-prost-build"]
 y-crdt = ["dep:yrs"]
 sqlite = ["dep:sqlx"]
 postgres = ["dep:sqlx"]
@@ -85,6 +85,7 @@ tokio-stream = { version = "0.1", features = ["net"], optional = true }
 tonic = { version = "0.14.9", optional = true }
 tonic-prost = { version = "0.14", optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
+unsigned-varint = { version = "0.8", optional = true }
 
 [build-dependencies]
 protox = { version = "0.10", optional = true }

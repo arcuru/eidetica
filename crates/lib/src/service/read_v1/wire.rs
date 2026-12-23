@@ -23,6 +23,8 @@ pub(super) const STATE: &str = "state-v1";
 pub(super) const CHUNK_BYTES: usize = 64 * 1024;
 pub(super) const MESSAGE_BYTES: usize = 2 * CHUNK_BYTES;
 pub(super) const OBJECT_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const HISTORY_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const HISTORY_ENTRIES: usize = 4096;
 pub(super) const MAX_TIPS: usize = 64;
 pub(super) const ACTIVE_READS: usize = 4;
 
@@ -107,6 +109,7 @@ pub(super) struct Plan {
 pub(super) enum Operation {
     Capture,
     State { at: Cut, store: String },
+    History { at: Cut },
 }
 
 impl Plan {
@@ -136,6 +139,11 @@ impl Plan {
                 Operation::State {
                     at: cut(state.at.as_ref())?,
                     store: state.store,
+                }
+            }
+            Some(query::Operation::History(history)) if request.require.is_empty() => {
+                Operation::History {
+                    at: cut(history.at.as_ref())?,
                 }
             }
             _ => return Err(ReadError::Unsupported),
@@ -186,6 +194,12 @@ impl Plan {
             dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
             dst.extend_from_slice(data);
         }
+        fn cut_fields(dst: &mut Vec<u8>, at: &Cut) {
+            dst.extend_from_slice(&(at.len() as u32).to_be_bytes());
+            for tip in at {
+                field(dst, tip.to_string().as_bytes());
+            }
+        }
         let mut dst = b"eidetica.service.v1/Reads/Read\0".to_vec();
         dst.extend_from_slice(&REVISION.to_be_bytes());
         field(&mut dst, &challenge.producer);
@@ -215,10 +229,11 @@ impl Plan {
                 dst.push(2);
                 field(&mut dst, store.as_bytes());
                 field(&mut dst, ComputedDoc::PROJECTION.as_bytes());
-                dst.extend_from_slice(&(at.len() as u32).to_be_bytes());
-                for tip in at {
-                    field(&mut dst, tip.to_string().as_bytes());
-                }
+                cut_fields(&mut dst, at);
+            }
+            Operation::History { at } => {
+                dst.push(3);
+                cut_fields(&mut dst, at);
             }
         }
         dst
@@ -234,6 +249,7 @@ impl Plan {
             Operation::State { at, store } => {
                 (at, Format::Doc, store.as_str(), ComputedDoc::PROJECTION)
             }
+            Operation::History { at } => (at, Format::CarV1, "", ""),
         };
         Context {
             producer: producer.to_vec(),

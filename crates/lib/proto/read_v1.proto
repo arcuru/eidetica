@@ -5,7 +5,7 @@ package eidetica.service.v1;
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
-  // Server: Challenge, then Start and provisional Data (State only), then End and clean OK trailers.
+  // Server: Challenge, then Start and provisional Data (State or History), then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
 }
@@ -16,8 +16,11 @@ message Capabilities {
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   uint32 chunk_bytes = 3;
   uint32 object_bytes = 4;
-  reserved 5, 6, 7, 8, 12;
+  uint32 history_entries = 5;
+  uint64 history_bytes = 6; // Sum of CID + block sizes.
+  reserved 7, 8, 12;
   bool state_v1 = 14; // Supports state-v1 including authorized STORE_NOT_FOUND.
+  bool history_v1 = 21; // Explicit opt-in; limits alone do not imply support.
 }
 
 message ReadInput {
@@ -36,17 +39,20 @@ message State {
   string store = 2;
   string projection = 3; // eidetica/doc:v0 (native Doc JSON).
 }
+message History {
+  Snapshot at = 1; // Full database ancestry at this exact Verified cut.
+}
 message Query {
   uint32 revision = 1;
   string database = 2;
   string public_key = 3; // <algorithm>:<standard padded base64 of raw public key bytes>.
   SignerIdentity identity = 4;
-  repeated string require = 5; // Empty for Capture, exactly ["state-v1"] for State.
+  repeated string require = 5; // Empty for Capture and History, exactly ["state-v1"] for State.
   oneof operation {
     Capture capture = 6;
     State state = 7;
+    History history = 8;
   }
-  reserved 8;
 }
 
 message SignerIdentity {
@@ -75,13 +81,13 @@ enum Format {
   FORMAT_UNSPECIFIED = 0;
   SNAPSHOT = 1;
   DOC = 2;
-  reserved 3;
+  CAR_V1 = 3;
 }
 message ReadFrame {
   oneof frame {
     Challenge challenge = 1;
     Context start = 2;
-    bytes data = 3;
+    bytes data = 3; // Unaligned body segment, at most 64 KiB.
     End end = 4;
   }
 }

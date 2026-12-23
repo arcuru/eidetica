@@ -16,7 +16,7 @@ use super::{
     *,
 };
 use crate::{
-    Database, NewAccount, Snapshot,
+    Database, DatabaseKey, NewAccount, Snapshot,
     auth::{
         AuthKey, DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey,
         TreeReference, crypto::generate_keypair,
@@ -316,6 +316,119 @@ async fn watchdog_never_blocks_runtime_on_active_poll() {
 
 #[tokio::test]
 async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result<()> {
+    check_watchdog(false).await
+}
+
+#[tokio::test]
+async fn history_watchdog_masks_only_pending_historical_authorization() -> crate::Result<()> {
+    check_watchdog(true).await
+}
+
+#[tokio::test]
+async fn history_watchdog_expires_an_active_settings_fold() -> crate::Result<()> {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let owner = DatabaseKey::new(generate_keypair().0);
+    let reader = DatabaseKey::new(generate_keypair().0);
+    let target = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = reader.public_key();
+    target
+        .with_transaction(|tx| async move {
+            tx.get_settings()?
+                .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+                .await
+        })
+        .await?;
+    let cut = target.snapshot().await?;
+    let key = reader.public_key();
+    target
+        .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&key).await })
+        .await?;
+
+    let reads = Arc::new(Semaphore::new(1));
+    for (signer, historical, expiry) in [
+        (&owner, false, Some(Outcome::Limit)),
+        (&reader, true, Some(Outcome::Denied)),
+        (&reader, true, None),
+    ] {
+        let plan = Plan {
+            database: target.root_id().clone(),
+            key: signer.public_key(),
+            identity: signer.identity().clone(),
+            operation: Operation::History { at: cut.clone() },
+        };
+        let instance = instance.clone();
+        let permit = reads.clone().try_acquire_owned().unwrap();
+        let (budget, timer) = watch::channel(Budget {
+            deadline: Instant::now() + WORK_TIMEOUT,
+            phase: Phase::Work,
+        });
+        let expire = budget.clone();
+        let phase = timer.clone();
+        let response = async_stream::try_stream! {
+            let _permit = permit;
+            let mut frames = std::pin::pin!(produce(&instance, None, [0; 16], plan, &budget));
+            while let Some(frame) = frames.next().await {
+                yield match frame { Ok(frame) => frame, Err(error) => failure(error)? };
+            }
+        };
+        let mut guarded = guard_delivery(Box::pin(response), timer);
+
+        // Loads also yield. Stop after one merge in the selected fold, not
+        // merely at the first Pending. Current has root, grant and revocation.
+        use crate::state::bounded::HISTORY_MERGES;
+        HISTORY_MERGES.set(0);
+        let target = if historical { 4 } else { 1 };
+        for _ in 0..16 {
+            assert!(futures_util::poll!(guarded.next()).is_pending());
+            if HISTORY_MERGES.get() >= target {
+                break;
+            }
+        }
+        assert_eq!(HISTORY_MERGES.get(), target);
+        assert_eq!(matches!(phase.borrow().phase, Phase::MaskedCut), historical);
+
+        assert_eq!(reads.available_permits(), 0);
+        if let Some(expected) = expiry {
+            // Expire the watchdog's deadline directly, not by waiting for a
+            // large fixture or sleeping between polls. Do not resume the producer.
+            expire.send_modify(|budget| budget.deadline = Instant::now());
+            drop(
+                tokio::time::timeout(Duration::from_secs(5), reads.acquire())
+                    .await
+                    .expect("watchdog did not release the active fold's permit")
+                    .unwrap(),
+            );
+            let end = guarded.next().await.unwrap().unwrap();
+            assert!(
+                matches!(end.frame, Some(read_frame::Frame::End(End { outcome, context: None })) if outcome == i32::from(expected)),
+                "expected {expected:?}, got {end:?}"
+            );
+        } else {
+            assert!(matches!(
+                guarded.next().await.unwrap().unwrap().frame,
+                Some(read_frame::Frame::Start(context)) if context.format == i32::from(Format::CarV1)
+            ));
+            loop {
+                match guarded.next().await.unwrap().unwrap().frame {
+                    Some(read_frame::Frame::Data(_)) => continue,
+                    Some(read_frame::Frame::End(end)) => {
+                        assert_eq!(end.outcome, i32::from(Outcome::Complete));
+                        assert!(end.context.is_some());
+                        break;
+                    }
+                    frame => panic!("unexpected History frame: {frame:?}"),
+                }
+            }
+        }
+        assert!(guarded.next().await.is_none());
+        assert_eq!(reads.available_permits(), 1);
+    }
+    Ok(())
+}
+
+async fn check_watchdog(history: bool) -> crate::Result<()> {
     let (instance, _) =
         Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
             .await?;
@@ -353,9 +466,13 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
             database: target.root_id().clone(),
             key: member.clone(),
             identity: signer.clone(),
-            operation: Operation::State {
-                at: cut.clone(),
-                store: SETTINGS.into(),
+            operation: if history {
+                Operation::History { at: cut.clone() }
+            } else {
+                Operation::State {
+                    at: cut.clone(),
+                    store: SETTINGS.into(),
+                }
             },
         };
         let response_instance = instance.clone();
@@ -382,6 +499,12 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
                 guarded.next().await.unwrap().unwrap().frame,
                 Some(read_frame::Frame::Start(_))
             ));
+            if history {
+                assert!(matches!(
+                    guarded.next().await.unwrap().unwrap().frame,
+                    Some(read_frame::Frame::Data(_))
+                ));
+            }
             // Historical authorization succeeded, so a stalled delivery is Limit.
             tokio::time::sleep_until(deadline).await;
         } else {
@@ -408,6 +531,30 @@ async fn watchdog_masks_only_pending_historical_authorization() -> crate::Result
                     Ok(())
                 })
                 .await?;
+            if history {
+                // The root, adoption and removal exhaust the entry budget.
+                // Loading the historical grant must not reveal this limit.
+                let reader = StateReader::from_proven_signer(&instance, member.clone(), &signer);
+                let limits = ReadLimits {
+                    max_tips: MAX_TIPS,
+                    max_entries: 3,
+                    max_bytes: HISTORY_BYTES,
+                    max_discovered: READ_DISCOVERED,
+                    max_edges: READ_EDGES,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                };
+                let mut masked = false;
+                let result = reader
+                    .history_bounded(target.root_id(), &cut, limits, OBJECT_BYTES, |hide| {
+                        masked = hide
+                    })
+                    .await;
+                assert!(masked);
+                assert!(matches!(
+                    result,
+                    Err(crate::Error::State(StateError::Denied))
+                ));
+            }
         }
     }
     Ok(())

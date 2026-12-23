@@ -52,7 +52,7 @@ The legacy `GetStoreState` JSON operation still requires live Read, resolved at 
 
 ### Opt-in Unix read v1
 
-With `service-read-v1`, `ReadServer` serves Capture and State on the same protected Unix socket. `ReadClient::connect` pins that connection and producer. Capture works with a Capture-only peer. State requires `state_v1`, positive chunk and object limits, and exactly `state-v1` in the request's required extensions. Neither operation requires History.
+With `service-read-v1`, `ReadServer` serves Capture, State and History over gRPC on the same protected Unix socket. `ReadClient::connect` pins that connection and producer. Capture works with a Capture-only peer. State requires `state_v1`, positive chunk and object limits, and exactly `state-v1` in the request's required extensions. Neither operation requires History.
 
 Call `client.read_state(&key, &source.at, store, max_bytes)` with a captured or otherwise known Verified root cut. The signer proof binds the Store, `eidetica/doc:v0` projection and normalized root tips. The engine charges one budget across authorization, boundary checks and folding: 64 frontier IDs, 2,048 Entry loads, 32 MiB of Entry bytes, 8,192 discoveries and 8,192 edges. Its 30-second deadline includes delivery. The server caps encoded output separately at 32 MiB, in chunks of at most 64 KiB.
 
@@ -60,9 +60,21 @@ The 64 IDs are cumulative, not a maximum width per frontier. Repeated probes of 
 
 Only matching Start and Complete contexts followed by clean gRPC termination yield a `DeliveredDoc`. Use `value` for DocStore or `table_rows::<T>()` for ordered plaintext Table rows. An authorized missing registration yields `StoreNotFound`, not an empty Doc. `LocalLimit` stops local collection; `Limit` is a server outcome. Loss, refusal or denial never publishes provisional data or retries at another cut.
 
+#### Explicit whole-database History
+
+Call `client.history(&key, &source.at)` to request the complete main-parent closure of a known Verified root cut. This is never part of opening a session or a fallback for a Store read. The peer must advertise `history_v1` and positive chunk, object, History byte and Entry count limits. The request uses the History operation with an empty required-extension list. The signer proof binds the database, operation and normalized tips. The server checks Read at its pinned latest Verified frontier or at the requested cut, using the committed delegation pointers. It does not substitute newer tips for the requested ones.
+
+The CARv1 header names the exact tips. Each block carries the original CID and canonical signed Entry bytes. A block must be a requested tip or a parent referenced by a preceding block, and appears only once. A shared parent can precede another child; this is not fold order. Chunk boundaries need not align with CAR sections.
+
+The server allows 64 tips, 4,096 Entry loads, 128 MiB of canonical Entry input, 8,192 discoveries and 8,192 edges for authorization and cut selection. That work includes the latest frontier even for an old cut. Each Entry is limited to 32 MiB. To bound memory during authorization, the server retains at most 32 MiB of target Settings deltas, excluding other Store data in mixed Entries. Delegated Identity folds use full Entries and share at most 32 MiB of the remaining input budget. Exceeding a work bound yields `Limit`, except that cut-dependent failures remain `Denied` until historical Read succeeds.
+
+For delivery the server re-reads the selected Entries one at a time. The stream allows up to 4,096 blocks and 128 MiB of block bodies (CIDs plus Entry bytes), in chunks of at most 64 KiB. The 30-second work deadline includes delivery. The client enforces the smaller of its own and the advertised limits.
+
+Treat `next_entry()` results as provisional. Read through `Ok(None)` and call `finish()`, or use `collect_complete()` on a fresh stream to hold the bounded result in memory. Success requires complete coverage through the database root, matching Start and Complete contexts and clean gRPC termination. A partial message invalidates even a refusal followed by OK trailers. Drop the stream to cancel. Delivery checks structure and content identity; consumers must still verify signatures, dependencies and authority before trusting the Entries.
+
 ## Wire Protocol
 
-The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
+The legacy protocol uses **length-prefixed JSON frames** over a Unix domain socket.
 
 ### Frame Format
 
