@@ -9,7 +9,7 @@ use crate::{
     },
     backend::database::InMemory,
     constants::INDEX,
-    crdt::{Codec, Doc},
+    crdt::{Codec, Doc, doc::List},
     database::DatabaseKey,
     store::{DocStore, Registered},
 };
@@ -70,18 +70,13 @@ pub(super) async fn compare_doc_error(
     store: &str,
     expected: StateError,
 ) {
-    for (implementation, result) in [
-        ("native", reader.read_doc(context, store).await),
-        (
-            "bounded",
-            reader.read_doc_bounded(context, store, limits()).await,
-        ),
-    ] {
-        assert!(
-            matches!(result, Err(Error::State(error)) if error == expected),
-            "{implementation} read {store}: expected {expected:?}, got {result:?}"
-        );
-    }
+    let native = reader.read_doc(context, store).await;
+    let bounded = reader.read_doc_bounded(context, store, limits()).await;
+    assert!(
+        matches!(native, Err(Error::State(ref error)) if *error == expected)
+            && matches!(bounded, Err(Error::State(ref error)) if *error == expected),
+        "read {store}: expected {expected:?}, got native {native:?}, bounded {bounded:?}"
+    );
 }
 
 async fn settings_sibling(
@@ -742,7 +737,15 @@ async fn projection_paths_reject_aliases_and_registry_config() -> Result<()> {
         let index = tx.get_index().await?;
         index.set_entry("a", DocStore::type_id(), config).await?;
         index
-            .set_entry("a.b", DocStore::type_id(), Doc::new())
+            .set_entry("a.0", DocStore::type_id(), Doc::new())
+            .await?;
+        let mut row = Doc::new();
+        row.set("type", DocStore::type_id());
+        let mut list = List::new();
+        list.push(row);
+        tx.get_store::<DocStore>(INDEX)
+            .await?
+            .set("list", list)
             .await?;
         tx.get_store::<DocStore>("config.notes")
             .await?
@@ -757,12 +760,12 @@ async fn projection_paths_reject_aliases_and_registry_config() -> Result<()> {
         let reader = &reader;
         let outsider = &outsider;
         async move {
-            for name in ["a.", ".a", "a..b", "a.config", "a.config.notes"] {
+            for name in ["a.", ".a", "a..0", "a.config", "a.config.notes", "list.0"] {
                 compare_doc_error(reader, cut, name, StateError::UnsupportedProjection).await;
                 compare_doc_error(outsider, cut, name, StateError::Denied).await;
             }
             compare_doc_error(reader, cut, "a.missing", StateError::StoreNotFound).await;
-            for name in ["a", "a.b", "config.notes"] {
+            for name in ["a", "a.0", "config.notes"] {
                 let native = reader.read_doc(cut, name).await?;
                 let bounded = reader.read_doc_bounded(cut, name, limits()).await?;
                 assert_eq!(bounded.value, native.value);

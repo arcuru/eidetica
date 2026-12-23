@@ -6,7 +6,8 @@ use eidetica::{
     Database, DatabaseKey, Error, ID, Instance, NewAccount, Snapshot,
     auth::{AuthKey, KeyHint, Permission, PrivateKey, SigKey},
     backend::database::InMemory,
-    crdt::{Codec, Doc},
+    constants::INDEX,
+    crdt::{Codec, Doc, doc::List},
     service::read_v1::{ReadClient, ReadError, ReadServer},
     state::{ReadContext, ReadScope, StateError, StateOperation, StateReader},
     store::{DocStore, PasswordStore, Registered, StructuredStore, Table, schema::StructuredType},
@@ -150,7 +151,15 @@ async fn read_state_classifies_dotted_stores_at_the_requested_cut()
         let index = tx.get_index().await?;
         index.set_entry("a", DocStore::type_id(), config).await?;
         index
-            .set_entry("a.b", DocStore::type_id(), Doc::new())
+            .set_entry("a.0", DocStore::type_id(), Doc::new())
+            .await?;
+        let mut row = Doc::new();
+        row.set("type", DocStore::type_id());
+        let mut list = List::new();
+        list.push(row);
+        tx.get_store::<DocStore>(INDEX)
+            .await?
+            .set("list", list)
             .await
     })
     .await?;
@@ -169,7 +178,7 @@ async fn read_state_classifies_dotted_stores_at_the_requested_cut()
     const MAX_BYTES: usize = 64 * 1024;
     let outsider = DatabaseKey::new(PrivateKey::generate());
     for cut in [&literal, &absent] {
-        for name in ["a.", ".a", "a..b", "a.config", "a.config.notes"] {
+        for name in ["a.", ".a", "a..0", "a.config", "a.config.notes", "list.0"] {
             let result = client.read_state(&owner, cut, name, MAX_BYTES).await;
             assert!(
                 matches!(result, Err(ReadError::Unsupported)),
@@ -182,7 +191,7 @@ async fn read_state_classifies_dotted_stores_at_the_requested_cut()
         }
         assert!(
             client
-                .read_state(&owner, cut, "a.b", MAX_BYTES)
+                .read_state(&owner, cut, "a.0", MAX_BYTES)
                 .await?
                 .value
                 .is_empty()
