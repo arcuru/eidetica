@@ -1178,25 +1178,51 @@ mod blob_budget_tests {
             .bind("127.0.0.1:0")
             .build_sync()
             .unwrap();
-        server.start_server(handler).await.unwrap();
-        let addr = server.get_server_address().unwrap();
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(8192).unwrap();
-        let mut peer = socket.connect(addr.parse().unwrap()).await.unwrap();
+        server.start_server(handler.clone()).await.unwrap();
+        let addr = server.get_server_address().unwrap().parse().unwrap();
         let request = serde_json::to_string(&BlobRangeRequest {
             cid,
             start: 0,
             end: len as u64,
         })
         .unwrap();
-        peer.write_all(format!("POST /api/v0/blob HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request}", request.len()).as_bytes()).await.unwrap();
-        let mut peer = BufReader::new(peer);
-        let mut status = String::new();
-        timeout(REQUEST_TIMEOUT, peer.read_line(&mut status))
+        let stall = async |addr| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(8192).unwrap();
+            let mut peer = socket.connect(addr).await.unwrap();
+            let post = format!(
+                "POST /api/v0/blob HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request}",
+                request.len()
+            );
+            peer.write_all(post.as_bytes()).await.unwrap();
+            let mut peer = BufReader::new(peer);
+            let mut status = String::new();
+            timeout(REQUEST_TIMEOUT, peer.read_line(&mut status))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+            peer
+        };
+        let peer = stall(addr).await;
+        let shared = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shared_addr = shared.local_addr().unwrap();
+        let app = Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .merge(HttpTransport::create_router(handler));
+        let (stop, stopped) = oneshot::channel();
+        let serving = tokio::spawn(HttpTransport::serve(shared, app, async move {
+            stopped.await.unwrap();
+        }));
+        let shared_peer = stall(shared_addr).await;
+        assert_eq!(slots.available_permits(), 2);
+        // Draining the shared listener must release only its own response.
+        stop.send(()).unwrap();
+        timeout(Duration::from_secs(5), serving)
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
-        assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
         assert_eq!(slots.available_permits(), 3);
         // Leave the receive window closed across the production write deadline.
         tokio::time::pause();
@@ -1206,15 +1232,17 @@ mod blob_budget_tests {
             .await
             .expect("the backing allocation must be released without the peer reading")
             .unwrap();
-        let mut remaining = Vec::new();
-        timeout(Duration::from_secs(5), peer.read_to_end(&mut remaining))
-            .await
-            .expect("the stalled connection must close")
-            .unwrap();
-        assert!(
-            remaining.len() < len,
-            "the transfer must have been cancelled"
-        );
+        for mut reader in [peer, shared_peer] {
+            let mut remaining = Vec::new();
+            timeout(Duration::from_secs(5), reader.read_to_end(&mut remaining))
+                .await
+                .expect("the stalled connection must close")
+                .unwrap();
+            assert!(
+                remaining.len() < len,
+                "the transfer must have been cancelled"
+            );
+        }
         server.stop_server().await.unwrap();
     }
 
