@@ -174,15 +174,15 @@ impl<'a, S: Store> StoreFold<'a, S> {
         };
         for entry in difference.entries {
             checkpoint(budget.deadline)?;
-            if !entry.in_tree(&self.database) || !entry.in_subtree(&self.store) {
-                return Err(ReadError::InvalidData("foreign Store contribution"));
-            }
-            // id_ref can encode and hash a cold Entry. Bound that work first
-            // and charge the intact Entry exactly once, including other Stores.
+            // in_tree can fall back to hashing a cold Entry. Bound that work
+            // first and charge the intact Entry exactly once, including other Stores.
             let bytes = entry
                 .bounded_canonical_len(budget.max_bytes)
                 .ok_or(ReadError::LocalLimit)?;
             charge(&mut budget.max_bytes, bytes)?;
+            if !entry.in_tree(&self.database) || !entry.in_subtree(&self.store) {
+                return Err(ReadError::InvalidData("foreign Store contribution"));
+            }
             let id = entry.id_ref();
             let height = entry
                 .subtree_height(&self.store)

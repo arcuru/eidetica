@@ -849,6 +849,50 @@ async fn malformed_difference_never_replaces_committed_prefix() {
         ));
         assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
     }
+    // A foreign Tree's Entry would force in_tree to hash a cold Entry.
+    // Refuse it on byte budget first, but still enforce membership if it fits.
+    let (foreign_instance, foreign_db, foreign_key) = database().await;
+    let foreign_cut = append(&foreign_db, None, "foreign").await;
+    let foreign_delta = StateReader::new(&foreign_instance, &foreign_key)
+        .read_store_difference(&foreign_cut, "x", &Snapshot::default(), limits())
+        .await
+        .unwrap();
+    assert_eq!(foreign_delta.entries.len(), 1);
+    let foreign_json = serde_json::to_vec(&foreign_delta.entries[0]).unwrap();
+    let tips = fold.committed.tips.clone();
+    let heights = fold.committed.heights.clone();
+    let last = fold.committed.last.clone();
+    for max_bytes in [0, limits().max_bytes] {
+        let mut delta = difference().await.unwrap();
+        delta.entries[0] = serde_json::from_slice(&foreign_json).unwrap();
+        let error = fold
+            .finish(
+                &third,
+                first.snapshot(),
+                delta,
+                ReadLimits {
+                    max_bytes,
+                    ..limits()
+                },
+                ready(Ok(())),
+            )
+            .await
+            .err()
+            .expect("foreign contribution must be refused");
+        assert!(
+            matches!(
+                (max_bytes, &error),
+                (0, ReadError::LocalLimit)
+                    | (1.., ReadError::InvalidData("foreign Store contribution"))
+            ),
+            "byte budget {max_bytes}: {error:?}"
+        );
+        assert_eq!(*fold.committed.state.0.lock().unwrap(), ["first"]);
+        assert_eq!(fold.committed.tips, tips);
+        assert_eq!(fold.committed.heights, heights);
+        assert_eq!(fold.committed.last, last);
+    }
+
     let delta = difference().await.unwrap();
     assert_eq!(delta.entries.len(), 2);
     let bytes = delta
