@@ -70,10 +70,11 @@ for (root, tips) in observations {
 The owned listing does not borrow the session, so callers can release a session lock between probes.
 Each probe must use the session that created the listing and checks current Account and target Read independently, using only keys held by that session.
 The rows are a snapshot, not a live view.
-If the inventory changes or the caller supplies a different session (even another login to the same Account), the probe returns `AccountError::StaleInventory`.
+A probe returns `AccountError::StaleInventory` if a freshness check finds a different inventory or the caller supplies a different session (even another login to the same Account).
 Discard the listing and any partial results, then call `store_tip_listing()` again on the session that will perform the probes.
 
 Native sessions compare the full local record before and after each successful observation, including over the service connection.
+These checks cannot detect an intervening change that restores the same bytes before the next check.
 This saves decoding, not transfer volume. Caller-held sessions compare immutable session state instead.
 The extra reads and Account checks can cost more than decoding: in the `store_tip_listing_profile` comparison, the listing was faster for 256 targets on embedded SQLite, but slower for 3, 16 and 64 targets and at all four sizes over a Unix socket.
 Measure with your own inventory and transport before switching.

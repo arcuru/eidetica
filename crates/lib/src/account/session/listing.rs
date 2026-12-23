@@ -92,7 +92,8 @@ impl StoreTipListing {
     ///
     /// Returns [`AccountError::StaleInventory`] if the supplied session did not
     /// create the listing (including another login to the same Account) or if
-    /// the local inventory has changed.
+    /// a freshness check finds a different local inventory. Native checks
+    /// compare record bytes, not a revision counter.
     pub async fn try_verified_store_tips(
         &self,
         session: &AccountSession,
