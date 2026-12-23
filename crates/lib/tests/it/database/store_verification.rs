@@ -801,6 +801,162 @@ async fn test_scoped_demotion_follows_only_proof_dependencies() {
 }
 
 #[tokio::test]
+async fn test_scoped_demotion_ignores_replaced_pending_dependencies() {
+    use eidetica::{
+        auth::{
+            AuthSettings,
+            types::{DelegatedTreeRef, PermissionBounds, TreeReference},
+        },
+        database::scoped::Need,
+    };
+
+    let f = Fixture::new().await;
+    let engine = f.instance.backend().local_engine().unwrap();
+    let make_source = async || {
+        let db = Database::create(&f.instance, f.key.clone(), Doc::new())
+            .await
+            .unwrap();
+        db.verify_scoped(&Snapshot::from([db.root_id().clone()]), Selection::All)
+            .await
+            .unwrap();
+        db
+    };
+    // Settings checks pointers in root ID order. Once the first pointer is
+    // rejected, neither of the later sources is consulted on that branch.
+    let mut sources = [
+        make_source().await,
+        make_source().await,
+        make_source().await,
+    ];
+    sources.sort_by_key(|db| db.root_id().clone());
+    let [rejecting, former, retained] = &sources;
+    let source = Fixture {
+        instance: f.instance.clone(),
+        db: rejecting.clone(),
+        key: f.key.clone(),
+    };
+    let bad_tip = source.build_entry(std::slice::from_ref(rejecting.root_id()), 1, |builder| {
+        builder.set_metadata_mut(br#"{"settings_tips":[],"entropy":null}"#.to_vec());
+        builder.set_subtree_data_mut("data", b"{}".to_vec());
+    });
+    let bad_id = bad_tip.id();
+    engine.put(bad_tip).await.unwrap();
+
+    let settings_child = |pointers: &[(&ID, &ID)]| {
+        let mut auth = AuthSettings::new();
+        for &(root, tip) in pointers {
+            auth.add_delegated_tree(DelegatedTreeRef {
+                tree: TreeReference {
+                    root: root.clone(),
+                    tips: vec![tip.clone()],
+                },
+                permission_bounds: PermissionBounds {
+                    min: None,
+                    max: Permission::Read,
+                },
+            })
+            .unwrap();
+        }
+        let mut delta = Doc::new();
+        delta.set("auth", auth.as_doc().clone());
+        let root = f.db.root_id();
+        f.build_entry(std::slice::from_ref(root), 1, |builder| {
+            builder.set_subtree_data_mut(SETTINGS, serde_json::to_vec(&delta).unwrap());
+            builder.set_subtree_parents_mut(SETTINGS, vec![root.clone()]);
+            builder.set_subtree_height_mut(SETTINGS, Some(1));
+        })
+    };
+    let pending = settings_child(&[
+        (rejecting.root_id(), &bad_id),
+        (former.root_id(), former.root_id()),
+        (retained.root_id(), retained.root_id()),
+    ]);
+    let sibling = settings_child(&[(retained.root_id(), retained.root_id())]);
+    let pending_id = pending.id();
+    let sibling_id = sibling.id();
+    let sibling_cut = Snapshot::from([sibling_id.clone()]);
+    let cut = Snapshot::from([pending_id.clone(), sibling_id.clone()]);
+    engine.put(pending).await.unwrap();
+    engine.put(sibling).await.unwrap();
+    let report = f.db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert_eq!(
+        report.entries[&pending_id].shared,
+        Decision::Pending(vec![Need::Shared {
+            database: rejecting.root_id().clone(),
+            entry: bad_id.clone(),
+        }])
+    );
+    assert_eq!(report.entries[&sibling_id].shared, Decision::Accepted);
+
+    let rejected = Decision::Invalid(Rejection::HistoricalAuthority);
+    let proof = rejecting
+        .verify_scoped(&Snapshot::from([bad_id.clone()]), Selection::All)
+        .await
+        .unwrap();
+    assert_eq!(proof.entries[&bad_id].shared, rejected);
+    let report = f.db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert_eq!(report.entries[&pending_id].shared, rejected);
+    let tree = f.db.root_id();
+    assert_eq!(
+        engine
+            .scoped_shared_snapshot(tree, report.generation)
+            .await
+            .unwrap(),
+        sibling_cut
+    );
+
+    f.instance
+        .demote_to_unverified(former.root_id(), former.root_id())
+        .await
+        .unwrap();
+    let generation = engine.scoped_generation().await.unwrap();
+    assert_eq!(
+        engine
+            .scoped_shared_snapshot(tree, generation)
+            .await
+            .unwrap(),
+        sibling_cut
+    );
+    assert_eq!(
+        engine
+            .scoped_required_snapshot(tree, generation)
+            .await
+            .unwrap(),
+        Snapshot::EMPTY
+    );
+    assert_eq!(
+        engine
+            .scoped_decision(&pending_id, generation)
+            .await
+            .unwrap()
+            .unwrap()
+            .shared,
+        rejected
+    );
+
+    // The same replacement must not remove the edge still used by the sibling.
+    f.instance
+        .demote_to_unverified(retained.root_id(), retained.root_id())
+        .await
+        .unwrap();
+    let generation = engine.scoped_generation().await.unwrap();
+    assert_eq!(
+        engine
+            .scoped_shared_snapshot(tree, generation)
+            .await
+            .unwrap(),
+        Snapshot::EMPTY
+    );
+    assert_eq!(
+        engine
+            .scoped_required_snapshot(tree, generation)
+            .await
+            .unwrap(),
+        sibling_cut
+    );
+}
+
+#[tokio::test]
 async fn test_scoped_named_reads_retry_but_do_not_gain_an_independent_branch() {
     let f = Fixture::new().await;
     let tx = f.db.new_transaction().await.unwrap();
