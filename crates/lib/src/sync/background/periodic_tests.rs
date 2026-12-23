@@ -35,6 +35,7 @@ impl LocalPeer {
             retry_queue: Vec::new(),
             command_rx,
             blob_tasks: JoinSet::new(),
+            outbound_blob_slots: instance.outbound_blob_slots(),
         };
         engine.transport_manager.add(
             "http",
