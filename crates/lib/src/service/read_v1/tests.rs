@@ -1,6 +1,6 @@
 use std::{
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
@@ -738,6 +738,7 @@ enum TableScript {
     BadData(&'static [u8]),
     MissingTerminal,
     ExtraFrame,
+    DuplicateTerminal,
     LostTrailers,
     Failure(Outcome),
 }
@@ -823,7 +824,7 @@ impl HttpBody for FramedBody {
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
         if let Some(frame) = self.queued.take() {
             return Poll::Ready(Some(Ok(frame)));
@@ -929,7 +930,7 @@ impl reads_server::Reads for Script {
             let tail = input.message().await?;
             assert!(tail.is_none());
             if matches!(script, Script::DeniedAfterProof) {
-                yield frame(Frame::End(End { outcome: Outcome::Denied.into(), context: None }));
+                yield frame(Frame::End(End { outcome: Outcome::Denied.into(), context: None, table: None }));
                 return;
             }
             let mut context = plan.wire_context(PRODUCER, &Cut::from([plan.database.clone()]));
@@ -976,6 +977,9 @@ impl reads_server::Reads for Script {
                     }
                 };
                 if let TableScript::WrongEnd(mutate) = script { mutate(&mut end); }
+                if matches!(script, TableScript::DuplicateTerminal) {
+                    yield frame(Frame::End(end.clone()));
+                }
                 yield frame(Frame::End(end));
                 if matches!(script, TableScript::ExtraFrame) {
                     yield frame(Frame::Data(vec![0]));
@@ -1078,8 +1082,9 @@ async fn scripted_read_with(
 ) -> Result<super::Source, ReadError> {
     with_script_with_status(
         script,
-        initial_ok,
-        omit_trailers,
+        initial,
+        completion,
+        framing,
         |client: ReadClient| async move {
             let db = ID::parse(FIXTURE_DB).unwrap();
             if let Some(max_bytes) = state_max_bytes {
@@ -1101,13 +1106,21 @@ async fn scripted_read_with(
 }
 
 async fn with_script<T>(script: Script, run: impl AsyncFnOnce(ReadClient) -> T) -> T {
-    with_script_with_status(script, false, false, run).await
+    with_script_with_status(
+        script,
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+        run,
+    )
+    .await
 }
 
 async fn with_script_with_status<T>(
     script: Script,
-    initial_ok: bool,
-    omit_trailers: bool,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
+    framing: ResponseFraming,
     run: impl AsyncFnOnce(ReadClient) -> T,
 ) -> T {
     let dir = tempfile::tempdir().unwrap();
@@ -1178,6 +1191,46 @@ async fn scripted_table(script: Script) -> Result<super::TablePage, ReadError> {
             .await
     })
     .await
+}
+
+#[tokio::test]
+async fn table_sdk_requires_complete_framing_and_one_ok_status() {
+    use ResponseFraming::*;
+    use ResponseStatus::{Conflicting, DuplicateOk, MissingTrailers, Original as Clean};
+
+    for (initial, completion, framing, valid) in [
+        (Clean, Clean, Chunked, true),
+        (Clean, Clean, PartialHeader, false),
+        (Clean, Clean, PartialPayload, false),
+        (Clean, MissingTrailers, Original, false),
+        (Clean, DuplicateOk, Original, false),
+        (Clean, Conflicting, Original, false),
+        (DuplicateOk, Clean, Original, false),
+    ] {
+        let result = with_script_with_status(
+            Script::Table(TableScript::Complete),
+            initial,
+            completion,
+            framing,
+            |client: ReadClient| async move {
+                let (base, target) = table_cuts();
+                client
+                    .read_table(&key(), &target, "rows", Some(&base), TABLE_BUDGET, None)
+                    .await
+            },
+        )
+        .await;
+        if valid {
+            let page = result.unwrap();
+            assert_eq!(page.rows.len(), 1);
+            assert!(matches!(page.disposition, super::TableDisposition::More(_)));
+        } else {
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "{initial:?}, {completion:?}, {framing:?}: {result:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1280,6 +1333,7 @@ async fn table_sdk_rejects_mismatched_context_and_completion() {
         BadData(b"\x09\x0a\x01\xff\x1a\x04null"),
         BadData(b"\x08\x0a\x00\x1a\x04NULL"),
         ExtraFrame,
+        DuplicateTerminal,
         Failure(Outcome::StoreNotFound),
     ] {
         let result = scripted_table(Script::Table(script)).await;
