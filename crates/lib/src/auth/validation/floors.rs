@@ -323,21 +323,17 @@ impl<'a> DerivedFloors<'a> {
             }
             Err(e) => return Err(e),
         };
-        if !entries.iter().any(|entry| entry.id_ref() == root) {
-            // A hole can hide the path to the mandatory root, not its
-            // identity. A complete walk must reach the root itself.
-            let invalid = || AuthError::InvalidDelegationTips {
+        // A complete walk must reach the root. A hole remains the retry
+        // boundary unless the mandatory root behind it is already rejected.
+        if !entries.iter().any(|entry| entry.id_ref() == root)
+            && (pending.is_empty()
+                || proof_status(backend, root, root, evidence).await? == VerificationStatus::Failed)
+        {
+            return Err(AuthError::InvalidDelegationTips {
                 tree_id: root.clone(),
                 claimed_tips: tips.tips().to_vec(),
-            };
-            if pending.is_empty() {
-                return Err(invalid().into());
             }
-            match proof_status(backend, root, root, evidence).await? {
-                VerificationStatus::Failed => return Err(invalid().into()),
-                VerificationStatus::Unverified => pending.push(root.clone()),
-                VerificationStatus::Verified => {}
-            }
+            .into());
         }
         // A complete walk proves noncoverage even if a target itself is
         // missing or some held entries still await authentication. A hole
