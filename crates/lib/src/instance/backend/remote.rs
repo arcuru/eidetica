@@ -337,6 +337,23 @@ impl Backend for RemoteBackend {
         })
     }
 
+    async fn delegation_floor(&self, tree: &ID, cut: &Snapshot, root: &ID) -> Result<Snapshot> {
+        self.conn
+            .delegation_floor(tree.clone(), self.identity(), cut.clone(), root.clone())
+            .await
+    }
+
+    async fn covers_snapshot(
+        &self,
+        tree: &ID,
+        from: &Snapshot,
+        targets: &Snapshot,
+    ) -> Result<bool> {
+        self.conn
+            .covers_snapshot(tree.clone(), self.identity(), from.clone(), targets.clone())
+            .await
+    }
+
     async fn put(&self, entry: Entry) -> Result<()> {
         let tree_root = entry.root().unwrap_or_else(|| entry.id());
         self.conn

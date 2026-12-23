@@ -205,6 +205,8 @@ struct RemoteConnectionInner {
     closed: AtomicBool,
     /// Reader task cancellation, used when the connection is retired.
     reader_abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    #[cfg(feature = "testing")]
+    entry_payloads: std::sync::atomic::AtomicUsize,
 }
 
 impl RemoteConnectionInner {
@@ -405,6 +407,8 @@ impl RemoteConnection {
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             reader_abort: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
+            entry_payloads: Default::default(),
         });
 
         // Spawn the reader task. It holds an Arc clone of `inner` so the
@@ -532,9 +536,24 @@ impl RemoteConnection {
         rx.await.map_err(|_| connection_aborted())
     }
 
+    /// Entry bodies received in point and batch reads on this connection.
+    #[cfg(feature = "testing")]
+    pub fn entry_payload_count(&self) -> usize {
+        self.inner.entry_payloads.load(Ordering::Relaxed)
+    }
+
     /// Send a request and convert error responses to `crate::Error`.
     pub(crate) async fn request_ok(&self, req: ServiceRequest) -> crate::Result<ServiceResponse> {
         let resp = self.request(req).await?;
+        #[cfg(feature = "testing")]
+        self.inner.entry_payloads.fetch_add(
+            match &resp {
+                ServiceResponse::Entry(_) => 1,
+                ServiceResponse::Entries(entries) => entries.len(),
+                _ => 0,
+            },
+            Ordering::Relaxed,
+        );
         match resp {
             ServiceResponse::Error(e) => Err(service_error_to_eidetica_error(e)),
             ServiceResponse::Unsupported => Err(crate::Error::Io(std::io::Error::new(
@@ -1351,6 +1370,42 @@ impl RemoteConnection {
         }
     }
 
+    pub(crate) async fn delegation_floor(
+        &self,
+        root_id: ID,
+        identity: SigKey,
+        cut: Snapshot,
+        root: ID,
+    ) -> crate::Result<Snapshot> {
+        match self
+            .db_request(root_id, identity, DatabaseOp::DelegationFloor { cut, root })
+            .await?
+        {
+            ServiceResponse::Ids(floor) => Ok(floor),
+            other => Err(unexpected_response("Ids", &other)),
+        }
+    }
+
+    pub(crate) async fn covers_snapshot(
+        &self,
+        root_id: ID,
+        identity: SigKey,
+        from: Snapshot,
+        targets: Snapshot,
+    ) -> crate::Result<bool> {
+        match self
+            .db_request(
+                root_id,
+                identity,
+                DatabaseOp::CoversSnapshot { from, targets },
+            )
+            .await?
+        {
+            ServiceResponse::SnapshotCovered(covered) => Ok(covered),
+            other => Err(unexpected_response("SnapshotCovered", &other)),
+        }
+    }
+
     /// Resolve cached state, returning its opaque server-issued view onto the published record set.
     pub async fn resolve_store_state(
         &self,
@@ -1820,6 +1875,8 @@ mod tests {
             subscriptions: std::sync::Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             reader_abort: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
+            entry_payloads: Default::default(),
         });
         (
             RemoteConnection {

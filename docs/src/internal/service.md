@@ -251,6 +251,8 @@ Every storage operation rides a single `DatabaseOp` enum carried in `Authenticat
 | `GetStoreTipsUpToEntries { store, .. }`         | Store tips reachable from given main-tree entry IDs. Read.                                                                                                                       |
 | `TryVerifiedStoreSnapshot { store }`            | Indexed tips of one named Store, with Read on an existing database. Returns `Ok` without IDs when the index cannot answer; never reconstructs Store tips from history.           |
 | `ComputeMergeState { store, .. }`               | Lowest common ancestor + path to tip entries in a store DAG, fused into one RPC. Read.                                                                                           |
+| `DelegationFloor { cut, root }`                 | Inherited delegation observations for `root`, as IDs. Requires current Read on an existing database and an exact match with its current Verified cut.                            |
+| `CoversSnapshot { from, targets }`              | Whether `from` reaches every target. Requires current Read on an existing database and Verified tips belonging to it in both snapshots.                                          |
 | `GetEntry { id }`                               | Fetch a single entry by id (gating tree resolved server-side post-fetch). Read.                                                                                                  |
 | `VerifyEntrySignature { id }`                   | Re-run native historical authentication for one Entry; target and delegated-proof Read gates apply.                                                                              |
 | `CreateTicket`                                  | Build a point-in-time database locator after the request is gated for Read on the target database.                                                                               |
@@ -262,6 +264,10 @@ The Entry must belong to the requested database; the session-keyset-validated ac
 The 10-step/64-tip bounds are checked before delegated Read queries.
 The verdict does not set verification status, acquire missing evidence or fall back to privileged reads; access gates may still perform their normal opportunistic verification.
 Legacy v0 peers must upgrade before using these operations.
+
+`DelegationFloor` and `CoversSnapshot` are additive v0.1 operations.
+Coverage is an explicit boolean; missing or unverified evidence is an error, not a negative verdict.
+A v0.1 peer without either operation returns `Unsupported`; the client does not fall back to fetching history.
 
 Operations deliberately **not** exposed over the wire — `update_verification_status`, `get_instance_secrets`, `all_roots`, and raw verification-status/enumeration queries — live on the concrete local `BackendImpl` engine (reached via `Backend::local_engine`), so a `RemoteBackend` simply does not provide them.
 
@@ -285,6 +291,7 @@ Published views and private builds use opaque random tokens stored only in the c
 | `TransactionContext(TransactionContext)`                      | Parent tips + settings, response to `DatabaseOp::BeginTransaction`  |
 | `CrdtValue(WireCrdtValue)`                                    | Materialized merged state, response to `DatabaseOp::GetStoreState`  |
 | `MergeState(MergeState)`                                      | LCA + path, response to `DatabaseOp::ComputeMergeState`             |
+| `SnapshotCovered(bool)`                                       | Ancestry coverage verdict, response to `DatabaseOp::CoversSnapshot` |
 | `DatabaseTicket(DatabaseTicket)`                              | Point-in-time locator, response to `DatabaseOp::CreateTicket`       |
 | `InstanceMetadata(Option<InstanceMetadata>)`                  | Optional instance metadata                                          |
 | `TrustedLoginChallenge { challenge, login_id, account_info }` | Challenge bytes + the user's full record (login)                    |

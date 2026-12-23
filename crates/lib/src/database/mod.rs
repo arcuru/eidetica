@@ -78,17 +78,27 @@ enum PinnedSettings {
 /// delegated snapshot resolution so both paths classify missing history and
 /// deserialize settings identically.
 pub(crate) fn fold_settings_entries(entries: &[Entry]) -> Result<AuthSettings> {
-    let mut settings_doc = Doc::default();
+    let doc = fold_settings_doc(Doc::default(), entries.iter())?;
+    Ok(auth_from_settings(&doc))
+}
+
+pub(crate) fn fold_settings_doc<'a>(
+    mut doc: Doc,
+    entries: impl Iterator<Item = &'a Entry>,
+) -> Result<Doc> {
     for entry in entries {
         if let Ok(data) = entry.data(SETTINGS) {
-            let part = Doc::decode(data)?;
-            settings_doc = settings_doc.merge(&part)?;
+            doc = doc.merge(&Doc::decode(data)?)?;
         }
     }
-    Ok(match settings_doc.get("auth") {
+    Ok(doc)
+}
+
+pub(crate) fn auth_from_settings(settings_doc: &Doc) -> AuthSettings {
+    match settings_doc.get("auth") {
         Some(crate::crdt::doc::Value::Doc(auth_doc)) => auth_doc.clone().into(),
         _ => AuthSettings::new(),
-    })
+    }
 }
 
 /// Summary of a [`Database::verify`] pass.

@@ -4,14 +4,16 @@
 //! identity's member keys. Its root ID is the stable address used by delegations.
 
 use crate::{
-    Database, Result,
+    Database, Result, Snapshot,
     account::{Account, AccountSigner},
     auth::{
         crypto::{PrivateKey, PublicKey},
+        errors::AuthError,
         settings::AuthSettings,
         types::{
             AuthKey, DelegatedTreeRef, DelegationStep, PermissionBounds, SigKey, TreeReference,
         },
+        validation::{delegation::MAX_DELEGATION_TIPS, floors::DerivedFloors},
     },
     entry::ID,
     sync::DatabaseTicket,
@@ -35,6 +37,20 @@ pub enum IdentityRegistration {
     Active(Identity),
     /// Approval or its synced state is still pending; activate explicitly later.
     Pending,
+}
+
+/// The local result for one database in an [`AccountSession`](super::AccountSession) sweep.
+#[derive(Debug)]
+pub enum DelegationAdvance {
+    /// The empty signed data entry was committed locally.
+    Updated(ID),
+    /// The effective floor already covered the chosen cut; nothing was appended.
+    AlreadyCovered,
+    /// The locally inspected Verified settings had no direct declaration for this Identity.
+    /// This is not a proof of Read permission.
+    Skipped,
+    /// No advance was confirmed. The cause is retained for this database.
+    Failed(crate::Error),
 }
 
 impl Identity {
@@ -75,12 +91,136 @@ impl Identity {
     /// Open a database specifically through this identity root.
     ///
     /// Direct and global paths for the same public key are deliberately ignored:
-    /// the selected path must start at this identity's root.
+    /// the selected path must start at this identity's root. The Identity itself
+    /// is not a valid target; use [`Self::database`] to access it directly.
     pub async fn open_database(&self, root_id: &ID) -> Result<Database> {
+        let cut = self.database.snapshot().await?;
+        self.open_database_at(root_id, &cut).await
+    }
+
+    pub(super) async fn open_database_at(&self, root_id: &ID, cut: &Snapshot) -> Result<Database> {
+        if root_id == self.root_id() {
+            return Err(AuthError::InvalidDelegationStep {
+                reason: "An Identity cannot be its own delegation target".to_owned(),
+            }
+            .into());
+        }
+        self.validate_delegation_cut(cut)?;
         let instance = self.database.instance()?;
         self.signer
-            .with_identity(self.delegation_key().await?)
+            .with_identity(self.delegation_key_at(cut.tips().to_vec()))
             .open_database(&instance, root_id)
+            .await
+    }
+
+    /// Advance a directly delegating database's causal floor with an empty
+    /// data entry signed through this exact Identity at its Verified snapshot.
+    ///
+    /// Returns the entry ID, or `None` if the effective floor already covers
+    /// that snapshot. A write needs effective delegated Write permission.
+    /// This never edits Settings or falls back to a direct key. The result
+    /// describes the local operation, not acceptance by other replicas.
+    ///
+    /// Returns an error for the Identity's own root, a cut with too many tips,
+    /// or a cut incomparable with the existing floor (for example, if each
+    /// misses an Identity branch from the other).
+    pub async fn advance_delegation(&self, root_id: &ID) -> Result<Option<ID>> {
+        let cut = Self::required_cut(&self.database).await?;
+        let target = self.open_database_at(root_id, &cut).await?;
+        self.advance_opened_delegation(&target, &cut).await
+    }
+
+    pub(super) async fn delegation_cut(&self) -> Result<Snapshot> {
+        let cut = Self::required_cut(&self.database).await?;
+        self.validate_delegation_cut(&cut)?;
+        Ok(cut)
+    }
+
+    fn validate_delegation_cut(&self, cut: &Snapshot) -> Result<()> {
+        if cut.len() > MAX_DELEGATION_TIPS {
+            return Err(AuthError::DelegationTipsTooMany {
+                tree_id: self.root_id().clone(),
+                len: cut.len(),
+                max: MAX_DELEGATION_TIPS,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    // Both handles are opened internally with the default Verified read scope.
+    pub(super) async fn required_cut(db: &Database) -> Result<Snapshot> {
+        let cut = db.snapshot().await?;
+        if cut.is_empty() {
+            return Err(AuthError::DelegatedTreeUnsynced {
+                tree_id: db.root_id().clone(),
+                missing: vec![db.root_id().clone()],
+            }
+            .into());
+        }
+        Ok(cut)
+    }
+
+    // `target` must have been opened through `open_database_at` at `cut`.
+    pub(super) async fn advance_opened_delegation(
+        &self,
+        target: &Database,
+        cut: &Snapshot,
+    ) -> Result<Option<ID>> {
+        let parents = Self::required_cut(target).await?;
+        let settings = target.auth_settings_at(&parents).await?;
+        let declaration = settings.get_delegated_tree(self.root_id())?;
+        let floor = DerivedFloors::at_verified_frontier(target, &parents, &declaration).await?;
+        if self.covers(&floor, cut).await? {
+            return Ok(None);
+        }
+        if !self.covers(cut, &floor).await? {
+            return Err(AuthError::DelegationSnapshotRegressed {
+                tree_id: Box::new(self.root_id().clone()),
+                claimed_tips: cut.tips().to_vec(),
+            }
+            .into());
+        }
+
+        // Avoid submitting a known read-only write to a connected daemon.
+        // The commit still runs ordinary signature, floor and permission checks.
+        let member = self
+            .database
+            .auth_settings_at(cut)
+            .await?
+            .get_key_by_pubkey(&self.key_id)?;
+        if !member.is_active()
+            || !member
+                .permissions()
+                .clamp_to_bounds(&declaration.permission_bounds)
+                .can_write()
+        {
+            return Err(AuthError::PermissionDenied {
+                reason: format!(
+                    "Identity {} does not grant Write on {} at this cut",
+                    self.root_id(),
+                    target.root_id()
+                ),
+            }
+            .into());
+        }
+        // Anchor both the preflight and the signed entry to the same parents.
+        // If another writer races, its branch is not overwritten.
+        target
+            .new_transaction_at(&parents)
+            .await?
+            .commit()
+            .await
+            .map(Some)
+    }
+
+    async fn covers(&self, frontier: &Snapshot, tips: &Snapshot) -> Result<bool> {
+        if frontier == tips {
+            return Ok(true);
+        }
+        self.database
+            .ops()
+            .covers_snapshot(self.root_id(), frontier, tips)
             .await
     }
 

@@ -7,9 +7,10 @@ use async_trait::async_trait;
 use super::{Backend, MergeSlice};
 use crate::{
     Result,
+    auth::{AuthError, validation::floors::DerivedFloors},
     backend::{
-        BackendImpl, InstanceMetadata, RecordMutations, RecordPage, RecordRange, RecordView,
-        StagingToken, StoreStateRequest, VerificationStatus,
+        BackendImpl, InstanceMetadata, Reachability, RecordMutations, RecordPage, RecordRange,
+        RecordView, StagingToken, StoreStateRequest, VerificationStatus,
     },
     entry::{Entry, ID},
     instance::WriteSource,
@@ -135,6 +136,33 @@ impl Backend for LocalBackend {
             None => Vec::new(),
         };
         Ok(MergeSlice { merge_base, path })
+    }
+
+    async fn delegation_floor(&self, tree: &ID, cut: &Snapshot, root: &ID) -> Result<Snapshot> {
+        Ok(DerivedFloors::at_verified_cut(self.0.clone(), tree, cut)
+            .await?
+            .floor_for(root))
+    }
+
+    async fn covers_snapshot(
+        &self,
+        tree: &ID,
+        from: &Snapshot,
+        targets: &Snapshot,
+    ) -> Result<bool> {
+        match self
+            .0
+            .check_targets_reachable_from(tree, from.tips(), targets.tips())
+            .await?
+        {
+            Reachability::Reachable => Ok(true),
+            Reachability::Unreachable => Ok(false),
+            Reachability::Indeterminate { missing } => Err(AuthError::DelegatedTreeUnsynced {
+                tree_id: tree.clone(),
+                missing,
+            }
+            .into()),
+        }
     }
 
     async fn put(&self, entry: Entry) -> Result<()> {

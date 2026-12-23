@@ -45,6 +45,41 @@ To change the key selected for a tracked Identity, generate a new local key and 
 
 `forget_identity(name)` removes only this login's local tracking and selection. It does not revoke a key, delete the Identity, drop its Account reference, disable database sharing, or rebind existing handles. A revoked member can still have public Read, and revocation is not an instant rewrite of every peer's view or of historical authority. See [what unlinking, forgetting and revoking change](linked_accounts.md#unlink-forget-or-revoke).
 
+## Advance the Identity floor after a membership change
+
+After verifying a change such as a revocation, a remaining member with effective delegated Write can record the new Identity Snapshot on a target. The member signs an empty data entry through that exact Identity, never a direct grant. The entry advances the [causal floor](../design/authentication.md#causal-snapshot-validation) for descendant signatures and the Identity history used by peer sync. It leaves Settings, including the configured pointer and permission bounds, unchanged.
+
+Choose one target or explicitly sweep the databases in `AccountSession::databases()`:
+
+```rust,no_run
+use eidetica::{AccountSession, ID, Result, account::{DelegationAdvance, Identity}};
+
+async fn advance_one(identity: &Identity, target: &ID) -> Result<()> {
+    if let Some(entry) = identity.advance_delegation(target).await? {
+        println!("{target}: committed {entry}");
+    } // None means already covered.
+    Ok(())
+}
+
+async fn advance_tracked(session: &AccountSession) -> Result<()> {
+    for (target, outcome) in session.advance_delegations("team").await? {
+        match outcome {
+            DelegationAdvance::Updated(id) => println!("{target}: committed {id}"),
+            DelegationAdvance::AlreadyCovered => println!("{target}: already covered"),
+            DelegationAdvance::Skipped => println!("{target}: no direct delegation in inspected settings"),
+            DelegationAdvance::Failed(err) => eprintln!("{target}: {err}"),
+        }
+    }
+    Ok(())
+}
+```
+
+The sweep uses one Verified Snapshot of the selected Identity. A cut that exceeds the delegation tip limit is rejected before opening any target; merge the Identity branches and retry. The Identity's own root is not a valid target and is reported as `Failed` if tracked. The sweep continues past individual failures, including targets without usable local history. `Skipped` means the locally inspected Verified settings had no direct declaration for this Identity; it is not proof of Read permission. The sweep neither discovers untracked targets nor follows nested paths, and revocation never runs it automatically.
+
+If the target's floor already covers the Snapshot, nothing is appended. If neither covers the other, sync the missing Identity branches and retry with a Snapshot covering them all. The sweep is not atomic: cancellation does not undo commits that landed, and an in-flight write can finish without a returned result. A `Failed` result means the advance was not confirmed, not that nothing changed. Overlapping calls can see different coverage, append sibling entries, or encounter a stale target Snapshot on the daemon. Inspect the local history or retry to recheck coverage.
+
+A local commit does not prove another replica has verified the entry and its Identity history. Check that replica's Verified history before relying on the change. Earlier branches and independent grants remain valid. Reopen signing handles pinned below the new floor before writing descendants.
+
 ## When delegated Read changes
 
 For `StateReader::capture` of a Verified Snapshot, the target database's current Verified Snapshot determines which version of the Identity to check. The target adopts that version by committing a delegation pointer in its settings. Syncing newer Identity entries or committing ordinary Store data does not update the pointer.

@@ -156,6 +156,15 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
         entry_ids: &[ID],
     ) -> Result<MergeSlice>;
 
+    /// Inherited delegation observations for `root` at a Verified cut of `tree`.
+    /// A daemon only accepts its current Verified cut.
+    async fn delegation_floor(&self, tree: &ID, cut: &Snapshot, root: &ID) -> Result<Snapshot>;
+
+    /// Test whether every target is reachable from `from` in `tree`.
+    /// Both snapshots must name verified entries of the tree.
+    async fn covers_snapshot(&self, tree: &ID, from: &Snapshot, targets: &Snapshot)
+    -> Result<bool>;
+
     /// Persist an entry. Local stores it directly; remote submits it via
     /// `DatabaseOp::SubmitSignedEntry` (stored `Unverified`, server-verified).
     async fn put(&self, entry: Entry) -> Result<()>;
