@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     constants::INDEX,
-    state::{ComputedDoc, check_projection},
+    state::{ComputedDoc, check_projection, legacy_store_row},
     store::Registry,
 };
 
@@ -103,17 +103,21 @@ impl StateReader<'_> {
                         unchanged(store),
                     )
                     .await?;
-                // Config fields are not nested registrations. Exclude those
-                // paths before checking for a literal/legacy ambiguity.
+                // Only real legacy registrations can conflict with an exact
+                // literal name. Aliases, config fields and List data do not.
                 let literal = index.get_literal(store);
+                let mut path = store.split('.');
+                let first = path.next().unwrap_or_default();
                 let legacy = if store.contains('.')
-                    && !store
-                        .split('.')
-                        .filter(|s| !s.is_empty())
-                        .skip(1)
-                        .any(|s| s == "config")
+                    && !first.is_empty()
+                    && !path.clone().any(|segment| matches!(segment, "" | "config"))
                 {
-                    index.get(store)
+                    match legacy_store_row(&index, first, path) {
+                        Ok(row) => Some(row),
+                        Err(StateError::StoreNotFound) => None,
+                        Err(StateError::UnsupportedProjection) if literal.is_some() => None,
+                        Err(error) => return Err(error.into()),
+                    }
                 } else {
                     None
                 };
@@ -459,14 +463,14 @@ impl Read<'_> {
         if let Some(index) = self.indexed(INDEX, index_unchanged).await?
             && let Some(entries) = self.indexed(store, unchanged).await?
         {
-            return Ok((self.fold_ordered(&index, INDEX)?, entries));
+            return Ok((self.budget.fold_ordered(&index, INDEX).await?, entries));
         }
         let mut entries = self
             .budget
             .verified_entries(self.backend, self.tree, cut)
             .await?;
         let index = self.budget.store_order(&mut entries, INDEX)?;
-        let registration = self.fold_ordered(index, INDEX)?;
+        let registration = self.budget.fold_ordered(index, INDEX).await?;
         let count = self.budget.store_order(&mut entries, store)?.len();
         entries.truncate(count);
         Ok((registration, entries))

@@ -11,7 +11,7 @@ use crate::{
     constants::INDEX,
     crdt::{Codec, Doc, doc::List},
     database::DatabaseKey,
-    store::{DocStore, PasswordStore, Registered},
+    store::{DocStore, PasswordStore},
 };
 
 pub(super) fn limits() -> CaptureLimits {
@@ -1136,8 +1136,23 @@ async fn projection_paths_reject_aliases_and_registry_config() -> Result<()> {
                 compare_doc_error(reader, cut, name, StateError::UnsupportedProjection).await;
                 compare_doc_error(outsider, cut, name, StateError::Denied).await;
             }
+            for (name, expected) in [
+                ("a..0", StateError::StoreNotFound),
+                ("list.0", StateError::UnsupportedProjection),
+            ] {
+                let difference = reader
+                    .read_store_difference(cut, name, &Snapshot::EMPTY, limits())
+                    .await;
+                assert!(
+                    matches!(difference, Err(Error::State(err)) if err == expected),
+                    "{name}: {difference:?}"
+                );
+            }
             compare_doc_error(reader, cut, "a.missing", StateError::StoreNotFound).await;
             for name in ["a", "a.0", "config.notes"] {
+                reader
+                    .read_store_difference(cut, name, &Snapshot::EMPTY, limits())
+                    .await?;
                 let native = reader.read_doc(cut, name).await?;
                 let bounded = reader.read_doc_bounded(cut, name, limits()).await?;
                 assert_eq!(bounded.value, native.value);
