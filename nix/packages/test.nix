@@ -144,7 +144,7 @@
   # Run the same workspace tests from the runtime-only archive, without unpacking
   # the dependency and test Cargo targets for every backend (as in Crane partitions).
   testCheckArgs =
-    debugArgs
+    baseArgs
     // {
       cargoArtifacts = null;
       cargoVendorDir = null;

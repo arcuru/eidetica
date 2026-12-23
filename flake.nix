@@ -86,6 +86,7 @@
           debugArgs
           minimalDebugArgs
           binDebugArgs
+          binCiArgs
           docApiArgs
           debugArgsNightly
           asanArgs
@@ -99,7 +100,7 @@
         };
 
         # Import package groups
-        mainPkgs = import ./nix/packages/main.nix {inherit craneLib releaseArgs binDebugArgs;};
+        mainPkgs = import ./nix/packages/main.nix {inherit craneLib releaseArgs binDebugArgs binCiArgs;};
 
         testPkgs = import ./nix/packages/test.nix {inherit craneLib debugArgs minimalDebugArgs baseArgs pkgs lib;};
         coveragePkgs = import ./nix/packages/coverage.nix {inherit craneLibNightly baseArgsNightly fenixNightly toolChainNightly eidLib pkgs lib;};
@@ -260,7 +261,7 @@
         # All checks build in parallel via nix-fast-build for CI efficiency
         # Excluded for performance: release builds, coverage, bench, integration, sanitize
         checks = {
-          build = mainPkgs.eidetica-bin-debug;
+          build = mainPkgs.eidetica-bin-ci;
           test = mkAll "test" testPkgs.builds;
           lint = mkAggregate "lint" lintPkgs.defaults;
           doc = mkAggregate "doc" docPkgs.defaults;
