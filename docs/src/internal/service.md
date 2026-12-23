@@ -99,7 +99,15 @@ write, frontier publication or eligible sync hooks. Batch ingestion and
 verification stop between mutations and publish the committed prefix. Each
 Instance allows up to 256 concurrent publications, including verification
 passes and hooks that run after tree unlock. At capacity a new pass fails with
-`WouldBlock` before mutating rather than waiting under the tree lock.
+`WouldBlock` before mutating rather than waiting under the tree lock. This
+limit applies per publication. Batch ingestion and signed submission each
+stage entries separately from verification. If verification cannot start,
+staged entries remain `Unverified`; retry after capacity becomes available.
+
+At shutdown the daemon stops local writers and waits for outstanding
+publications, including detached hooks, before flushing sync. The drain and
+flush share a deadline. A timeout fails shutdown but does not skip listener
+cleanup.
 
 An interrupted mutation can leave durable changes (including an Unverified
 entry after failed promotion). If publication is abandoned, both scopes lose
@@ -115,7 +123,8 @@ checkpoint only after processing the read result.
 Each `ReadClient` connection and its clones share a separate four-watch limit.
 Opening calls and unread response bodies count even after server eviction.
 At capacity, the SDK returns `LocalLimit` without waiting, leaving room for
-Capture. Drop the watch or consume its terminal error to free the slot.
+Capture. For this limit, retry after dropping a watch or consuming its
+terminal error to release the body.
 
 Dropping a watch cancels that call without retiring the channel. Quiet watches
 have no event deadline; the SDK uses HTTP/2 keepalive to detect transport

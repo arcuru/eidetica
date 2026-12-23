@@ -1336,6 +1336,11 @@ impl Database {
     /// verifies it and returns success only if the entry is `Verified`. A
     /// `TransactionError::EntryValidationFailed` can mean incomplete proof or
     /// definitive rejection; it does not undo staging.
+    ///
+    /// Publication capacity is transient. An embedded `WouldBlock` occurs
+    /// before staging. A busy daemon may already have staged the entry as
+    /// `Unverified` when verification fails to start. Retry the same entry
+    /// after capacity frees up rather than assuming rollback.
     pub async fn insert_raw(&self, entry: Entry) -> Result<ID> {
         let instance = self.instance()?;
         let id = entry.id();
@@ -2059,6 +2064,9 @@ impl Database {
     /// offline backend trust reset can clear all statuses before a rule upgrade.
     /// Local-only — verification is a per-node decision
     /// and is never delegated to a peer.
+    ///
+    /// `WouldBlock` means the instance has no free publication slot. No
+    /// status changed in this pass; retry after other publications finish.
     pub async fn verify(&self) -> Result<VerifyReport> {
         self.verify_with_source(WriteSource::Remote).await
     }
@@ -2100,7 +2108,7 @@ impl Database {
                 // 1. Outer boundary of the Unverified region: raw DAG
                 //    tips. (Failed/Verified tips both terminate the walk
                 //    below; no pre-filter needed.)
-                let raw_tips = backend.snapshot(self.root_id()).await?;
+                let raw_tips = guard.read(backend.snapshot(self.root_id())).await?;
 
                 // 2. Walk parents from those tips, collecting the
                 //    Unverified region. `Verified` and `Failed` entries
@@ -2120,7 +2128,7 @@ impl Database {
                     if !visited.insert(id.clone()) {
                         continue;
                     }
-                    let status = match backend.get_verification_status(&id).await {
+                    let status = match guard.read(backend.get_verification_status(&id)).await {
                         Ok(s) => s,
                         // Tree-internal reference we don't hold yet
                         // (partial sync): skip; descendants stay
@@ -2132,7 +2140,7 @@ impl Database {
                     match status {
                         VerificationStatus::Verified | VerificationStatus::Failed => continue,
                         VerificationStatus::Unverified => {
-                            let entry = backend.get(&id).await?;
+                            let entry = guard.read(backend.get(&id)).await?;
                             // Parent IDs resolve globally, but this pass only owns
                             // the locked tree. Validate a foreign edge on its child
                             // without walking or changing the foreign entry.
@@ -2194,7 +2202,10 @@ impl Database {
                     }
                     let entry = unverified.get(id).expect("topo id is in set");
                     let update = |status| backend.update_verification_status(id, status);
-                    match self.get_historical_settings_for_entry(entry).await? {
+                    match guard
+                        .read(self.get_historical_settings_for_entry(entry))
+                        .await?
+                    {
                         PinnedSettings::Incomplete => report.still_unverified += 1,
                         PinnedSettings::Invalid => {
                             guard.mutate(update(VerificationStatus::Failed)).await?;
@@ -2202,8 +2213,12 @@ impl Database {
                         }
                         PinnedSettings::Complete(auth_settings) => {
                             let mut validator = AuthValidator::new();
-                            let valid = match validator
-                                .validate_entry(entry, &auth_settings, Some(&instance))
+                            let valid = match guard
+                                .read(validator.validate_entry(
+                                    entry,
+                                    &auth_settings,
+                                    Some(&instance),
+                                ))
                                 .await
                             {
                                 Ok(valid) => valid,

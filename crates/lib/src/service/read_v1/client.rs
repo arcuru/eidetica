@@ -122,6 +122,8 @@ impl ReadClient {
     /// The initial cut is pinned separately from any coalesced updates.
     /// Returns [`ReadError::LocalLimit`] if this connection and its clones
     /// already have four watch calls opening or still holding their response bodies.
+    /// Retry after dropping a watch or consuming its terminal error. Server
+    /// eviction alone does not release an unread body.
     pub async fn watch_snapshot(
         &self,
         key: &DatabaseKey,

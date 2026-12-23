@@ -191,6 +191,9 @@ pub(crate) struct InstanceInternal {
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
     /// Bounds owned publication tasks, including hooks after tree unlock.
     publications: Arc<tokio::sync::Semaphore>,
+    /// One receiver per permit owner. Waiting for zero receivers doesn't
+    /// reserve permits that a reentrant hook may need to finish.
+    active_publications: tokio::sync::watch::Sender<()>,
 }
 
 fn publication_budget() -> Arc<tokio::sync::Semaphore> {
@@ -752,6 +755,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             publications: publication_budget(),
+            active_publications: tokio::sync::watch::Sender::new(()),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -949,6 +953,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             publications: publication_budget(),
+            active_publications: tokio::sync::watch::Sender::new(()),
         });
         Ok(Self { inner })
     }
@@ -1006,6 +1011,7 @@ impl Instance {
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
                 publications: publication_budget(),
+                active_publications: tokio::sync::watch::Sender::new(()),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1040,6 +1046,7 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             publications: publication_budget(),
+            active_publications: tokio::sync::watch::Sender::new(()),
         });
 
         let instance = Self { inner };
@@ -1463,6 +1470,14 @@ impl Instance {
         self.inner.sync.get().map(Arc::clone)
     }
 
+    /// Wait for local tree publications and their internal sync hooks, even
+    /// when the submitting task has gone away. This does not close admission
+    /// or wait for application watch callbacks. At shutdown, stop writers
+    /// first and bound the wait before calling [`Self::flush_sync`].
+    pub async fn drain_publications(&self) {
+        self.inner.active_publications.closed().await;
+    }
+
     /// Flush all pending sync operations.
     ///
     /// This is a convenience method that processes all queued entries and
@@ -1610,6 +1625,11 @@ impl Instance {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn publication_slots(&self) -> &tokio::sync::Semaphore {
+        &self.inner.publications
+    }
+
     /// Write an entry to the backend and dispatch callbacks.
     ///
     /// This is the central coordination point for all entry writes in the system.
@@ -1626,6 +1646,10 @@ impl Instance {
     /// `source`: the daemon stages the entry for its own verification and
     /// acknowledges it only if `Verified`. A verification error is not a
     /// rollback. See [`crate::Database::insert_raw`].
+    ///
+    /// At publication capacity, a local write returns `WouldBlock` before
+    /// storage. Retry after other writes finish. A daemon admits staging and
+    /// verification separately, so a busy verifier can leave a staged entry.
     ///
     /// # Arguments
     /// * `tree_id` - The root ID of the database being written to
@@ -1850,8 +1874,12 @@ impl Instance {
             entries,
             dirty: false,
         };
+        // Register before spawning: shutdown can outlive the waiter even
+        // before the runtime polls the owned operation for the first time.
+        let active = self.inner.active_publications.subscribe();
         let operation = run(self.clone(), publication);
         tokio::spawn(async move {
+            let _active = active;
             let _permit = permit;
             operation.await
         })

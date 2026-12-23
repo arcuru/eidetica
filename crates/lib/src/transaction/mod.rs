@@ -1546,6 +1546,10 @@ impl Transaction {
     /// After commit, the transaction cannot be used again, as the internal
     /// `EntryBuilder` has been consumed.
     ///
+    /// Local publication saturation returns `WouldBlock` before storage.
+    /// A daemon may have staged the entry before verification hit capacity.
+    /// Check the resulting state before retrying with a new transaction.
+    ///
     /// # Returns
     /// A `Result<ID>` containing the ID of the committed entry.
     pub async fn commit(self) -> Result<ID> {

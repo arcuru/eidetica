@@ -164,6 +164,19 @@ impl Publication {
         self.caller.is_closed()
     }
 
+    /// A stalled verification read need not outlive the caller. Never use this
+    /// for mutations, publication of a committed prefix, or its sync hooks.
+    pub(crate) async fn read<T>(
+        &mut self,
+        read: impl Future<Output = crate::Result<T>>,
+    ) -> crate::Result<T> {
+        tokio::select! {
+            biased;
+            () = self.caller.closed() => Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into()),
+            result = read => result,
+        }
+    }
+
     pub(crate) async fn mutate(
         &mut self,
         mutation: impl Future<Output = crate::Result<()>>,
@@ -299,9 +312,8 @@ mod tests {
             .unwrap();
         let root = db.root_id();
         let slots = &instance.inner.publications;
-        let _reserved = slots
-            .try_acquire_many(slots.available_permits() as u32 - 1)
-            .unwrap();
+        let capacity = slots.available_permits();
+        let reserved = slots.try_acquire_many(capacity as u32 - 1).unwrap();
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         instance.register_global_write_callback({
@@ -359,8 +371,19 @@ mod tests {
                 .unwrap_err()
                 .is_not_found()
         );
+        drop(reserved);
+        // The caller is gone and the tree unlocked, but the hook can still
+        // enqueue sync work. Shutdown must wait without reserving capacity
+        // that the hook may itself need.
+        let mut drain = Box::pin(instance.drain_publications());
+        assert!(
+            futures_util::poll!(&mut drain).is_pending(),
+            "drained before detached hook finished"
+        );
+        drop(slots.try_acquire().unwrap());
         release.notify_one();
-        drop(timeout(budget, slots.acquire()).await.unwrap().unwrap());
+        timeout(budget, drain).await.unwrap();
+        assert_eq!(slots.available_permits(), capacity);
         instance
             .put_entry(
                 root,

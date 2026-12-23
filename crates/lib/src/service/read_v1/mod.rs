@@ -37,6 +37,9 @@ pub enum ReadError {
     UnavailableHistory,
     #[error("unsupported read request or service revision")]
     Unsupported,
+    /// A local request bound or watch slot limit was reached. For slot
+    /// contention, retry after releasing a watch body. Oversized requests
+    /// must be reduced before retrying.
     #[error("local read limit exceeded")]
     LocalLimit,
     #[error("read resource limit exceeded")]
