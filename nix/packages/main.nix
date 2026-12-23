@@ -3,6 +3,7 @@
   craneLib,
   releaseArgs,
   binDebugArgs,
+  binCiArgs,
 }: let
   eidetica-bin = craneLib.buildPackage (releaseArgs
     // {
@@ -14,12 +15,14 @@
       };
     });
 
-  # Debug build for CI checks, with feature-matched dependencies
-  eidetica-bin-debug = craneLib.buildPackage (binDebugArgs
-    // {
-      pname = "eidetica-bin-debug";
-      doCheck = false;
-    });
+  mkDevBin = args:
+    craneLib.buildPackage (args
+      // {
+        pname = "eidetica-bin-debug";
+        doCheck = false;
+      });
+  eidetica-bin-debug = mkDevBin binDebugArgs;
+  eidetica-bin-ci = mkDevBin binCiArgs;
 in {
-  inherit eidetica-bin eidetica-bin-debug;
+  inherit eidetica-bin eidetica-bin-debug eidetica-bin-ci;
 }

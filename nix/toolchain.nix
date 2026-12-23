@@ -71,6 +71,12 @@
 
   # Artifact caches must match both profile and resolved dependency features.
 
+  devArgs = baseArgs // {CARGO_PROFILE = "dev";};
+
+  # Stable Nix CI builds keep dev/test assertions but omit debug info.
+  # Cargo's built-in test profile inherits dev's debug setting.
+  ciDevArgs = devArgs // {CARGO_PROFILE_DEV_DEBUG = "0";};
+
   # Bench deps - uses buildDepsOnly with bench stubs injected via dummy hook
   # The dummy source from crane doesn't include bench files, so we add them
   cargoArtifactsBench = craneLib.buildDepsOnly (baseArgs
@@ -101,10 +107,9 @@
     });
 
   # Debug deps for tests, lints, docs (workspace-wide)
-  cargoArtifactsDebug = craneLib.buildDepsOnly (baseArgs
+  cargoArtifactsDebug = craneLib.buildDepsOnly (ciDevArgs
     // {
       pname = "debug";
-      CARGO_PROFILE = "dev";
       cargoExtraArgs = "--workspace --all-features";
     });
 
@@ -112,9 +117,8 @@
   # graph. Keep their selection flags shared with their dependency builds.
   minimalDebugArgs = let
     args =
-      baseArgs
+      ciDevArgs
       // {
-        CARGO_PROFILE = "dev";
         cargoExtraArgs = "-p eidetica --no-default-features --features testing";
       };
   in
@@ -123,11 +127,10 @@
       cargoArtifacts = craneLib.buildDepsOnly (args // {pname = "debug-minimal";});
     };
 
-  binDebugArgs = let
+  mkBinDebugArgs = profileArgs: let
     args =
-      baseArgs
+      profileArgs
       // {
-        CARGO_PROFILE = "dev";
         cargoExtraArgs = "-p eidetica-bin";
       };
   in
@@ -140,11 +143,14 @@
         });
     };
 
+  # Keep the developer-facing bin-debug package unchanged.
+  binDebugArgs = mkBinDebugArgs devArgs;
+  binCiArgs = mkBinDebugArgs ciDevArgs;
+
   docApiArgs = let
     args =
-      baseArgs
+      ciDevArgs
       // {
-        CARGO_PROFILE = "dev";
         cargoExtraArgs = "--locked -p eidetica --all-features";
       };
   in
@@ -242,10 +248,9 @@
 
   # Common arguments for debug builds (analysis tools that don't need runtime performance)
   debugArgs =
-    baseArgs
+    ciDevArgs
     // {
       cargoArtifacts = cargoArtifactsDebug;
-      CARGO_PROFILE = "dev";
     };
 
   # Arguments for AddressSanitizer builds (Linux only, nightly)
@@ -295,6 +300,7 @@ in {
     debugArgs
     minimalDebugArgs
     binDebugArgs
+    binCiArgs
     docApiArgs
     debugArgsNightly
     asanArgs
