@@ -372,7 +372,8 @@ impl Read<'_> {
         if reached != cut.len() {
             let unresolved: Vec<_> = if reached != 0 && cold {
                 let mut unresolved = cut.iter().collect();
-                self.walk_ids(self.anchor, None, Some(&mut unresolved)).await?;
+                self.walk_ids(self.anchor, None, Some(&mut unresolved))
+                    .await?;
                 unresolved
             } else if reached != 0 {
                 let all = self
