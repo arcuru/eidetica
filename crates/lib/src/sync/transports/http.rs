@@ -1067,6 +1067,68 @@ mod blob_budget_tests {
         }).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn blob_http_deadline_drops_backpressured_response_bytes() {
+        use tokio::io::AsyncReadExt;
+
+        let (instance, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("source"),
+        )
+        .await
+        .unwrap();
+        let len = 8 * 1024 * 1024;
+        let cid = instance.put_blob(vec![7; len]).await.unwrap();
+        instance.enable_sync().await.unwrap();
+        let handler = Arc::new(SyncHandlerImpl::new(
+            instance.clone(),
+            instance.sync().unwrap().sync_tree_root_id().clone(),
+        ));
+        let slots = handler.inbound_blob_slots().unwrap();
+        let server = HttpTransport::builder()
+            .bind("127.0.0.1:0")
+            .build_sync()
+            .unwrap();
+        server.start_server(handler).await.unwrap();
+        let addr = server.get_server_address().unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(8192).unwrap();
+        let mut peer = socket.connect(addr.parse().unwrap()).await.unwrap();
+        let request = serde_json::to_string(&BlobRangeRequest {
+            cid,
+            start: 0,
+            end: len as u64,
+        })
+        .unwrap();
+        peer.write_all(format!("POST /api/v0/blob HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request}", request.len()).as_bytes()).await.unwrap();
+        let mut peer = BufReader::new(peer);
+        let mut status = String::new();
+        timeout(REQUEST_TIMEOUT, peer.read_line(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
+        assert_eq!(slots.available_permits(), 3);
+        // Leave the receive window closed across the production write deadline.
+        tokio::time::pause();
+        tokio::time::advance(REQUEST_TIMEOUT).await;
+        tokio::time::resume();
+        let _all = timeout(Duration::from_secs(5), slots.acquire_many(4))
+            .await
+            .expect("the backing allocation must be released without the peer reading")
+            .unwrap();
+        let mut remaining = Vec::new();
+        timeout(Duration::from_secs(5), peer.read_to_end(&mut remaining))
+            .await
+            .expect("the stalled connection must close")
+            .unwrap();
+        assert!(
+            remaining.len() < len,
+            "the transfer must have been cancelled"
+        );
+        server.stop_server().await.unwrap();
+    }
+
     struct PendingBlobHandler {
         entered: Notify,
         stalled: ID,
