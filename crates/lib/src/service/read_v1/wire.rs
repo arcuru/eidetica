@@ -130,6 +130,13 @@ impl Plan {
     }
 
     pub fn entry(request: EntryQuery) -> Result<(Self, ID), ReadError> {
+        let frame = entry_input::Frame::Query(request);
+        if frame.encoded_len() > MESSAGE_BYTES {
+            return Err(ReadError::Limit);
+        }
+        let entry_input::Frame::Query(request) = frame else {
+            unreachable!();
+        };
         if request.revision != REVISION {
             return Err(ReadError::Unsupported);
         }
