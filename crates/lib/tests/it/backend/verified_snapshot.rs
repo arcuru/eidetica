@@ -199,7 +199,7 @@ async fn bounded_verified_store_boundary_caps_each_frontier() {
     let backends = [split.primary(), &split as &dyn BackendImpl];
     let root = root_entry();
     let tree = root.id();
-    assert_store_boundary(&backends, &tree, "test", 0, None).await;
+    assert_store_boundary(&backends, &tree, "test", 0, 0, None).await;
     split.primary().put(root).await.unwrap();
 
     let a = child_entry(&tree, std::slice::from_ref(&tree), "a", 1);
@@ -210,16 +210,16 @@ async fn bounded_verified_store_boundary_caps_each_frontier() {
 
     // Only the raw main frontier is oversized; no verified state or named Store.
     assert_store_boundary_overflow(&backends, &tree, "missing", 1).await;
-    assert_store_boundary(&backends, &tree, "test", 4, None).await;
+    assert_store_boundary(&backends, &tree, "test", 4, 4, None).await;
 
     promote(&split, std::slice::from_ref(&tree)).await;
     promote(&split, &fork).await;
     let store_tips = Snapshot::from(fork.clone());
     let expected = Some((store_tips.clone(), store_tips.clone()));
     assert_store_boundary_overflow(&backends, &tree, "test", 5).await;
-    assert_store_boundary(&backends, &tree, "test", 6, expected.clone()).await;
-    assert_store_boundary(&backends, &tree, "test", usize::MAX, expected).await;
-    assert_store_boundary(&backends, &tree, "missing", 4, None).await;
+    assert_store_boundary(&backends, &tree, "test", 6, 6, expected.clone()).await;
+    assert_store_boundary(&backends, &tree, "test", usize::MAX, 6, expected).await;
+    assert_store_boundary(&backends, &tree, "missing", 4, 4, None).await;
 
     let join = Entry::builder(tree.clone())
         .add_parent(fork[0].clone())
@@ -231,21 +231,37 @@ async fn bounded_verified_store_boundary_caps_each_frontier() {
     split.primary().put(join).await.unwrap();
     // The unverified join narrows raw main only. Verified main still overflows.
     assert_store_boundary_overflow(&backends, &tree, "missing", 1).await;
-    assert_store_boundary(&backends, &tree, "test", 5, None).await;
+    assert_store_boundary(&backends, &tree, "test", 5, 5, None).await;
 
     promote(&split, std::slice::from_ref(&joined)).await;
     // Both main frontiers now fit; the Store still has its two unconsumed tips.
     assert_store_boundary_overflow(&backends, &tree, "test", 3).await;
     assert_store_boundary_overflow(&backends, &tree, "test", 0).await;
     let expected = Some((Snapshot::from([joined.clone()]), store_tips));
-    assert_store_boundary(&backends, &tree, "test", 4, expected).await;
-    assert_store_boundary(&backends, &tree, "missing", 2, None).await;
-    assert_store_boundary(&backends, &joined, "test", 0, None).await;
+    assert_store_boundary(&backends, &tree, "test", 4, 4, expected).await;
+    assert_store_boundary(&backends, &tree, "missing", 2, 2, None).await;
+    assert_store_boundary(&backends, &joined, "test", 0, 0, None).await;
 
     let pending = child_entry(&tree, &[joined], "pending", 3);
     split.primary().put(pending).await.unwrap();
-    // Equal widths are not enough: raw and verified now contain different IDs.
-    assert_store_boundary(&backends, &tree, "test", 5, None).await;
+    // The main frontiers have equal widths but different IDs. The pending
+    // write adds a third raw Store tip, so even the miss costs 1 + 1 + 3.
+    for backend in backends {
+        let mut remaining = 6;
+        assert_eq!(
+            backend
+                .try_verified_store_boundary_budgeted(&tree, "test", &mut remaining)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(remaining, 1);
+        assert!(matches!(
+            backend.try_verified_store_boundary_budgeted(&tree, "test", &mut remaining).await,
+            Err(Error::Backend(err))
+                if matches!(*err, BackendError::VerifiedFrontierTooLarge { max_tips: 1 })
+        ));
+    }
 }
 
 async fn assert_store_boundary(
@@ -253,6 +269,7 @@ async fn assert_store_boundary(
     tree: &ID,
     store: &str,
     cap: usize,
+    debited: usize,
     expected: Option<(Snapshot, Snapshot)>,
 ) {
     for backend in backends {
@@ -264,6 +281,7 @@ async fn assert_store_boundary(
                 .unwrap(),
             expected
         );
+        assert_eq!(remaining, cap - debited, "{store} frontier debit");
         assert_eq!(
             backend
                 .try_verified_store_boundary(tree, store)
