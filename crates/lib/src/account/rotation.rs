@@ -514,6 +514,11 @@ mod tests {
                 crate::service::ServiceServer::bind(instance.clone(), dir.path().join("blocked.sock")).await,
                 Err(crate::Error::Account(e)) if matches!(*e, AccountError::LoginRotationPending { .. })
             ));
+            #[cfg(all(unix, feature = "service-read-v1"))]
+            assert!(matches!(
+                crate::service::read_v1::ReadServer::bind(instance.clone(), dir.path().join("read.sock")).await,
+                Err(crate::Error::Account(e)) if matches!(*e, AccountError::LoginRotationPending { .. })
+            ));
             if expected_anchor == &old {
                 assert!(matches!(
                     admin.register_account_login(&root, old_secret.clone(), NewAccount::passwordless("alias")).await,
