@@ -100,7 +100,9 @@ To prepare those attempts in stored order, it inspects at most 256 peer entries 
 Addresses without a registered transport consume the scan budget but not the usable-address budget.
 These limits bound candidate selection, not reading the stored Doc and JSON lists or decoding the configured HTTP provenance list.
 The provider receives only the CID and byte range, not the requesting Database or Account.
-HTTP and Iroh both return Bao-verified ranges; requesting `0..u64::MAX` receives the whole blob within the unchanged 64 MiB limit.
+HTTP and Iroh both return Bao-verified ranges; `0..u64::MAX` requests the whole blob up to the 64 MiB limit.
+A 64 MiB response needs about 18 Mbit/s just for the payload to fit within the 30-second HTTP response or Iroh exchange deadline.
+Request smaller ranges on slower connections or if preparation and network overhead leave too little time.
 Empty and past-EOF ranges follow the local range semantics.
 Neither partial nor whole network reads publish bytes to local storage or establish retention.
 Serving a peer does not refresh the provider's GC grace window or change its eviction order.
@@ -116,7 +118,9 @@ let bytes = database.get_blob_range(cid, 4096..8192).await?;
 
 `Ok(None)` means every queried provider answered absent and the bounded round did not leave eligible candidates unaccounted for because of a preparation cutoff.
 With sync enabled, no eligible providers, unreachable or stalled peers, unsupported transports and invalid streams are not absence: an unsuccessful read returns `SyncError::BlobUnavailable` with per-provider `BlobFetchAttempt` counters.
-If preparation hits a cutoff before it can establish a negative result, the read also returns `SyncError::BlobUnavailable`; its counters describe only the providers actually queried.
+If preparation hits a cutoff before it can establish a negative result, the read also returns `SyncError::BlobUnavailable`.
+The counters include only providers the round attempted to query, not necessarily peers it reached.
+For example, a command can expire before transmission and count as stalled.
 Without sync, a local miss returns `SyncError::SyncNotEnabled`.
 Providers outside the bounded round are not covered by that observation.
 A provider round that runs out of time (120 seconds for network attempts) returns `SyncError::BlobUnavailable`, never absence.
