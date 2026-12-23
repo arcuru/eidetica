@@ -560,6 +560,11 @@ impl SyncHandler for SyncHandlerImpl {
         request: &SyncRequest,
         context: &RequestContext,
     ) -> SyncResponse {
+        let sync = self.instance.upgrade().and_then(|instance| instance.sync());
+        let _admission = match sync.as_ref().map(|sync| sync.admit_peer_work()).transpose() {
+            Ok(guard) => guard,
+            Err(error) => return SyncResponse::Error(error.to_string()),
+        };
         match request {
             SyncRequest::Handshake(handshake_req) => {
                 debug!("Received handshake request");
@@ -1461,6 +1466,40 @@ impl SyncHandlerImpl {
 mod tests {
     use super::*;
     use crate::{NewAccount, auth::crypto::PrivateKey};
+
+    #[tokio::test]
+    async fn shutdown_drains_peer_work_and_blocks_new_requests() -> Result<()> {
+        let (instance, _) =
+            Instance::connect_or_create("memory://", NewAccount::passwordless("owner")).await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let active_peer = sync.admit_peer_work()?;
+        let tx = sync.background_tx.get().unwrap();
+        let handler = SyncHandlerImpl::new(instance.clone(), sync.sync_tree_root_id().clone());
+        let request = SyncRequest::SendEntries(Vec::new());
+        let context = RequestContext::default();
+        assert!(matches!(
+            handler.handle_request(&request, &context).await,
+            SyncResponse::Ack
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let drain = sync.quiesce_for_shutdown();
+            tokio::pin!(drain);
+            tokio::select! {
+                _ = tx.closed() => {}
+                _ = &mut drain => panic!("shutdown completed with admitted peer work"),
+            }
+            assert!(futures_util::poll!(&mut drain).is_pending());
+            drop(active_peer);
+            drain.await;
+        })
+        .await
+        .unwrap();
+        assert!(matches!(handler.handle_request(&request, &context).await,
+            SyncResponse::Error(message) if message.contains("shutting down")));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn signed_request_nonce_survives_handler_replacement() -> Result<()> {

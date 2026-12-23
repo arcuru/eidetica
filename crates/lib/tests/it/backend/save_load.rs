@@ -428,6 +428,77 @@ async fn failed_persisted_reset_write_leaves_old_snapshot_retryable() {
     assert_eq!(reopened.get(&id).await.unwrap(), entry);
 }
 
+#[cfg(all(unix, not(miri)))]
+#[tokio::test]
+async fn test_blob_snapshot_failed_flush_preserves_previous_file() {
+    use eidetica::{Error, backend::BackendError};
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    const CHILD_PATH: &str = "EIDETICA_TEST_SNAPSHOT_FILE_LIMIT_PATH";
+    const CHILD_DONE: &str = "snapshot file-limit child observed EFBIG";
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let path = std::path::PathBuf::from(path);
+        let backend = load_backend(&path).await.unwrap();
+        let data = vec![31; 1024]; // Keep JSON below the buffer size but above the file limit.
+        backend
+            .put_blob(&ID::from_bytes(&data), data)
+            .await
+            .unwrap();
+        // SAFETY: SIG_IGN is a valid disposition and only this test child changes it.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) },
+            libc::SIG_ERR
+        );
+        let mut limit = getrlimit(Resource::Fsize);
+        limit.current = Some(1024);
+        setrlimit(Resource::Fsize, limit).unwrap();
+        let result = backend.save_to_file(&path);
+        assert!(
+            matches!(&result, Err(Error::Backend(error))
+            if matches!(error.as_ref(), BackendError::FileIo { source }
+                if source.raw_os_error() == Some(libc::EFBIG))),
+            "{result:?}"
+        );
+        println!("{CHILD_DONE}");
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("snapshot.json");
+    let backend = InMemory::new();
+    let root = Entry::root_builder().build().unwrap();
+    backend.put_verified(root.clone()).await.unwrap();
+    backend.save_to_file(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "backend::save_load::test_blob_snapshot_failed_flush_preserves_previous_file",
+            "--nocapture",
+        ])
+        .env(CHILD_PATH, &path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == CHILD_DONE),
+        "snapshot child did not observe the write failure: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(
+        load_backend(&path)
+            .await
+            .unwrap()
+            .all_roots()
+            .await
+            .unwrap(),
+        [root.id()]
+    );
+    assert!(!path.with_extension("json.tmp").exists());
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)] // file I/O not available with Miri isolation enabled
 async fn test_in_memory_blobs_survive_save_and_load() {

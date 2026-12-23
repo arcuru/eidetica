@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::File,
-    io::BufReader,
+    io::{BufReader, BufWriter, Write},
     path::Path,
     sync::{Mutex, RwLock},
 };
@@ -35,11 +35,6 @@ use crate::{
 const NON_FAILED_VERSION: u8 = 4;
 const PERSISTENCE_VERSION: u8 = 5;
 
-/// Helper to check if version is default (0) for serde skip_serializing_if
-fn is_v0(v: &u8) -> bool {
-    *v == 0
-}
-
 /// Validates the persistence version during deserialization.
 fn validate_persistence_version<'de, D>(deserializer: D) -> std::result::Result<u8, D::Error>
 where
@@ -59,14 +54,13 @@ where
     Ok(version)
 }
 
-/// Serializable version of InMemory database for persistence
-#[derive(Serialize, Deserialize)]
+/// Owned snapshot used when loading current and legacy files.
+#[derive(Deserialize)]
 struct SerializableDatabase {
     /// File format version for compatibility checking
     #[serde(
         rename = "_v",
         default,
-        skip_serializing_if = "is_v0",
         deserialize_with = "validate_persistence_version"
     )]
     version: u8,
@@ -84,10 +78,9 @@ struct SerializableDatabase {
     /// CRDT state cache *was* serialized here pre-unification. The cache is
     /// now scope-keyed (Shared vs Login) and bounded by an LRU; rather than
     /// serializing an opaque LRU snapshot, we treat the cache as ephemeral
-    /// performance state and rebuild lazily on load. Field retained as
-    /// `#[serde(default, skip_serializing)]` so old snapshots still
-    /// deserialize cleanly; the bytes are discarded.
-    #[serde(default, skip_serializing)]
+    /// performance state and rebuild lazily on load. Old snapshots can still
+    /// deserialize; the cache is discarded.
+    #[serde(default)]
     #[allow(dead_code)]
     cache: Option<serde_json::Value>,
     /// Cached tips grouped by tree
@@ -179,41 +172,42 @@ impl Serialize for InMemory {
     where
         S: Serializer,
     {
-        // Clone data under locks, then release before serializing.
-        // The CRDT cache is deliberately not persisted; see the
-        // SerializableDatabase docs.
-        let serializable = {
-            let inner = self.inner.read().unwrap();
-            SerializableDatabase {
-                version: PERSISTENCE_VERSION,
-                entries: inner.entries.clone(),
-                verification_status: inner.verification_status.clone(),
-                instance_metadata: inner.instance_metadata.clone(),
-                instance_secrets: inner.instance_secrets.clone(),
-                local_accounts: inner.local_accounts.clone(),
-                cache: None,
-                tips: inner.tips.clone(),
-                verified: inner
-                    .verified
-                    .iter()
-                    .map(|(tree, state)| {
-                        (
-                            tree.clone(),
-                            VerifiedState {
-                                frontier: state.frontier.clone(),
-                                store_state: None,
-                            },
-                        )
-                    })
-                    .collect(),
-                non_failed: Some(inner.non_failed.clone()),
-                blobs: Some(inner.blobs.clone()),
-                blob_accessed: Some(inner.blob_accessed.clone()),
-                blob_pins: Some(inner.blob_pins.clone()),
-            }
-        };
+        // Use the same layout as SerializableDatabase without duplicating the
+        // live data, in particular the potentially large blob byte vectors.
+        #[derive(Serialize)]
+        #[serde(rename = "SerializableDatabase")]
+        struct SnapshotRef<'a> {
+            #[serde(rename = "_v")]
+            version: u8,
+            entries: &'a HashMap<ID, Entry>,
+            verification_status: &'a HashMap<ID, VerificationStatus>,
+            instance_metadata: &'a Option<InstanceMetadata>,
+            instance_secrets: &'a Option<InstanceSecrets>,
+            local_accounts: &'a BTreeMap<String, Vec<u8>>,
+            tips: &'a HashMap<ID, TreeTipsCache>,
+            verified: &'a HashMap<ID, VerifiedState>,
+            non_failed: Option<&'a HashMap<ID, NonFailedState>>,
+            blobs: Option<&'a HashMap<ID, Vec<u8>>>,
+            blob_accessed: Option<&'a HashMap<ID, i64>>,
+            blob_pins: Option<&'a HashSet<(String, String, ID)>>,
+        }
 
-        serializable.serialize(serializer)
+        let inner = self.inner.read().unwrap();
+        SnapshotRef {
+            version: PERSISTENCE_VERSION,
+            entries: &inner.entries,
+            verification_status: &inner.verification_status,
+            instance_metadata: &inner.instance_metadata,
+            instance_secrets: &inner.instance_secrets,
+            local_accounts: &inner.local_accounts,
+            tips: &inner.tips,
+            verified: &inner.verified,
+            non_failed: Some(&inner.non_failed),
+            blobs: Some(&inner.blobs),
+            blob_accessed: Some(&inner.blob_accessed),
+            blob_pins: Some(&inner.blob_pins),
+        }
+        .serialize(serializer)
     }
 }
 
@@ -350,26 +344,48 @@ impl<'de> Deserialize<'de> for InMemory {
 /// # Returns
 /// A `Result` indicating success or an I/O or serialization error.
 pub(crate) fn save_to_file<P: AsRef<Path>>(backend: &InMemory, path: P) -> Result<()> {
-    let json = serde_json::to_string_pretty(backend)
-        .map_err(|e| -> Error { BackendError::SerializationFailed { source: e }.into() })?;
-
-    // Write to a sibling tempfile, then atomic rename. `<path>.tmp` is the
-    // standard convention; a stale tempfile from a crashed previous run is
-    // overwritten on the next save.
+    let io_error = |source| -> Error { BackendError::FileIo { source }.into() };
     let path = path.as_ref();
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp_path = std::path::PathBuf::from(tmp);
 
-    std::fs::write(&tmp_path, json.as_bytes())
-        .map_err(|e| -> Error { BackendError::FileIo { source: e }.into() })?;
-    std::fs::rename(&tmp_path, path).map_err(|e| -> Error {
-        // Best-effort cleanup of the tempfile if rename failed; ignore
-        // any cleanup error (the original failure is what the caller
-        // needs to see).
+    #[cfg(unix)]
+    let parent = File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )
+    .map_err(io_error)?;
+
+    // Unlink stale staging without following aliases to the live snapshot.
+    match std::fs::remove_file(&tmp_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(e)),
+    }
+    let file = File::create_new(&tmp_path).map_err(io_error)?;
+    let publish = (|| {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, backend).map_err(|source| -> Error {
+            if source.is_io() {
+                io_error(source.into())
+            } else {
+                BackendError::SerializationFailed { source }.into()
+            }
+        })?;
+        writer.flush().map_err(io_error)?;
+        writer.get_ref().sync_all().map_err(io_error)?;
+        drop(writer);
+        std::fs::rename(&tmp_path, path).map_err(io_error)
+    })();
+    if let Err(error) = publish {
         let _ = std::fs::remove_file(&tmp_path);
-        BackendError::FileIo { source: e }.into()
-    })
+        return Err(error);
+    }
+    #[cfg(unix)]
+    parent.sync_all().map_err(io_error)?;
+    Ok(())
 }
 
 /// Attempts to load the database state from a specified JSON file.

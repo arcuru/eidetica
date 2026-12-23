@@ -253,7 +253,7 @@ let (instance, _) = Instance::connect_or_create(
 instance.flush()?; // checkpoint the snapshot to disk atomically; instance keeps running
 ```
 
-`Instance::flush()` is the canonical way to checkpoint an in-memory snapshot. It's reentrant, sync, and takes `&self`, so call it as often as you like — the snapshot path stays armed and the instance keeps working after every flush. The signature is sync because the write itself is sync (`std::fs::write` + atomic rename); from a tokio task it briefly blocks the worker, negligible for small snapshots. The `Drop` impl falls back to a best-effort save on the last handle (errors are logged via `tracing::error!`, not surfaced) — apps that care about snapshot durability should call `flush()` at checkpoints and inspect the `Result`.
+`Instance::flush()` checkpoints an in-memory snapshot. It takes `&self` and leaves the snapshot path armed, so the instance keeps working after each flush. The save streams compact JSON to a buffered file while holding a backend read lock, then syncs the file, replaces the snapshot atomically, and syncs the parent directory on POSIX. Saving blocks the calling thread; for large snapshots, call it from a blocking task rather than an async worker. The last handle's `Drop` attempts a best-effort save and logs errors. Apps that need durable checkpoints should call `flush()` and inspect the `Result`.
 
 ### Remote (Service Daemon)
 
