@@ -360,8 +360,8 @@ async fn point_input_leases_expire_and_recover_without_admission() {
     drop(tx);
     expect_failure(response.next().await.unwrap().unwrap(), Outcome::Refused);
     assert_eq!(admitted.load(Ordering::Relaxed), 1);
-    assert!(response.next().await.is_none());
     assert_eq!(service.reads.available_permits(), 1);
+    assert!(response.next().await.is_none());
 }
 
 #[cfg(feature = "sqlite")]
