@@ -2,7 +2,7 @@ use std::{
     io,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
@@ -11,7 +11,7 @@ use futures_util::{Stream, StreamExt, task::AtomicWaker};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::UnixStream,
-    sync::{Semaphore, watch},
+    sync::{Mutex, Semaphore, watch},
     time::{Instant, timeout_at},
 };
 use tonic::{
@@ -309,15 +309,19 @@ fn guard_delivery(body: ReadFrames, mut timer: watch::Receiver<Budget>) -> ReadF
                 Err(_) => {}
             }
             let Some(shared) = weak.upgrade() else { return };
-            let mut slot = shared.0.lock().unwrap();
-            // A poll may have advanced from proof to work while we waited.
-            if Instant::now() < timer.borrow().deadline {
-                continue;
+            // Wait asynchronously for an in-flight poll, which may also
+            // advance the deadline from proof to work.
+            let mut slot = shared.0.lock().await;
+            let expired = Instant::now() >= timer.borrow().deadline;
+            if expired {
+                slot.take();
             }
-            drop(slot.take());
             drop(slot);
+            // Even a stale timer may have prevented a concurrent try_lock.
             shared.1.wake();
-            return;
+            if expired {
+                return;
+            }
         }
     });
     let mut done = false;
@@ -326,10 +330,21 @@ fn guard_delivery(body: ReadFrames, mut timer: watch::Receiver<Budget>) -> ReadF
             return Poll::Ready(None);
         }
         shared.1.register(cx.waker());
-        let mut slot = shared.0.lock().unwrap();
+        let Ok(mut slot) = shared.0.try_lock() else {
+            return Poll::Pending;
+        };
         let budget = *current.borrow();
         let result = match slot.as_mut() {
-            Some(body) if Instant::now() < budget.deadline => body.as_mut().poll_next(cx),
+            Some(body) if Instant::now() < budget.deadline => {
+                let polled = body.as_mut().poll_next(cx);
+                // A synchronous step can cross the deadline or change the mask.
+                let latest = *current.borrow();
+                if Instant::now() >= latest.deadline {
+                    Poll::Ready(Some(latest.expired()))
+                } else {
+                    polled
+                }
+            }
             _ => Poll::Ready(Some(budget.expired())),
         };
         // Do not leave a terminal generator suspended at its final yield,

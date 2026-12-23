@@ -4,7 +4,6 @@
 use super::*;
 use crate::{
     constants::INDEX,
-    crdt::{CRDT, Codec, Doc, doc::Value},
     state::{ComputedDoc, check_projection},
 };
 
@@ -123,12 +122,7 @@ impl StateReader<'_> {
     }
 
     async fn allowed(&self, settings: &Doc, budget: &mut CaptureBudget) -> Result<bool> {
-        let auth = settings
-            .get("auth")
-            .and_then(Value::as_doc)
-            .cloned()
-            .unwrap_or_default()
-            .into();
+        let auth = auth_settings(settings);
         match resolve_permission(
             &self.pubkey,
             self.identity,
@@ -159,7 +153,7 @@ struct Read<'a> {
 
 impl Read<'_> {
     async fn load(&mut self, id: &ID) -> Result<Entry> {
-        self.budget.checkpoint()?;
+        self.budget.cooperate().await?;
         charge(&mut self.budget.0.max_entries, 1)?;
         let (entry, bytes) = self
             .backend
@@ -282,7 +276,7 @@ impl Read<'_> {
         unchanged: bool,
     ) -> Result<Doc> {
         if let Some(entries) = self.indexed(INDEX, index_unchanged).await? {
-            check_projection(&self.fold_ordered(&entries, INDEX)?, store)?;
+            check_projection(&self.budget.fold_ordered(&entries, INDEX).await?, store)?;
             return self.fold(cut, store, unchanged).await;
         }
         // A registration changes the Index even when the requested Store
@@ -292,32 +286,21 @@ impl Read<'_> {
             .verified_entries(self.backend, self.tree, cut)
             .await?;
         let index = self.budget.store_order(&mut entries, INDEX)?;
-        check_projection(&self.fold_ordered(index, INDEX)?, store)?;
+        check_projection(&self.budget.fold_ordered(index, INDEX).await?, store)?;
         let ordered = self.budget.store_order(&mut entries, store)?;
-        self.fold_ordered(ordered, store)
+        self.budget.fold_ordered(ordered, store).await
     }
 
     async fn fold(&mut self, cut: &Snapshot, store: &str, unchanged: bool) -> Result<Doc> {
         if let Some(entries) = self.indexed(store, unchanged).await? {
-            return self.fold_ordered(&entries, store);
+            return self.budget.fold_ordered(&entries, store).await;
         }
         let mut entries = self
             .budget
             .verified_entries(self.backend, self.tree, cut)
             .await?;
         let ordered = self.budget.store_order(&mut entries, store)?;
-        self.fold_ordered(ordered, store)
-    }
-
-    fn fold_ordered(&self, entries: &[Entry], store: &str) -> Result<Doc> {
-        let mut doc = Doc::new();
-        for entry in entries {
-            self.budget.checkpoint()?;
-            if let Ok(data) = entry.data(store) {
-                doc = doc.merge(&Doc::decode(data)?)?;
-            }
-        }
-        Ok(doc)
+        self.budget.fold_ordered(ordered, store).await
     }
 }
 
