@@ -7,7 +7,7 @@
 use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
     time::interval,
 };
@@ -224,6 +224,7 @@ pub struct BackgroundSync {
 
     // Blob work runs off the command loop but cannot outlive the engine.
     blob_tasks: JoinSet<()>,
+    outbound_blob_slots: Arc<Semaphore>,
 }
 
 /// How many peers may be synced at once, and so how many outbound connections a
@@ -232,7 +233,7 @@ pub struct BackgroundSync {
 const MAX_CONCURRENT_PEER_SYNCS: usize = 16;
 
 /// Bound concurrent blob buffers and tasks without occupying the command loop.
-const MAX_CONCURRENT_BLOB_COMMANDS: usize = 4;
+pub(crate) const MAX_CONCURRENT_BLOB_COMMANDS: usize = 4;
 
 impl BackgroundSync {
     /// Start the background sync engine and return a command sender.
@@ -256,6 +257,7 @@ impl BackgroundSync {
             retry_queue: Vec::new(),
             command_rx: rx,
             blob_tasks: JoinSet::new(),
+            outbound_blob_slots: instance.outbound_blob_slots(),
         };
 
         // Spawn background sync as a regular tokio task
@@ -640,24 +642,28 @@ impl BackgroundSync {
             return;
         };
         // A ready command may win the select over completed tasks. Reap them
-        // before admission so completed work neither consumes nor accumulates slots.
+        // before admission so completed task handles cannot accumulate.
         while self.blob_tasks.try_join_next().is_some() {}
-        if self.blob_tasks.len() >= MAX_CONCURRENT_BLOB_COMMANDS {
+        let Ok(permit) = Arc::clone(&self.outbound_blob_slots).try_acquire_owned() else {
             let _ = response.send(Err(SyncError::Network(
                 "blob transfer capacity reached".into(),
             )
             .into()));
             return;
-        }
+        };
         let exchange = exchange(transport, address);
         self.blob_tasks.spawn(async move {
-            tokio::select! {
+            let result = tokio::select! {
                 // If the caller is already gone, never poll the transport.
                 biased;
-                () = response.closed() => {}
-                result = exchange => {
-                    let _ = response.send(result);
-                }
+                () = response.closed() => None,
+                result = exchange => Some(result),
+            };
+            // The exchange has completed or been dropped. A caller receiving
+            // the reply can immediately start another command.
+            drop(permit);
+            if let Some(result) = result {
+                let _ = response.send(result);
             }
         });
     }
