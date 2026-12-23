@@ -3,7 +3,7 @@
 use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use eidetica::{
-    Database, DatabaseKey, Error, Instance, NewAccount,
+    Database, DatabaseKey, Error, ID, Instance, NewAccount, Snapshot,
     auth::{AuthKey, KeyHint, Permission, PrivateKey, SigKey},
     backend::database::InMemory,
     crdt::{Codec, Doc},
@@ -218,6 +218,64 @@ async fn read_state_classifies_dotted_stores_at_the_requested_cut()
         Err(ReadError::StoreNotFound)
     ));
 
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_state_classifies_unreached_cut_tips() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let path = dir.path().join("read.sock");
+    let instance = crate::helpers::test_local_instance().await;
+    let owner = DatabaseKey::new(PrivateKey::generate());
+    let outsider = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let foreign = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let server = ReadServer::bind(instance, &path).await?;
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await?;
+    let root = db.root_id();
+    let context =
+        |tips: Vec<ID>| ReadContext::at(root.clone(), Snapshot::new(tips), ReadScope::Verified);
+    let missing = ID::from_dagcbor_bytes(b"absent State tip");
+    const MAX_BYTES: usize = 64 * 1024;
+    for cut in [
+        context(vec![missing.clone()]),
+        context(vec![root.clone(), missing]),
+    ] {
+        let result = client
+            .read_state(&owner, &cut, "_settings", MAX_BYTES)
+            .await;
+        assert!(
+            matches!(result, Err(ReadError::UnavailableHistory)),
+            "{result:?}"
+        );
+        assert!(matches!(
+            client
+                .read_state(&outsider, &cut, "_settings", MAX_BYTES)
+                .await,
+            Err(ReadError::Denied)
+        ));
+    }
+    let cut = context(vec![foreign.root_id().clone()]);
+    assert!(matches!(
+        client
+            .read_state(&owner, &cut, "_settings", MAX_BYTES)
+            .await,
+        Err(ReadError::InvalidBoundary)
+    ));
+    let current = context(vec![root.clone()]);
+    assert_eq!(
+        client
+            .read_state(&owner, &current, "_settings", MAX_BYTES)
+            .await?
+            .source
+            .at,
+        current
+    );
     drop((client, stop));
     timeout(Duration::from_secs(5), task).await???;
     Ok(())

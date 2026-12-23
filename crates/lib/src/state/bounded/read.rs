@@ -152,7 +152,7 @@ struct Read<'a> {
 }
 
 impl Read<'_> {
-    async fn load(&mut self, id: &ID) -> Result<Entry> {
+    async fn load_in_tree(&mut self, id: &ID) -> Result<Entry> {
         self.budget.cooperate().await?;
         charge(&mut self.budget.0.max_entries, 1)?;
         let (entry, bytes) = self
@@ -164,6 +164,11 @@ impl Read<'_> {
         if entry.id_ref() != id || !entry.in_tree(self.tree) {
             return Err(StateError::InvalidBoundary.into());
         }
+        Ok(entry)
+    }
+
+    async fn load(&mut self, id: &ID) -> Result<Entry> {
+        let entry = self.load_in_tree(id).await?;
         if self
             .backend
             .get_verification_status(id)
@@ -202,17 +207,38 @@ impl Read<'_> {
             changed.extend(entry.subtrees());
         }
         if reached != cut.len() {
-            if reached != 0 {
+            let unresolved: Vec<_> = if reached != 0 {
                 let all = self
                     .budget
                     .verified_entries(self.backend, self.tree, self.anchor)
                     .await?;
                 let ids: HashSet<_> = all.iter().map(Entry::id_ref).collect();
-                if cut.iter().all(|id| ids.contains(id)) {
-                    return Ok(None);
+                cut.iter().filter(|id| !ids.contains(id)).collect()
+            } else {
+                cut.iter().collect()
+            };
+            if unresolved.is_empty() {
+                return Ok(None);
+            }
+
+            // These IDs were not reached from Verified. Like native reachability,
+            // check only presence and tree membership, not their own status.
+            // A foreign target invalidates the cut even if another is absent.
+            let mut missing = false;
+            for id in unresolved {
+                charge(&mut self.budget.0.max_discovered, 1)?;
+                match self.load_in_tree(id).await {
+                    Ok(_) => {}
+                    Err(Error::State(StateError::UnavailableHistory)) => missing = true,
+                    Err(error) => return Err(error),
                 }
             }
-            return Err(StateError::InvalidBoundary.into());
+            return Err(if missing {
+                StateError::UnavailableHistory
+            } else {
+                StateError::InvalidBoundary
+            }
+            .into());
         }
         Ok(Some(changed))
     }

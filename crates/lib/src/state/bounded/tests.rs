@@ -850,6 +850,99 @@ async fn bounded_doc_read_distinguishes_empty_and_missing_only_after_authorizati
 }
 
 #[tokio::test]
+async fn bounded_doc_classifies_unreached_cut_tips_like_native() -> Result<()> {
+    let instance = instance().await?;
+    let owner = DatabaseKey::new(generate_keypair().0);
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let reader = StateReader::new(&instance, &owner);
+    let root = db.root_id();
+    let foreign = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("advance").await?;
+        Ok(())
+    })
+    .await?;
+    let latest = reader.capture(root, ReadScope::Verified).await?;
+    let tip = &latest.snapshot().tips()[0];
+    assert_ne!(tip, root);
+    let context =
+        |tips: Vec<ID>| ReadContext::at(root.clone(), Snapshot::new(tips), ReadScope::Verified);
+    let missing = ID::from_dagcbor_bytes(b"absent State tip");
+    let absent = context(vec![missing.clone()]);
+    let outsider = DatabaseKey::new(generate_keypair().0);
+    let outsider = StateReader::new(&instance, &outsider);
+    for (cut, expected) in [
+        (&absent, StateError::UnavailableHistory),
+        (
+            &context(vec![tip.clone(), missing.clone()]),
+            StateError::UnavailableHistory,
+        ),
+        (
+            &context(vec![foreign.root_id().clone()]),
+            StateError::InvalidBoundary,
+        ),
+        (
+            &context(vec![missing.clone(), foreign.root_id().clone()]),
+            StateError::InvalidBoundary,
+        ),
+    ] {
+        compare_doc_error(&reader, cut, SETTINGS, expected).await;
+        compare_doc_error(&outsider, cut, SETTINGS, StateError::Denied).await;
+    }
+
+    // Settings and the two-entry suffix fit exactly; the unresolved probe does not.
+    let tight = || CaptureLimits {
+        max_entries: 3,
+        ..limits()
+    };
+    assert!(matches!(
+        reader.read_doc_bounded(&absent, SETTINGS, tight()).await,
+        Err(Error::State(StateError::Limit))
+    ));
+    assert!(matches!(
+        outsider.read_doc_bounded(&absent, SETTINGS, tight()).await,
+        Err(Error::State(StateError::Denied))
+    ));
+
+    // The current tip hides the root on the suffix walk, but both are reachable.
+    let redundant = context(vec![root.clone(), tip.clone()]);
+    let native = reader.read_doc(&redundant, SETTINGS).await?;
+    let bounded = reader
+        .read_doc_bounded(&redundant, SETTINGS, limits())
+        .await?;
+    assert_eq!(bounded.context, redundant);
+    assert_eq!(bounded.value, native.value);
+
+    let raw = db
+        .insert_raw(
+            Entry::builder(root.clone())
+                .add_parent(tip.clone())
+                .build()?,
+        )
+        .await?;
+    let backend = instance.require_local_engine()?;
+    assert_eq!(
+        backend.get_verification_status(&raw).await?,
+        VerificationStatus::Unverified
+    );
+    compare_doc_error(
+        &reader,
+        &context(vec![raw.clone()]),
+        SETTINGS,
+        StateError::InvalidBoundary,
+    )
+    .await;
+    compare_doc_error(
+        &reader,
+        &context(vec![raw, missing]),
+        SETTINGS,
+        StateError::UnavailableHistory,
+    )
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn bounded_doc_read_caps_and_admission() -> Result<()> {
     let instance = instance().await?;
     let (owner, _) = generate_keypair();
