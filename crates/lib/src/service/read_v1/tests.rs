@@ -630,9 +630,13 @@ async fn entry_lookup_rejects_initial_ok_without_trailers() {
         Some(entry_result::Outcome::Data(data)),
         EntryTail::Clean,
     ));
-    let result = scripted_response(script, ResponseStatus::SingleOk, ResponseStatus::MissingTrailers, ResponseFraming::Original, async |client| {
-        client.get_entry(&key, &id, &id).await
-    })
+    let result = scripted_response(
+        script,
+        ResponseStatus::SingleOk,
+        ResponseStatus::MissingTrailers,
+        ResponseFraming::Original,
+        async |client| client.get_entry(&key, &id, &id).await,
+    )
     .await;
     assert!(matches!(result, Err(ReadError::Incomplete)));
 }
@@ -642,9 +646,13 @@ async fn signature_verdict_rejects_initial_ok_with_failed_trailers() {
     let id = ID::parse(FIXTURE_DB).unwrap();
     let key = key();
     let script = Script::Verify(verdict(false, EntryTail::LostTrailers));
-    let result = scripted_response(script, ResponseStatus::SingleOk, ResponseStatus::Original, ResponseFraming::Original, async |client| {
-        client.verify_entry_signature(&key, &id, &id).await
-    })
+    let result = scripted_response(
+        script,
+        ResponseStatus::SingleOk,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+        async |client| client.verify_entry_signature(&key, &id, &id).await,
+    )
     .await;
     assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
 }
@@ -696,23 +704,29 @@ async fn point_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
         ),
     ] {
         let lookup = matches!(script, Script::Entry(_));
-        let result = scripted_response(script, ResponseStatus::Original, ResponseStatus::Original, framing, async |client| {
-            if lookup {
-                client
-                    .get_entry(&key, &id, &id)
-                    .await
-                    .map(|entry| match entry {
-                        Some(entry) if entry.canonical_bytes().unwrap() == bytes => "hit",
-                        Some(_) => "wrong entry",
-                        None => "miss",
-                    })
-            } else {
-                client
-                    .verify_entry_signature(&key, &id, &id)
-                    .await
-                    .map(|valid| if valid { "valid" } else { "invalid" })
-            }
-        })
+        let result = scripted_response(
+            script,
+            ResponseStatus::Original,
+            ResponseStatus::Original,
+            framing,
+            async |client| {
+                if lookup {
+                    client
+                        .get_entry(&key, &id, &id)
+                        .await
+                        .map(|entry| match entry {
+                            Some(entry) if entry.canonical_bytes().unwrap() == bytes => "hit",
+                            Some(_) => "wrong entry",
+                            None => "miss",
+                        })
+                } else {
+                    client
+                        .verify_entry_signature(&key, &id, &id)
+                        .await
+                        .map(|valid| if valid { "valid" } else { "invalid" })
+                }
+            },
+        )
         .await;
         let expected = if matches!(framing, ResponseFraming::Chunked) {
             expected

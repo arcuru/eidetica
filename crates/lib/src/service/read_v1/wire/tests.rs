@@ -76,6 +76,35 @@ async fn capture_preserves_native_name_only_hints() {
 }
 
 #[tokio::test]
+async fn point_reads_preserve_native_name_only_hints() {
+    with_capture(|instance, db, client| async move {
+        for name in [String::new(), "*".into(), "é".repeat(129)] {
+            let key = DatabaseKey::with_identity(PrivateKey::generate(), SigKey::from_name(&name));
+            let public = key.public_key();
+            let grant = AuthKey::active(Some(&name), Permission::Read);
+            db.with_transaction(|tx| async move {
+                tx.get_settings()?.set_auth_key(&public, grant).await
+            })
+            .await?;
+            let root = db.root_id();
+            StateReader::new(&instance, &key)
+                .capture(root, ReadScope::Verified)
+                .await?;
+            let expected = db.get_entry(root).await?.canonical_bytes()?;
+            let lookup = client.get_entry(&key, root, root).await;
+            assert!(
+                matches!(&lookup, Ok(Some(entry)) if entry.canonical_bytes().unwrap() == expected),
+                "name {name:?}: {lookup:?}"
+            );
+            let verify = client.verify_entry_signature(&key, root, root).await;
+            assert!(matches!(verify, Ok(true)), "name {name:?}: {verify:?}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn capture_preserves_native_global_hint_precedence() {
     with_capture(|instance, db, client| async move {
         db.with_transaction(|tx| async move {
