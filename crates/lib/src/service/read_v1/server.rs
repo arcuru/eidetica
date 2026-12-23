@@ -416,7 +416,9 @@ impl ReadService {
     }
 }
 
-type Reservation = (Option<OwnedSemaphorePermit>, Option<WatchLease>);
+// Expire the entire reservation, including the watch registry slot, even
+// when the peer stops reading between the challenge and proof.
+type Reservation = (Option<OwnedSemaphorePermit>, Option<Arc<WatchLease>>);
 
 // Output flow control can stop polling the response while it owns a slot.
 // Only permit expiry runs separately; request and backend work stay in the stream.
@@ -613,7 +615,9 @@ fn check_watch_cut(snapshot: &Snapshot) -> Result<(), ReadError> {
 }
 
 #[cfg(test)]
-mod tests {
+mod watch_tests {
+    use tokio::time::timeout;
+
     use super::*;
     use crate::{
         Entry, Error, ID, NewAccount, PrivateKey,

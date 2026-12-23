@@ -395,7 +395,14 @@ async fn scripted_capture_with(
     script: Script,
     key: DatabaseKey,
 ) -> Result<super::Source, ReadError> {
-    scripted_capture_response(script, key, ResponseStatus::Original, ResponseStatus::Original, ResponseFraming::Original).await
+    scripted_capture_response(
+        script,
+        key,
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+    )
+    .await
 }
 
 async fn scripted_capture_response(
@@ -405,7 +412,14 @@ async fn scripted_capture_response(
     completion: ResponseStatus,
     framing: ResponseFraming,
 ) -> Result<super::Source, ReadError> {
-    exercise(script, initial, completion, framing, None, async move |client, _, db| client.capture(&key, &db).await)
+    exercise(
+        script,
+        initial,
+        completion,
+        framing,
+        None,
+        async move |client, _, db| client.capture(&key, &db).await,
+    )
     .await
 }
 
@@ -436,34 +450,41 @@ async fn watch_validates_source_and_never_completes_at_eof() {
         Script::WatchEof,
         Script::WatchComplete,
     ] {
-        exercise(script, ResponseStatus::Original, ResponseStatus::Original, ResponseFraming::Original, None, async |client, key, db| {
-            let opened = client.watch_snapshot(&key, &db, ReadScope::Verified).await;
-            if !script.watch() {
-                assert!(matches!(opened, Err(ReadError::Unsupported)));
-                return;
-            }
-            let mut stream = opened.unwrap();
-            assert_eq!(stream.initial().database(), &db);
-            assert_eq!(stream.initial().producer, PRODUCER);
-            let result = stream.next_snapshot().await;
-            match script {
-                Script::WatchContextChanged => assert!(matches!(
-                    result,
-                    Err(ReadError::InvalidData("watch context changed"))
-                )),
-                Script::WatchUpdateCut(_) | Script::WatchComplete => {
-                    assert!(
-                        matches!(result, Err(ReadError::InvalidData(_))),
-                        "{result:?}"
-                    );
+        exercise(
+            script,
+            ResponseStatus::Original,
+            ResponseStatus::Original,
+            ResponseFraming::Original,
+            None,
+            async |client, key, db| {
+                let opened = client.watch_snapshot(&key, &db, ReadScope::Verified).await;
+                if !script.watch() {
+                    assert!(matches!(opened, Err(ReadError::Unsupported)));
+                    return;
                 }
-                _ => assert!(matches!(result, Err(ReadError::Incomplete))),
-            }
-            assert!(matches!(
-                stream.next_snapshot().await,
-                Err(ReadError::Incomplete)
-            ));
-        })
+                let mut stream = opened.unwrap();
+                assert_eq!(stream.initial().database(), &db);
+                assert_eq!(stream.initial().producer, PRODUCER);
+                let result = stream.next_snapshot().await;
+                match script {
+                    Script::WatchContextChanged => assert!(matches!(
+                        result,
+                        Err(ReadError::InvalidData("watch context changed"))
+                    )),
+                    Script::WatchUpdateCut(_) | Script::WatchComplete => {
+                        assert!(
+                            matches!(result, Err(ReadError::InvalidData(_))),
+                            "{result:?}"
+                        );
+                    }
+                    _ => assert!(matches!(result, Err(ReadError::Incomplete))),
+                }
+                assert!(matches!(
+                    stream.next_snapshot().await,
+                    Err(ReadError::Incomplete)
+                ));
+            },
+        )
         .await;
     }
 }

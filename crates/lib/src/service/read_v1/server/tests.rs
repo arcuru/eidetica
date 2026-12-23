@@ -46,29 +46,45 @@ struct Call {
     response: ReadFrames,
     proof: Bytes,
     reads: Arc<Semaphore>,
+    watches: WatchOwner,
+    _shutdown: watch::Sender<()>,
     admitted: Arc<AtomicUsize>,
 }
 
 async fn challenged() -> Call {
+    challenged_rpc(false).await
+}
+
+async fn challenged_rpc(is_watch: bool) -> Call {
     let (instance, _) = Instance::create_backend(
         Box::new(InMemory::new()),
         NewAccount::passwordless("v1-admin"),
     )
     .await
     .unwrap();
-    challenge(instance, false).await
+    challenge(instance, false, is_watch).await
 }
 
-async fn challenge(instance: Instance, accept: bool) -> Call {
+async fn challenge(instance: Instance, accept: bool, is_watch: bool) -> Call {
     let key = key();
     let db = Database::create(&instance, key.clone(), Doc::new())
         .await
         .unwrap();
-    let query = query(&key, db.root_id());
+    let mut query = query(&key, db.root_id());
+    if is_watch {
+        query.operation = Some(query::Operation::Watch(Watch {
+            scope: WatchScope::Verified.into(),
+        }));
+    }
     let plan = Plan::parse(query.clone()).unwrap();
     let admitted = Arc::new(AtomicUsize::new(0));
     let count = admitted.clone();
+    let watches = WatchOwner::new();
+    let (stop, shutdown) = watch::channel(());
     let service = ReadService {
+        watches: watches.0.clone(),
+        shutdown,
+        capture_gate: None,
         instance,
         producer: [1; 16],
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
@@ -86,23 +102,31 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         None,
         Some(MESSAGE_BYTES),
     );
-    let mut response = service
-        .read(Request::new(input))
-        .await
-        .unwrap()
-        .into_inner();
+    let mut response = if is_watch {
+        service.watch_snapshot(Request::new(input)).await
+    } else {
+        service.read(Request::new(input)).await
+    }
+    .unwrap()
+    .into_inner();
     let Some(read_frame::Frame::Challenge(challenge)) =
         response.next().await.unwrap().unwrap().frame
     else {
         panic!("expected challenge");
     };
-    assert_eq!(service.reads.available_permits(), ACTIVE_READS - 1);
+    if is_watch {
+        assert_eq!(watches.0.permits.available_permits(), ACTIVE_WATCHES - 1);
+    } else {
+        assert_eq!(service.reads.available_permits(), ACTIVE_READS - 1);
+    }
     let signature = key.signing_key().sign(&plan.transcript(&challenge));
     Call {
         send,
         response,
         proof: message(read_input::Frame::Signature(signature)),
         reads: service.reads,
+        watches,
+        _shutdown: stop,
         admitted,
     }
 }
@@ -216,6 +240,18 @@ async fn proof_deadline_reclaims_permit_without_response_polling() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stalled_watch_proof_expires_without_polling_the_response() {
+    let mut call = challenged_rpc(true).await;
+    tokio::time::sleep(PROOF_TIMEOUT + Duration::from_millis(1)).await;
+    assert_eq!(call.watches.0.permits.available_permits(), ACTIVE_WATCHES);
+    call.send.try_send(Ok(Frame::data(call.proof))).unwrap();
+    drop(call.send);
+    let error = call.response.next().await.unwrap().unwrap_err();
+    assert_eq!(error.code(), Code::DeadlineExceeded);
+    assert_eq!(call.admitted.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn proof_and_half_close_share_deadline() {
     let mut call = challenged().await;
     tokio::time::sleep(PROOF_TIMEOUT / 2).await;
@@ -244,7 +280,7 @@ async fn dropping_response_cancels_pending_capture() {
             .await
             .unwrap();
     let engine = instance.require_local_engine().unwrap();
-    let mut call = challenge(instance.clone(), true).await;
+    let mut call = challenge(instance.clone(), true, false).await;
     // Hold in-memory SQLite's only connection to suspend Capture's frontier read.
     let _connection = pool.acquire().await.unwrap();
     tokio::time::pause();
