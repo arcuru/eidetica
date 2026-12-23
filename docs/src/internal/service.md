@@ -56,6 +56,8 @@ The `service-read-v1` feature provides a separate local gRPC Unix socket. `ReadS
 
 This operation returns only the canonical device public key and system database IDs, including the sync root if present. It establishes no session, grants no database Read or Capture admission, and exposes no credentials. A clean successful reply explicitly distinguishes metadata from native absence; an unsupported, invalid, limited, or interrupted call is an error. Calls have message, concurrency, and time bounds and do not retry or fall back to the legacy socket.
 
+Pre-release clients and daemons that used capability field 7 must be upgraded together: rebuild both from the corrected schema, restart the daemon, and reconnect the client. The metadata capability now uses field 15. Mixed draft peers see metadata as unsupported, not absent; neither field is an alias for the other. Capture negotiation is unchanged.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.

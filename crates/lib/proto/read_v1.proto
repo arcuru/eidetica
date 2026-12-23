@@ -15,8 +15,8 @@ message CapabilityRequest {}
 message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
-  reserved 3 to 6;
-  bool instance_metadata = 7;
+  reserved 3 to 6, 7, 8, 12;
+  bool instance_metadata = 15;
 }
 
 message InstanceMetadataRequest {
