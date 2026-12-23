@@ -9,7 +9,7 @@ use eidetica::{
     crdt::{Codec, Doc},
     service::read_v1::{ReadClient, ReadError, ReadServer},
     state::{ReadContext, ReadScope, StateError, StateOperation, StateReader},
-    store::{DocStore, PasswordStore, Table},
+    store::{DocStore, PasswordStore, Registered, StructuredStore, Table, schema::StructuredType},
 };
 use tokio::{sync::watch, time::timeout};
 
@@ -121,6 +121,74 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
 struct Turn {
     seq: u64,
     text: String,
+}
+
+#[tokio::test]
+async fn read_state_classifies_dotted_stores_at_the_requested_cut()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct Notes;
+    impl StructuredType for Notes {
+        const TYPE_ID: &'static str = "test:notes";
+        type Data = Doc;
+
+        fn grammar(_: &[Doc]) -> eidetica::Result<Doc> {
+            Ok(Doc::new())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let path = dir.path().join("read.sock");
+    let instance = crate::helpers::test_local_instance().await;
+    let owner = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let reader = StateReader::new(&instance, &owner);
+    let absent = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    db.with_transaction(|tx| async move {
+        StructuredStore::<Notes>::declare(&tx, "team.notes", Doc::new()).await?;
+        Ok(())
+    })
+    .await?;
+    let literal = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    let server = ReadServer::bind(instance.clone(), &path).await?;
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await?;
+    const MAX_BYTES: usize = 64 * 1024;
+    assert!(matches!(
+        client
+            .read_state(&owner, &literal, "team.notes", MAX_BYTES)
+            .await,
+        Err(ReadError::Unsupported)
+    ));
+
+    db.with_transaction(|tx| async move {
+        tx.get_index()
+            .await?
+            .set_entry("team.notes", DocStore::type_id(), Doc::new())
+            .await
+    })
+    .await?;
+    let ambiguous = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    for cut in [&ambiguous, &literal] {
+        assert!(matches!(
+            client
+                .read_state(&owner, cut, "team.notes", MAX_BYTES)
+                .await,
+            Err(ReadError::Unsupported)
+        ));
+    }
+    assert!(matches!(
+        client
+            .read_state(&owner, &absent, "team.notes", MAX_BYTES)
+            .await,
+        Err(ReadError::StoreNotFound)
+    ));
+
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task).await???;
+    Ok(())
 }
 
 #[tokio::test]

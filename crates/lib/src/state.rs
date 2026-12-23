@@ -429,6 +429,11 @@ async fn compute_doc(
 }
 
 fn check_projection(index: &Doc, store: &str) -> Result<()> {
+    // Structured Stores use literal keys. A dotted literal row is unsupported
+    // even if a legacy path row would otherwise allow projecting the same bytes.
+    if store.contains('.') && index.get_literal(store).is_some() {
+        return Err(StateError::UnsupportedProjection.into());
+    }
     let metadata = index.get(store).ok_or(StateError::StoreNotFound)?;
     let declared_type = metadata
         .as_doc()
