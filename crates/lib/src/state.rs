@@ -429,10 +429,10 @@ async fn compute_doc(
 }
 
 fn check_projection(index: &Doc, store: &str) -> Result<()> {
-    // Doc paths drop empty segments and can descend into registration config.
-    // Neither lookup names a legacy Store.
+    // Empty segments and paths into registration config do not name Stores.
     let mut path = store.split('.');
-    if path.next() == Some("") || path.any(|segment| matches!(segment, "" | "config")) {
+    let first = path.next().unwrap_or_default();
+    if first.is_empty() || path.clone().any(|segment| matches!(segment, "" | "config")) {
         return Err(StateError::UnsupportedProjection.into());
     }
     // Structured Stores use literal keys. A dotted literal row is unsupported
@@ -440,10 +440,21 @@ fn check_projection(index: &Doc, store: &str) -> Result<()> {
     if store.contains('.') && index.get_literal(store).is_some() {
         return Err(StateError::UnsupportedProjection.into());
     }
-    let metadata = index.get(store).ok_or(StateError::StoreNotFound)?;
+    // Legacy names descend through Doc children only. A numeric Doc key is
+    // valid, but a List element is data, even if it looks like registration metadata.
+    let mut metadata = index.get_literal(first).ok_or(StateError::StoreNotFound)?;
+    for segment in path {
+        metadata = match metadata {
+            Value::Doc(parent) => parent
+                .get_literal(segment)
+                .ok_or(StateError::StoreNotFound)?,
+            Value::List(_) => return Err(StateError::UnsupportedProjection.into()),
+            _ => return Err(StateError::StoreNotFound.into()),
+        };
+    }
     let declared_type = metadata
         .as_doc()
-        .and_then(|metadata| metadata.get("type"))
+        .and_then(|metadata| metadata.get_literal("type"))
         .and_then(Value::as_text);
     if !matches!(declared_type, Some(t) if t == DocStore::type_id() || t == Table::<()>::type_id())
     {
