@@ -146,7 +146,12 @@ async fn assert_engine_stops_blob_work(explicit: bool) {
     let second = timeout(SHORT, starts.recv()).await.unwrap().unwrap();
     assert_ne!(first.0, second.0);
     if explicit {
-        commands.send(SyncCommand::Shutdown).await.unwrap();
+        let (response, stopped) = oneshot::channel();
+        commands
+            .send(SyncCommand::Shutdown { response })
+            .await
+            .unwrap();
+        timeout(SHORT, stopped).await.unwrap().unwrap().unwrap();
     } else {
         // Last sender gone, but both callers still own their reply receivers.
         drop(commands);
@@ -182,7 +187,11 @@ fn assert_timeout(error: Error) {
 async fn blob_deadline_includes_queue_and_reply() {
     let (_instance, sync) = local_sync().await;
     let (commands, mut queue) = mpsc::channel(1);
-    commands.send(SyncCommand::Shutdown).await.unwrap();
+    let (response, _stopped) = oneshot::channel();
+    commands
+        .send(SyncCommand::Shutdown { response })
+        .await
+        .unwrap();
     sync.background_tx.set(commands).unwrap();
     let started = Instant::now();
     let work = tokio::spawn(async move {
@@ -190,7 +199,10 @@ async fn blob_deadline_includes_queue_and_reply() {
             .await
     });
     sleep(COMMAND_BUDGET - SHORT).await;
-    assert!(matches!(queue.recv().await, Some(SyncCommand::Shutdown)));
+    assert!(matches!(
+        queue.recv().await,
+        Some(SyncCommand::Shutdown { .. })
+    ));
     let Some(SyncCommand::FetchBlobRange { response, .. }) =
         timeout(SHORT, queue.recv()).await.unwrap()
     else {
