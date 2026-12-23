@@ -1,12 +1,12 @@
 use std::path::Path;
 
-use eidetica::backend::database::Sqlite;
+use eidetica::backend::{VerificationStatus, database::Sqlite};
 
 use super::{
-    Account, AccountSession, AccountSigner, DatabaseKey, HttpTransport, IdentityRegistration,
-    Instance, NewAccount, Permission, Result, SigKey, SyncSettings, bounds, direct_auth, grant,
-    installation, run_two_installations, start_sync_server, transfer_verified,
-    verify_entry_signature, write,
+    Account, AccountSession, AccountSigner, DatabaseKey, Error, HttpTransport,
+    IdentityRegistration, Instance, NewAccount, Permission, Result, SigKey, SyncError,
+    SyncSettings, bounds, direct_auth, grant, installation, run_two_installations,
+    start_sync_server, transfer_verified, verify_entry_signature, write,
 };
 
 #[test]
@@ -282,14 +282,48 @@ async fn exercise_restart(connected: bool) -> Result<()> {
             );
             reopened.logout()?;
 
+            // The recipient already has a local branch. Prove the warm fetch
+            // ingests a new peer entry rather than only opening the local copy.
+            let backend = second.backend().local_engine().unwrap();
+            let warm = write(group.database(), "warm refresh before revocation").await?.id();
+            assert!(!second.has_entry(&warm).await);
+            let fetched = member.fetch_account(&group_ticket, &first.id()).await?;
+            assert_eq!(fetched.id(), root);
+            assert_eq!(
+                backend.get_verification_status(&warm).await?,
+                VerificationStatus::Verified
+            );
+            let held = fetched.database().snapshot().await?;
+            let stale_identity = backend.verified_snapshot(team.root_id()).await?;
+
             team.revoke_key(&key).await?;
+            let fresh = write(group.database(), "after revocation: must not transfer").await?.id();
+            assert!(!second.has_entry(&fresh).await);
             // B has not replicated the removal yet. A knows it and refuses a
             // fresh pull even though the target Account's Auth is unchanged.
+            let error = member
+                .fetch_account(&group_ticket, &first.id())
+                .await
+                .expect_err("warm fetch must refuse revoked membership");
+            let reason = "passive read unavailable";
+            match (connected, &error) {
+                (false, Error::Sync(sync)) => assert!(
+                    matches!(sync.as_ref(), SyncError::PermissionDenied(message) if message == reason),
+                    "expected passive-read permission denial, got {error:?}"
+                ),
+                // The service currently wraps this SyncError in its wire error fallback.
+                (true, Error::Io(io)) => assert_eq!(
+                    io.to_string(),
+                    format!("[sync::PermissionDenied] Permission denied: {reason}")
+                ),
+                _ => panic!("expected passive-read permission denial, got {error:?}"),
+            }
+            assert_eq!(backend.verified_snapshot(team.root_id()).await?, stale_identity);
+            assert_eq!(member.open_account(root).await?.database().snapshot().await?, held);
+            let missing = backend.get(&fresh).await.expect_err("revoked marker transferred");
             assert!(
-                member
-                    .fetch_account(&group_ticket, &first.id())
-                    .await
-                    .is_err()
+                missing.is_not_found(),
+                "expected the revoked marker to be absent, got {missing:?}"
             );
             assert_eq!(
                 group
