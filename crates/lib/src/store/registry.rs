@@ -149,7 +149,7 @@ impl Registry {
         Ok(Self { inner })
     }
 
-    /// Get metadata for a named entry
+    /// Get metadata for a named entry, interpreting dots as path separators.
     ///
     /// # Arguments
     /// * `name` - The name of the entry to query
@@ -158,6 +158,16 @@ impl Registry {
     /// The entry metadata if found, or an error if not registered
     pub async fn get_entry(&self, name: impl AsRef<str>) -> Result<RegistryEntry> {
         self.entry(name.as_ref(), false).await
+    }
+
+    /// Get metadata by literal name or legacy dotted path.
+    ///
+    /// Returns an error if both forms exist, neither exists, or either lookup
+    /// fails for a reason other than absence.
+    pub async fn get_resolved_entry(&self, name: impl AsRef<str>) -> Result<RegistryEntry> {
+        self.resolve_entry(name.as_ref())
+            .await
+            .map(|(_, entry)| entry)
     }
 
     fn is_entry_not_found(&self, error: &crate::Error) -> bool {
@@ -190,7 +200,7 @@ impl Registry {
     /// Resolve a registration by either literal key or legacy dotted path.
     ///
     /// Returns `(is_literal, entry)`. For dotted names, refuses when both forms
-    /// exist so settings updates never silently choose one.
+    /// exist rather than silently choosing one.
     async fn resolve_entry(&self, name: &str) -> Result<(bool, RegistryEntry)> {
         if !name.contains('.') {
             return self.entry(name, true).await.map(|entry| (true, entry));
@@ -202,7 +212,7 @@ impl Registry {
         match (literal, legacy) {
             (Ok(_), Ok(_)) => Err(StoreError::InvalidOperation {
                 store: name.into(),
-                operation: "settings".into(),
+                operation: "resolve".into(),
                 reason: "both literal and path registrations occupy this Store name".into(),
             }
             .into()),

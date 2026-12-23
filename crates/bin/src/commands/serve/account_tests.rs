@@ -4,10 +4,10 @@ use super::{
     *,
 };
 use eidetica::{
-    Database, NewAccount,
+    Database, NewAccount, Store,
     auth::{AuthKey, AuthSettings, types::PermissionBounds},
-    crdt::Doc,
-    store::Table,
+    crdt::{Doc, Lww},
+    store::{CrdtTable, PasswordStore, Table},
 };
 use serde_json::{Value, json};
 
@@ -134,6 +134,30 @@ async fn browse_linked_accounts_requires_the_selected_identity_on_every_target()
             for row in 2..=10 {
                 table.set(format!("{row:02}"), json!(row)).await.unwrap();
             }
+            CrdtTable::<Lww<String>>::open(&tx, "team.notes")
+                .await
+                .unwrap()
+                .apply("row", Lww::Set("STRUCTURED_MARKER".into()))
+                .await
+                .unwrap();
+            let mut sealed = tx
+                .get_store::<PasswordStore<Table<Value>>>("sealed")
+                .await
+                .unwrap();
+            sealed
+                .initialize(
+                    "disposable store password",
+                    Table::<Value>::default_config(),
+                )
+                .await
+                .unwrap();
+            sealed
+                .inner()
+                .await
+                .unwrap()
+                .set("row", json!("ENCRYPTED_MARKER"))
+                .await
+                .unwrap();
             tx.get_store::<Table<Value>>("_internal")
                 .await
                 .unwrap()
@@ -244,6 +268,16 @@ async fn browse_linked_accounts_requires_the_selected_identity_on_every_target()
     assert!(visible.contains("Value too large to preview"));
     assert!(!visible.contains("OVERSIZE_MARKER"));
     assert!(!visible.contains("INTERNAL_MARKER") && !visible.contains("_internal"));
+
+    for (name, payload) in [
+        ("team.notes", "STRUCTURED_MARKER"),
+        ("sealed", "ENCRYPTED_MARKER"),
+    ] {
+        let unsupported = follow(&web, &visible, name, &cookie, StatusCode::OK).await;
+        assert!(unsupported.contains(&format!("<h3>{name}</h3>")));
+        assert!(unsupported.contains("This store type does not have a preview."));
+        assert!(!unsupported.contains("<table>") && !unsupported.contains(payload));
+    }
 
     let missing = follow(&web, &account, "Missing", &cookie, StatusCode::NOT_FOUND).await;
     for (alias, forbidden) in [

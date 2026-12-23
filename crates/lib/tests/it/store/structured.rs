@@ -1360,6 +1360,10 @@ async fn test_registry_set_subtree_settings_legacy_paths_and_boundaries() {
         .await
         .unwrap();
     let staged = index.get_entry("legacy.notes").await.unwrap();
+    assert_eq!(
+        index.get_resolved_entry("legacy.notes").await.unwrap(),
+        staged
+    );
     assert_eq!(staged.type_id, DocStore::type_id());
     assert_eq!(staged.config, cfg_v1);
     assert_eq!(staged.settings, wanted);
@@ -1471,6 +1475,13 @@ async fn test_registry_set_subtree_settings_legacy_paths_and_boundaries() {
     let tx = db.new_transaction().await.unwrap();
     let index = tx.get_index().await.unwrap();
     for missing in ["missing", "missing.dotted"] {
+        assert!(
+            index
+                .get_resolved_entry(missing)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
         let err = index
             .set_subtree_settings(missing, wanted.clone())
             .await
@@ -1511,6 +1522,28 @@ async fn test_registry_set_subtree_settings_legacy_paths_and_boundaries() {
         "{err}"
     );
     assert!(index.get_subtree_settings("dup.name").await.is_err());
+    assert_eq!(
+        index.get_entry("dup.name").await.unwrap().type_id,
+        B::TYPE_ID
+    );
+    assert!(matches!(
+        index.get_resolved_entry("dup.name").await.unwrap_err(),
+        Error::Store(e) if matches!(e.as_ref(), StoreError::InvalidOperation { .. })
+    ));
+
+    // A malformed path is not absence even when a valid literal row exists.
+    let tx = tx_at(&alias_db, &[&literal]).await;
+    DocStore::load(&tx, "_index".into())
+        .await
+        .unwrap()
+        .set("dup.name", "not a row")
+        .await
+        .unwrap();
+    let index = tx.get_index().await.unwrap();
+    assert!(matches!(
+        index.get_resolved_entry("dup.name").await.unwrap_err(),
+        Error::Store(e) if matches!(e.as_ref(), StoreError::DeserializationFailed { .. })
+    ));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
