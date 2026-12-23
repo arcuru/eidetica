@@ -341,6 +341,68 @@ async fn test_verify_entry_writer_embedded_and_service() -> eidetica::Result<()>
 }
 
 #[tokio::test]
+async fn test_verify_entry_writer_keeps_signed_direct_identity() -> eidetica::Result<()> {
+    with_timeout(async {
+        let f = Fixture::new().await?;
+        let signer = f.direct.public_key();
+        let embedded_reader = f.local.clone().with_key(f.reader.clone());
+        assert_eq!(
+            embedded_reader.current_permission().await?,
+            Permission::Read
+        );
+        let readers = [&embedded_reader, &f.remote];
+
+        let tx = f.local.new_transaction().await?;
+        let settings = tx.get_settings()?;
+        for key in [&f.direct, &f.forger] {
+            settings
+                .set_auth_key(
+                    &key.public_key(),
+                    AuthKey::active(Some("writer"), Permission::Write(10)),
+                )
+                .await?;
+        }
+        settings
+            .set_global_auth_key(AuthKey::active(None, Permission::Write(10)))
+            .await?;
+        tx.commit().await?;
+
+        let mut entries = Vec::new();
+        for key in [
+            DatabaseKey::new(f.direct.clone()),
+            DatabaseKey::with_name(f.direct.clone(), "writer"),
+            DatabaseKey::global(f.direct.clone()),
+        ] {
+            let identity = key.identity().clone();
+            let id = publish(&f.local, key).await?;
+            assert_eq!(f.local.get_entry(&id).await?.auth().key, identity);
+            for db in readers {
+                assert!(db.verify_entry_writer(&id, &signer).await?, "{identity:?}");
+            }
+            entries.push((id, identity));
+        }
+
+        let tx = f.local.new_transaction().await?;
+        tx.get_settings()?.revoke_auth_key(&signer).await?;
+        tx.commit().await?;
+
+        for db in readers {
+            for (id, identity) in &entries {
+                assert!(db.verify_entry_signature(id).await?, "{identity:?}");
+                let verdict = db.verify_entry_writer(id, &signer).await;
+                assert_eq!(
+                    matches!(verdict, Ok(true)),
+                    identity.is_global(),
+                    "{identity:?}: {verdict:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn test_verify_entry_writer_requires_read_on_every_proof_database() -> eidetica::Result<()> {
     with_timeout(async {
         let f = Fixture::new().await?;
