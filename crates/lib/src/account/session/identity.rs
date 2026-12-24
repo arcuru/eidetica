@@ -184,35 +184,31 @@ impl AccountSession {
         let root = &previous.root_id;
         let key_id = &previous.key_id;
         let database_key = root.to_string();
-        let result = self
-            .update_local_state(|state| {
-                // Do not track a signer superseded while opening it.
-                if state.identities.get(name) != Some(previous) {
-                    return Err(AccountError::IdentityRegistrationConflict {
-                        name: name.to_owned(),
-                    }
-                    .into());
+        self.update_local_state(|state| {
+            // Do not track a signer superseded while opening it.
+            if state.identities.get(name) != Some(previous) {
+                return Err(AccountError::IdentityRegistrationConflict {
+                    name: name.to_owned(),
                 }
-                Self::map_key_in_state(state, key_id, root, SigKey::from_pubkey(key_id))?;
-                if state.databases.get(&database_key) == original_database.as_ref() {
-                    state.databases.insert(
-                        database_key.clone(),
-                        TrackedDatabase {
-                            database_id: root.clone(),
-                            key_id: key_id.clone(),
-                            sync_settings: original_database.as_ref().map_or_else(
-                                || previous.sync_settings.clone(),
-                                |db| db.sync_settings.clone(),
-                            ),
-                        },
-                    );
-                }
-                Ok(())
-            })
-            .await;
-        // As with generic tracking, re-read the mapping even if its write was not acknowledged.
-        self.refresh_key_metadata(key_id).await?;
-        result?;
+                .into());
+            }
+            Self::map_key_in_state(state, key_id, root, SigKey::from_pubkey(key_id))?;
+            if state.databases.get(&database_key) == original_database.as_ref() {
+                state.databases.insert(
+                    database_key.clone(),
+                    TrackedDatabase {
+                        database_id: root.clone(),
+                        key_id: key_id.clone(),
+                        sync_settings: original_database.as_ref().map_or_else(
+                            || previous.sync_settings.clone(),
+                            |db| db.sync_settings.clone(),
+                        ),
+                    },
+                );
+            }
+            Ok(())
+        })
+        .await?;
         self.refresh_local_sync().await?;
         Ok(identity)
     }
