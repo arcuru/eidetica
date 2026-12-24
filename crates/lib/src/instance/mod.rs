@@ -17,7 +17,7 @@ use std::{
 
 use crate::{
     Clock, Database, Entry, Result, SystemClock,
-    account::AccountSession,
+    account::{AccountSession, local_state::MappingView},
     auth::crypto::{PrivateKey, PublicKey},
     backend::{BackendError, BackendImpl, InstanceMetadata, InstanceSecrets, VerificationStatus},
     entry::ID,
@@ -57,12 +57,25 @@ pub enum WriteSource {
     Remote,
 }
 
+/// Hand off the tree guard with the operation *before* storage can commit.
+/// Dropping the caller detaches the task, never the mutation from its
+/// publication. A live caller still receives the actual storage outcome.
+pub(crate) async fn own_mutation<T: Send + 'static>(
+    mutation: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    #[cfg(test)]
+    let mutation = mapping_publication_tests::with_pauses(mutation);
+    tokio::spawn(mutation)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Boxed future returned by a Snapshot callback.
 pub(crate) type AsyncWriteCallbackFuture =
     Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
 
 pub(crate) type AsyncWriteCallbackFn =
-    Arc<dyn Fn(&Snapshot, &Database) -> AsyncWriteCallbackFuture + Send + std::marker::Sync>;
+    Arc<dyn Fn(&Snapshot, &Database, bool) -> AsyncWriteCallbackFuture + Send + std::marker::Sync>;
 
 /// Opaque identifier, also used as the connection-local wire subscription ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,6 +156,34 @@ impl Drop for WriteCallback {
     }
 }
 
+/// Removes both embedded write subscriptions when the last owner of a view drops it.
+pub(crate) struct ManagedAccountViewRegistration {
+    instance: WeakInstance,
+    roots: [ID; 2],
+    view: Weak<MappingView>,
+}
+
+impl Drop for ManagedAccountViewRegistration {
+    fn drop(&mut self) {
+        let Some(instance) = self.instance.upgrade() else {
+            return;
+        };
+        let mut by_root = instance
+            .inner
+            .managed_account_views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for root in &self.roots {
+            if let Some(views) = by_root.get_mut(root) {
+                views.retain(|view| !view.ptr_eq(&self.view));
+                if views.is_empty() {
+                    by_root.remove(root);
+                }
+            }
+        }
+    }
+}
+
 /// Internal state for Instance
 ///
 /// This structure holds the actual implementation data for Instance.
@@ -156,6 +197,11 @@ pub(crate) struct InstanceInternal {
     /// Synchronization module for this database instance
     /// TODO: Overengineered, Sync can be created by default but disabled
     sync: std::sync::OnceLock<Arc<Sync>>,
+    /// Only one initializer may build the coordinator and register its hook.
+    sync_start: tokio::sync::Mutex<()>,
+    /// Serialize the installation decision with managed commit notices, not
+    /// the scan itself: projection can write trees and must not block writers.
+    sync_dirty: Mutex<bool>,
     /// Single-use request state outlives handlers and listener restarts.
     spent_request_nonces: SpentRequestNonces,
     /// Public instance metadata (device identity, system database IDs)
@@ -178,6 +224,7 @@ pub(crate) struct InstanceInternal {
     snapshot_path: Mutex<Option<PathBuf>>,
     /// Handle-scoped mailboxes, grouped by tree for selected-frontier fan-out.
     write_callbacks: Mutex<HashMap<ID, PerDbCallbackVec>>,
+    managed_account_views: Mutex<HashMap<ID, Vec<Weak<MappingView>>>>,
     /// Global callbacks fired for every write across every database.
     /// Tree-agnostic — no per-callback cursor.
     global_write_callbacks: Mutex<GlobalCallbackVec>,
@@ -734,11 +781,14 @@ impl Instance {
             backend,
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_start: Default::default(),
+            sync_dirty: Default::default(),
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: None,
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
+            managed_account_views: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
@@ -930,11 +980,14 @@ impl Instance {
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_start: Default::default(),
+            sync_dirty: Default::default(),
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
+            managed_account_views: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
@@ -981,6 +1034,8 @@ impl Instance {
                 backend: Arc::new(LocalBackend::new(Arc::clone(&backend))),
                 clock: Arc::clone(&clock),
                 sync: std::sync::OnceLock::new(),
+                sync_start: Default::default(),
+                sync_dirty: Default::default(),
                 spent_request_nonces: SpentRequestNonces::default(),
                 metadata: InstanceMetadata {
                     id: device_id.clone(),
@@ -991,6 +1046,7 @@ impl Instance {
                 secrets: Some(secrets.clone()),
                 snapshot_path: Mutex::new(None),
                 write_callbacks: Mutex::new(HashMap::new()),
+                managed_account_views: Mutex::new(HashMap::new()),
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
@@ -1019,11 +1075,14 @@ impl Instance {
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_start: Default::default(),
+            sync_dirty: Default::default(),
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
+            managed_account_views: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
@@ -1053,6 +1112,7 @@ impl Instance {
             account_info
                 .credentials
                 .unlock(&account_info.account_id, &initial.password)?,
+            None,
         )
         .await?;
 
@@ -1277,13 +1337,14 @@ impl Instance {
         // native state; neither the daemon nor the socket carries plaintext keys.
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.remote_connection() {
-            let (login_id, account_info, signing_key) =
+            let (login_id, account_info, unlocked, proof_epoch) =
                 conn.trusted_login(user_id, password).await?;
             return crate::account::system_databases::build_account_session(
                 self,
                 &login_id,
                 &account_info,
-                signing_key,
+                unlocked,
+                Some(proof_epoch),
             )
             .await;
         }
@@ -1387,6 +1448,12 @@ impl Instance {
             return Ok(());
         }
 
+        let _start = self.inner.sync_start.lock().await;
+        if self.sync().is_some() {
+            return Ok(());
+        }
+        *self.inner.sync_dirty.lock().unwrap() = false;
+
         // Check InstanceMetadata for existing sync_db
         let metadata = self
             .backend()
@@ -1409,6 +1476,23 @@ impl Instance {
             sync
         };
 
+        #[cfg(test)]
+        if let Ok((entered, resume)) = SYNC_SCANNED.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
+        // A writer that finished during startup could not notify a coordinator
+        // yet. Reconcile its durable inputs, then keep the clean check atomic
+        // with installation. No lock on the notice path spans an await.
+        let _install = loop {
+            {
+                let mut dirty = self.inner.sync_dirty.lock().unwrap();
+                if !std::mem::take(&mut *dirty) {
+                    break dirty;
+                }
+            }
+            sync.reconcile_account_settings().await?;
+        };
         let sync_arc = Arc::new(sync);
 
         // Initialize the sync engine (no transports registered yet)
@@ -1473,22 +1557,44 @@ impl Instance {
     // All entry writes go through Instance::put_entry() which handles backend storage
     // and callback dispatch. This centralizes write coordination and ensures hooks fire.
 
+    pub(crate) fn register_managed_account_view(
+        &self,
+        roots: [ID; 2],
+        view: &Arc<MappingView>,
+    ) -> ManagedAccountViewRegistration {
+        let registration = ManagedAccountViewRegistration {
+            instance: self.downgrade(),
+            roots,
+            view: Arc::downgrade(view),
+        };
+        let mut by_root = self.inner.managed_account_views.lock().unwrap();
+        for root in &registration.roots {
+            by_root
+                .entry(root.clone())
+                .or_default()
+                .push(registration.view.clone());
+        }
+        registration
+    }
+
     /// Install a handle-scoped mailbox. Caller supplies the initial Snapshot
     /// under the tree lock locally; a remote registration gets it over the wire.
     pub(crate) fn register_write_callback<F, Fut>(
         &self,
         database: Database,
+        observe_unavailable: bool,
         callback: F,
     ) -> CallbackId
     where
-        F: Fn(&Snapshot, &Database) -> Fut + Send + std::marker::Sync + 'static,
+        F: Fn(&Snapshot, &Database, bool) -> Fut + Send + std::marker::Sync + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         let id = CallbackId(self.inner.next_callback_id.fetch_add(1, Ordering::Relaxed));
-        let cb: AsyncWriteCallbackFn =
-            Arc::new(move |snapshot, database| Box::pin(callback(snapshot, database)));
+        let cb: AsyncWriteCallbackFn = Arc::new(move |snapshot, database, unavailable| {
+            Box::pin(callback(snapshot, database, unavailable))
+        });
         let tree = database.root_id().clone();
-        let entry = PerDbCallbackEntry::new(id, database, cb);
+        let entry = PerDbCallbackEntry::new(id, database, observe_unavailable, cb);
         self.inner
             .write_callbacks
             .lock()
@@ -1547,7 +1653,13 @@ impl Instance {
 
     /// Target exactly one registration; never fan a remote view into other
     /// registrations for the same tree, identity, or visibility.
-    pub(crate) fn deliver_snapshot(&self, tree: &ID, id: CallbackId, snapshot: Snapshot) {
+    pub(crate) fn deliver_snapshot(
+        &self,
+        tree: &ID,
+        id: CallbackId,
+        snapshot: Snapshot,
+        unavailable: bool,
+    ) {
         let entries = self
             .inner
             .write_callbacks
@@ -1557,7 +1669,7 @@ impl Instance {
             .get(tree)
             .and_then(|entries| entries.iter().find(|entry| entry.id == id))
         {
-            entry.offer(snapshot);
+            entry.offer_observation(snapshot, unavailable);
         }
     }
 
@@ -1607,9 +1719,18 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
+        // Genesis was authored against a temporary bootstrap handle; take
+        // the same real root lock that locator publication will acquire.
+        let managed_root;
+        let tree_id = if entry.is_instance_local_root() {
+            managed_root = entry.id();
+            &managed_root
+        } else {
+            tree_id
+        };
         let lock = self.tree_lock(tree_id);
         let guard = lock.lock_owned().await;
-        self.put_entry_under_tree_lock(guard, tree_id, verification, entry, source)
+        self.store_locked_entry(guard, true, tree_id, verification, entry, source)
             .await
     }
 
@@ -1622,19 +1743,91 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
-        self.backend()
-            .write_entry(verification, entry, source)
-            .await?;
-        // Connected writes are published only by the daemon. Locally even
-        // Unverified/Failed insertion can change an opt-in selected frontier.
-        if self.backend().local_engine().is_some() {
-            self.publish_write(
-                guard,
+        self.store_locked_entry(guard, false, tree_id, verification, entry, source)
+            .await
+    }
+
+    async fn store_locked_entry(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        may_yield: bool,
+        tree_id: &ID,
+        verification: VerificationStatus,
+        entry: Entry,
+        source: WriteSource,
+    ) -> Result<()> {
+        let (guard, authority, managed) = if let Some(engine) = self.backend().local_engine()
+            && engine.local_account_state_format().await?
+                == crate::backend::LocalAccountStateFormat::Managed
+        {
+            // Proof resolution is a large future; keep it out of the generic
+            // transaction frame used by every ordinary database operation.
+            Box::pin(crate::account::local_db::validate_managed_write(
+                self,
+                engine.as_ref(),
                 tree_id,
-                source,
-                verification == VerificationStatus::Verified,
-            )
-            .await?;
+                &entry,
+                guard,
+                may_yield,
+            ))
+            .await?
+        } else {
+            (guard, Vec::new(), None)
+        };
+        let verification = if managed.is_some() {
+            VerificationStatus::Verified
+        } else {
+            verification
+        };
+        let managed_edit = match managed {
+            Some(crate::account::local_db::ManagedWrite::Append(account)) => {
+                Some((account, entry.id()))
+            }
+            _ => None,
+        };
+        // Connected writes are published only by the daemon.
+        if self.backend().local_engine().is_none() {
+            return self
+                .backend()
+                .write_entry(verification, entry, source)
+                .await;
+        }
+        let instance = self.clone();
+        let tree = tree_id.clone();
+        let managed_change = managed_edit.is_some();
+        own_mutation(async move {
+            let write = instance
+                .backend()
+                .write_entry(verification, entry, source)
+                .await;
+            drop(authority);
+            if managed_change && instance.sync().is_none() {
+                *instance.inner.sync_dirty.lock().unwrap() = true;
+            }
+            // Even an unsuccessful reply may follow a durable mutation.
+            // Observers sample storage; sync hooks only run on acknowledgement.
+            let publication = instance
+                .publish_write(
+                    guard,
+                    &tree,
+                    source,
+                    write.is_ok() && verification == VerificationStatus::Verified,
+                )
+                .await;
+            write.and(publication)
+        })
+        .await?;
+        if let Some((account, entry_id)) = managed_edit
+            && let Some(sync) = self.sync()
+        {
+            Box::pin(sync.sync_managed_account(&account))
+                .await
+                .map_err(
+                    |error| crate::account::AccountError::LocalStateSyncPending {
+                        entry_id,
+                        source: Box::new(error),
+                    },
+                )?;
         }
         Ok(())
     }
@@ -1674,6 +1867,7 @@ impl Instance {
                 }
                 .into());
             }
+            crate::sync::utils::require_network_genesis(entry)?;
         }
         if entries.is_empty() {
             return Ok(crate::database::VerifyReport::default());
@@ -1683,23 +1877,28 @@ impl Instance {
         // `verify`, which acquires its own lock for verification and publication.
         {
             let guard = self.tree_lock(tree_id).lock_owned().await;
-            let mut count = 0;
-            let mut ingestion = Ok(());
-            for entry in entries {
-                if let Err(error) = self.backend().put(entry).await {
-                    ingestion = Err(error);
-                    break;
+            crate::sync::utils::require_network_root(
+                self.require_local_engine()?.as_ref(),
+                tree_id,
+            )
+            .await?;
+            let instance = self.clone();
+            let tree = tree_id.clone();
+            own_mutation(async move {
+                let mut ingestion = Ok(());
+                for entry in entries {
+                    if let Err(error) = instance.backend().put(entry).await {
+                        ingestion = Err(error);
+                        break;
+                    }
                 }
-                count += 1;
-            }
-            let publication = if count > 0 {
-                self.publish_write(guard, tree_id, WriteSource::Remote, false)
-                    .await
-            } else {
-                Ok(())
-            };
-            // Report the storage error even if publication also failed.
-            ingestion.and(publication)?;
+                let publication = instance
+                    .publish_write(guard, &tree, WriteSource::Remote, false)
+                    .await;
+                // Report the storage error even if publication also failed.
+                ingestion.and(publication)
+            })
+            .await?;
         };
 
         // Run verify inline. `Database::verify` walks the Unverified
@@ -1770,6 +1969,28 @@ impl Instance {
         source: WriteSource,
         run_hooks: bool,
     ) -> Result<()> {
+        // Upgrade outside the mutex: dropping the last strong reference to a
+        // view takes this same mutex to unregister it.
+        let registered = self
+            .inner
+            .managed_account_views
+            .lock()
+            .unwrap()
+            .get(tree_id)
+            .cloned()
+            .unwrap_or_default();
+        // On cancellation locals drop in reverse declaration order. Release
+        // the lock before dropping the senders that unblock refresh workers.
+        let mut releases = Vec::with_capacity(registered.len());
+        let guard = guard;
+        let mut attempts = Vec::with_capacity(registered.len());
+        for view in registered.into_iter().filter_map(|view| view.upgrade()) {
+            let (release, released) = tokio::sync::oneshot::channel();
+            attempts.push(view.enqueue_refresh(tree_id, released));
+            releases.push(release);
+        }
+        #[cfg(test)]
+        mapping_publication_tests::pause_publication().await;
         let entries = self
             .inner
             .write_callbacks
@@ -1779,27 +2000,44 @@ impl Instance {
             .cloned()
             .unwrap_or_default();
         let backend = self.require_local_engine()?;
-        let watch_result = async {
-            let mut verified = None;
-            let mut non_failed = None;
-            for entry in entries {
-                let selected = if entry.database.includes_unverified() {
-                    if non_failed.is_none() {
-                        non_failed = Some(backend.non_failed_snapshot(tree_id).await?);
-                    }
-                    non_failed.as_ref().unwrap()
-                } else {
-                    if verified.is_none() {
-                        verified = Some(backend.verified_snapshot(tree_id).await?);
-                    }
-                    verified.as_ref().unwrap()
-                };
-                entry.offer(selected.clone());
+        let mut watch_result = Ok(());
+        for include_unverified in [false, true] {
+            let watches = || {
+                entries
+                    .iter()
+                    .filter(|entry| entry.database.includes_unverified() == include_unverified)
+            };
+            if watches().next().is_none() {
+                continue;
             }
-            Ok(())
+            let selected = if include_unverified {
+                backend.non_failed_snapshot(tree_id).await
+            } else {
+                backend.verified_snapshot(tree_id).await
+            };
+            match selected {
+                Ok(snapshot) => {
+                    for entry in watches() {
+                        entry.offer(snapshot.clone());
+                    }
+                }
+                Err(error) => {
+                    for entry in watches() {
+                        entry.offer_unavailable();
+                    }
+                    watch_result = watch_result.and(Err(error));
+                }
+            }
         }
-        .await;
         drop(guard);
+        // Release all workers before waiting on any one of them. A first
+        // outcome (success or fail-closed) suffices; retries outlive the call.
+        for release in releases {
+            let _ = release.send(());
+        }
+        for (revision, mut attempted) in attempts {
+            let _ = attempted.wait_for(|attempt| *attempt >= revision).await;
+        }
         // Watch reads can fail after the write commits. Still notify sync of eligible writes.
         if run_hooks {
             let mut joins = tokio::task::JoinSet::new();
@@ -1874,6 +2112,494 @@ impl WeakInstance {
     pub fn upgrade(&self) -> Option<Instance> {
         self.inner.upgrade().map(|inner| Instance { inner })
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SYNC_SCANNED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+#[cfg(test)]
+pub(crate) mod mapping_publication_tests {
+    use super::*;
+    use crate::{
+        account::local_db,
+        auth::{AuthKey, Permission, SigKey, crypto::generate_keypair},
+        backend::database::InMemory,
+        crdt::Doc,
+    };
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    tokio::task_local! {
+        static PUBLICATION_PAUSE: (Arc<Notify>, Arc<Notify>);
+        static DURABLE_PAUSE: (Arc<Notify>, Arc<Notify>);
+    }
+
+    // Carry only these test barriers into the owned mutation task.
+    pub(super) fn with_pauses<F: Future>(work: F) -> impl Future<Output = F::Output> {
+        let durable = DURABLE_PAUSE.try_with(Clone::clone);
+        let publication = PUBLICATION_PAUSE.try_with(Clone::clone);
+        async move {
+            if let Ok(pause) = durable {
+                DURABLE_PAUSE.scope(pause, work).await
+            } else if let Ok(pause) = publication {
+                PUBLICATION_PAUSE.scope(pause, work).await
+            } else {
+                work.await
+            }
+        }
+    }
+
+    pub(crate) async fn pause_durable() {
+        if let Ok((entered, resume)) = DURABLE_PAUSE.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
+    }
+
+    pub(super) async fn pause_publication() {
+        if let Ok((entered, resume)) = PUBLICATION_PAUSE.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
+    }
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    async fn at_pause(entered: &Notify, writer: Pin<&mut impl Future>) {
+        tokio::select! {
+            () = entered.notified() => {},
+            _ = writer => panic!("writer completed before the publication pause"),
+            () = tokio::time::sleep(DEADLINE) => panic!("writer did not reach the pause"),
+        }
+    }
+
+    async fn fixture() -> Result<(Instance, AccountSession, PublicKey, ID, [AccountSession; 2])> {
+        let backend = InMemory::new();
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let key = owner.get_default_key()?;
+        let target = owner.create_database(Doc::new(), &key).await?;
+        let readers = [
+            Box::pin(instance.login_account("owner", "")).await?,
+            Box::pin(instance.login_account("owner", "")).await?,
+        ];
+        Ok((instance, owner, key, target.root_id().clone(), readers))
+    }
+
+    async fn expect_mapping(
+        readers: &[AccountSession],
+        key: &PublicKey,
+        target: &ID,
+        expected: &SigKey,
+    ) {
+        // Only synchronous lookups: nothing here can trigger a refresh.
+        tokio::time::timeout(DEADLINE, async {
+            while !readers.iter().all(|reader| {
+                reader
+                    .key_mapping(key, target)
+                    .is_ok_and(|value| value.as_ref() == Some(expected))
+            }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("retained sessions did not passively observe the committed mapping");
+    }
+
+    #[tokio::test]
+    async fn managed_sync_start_retries_interruption_and_installs_one_hook() -> Result<()> {
+        let (instance, _owner, _, _, _readers) = fixture().await?;
+        let hooks = || instance.inner.global_write_callbacks.lock().unwrap().len();
+        let before = hooks();
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let start = || {
+            Box::pin(SYNC_SCANNED.scope((entered.clone(), resume.clone()), instance.enable_sync()))
+        };
+        let mut interrupted = start();
+        at_pause(&entered, interrupted.as_mut()).await;
+        drop(interrupted);
+        assert!(instance.sync().is_none());
+        assert_eq!(hooks(), before);
+
+        let mut retry = start();
+        at_pause(&entered, retry.as_mut()).await;
+        let mut concurrent = Box::pin(instance.enable_sync());
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(concurrent.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        resume.notify_one();
+        tokio::time::timeout(DEADLINE, async { tokio::try_join!(retry, concurrent) })
+            .await
+            .expect("concurrent startup stalled")?;
+        assert!(instance.sync().is_some());
+        assert_eq!(hooks(), before + 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn managed_mapping_publication_cancel_after_sql_commit() -> Result<()> {
+        let backend = crate::backend::database::Sqlite::in_memory().await?;
+        backend.activate_managed_local_account_state().await?;
+        let (instance, mut owner) =
+            Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+        let key = owner.get_default_key()?;
+        let target = owner.create_database(Doc::new(), &key).await?;
+        let readers = [
+            Box::pin(instance.login_account("owner", "")).await?,
+            Box::pin(instance.login_account("owner", "")).await?,
+        ];
+        let working = local_db::local_bound_root(&instance, owner.account().id())
+            .await?
+            .unwrap();
+        let engine = instance.require_local_engine()?;
+        let before = engine.verified_snapshot(&working).await?;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let expected = SigKey::from_name("durable");
+        let mut writer = Box::pin(DURABLE_PAUSE.scope(
+            (entered.clone(), resume.clone()),
+            owner.map_key(&key, target.root_id(), expected.clone()),
+        ));
+        at_pause(&entered, writer.as_mut()).await;
+        assert_ne!(engine.verified_snapshot(&working).await?, before);
+        drop(writer);
+        resume.notify_one();
+        expect_mapping(&readers, &key, target.root_id(), &expected).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_cancel_after_promotion() -> Result<()> {
+        let (instance, owner, _, target, _) = fixture().await?;
+        let (secret, member) = generate_keypair();
+        let account = owner.account().database().clone();
+        let grant = account.new_transaction().await?;
+        grant
+            .get_settings()?
+            .set_auth_key(&member, AuthKey::active(None, Permission::Write(5)))
+            .await?;
+        grant.commit().await?;
+        owner
+            .admin()
+            .await?
+            .register_account_login(
+                account.root_id(),
+                secret,
+                NewAccount::passwordless("member"),
+            )
+            .await?;
+        let mut editor = Box::pin(instance.login_account("member", "")).await?;
+        let observer = Box::pin(instance.login_account("member", "")).await?;
+        let previous = SigKey::from_pubkey(&member);
+        editor.map_key(&member, &target, previous.clone()).await?;
+        let revoke = account.new_transaction().await?;
+        revoke.get_settings()?.revoke_auth_key(&member).await?;
+        let id = revoke.commit().await?;
+        instance
+            .demote_to_unverified(account.root_id(), &id)
+            .await?;
+        // Model a received, still Unverified revocation. Baseline both views
+        // without the access hook immediately promoting the tip again.
+        let readers = [editor, observer];
+        for reader in &readers {
+            crate::database::without_auto_verify(reader.tracked_database(&target)).await?;
+            assert_eq!(
+                reader.key_mapping(&member, &target)?,
+                Some(previous.clone())
+            );
+        }
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let mut pass =
+            Box::pin(DURABLE_PAUSE.scope((entered.clone(), resume.clone()), account.verify()));
+        at_pause(&entered, pass.as_mut()).await;
+        assert_eq!(
+            instance
+                .require_local_engine()?
+                .get_verification_status(&id)
+                .await?,
+            VerificationStatus::Verified
+        );
+        drop(pass);
+        resume.notify_one();
+        tokio::time::timeout(DEADLINE, async {
+            while readers
+                .iter()
+                .any(|reader| reader.key_mapping(&member, &target).is_ok())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled verification left revoked mappings live");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_completes_during_inventory_churn() -> Result<()> {
+        use crate::account::local_state::MappingSampleStep;
+        let (instance, mut owner, key, target, readers) = fixture().await?;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let view = view_for(&instance, owner.account().id());
+        let expected = SigKey::from_name("under-churn");
+        let reads = std::cell::Cell::new(0);
+        let churn = async {
+            loop {
+                entered.notified().await;
+                readers[1].tracked_database(&target).await.unwrap();
+                assert_eq!(
+                    readers[1].key_mapping(&key, &target).unwrap(),
+                    Some(expected.clone())
+                );
+                reads.set(reads.get() + 1);
+                view.sample_steps
+                    .lock()
+                    .unwrap()
+                    .push_back(MappingSampleStep::Pause(entered.clone(), resume.clone()));
+                resume.notify_one();
+            }
+        };
+        view.sample_steps
+            .lock()
+            .unwrap()
+            .push_back(MappingSampleStep::Pause(entered.clone(), resume.clone()));
+        tokio::select! {
+            _ = churn => unreachable!(),
+            result = owner.map_key(&key, &target, expected.clone()) => result?,
+            () = tokio::time::sleep(DEADLINE) => panic!("successful inventory reads starved the writer"),
+        }
+        assert!(reads.get() > 0);
+        for reader in readers {
+            assert_eq!(reader.key_mapping(&key, &target)?, Some(expected.clone()));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_recovers_cancelled_writer() -> Result<()> {
+        let (instance, mut owner, key, target, readers) = fixture().await?;
+        let working = local_db::local_bound_root(&instance, owner.account().id())
+            .await?
+            .unwrap();
+        let before = instance
+            .require_local_engine()?
+            .verified_snapshot(&working)
+            .await?;
+        let entered = Arc::new(Notify::new());
+        let expected = SigKey::from_name("cancelled-writer");
+        let resume = Arc::new(Notify::new());
+        let mut writer = Box::pin(PUBLICATION_PAUSE.scope(
+            (entered.clone(), resume.clone()),
+            owner.map_key(&key, &target, expected.clone()),
+        ));
+        at_pause(&entered, writer.as_mut()).await;
+        assert_ne!(
+            instance
+                .require_local_engine()?
+                .verified_snapshot(&working)
+                .await?,
+            before
+        );
+        drop(writer);
+        resume.notify_one();
+
+        expect_mapping(&readers, &key, &target, &expected).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_keeps_benign_lookup_available() -> Result<()> {
+        let (_, mut owner, key, target, readers) = fixture().await?;
+        let previous = SigKey::from_pubkey(&key);
+        let expected = SigKey::from_name("next");
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let mut writer = Box::pin(PUBLICATION_PAUSE.scope(
+            (entered.clone(), resume.clone()),
+            owner.map_key(&key, &target, expected.clone()),
+        ));
+        at_pause(&entered, writer.as_mut()).await;
+        for reader in &readers {
+            assert_eq!(reader.key_mapping(&key, &target)?, Some(previous.clone()));
+        }
+        resume.notify_one();
+        tokio::time::timeout(DEADLINE, writer)
+            .await
+            .expect("writer stalled")?;
+        for reader in &readers {
+            assert_eq!(reader.key_mapping(&key, &target)?, Some(expected.clone()));
+            // A compatibility mapping is not authority to open the target.
+            assert!(reader.open_database(&target).await.is_err());
+        }
+        Ok(())
+    }
+
+    fn view_for(instance: &Instance, account: &ID) -> Arc<MappingView> {
+        let view = instance.inner.managed_account_views.lock().unwrap()[account]
+            .last()
+            .unwrap()
+            .clone();
+        view.upgrade().unwrap()
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_retries_transient_read() -> Result<()> {
+        use crate::account::local_state::MappingSampleStep;
+
+        let (instance, mut owner, key, target, readers) = fixture().await?;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        view_for(&instance, owner.account().id())
+            .sample_steps
+            .lock()
+            .unwrap()
+            .extend([
+                MappingSampleStep::Fail,
+                MappingSampleStep::Pause(entered.clone(), resume.clone()),
+            ]);
+        let expected = SigKey::from_name("after-retry");
+        tokio::time::timeout(DEADLINE, owner.map_key(&key, &target, expected.clone()))
+            .await
+            .expect("writer waited for the retry")?;
+        assert!(
+            readers[1].key_mapping(&key, &target).is_err(),
+            "unknown read must retire keys"
+        );
+        tokio::time::timeout(DEADLINE, entered.notified())
+            .await
+            .expect("no passive retry");
+        resume.notify_one();
+        expect_mapping(&readers, &key, &target, &expected).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_mapping_publication_fences_stale_read_on_revocation() -> Result<()> {
+        use crate::account::local_state::MappingSampleStep;
+
+        let (instance, mut owner, _, target, _) = fixture().await?;
+        let (secret, member) = generate_keypair();
+        let account = owner.account().database().clone();
+        let grant = account.new_transaction().await?;
+        grant
+            .get_settings()?
+            .set_auth_key(&member, AuthKey::active(None, Permission::Write(5)))
+            .await?;
+        grant.commit().await?;
+        owner
+            .admin()
+            .await?
+            .register_account_login(
+                account.root_id(),
+                secret,
+                NewAccount::passwordless("member"),
+            )
+            .await?;
+        let mut editor = Box::pin(instance.login_account("member", "")).await?;
+        let observer = Box::pin(instance.login_account("member", "")).await?;
+        let previous = SigKey::from_pubkey(&member);
+        editor.map_key(&member, &target, previous.clone()).await?;
+        assert_eq!(observer.key_mapping(&member, &target)?, Some(previous));
+
+        let sampled = Arc::new(Notify::new());
+        let finish_sample = Arc::new(Notify::new());
+        let resampled = Arc::new(Notify::new());
+        let finish_resample = Arc::new(Notify::new());
+        view_for(&instance, account.root_id())
+            .sample_steps
+            .lock()
+            .unwrap()
+            .extend([
+                MappingSampleStep::Pause(sampled.clone(), finish_sample.clone()),
+                MappingSampleStep::Pause(resampled.clone(), finish_resample.clone()),
+            ]);
+        let owner_key = owner.get_default_key()?;
+        let mut edit =
+            Box::pin(owner.map_key(&owner_key, &target, SigKey::from_name("concurrent")));
+        at_pause(&sampled, edit.as_mut()).await;
+
+        let revoke = account.new_transaction().await?;
+        revoke.get_settings()?.revoke_auth_key(&member).await?;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let mut writer =
+            Box::pin(PUBLICATION_PAUSE.scope((entered.clone(), resume.clone()), revoke.commit()));
+        at_pause(&entered, writer.as_mut()).await;
+        assert!(observer.key_mapping(&member, &target).is_err());
+        finish_sample.notify_one();
+        resume.notify_one();
+        let mut both = Box::pin(async { tokio::join!(writer, edit) });
+        at_pause(&resampled, both.as_mut()).await;
+        assert!(
+            observer.key_mapping(&member, &target).is_err(),
+            "stale sample restored revoked keys"
+        );
+        finish_resample.notify_one();
+        let (revoked, edited) = tokio::time::timeout(DEADLINE, both)
+            .await
+            .expect("publication did not settle");
+        revoked?;
+        edited?;
+        assert!(observer.key_mapping(&member, &target).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn test_managed_account_view_registration_lifetime() -> Result<()> {
+    use crate::{account::local_db, backend::database::InMemory};
+
+    let backend = InMemory::new();
+    backend.activate_managed_local_account_state().await?;
+    let (instance, owner) =
+        Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+    let counts = || {
+        let by_root = instance.inner.managed_account_views.lock().unwrap();
+        (by_root.len(), by_root.values().map(Vec::len).sum::<usize>())
+    };
+    assert_eq!(counts(), (2, 2));
+
+    let account_root = owner.account().id();
+    let working_root = local_db::local_bound_root(&instance, account_root)
+        .await?
+        .expect("managed working root");
+    let retained = {
+        let by_root = instance.inner.managed_account_views.lock().unwrap();
+        let account_view = &by_root[account_root][0];
+        assert!(account_view.ptr_eq(&by_root[&working_root][0]));
+        account_view.clone()
+    }
+    .upgrade()
+    .expect("owner holds the view");
+
+    let same_roots = instance.login_account("owner", "").await?;
+    assert_eq!(counts(), (2, 4));
+    owner
+        .admin()
+        .await?
+        .create_account(NewAccount::passwordless("another"))
+        .await?;
+    let distinct_roots = instance.login_account("another", "").await?;
+    assert_eq!(counts(), (4, 6));
+
+    drop(owner);
+    assert_eq!(counts(), (4, 6));
+    drop(retained);
+    assert_eq!(counts(), (4, 4));
+    drop(distinct_roots);
+    assert_eq!(counts(), (2, 2));
+    drop(same_roots);
+    assert_eq!(counts(), (0, 0));
+    Ok(())
 }
 
 // ============ URL-dispatch backend constructors ============

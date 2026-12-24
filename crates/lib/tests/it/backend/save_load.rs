@@ -188,7 +188,7 @@ async fn test_load_wrong_version_fails() {
         .await
         .unwrap();
     let mut value = serde_json::to_value(&backend).unwrap();
-    for version in [1, 5, 99] {
+    for version in [1, 6, 99] {
         value["_v"] = version.into();
         let original = serde_json::to_vec(&value).unwrap();
         fs::write(&path, &original).unwrap();

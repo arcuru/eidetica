@@ -350,12 +350,17 @@ file or treats corrupt JSON as an empty instance.
 #### Storage compatibility and older candidate data
 
 SQL schema and InMemory persistence versions are independent internal integer
-format counters, not release versions or stability levels. Check the
-[supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
+format counters, not release versions or stability levels. Native stores use SQL `7`
+and InMemory `4`; SQL `8` and InMemory `5` mark stores with managed local Account state.
+Opening a native store does not activate the managed format. To prepare a separate managed
+JSON image, see [offline restore](../internal/account_credentials.md#native-compatibility-and-offline-boundary).
+Do not point an older CLI at the managed image: some versions interpret an InMemory load failure as a fresh database.
+
+Check the [supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
 for your stored format before upgrading. SQL schema, version and any label or tip
 changes commit together. The SQL v7 upgrade backfills verified index ancestry;
 subsequent opens use the persisted frontiers and index. InMemory rebuilds the
-index on load and still writes JSON `_v: 4`. Format migration does not reverify history.
+index on load. Format migration does not reverify history.
 
 A matching version number does not make a candidate layout a supported mainline
 format. The divergent experimental SQL `4` and InMemory JSON `3` layouts are
@@ -363,6 +368,16 @@ unsupported even though their mainline counterparts can be upgraded. SQL
 version `1` and any SQL layout containing `verified_prefix` are refused before
 schema initialization. InMemory version `1` is also refused. A trust reset does
 not convert unsupported formats.
+
+Earlier managed Account candidates used SQL `7` without the required verified
+index ancestry layout. These stores are **unsupported** and refused before
+schema initialization. Do not use those candidate binaries on native SQL `7`
+stores: they assign a different meaning to the same marker.
+
+An earlier experimental build also used SQL `6` for managed local Account state.
+That candidate is **unsupported**, but its marker cannot distinguish it from
+mainline native SQL `6`, so it is not automatically refused. Do not reopen,
+relabel or try to convert either candidate. Follow the recovery steps below.
 
 For an old candidate instance, keep it stopped and retain an untouched offline
 backup (including SQLite WAL/SHM files when present, or a consistent PostgreSQL
@@ -382,9 +397,11 @@ in-place version-1 conversion or automatic deletion is provided.
 
 Stop all users of the backend and retain a consistent offline backup before
 upgrading. Existing tips-only SQL version `2` databases migrate atomically to the
-current schema (`7`). The upgrade adds `size_bytes` and `last_access_tick` when
+native schema (`7`). The upgrade adds `size_bytes` and `last_access_tick` when
 absent and backfills record sizes once. It does not change trust labels or
-Verified tips and does not require a trust reset.
+Verified tips and does not require a trust reset. Version `3` adds empty native
+local-account storage without copying or deleting legacy keys. See the migration
+matrix above for the effects of each older format.
 
 Snapshot digest keys miss old-key cache rows and rebuild from immutable Entries;
 old keys are never relabelled. SQLite moves only Derived storage to a separate

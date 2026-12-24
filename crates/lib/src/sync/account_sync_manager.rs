@@ -15,6 +15,7 @@ use crate::{
 /// AccountSession-aware sync subtree constants
 pub(super) const DATABASE_USERS_SUBTREE: &str = "database_users"; // Maps database_id -> {users, combined_settings}
 pub(super) const USER_TRACKING_SUBTREE: &str = "user_tracking"; // Maps login_id -> {preferences_db_id, preferences_tips}
+const INCOMPLETE_POLICY_PRESENCE: &str = "incomplete_policy_presence";
 
 /// Internal user sync manager for the sync module.
 ///
@@ -28,6 +29,54 @@ impl<'a> AccountSyncManager<'a> {
     /// Create a new AccountSyncManager that operates on the given Transaction.
     pub(super) fn new(txn: &'a Transaction) -> Self {
         Self { txn }
+    }
+
+    pub(super) async fn incomplete_policy_presence(&self) -> Result<bool> {
+        let store = self
+            .txn
+            .get_store::<DocStore>(USER_TRACKING_SUBTREE)
+            .await?;
+        match store.try_get(INCOMPLETE_POLICY_PRESENCE).await? {
+            None => Ok(false),
+            Some(value) => value.as_bool().ok_or_else(|| {
+                SyncError::SerializationError("invalid sync policy presence flag".into()).into()
+            }),
+        }
+    }
+
+    pub(super) async fn set_incomplete_policy_presence(&self, incomplete: bool) -> Result<()> {
+        self.txn
+            .get_store::<DocStore>(USER_TRACKING_SUBTREE)
+            .await?
+            .set(INCOMPLETE_POLICY_PRESENCE, incomplete)
+            .await
+    }
+
+    /// Clear the derived activation before rebuilding it in a detached restore
+    /// image. Preserve the same signed tree, including peer/configuration stores
+    /// and history. A native image may contain links for former login UUIDs
+    /// that are no longer in the login directory.
+    pub(super) async fn clear_derived_activation(&self) -> Result<bool> {
+        use crate::crdt::{Codec, Doc};
+
+        let mut changed = false;
+        for name in [USER_TRACKING_SUBTREE, DATABASE_USERS_SUBTREE] {
+            let current = self
+                .txn
+                .get_store::<DocStore>(name)
+                .await?
+                .get_all()
+                .await?;
+            if current.keys().next().is_some() {
+                let mut delta = Doc::new();
+                for key in current.keys() {
+                    delta.remove_literal(key.clone());
+                }
+                self.txn.update_subtree(name, delta.encode()?).await?;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     /// Track a user's preferences database for sync monitoring.
@@ -216,57 +265,6 @@ impl<'a> AccountSyncManager<'a> {
         Ok(())
     }
 
-    /// Unlink a user from a database's sync tracking.
-    ///
-    /// # Arguments
-    /// * `database_id` - The ID of the database
-    /// * `login_id` - The user's unique identifier
-    ///
-    /// # Returns
-    /// A Result indicating success or an error.
-    pub(super) async fn unlink_account_from_database(
-        &self,
-        database_id: &ID,
-        login_id: impl AsRef<str>,
-    ) -> Result<()> {
-        let database_users = self
-            .txn
-            .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
-            .await?;
-        let db_id_str = database_id.to_string();
-
-        // Get existing users list
-        let users_path = path!(&db_id_str, "users");
-        if let Ok(users_json) = database_users.get_path_as::<String>(&users_path).await
-            && let Ok(mut users) = serde_json::from_str::<Vec<serde_json::Value>>(&users_json)
-        {
-            let initial_len = users.len();
-
-            // Remove the user
-            users.retain(|u| {
-                u.get("user_uuid")
-                    .and_then(|v| v.as_str())
-                    .map(|uuid| uuid != login_id.as_ref())
-                    .unwrap_or(true)
-            });
-
-            if users.len() != initial_len {
-                if users.is_empty() {
-                    // Remove entire database record if no users left
-                    database_users.delete(&db_id_str).await?;
-                } else {
-                    // Update users list
-                    let updated_json = serde_json::to_string(&users).unwrap();
-                    database_users.set_path(&users_path, updated_json).await?;
-                }
-
-                debug!(database_id = %database_id, login_id = %login_id.as_ref(), "Unlinked user from database sync tracking");
-            }
-        }
-
-        Ok(())
-    }
-
     /// Get all users linked to a specific database.
     ///
     /// Returns a list of user UUIDs for each user who has this database
@@ -285,11 +283,15 @@ impl<'a> AccountSyncManager<'a> {
         let db_id_str = database_id.to_string();
 
         let users_path = path!(&db_id_str, "users");
-        let users_result = database_users.get_path_as::<String>(&users_path).await;
-        let users: Vec<serde_json::Value> = users_result
-            .ok()
+        // Reconciliation reads after unlink has staged a tombstone for
+        // the whole database row. A historical path fallback at `users`
+        // would see the removed link and resurrect it under a new setting.
+        let users: Vec<serde_json::Value> = database_users
+            .try_get_path(&users_path)
+            .await?
+            .and_then(|value| String::try_from(&value).ok())
             .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_else(Vec::new);
+            .unwrap_or_default();
 
         let mut result = Vec::new();
         for user in users {
@@ -301,14 +303,9 @@ impl<'a> AccountSyncManager<'a> {
         Ok(result)
     }
 
-    /// Get all databases linked to a user.
-    ///
-    /// # Arguments
-    /// * `login_id` - The user's unique identifier
-    ///
-    /// # Returns
-    /// A vector of database IDs
-    pub(super) async fn get_linked_databases(&self, login_id: impl AsRef<str>) -> Result<Vec<ID>> {
+    /// Enumerate the existing direct policies once, including those seeded
+    /// by offline restore before a source has a tracking token.
+    pub(super) async fn linked_databases(&self) -> Result<Vec<(ID, Vec<String>)>> {
         let database_users = self
             .txn
             .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
@@ -316,26 +313,40 @@ impl<'a> AccountSyncManager<'a> {
         let all_databases = database_users.get_all().await?;
         let mut result = Vec::new();
 
-        for db_id_str in all_databases.keys() {
-            let users_path = path!(db_id_str, "users");
-            if let Ok(users_json) = database_users.get_path_as::<String>(&users_path).await
-                && let Ok(users) = serde_json::from_str::<Vec<serde_json::Value>>(&users_json)
-            {
-                // Check if this user is in the list
-                let has_user = users.iter().any(|u| {
-                    u.get("user_uuid")
-                        .and_then(|v| v.as_str())
-                        .map(|uuid| uuid == login_id.as_ref())
-                        .unwrap_or(false)
-                });
-
-                if has_user {
-                    result.push(ID::parse(db_id_str)?);
-                }
+        for key in all_databases.keys() {
+            let id = ID::parse(key)?;
+            let sources = self.get_linked_accounts(&id).await?;
+            if !sources.is_empty() {
+                result.push((id, sources));
             }
         }
 
         Ok(result)
+    }
+
+    /// Replace an activation's direct sources after projecting all contributors.
+    pub(super) async fn set_linked_accounts(
+        &self,
+        database: &ID,
+        sources: &[String],
+    ) -> Result<()> {
+        let store = self
+            .txn
+            .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
+            .await?;
+        let key = database.to_string();
+        if sources.is_empty() {
+            store.delete(&key).await?;
+        } else {
+            let users: Vec<_> = sources
+                .iter()
+                .map(|id| serde_json::json!({"user_uuid": id}))
+                .collect();
+            store
+                .set_path(path!(&key, "users"), serde_json::to_string(&users)?)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Set the combined sync settings for a database.

@@ -21,6 +21,11 @@ mod tests;
 /// with an explicit forward path from each supported stored format.
 pub const SCHEMA_VERSION: i64 = 7;
 
+/// Same layout as native v7, but with managed local Account state. Only
+/// positively fresh storage can be marked v8; opening or migrating a native
+/// schema never promotes it. Mainline v7 readers refuse this marker.
+pub const MANAGED_SCHEMA_VERSION: i64 = 8;
+
 pub(super) const CREATE_STORE_STATE_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS store_state_namespaces (
         namespace_id TEXT PRIMARY KEY NOT NULL,
@@ -203,11 +208,11 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     }
     let row = versions.first().copied();
     if let Some((stored_version,)) = row
-        && stored_version > SCHEMA_VERSION
+        && stored_version > MANAGED_SCHEMA_VERSION
     {
         return Err(BackendError::SqlxError {
             reason: format!(
-                "Unsupported SQL schema version {stored_version}; supported version is {SCHEMA_VERSION}"
+                "Unsupported SQL schema version {stored_version}; supported version is {MANAGED_SCHEMA_VERSION}"
             ),
             source: None,
         }
@@ -341,6 +346,71 @@ async fn rebuild_raw_tips(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<(
     .await
     .sql_context("Failed to rebuild raw tips")?;
     Ok(())
+}
+
+/// Read the persisted local Account state format of an initialized schema.
+pub(super) async fn local_account_state_format(
+    backend: &SqlxBackend,
+) -> Result<crate::backend::LocalAccountStateFormat> {
+    let (version,): (i64,) = sqlx::query_as("SELECT version FROM schema_version")
+        .fetch_one(backend.pool())
+        .await
+        .sql_context("Failed to read schema version")?;
+    Ok(if version == MANAGED_SCHEMA_VERSION {
+        crate::backend::LocalAccountStateFormat::Managed
+    } else {
+        crate::backend::LocalAccountStateFormat::Native
+    })
+}
+
+/// Mark positively fresh storage as managed before any data exists. The
+/// check and the marker update share one locked transaction, so a concurrent
+/// first write cannot slip between them.
+pub(super) async fn activate_managed_local_account_state(backend: &SqlxBackend) -> Result<()> {
+    let mut tx = backend
+        .pool()
+        .begin()
+        .await
+        .sql_context("Failed to begin format activation")?;
+    if backend.is_sqlite() {
+        sqlx::query("COMMIT; BEGIN IMMEDIATE")
+            .execute(&mut *tx)
+            .await
+            .sql_context("Failed to lock format activation")?;
+    } else {
+        sqlx::query(
+            "LOCK TABLE schema_version, entries, local_accounts, instance_metadata, \
+             instance_secrets IN SHARE ROW EXCLUSIVE MODE",
+        )
+        .execute(&mut *tx)
+        .await
+        .sql_context("Failed to lock format activation")?;
+    }
+    let (version,): (i64,) = sqlx::query_as("SELECT version FROM schema_version")
+        .fetch_one(&mut *tx)
+        .await
+        .sql_context("Failed to read schema version")?;
+    if version == MANAGED_SCHEMA_VERSION {
+        return Ok(());
+    }
+    let (populated,): (i64,) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM entries) + (SELECT COUNT(*) FROM local_accounts) \
+         + (SELECT COUNT(*) FROM instance_metadata) + (SELECT COUNT(*) FROM instance_secrets)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .sql_context("Failed to inspect storage before format activation")?;
+    if version != SCHEMA_VERSION || populated != 0 {
+        return Err(BackendError::ManagedLocalAccountStateRequiresFreshStorage.into());
+    }
+    sqlx::query("UPDATE schema_version SET version = $1")
+        .bind(MANAGED_SCHEMA_VERSION)
+        .execute(&mut *tx)
+        .await
+        .sql_context("Failed to publish managed format")?;
+    tx.commit()
+        .await
+        .sql_context("Failed to commit managed format")
 }
 
 fn malformed(reason: &str) -> crate::Error {

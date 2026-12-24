@@ -20,7 +20,7 @@ The model separates four relationships: a login unlocks local credentials; a ref
 
 The [explicit credential and signer API](../user_guide/account_credentials.md) supports caller-held keys and proof-only service connections without daemon login storage.
 Its [native local-record substrate](../internal/account_credentials.md) is separate from the Entry DAG.
-The ordinary login/key/preference writers also use native local records; AccountDB does not carry those records.
+Ordinary registered sessions on a managed primary use a separate Instance-local Account state database for public working state; the portable Account does not carry it.
 
 ## Explicit genesis authority
 
@@ -65,14 +65,16 @@ This is separation of histories and proof dependencies, not anonymity. Readers o
 ## Current custody and security boundary
 
 Fresh Account histories contain public Auth and portable application references, not private-key/unlock records or installation activation preferences.
-Native `login:<name>` and `account-state:<UUID>` records hold convenience credentials and local bookkeeping; `_users` retains instance-admin Auth only.
+Native `login:<name>` records anchor convenience logins; `_users` retains instance-admin Auth only.
+The native format keeps each login's bundle and bookkeeping in `account-state:<UUID>`.
+The opt-in managed format keeps each private bundle in a native per-login record and shares typed working rows in a separate Instance-local Account state database only among authorized logins for the same exact (Instance, Account) pair.
 Persisted convenience logins and caller-sealed bundles use `CredentialBundle`: the Account locator and explicit keys are one authenticated payload under the Account Argon2id/AES-GCM primitives.
 Passwords are required string values; every string, including empty, uses the same encrypted format.
 Empty-string wrapping provides no meaningful confidentiality against a bundle holder.
 `AccountSession::from_credentials` consumes caller-unlocked credentials and a selected Account key ID. For unwrapped keys, build `AccountSigner::new(account_id, key)`, optionally choose a path with `with_identity`, and pass the bound signer to `AccountSession::from_signer(&instance, signer)`.
 Both check Account Auth without a daemon login lookup and keep their tracking/key hints in session memory. An existing acting handle is not rebound by another selection. The [key management design](key_management.md) separates key lifetime, rewrap and revocation.
 
-No historical key deletion, compatibility import, live migration or deployment occurs here.
+There is no live conversion or import of historical keys. The [detached offline restore](../internal/account_credentials.md#native-compatibility-and-offline-boundary) can merge nonsecret working rows from a supported native backup into a separate managed image while preserving each login's bundle separately.
 Old histories can still contain credentials and must not be advertised as scrubbed.
 Trusted Unix-socket clients unlock and sign in-process, but the initial wrapped credential is available before proof of possession. The combined dashboard receives browser passwords and keeps unlocked web sessions in the daemon process; the standalone dashboard handles both in its own process as a socket client. Encryption at rest does not make either interface a hostile-client sandbox. See the [service threat model](../internal/service.md#security-model).
 See [local record formats and lifetimes](../internal/account_credentials.md).
@@ -91,11 +93,11 @@ Applications store direct database IDs in their Account under a namespace and na
 
 The namespace separates applications that share one Account; the name is an application alias.
 Reference names must be nonempty and contain no dots; invalid names are rejected before reading or writing.
-Each namespace is kept in its own Account store; local key/tracking records are outside the DAG altogether.
+Each namespace is kept in its own Account store; local key/tracking records never enter that portable DAG.
 There is no mandatory account-wide catalog, alias index, tags schema, or recursive activation.
 Reading an ID does not download, activate, or authorize the referenced database.
 Opening goes through the existing key and Auth path, exactly as `AccountSession::open_database(id)` does.
-The native `databases` map supports local activation bookkeeping; it is not a portable discovery interface.
+Local tracked-database rows support activation bookkeeping; they are not a portable discovery interface.
 `find_database` remains an optional linear display-name search, not the root-reference path.
 
 ```rust,no_run
@@ -171,10 +173,10 @@ Each Identity is an ordinary globally readable database at creation. An explicit
 
 ### Mapping persistence and retry safety
 
-Key mappings and tracked-database preferences are written together in one native
-installation-local record. Staging a mapping does not update the session's key-manager cache: cache
-publication follows compare/exchange acknowledgement or a read-back of persisted
-local metadata. A failed or lost acknowledgement is not rollback; read-back can recover
+Key mappings and tracked-database preferences are written together: a native
+compare/exchange on native storage, or an accepted signed transaction against the
+observed verified cut on managed storage. Staging does not change a session's public
+mapping view. A failed or lost acknowledgement is not rollback; read-back can recover
 an already committed mapping while the operation still reports its error.
 
 Tracking rediscovers the valid SigKey even for an unchanged key, so a legacy or

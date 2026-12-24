@@ -4,6 +4,9 @@
 
 use handle_trait::Handle;
 
+#[cfg(all(unix, feature = "service"))]
+use crate::{auth::AuthSettings, constants::SETTINGS, crdt::doc::Value};
+
 use super::{
     AccountSession,
     errors::AccountError,
@@ -257,7 +260,7 @@ pub async fn login_account(
         .credentials
         .unlock(&account_info.account_id, password)?;
 
-    let user = build_account_session(instance, &login_id, &account_info, unlocked).await?;
+    let user = build_account_session(instance, &login_id, &account_info, unlocked, None).await?;
 
     Ok(user)
 }
@@ -274,53 +277,83 @@ pub(crate) async fn build_account_session(
     login_id: &str,
     account_info: &AccountInfo,
     unlocked: super::UnlockedCredentials,
+    proof_epoch: Option<u64>,
 ) -> Result<super::AccountSession> {
     // Match the authenticated payload to the directory locator before using it.
     if unlocked.account_id() != &account_info.account_id {
         return Err(AccountError::InvalidLocalState.into());
     }
     let root_signing_key = unlocked.signer(&account_info.credentials.root_key_id)?;
-    let account_database =
-        super::AccountSigner::new(account_info.account_id.clone(), root_signing_key)
-            .open_account(instance)
-            .await?
-            .database()
-            .clone();
+    let login_signer = super::AccountSigner::new(account_info.account_id.clone(), root_signing_key);
+    let account_database = login_signer
+        .open_account(instance)
+        .await?
+        .database()
+        .clone();
+    let scope = std::sync::Arc::new(super::local_state::LocalScope::session(
+        login_id,
+        login_signer,
+        proof_epoch,
+    ));
 
-    // The installation's native record is the only key/mapping store. Never
-    // import historical Account keys: old histories remain untouched, not safe.
-    let mut key_manager = None;
-    super::local_state::update(instance, login_id, |state| {
-        if state.credentials.is_none() {
-            state.credentials = Some(account_info.credentials.bundle.clone());
-        }
-        state
-            .keys
-            .entry(account_info.credentials.root_key_id.to_string())
-            .or_insert_with(|| AccountKey {
-                key_id: account_info.credentials.root_key_id.clone(),
-                display_name: Some("Root Key".to_string()),
-                created_at: account_info.created_at,
-                last_used: None,
-                is_default: true,
-                database_sigkeys: std::collections::HashMap::new(),
-            });
+    // Login does not import historical rows. Managed readers can use an
+    // existing binding without adding a public row for their login key.
+    let can_describe = match scope.managed_database(instance).await? {
+        // The one outer delegation cannot turn any Account reader into a
+        // writer. Use the login's direct Account handle: a remote client
+        // has no local engine for resolving delegation proofs.
+        Some(_) => account_database.current_permission().await?.can_write(),
+        None => true,
+    };
+    let root_key = &account_info.credentials.root_key_id;
+    let description = can_describe.then(|| AccountKey {
+        key_id: root_key.clone(),
+        display_name: Some("Root Key".to_string()),
+        created_at: account_info.created_at,
+        last_used: None,
+        is_default: true,
+        database_sigkeys: std::collections::HashMap::new(),
+    });
+    let load_keys = |state: &super::local_state::LocalAccountState| {
         let current = unlocked.unlock_storage(
             state
                 .credentials
                 .as_ref()
                 .ok_or(AccountError::InvalidLocalState)?,
         )?;
-        current.signer(&account_info.credentials.root_key_id)?;
-        key_manager = Some(AccountKeyManager::new(
-            current,
-            state.keys.values().cloned().collect(),
-        )?);
+        current.signer(root_key)?;
+        AccountKeyManager::from_state(current, state, root_key)
+    };
+    let mut key_manager = None;
+    let result = Box::pin(super::local_state::update(instance, &scope, |state| {
+        if state.credentials.is_none() {
+            state.credentials = Some(account_info.credentials.bundle.clone());
+        }
+        if let Some(description) = &description {
+            state
+                .keys
+                .entry(root_key.to_string())
+                .or_insert_with(|| description.clone());
+        }
+        key_manager = Some(load_keys(state)?);
         state.last_login = Some(instance.clock().now_secs());
         Ok(())
-    })
-    .await?;
-    let key_manager = key_manager.ok_or(AccountError::InvalidLocalState)?;
+    }))
+    .await;
+    let key_manager = match (result, description) {
+        (Ok(_), _) => key_manager.ok_or(AccountError::InvalidLocalState)?,
+        (Err(error), Some(description)) => {
+            let state = Box::pin(super::local_state::recover_key_description(
+                instance,
+                &scope,
+                &description,
+                error,
+            ))
+            .await?;
+            load_keys(&state).map_err(super::local_state::partial_update)?
+        }
+        (Err(error), None) => return Err(error),
+    };
 
     // 3. First-login (and recovery) bootstrap on the account's own tree.
     // Idempotent: each check short-circuits on subsequent logins. Best
@@ -335,13 +368,16 @@ pub(crate) async fn build_account_session(
         );
     }
 
-    Ok(AccountSession::new(
+    let mut session = AccountSession::new(
         login_id.to_string(),
         account_info.clone(),
         account_database,
         instance.handle(),
         key_manager,
-    ))
+        scope,
+    );
+    session.observe_local_state().await?;
+    Ok(session)
 }
 
 /// Preserve the existing device-Read grant for daemon replication. This is
@@ -351,6 +387,28 @@ async fn bootstrap_account_tree_if_needed(
     account_database: &Database,
 ) -> Result<()> {
     let device_pubkey = instance.id();
+    // A positive current-state read avoids opening a remote transaction just
+    // to check the grant. Refusal, absence or an unusable projection leaves
+    // the authoritative transaction path in charge of any bootstrap write.
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(connection) = instance.remote_connection()
+        && let Some(identity) = account_database.auth_identity()
+        && let Ok(value) = connection
+            .get_store_state(
+                account_database.root_id().clone(),
+                identity.clone(),
+                SETTINGS.to_owned(),
+            )
+            .await
+        && let Ok(settings) = serde_json::from_value::<Doc>(value)
+        && let Some(Value::Doc(auth)) = settings.get("auth")
+        && AuthSettings::from(auth.clone())
+            .get_key_by_pubkey(&device_pubkey)
+            .is_ok()
+    {
+        return Ok(());
+    }
+
     if account_database
         .get_settings()
         .await?
@@ -635,11 +693,17 @@ mod tests {
         assert_eq!(user.username(), "bob");
 
         // Verify native last_login was recorded in native local state
-        let last_login = super::super::local_state::read(&instance, user.login_id())
-            .await
-            .unwrap()
-            .last_login
-            .unwrap();
+        let last_login = super::super::local_state::read(
+            &instance,
+            &super::super::local_state::LocalScope::background(
+                user.login_id(),
+                user.account().id(),
+            ),
+        )
+        .await
+        .unwrap()
+        .last_login
+        .unwrap();
         assert!(last_login > 0);
     }
 
@@ -664,11 +728,17 @@ mod tests {
         assert_eq!(user.username(), "charlie");
 
         // Verify native last_login was recorded
-        let last_login = super::super::local_state::read(&instance, user.login_id())
-            .await
-            .unwrap()
-            .last_login
-            .unwrap();
+        let last_login = super::super::local_state::read(
+            &instance,
+            &super::super::local_state::LocalScope::background(
+                user.login_id(),
+                user.account().id(),
+            ),
+        )
+        .await
+        .unwrap()
+        .last_login
+        .unwrap();
         assert!(last_login > 0);
     }
 

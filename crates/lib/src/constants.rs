@@ -16,6 +16,10 @@ pub const INDEX: &str = "_index";
 /// TODO: Improve root entry marking.
 pub const ROOT: &str = "_root";
 
+// Presence in the canonical genesis Entry excludes the root from network sync.
+// A reader must deny unfamiliar payload versions too.
+pub(crate) const LOCAL_ACCOUNT_STATE: &str = "_local_account_state";
+
 /// System database name for Instance configuration and management
 pub const INSTANCE: &str = "_instance";
 

@@ -40,13 +40,14 @@ See [Database Sharing](../user_guide/database_management.md#creation-failures) f
 
 ## Cross-Process Error Propagation
 
-When using the [service (daemon) mode](service.md), errors must cross a Unix socket boundary. The `ServiceError` wire type in [`crates/lib/src/service/error.rs`](https://github.com/arcuru/eidetica/blob/main/crates/lib/src/service/error.rs) captures only strings — the originating module (`Error::module()`), discriminant name, and `Display` message — without serializing structured fields or `source()` chains:
+When using the [service (daemon) mode](service.md), errors must cross a Unix socket boundary. The `ServiceError` wire type in [`crates/lib/src/service/error.rs`](https://github.com/arcuru/eidetica/blob/main/crates/lib/src/service/error.rs) captures the originating module (`Error::module()`), discriminant name, and diagnostic message without serializing the `source()` chain. A `LocalStateSyncPending` error also carries the committed Entry ID:
 
 ```rust,ignore
 pub struct ServiceError {
     pub module: String,  // e.g. "backend"
     pub kind: String,    // e.g. "EntryNotFound"
-    pub message: String, // Display message
+    pub message: String, // Diagnostic message
+    pub committed_entry_id: Option<ID>, // Only for confirmed post-commit reconciliation failure
 }
 ```
 

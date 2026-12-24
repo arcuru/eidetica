@@ -88,7 +88,7 @@
 
 use std::time::SystemTime;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
 use tokio::sync::mpsc;
@@ -298,7 +298,8 @@ pub struct Sync {
     queue: Arc<SyncQueue>,
     /// Serialize user-preference reconciliation so concurrent service writes
     /// cannot race updates to the persisted combined settings tree.
-    reconciliation: Arc<tokio::sync::Mutex<()>>,
+    /// Holds still-listed managed aliases removed for this Sync lifetime.
+    reconciliation: Arc<tokio::sync::Mutex<HashSet<String>>>,
     /// Per-peer liveness state, written by the background engine.
     peer_state: Arc<PeerStates>,
     /// Last Verified frontier queued for each peer/tree, independent of application
@@ -347,7 +348,7 @@ impl Sync {
             instance: instance.downgrade(),
             sync_tree,
             queue: Arc::new(SyncQueue::new()),
-            reconciliation: Arc::new(tokio::sync::Mutex::new(())),
+            reconciliation: Arc::default(),
             peer_state: Arc::new(PeerStates::default()),
             write_cursors: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
@@ -367,26 +368,27 @@ impl Sync {
     /// # Returns
     /// A Sync instance loaded from the existing tree.
     pub async fn load(instance: Instance, sync_tree_root_id: &ID) -> Result<Self> {
+        let sync = Self::open(&instance, sync_tree_root_id).await?;
+        sync.initialize_account_settings().await?;
+        Ok(sync)
+    }
+
+    async fn open(instance: &Instance, sync_tree_root_id: &ID) -> Result<Self> {
         let device_key = instance.signing_key()?.clone();
 
-        let sync_tree = Database::open(&instance, sync_tree_root_id)
+        let sync_tree = Database::open(instance, sync_tree_root_id)
             .await?
             .with_key(device_key);
 
-        let sync = Self {
+        Ok(Self {
             background_tx: OnceLock::new(),
             instance: instance.downgrade(),
             sync_tree,
             queue: Arc::new(SyncQueue::new()),
-            reconciliation: Arc::new(tokio::sync::Mutex::new(())),
+            reconciliation: Arc::default(),
             peer_state: Arc::new(PeerStates::default()),
             write_cursors: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-        };
-
-        // Initialize combined settings for all tracked users
-        sync.initialize_account_settings().await?;
-
-        Ok(sync)
+        })
     }
 
     /// Get the root ID of the sync settings tree.

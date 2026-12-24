@@ -65,11 +65,11 @@ The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
 
 Each frame is a 4-byte big-endian length prefix followed by a JSON-serialized payload. Maximum frame size is 64 MiB (`MAX_FRAME_SIZE`); frames exceeding this are rejected on both read and write. `write_frame`/`read_frame` handle serialization and framing; `read_frame` returns `None` on clean EOF (before any length-prefix byte) and an `UnexpectedEof` I/O error when the stream ends mid-prefix or mid-payload.
 
-The unstable service protocol is v0.1: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 1`.
+The unstable service protocol is v0.3: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 3`.
 Both values must match before any operation is sent.
-Legacy v0 peers without a revision and peers with another revision are rejected; upgrade clients and daemon together.
+Legacy v0 peers without a revision and peers with another revision (including v0.2) are rejected before login. Upgrade clients and daemon together. This revision does not change persistence formats or the peer-to-peer sync protocol.
 There is no capability negotiation, downgrade, or legacy watch fallback.
-Snapshot notification coalescing changes only scheduling, not the v0.1 frame format, version, or peer-to-peer sync protocol.
+Snapshot notification coalescing changes only scheduling, not the frame format or peer-to-peer sync protocol.
 
 Updated service peers tolerate additions at four named extension points:
 
@@ -79,7 +79,7 @@ Updated service peers tolerate additions at four named extension points:
 
 These are externally tagged JSON enums: a unit variant is a string; a payload variant is a single-key object. Known payloads still use their original strict serde decoders. Malformed JSON or known payloads, unknown required nested types (including auth identities and read scopes), unknown or ambiguous outer server envelopes, and oversize/truncated frames retire the connection. No authority is inferred from an unknown operation. The existing length prefix and 64 MiB cap are unchanged.
 
-These extension points apply only after the v0.1 handshake.
+These extension points apply only after the v0.3 handshake.
 They do not make required payload changes backward compatible.
 In particular, Snapshot-only watches replace bracket notifications, and `GetSnapshot { scope }` replaces `GetVerifiedTips`.
 `#[non_exhaustive]` protects Rust source compatibility, not the wire.
@@ -336,7 +336,7 @@ The wildcard-authorized replication test covers global access, not private devic
 2. The client signs the peer, target root, delegation root, tips, timestamp and nonce under `eidetica/sync/passive-read/v1`. `PassiveRead` checks the session key and proof, rechecks the route and local frontier, then sends only the passive peer request. As with Join, use an encrypted transport for confidentiality; the request signature does not secure plaintext HTTP.
 3. The peer checks the proof, freshness, single use and sync enablement. It resolves the named delegation against its current Verified history, not the requester's view or an old approval. A newly Verified Identity member can read without a target write adopting the new Identity frontier, provided both the daemon and the serving peer have Verified the membership. It returns the missing entries and serving frontier. The daemon verifies the transfer within the target tree, checks the serving history and live access, and returns that snapshot. Read it with `database.new_transaction_at(&snapshot)` on the returned scoped handle. Do not substitute a cached result on failure.
 
-The local service protocol stays at 0.1: prepare and execute are additive operations that both the client and daemon must support. The daemon and serving peer require [peer sync protocol v3](sync.md#peer-protocol-compatibility). An unsupported operation, stale proof, unreadable replica or incomplete history fails the call. No branch falls back to Join, a public or device-key fetch, dependency acquisition or reverse sync. No membership, request record, Account mapping or background replication preference is created. Verified bytes can remain locally after failure; each refresh needs a new call.
+Both the client and daemon must support the passive read operations and agree on the local service revision (currently v0.3). The daemon and serving peer require [peer sync protocol v3](sync.md#peer-protocol-compatibility). An unsupported operation, stale proof, unreadable replica or incomplete history fails the call. No branch falls back to Join, a public or device-key fetch, dependency acquisition or reverse sync. No membership, request record, Account mapping or background replication preference is created. Verified bytes can remain locally after failure; each refresh needs a new call.
 
 ## Session Keyset
 
@@ -376,7 +376,7 @@ The handle constructors that need per-DB identities register on the caller's beh
 
 - `Database::create(instance, signing_key, settings)` registers `signing_key` before constructing the returned `RemoteBackend`-backed handle.
 - `Database::open_remote(.., identity)` is paired by `Instance::open_system_db_for_session(root, signing_key)`, which registers `signing_key` before opening.
-- `AccountSession::open_database_with_key(root, key_id)` registers the user-held signing key for `key_id` before routing through `Database::open_remote` on a connected instance.
+- Both `AccountSession::open_database` and `open_database_with_key` bind the mapped identity to the selected signer before registering it and opening the target. Name-only hints are narrowed to that key; conflicting public-key hints are rejected.
 
 ## Access Control: the three gates
 
@@ -388,6 +388,8 @@ Authenticated requests pass three gates before dispatch:
 
 Authorization for entry-id-keyed writes is being hardened separately (tracked as D1); see V1 Limitations.
 
+On managed storage, `LocalAccountDatabase` resolves the Account from the active proved login. Locator lookup requires live Account Read. Publication requires live Account Admin for that login in addition to validating the candidate's Account-scoped genesis and its signer's authority.
+
 ### Verification-gated submit
 
 `SubmitSignedEntry` is **verification-gated, not session-gated**. The submit handler stores the incoming entry `Unverified` and runs the server's own verification pass against the tree's _pinned_ auth lineage. An attacker without a key the tree's auth grants cannot produce a `Verified` entry, and unverified junk is excluded from every default read by the frontier cut — so the per-tree session gate would add no correctness or isolation property here, and would only block legitimate transporters (e.g. an admin session carrying a user-signed genesis).
@@ -396,7 +398,9 @@ The core rule for the wire surface: **reads are session-gated (confidentiality b
 
 ## Error Handling Across the Wire
 
-Errors serialize as `ServiceError { module, kind, message }`.
+Errors serialize as `ServiceError { module, kind, message }`, with a structured `committed_entry_id` for `LocalStateSyncPending`. The ID confirms a Verified working-state Entry, not successful sync reconciliation. Without a matching confirmation, a failed working-set submit can still be reported as `LocalStateCommitUnacknowledged`.
+
+After an idempotent tracking retry, `ReconcileLocalAccountSync` lets the current registered login request reconciliation without appending another working-state Entry. The daemon checks the active login and live Account Read, then derives policy from its own device-authorized reads. The request contains no settings, credentials, or database locator.
 
 **Server side**: `dispatch` catches any `crate::Error`, extracting the error's module name, discriminant name, and display message.
 

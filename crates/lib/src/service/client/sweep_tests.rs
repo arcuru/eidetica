@@ -84,6 +84,20 @@ async fn expired_watch_waits_for_in_flight_read_without_retiring_connection() {
         next_op(&mut peer).await,
         DatabaseOp::UnsubscribeWrites { subscription_id: 7 }
     ));
+    // A rejected cancellation must stay eligible for the next sweep.
+    respond(&mut peer, ServiceResponse::Unsupported).await;
+    assert!(
+        tokio::time::timeout(TIMEOUT, &mut sweep)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert!(conn.inner.subscriptions.lock().unwrap().contains_key(&id));
+    let mut sweep = tokio::spawn(sweep_expired(conn.inner.clone(), BUDGET));
+    assert!(matches!(
+        next_op(&mut peer).await,
+        DatabaseOp::UnsubscribeWrites { subscription_id: 7 }
+    ));
     respond(&mut peer, ServiceResponse::Ok).await;
     assert!(
         tokio::time::timeout(TIMEOUT, &mut sweep)

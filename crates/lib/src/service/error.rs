@@ -21,12 +21,26 @@ pub struct ServiceError {
     pub module: String,
     /// The discriminant name (e.g. "EntryNotFound")
     pub kind: String,
-    /// The Display message
+    /// A diagnostic message (the source error for `LocalStateSyncPending`).
     pub message: String,
+    /// The verified working-set Entry for a confirmed post-commit failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_entry_id: Option<ID>,
 }
 
 impl From<&crate::Error> for ServiceError {
     fn from(err: &crate::Error) -> Self {
+        if let crate::Error::Account(error) = err
+            && let crate::account::AccountError::LocalStateSyncPending { entry_id, source } =
+                error.as_ref()
+        {
+            return Self {
+                module: err.module().to_owned(),
+                kind: "LocalStateSyncPending".to_owned(),
+                message: source.to_string(),
+                committed_entry_id: Some(entry_id.clone()),
+            };
+        }
         let module = err.module().to_string();
         let kind = error_kind_name(err);
         let message = err.to_string();
@@ -34,6 +48,7 @@ impl From<&crate::Error> for ServiceError {
             module,
             kind,
             message,
+            committed_entry_id: None,
         }
     }
 }
@@ -94,6 +109,16 @@ pub fn service_error_to_eidetica_error(err: ServiceError) -> crate::Error {
             crate::transaction::TransactionError::EntryValidationFailed.into()
         }
         ("sync", "AccessGrantRequired") => crate::sync::SyncError::AccessGrantRequired.into(),
+        ("transaction", "LocalAccountStateConflict") => {
+            crate::transaction::TransactionError::LocalAccountStateConflict.into()
+        }
+        ("account", "LocalStateSyncPending") if err.committed_entry_id.is_some() => {
+            crate::account::AccountError::LocalStateSyncPending {
+                entry_id: err.committed_entry_id.unwrap(),
+                source: Box::new(std::io::Error::other(err.message).into()),
+            }
+            .into()
+        }
         ("state", "Refused") => StateError::Refused.into(),
         ("state", "Denied") => StateError::Denied.into(),
         ("state", "InvalidBoundary") => StateError::InvalidBoundary.into(),
@@ -198,11 +223,34 @@ mod tests {
     }
 
     #[test]
+    fn service_sync_pending_requires_structured_commit_id() {
+        use crate::account::AccountError;
+
+        let entry_id = ID::from_bytes("committed");
+        let original = AccountError::LocalStateSyncPending {
+            entry_id: entry_id.clone(),
+            source: Box::new(std::io::Error::other("projection failed").into()),
+        }
+        .into();
+        let mut wire = ServiceError::from(&original);
+        let json = serde_json::to_vec(&wire).unwrap();
+        let round = service_error_to_eidetica_error(serde_json::from_slice(&json).unwrap());
+        assert!(matches!(round, crate::Error::Account(error)
+            if matches!(error.as_ref(), AccountError::LocalStateSyncPending { entry_id: actual, .. }
+                if actual == &entry_id)));
+
+        wire.committed_entry_id = None;
+        wire.message = original.to_string();
+        assert!(service_error_to_eidetica_error(wire).is_io_error());
+    }
+
+    #[test]
     fn test_unknown_error_falls_back_to_io() {
         let se = ServiceError {
             module: "unknown".to_string(),
             kind: "SomethingWeird".to_string(),
             message: "something happened".to_string(),
+            committed_entry_id: None,
         };
         let err = service_error_to_eidetica_error(se);
         assert!(err.is_io_error());
@@ -332,6 +380,7 @@ mod tests {
             module: "backend".to_string(),
             kind: "EntryNotFound".to_string(),
             message: "Entry not found: test123".to_string(),
+            committed_entry_id: None,
         };
         let json = serde_json::to_string(&se).unwrap();
         let deserialized: ServiceError = serde_json::from_str(&json).unwrap();

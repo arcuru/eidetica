@@ -28,6 +28,7 @@ where
     F: FnMut(ID, Vec<ID>, Option<super::protocol::SyncBounds>) -> Fut,
     Fut: Future<Output = Result<VerifyReport>>,
 {
+    let engine = instance.require_local_engine()?;
     let root_scope = Scope {
         tree: root.clone(),
         snapshot: root_snapshot,
@@ -51,6 +52,11 @@ where
                 ))
                 .into(),
             ));
+            continue;
+        }
+        // A dependency is not permission to exchange an Instance-local tree.
+        if let Err(error) = super::utils::require_network_root(engine.as_ref(), &scope.tree).await {
+            failures.push((scope.tree, error));
             continue;
         }
         let first_fetch = seen.insert(scope.clone());
@@ -113,7 +119,14 @@ where
             let txn = sync_tree.new_transaction().await?;
             let peers = PeerManager::new(&txn);
             for dependency in &discovered.direct {
-                peers.add_dependency(&scope.tree, dependency).await?;
+                // Unknown roots are eligible for acquisition; known local roots
+                // must not acquire a peer relationship through a parent.
+                match super::utils::require_network_root(engine.as_ref(), dependency).await {
+                    Ok(()) => peers.add_dependency(&scope.tree, dependency).await?,
+                    Err(crate::Error::Sync(error))
+                        if matches!(*error, SyncError::InstanceLocalDatabase(_)) => {}
+                    Err(error) => return Err(error),
+                }
             }
             for dependency in required.keys() {
                 waiting

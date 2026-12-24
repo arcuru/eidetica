@@ -31,10 +31,10 @@ use crate::entry::ID;
 use crate::instance::{WriteCallback, WriteSource};
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
-    AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MAX_FRAME_SIZE, MergeState,
-    Notification, PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServerFrame, ServiceRequest,
-    ServiceResponse, TicketBootstrapOutcome, TicketBootstrapRequest, read_frame, write_frame,
-    write_frame_payload,
+    AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, LocalAccountStateStorage,
+    MAX_FRAME_SIZE, MergeState, Notification, PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope,
+    ServerFrame, ServiceRequest, ServiceResponse, TicketBootstrapOutcome, TicketBootstrapRequest,
+    read_frame, write_frame, write_frame_payload,
 };
 use crate::state::{StateAdmission, StateError, StateReader};
 use crate::sync::{SyncError, protocol::SyncTreeRequest};
@@ -855,6 +855,31 @@ fn require_local_login(state: &ConnectionState, requested: &str) -> crate::Resul
     }
 }
 
+async fn live_managed_account(
+    instance: &Instance,
+    username: &str,
+    proved_login: &str,
+    proved_key: &PublicKey,
+) -> crate::Result<ID> {
+    let (login_id, info) = lookup_account_record(&instance.users_db().await?, username).await?;
+    if login_id != proved_login
+        || &info.credentials.root_key_id != proved_key
+        || !matches!(info.status, crate::account::AccountStatus::Active)
+    {
+        return Err(crate::account::AccountError::InsufficientPermissions.into());
+    }
+    gate_tree_permission(
+        instance,
+        proved_key,
+        &SigKey::from_pubkey(proved_key),
+        &info.account_id,
+        Permission::Read,
+        true,
+    )
+    .await?;
+    Ok(info.account_id)
+}
+
 /// Inner dispatch that returns Result for ergonomic error handling.
 async fn dispatch_inner(
     instance: &Instance,
@@ -871,6 +896,8 @@ async fn dispatch_inner(
                 | ServiceRequest::ListLocalAccounts
                 | ServiceRequest::LocalAccountState { .. }
                 | ServiceRequest::ExchangeLocalAccountState { .. }
+                | ServiceRequest::LocalAccountDatabase { .. }
+                | ServiceRequest::ReconcileLocalAccountSync { .. }
         )
     {
         // TrustedLoginProve completes signer proof too. Disable the hosted
@@ -1002,17 +1029,89 @@ async fn dispatch_inner(
                 &value,
             )
             .await?;
-            if exchanged && instance.sync().is_some() {
+            if exchanged
+                && let Some(sync) = instance.sync()
+                && instance
+                    .require_local_engine()?
+                    .local_account_state_format()
+                    .await?
+                    == crate::backend::LocalAccountStateFormat::Native
+            {
                 let username = match state {
                     ConnectionState::Authenticated { username, .. } => username.clone(),
                     _ => unreachable!(),
                 };
                 let (_, info) =
                     lookup_account_record(&instance.users_db().await?, &username).await?;
-                crate::account::local_state::refresh_sync(instance, &login_id, &info.account_id)
-                    .await?;
+                Box::pin(sync.sync_account(&login_id, &info.account_id)).await?;
             }
             Ok(ServiceResponse::LocalAccountStateExchanged(exchanged))
+        }
+        ServiceRequest::LocalAccountDatabase { candidate } => {
+            let (username, proved_login, proved_key) = match state {
+                ConnectionState::Authenticated {
+                    username,
+                    login_id,
+                    login_pubkey,
+                    ..
+                } if !login_id.starts_with(SIGNER_SCOPE_PREFIX) => {
+                    (username.clone(), login_id.clone(), login_pubkey.clone())
+                }
+                _ => return Err(crate::account::AccountError::InsufficientPermissions.into()),
+            };
+            let engine = instance.require_local_engine()?;
+            if engine.local_account_state_format().await?
+                == crate::backend::LocalAccountStateFormat::Native
+            {
+                return Ok(ServiceResponse::LocalAccountDatabase(
+                    LocalAccountStateStorage::Native,
+                ));
+            }
+            let account =
+                live_managed_account(instance, &username, &proved_login, &proved_key).await?;
+            let root = match candidate {
+                None => crate::account::local_db::local_bound_root(instance, &account).await?,
+                Some(candidate) => Some(
+                    crate::account::local_db::local_publish(
+                        instance,
+                        &account,
+                        &candidate,
+                        Some(&proved_key),
+                    )
+                    .await?,
+                ),
+            };
+            Ok(ServiceResponse::LocalAccountDatabase(
+                LocalAccountStateStorage::Managed { root },
+            ))
+        }
+
+        ServiceRequest::ReconcileLocalAccountSync { login_id } => {
+            require_local_login(state, &login_id)?;
+            let ConnectionState::Authenticated {
+                username,
+                login_pubkey,
+                ..
+            } = state
+            else {
+                unreachable!();
+            };
+            if instance
+                .require_local_engine()?
+                .local_account_state_format()
+                .await?
+                != crate::backend::LocalAccountStateFormat::Managed
+            {
+                return Err(crate::account::AccountError::LocalStateUnavailable {
+                    reason: "the daemon does not use managed local Account state".to_owned(),
+                }
+                .into());
+            }
+            let account = live_managed_account(instance, username, &login_id, login_pubkey).await?;
+            if let Some(sync) = instance.sync() {
+                Box::pin(sync.sync_managed_account(&account)).await?;
+            }
+            Ok(ServiceResponse::Ok)
         }
 
         // === Authenticated storage operations ===
@@ -1053,6 +1152,24 @@ async fn dispatch_inner(
                 identity,
                 op,
             } = *inner;
+
+            // Cancellation exercises ownership of an existing registration,
+            // not authority to read its database. Reauthentication can remove
+            // the registering key, but cannot transfer the socket's registry.
+            if let DatabaseOp::UnsubscribeWrites { subscription_id } = op {
+                let mut subs = ctx.subscribed_lock();
+                if let Some(sub) = subs.get(&subscription_id) {
+                    if sub.tree != root_id || sub.identity != identity {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "subscription scope mismatch",
+                        )
+                        .into());
+                    }
+                    subs.remove(&subscription_id);
+                }
+                return Ok(ServiceResponse::Ok);
+            }
 
             // Submit is verification-gated, not session-gated.
             //
@@ -1104,10 +1221,9 @@ async fn dispatch_inner(
                 }
             };
 
-            // Signed submits, computed State and tip observation have their own gates. Watch
-            // cancellation drops a connection-, root- and identity-bound handle
-            // without needing an active Read grant. Private cache staging and
-            // indexed reads require Read, not create-flow passthrough.
+            // Signed submits, computed State and tip observation have their own gates.
+            // Private cache staging and indexed reads require Read, not
+            // create-flow passthrough.
             if is_set_metadata {
                 gate_tree_permission(
                     instance,
@@ -1118,10 +1234,7 @@ async fn dispatch_inner(
                     true,
                 )
                 .await?;
-            } else if !is_submit
-                && !has_own_read_gate
-                && !matches!(op, DatabaseOp::UnsubscribeWrites { .. })
-            {
+            } else if !is_submit && !has_own_read_gate {
                 let require_existing = matches!(
                     &op,
                     DatabaseOp::BeginStoreStateStaging { .. }
@@ -1612,13 +1725,14 @@ async fn dispatch_database_op(
             let registration = lane.register();
             let key = registration.key;
             let callback = db
-                .on_write(move |snapshot, db| {
+                .on_snapshot_observation(true, move |snapshot, db, unavailable| {
                     lane.offer(
                         key,
                         Notification::DatabaseWrite {
                             root_id: db.root_id().clone(),
                             subscription_id,
                             snapshot: snapshot.clone(),
+                            unavailable,
                         },
                     );
                     async { Ok(()) }
@@ -1638,20 +1752,7 @@ async fn dispatch_database_op(
             );
             Ok(ServiceResponse::Ok)
         }
-        DatabaseOp::UnsubscribeWrites { subscription_id } => {
-            let mut subs = ctx.subscribed_lock();
-            if let Some(sub) = subs.get(&subscription_id) {
-                if sub.tree != root_id || &sub.identity != identity {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "subscription scope mismatch",
-                    )
-                    .into());
-                }
-                subs.remove(&subscription_id);
-            }
-            Ok(ServiceResponse::Ok)
-        }
+        DatabaseOp::UnsubscribeWrites { .. } => unreachable!("handled before key resolution"),
 
         DatabaseOp::CreateTicket => Ok(ServiceResponse::DatabaseTicket(
             crate::account::ticket_locator(instance, &root_id).await?,
@@ -2615,9 +2716,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_watch_v0_1_server_rejects_legacy_and_wrong_revision() {
+    async fn service_server_rejects_legacy_and_wrong_revision() {
         let (socket, _shutdown, _task, _instance) = start_test_server().await;
-        for revision in [None, Some(0)] {
+        for revision in [None, Some(0), Some(2)] {
             let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let mut handshake = serde_json::json!({"protocol_version":0});
             if let Some(revision) = revision {
@@ -2837,7 +2938,7 @@ mod tests {
             Some(vec![])
         );
 
-        let (_, reader, _) = client.trusted_login("reader", "").await.unwrap();
+        let (_, reader, _, _) = client.trusted_login("reader", "").await.unwrap();
         let err = backend
             .verified_index_parents(private_tree, private_tree)
             .await

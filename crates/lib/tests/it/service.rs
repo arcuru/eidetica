@@ -446,6 +446,112 @@ async fn test_trusted_login_challenge_response_round_trip() {
 }
 
 #[tokio::test]
+async fn test_managed_locator_publication_requires_live_account_admin() -> eidetica::Result<()> {
+    use eidetica::{
+        auth::AuthKey, backend::BackendImpl, service::protocol::LocalAccountStateStorage,
+    };
+
+    let backend = InMemory::new();
+    backend.activate_managed_local_account_state().await?;
+    let (instance, owner) =
+        Instance::create_backend(Box::new(backend), NewAccount::passwordless("owner")).await?;
+    let peer = PrivateKey::generate();
+    let peer_id = peer.public_key();
+    let account = owner.account().database();
+    let tx = account.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&peer_id, AuthKey::active(None, Permission::Admin(5)))
+        .await?;
+    tx.commit().await?;
+    owner
+        .admin()
+        .await?
+        .register_account_login(
+            owner.account().id(),
+            peer.clone(),
+            NewAccount::passwordless("peer"),
+        )
+        .await?;
+
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let socket = dir.path().join("locator.sock");
+    let (shutdown, rx) = watch::channel(());
+    let server = ServiceServer::bind(instance, &socket).await?;
+    let task = tokio::spawn(server.run(rx));
+    let (mut reader, mut writer) = raw_handshake(&socket).await;
+    write_frame(
+        &mut writer,
+        &ServiceRequest::TrustedLoginAccount {
+            username: "peer".into(),
+        },
+    )
+    .await?;
+    let ServiceResponse::TrustedLoginChallenge { challenge, .. } = read_response(&mut reader).await
+    else {
+        panic!("expected login challenge");
+    };
+    let signature = create_challenge_response(&challenge, &peer);
+    write_frame(
+        &mut writer,
+        &ServiceRequest::TrustedLoginProve { signature },
+    )
+    .await?;
+    assert!(matches!(
+        read_response(&mut reader).await,
+        ServiceResponse::TrustedLoginOk
+    ));
+
+    write_frame(
+        &mut writer,
+        &ServiceRequest::LocalAccountDatabase { candidate: None },
+    )
+    .await?;
+    let ServiceResponse::LocalAccountDatabase(LocalAccountStateStorage::Managed {
+        root: Some(root),
+    }) = read_response(&mut reader).await
+    else {
+        panic!("the peer should see the owner's existing binding");
+    };
+    let publish = ServiceRequest::LocalAccountDatabase {
+        candidate: Some(root.clone()),
+    };
+    write_frame(&mut writer, &publish).await?;
+    assert!(matches!(
+        read_response(&mut reader).await,
+        ServiceResponse::LocalAccountDatabase(LocalAccountStateStorage::Managed {
+            root: Some(bound),
+        }) if bound == root
+    ));
+
+    // The same proved connection loses publication authority, not locator Read.
+    let tx = account.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&peer_id, AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    write_frame(&mut writer, &publish).await?;
+    assert!(matches!(
+        read_response(&mut reader).await,
+        ServiceResponse::Error(_)
+    ));
+    write_frame(
+        &mut writer,
+        &ServiceRequest::LocalAccountDatabase { candidate: None },
+    )
+    .await?;
+    assert!(matches!(
+        read_response(&mut reader).await,
+        ServiceResponse::LocalAccountDatabase(LocalAccountStateStorage::Managed {
+            root: Some(bound),
+        }) if bound == root
+    ));
+    drop(shutdown);
+    task.await.unwrap()?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_trusted_login_unknown_user_errors() {
     let (socket_path, _tx, _server, _dir) = start_test_server().await;
     let (mut reader, mut writer) = raw_handshake(&socket_path).await;
@@ -488,6 +594,53 @@ async fn test_trusted_login_prove_without_user_errors() {
 }
 
 // === DatabaseOp end-to-end tests ===
+
+#[tokio::test]
+async fn test_account_database_open_binds_selected_service_signer() -> eidetica::Result<()> {
+    use eidetica::{
+        Error,
+        auth::{AuthError, AuthKey, AuthSettings},
+    };
+
+    let (socket, _shutdown, _owner, _dir) = start_test_server().await;
+    let client = Instance::connect(format!("unix://{}", socket.display())).await?;
+    let mut session = client.login_account("admin", "").await?;
+    let login_key = session.get_default_key()?;
+    let target_key = session.add_private_key(None).await?;
+    assert_ne!(login_key, target_key);
+    let mut auth = AuthSettings::new();
+    auth.add_key(
+        &target_key,
+        AuthKey::active(Some("target-signer"), Permission::Admin(0)),
+    )?;
+    let mut settings = Doc::new();
+    settings.set("auth", auth.as_doc().clone());
+    let target = session.create_database(settings, &target_key).await?;
+    let root = target.root_id();
+    session
+        .map_key(&target_key, root, SigKey::from_name("target-signer"))
+        .await?;
+    for opened in [
+        session.open_database(root).await?,
+        session.open_database_with_key(root, &target_key).await?,
+    ] {
+        assert_eq!(opened.current_permission().await?, Permission::Admin(0));
+    }
+
+    session
+        .map_key(&target_key, root, SigKey::from_pubkey(&login_key))
+        .await?;
+    for result in [
+        session.open_database(root).await,
+        session.open_database_with_key(root, &target_key).await,
+    ] {
+        assert!(matches!(
+            result,
+            Err(Error::Auth(err)) if matches!(*err, AuthError::InvalidAuthConfiguration { .. })
+        ));
+    }
+    Ok(())
+}
 
 /// Get a `RemoteConnection` from a client `Instance` created via `Instance::connect`.
 fn remote_conn(instance: &Instance) -> eidetica::service::client::RemoteConnection {
@@ -2526,6 +2679,74 @@ async fn native_capture_and_warm_read_have_bounded_service_work() -> eidetica::R
     Ok(())
 }
 
+#[tokio::test]
+async fn connected_login_bootstraps_device_grant_on_settings_miss_or_refusal()
+-> eidetica::Result<()> {
+    use eidetica::state::StateOperation;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let socket = dir.path().join("device-bootstrap.sock");
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    // Create logins without opening their Accounts: first login adds device Read.
+    for name in ["settings-miss", "settings-refused"] {
+        create_user_via_admin(&instance, name).await;
+    }
+    let refuse = Arc::new(AtomicBool::new(false));
+    let policy_refuse = refuse.clone();
+    let (probed, mut probes) = tokio::sync::mpsc::unbounded_channel();
+    let service = ServiceServer::bind(instance.clone(), &socket)
+        .await?
+        .with_state_admission(Arc::new(move |root, op| {
+            if matches!(op, StateOperation::ReadDoc { store: "_settings" }) {
+                let _ = probed.send(root.clone());
+                return !policy_refuse.load(Ordering::SeqCst);
+            }
+            true
+        }));
+    let (_shutdown, rx) = watch::channel(());
+    tokio::spawn(service.run(rx));
+    let url = format!("unix://{}", socket.display());
+
+    for (name, refused) in [("settings-refused", true), ("settings-miss", false)] {
+        refuse.store(refused, Ordering::SeqCst);
+        let client = Instance::connect(&url).await?;
+        let session = client.login_account(name, "").await?;
+        assert_eq!(
+            &probes.try_recv().expect("login probed current settings"),
+            session.account().id()
+        );
+        let account = Database::open(&instance, session.account().id()).await?;
+        let grant = account
+            .get_settings()
+            .await?
+            .get_auth_key(&instance.id())
+            .await?;
+        assert_eq!(grant.permissions(), &Permission::Read);
+        assert!(grant.is_active());
+
+        let bootstrapped = account.snapshot().await?;
+        let returning = Instance::connect(&url)
+            .await?
+            .login_account(name, "")
+            .await?;
+        assert_eq!(
+            &probes.try_recv().expect("relogin probed current settings"),
+            returning.account().id()
+        );
+        assert_eq!(returning.account().id(), account.root_id());
+        assert_eq!(account.snapshot().await?, bootstrapped);
+    }
+    assert!(probes.try_recv().is_err(), "unexpected settings probe");
+    Ok(())
+}
+
 /// A historical `Table` read over the service publishes an addressable row
 /// record set rather than falling back to a whole-`Doc` response.
 #[tokio::test]
@@ -3552,6 +3773,7 @@ async fn creation_registration_failure_retains_committed_root() {
                             module: "io".into(),
                             kind: "Io".into(),
                             message: "fixture registration refusal".into(),
+                            committed_entry_id: None,
                         })));
                     write_frame(&mut client, &response).await.unwrap();
                     continue;

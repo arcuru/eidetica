@@ -48,7 +48,7 @@ use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
 
 /// Protocol version. Version 0 indicates an unstable protocol that may change
 /// without notice between releases. The required revision below makes this
-/// breaking watch shape v0.1; clients and daemons upgrade together.
+/// managed Account reconciliation boundary v0.3; clients and daemons upgrade together.
 ///
 /// Updated peers reject unknown operations with [`ServiceResponse::Unsupported`],
 /// fail one call for unknown responses, and ignore unknown optional notification
@@ -58,9 +58,9 @@ use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
 /// `#[non_exhaustive]` protects Rust source compatibility, not the wire.
 pub const PROTOCOL_VERSION: u32 = 0;
 
-/// Breaking revision within unstable v0. Both peers must speak v0.1;
-/// no legacy watch payload or visibility fallback is supported.
-pub const PROTOCOL_REVISION: u32 = 1;
+/// Breaking revision within unstable v0. Both peers must speak v0.3;
+/// no fallback to the older commit acknowledgement or watch payloads is supported.
+pub const PROTOCOL_REVISION: u32 = 3;
 
 /// Maximum frame size: 64 MiB.
 pub const MAX_FRAME_SIZE: u32 = 64 * 1024 * 1024;
@@ -70,6 +70,15 @@ pub const MAX_RECORD_CHUNK_BYTES: u32 = MAX_FRAME_SIZE - 1024 * 1024;
 
 /// Default upper bound for an encoded record page.
 pub const MAX_RECORD_PAGE_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Local Account state storage of the daemon, for one proved login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalAccountStateStorage {
+    /// Per-login native records.
+    Native,
+    /// The login's Account's bound local state database, if published yet.
+    Managed { root: Option<ID> },
+}
 
 /// Handshake message sent by the client on connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +420,15 @@ pub enum ServiceRequest {
         expected: Option<Vec<u8>>,
         value: Vec<u8>,
     },
+    /// The authenticated login's local Account state format and, on managed
+    /// storage, its Account's bound local state database. A `candidate`
+    /// requests absent->ready publication of that stored genesis; the daemon
+    /// derives the Account from the proved login, never from the request.
+    /// Lookup requires live Account Read; publication also requires live
+    /// Account Admin for that proved login, independently of the genesis signer.
+    LocalAccountDatabase { candidate: Option<ID> },
+    /// Refresh daemon-owned sync policy from the proved login's durable managed state.
+    ReconcileLocalAccountSync { login_id: String },
 
     /// Select a route and disclose only a readable Verified frontier.
     PassiveReadPrepare {
@@ -473,6 +491,10 @@ pub enum Notification {
         root_id: ID,
         subscription_id: u64,
         snapshot: Snapshot,
+        /// An internal invalidation hint. The cursor remains the previous
+        /// successful sample so peers ignoring the hint see no invented cut.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unavailable: bool,
     },
 }
 
@@ -588,6 +610,8 @@ pub enum ServiceResponse {
     LocalAccountState(Option<Vec<u8>>),
     /// Whether observed-byte replacement succeeded.
     LocalAccountStateExchanged(bool),
+    /// Response to `LocalAccountDatabase`.
+    LocalAccountDatabase(LocalAccountStateStorage),
     /// Result of a ticket bootstrap (response to `TicketBootstrap`).
     TicketBootstrapOutcome(TicketBootstrapOutcome),
     AccessRequests(Vec<(String, crate::sync::BootstrapRequest)>),
@@ -601,6 +625,8 @@ const REQUEST_VARIANTS: &[&str] = &[
     "ListLocalAccounts",
     "LocalAccountState",
     "ExchangeLocalAccountState",
+    "LocalAccountDatabase",
+    "ReconcileLocalAccountSync",
     "SignerChallenge",
     "TrustedLoginUser",
     "TrustedLoginProve",
@@ -644,6 +670,7 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "LocalAccounts",
     "LocalAccountState",
     "LocalAccountStateExchanged",
+    "LocalAccountDatabase",
     "SignerChallenge",
     "Entry",
     "Entries",
@@ -933,14 +960,14 @@ mod tests {
     }
 
     #[test]
-    fn v0_1_known_wire_fixtures_are_pinned() {
+    fn service_v0_3_known_wire_fixtures_are_pinned() {
         assert_eq!(
             serde_json::to_string(&Handshake {
                 protocol_version: 0,
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":1}"#
+            r#"{"protocol_version":0,"protocol_revision":3}"#
         );
         assert_eq!(
             serde_json::to_string(&HandshakeAck {
@@ -948,9 +975,10 @@ mod tests {
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":1}"#
+            r#"{"protocol_version":0,"protocol_revision":3}"#
         );
         for fixture in [
+            r#"{"ReconcileLocalAccountSync":{"login_id":"login"}}"#,
             r#""GetInstanceMetadata""#,
             r#"{"TrustedLoginUser":{"username":"alice"}}"#,
             r#"{"TrustedLoginProve":{"signature":[1,2,3]}}"#,
@@ -1120,6 +1148,7 @@ mod tests {
             module: "backend".to_string(),
             kind: "EntryNotFound".to_string(),
             message: "Entry not found: abc".to_string(),
+            committed_entry_id: None,
         };
         let resp = ServiceResponse::Error(se);
         let json = serde_json::to_string(&resp).unwrap();
@@ -1311,6 +1340,7 @@ mod tests {
             root_id: test_id(),
             subscription_id: 42,
             snapshot: snapshot.clone(),
+            unavailable: false,
         });
         let json = serde_json::to_value(frame).unwrap();
         assert_eq!(
@@ -1385,7 +1415,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_complete_then_clean_eof() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":1}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":3}"#;
         let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(payload);
         let mut reader = frame.as_slice();
@@ -1401,7 +1431,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_truncated_body() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":1}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":3}"#;
         for received in 0..payload.len() {
             let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
             frame.extend_from_slice(&payload[..received]);
