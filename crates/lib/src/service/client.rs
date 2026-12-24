@@ -123,6 +123,7 @@ pub fn set_sweep_interval_for_test(d: std::time::Duration) {
 /// `login_id` (for chunk 6's cache scoping); the client doesn't need it.
 #[derive(Clone, Debug)]
 struct SessionState {
+    proof: Arc<crate::account::session::LoginProof>,
     session_pubkey: PublicKey,
     writer_cache: Arc<crate::transaction::WriterCache>,
 }
@@ -137,6 +138,8 @@ struct RemoteSubscription {
 
 /// Internal state for a remote connection, wrapped in Arc for Clone.
 struct RemoteConnectionInner {
+    #[cfg(test)]
+    pause_frame: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(feature = "testing")]
     requests_sent: std::sync::atomic::AtomicUsize,
     /// An owned duplicate of the socket, used only for synchronous shutdown.
@@ -250,6 +253,7 @@ impl RemoteConnectionInner {
     /// 5. Abort the reader, including when a sweep retires the connection.
     fn mark_dead(&self) {
         self.closed.store(true, Ordering::Release);
+        self.session_write().take();
         // Already-disconnected sockets may report NotConnected. The fence and
         // waiter cleanup still apply on every call, including repeated retirement.
         let _ = self.shutdown_socket.shutdown(std::net::Shutdown::Both);
@@ -393,6 +397,8 @@ impl RemoteConnection {
         }
 
         let inner = Arc::new(RemoteConnectionInner {
+            #[cfg(test)]
+            pause_frame: Default::default(),
             #[cfg(feature = "testing")]
             requests_sent: Default::default(),
             shutdown_socket,
@@ -483,6 +489,11 @@ impl RemoteConnection {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(weak);
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause_next_frame(&self, barrier: Arc<tokio::sync::Barrier>) {
+        *self.inner.pause_frame.lock().unwrap() = Some(barrier);
+    }
+
     /// Send a request and await its response.
     ///
     /// Take the writer lock; push a oneshot into the pending FIFO; write
@@ -524,7 +535,29 @@ impl RemoteConnection {
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(connection_aborted());
             }
-            write_frame(frame.writer.as_mut().ok_or_else(connection_aborted)?, &req).await?;
+            #[cfg(test)]
+            let pause = match &req {
+                ServiceRequest::AuthenticatedDb(db)
+                    if matches!(db.op, DatabaseOp::GetEntry { .. }) =>
+                {
+                    self.inner.pause_frame.lock().unwrap().take()
+                }
+                _ => None,
+            };
+            #[cfg(test)]
+            if let Some(barrier) = pause {
+                use tokio::io::AsyncWriteExt;
+                let writer = frame.writer.as_mut().ok_or_else(connection_aborted)?;
+                let bytes = serde_json::to_vec(&req)?;
+                writer.write_u32(bytes.len() as u32).await?;
+                barrier.wait().await;
+                barrier.wait().await;
+                writer.write_all(&bytes).await?;
+                frame.complete = true;
+            }
+            if !frame.complete {
+                write_frame(frame.writer.as_mut().ok_or_else(connection_aborted)?, &req).await?;
+            }
             #[cfg(feature = "testing")]
             self.inner.requests_sent.fetch_add(1, Ordering::Relaxed);
             frame.complete = true;
@@ -574,6 +607,7 @@ impl RemoteConnection {
     /// Prove a caller-owned signer, with no daemon credential-store dependency.
     pub(crate) async fn authenticate_signer(&self, signer: &PrivateKey) -> crate::Result<()> {
         let _guard = self.inner.authentication.lock().await;
+        self.inner.session_write().take();
         self.inner.registered_keys.lock().await.clear();
         let response = self
             .request_ok(ServiceRequest::SignerChallenge {
@@ -597,8 +631,14 @@ impl RemoteConnection {
         }
     }
 
-    async fn record_authenticated_key(&self, pubkey: PublicKey) {
+    async fn record_authenticated_key(
+        &self,
+        pubkey: PublicKey,
+    ) -> Weak<crate::account::session::LoginProof> {
+        let proof = Arc::default();
+        let weak = Arc::downgrade(&proof);
         *self.inner.session_write() = Some(SessionState {
+            proof,
             session_pubkey: pubkey.clone(),
             writer_cache: Arc::default(),
         });
@@ -607,6 +647,46 @@ impl RemoteConnection {
         let mut keys = self.inner.registered_keys.lock().await;
         keys.clear();
         keys.insert(pubkey);
+        weak
+    }
+
+    pub(crate) async fn publish_account_database(
+        &self,
+        login_id: &str,
+        candidate: ID,
+        proof: &Weak<crate::account::session::LoginProof>,
+    ) -> crate::Result<ServiceResponse> {
+        let _guard = self.admit_login(proof).await?;
+        self.request_ok(ServiceRequest::PublishLocalAccountDatabase {
+            login_id: login_id.into(),
+            candidate,
+        })
+        .await
+    }
+
+    pub(crate) async fn admit_login(
+        &self,
+        proof: &Weak<crate::account::session::LoginProof>,
+    ) -> crate::Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.inner.authentication.lock().await;
+        if !self
+            .inner
+            .session_read()
+            .as_ref()
+            .is_some_and(|s| Weak::ptr_eq(proof, &Arc::downgrade(&s.proof)))
+        {
+            return Err(crate::account::AccountError::InvalidLocalState.into());
+        }
+        Ok(guard)
+    }
+
+    pub(crate) async fn reconcile_account(&self, login_id: &str) -> crate::Result<()> {
+        Self::expect_ok(
+            self.request_ok(ServiceRequest::ReconcileLocalAccountSync {
+                login_id: login_id.into(),
+            })
+            .await?,
+        )
     }
 
     pub(crate) async fn register_local_account(
@@ -673,7 +753,7 @@ impl RemoteConnection {
     /// `AccountInfo` (encrypted credentials, user-database id, status) → derive
     /// the password-encryption key locally (Argon2id) and decrypt the root
     /// signing key in-process (including for empty passwords) → sign
-    /// the challenge → send `TrustedLoginProve` → expect `TrustedLoginOk`.
+    /// the challenge → send `TrustedLoginProve` → require the storage format.
     ///
     /// The daemon never receives the password or plaintext signing key in this handshake; the
     /// trust model for shipping the encrypted blob over the socket is captured
@@ -689,8 +769,14 @@ impl RemoteConnection {
         &self,
         username: &str,
         password: &str,
-    ) -> crate::Result<(String, AccountInfo, crate::account::UnlockedCredentials)> {
+    ) -> crate::Result<(
+        String,
+        AccountInfo,
+        crate::account::UnlockedCredentials,
+        Option<(Weak<crate::account::session::LoginProof>, Option<ID>)>,
+    )> {
         let _guard = self.inner.authentication.lock().await;
+        self.inner.session_write().take();
         // A failed/abandoned attempt also invalidates the server keyset.
         self.inner.registered_keys.lock().await.clear();
         // Step 1: name the user, receive challenge + user record.
@@ -718,14 +804,20 @@ impl RemoteConnection {
         let resp = self
             .request_ok(ServiceRequest::TrustedLoginProve { signature })
             .await?;
-        match resp {
-            ServiceResponse::TrustedLoginOk => {
-                self.record_authenticated_key(credentials.root_key_id.clone())
-                    .await;
-                Ok((login_id, account_info, unlocked))
-            }
-            other => Err(unexpected_response("TrustedLoginOk", &other)),
-        }
+        let working = match resp {
+            ServiceResponse::NativeAccountState => None,
+            ServiceResponse::WorkingAccountState(root) if cfg!(test) => Some(root),
+            other => return Err(unexpected_response("hosted Account storage", &other)),
+        };
+        let proof = self
+            .record_authenticated_key(credentials.root_key_id.clone())
+            .await;
+        Ok((
+            login_id,
+            account_info,
+            unlocked,
+            working.map(|root| (proof, root)),
+        ))
     }
 
     /// Prove possession of `signing_key` and add its public key to the
@@ -1039,7 +1131,7 @@ impl RemoteConnection {
         id: CallbackId,
         tree: ID,
         identity: SigKey,
-        scope: ReadScope,
+        scope: Option<ReadScope>,
     ) -> crate::Result<()> {
         {
             let mut subscriptions = self
@@ -1066,7 +1158,8 @@ impl RemoteConnection {
                 identity,
                 DatabaseOp::SubscribeWrites {
                     subscription_id: id.0,
-                    scope,
+                    scope: scope.unwrap_or(ReadScope::Verified),
+                    invalidations_only: scope.is_none(),
                 },
             )
             .await
@@ -1587,6 +1680,10 @@ fn route_notification(inner: &Arc<RemoteConnectionInner>, notification: Notifica
         && !inner.closed.load(Ordering::Acquire)
     {
         match notification {
+            Notification::DatabaseInvalidated {
+                root_id,
+                subscription_id,
+            } => instance.deliver_invalidation(&root_id, CallbackId(subscription_id)),
             Notification::DatabaseWrite {
                 root_id,
                 subscription_id,
@@ -1618,21 +1715,18 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         return false;
     }
     let expired = {
-        let mut subscriptions = inner
+        let subscriptions = inner
             .subscriptions
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let now = std::time::Instant::now();
-        let ids: Vec<_> = subscriptions
+        subscriptions
             .iter()
-            .filter_map(|(id, sub)| {
+            .filter_map(|(&id, sub)| {
                 sub.idle_since
                     .filter(|since| now.duration_since(*since) >= idle_grace_window())
-                    .map(|_| *id)
+                    .map(|_| (id, sub.tree.clone(), sub.identity.clone()))
             })
-            .collect();
-        ids.into_iter()
-            .map(|id| (id, subscriptions.remove(&id).unwrap()))
             .collect::<Vec<_>>()
     };
     let conn = RemoteConnection {
@@ -1640,7 +1734,7 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         _live: None,
         signer: None,
     };
-    for (id, sub) in expired {
+    for (id, tree, identity) in expired {
         // Another authenticated request may hold admission for its whole
         // round trip. That is local queueing, not evidence against the peer,
         // so only time the cancellation itself. Admission cannot outlive
@@ -1649,28 +1743,35 @@ async fn sweep_expired(inner: Arc<RemoteConnectionInner>, rtt_budget: std::time:
         if conn.inner.closed.load(Ordering::Acquire) {
             return false;
         }
-        // The sweep has no signer to register; use the same request envelope
-        // without adding another async frame to ordinary database requests.
+        // Cancellation uses the original watch scope, not a new signer proof.
         let request = RemoteConnection::authenticated_db_request(
-            sub.tree,
-            sub.identity,
+            tree,
+            identity,
             DatabaseOp::UnsubscribeWrites {
                 subscription_id: id.0,
             },
         );
         match tokio::time::timeout(rtt_budget, conn.request_ok(request)).await {
-            Ok(response) => {
-                if let Err(error) = response.and_then(RemoteConnection::expect_ok) {
+            Ok(response) => match response.and_then(RemoteConnection::expect_ok) {
+                Ok(()) => {
+                    conn.inner
+                        .subscriptions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
+                }
+                Err(error) => {
+                    // Keep the idle registration so the next sweep can retry.
                     tracing::debug!(%error, "Unsubscribe failed");
                 }
-            }
+            },
             Err(_) => {
                 conn.inner.mark_dead();
                 return false;
             }
         }
     }
-    true
+    !conn.inner.closed.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -1808,6 +1909,7 @@ mod tests {
         let client_side = UnixStream::from_std(shutdown_socket.try_clone().unwrap()).unwrap();
         let (_reader, writer) = client_side.into_split();
         let inner = Arc::new(RemoteConnectionInner {
+            pause_frame: Default::default(),
             #[cfg(feature = "testing")]
             requests_sent: Default::default(),
             shutdown_socket,

@@ -228,7 +228,7 @@ client: encrypted bytes -> unlock -> private signer (remains in client)
 The proof-only path uses the existing challenge verifier, single-use challenges and per-tree authorization; it creates no daemon login record.
 Its generated `signer:<UUID>` cache scope is distinct from registered-login UUIDs and is not a credential-storage identity.
 A failed proof consumes its challenge and does not authenticate.
-Legacy v0 peers fail the [service handshake](service.md#wire-protocol). A v0.1 daemon without the optional signer operation can return `Unsupported`; there is no credential-login fallback.
+Both peers must pass the [service handshake](service.md#wire-protocol). A matching daemon without the optional signer operation can return `Unsupported`; there is no credential-login fallback.
 Additional actual keys still require existing session-key possession proofs.
 Reauthentication replaces the client's proof cache to match the daemon's reset keyset.
 
@@ -241,7 +241,7 @@ The socket remains a filesystem-trusted local API. The combined dashboard unlock
 
 ## Reserved working database
 
-Native logins still use their own local records. Neither an embedded open nor a service submission can enable working storage by supplying a marker or locator. Only a private test fixture provisions it; there is no image upgrade, migration or new wire operation.
+Native logins still use their own local records. Neither an embedded open nor a service submission can enable working storage by supplying a marker or locator. Only a private fixture provisions it. There is no image upgrade, migration or public activation option.
 
 The fixture signs an empty genesis with `_local_account_state` identifying the Instance key and exact Account root. Its only grant delegates to that Account. Two logins for the same Account compete for one private `account-db:<Account ID>` record, not two login slots or one slot shared with a sibling. Publication checks the genesis signer's current Admin again and inserts only if absent. A loser or interrupted attempt leaves an empty, unsyncable root that cannot be edited. A present but unreadable, missing or foreign target is an error, not an invitation to provision a replacement.
 
@@ -262,6 +262,14 @@ A new open probes mappings for held keys at one Verified cut. It does not wait f
 Embedded sessions register on both the working root and Account through the Instance's existing callback registry. Publication fences earlier reads under the tree lock. An Account change immediately retires the old view; a working edit can retain the previous view until refresh. After unlocking, the writer waits for each login to refresh, not for application callbacks. Inventory reads (including publication) and mapping probes retry conflicts up to three times from fresh Verified cuts. This covers a busy proof or a write that supersedes an inventory sample. Exhausted reads return a conflict. A failed inventory retires the view rather than acknowledging a write with stale mappings. Transient publication failures schedule bounded retries with weak references; an inventory read can retry after that. Dropping the session unregisters both callbacks even if an earlier sharing operation is still pending. That operation can finish but cannot authorize another one.
 
 Once a working SQL commit is dispatched or an observed authority write or verification pass takes ownership, cancelling the waiter does not cancel publication. A sync refresh can still fail after a preference commits. Read back the direct preference; the next login retries the derived sync projection. These semantics are exercised only on fresh private fixtures. No service client can opt in.
+
+### Two logins on the Unix fixture
+
+The same two logins can use separate sockets. After proof the daemon identifies the storage format and, for working storage, the exact Account's local root. A missing operation is an error, not a reason to use native state. If no binding exists, a client can submit a signed empty candidate. Publication checks both the current publisher's Admin permission and the genesis signer's authority. A writer without Admin can use an existing binding but cannot create one. The existing login-scoped compare/exchange accepts only the custody record on this fixture.
+
+The client watches the Account and working database before reading inventory. Verified writes invalidate the local mapping view asynchronously; a synchronous getter can still see the preceding view before the notification arrives. Each delivered hint fences any earlier sample. A single pending refresh is enough because the next read takes a new cut. After a failed refresh the view stays unavailable until a retry succeeds. Opening a reference reads current mapping rows directly and checks the target's Auth independently of the watch.
+
+Dropping the login unregisters both watches without cancelling a frame in progress. A new proof attempt on the same connection retires the old working view even for the same login. Keep separate connections for simultaneous logins. The daemon recomputes sync policy from committed rows on request; a failed reconciliation does not undo the edit. Login retries that projection without rewriting the preference.
 
 ## Regression map
 

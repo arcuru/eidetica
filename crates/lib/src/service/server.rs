@@ -70,7 +70,7 @@ struct SessionStaging {
 struct Subscription {
     tree: ID,
     identity: SigKey,
-    scope: ReadScope,
+    scope: Option<ReadScope>,
     // Release the transport slot before cancelling the core watch. A callback
     // that is already offering a frame cannot reinsert it after this drop.
     _registration: Registration,
@@ -223,7 +223,6 @@ enum ConnectionState {
     /// keyed by the pubkey the challenge was issued for. Each challenge is
     /// single-use: the matching `SessionKeyRegister` consumes it whether
     /// verification succeeds or fails.
-    #[allow(dead_code)] // username surfaces in audit/logging follow-ups
     Authenticated {
         username: String,
         login_id: String,
@@ -855,6 +854,39 @@ fn require_local_login(state: &ConnectionState, requested: &str) -> crate::Resul
     }
 }
 
+/// The login proof, not the genesis signer or a client-supplied Account ID,
+/// chooses the Account. Recheck the directory and current grant on each call.
+async fn working_login(
+    instance: &Instance,
+    state: &ConnectionState,
+    login: &str,
+) -> crate::Result<(ID, PublicKey)> {
+    instance.require_working_storage()?;
+    require_local_login(state, login)?;
+    let ConnectionState::Authenticated {
+        username,
+        login_pubkey,
+        ..
+    } = state
+    else {
+        unreachable!()
+    };
+    let (id, info) = lookup_account_record(&instance.users_db().await?, username).await?;
+    if id != login || info.credentials.root_key_id != *login_pubkey {
+        return Err(crate::account::AccountError::InsufficientPermissions.into());
+    }
+    gate_tree_permission(
+        instance,
+        login_pubkey,
+        &SigKey::from_pubkey(login_pubkey),
+        &info.account_id,
+        Permission::Read,
+        true,
+    )
+    .await?;
+    Ok((info.account_id, login_pubkey.clone()))
+}
+
 /// Inner dispatch that returns Result for ergonomic error handling.
 async fn dispatch_inner(
     instance: &Instance,
@@ -870,6 +902,8 @@ async fn dispatch_inner(
                 | ServiceRequest::RegisterLocalAccount { .. }
                 | ServiceRequest::ListLocalAccounts
                 | ServiceRequest::LocalAccountState { .. }
+                | ServiceRequest::PublishLocalAccountDatabase { .. }
+                | ServiceRequest::ReconcileLocalAccountSync { .. }
                 | ServiceRequest::ExchangeLocalAccountState { .. }
         )
     {
@@ -883,7 +917,25 @@ async fn dispatch_inner(
             handle_trusted_login_account(instance, state, username).await
         }
         ServiceRequest::TrustedLoginProve { signature } => {
-            handle_trusted_login_prove(state, &signature)
+            handle_trusted_login_prove(state, &signature)?;
+            let ConnectionState::Authenticated { login_id, .. } = &*state else {
+                unreachable!()
+            };
+            if login_id.starts_with(SIGNER_SCOPE_PREFIX) {
+                return Ok(ServiceResponse::TrustedLoginOk);
+            }
+            if !instance.uses_working_storage() {
+                return Ok(ServiceResponse::NativeAccountState);
+            }
+            let lookup = async {
+                let (account, _) = working_login(instance, state, login_id).await?;
+                crate::account::local_db::binding(instance, &account).await
+            }
+            .await;
+            if lookup.is_err() {
+                *state = ConnectionState::PreAuth;
+            }
+            lookup.map(ServiceResponse::WorkingAccountState)
         }
 
         ServiceRequest::SignerChallenge { pubkey } => {
@@ -983,6 +1035,27 @@ async fn dispatch_inner(
                 crate::account::local_logins::list(&instance.users_db().await?).await?,
             ))
         }
+        ServiceRequest::PublishLocalAccountDatabase {
+            login_id,
+            candidate,
+        } => {
+            let (account, key) = working_login(instance, state, &login_id).await?;
+            let root = crate::account::local_db::fixture::publish_as(
+                instance,
+                &account,
+                &candidate,
+                Some(&key),
+            )
+            .await?;
+            Ok(ServiceResponse::WorkingAccountState(Some(root)))
+        }
+        ServiceRequest::ReconcileLocalAccountSync { login_id } => {
+            let (account, _) = working_login(instance, state, &login_id).await?;
+            if let Some(sync) = instance.sync_after_startup().await {
+                Box::pin(sync.sync_account(&login_id, &account)).await?;
+            }
+            Ok(ServiceResponse::Ok)
+        }
         ServiceRequest::LocalAccountState { login_id } => {
             require_local_login(state, &login_id)?;
             Ok(ServiceResponse::LocalAccountState(
@@ -1002,7 +1075,10 @@ async fn dispatch_inner(
                 &value,
             )
             .await?;
-            if exchanged && let Some(sync) = instance.sync_after_startup().await {
+            if exchanged
+                && !instance.uses_working_storage()
+                && let Some(sync) = instance.sync_after_startup().await
+            {
                 let username = match state {
                     ConnectionState::Authenticated { username, .. } => username.clone(),
                     _ => unreachable!(),
@@ -1014,13 +1090,33 @@ async fn dispatch_inner(
             Ok(ServiceResponse::LocalAccountStateExchanged(exchanged))
         }
 
-        // === Authenticated storage operations ===
-        //
-        // Require possession proof, then apply the operation's authorization.
-        // Native login commands above are separate from both checks.
         ServiceRequest::AuthenticatedDb(inner) => {
+            let AuthenticatedDbRequest {
+                root_id,
+                identity,
+                op,
+            } = *inner;
+
+            // A watch belongs to this socket, not its current proof. Its original
+            // scope can cancel it even while the socket is proving another key.
+            if let DatabaseOp::UnsubscribeWrites { subscription_id } = op {
+                let mut subs = ctx.subscribed_lock();
+                if let Some(sub) = subs.get(&subscription_id) {
+                    if sub.tree != root_id || sub.identity != identity {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "subscription scope mismatch",
+                        )
+                        .into());
+                    }
+                    subs.remove(&subscription_id);
+                }
+                return Ok(ServiceResponse::Ok);
+            }
+
+            // All other database operations require an authenticated connection.
             let has_own_read_gate = matches!(
-                inner.op,
+                op,
                 DatabaseOp::GetStoreState { .. } | DatabaseOp::TryVerifiedStoreTips { .. }
             );
             let (login_pubkey, keyset_snapshot, session_user_uuid) = match state {
@@ -1039,19 +1135,12 @@ async fn dispatch_inner(
                     return Err(crate::Error::Auth(Box::new(
                         AuthError::InvalidAuthConfiguration {
                             reason: format!(
-                                "database operation requires an authenticated connection; complete TrustedLogin* first (op: {:?})",
-                                inner.op
+                                "database operation requires an authenticated connection; complete TrustedLogin* first (op: {op:?})"
                             ),
                         },
                     )));
                 }
             };
-
-            let AuthenticatedDbRequest {
-                root_id,
-                identity,
-                op,
-            } = *inner;
 
             // Submit is verification-gated, not session-gated.
             //
@@ -1103,10 +1192,8 @@ async fn dispatch_inner(
                 }
             };
 
-            // Signed submits, computed State and tip observation have their own gates. Watch
-            // cancellation drops a connection-, root- and identity-bound handle
-            // without needing an active Read grant. Private cache staging and
-            // indexed reads require Read, not create-flow passthrough.
+            // Signed submits, computed State and tip observation have their own gates.
+            // Private cache staging and indexed reads require Read, not create-flow passthrough.
             if is_set_metadata {
                 gate_tree_permission(
                     instance,
@@ -1117,10 +1204,7 @@ async fn dispatch_inner(
                     true,
                 )
                 .await?;
-            } else if !is_submit
-                && !has_own_read_gate
-                && !matches!(op, DatabaseOp::UnsubscribeWrites { .. })
-            {
+            } else if !is_submit && !has_own_read_gate {
                 let require_existing = matches!(
                     &op,
                     DatabaseOp::BeginStoreStateStaging { .. }
@@ -1483,6 +1567,25 @@ async fn dispatch_database_op(
 
         DatabaseOp::SubmitSignedEntry { entry } => {
             let entry_id = entry.id();
+            if instance.uses_working_storage()
+                && (crate::account::local_db::marked(&entry)
+                    || crate::account::local_db::genesis(instance, &root_id)
+                        .await?
+                        .is_some())
+            {
+                if entry.root().unwrap_or_else(|| entry.id()) != root_id {
+                    return Err(crate::transaction::TransactionError::EntryValidationFailed.into());
+                }
+                instance
+                    .write_entry(
+                        &root_id,
+                        *entry,
+                        crate::instance::EntryWrite::WorkingSubmit,
+                        None,
+                    )
+                    .await?;
+                return Ok(ServiceResponse::Ok);
+            }
             // The client signed this entry; the server does NOT trust its
             // claimed validity. Store it `Unverified`, then run our OWN
             // verification pass against the entry's pinned settings. A
@@ -1590,7 +1693,14 @@ async fn dispatch_database_op(
         DatabaseOp::SubscribeWrites {
             subscription_id,
             scope,
+            invalidations_only,
         } => {
+            if invalidations_only
+                && (!instance.uses_working_storage() || scope != ReadScope::Verified)
+            {
+                return Err(crate::account::AccountError::InvalidLocalState.into());
+            }
+            let scope = (!invalidations_only).then_some(scope);
             // Read permission and session-key possession were checked by the
             // dispatcher. Bind a reused ID to exactly the original scope.
             if let Some(sub) = ctx.subscribed_lock().get(&subscription_id) {
@@ -1604,14 +1714,27 @@ async fn dispatch_database_op(
                 .into());
             }
             let mut db = Database::open(instance, &root_id).await?;
-            if scope == ReadScope::AllowUnverified {
+            if scope == Some(ReadScope::AllowUnverified) {
                 db = db.allow_unverified();
             }
             let lane = ctx.notifications.clone();
             let registration = lane.register();
             let key = registration.key;
-            let callback = db
-                .on_write(move |snapshot, db| {
+            let callback = if scope.is_none() {
+                let tree = root_id.clone();
+                instance
+                    .observe_invalidations(&root_id, move || {
+                        lane.offer(
+                            key,
+                            Notification::DatabaseInvalidated {
+                                root_id: tree.clone(),
+                                subscription_id,
+                            },
+                        );
+                    })
+                    .await
+            } else {
+                db.on_write(move |snapshot, db| {
                     lane.offer(
                         key,
                         Notification::DatabaseWrite {
@@ -1622,7 +1745,8 @@ async fn dispatch_database_op(
                     );
                     async { Ok(()) }
                 })
-                .await?;
+                .await?
+            };
             // The per-connection request loop is serial. The watch's worker
             // orders initial delivery and later frames outside the tree lock.
             ctx.subscribed_lock().insert(
@@ -1637,20 +1761,7 @@ async fn dispatch_database_op(
             );
             Ok(ServiceResponse::Ok)
         }
-        DatabaseOp::UnsubscribeWrites { subscription_id } => {
-            let mut subs = ctx.subscribed_lock();
-            if let Some(sub) = subs.get(&subscription_id) {
-                if sub.tree != root_id || &sub.identity != identity {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "subscription scope mismatch",
-                    )
-                    .into());
-                }
-                subs.remove(&subscription_id);
-            }
-            Ok(ServiceResponse::Ok)
-        }
+        DatabaseOp::UnsubscribeWrites { .. } => unreachable!("handled before authentication"),
 
         DatabaseOp::CreateTicket => Ok(ServiceResponse::DatabaseTicket(
             crate::account::ticket_locator(instance, &root_id).await?,
@@ -1824,10 +1935,7 @@ async fn handle_trusted_login_account(
 /// Handle `ServiceRequest::TrustedLoginProve`: verify the signature against the
 /// stored challenge and either transition to `Authenticated` or drop back
 /// to `PreAuth`.
-fn handle_trusted_login_prove(
-    state: &mut ConnectionState,
-    signature: &[u8],
-) -> crate::Result<ServiceResponse> {
+fn handle_trusted_login_prove(state: &mut ConnectionState, signature: &[u8]) -> crate::Result<()> {
     let (username, login_id, challenge, expected_pubkey) =
         match std::mem::replace(state, ConnectionState::PreAuth) {
             ConnectionState::AwaitingProof {
@@ -1858,7 +1966,7 @@ fn handle_trusted_login_prove(
                 session_keyset,
                 pending_key_challenges: HashMap::new(),
             };
-            Ok(ServiceResponse::TrustedLoginOk)
+            Ok(())
         }
         Err(e) => {
             // Already reset to PreAuth via the mem::replace above.
@@ -2614,9 +2722,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_watch_v0_1_server_rejects_legacy_and_wrong_revision() {
+    async fn v0_4_server_rejects_legacy_and_wrong_revision() {
         let (socket, _shutdown, _task, _instance) = start_test_server().await;
-        for revision in [None, Some(0)] {
+        for revision in [None, Some(0), Some(1), Some(2), Some(3), Some(u32::MAX)] {
             let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let mut handshake = serde_json::json!({"protocol_version":0});
             if let Some(revision) = revision {
@@ -2626,7 +2734,8 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), async {
                 if revision.is_some() {
                     let ack: HandshakeAck = read_frame(&mut stream).await.unwrap().unwrap();
-                    assert_eq!(ack.protocol_revision, PROTOCOL_REVISION);
+                    assert_eq!(ack.protocol_version, 0);
+                    assert_eq!(ack.protocol_revision, 4);
                 }
                 assert!(
                     read_frame::<_, serde_json::Value>(&mut stream)
@@ -2636,7 +2745,7 @@ mod tests {
                 );
             })
             .await
-            .expect("legacy connection remained open");
+            .unwrap_or_else(|_| panic!("mismatched connection remained open: {revision:?}"));
         }
     }
 
@@ -2836,7 +2945,7 @@ mod tests {
             Some(vec![])
         );
 
-        let (_, reader, _) = client.trusted_login("reader", "").await.unwrap();
+        let (_, reader, _, _) = client.trusted_login("reader", "").await.unwrap();
         let err = backend
             .verified_index_parents(private_tree, private_tree)
             .await

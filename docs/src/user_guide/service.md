@@ -543,8 +543,15 @@ instead of unwrapping.
 Watches deliver an ordered initial Snapshot and latest selected-frontier
 updates, asynchronously to commits on both local and connected Instances.
 See [Write Callbacks](transactions.md#write-callbacks).
-The service protocol is v0.1; clients and daemon must upgrade together.
-Legacy v0 connections are rejected rather than falling back to bracket events.
+
+### Upgrading the local service
+
+Upgrade and restart the daemon and all clients of its socket together, including
+any standalone dashboard. The [v0.4 service handshake](../internal/service.md#wire-protocol)
+rejects v0.1 and the experimental v0.2 and v0.3 revisions before login or any
+other operation. Neither endpoint can downgrade. The new revision requires the
+daemon to publish the Account format and locator after hosted login proof. It
+does not change Snapshot watches or peer-to-peer sync compatibility.
 
 ## Dashboard access requests
 

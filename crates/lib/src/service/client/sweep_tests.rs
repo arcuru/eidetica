@@ -104,6 +104,31 @@ async fn expired_watch_waits_for_in_flight_read_without_retiring_connection() {
 }
 
 #[tokio::test]
+async fn refused_unsubscribe_is_retried_until_acknowledged() {
+    let (conn, mut peer) = connect_peer().await;
+    let id = CallbackId(10);
+    insert_expired(&conn, id);
+    let refusal: crate::Error = crate::state::StateError::Refused.into();
+    for response in [
+        ServiceResponse::Error(crate::service::error::ServiceError::from(&refusal)),
+        ServiceResponse::Ok,
+    ] {
+        let (alive, ()) = tokio::join!(sweep_expired(conn.inner.clone(), TIMEOUT), async {
+            assert!(matches!(
+                next_op(&mut peer).await,
+                DatabaseOp::UnsubscribeWrites {
+                    subscription_id: 10
+                }
+            ));
+            assert!(conn.inner.subscriptions.lock().unwrap().contains_key(&id));
+            respond(&mut peer, response).await;
+        });
+        assert!(alive);
+    }
+    assert!(!conn.inner.subscriptions.lock().unwrap().contains_key(&id));
+}
+
+#[tokio::test]
 async fn submitted_unsubscribe_without_reply_retires_connection() {
     let (conn, mut peer) = connect_peer().await;
     insert_expired(&conn, CallbackId(8));

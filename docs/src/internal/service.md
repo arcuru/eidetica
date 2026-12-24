@@ -65,11 +65,12 @@ The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
 
 Each frame is a 4-byte big-endian length prefix followed by a JSON-serialized payload. Maximum frame size is 64 MiB (`MAX_FRAME_SIZE`); frames exceeding this are rejected on both read and write. `write_frame`/`read_frame` handle serialization and framing; `read_frame` returns `None` on clean EOF (before any length-prefix byte) and an `UnexpectedEof` I/O error when the stream ends mid-prefix or mid-payload.
 
-The unstable service protocol is v0.1: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 1`.
-Both values must match before any operation is sent.
-Legacy v0 peers without a revision and peers with another revision are rejected; upgrade clients and daemon together.
-There is no capability negotiation, downgrade, or legacy watch fallback.
-Snapshot notification coalescing changes only scheduling, not the v0.1 frame format, version, or peer-to-peer sync protocol.
+The unstable service protocol is v0.4: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 4`.
+The revision marks the required publication of the Account format and locator after hosted login proof.
+Revisions v0.2 and v0.3 are reserved for incompatible experimental wire formats and must not be reused.
+Both the client and the daemon reject a mismatched version or revision before login or any other operation. This includes v0.1, v0.2, v0.3, and legacy v0 peers with no revision field.
+Upgrade the daemon and all clients that use its socket together. There is no capability negotiation or downgrade.
+The revision bump does not change Snapshot watches, notification coalescing, or the peer-to-peer sync protocol. There is no legacy watch fallback.
 
 Updated service peers tolerate additions at four named extension points:
 
@@ -79,10 +80,14 @@ Updated service peers tolerate additions at four named extension points:
 
 These are externally tagged JSON enums: a unit variant is a string; a payload variant is a single-key object. Known payloads still use their original strict serde decoders. Malformed JSON or known payloads, unknown required nested types (including auth identities and read scopes), unknown or ambiguous outer server envelopes, and oversize/truncated frames retire the connection. No authority is inferred from an unknown operation. The existing length prefix and 64 MiB cap are unchanged.
 
-These extension points apply only after the v0.1 handshake.
+These extension points apply only after a matching handshake.
 They do not make required payload changes backward compatible.
-In particular, Snapshot-only watches replace bracket notifications, and `GetSnapshot { scope }` replaces `GetVerifiedTips`.
+The earlier switch to Snapshot-only watches replaced bracket notifications, and `GetSnapshot { scope }` replaced `GetVerifiedTips`.
 `#[non_exhaustive]` protects Rust source compatibility, not the wire.
+
+The private fixture uses `PublishLocalAccountDatabase` with a candidate ID to publish a locator and `ReconcileLocalAccountSync` to refresh the daemon's derived settings. Neither operation transfers mappings, tracking rows or preferences. Those use the normal authenticated database operations. A signed working submission uses the daemon's conditional admission and atomic Verified commit, never the ordinary Unverified import path.
+
+For these internal views `SubscribeWrites` supports `invalidations_only: true` at Verified scope. The daemon offers `DatabaseInvalidated` with just the root and subscription ID on publication, without selecting a Snapshot. The client reads its own initial inventory after subscribing. Ordinary Snapshot subscriptions omit the flag. Both use the same notification lane and cancellation by socket, subscription ID, tree and original identity. Cancellation requires neither a replacement proof nor renewed Read; the client retries refused cancellations on the next sweep.
 
 ### Connection Lifecycle
 
@@ -93,7 +98,7 @@ sequenceDiagram
 
     C->>S: Handshake { protocol_version, protocol_revision }
     S->>C: HandshakeAck { protocol_version, protocol_revision }
-    Note over C,S: Version or revision mismatch → server closes connection
+    Note over C,S: Both ends require a match before login
 
     Note over C,S: Connection state: PreAuth
 
@@ -101,7 +106,7 @@ sequenceDiagram
     S->>C: TrustedLoginChallenge { challenge, login_id, account_info }
     Note over S: state → AwaitingProof
     C->>S: TrustedLoginProve { signature over challenge }
-    S->>C: TrustedLoginOk
+    S->>C: NativeAccountState or WorkingAccountState(root)
     Note over S: state → Authenticated { login_pubkey, session_keyset, login_id }
 
     opt Register additional per-DB keys
@@ -125,6 +130,7 @@ sequenceDiagram
    Alternatively, `SignerChallenge { pubkey }` returns only a fresh challenge; `TrustedLoginProve` completes proof of a caller-held signer without a login record.
    `GetInstanceMetadata` is also permitted before authentication.
    Both authentication paths enter the same public-key session state; neither bypasses per-tree Auth.
+   Hosted clients then require an explicit `NativeAccountState` or `WorkingAccountState` reply to `TrustedLoginProve`. Only the [private working fixture](account_credentials.md#two-logins-on-the-unix-fixture) accepts the latter. An explicit signer has no login scope.
 3. **Optional session-key registration**: once authenticated, the client may prove possession of additional pubkeys via `SessionKeyChallenge`/`SessionKeyRegister`. Each successfully proven pubkey joins the connection's `session_keyset` and can then act as the identity on subsequent ops. See [Session Keyset](#session-keyset) below.
 4. **Authenticated request loop**: every storage operation travels inside `ServiceRequest::AuthenticatedDb`. The server handles requests in connection order. `RemoteConnection` serializes frame writes, not response waits; its background reader associates responses with pending callers in FIFO order and dispatches notifications separately.
 
@@ -261,7 +267,6 @@ Every storage operation rides a single `DatabaseOp` enum carried in `Authenticat
 The Entry must belong to the requested database; the session-keyset-validated acting identity needs current Read on that database and every claimed delegated tree.
 The 10-step/64-tip bounds are checked before delegated Read queries.
 The verdict does not set verification status, acquire missing evidence or fall back to privileged reads; access gates may still perform their normal opportunistic verification.
-Legacy v0 peers must upgrade before using these operations.
 
 Operations deliberately **not** exposed over the wire — `update_verification_status`, `get_instance_secrets`, `all_roots`, and raw verification-status/enumeration queries — live on the concrete local `BackendImpl` engine (reached via `Backend::local_engine`), so a `RemoteBackend` simply does not provide them.
 
@@ -269,7 +274,7 @@ Operations deliberately **not** exposed over the wire — `update_verification_s
 
 `DatabaseOp::required_permission()` reports roles: Write for `SubmitSignedEntry` (advisory; the server verifies the signed Entry instead), Admin for `SetInstanceMetadata` (gated against `_databases` instead of `root_id`), and Read for every other variant (advisory for `UnsubscribeWrites`, which checks subscription ownership instead). The tree gate checks capability classes, not permission priority. The match is exhaustive, so a new operation cannot inherit Read by falling through.
 
-Published views and private builds use opaque random tokens stored only in the connection context. Every use rechecks the authenticated user, the database, and the connection. Disconnect, explicit abort, and bounded idle expiry delete unpublished private builds. The unchanged 64 MiB frame cap is enforced per request and response, so multi-record state is paged or chunked and a single record that cannot fit is refused with `RecordTooLarge`.
+Published views and private builds use opaque random tokens scoped to the connection. A remote `RecordView` carries its own database route and token; discarding it leaves no client-side routing entry. Every use rechecks the authenticated user, the database, and the connection. Disconnect, explicit abort, and bounded idle expiry delete unpublished private builds. The unchanged 64 MiB frame cap is enforced per request and response, so multi-record state is paged or chunked and a single record that cannot fit is refused with `RecordTooLarge`.
 
 ### ServiceResponse
 
@@ -288,7 +293,9 @@ Published views and private builds use opaque random tokens stored only in the c
 | `DatabaseTicket(DatabaseTicket)`                              | Point-in-time locator, response to `DatabaseOp::CreateTicket`       |
 | `InstanceMetadata(Option<InstanceMetadata>)`                  | Optional instance metadata                                          |
 | `TrustedLoginChallenge { challenge, login_id, account_info }` | Challenge bytes + the user's full record (login)                    |
-| `TrustedLoginOk`                                              | Login succeeded; connection now authenticated                       |
+| `TrustedLoginOk`                                              | Explicit signer proof succeeded (no login scope)                    |
+| `NativeAccountState`                                          | Hosted proof succeeded; read the login's native record              |
+| `WorkingAccountState(root)`                                   | Private fixture only: bound root or null before initial publication |
 | `SessionKeyChallenge { challenge }`                           | Challenge bytes the client signs to register an additional key      |
 | `TicketBootstrapRoute { address, peer, tips }`                | Selected route, answering peer, and empty tips                      |
 | `TicketBootstrapOutcome(TicketBootstrapOutcome)`              | `Complete`, `Pending { .. }`, or `Rejected { .. }`                  |
@@ -336,7 +343,7 @@ The wildcard-authorized replication test covers global access, not private devic
 2. The client signs the peer, target root, delegation root, tips, timestamp and nonce under `eidetica/sync/passive-read/v1`. `PassiveRead` checks the session key and proof, rechecks the route and local frontier, then sends only the passive peer request. As with Join, use an encrypted transport for confidentiality; the request signature does not secure plaintext HTTP.
 3. The peer checks the proof, freshness, single use and sync enablement. It resolves the named delegation against its current Verified history, not the requester's view or an old approval. A newly Verified Identity member can read without a target write adopting the new Identity frontier, provided both the daemon and the serving peer have Verified the membership. It returns the missing entries and serving frontier. The daemon verifies the transfer within the target tree, checks the serving history and live access, and returns that snapshot. Read it with `database.new_transaction_at(&snapshot)` on the returned scoped handle. Do not substitute a cached result on failure.
 
-The local service protocol stays at 0.1: prepare and execute are additive operations that both the client and daemon must support. The daemon and serving peer require [peer sync protocol v3](sync.md#peer-protocol-compatibility). An unsupported operation, stale proof, unreadable replica or incomplete history fails the call. No branch falls back to Join, a public or device-key fetch, dependency acquisition or reverse sync. No membership, request record, Account mapping or background replication preference is created. Verified bytes can remain locally after failure; each refresh needs a new call.
+Prepare and execute are additive local service operations that both the client and daemon must support. The daemon and serving peer require [peer sync protocol v3](sync.md#peer-protocol-compatibility). An unsupported operation, stale proof, unreadable replica or incomplete history fails the call. No branch falls back to Join, a public or device-key fetch, dependency acquisition or reverse sync. No membership, request record, Account mapping or background replication preference is created. Verified bytes can remain locally after failure; each refresh needs a new call.
 
 ## Session Keyset
 

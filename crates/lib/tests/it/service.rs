@@ -442,7 +442,7 @@ async fn test_trusted_login_challenge_response_round_trip() {
     .await
     .unwrap();
     let resp: ServiceResponse = read_response(&mut reader).await;
-    assert!(matches!(resp, ServiceResponse::TrustedLoginOk));
+    assert!(matches!(resp, ServiceResponse::NativeAccountState));
 }
 
 #[tokio::test]
@@ -3484,7 +3484,7 @@ async fn test_local_account_state_requires_exact_login_and_preserves_conflicts()
     .unwrap();
     assert!(matches!(
         read_response(&mut reader).await,
-        ServiceResponse::TrustedLoginOk
+        ServiceResponse::NativeAccountState
     ));
     for request in [
         ServiceRequest::LocalAccountState {

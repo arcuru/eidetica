@@ -16,8 +16,12 @@ pub(crate) struct LocalAccountState {
     pub identities: BTreeMap<String, super::TrackedIdentity>,
 }
 
-fn record_name(login_id: &str) -> String {
-    format!("account-state:{login_id}")
+fn record_name(instance: &Instance, login_id: &str) -> String {
+    if instance.uses_working_storage() {
+        format!("account-credentials:{login_id}")
+    } else {
+        format!("account-state:{login_id}")
+    }
 }
 
 fn invalid_state() -> crate::Error {
@@ -31,7 +35,7 @@ pub(crate) async fn read_raw(instance: &Instance, login_id: &str) -> Result<Opti
     }
     instance
         .require_local_engine()?
-        .local_account_record(&record_name(login_id))
+        .local_account_record(&record_name(instance, login_id))
         .await
 }
 
@@ -43,16 +47,21 @@ pub(crate) async fn exchange_raw(
 ) -> Result<bool> {
     // Refuse malformed state before enabling a durable writer. No old DAG data
     // is imported or deleted; missing native state starts empty.
-    let _: LocalAccountState = serde_json::from_slice(value).map_err(|_| invalid_state())?;
     #[cfg(all(unix, feature = "service"))]
     if let Some(connection) = instance.remote_connection() {
         return connection
             .exchange_local_account_state(login_id, expected, value)
             .await;
     }
+    if instance.uses_working_storage() {
+        let _: super::session::Custody =
+            serde_json::from_slice(value).map_err(|_| invalid_state())?;
+    } else {
+        let _: LocalAccountState = serde_json::from_slice(value).map_err(|_| invalid_state())?;
+    }
     instance
         .require_local_engine()?
-        .compare_exchange_local_account_record(&record_name(login_id), expected, value)
+        .compare_exchange_local_account_record(&record_name(instance, login_id), expected, value)
         .await
 }
 
@@ -89,7 +98,13 @@ pub(crate) async fn refresh_sync(
     instance: &Instance,
     login_id: &str,
     account_id: &ID,
+    _working: Option<&super::session::Working>,
 ) -> Result<()> {
+    #[cfg(all(unix, feature = "service"))]
+    if let (Some(working), Some(conn)) = (_working, instance.remote_connection()) {
+        let _guard = conn.admit_login(working.proof()?).await?;
+        return conn.reconcile_account(login_id).await;
+    }
     if let Some(sync) = instance.sync_after_startup().await {
         sync.sync_account(login_id, account_id).await?;
     }

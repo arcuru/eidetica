@@ -1,3 +1,5 @@
+#[cfg(all(unix, feature = "service"))]
+mod connected;
 mod publication;
 
 use super::*;
@@ -357,7 +359,14 @@ async fn partial_import_repairs_only_the_missing_description() -> Result<()> {
 
 #[tokio::test]
 async fn linked_apps_keep_separate_working_sets_even_for_a_common_signer() -> Result<()> {
-    let (instance, mut owner) = working_session().await?;
+    let (instance, owner) = working_session().await?;
+    linked_apps(owner, || async { Ok(instance.clone()) }).await
+}
+
+async fn linked_apps(
+    mut owner: AccountSession,
+    connect: impl AsyncFn() -> Result<Instance>,
+) -> Result<()> {
     let owner_key = owner.get_default_key()?;
     let identity = owner.create_identity("owner", &owner_key).await?;
     let common = PrivateKey::generate();
@@ -370,7 +379,7 @@ async fn linked_apps_keep_separate_working_sets_even_for_a_common_signer() -> Re
             .await?
             .provision_owned_app(name, &identity, NewAccount::passwordless(name))
             .await?;
-        let mut child = instance.login_account(name, "").await?;
+        let mut child = connect().await?.login_account(name, "").await?;
         assert_eq!(child.account().id(), &account);
         assert!(child.get_signing_key(&owner_key).is_err());
         child.import_private_key(common.clone(), None).await?;
