@@ -23,6 +23,9 @@ use crate::{
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct State {
+    // Exact post-entry frontier, derived from main ancestry, never metadata.
+    // Only meaningful for a materialized entry, not an intermediate floor join.
+    settings: Snapshot,
     // Direct declarations/claims are reset on effective removal. Observations
     // through deeper paths survive even when the same root is also direct.
     direct: HashMap<ID, Snapshot>,
@@ -151,7 +154,7 @@ impl DerivedFloors {
             scope: CacheScope::Shared,
             projection: ProjectionDescriptor {
                 name: "auth-frontier".to_string(),
-                version: 2,
+                version: 3,
             },
             source_key: Snapshot::from([id.clone()]).cache_key_bytes(),
         }
@@ -178,6 +181,12 @@ impl DerivedFloors {
             }
         }
         Ok(None)
+    }
+
+    /// The caller must establish Verified membership independently. Projection
+    /// publication can precede promotion and survives loss of that status.
+    pub(crate) async fn cached_settings(&self, id: &ID) -> Result<Option<Snapshot>> {
+        Ok(self.cached(id).await?.map(|state| state.settings))
     }
 
     async fn publish(&self, id: &ID, state: &State) -> Result<()> {
@@ -321,7 +330,7 @@ impl DerivedFloors {
     // A complete main ancestry scan supplies the expected causal settings
     // frontier. Check signed subtree edges before trusting the post-entry
     // settings state; then fold only the actual settings DAG, not main ancestry.
-    async fn settings_at(&self, entry: &Entry) -> Result<AuthSettings> {
+    async fn settings_at(&self, entry: &Entry) -> Result<(Snapshot, AuthSettings)> {
         let parents = entry.parents()?;
         let mut entries = if parents.is_empty() {
             vec![]
@@ -348,7 +357,7 @@ impl DerivedFloors {
             .collect();
 
         let mut reachable = HashSet::new();
-        let mut stack = frontier.into_tips();
+        let mut stack = frontier.tips().to_vec();
         while let Some(id) = stack.pop() {
             if reachable.insert(id.clone()) {
                 let node = settings_nodes
@@ -357,12 +366,13 @@ impl DerivedFloors {
                 stack.extend(node.subtree_parents(SETTINGS)?);
             }
         }
-        crate::database::fold_settings_entries(
+        let settings = crate::database::fold_settings_entries(
             &entries
                 .into_iter()
                 .filter(|e| reachable.contains(&e.id()))
                 .collect::<Vec<_>>(),
-        )
+        )?;
+        Ok((frontier, settings))
     }
 
     fn claim(entry: &Entry) -> impl Iterator<Item = (ID, Snapshot)> + '_ {
@@ -435,7 +445,8 @@ impl DerivedFloors {
         mut state: State,
         check_pointer: bool,
     ) -> Result<State> {
-        let settings = self.settings_at(entry).await?;
+        let (frontier, settings) = self.settings_at(entry).await?;
+        state.settings = frontier;
         let active = Self::active(&settings)?;
         // Only the direct component is reset by effective absence. A nested
         // observation of that same root is independent of the direct grant.
@@ -551,6 +562,14 @@ impl DerivedFloors {
         let mut parents = Vec::new();
         for parent in entry.parents()? {
             parents.push(self.parent_state(&parent).await?);
+        }
+        // Without a join or settings delta the parent's post-write frontier
+        // and active grants are unchanged. Its claims are already applied;
+        // this entry's claims still pass the normal coverage gate in finish.
+        if parents.len() == 1 && !entry.in_subtree(SETTINGS) {
+            self.state = parents.pop().expect("one parent");
+            self.removed_direct.clear();
+            return Ok(());
         }
         let inherited = self.join(parents.iter());
         let inherited_direct = inherited.direct.clone();

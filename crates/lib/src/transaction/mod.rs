@@ -1848,7 +1848,7 @@ impl Transaction {
         )
         .then(|| instance.clock().now_millis());
         builder.set_metadata_mut(serde_json::to_vec(&EntryMetadata {
-            settings_snapshot,
+            settings_snapshot: settings_snapshot.clone(),
             entropy,
             ts,
         })?);
@@ -1871,7 +1871,11 @@ impl Transaction {
         // This catches any issues early in the transaction, providing clear error
         // messages before the entry is signed or reaches the backend storage layer.
         entry.validate()?;
-        if !self.db.validate_entry_parents(&entry).await? {
+        if !self
+            .db
+            .validate_entry_parents(&entry, &settings_snapshot)
+            .await?
+        {
             return Err(TransactionError::EntryValidationFailed.into());
         }
 

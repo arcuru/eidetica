@@ -4,7 +4,10 @@ use std::collections::{HashMap, HashSet};
 use super::Database;
 use crate::{
     Entry, Error, Result, Snapshot,
-    auth::{errors::AuthError, validation::floors::causal_settings_frontier},
+    auth::{
+        errors::AuthError,
+        validation::floors::{DerivedFloors, causal_settings_frontier},
+    },
     backend::VerificationStatus,
     constants::SETTINGS,
     entry::ID,
@@ -17,14 +20,18 @@ pub(super) enum ParentSettings {
 }
 
 impl Database {
-    pub(crate) async fn validate_entry_parents(&self, entry: &Entry) -> Result<bool> {
+    pub(crate) async fn validate_entry_parents(
+        &self,
+        entry: &Entry,
+        pin: &Snapshot,
+    ) -> Result<bool> {
         // Remote transactions submit Unverified bytes; the server runs this
         // validation before promotion, using its own local status evidence.
         if self.ops().local_engine().is_none() {
             return Ok(true);
         }
         match self.validate_parent_settings(entry).await? {
-            ParentSettings::Complete(_) => Ok(true),
+            ParentSettings::Complete(expected) => Ok(expected == *pin),
             ParentSettings::Invalid => Ok(false),
             ParentSettings::Incomplete(missing) => Err(AuthError::DelegatedTreeUnsynced {
                 tree_id: self.root_id().clone(),
@@ -39,6 +46,8 @@ impl Database {
         let backend = instance.require_local_engine()?;
         let parents = entry.parents()?;
 
+        let mut store_edges = HashSet::new();
+        let mut all_verified = true;
         // Check conclusive Store-edge evidence even when some main ancestry is
         // absent. Never fetch a Store edge as part of its own reachability proof.
         for store in entry.subtrees() {
@@ -46,7 +55,10 @@ impl Database {
             for id in store_parents {
                 let parent = match backend.get(&id).await {
                     Ok(parent) => parent,
-                    Err(e) if e.is_not_found() => continue,
+                    Err(e) if e.is_not_found() => {
+                        all_verified = false;
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 };
                 if !parent.in_tree(self.root_id()) || !parent.in_subtree(&store) {
@@ -59,7 +71,39 @@ impl Database {
                     {
                         return Ok(ParentSettings::Invalid);
                     }
-                    _ => {}
+                    VerificationStatus::Verified => {
+                        store_edges.insert(id);
+                    }
+                    VerificationStatus::Unverified => all_verified = false,
+                }
+            }
+        }
+
+        // In an ancestor-closed view every Verified member lies below some
+        // Verified tip. With exactly one tip this proves even an older Store
+        // edge, provided membership and the frontier come from the SAME view.
+        // Raw tips may already include the Unverified submission.
+        if let [tip] = parents.as_slice()
+            && all_verified
+            && !entry.in_subtree(SETTINGS)
+        {
+            store_edges.remove(tip);
+            if store_edges.len() <= 1
+                && backend
+                    .verified_single_tip_contains(
+                        self.root_id(),
+                        tip,
+                        store_edges.iter().next().unwrap_or(tip),
+                    )
+                    .await?
+            {
+                let parent = backend.get(tip).await?;
+                if !parent.in_tree(self.root_id()) || entry.height() <= parent.height() {
+                    return Ok(ParentSettings::Invalid);
+                }
+                let floors = DerivedFloors::for_entry(backend.clone(), entry);
+                if let Some(settings) = floors.cached_settings(tip).await? {
+                    return Ok(ParentSettings::Complete(settings));
                 }
             }
         }

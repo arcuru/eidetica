@@ -948,6 +948,127 @@ async fn test_local_historical_commit_rejects_unverified_parent_without_storage(
     );
 }
 
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_validate_parent_settings_sqlite_rechecks_warm_ancestry() -> Result<()> {
+    use crate::backend::database::Sqlite;
+
+    let dir = tempfile::tempdir()?;
+    let (instance, _admin) = Instance::create_backend(
+        Box::new(Sqlite::open(dir.path().join("history.sqlite")).await?),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await?;
+    let db = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+    let backend = instance.require_local_engine()?;
+
+    let mut history = Vec::new();
+    for value in ["first", "second", "third"] {
+        let txn = db.new_transaction().await?;
+        txn.get_store::<DocStore>("data")
+            .await?
+            .set("k", value)
+            .await?;
+        history.push(txn.commit().await?);
+    }
+    let ancestor = &history[0];
+    let change = db.new_transaction().await?;
+    change.get_settings()?.set_name("updated").await?;
+    let changed = change.commit().await?;
+    let data = db.new_transaction().await?;
+    data.get_store::<DocStore>("data")
+        .await?
+        .set("k", "fourth")
+        .await?;
+    let tip = backend.get(&data.commit().await?).await?;
+
+    let store_height = tip.subtree_height("data")? + 1;
+    let mut delta = Doc::new();
+    delta.set("k", "candidate");
+    let delta = delta.encode()?;
+    let candidate_with_store_parent = |store_parent, pin: &ID| {
+        Entry::builder(db.root_id().clone())
+            .set_parents(vec![tip.id()])
+            .set_height(tip.height() + 1)
+            .set_subtree_parents("data", vec![store_parent])
+            .set_subtree_height("data", Some(store_height))
+            .set_subtree_data("data", delta.clone())
+            .set_metadata(serde_json::to_vec(
+                &serde_json::json!({"settings_tips": [pin]}),
+            )?)
+            .build()
+    };
+    let candidate = candidate_with_store_parent(tip.id(), &changed)?;
+    let settings = Snapshot::new(vec![changed.clone()]);
+    // Service submissions already exist in the raw view during validation.
+    backend.put(candidate.clone()).await?;
+    let older = candidate_with_store_parent(ancestor.clone(), &changed)?;
+    for entry in [&candidate, &older] {
+        assert!(matches!(
+            db.validate_parent_settings(entry).await?,
+            ParentSettings::Complete(pin) if pin == settings
+        ));
+    }
+
+    assert!(matches!(
+        db.get_historical_settings_for_entry(&candidate).await?,
+        PinnedSettings::Complete(_)
+    ));
+    let stale = candidate_with_store_parent(tip.id(), db.root_id())?;
+    assert!(matches!(
+        db.get_historical_settings_for_entry(&stale).await?,
+        PinnedSettings::Invalid
+    ));
+
+    let branch = db
+        .new_transaction_at(&Snapshot::new(vec![ancestor.clone()]))
+        .await?;
+    branch
+        .get_store::<DocStore>("data")
+        .await?
+        .set("k", "sibling")
+        .await?;
+    let sibling = backend.get(&branch.commit().await?).await?;
+    assert_eq!(
+        backend.get_verification_status(&sibling.id()).await?,
+        VerificationStatus::Verified
+    );
+    assert!(sibling.subtree_height("data")? < store_height);
+    // The full walk at a subset cut must give the same verdict for the old edge.
+    assert!(matches!(
+        db.validate_parent_settings(&older).await?,
+        ParentSettings::Complete(pin) if pin == settings
+    ));
+    // A valid Store contribution cannot be used by a candidate whose main cut excludes it.
+    let off_ancestry = candidate_with_store_parent(sibling.id(), &changed)?;
+    assert!(matches!(
+        db.validate_parent_settings(&off_ancestry).await?,
+        ParentSettings::Invalid
+    ));
+
+    instance
+        .demote_to_unverified(db.root_id(), ancestor)
+        .await?;
+    assert!(matches!(
+        db.validate_parent_settings(&candidate).await?,
+        ParentSettings::Incomplete(pending) if pending.contains(ancestor)
+    ));
+
+    // The Failed ancestor is behind Unverified descendants, not a direct edge.
+    backend
+        .update_verification_status(ancestor, VerificationStatus::Failed)
+        .await?;
+    assert_eq!(
+        backend.get_verification_status(&tip.id()).await?,
+        VerificationStatus::Unverified
+    );
+    assert!(matches!(
+        db.validate_parent_settings(&candidate).await?,
+        ParentSettings::Invalid
+    ));
+    Ok(())
+}
+
 // ===== Height monotonicity at ingest =====
 
 /// Re-encode `entry` with `height` and re-sign it with `key`: a validly signed
