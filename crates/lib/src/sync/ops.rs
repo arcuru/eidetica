@@ -212,24 +212,52 @@ impl Sync {
         // Persist the parent's same-peer relationship before discovery so each
         // dependency edge can inherit it atomically as it is recorded.
         self.add_tree_sync(peer_pubkey, tree_id).await?;
+        let bounds = snapshot.clone().map(|snapshot| protocol::SyncBounds {
+            snapshot,
+            path_snapshots: vec![],
+        });
+        let (report, reverse_tips) = self
+            .sync_one_tree_with_peer_at(
+                address,
+                peer_pubkey,
+                tree_id,
+                signing_key,
+                &[],
+                bounds.as_ref(),
+            )
+            .await?;
+        let mut root_report = Some(report);
         super::dependencies::acquire(
             &self.instance()?,
             &self.sync_tree,
             tree_id,
             snapshot,
-            |tree, path, bounds| async move {
-                self.sync_one_tree_with_peer_at(
-                    address,
-                    peer_pubkey,
-                    &tree,
-                    signing_key,
-                    &path,
-                    bounds.as_ref(),
-                )
-                .await
+            |tree, path, bounds| {
+                // The walk starts at the root; reuse its completed pull.
+                let root_report = root_report.take();
+                async move {
+                    if let Some(report) = root_report {
+                        return Ok(report);
+                    }
+                    let (report, _) = self
+                        .sync_one_tree_with_peer_at(
+                            address,
+                            peer_pubkey,
+                            &tree,
+                            signing_key,
+                            &path,
+                            bounds.as_ref(),
+                        )
+                        .await?;
+                    Ok(report)
+                }
             },
         )
         .await?;
+        if let Some(their_tips) = reverse_tips {
+            self.send_incremental_reverse(address, peer_pubkey, tree_id, &their_tips)
+                .await?;
+        }
         debug!("Completed tree synchronization");
         Ok(())
     }
@@ -242,7 +270,7 @@ impl Sync {
         signing_key: Option<&PrivateKey>,
         dependency_path: &[ID],
         bounds: Option<&protocol::SyncBounds>,
-    ) -> Result<crate::database::VerifyReport> {
+    ) -> Result<(crate::database::VerifyReport, Option<Vec<ID>>)> {
         // Get our current tips for this tree (empty if tree doesn't exist)
         let our_tips = self.tree_pull_tips(tree_id).await?;
 
@@ -291,6 +319,7 @@ impl Sync {
             .await
             .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))??;
 
+        let mut reverse_tips = None;
         let report = match response {
             SyncResponse::Bootstrap(bootstrap_response) => {
                 self.handle_bootstrap_response(tree_id, bootstrap_response)
@@ -298,15 +327,12 @@ impl Sync {
             }
             SyncResponse::Incremental(incremental_response) => {
                 validate_incremental_response_tree(tree_id, &incremental_response)?;
-                if bounds.is_some() {
-                    // A bounded pull cannot push unrelated/newer local tips back
-                    // through the full-replica bidirectional path.
-                    self.store_received_entries(tree_id, incremental_response.missing_entries)
-                        .await?
-                } else {
-                    self.handle_incremental_response(incremental_response, address, peer_pubkey)
-                        .await?
+                // Bounded pulls must not push unrelated or newer local tips.
+                if bounds.is_none() {
+                    reverse_tips = Some(incremental_response.their_tips);
                 }
+                self.store_received_entries(tree_id, incremental_response.missing_entries)
+                    .await?
             }
             SyncResponse::Error(msg) => {
                 return Err(SyncError::SyncProtocolError(format!("Sync error: {msg}")).into());
@@ -325,7 +351,7 @@ impl Sync {
         let mut retry = Database::open(&instance, tree_id).await?.verify().await?;
         retry.verified += report.verified;
         retry.failed += report.failed;
-        Ok(retry)
+        Ok((retry, reverse_tips))
     }
 
     /// Handle bootstrap response by storing root and all entries
@@ -351,28 +377,17 @@ impl Sync {
         Ok(report)
     }
 
-    /// Handle incremental response by storing missing entries and sending back what server is missing
-    pub(super) async fn handle_incremental_response(
+    /// Send locally Verified history back after settling the incoming pull.
+    async fn send_incremental_reverse(
         &self,
-        response: protocol::IncrementalResponse,
         peer_address: &peer_types::Address,
         recipient: &PublicKey,
-    ) -> Result<crate::database::VerifyReport> {
-        tracing::debug!(tree_id = %response.tree_id, "Processing incremental response");
-
-        // Step 1: Store missing entries
-        let report = self
-            .store_received_entries(&response.tree_id, response.missing_entries)
-            .await?;
-
-        // Step 2: Check if server is missing entries from us
+        tree_id: &ID,
+        their_tips: &[ID],
+    ) -> Result<()> {
         let backend = self.backend()?;
-        let our_snapshot = backend
-            .local_engine()
-            .expect("sync requires local backend")
-            .verified_snapshot(&response.tree_id)
-            .await?;
-        let their_tips = &response.their_tips;
+        let engine = backend.local_engine().expect("sync requires local backend");
+        let our_snapshot = engine.verified_snapshot(tree_id).await?;
 
         // Find tips they don't have
         let missing_tip_ids: Vec<_> = our_snapshot
@@ -384,16 +399,12 @@ impl Sync {
 
         if !missing_tip_ids.is_empty() {
             tracing::debug!(
-                tree_id = %response.tree_id,
+                %tree_id,
                 missing_tips = missing_tip_ids.len(),
                 "Server is missing some of our entries, sending them back"
             );
 
             // Collect entries server is missing
-            let engine = self
-                .backend()?
-                .local_engine()
-                .expect("sync requires local backend");
             let entries_for_server =
                 collect_ancestors_to_send(engine.as_ref(), &missing_tip_ids, their_tips).await?;
 
@@ -402,15 +413,14 @@ impl Sync {
                 self.send_missing_entries_to_peer(
                     peer_address,
                     recipient,
-                    &response.tree_id,
+                    tree_id,
                     entries_for_server,
                 )
                 .await?;
             }
         }
 
-        tracing::debug!(tree_id = %response.tree_id, "Incremental sync completed");
-        Ok(report)
+        Ok(())
     }
 
     /// Send entries that the server is missing back to complete bidirectional sync
@@ -1022,7 +1032,7 @@ impl Sync {
             SyncError::CommandSendError("Background sync response channel closed".to_string())
         })??;
 
-        // Handle the response (same logic as existing sync_tree_with_peer)
+        let mut reverse_tips = None;
         match response {
             SyncResponse::Bootstrap(bootstrap_response) => {
                 info!(peer = %peer_pubkey, tree = %tree_id, entry_count = bootstrap_response.all_entries.len() + 1, "Received bootstrap response");
@@ -1043,7 +1053,7 @@ impl Sync {
 
                 info!(peer = %peer_pubkey, tree = %tree_id, "Bootstrap sync completed successfully");
             }
-            SyncResponse::Incremental(mut incremental_response) => {
+            SyncResponse::Incremental(incremental_response) => {
                 if pull_only {
                     return Err(SyncError::SyncProtocolError(
                         "ticket bootstrap requires a full response, not incremental send-back"
@@ -1064,16 +1074,13 @@ impl Sync {
                 // supplied closure. Count and raw tips cannot establish readiness.
                 self.store_verified_response_entries(
                     &tree_id,
-                    std::mem::take(&mut incremental_response.missing_entries),
+                    incremental_response.missing_entries,
                     address,
                     peer_pubkey,
                     signing_key,
                 )
                 .await?;
-                self.handle_incremental_response(incremental_response, address, peer_pubkey)
-                    .await?;
-
-                debug!(peer = %peer_pubkey, tree = %tree_id, "Incremental sync completed");
+                reverse_tips = Some(incremental_response.their_tips);
             }
             SyncResponse::BootstrapPending {
                 request_id,
@@ -1123,8 +1130,9 @@ impl Sync {
             )
             .into());
         }
-        // Publication follows verified transfer and current requested authority.
-        let mut pending = vec![tree_id];
+        // A failed reverse send does not undo verified transfer or a granted
+        // pull relationship. Publish only after checking requested authority.
+        let mut pending = vec![tree_id.clone()];
         let mut seen = std::collections::HashSet::new();
         while let Some(tree) = pending.pop() {
             if seen.insert(tree.clone()) {
@@ -1133,6 +1141,10 @@ impl Sync {
             }
         }
 
+        if let Some(their_tips) = reverse_tips {
+            self.send_incremental_reverse(address, peer_pubkey, &tree_id, &their_tips)
+                .await?;
+        }
         debug!("Completed tree synchronization");
         Ok(())
     }
@@ -1186,15 +1198,17 @@ impl Sync {
                                 Err(error) => return Err(error),
                             }
                         }
-                        self.sync_one_tree_with_peer_at(
-                            address,
-                            peer_pubkey,
-                            &tree,
-                            signing_key,
-                            &path,
-                            bounds.as_ref(),
-                        )
-                        .await
+                        let (report, _) = self
+                            .sync_one_tree_with_peer_at(
+                                address,
+                                peer_pubkey,
+                                &tree,
+                                signing_key,
+                                &path,
+                                bounds.as_ref(),
+                            )
+                            .await?;
+                        Ok(report)
                     }
                 }
             },
@@ -1586,9 +1600,10 @@ mod reverse_send_tests {
         let sync = Sync::new(recipient.clone()).await?;
         sync.register_transport("http", HttpTransport::builder())
             .await?;
+        sync.register_peer(&expected, None).await?;
 
         assert!(Database::open(&recipient, tree).await.is_err());
-        sync.sync_one_tree_with_peer_at(&address, &expected, tree, None, &[], None)
+        sync.sync_tree_with_peer_at(&address, &expected, tree, None, None)
             .await?;
         let local_db = Database::open(&recipient, tree)
             .await?
@@ -1624,7 +1639,7 @@ mod reverse_send_tests {
         });
         *peer.pull_response.lock().unwrap() = Some(response);
 
-        sync.sync_one_tree_with_peer_at(&address, &expected, tree, None, &[], None)
+        sync.sync_tree_with_peer_at(&address, &expected, tree, None, None)
             .await?;
         let received = local_db.snapshot().await?;
         assert_eq!(received.tips().len(), 2);
