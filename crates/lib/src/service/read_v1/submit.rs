@@ -1,15 +1,21 @@
 //! One signed Entry per RPC. Only clean, complete input crosses into admission.
 
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use futures_util::Stream;
 use prost::bytes::Bytes;
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, oneshot},
     time::{Instant, timeout, timeout_at},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http};
+use tower::ServiceExt;
 
 use crate::{
     Entry, Error, ID, Instance,
@@ -340,8 +346,38 @@ fn receipt(producer: [u8; 16], header: SubmitHeader) -> SubmitReceipt {
     }
 }
 
+// Tonic can buffer encoded messages past the input stream's EOF. Only the
+// transport polling the encoded body to completion counts as local end of
+// upload. This does not establish that the peer received it.
+struct UploadBody {
+    inner: Body,
+    complete: Option<oneshot::Sender<()>>,
+}
+
+impl http_body::Body for UploadBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Status>>> {
+        let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        match &frame {
+            Poll::Ready(None) => {
+                if let Some(complete) = self.complete.take() {
+                    let _ = complete.send(());
+                }
+            }
+            Poll::Ready(Some(Err(_))) => self.complete = None,
+            _ => {}
+        }
+        frame
+    }
+}
+
 pub(super) async fn send(
-    mut rpc: writes_client::WritesClient<super::client::framing::CheckedChannel>,
+    channel: super::client::framing::CheckedChannel,
     producer: [u8; 16],
     chunk: usize,
     max: usize,
@@ -376,6 +412,19 @@ pub(super) async fn send(
     let stream = ReceiverStream::new(recv);
     #[cfg(test)]
     let stream = tests::gate_finish(stream);
+    let (complete, mut outbound_end) = oneshot::channel();
+    let mut complete = Some(complete);
+    let channel = channel.map_request(move |request: http::Request<Body>| {
+        request.map(|inner| {
+            Body::new(UploadBody {
+                inner,
+                complete: complete.take(),
+            })
+        })
+    });
+    let mut rpc = writes_client::WritesClient::new(channel)
+        .max_decoding_message_size(wire::MESSAGE_BYTES)
+        .max_encoding_message_size(wire::MESSAGE_BYTES);
     let mut request = Request::new(stream);
     request.set_timeout(CALL_TIMEOUT);
     let deadline = Instant::now() + CALL_TIMEOUT;
@@ -404,7 +453,9 @@ pub(super) async fn send(
                 biased;
                 result = upload(send, proof, bytes, chunk) => {
                     result.map_err(|_| uncertain())?;
-                    (receive(&mut body, deadline).await, true)
+                    let reply = receive(&mut body, deadline).await;
+                    // Never let progress during trailer validation rescue an early End.
+                    (reply, outbound_end.try_recv().is_ok())
                 }
                 reply = receive(&mut body, deadline) => (reply, false),
             };

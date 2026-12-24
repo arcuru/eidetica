@@ -33,7 +33,7 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
-    writes: wire::writes_client::WritesClient<framing::CheckedChannel>,
+    writes: framing::CheckedChannel,
     submit_chunk_bytes: usize,
     submit_entry_bytes: usize,
     producer: [u8; 16],
@@ -61,10 +61,7 @@ impl ReadClient {
             }))
             .await?;
         let channel = framing::CheckedChannel::new(channel, framing::checked);
-        let writes = wire::writes_client::WritesClient::new(channel.clone())
-            .max_decoding_message_size(wire::MESSAGE_BYTES)
-            .max_encoding_message_size(wire::MESSAGE_BYTES);
-        let mut rpc = ReadsClient::new(channel)
+        let mut rpc = ReadsClient::new(channel.clone())
             .max_decoding_message_size(wire::MESSAGE_BYTES)
             .max_encoding_message_size(wire::MESSAGE_BYTES);
         let capabilities = timeout_at(
@@ -85,7 +82,7 @@ impl ReadClient {
         Ok(Self {
             rpc,
             producer,
-            writes,
+            writes: channel,
             submit_chunk_bytes: wire::SUBMIT_CHUNK_BYTES
                 .min(capabilities.submit_chunk_bytes as usize),
             submit_entry_bytes: wire::SUBMIT_ENTRY_BYTES
