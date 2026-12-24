@@ -18,6 +18,8 @@ Creating or referencing an Identity remains a separate operation.
 The ordinary `Instance::login_account` convenience path stores login credentials, additional keys, signer hints and sync preferences in native installation-local records.
 These records are not Entries and do not replicate with AccountDB.
 Adding an Account reference neither imports credentials nor activates its target.
+A retained login session reads its current native signer mappings when it opens a database, including through an Account reference. It can use a mapping added by another session of the same login, but only with a key it already holds and subject to the target's Auth.
+`find_key` and `key_mapping` are synchronous lookups of the session's last observed mappings. A successful `databases` or `tracked_database` read updates that view without opening any target or refreshing credentials. An existing database handle keeps the signer and identity it was opened with.
 Existing Account histories are not made secret-free by removing current fields; this change does not delete or migrate live data.
 
 All convenience logins use the same authenticated `CredentialBundle` format as explicit caller-held credentials.

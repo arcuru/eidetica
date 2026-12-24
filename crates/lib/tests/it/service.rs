@@ -2518,7 +2518,9 @@ async fn native_capture_and_warm_read_have_bounded_service_work() -> eidetica::R
         // InMemory currently walks the main tree on commit. Guard the wire
         // cost of capture independently of that server-side linear work.
         let [[write_rpcs, _, _, _], [read_rpcs, loads, walks, history]] = work;
-        assert!((1..=32).contains(&write_rpcs), "{work:?}");
+        // The measured span includes open_database's one native account-state
+        // read to resolve current signer mappings, on top of the existing budget.
+        assert!((1..=32 + 1).contains(&write_rpcs), "{work:?}");
         assert!((1..=8).contains(&read_rpcs), "{work:?}");
         assert!(loads <= 20, "{work:?}");
         assert_eq!((walks, history), (0, 0));

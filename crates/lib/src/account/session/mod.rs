@@ -44,11 +44,17 @@
 //! This explicit approach ensures predictable behavior and avoids ambiguity about which
 //! keys have access to which databases.
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, RwLock},
+};
 
-use std::sync::Arc;
-
-use super::{Account, AccountKeyManager, admin::InstanceAdmin, types::AccountInfo};
+use super::{
+    Account, AccountKey, AccountKeyManager,
+    admin::InstanceAdmin,
+    local_state::{self, LocalAccountState},
+    types::AccountInfo,
+};
 use crate::{
     Database, Error, Instance, Result, Store, Transaction,
     account::{AccountError, SyncSettings, TrackedDatabase},
@@ -95,9 +101,13 @@ pub struct AccountSession {
     /// Account info (cached from the native login record)
     account_info: Option<AccountInfo>,
 
-    /// Caller-held sessions have no daemon registration; their bookkeeping is
-    /// session-local and never sent to the service credential store.
-    caller_state: Option<tokio::sync::Mutex<super::local_state::LocalAccountState>>,
+    /// Serializes observations and publication within this session. Holds state
+    /// only for caller-held sessions, which never use the native login record.
+    local_state: tokio::sync::Mutex<Option<LocalAccountState>>,
+
+    /// Last observed public key metadata, never credentials. The synchronous
+    /// lookup APIs use this view; async opens use their own observed record.
+    key_view: RwLock<BTreeMap<String, AccountKey>>,
 }
 
 impl std::fmt::Debug for AccountSession {
@@ -134,6 +144,15 @@ impl AccountSession {
         key_manager: AccountKeyManager,
     ) -> Self {
         let writer_scope = uuid::Uuid::new_v4();
+        let key_view = key_manager
+            .list_key_ids()
+            .into_iter()
+            .filter_map(|id| {
+                key_manager
+                    .get_key_metadata(&id)
+                    .map(|key| (id.to_string(), key.clone()))
+            })
+            .collect();
         Self {
             writer_scope,
             login_id,
@@ -142,7 +161,8 @@ impl AccountSession {
             instance,
             key_manager,
             account_info: Some(account_info),
-            caller_state: None,
+            local_state: tokio::sync::Mutex::new(None),
+            key_view: RwLock::new(key_view),
         }
     }
 
@@ -184,7 +204,7 @@ impl AccountSession {
         let writer_scope = uuid::Uuid::new_v4();
         let signer = signer.with_writer_scope(writer_scope);
         let account = signer.open_account(instance).await?;
-        let keys: std::collections::BTreeMap<_, _> = credentials
+        let keys: BTreeMap<_, _> = credentials
             .key_ids()
             .into_iter()
             .map(|id| {
@@ -204,11 +224,11 @@ impl AccountSession {
                 (id.to_string(), metadata)
             })
             .collect();
-        let state = super::local_state::LocalAccountState {
+        let state = LocalAccountState {
             keys: keys.clone(),
             ..Default::default()
         };
-        let key_manager = AccountKeyManager::new(credentials, keys.into_values().collect())?;
+        let key_manager = AccountKeyManager::new(credentials, keys.values().cloned().collect())?;
         Ok(Self {
             writer_scope,
             login_id: String::new(),
@@ -217,35 +237,54 @@ impl AccountSession {
             instance: instance.clone(),
             key_manager,
             account_info: None,
-            caller_state: Some(tokio::sync::Mutex::new(state)),
+            local_state: tokio::sync::Mutex::new(Some(state)),
+            key_view: RwLock::new(keys),
         })
     }
 
-    async fn read_local_state(&self) -> Result<super::local_state::LocalAccountState> {
-        match &self.caller_state {
-            Some(state) => Ok(state.lock().await.clone()),
-            None => super::local_state::read(&self.instance, &self.login_id).await,
-        }
+    fn publish_key_view(&self, state: &LocalAccountState) {
+        *self.key_view.write().expect("key view lock poisoned") = state.keys.clone();
+    }
+
+    async fn read_local_state(&self) -> Result<LocalAccountState> {
+        let local = self.local_state.lock().await;
+        let state = match local.as_ref() {
+            Some(state) => state.clone(),
+            None => local_state::read(&self.instance, &self.login_id).await?,
+        };
+        self.publish_key_view(&state);
+        Ok(state)
     }
 
     async fn update_local_state(
         &self,
-        edit: impl FnMut(&mut super::local_state::LocalAccountState) -> Result<()>,
-    ) -> Result<super::local_state::LocalAccountState> {
-        if let Some(state) = &self.caller_state {
-            let mut state = state.lock().await;
+        mut edit: impl FnMut(&mut LocalAccountState) -> Result<()>,
+    ) -> Result<LocalAccountState> {
+        let mut local = self.local_state.lock().await;
+        if let Some(state) = local.as_mut() {
             let mut next = state.clone();
-            let mut edit = edit;
             edit(&mut next)?;
             *state = next.clone();
-            Ok(next)
-        } else {
-            super::local_state::update(&self.instance, &self.login_id, edit).await
+            self.publish_key_view(&next);
+            return Ok(next);
         }
+
+        let result = local_state::update(&self.instance, &self.login_id, edit).await;
+        match &result {
+            Ok(state) => self.publish_key_view(state),
+            Err(_) => {
+                // A lost CAS acknowledgement is not rollback. Reconcile the
+                // view if possible, while preserving the original edit error.
+                if let Ok(state) = local_state::read(&self.instance, &self.login_id).await {
+                    self.publish_key_view(&state);
+                }
+            }
+        }
+        result
     }
 
     async fn refresh_local_sync(&self) -> Result<()> {
-        if self.caller_state.is_none() {
+        if self.account_info.is_some() {
             super::local_state::refresh_sync(&self.instance, &self.login_id, self.account.id())
                 .await?;
         }
@@ -254,7 +293,7 @@ impl AccountSession {
 
     fn with_local_account(&self, database: Database) -> Database {
         let database = database.with_writer_scope(Some(self.writer_scope));
-        if self.caller_state.is_some() {
+        if self.account_info.is_none() {
             database
         } else {
             database.with_local_account(&self.login_id, self.account.id())
@@ -518,29 +557,26 @@ impl AccountSession {
             Database::create_with_init(&self.instance, signing_key, settings, init).await?;
 
         let setup = async {
-            let state = self
-                .update_local_state(|state| {
-                    let metadata = state.keys.get_mut(&key_id.to_string()).ok_or_else(|| {
-                        AccountError::KeyNotFound {
-                            key_id: key_id.to_string(),
-                        }
-                    })?;
-                    metadata
-                        .database_sigkeys
-                        .insert(database.root_id().clone(), None);
-                    state.databases.insert(
-                        database.root_id().to_string(),
-                        TrackedDatabase {
-                            database_id: database.root_id().clone(),
-                            key_id: key_id.clone(),
-                            sync_settings: SyncSettings::disabled(),
-                        },
-                    );
-                    Ok(())
-                })
-                .await?;
-            self.key_manager
-                .add_key(state.keys[&key_id.to_string()].clone())?;
+            self.update_local_state(|state| {
+                let metadata = state.keys.get_mut(&key_id.to_string()).ok_or_else(|| {
+                    AccountError::KeyNotFound {
+                        key_id: key_id.to_string(),
+                    }
+                })?;
+                metadata
+                    .database_sigkeys
+                    .insert(database.root_id().clone(), None);
+                state.databases.insert(
+                    database.root_id().to_string(),
+                    TrackedDatabase {
+                        database_id: database.root_id().clone(),
+                        key_id: key_id.clone(),
+                        sync_settings: SyncSettings::disabled(),
+                    },
+                );
+                Ok(())
+            })
+            .await?;
             self.refresh_local_sync().await?;
             Ok::<_, crate::Error>(())
         }
@@ -571,8 +607,9 @@ impl AccountSession {
     /// - Returns an error if no SigKey mapping exists
     /// - Returns an error if the key is not in the AccountKeyManager
     pub async fn open_database(&self, root_id: &ID) -> Result<Database> {
-        let key_id = self.select_database_key(root_id)?;
-        self.open_database_with_key(root_id, &key_id).await
+        let state = self.read_local_state().await?;
+        let key = self.select_database_key(&state, root_id)?;
+        self.open_with_resolved_key(root_id, key).await
     }
 
     /// Observe one named Store's current verified tips in a tracked database.
@@ -587,14 +624,14 @@ impl AccountSession {
         root_id: &ID,
         store: &str,
     ) -> Result<Option<Vec<VerifiedStoreTip>>> {
-        if self.tracked_database(root_id).await?.is_none() {
+        let state = self.read_local_state().await?;
+        if !state.databases.contains_key(&root_id.to_string()) {
             return Err(AccountError::DatabaseNotTracked {
                 database_id: root_id.clone(),
             }
             .into());
         }
-        let key_id = self.select_database_key(root_id)?;
-        let key = self.resolve_database_key(root_id, &key_id)?;
+        let key = self.select_database_key(&state, root_id)?;
         super::AccountSigner::new(self.account.id().clone(), key)
             .try_verified_store_tips(&self.instance, root_id, store)
             .await
@@ -627,7 +664,15 @@ impl AccountSession {
         root_id: &ID,
         key_id: &PublicKey,
     ) -> Result<Database> {
-        let key = self.resolve_database_key(root_id, key_id)?;
+        // Preserve the explicit error for a signer not held by this session.
+        let signer = self.get_signing_key(key_id)?;
+        let state = self.read_local_state().await?;
+        let identity = Self::resolve_sigkey(&state.keys, key_id, root_id)?;
+        self.open_with_resolved_key(root_id, DatabaseKey::with_identity(signer, identity))
+            .await
+    }
+
+    async fn open_with_resolved_key(&self, root_id: &ID, key: DatabaseKey) -> Result<Database> {
         // Create Database with account-provided key using resolved SigKey identity.
         //
         // On a connected (remote) instance, the read path must travel as the
@@ -676,24 +721,29 @@ impl AccountSession {
         }
     }
 
-    fn select_database_key(&self, root_id: &ID) -> Result<PublicKey> {
-        self.find_key(root_id)?.ok_or_else(|| {
+    fn select_database_key(&self, state: &LocalAccountState, root_id: &ID) -> Result<DatabaseKey> {
+        let key_id = self.find_mapped_key(&state.keys, root_id).ok_or_else(|| {
             AccountError::NoKeyForDatabase {
+                database_id: root_id.clone(),
+            }
+        })?;
+        let signer = self.get_signing_key(&key_id)?;
+        let identity = Self::resolve_sigkey(&state.keys, &key_id, root_id)?;
+        Ok(DatabaseKey::with_identity(signer, identity))
+    }
+
+    fn resolve_sigkey(
+        keys: &BTreeMap<String, AccountKey>,
+        key_id: &PublicKey,
+        root_id: &ID,
+    ) -> Result<SigKey> {
+        Self::mapped_sigkey(keys, key_id, root_id).ok_or_else(|| {
+            AccountError::NoSigKeyMapping {
+                key_id: key_id.to_string(),
                 database_id: root_id.clone(),
             }
             .into()
         })
-    }
-
-    fn resolve_database_key(&self, root_id: &ID, key_id: &PublicKey) -> Result<DatabaseKey> {
-        let signing_key = self.get_signing_key(key_id)?;
-        let identity =
-            self.key_mapping(key_id, root_id)?
-                .ok_or_else(|| AccountError::NoSigKeyMapping {
-                    key_id: key_id.to_string(),
-                    database_id: root_id.clone(),
-                })?;
-        Ok(DatabaseKey::with_identity(signing_key, identity))
     }
 
     /// Find databases by name among the account's tracked databases.
@@ -732,7 +782,9 @@ impl AccountSession {
     /// Find which key can access a database.
     ///
     /// Searches this account's keys to find one that can access the specified database.
-    /// Considers the SigKey mappings stored in account key metadata.
+    /// Uses this session's last observed mappings without reading the backend.
+    /// A successful native inventory read (such as [`Self::databases`]) updates
+    /// that view. This lookup does not check target Auth.
     ///
     /// Returns the key_id of a suitable key, preferring keys with mappings for this database.
     ///
@@ -742,24 +794,27 @@ impl AccountSession {
     /// # Returns
     /// Some(key_id) if a suitable key is found, None if no keys can access this database
     pub fn find_key(&self, database_id: &ID) -> Result<Option<PublicKey>> {
-        // Iterate through all keys and find ones with SigKey mappings for this database
-        for key_id in self.key_manager.list_key_ids() {
-            if let Some(metadata) = self.key_manager.get_key_metadata(&key_id)
-                && metadata.database_sigkeys.contains_key(database_id)
-            {
-                return Ok(Some(key_id));
-            }
-        }
+        let keys = self.key_view.read().expect("key view lock poisoned");
+        Ok(self.find_mapped_key(&keys, database_id))
+    }
 
-        // No key found with mapping for this database
-        Ok(None)
+    fn find_mapped_key(
+        &self,
+        keys: &BTreeMap<String, AccountKey>,
+        database_id: &ID,
+    ) -> Option<PublicKey> {
+        // Use the session's existing key order, not the record's map order.
+        self.key_manager.list_key_ids().into_iter().find(|key_id| {
+            keys.get(&key_id.to_string())
+                .is_some_and(|key| key.database_sigkeys.contains_key(database_id))
+        })
     }
 
     /// Get the resolved SigKey mapping for a key in a specific database.
     ///
     /// Users map their private keys to SigKey identifiers on a per-database basis.
-    /// This retrieves the resolved SigKey that a specific key uses in
-    /// a specific database's authentication settings.
+    /// Uses this session's last observed mappings without reading the backend,
+    /// like [`Self::find_key`].
     ///
     /// Internally, `None` in the stored mapping means "default pubkey identity",
     /// which this method resolves to the concrete `SigKey::from_pubkey(...)` value.
@@ -775,20 +830,30 @@ impl AccountSession {
     /// # Errors
     /// Returns an error if the key_id doesn't exist in the AccountKeyManager
     pub fn key_mapping(&self, key_id: &PublicKey, database_id: &ID) -> Result<Option<SigKey>> {
-        let metadata = self.key_manager.get_key_metadata(key_id).ok_or_else(|| {
-            super::errors::AccountError::KeyNotFound {
+        if self.key_manager.get_signing_key(key_id).is_none() {
+            return Err(AccountError::KeyNotFound {
                 key_id: key_id.to_string(),
             }
-        })?;
-
-        match metadata.database_sigkeys.get(database_id) {
-            None => Ok(None), // no mapping exists
-            Some(None) => {
-                // Default: pubkey identity derived directly from key_id
-                Ok(Some(SigKey::from_pubkey(key_id)))
-            }
-            Some(Some(sigkey)) => Ok(Some(sigkey.clone())),
+            .into());
         }
+        let keys = self.key_view.read().expect("key view lock poisoned");
+        Ok(Self::mapped_sigkey(&keys, key_id, database_id))
+    }
+
+    fn mapped_sigkey(
+        keys: &BTreeMap<String, AccountKey>,
+        key_id: &PublicKey,
+        database_id: &ID,
+    ) -> Option<SigKey> {
+        let stored = keys
+            .get(&key_id.to_string())?
+            .database_sigkeys
+            .get(database_id)?;
+        Some(
+            stored
+                .clone()
+                .unwrap_or_else(|| SigKey::from_pubkey(key_id)),
+        )
     }
 
     /// Map a key to a SigKey identity for a specific database.
@@ -819,18 +884,21 @@ impl AccountSession {
         database_id: &ID,
         sigkey: SigKey,
     ) -> Result<()> {
-        let result = self
-            .update_local_state(|state| {
-                Self::map_key_in_state(state, key_id, database_id, sigkey.clone())
-            })
-            .await;
-        self.refresh_key_metadata(key_id).await?;
-        result?;
+        if self.key_manager.get_signing_key(key_id).is_none() {
+            return Err(AccountError::KeyNotFound {
+                key_id: key_id.to_string(),
+            }
+            .into());
+        }
+        self.update_local_state(|state| {
+            Self::map_key_in_state(state, key_id, database_id, sigkey.clone())
+        })
+        .await?;
         Ok(())
     }
 
     fn map_key_in_state(
-        state: &mut super::local_state::LocalAccountState,
+        state: &mut LocalAccountState,
         key_id: &PublicKey,
         database_id: &ID,
         sigkey: SigKey,
@@ -851,18 +919,6 @@ impl AccountSession {
             .database_sigkeys
             .insert(database_id.clone(), stored);
         Ok(())
-    }
-
-    async fn refresh_key_metadata(&mut self, key_id: &PublicKey) -> Result<()> {
-        let state = self.read_local_state().await?;
-        let metadata =
-            state
-                .keys
-                .get(&key_id.to_string())
-                .ok_or_else(|| AccountError::KeyNotFound {
-                    key_id: key_id.to_string(),
-                })?;
-        self.key_manager.add_key(metadata.clone())
     }
 
     // === Application References ===
@@ -978,10 +1034,13 @@ impl AccountSession {
         };
         // Caller-held keys remain in memory. No wrapping password or durable
         // credential record is required for explicit signer sessions.
-        if let Some(state) = &self.caller_state {
-            let mut state = state.lock().await;
+        if let Some(state) = self.local_state.get_mut().as_mut() {
             self.key_manager.import_key(private_key, metadata.clone())?;
-            state.keys.insert(public_key.to_string(), metadata);
+            state.keys.insert(public_key.to_string(), metadata.clone());
+            self.key_view
+                .get_mut()
+                .expect("key view lock poisoned")
+                .insert(public_key.to_string(), metadata);
             return Ok(public_key);
         }
         let state = self
@@ -1663,22 +1722,17 @@ impl AccountSession {
                 key_id: key_id.to_string(),
                 database_id: tracked.database_id.clone(),
             })?;
-        let result = self
-            .update_local_state(|state| {
-                Self::map_key_in_state(state, key_id, &tracked.database_id, sigkey.clone())?;
-                let key = tracked.database_id.to_string();
-                let existing = state.databases.get(&key).cloned();
-                // Preserve choices changed by another session while bootstrap waited.
-                if original.as_ref().is_none_or(|before| *before == existing) {
-                    state.databases.insert(key, tracked.clone());
-                }
-                Ok(())
-            })
-            .await;
-        // A lost acknowledgement is not rollback: reconcile from persisted
-        // local bytes before reporting the original persistence outcome.
-        self.refresh_key_metadata(key_id).await?;
-        result?;
+        self.update_local_state(|state| {
+            Self::map_key_in_state(state, key_id, &tracked.database_id, sigkey.clone())?;
+            let key = tracked.database_id.to_string();
+            let existing = state.databases.get(&key).cloned();
+            // Preserve choices changed by another session while bootstrap waited.
+            if original.as_ref().is_none_or(|before| *before == existing) {
+                state.databases.insert(key, tracked.clone());
+            }
+            Ok(())
+        })
+        .await?;
         self.refresh_local_sync().await?;
         Ok(())
     }
