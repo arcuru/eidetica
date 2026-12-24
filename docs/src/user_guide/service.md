@@ -98,6 +98,27 @@ If a new grant is needed, writing it and recording the decision are separate
 steps. Approval does not replace an existing grant. If the decision is
 unconfirmed, check both the target's Auth and the queue before trying again.
 
+#### Opt-in v1 health probe
+
+With the `service-read-v1` Cargo feature, callers of `eidetica_bin::dashboard::run_v1`
+can serve `/health` against a v1 Unix socket with public instance metadata enabled.
+This is a programmatic opt-in; the `eidetica-dashboard` executable still uses the
+regular service. The v1 dashboard probes before binding its HTTP listener and
+refuses to start unless metadata is available. It does not log in, request keys,
+or fall back to the regular service.
+
+The probe returns JSON with `backend: "daemon"` and one of these `status` values:
+
+| HTTP | `status`        | Meaning                                                                                                                                   |
+| ---- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 200  | `healthy`       | Valid public instance metadata was returned.                                                                                              |
+| 503  | `unsupported`   | The service revision or metadata operation is unsupported, or metadata is disabled.                                                       |
+| 503  | `uninitialized` | The service explicitly reported that instance metadata is absent.                                                                         |
+| 503  | `disconnected`  | The probe could not complete successfully, including connection errors, timeouts, resource limits, invalid replies, and incomplete calls. |
+
+`disconnected` describes the probe, not the daemon process. Busy, invalid, and
+incomplete replies do not expose separate labels or count as absent metadata.
+
 ### Combined web dashboard
 
 `eidetica daemon --dashboard` also hosts the existing login/dashboard, health,

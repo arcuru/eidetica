@@ -14,6 +14,22 @@ use super::*;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[test]
+fn probe_distinguishes_absent_and_unsupported_from_failed_metadata() {
+    for (result, status) in [
+        (Ok(None), "uninitialized"),
+        (Err(ReadError::Unsupported), "unsupported"),
+        (Err(ReadError::Limit), "disconnected"),
+        (
+            Err(ReadError::InvalidData("missing metadata result")),
+            "disconnected",
+        ),
+        (Err(ReadError::Incomplete), "disconnected"),
+    ] {
+        assert_eq!(classify_metadata(result), Err(status));
+    }
+}
+
 #[tokio::test]
 async fn probe_router_negotiates_fresh_and_never_connects_for_other_routes() {
     let dir = tempfile::tempdir().unwrap();
@@ -29,7 +45,7 @@ async fn probe_router_negotiates_fresh_and_never_connects_for_other_routes() {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(TEST_TIMEOUT)
+        .timeout(CONNECT_TIMEOUT + TEST_TIMEOUT)
         .build()
         .unwrap();
     let origin = format!("http://{address}");
@@ -57,27 +73,41 @@ async fn probe_router_negotiates_fresh_and_never_connects_for_other_routes() {
             "{route}"
         );
     }
+    let rejected = client
+        .get(format!("{origin}/health"))
+        .header(header::HOST, "foreign.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+
     // A connection stays queued for accept even if the dashboard drops its end.
     assert!(
         timeout(Duration::from_millis(100), sentinel.accept())
             .await
             .is_err(),
-        "a non-probe request connected to the daemon socket"
+        "an unsupported route or a rejected Host connected to the daemon socket"
     );
-    // Interrupt negotiation. The only connection must start with the gRPC
-    // transport preface, not a legacy metadata frame. No fallback on failure.
-    let interrupt = async {
+    // Leave v1 negotiation stalled until HTTP returns; accepting and then
+    // dropping the stream early would test a disconnect, not the deadline.
+    let stall = async {
         let (mut stream, _) = sentinel.accept().await.unwrap();
         let mut preface = [0; 24];
         stream.read_exact(&mut preface).await.unwrap();
         assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        stream
     };
-    let (response, interrupted) = tokio::join!(
+    let (response, stream) = tokio::join!(
         client.get(format!("{origin}/health")).send(),
-        timeout(TEST_TIMEOUT, interrupt),
+        timeout(TEST_TIMEOUT, stall),
     );
-    interrupted.unwrap();
-    assert_eq!(response.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_health(
+        response.unwrap(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "disconnected",
+    )
+    .await;
+    drop(stream.unwrap());
     assert!(
         timeout(Duration::from_millis(100), sentinel.accept())
             .await
@@ -112,12 +142,22 @@ async fn probe_router_negotiates_fresh_and_never_connects_for_other_routes() {
         };
 
         let response = client.get(format!("{origin}/health")).send().await.unwrap();
-        assert_eq!(response.status(), code, "expected {status}");
-        assert!(!response.headers().contains_key(header::SET_COOKIE));
-        assert_eq!(
-            response.json::<Value>().await.unwrap(),
-            json!({"status": status, "backend": "daemon"})
-        );
+        assert_health(response, code, status).await;
+
+        if code == StatusCode::SERVICE_UNAVAILABLE {
+            // The GUI already owns this port. A bind-first startup would
+            // return AddrInUse instead of the v1 probe refusal.
+            let args = Args {
+                socket: path.clone(),
+                host: address.ip(),
+                port: address.port(),
+            };
+            let error = timeout(TEST_TIMEOUT, run_v1(args))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.to_string(), status);
+        }
 
         if let Some((stop, task)) = daemon {
             drop(stop);
@@ -127,4 +167,13 @@ async fn probe_router_negotiates_fresh_and_never_connects_for_other_routes() {
 
     gui.abort();
     let _ = timeout(TEST_TIMEOUT, gui).await.unwrap();
+}
+
+async fn assert_health(response: reqwest::Response, code: StatusCode, status: &str) {
+    assert_eq!(response.status(), code, "expected {status}");
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"status": status, "backend": "daemon"})
+    );
 }
