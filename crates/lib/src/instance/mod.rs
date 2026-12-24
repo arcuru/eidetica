@@ -76,8 +76,17 @@ pub(crate) type AsyncWriteCallbackFn =
 pub(crate) struct CallbackId(pub(crate) u64);
 
 mod watch;
+use crate::account::session::Working;
 use watch::PerDbCallbackEntry;
-type PerDbCallbackVec = Vec<Arc<PerDbCallbackEntry>>;
+
+// Internal views share the watch lifetime and publication order, but unlike
+// application mailboxes must be refreshed before acknowledgement.
+#[derive(Clone)]
+enum Registration {
+    Watch(Arc<PerDbCallbackEntry>),
+    Account(CallbackId, Weak<Working>),
+}
+type PerDbCallbackVec = Vec<Registration>;
 
 // Internal write hooks are not application watches. Sync owns its checkpoints
 // and reacts independently of selected application views or delivery speed.
@@ -1528,8 +1537,38 @@ impl Instance {
             .unwrap_or_else(|p| p.into_inner())
             .entry(tree)
             .or_default()
-            .push(entry);
+            .push(Registration::Watch(entry));
         id
+    }
+
+    pub(crate) async fn observe_account(&self, tree: &ID, working: &Arc<Working>) -> WriteCallback {
+        let _guard = self.tree_lock(tree).lock_owned().await;
+        let id = CallbackId(self.inner.next_callback_id.fetch_add(1, Ordering::Relaxed));
+        self.inner
+            .write_callbacks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(tree.clone())
+            .or_default()
+            .push(Registration::Account(id, Arc::downgrade(working)));
+        WriteCallback::new_per_database(self.downgrade(), tree.clone(), id)
+    }
+
+    /// Decide under the same lock as registration. A later subscriber takes
+    /// its own initial inventory after this mutation has finished.
+    pub(crate) fn observes_account(&self, tree: &ID) -> bool {
+        self.uses_working_storage()
+            && self
+                .inner
+                .write_callbacks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(tree)
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|e| matches!(e, Registration::Account(..)))
+                })
     }
 
     /// Purpose-built internal hook for sync; never an application event payload.
@@ -1553,13 +1592,13 @@ impl Instance {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some(entries) = callbacks.get_mut(tree_id) {
-            entries.retain(|entry| {
-                if entry.id == id {
+            entries.retain(|entry| match entry {
+                Registration::Account(other, _) => *other != id,
+                Registration::Watch(entry) if entry.id == id => {
                     entry.cancel();
                     false
-                } else {
-                    true
                 }
+                _ => true,
             });
             if entries.is_empty() {
                 callbacks.remove(tree_id);
@@ -1586,10 +1625,11 @@ impl Instance {
             .write_callbacks
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = entries
-            .get(tree)
-            .and_then(|entries| entries.iter().find(|entry| entry.id == id))
-        {
+        if let Some(Registration::Watch(entry)) = entries.get(tree).and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| matches!(entry, Registration::Watch(w) if w.id == id))
+        }) {
             entry.offer(snapshot);
         }
     }
@@ -1695,32 +1735,45 @@ impl Instance {
             EntryWrite::Commit => (VerificationStatus::Verified, WriteSource::Local),
             EntryWrite::Import(status, source) => (status, source),
         };
-        let guard = if let Some(proof) = proof {
-            crate::backend::database::commit_working(
-                self.require_local_engine()?,
-                entry,
-                guard,
-                proof,
+        let verified = verification == VerificationStatus::Verified;
+        let observed = verified && self.observes_account(&tree_id);
+        let (pending, ordinary) = if let Some(proof) = proof {
+            (
+                crate::backend::database::prepare_working(
+                    self.require_local_engine()?,
+                    entry,
+                    proof,
+                )
+                .await?,
+                None,
             )
-            .await?
         } else {
-            self.backend()
-                .write_entry(verification, entry, source)
-                .await?;
-            guard
+            (None, Some(entry))
         };
-        // Connected writes are published only by the daemon. Locally even
-        // Unverified/Failed insertion can change an opt-in selected frontier.
-        if self.backend().local_engine().is_some() {
-            self.publish_write(
-                guard,
-                &tree_id,
-                source,
-                verification == VerificationStatus::Verified,
-            )
-            .await?;
+        let owned = observed || pending.is_some();
+        let instance = self.clone();
+        let finish = async move {
+            if let Some(commit) = pending {
+                commit.await?;
+            } else if let Some(entry) = ordinary {
+                instance
+                    .backend()
+                    .write_entry(verification, entry, source)
+                    .await?;
+            }
+            // Connected writes are published only by the daemon.
+            if instance.backend().local_engine().is_some() {
+                instance
+                    .publish_write(guard, &tree_id, source, verified)
+                    .await?;
+            }
+            Ok(())
+        };
+        if owned {
+            tokio::spawn(finish).await.map_err(std::io::Error::other)?
+        } else {
+            finish.await
         }
-        Ok(())
     }
 
     /// Store a batch as Unverified, publish any opt-in frontier change, then
@@ -1866,10 +1919,24 @@ impl Instance {
             .cloned()
             .unwrap_or_default();
         let backend = self.require_local_engine()?;
+        let mut views = Vec::new();
+        if run_hooks {
+            for registration in &entries {
+                if let Registration::Account(_, weak) = registration
+                    && let Some(view) = weak.upgrade()
+                {
+                    view.invalidate(tree_id);
+                    views.push(view);
+                }
+            }
+        }
         let watch_result = async {
             let mut verified = None;
             let mut non_failed = None;
-            for entry in entries {
+            for registration in entries {
+                let Registration::Watch(entry) = registration else {
+                    continue;
+                };
                 let selected = if entry.database.includes_unverified() {
                     if non_failed.is_none() {
                         non_failed = Some(backend.non_failed_snapshot(tree_id).await?);
@@ -1887,6 +1954,9 @@ impl Instance {
         }
         .await;
         drop(guard);
+        for view in views {
+            Box::pin(view.refresh(self)).await;
+        }
         // Watch reads can fail after the write commits. Still notify sync of eligible writes.
         if run_hooks {
             let mut joins = tokio::task::JoinSet::new();

@@ -1,4 +1,4 @@
-//! Payload allowlist for appends to the installation-local Account database.
+//! Typed rows and payload allowlist for the installation-local Account database.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -19,6 +19,9 @@ use crate::{
     constants::INDEX,
     store::Table,
 };
+
+mod session;
+pub(crate) use session::{inventory, probe, stage};
 
 const KEYS: &str = "keys";
 const SIGNER_MAPPINGS: &str = "signer_mappings";
@@ -210,30 +213,47 @@ fn validate_row(store: &str, key: &str, raw: &RawValue) -> Result<()> {
         SIGNER_MAPPINGS => {
             let row: SignerMappingRow = row(&text)?;
             require(format!("{}:{}", row.database_id, row.key_id) == key)?;
-            if let Some(identity) = &row.sigkey {
-                require(
-                    identity
-                        .hint()
-                        .pubkey
-                        .as_ref()
-                        .is_none_or(|id| id == &row.key_id),
-                )?;
-            }
-            if let Some(SigKey::Delegation { path, .. }) = row.sigkey {
-                require(
-                    !path.is_empty()
-                        && path.iter().all(|step| {
-                            !step.tree.is_empty() && step.tips.iter().all(|tip| !tip.is_empty())
-                        }),
-                )?;
-            }
-            Ok(())
+            row.validate()
         }
         TRACKED_DATABASES => {
             require(row::<TrackedDatabaseRow>(&text)?.database_id.to_string() == key)
         }
         TRACKED_IDENTITIES => require(!row::<TrackedIdentityRow>(&text)?.root_id.is_empty()),
         _ => Err(invalid()),
+    }
+}
+
+impl SignerMappingRow {
+    fn validate(&self) -> Result<()> {
+        if let Some(identity) = &self.sigkey {
+            require(
+                identity
+                    .hint()
+                    .pubkey
+                    .as_ref()
+                    .is_none_or(|id| id == &self.key_id),
+            )?;
+        }
+        if let Some(SigKey::Delegation { path, .. }) = &self.sigkey {
+            require(
+                !path.is_empty()
+                    && path.iter().all(|step| {
+                        !step.tree.is_empty() && step.tips.iter().all(|tip| !tip.is_empty())
+                    }),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl From<SyncRow> for SyncSettings {
+    fn from(sync: SyncRow) -> Self {
+        Self {
+            sync_enabled: sync.sync_enabled,
+            sync_on_commit: sync.sync_on_commit,
+            interval_seconds: sync.interval_seconds.map(NonZeroU64::get),
+            properties: Default::default(),
+        }
     }
 }
 
@@ -251,16 +271,7 @@ pub(super) fn policy(
             let text = tracked.get_as::<String>(key).ok_or_else(invalid)?;
             let row: TrackedDatabaseRow = row(&text)?;
             require(row.database_id == id)?;
-            let sync = row.sync_settings;
-            Ok((
-                id,
-                SyncSettings {
-                    sync_enabled: sync.sync_enabled,
-                    sync_on_commit: sync.sync_on_commit,
-                    interval_seconds: sync.interval_seconds.map(NonZeroU64::get),
-                    properties: Default::default(),
-                },
-            ))
+            Ok((id, row.sync_settings.into()))
         })
         .collect()
 }
@@ -398,6 +409,90 @@ mod tests {
         assert_deleted::<SignerMappingRow>(&tx, SIGNER_MAPPINGS, &mapping_key).await?;
         assert_deleted::<TrackedDatabaseRow>(&tx, TRACKED_DATABASES, &database_key).await?;
         assert_deleted::<TrackedIdentityRow>(&tx, TRACKED_IDENTITIES, name).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_rows_repair_missing_description() -> Result<()> {
+        use crate::account::{AccountKey, TrackedDatabase, TrackedIdentity};
+
+        let (instance, signer, _) = super::super::tests::fixture().await?;
+        let target = signer.account_id().clone();
+        let held = signer.key_id();
+        let unknown = PublicKey::random();
+        let tx = super::super::transaction(&instance, &signer).await?;
+        let mappings = tx
+            .get_store::<Table<SignerMappingRow>>(SIGNER_MAPPINGS)
+            .await?;
+        for key_id in [&held, &unknown] {
+            mappings
+                .set(
+                    format!("{target}:{key_id}"),
+                    SignerMappingRow {
+                        database_id: target.clone(),
+                        key_id: key_id.clone(),
+                        sigkey: None,
+                    },
+                )
+                .await?;
+        }
+        tx.commit().await?;
+
+        let tx = super::super::transaction(&instance, &signer).await?;
+        let before = inventory(&tx).await?;
+        assert!(before.keys.is_empty());
+        assert!(before.credentials.is_none());
+        assert!(before.last_login.is_none());
+        let point = probe(&tx, &target, std::slice::from_ref(&held)).await?;
+        assert!(point.keys.is_empty());
+        let mut after = before.clone();
+        after.keys.insert(
+            held.to_string(),
+            AccountKey {
+                key_id: held.clone(),
+                display_name: Some("repaired".into()),
+                created_at: 42,
+                last_used: Some(43),
+                is_default: true,
+                database_sigkeys: HashMap::new(),
+            },
+        );
+        let sync = SyncSettings::enabled().with_interval(60);
+        after.databases.insert(
+            target.to_string(),
+            TrackedDatabase {
+                database_id: target.clone(),
+                key_id: held.clone(),
+                sync_settings: sync.clone(),
+            },
+        );
+        after.identities.insert(
+            "work".into(),
+            TrackedIdentity {
+                root_id: target.clone(),
+                status: IdentityStatus::Pending,
+                key_id: held.clone(),
+                requested_key_id: held.clone(),
+                requested_permission: Permission::Write(0),
+                sync_settings: sync,
+            },
+        );
+        assert!(!stage(&tx, &before, &before).await?);
+        assert!(stage(&tx, &before, &after).await?);
+        let commit = tx.commit().await?;
+        assert!(!instance.get(&commit).await?.in_subtree(SIGNER_MAPPINGS));
+
+        let tx = super::super::transaction(&instance, &signer).await?;
+        let state = inventory(&tx).await?;
+        assert_eq!(state.keys.len(), 1);
+        let key = &state.keys[&held.to_string()];
+        assert_eq!(key.display_name.as_deref(), Some("repaired"));
+        assert_eq!(key.database_sigkeys.get(&target), Some(&None));
+        assert!(!key.is_default);
+        let point = probe(&tx, &target, &[held, unknown]).await?;
+        assert_eq!(point.keys.len(), 1);
+        assert_eq!(state.databases, after.databases);
+        assert_eq!(state.identities, after.identities);
         Ok(())
     }
 

@@ -26,9 +26,8 @@ use crate::{
     transaction::TransactionError::{EntryValidationFailed, LocalAccountStateConflict},
 };
 
-#[cfg(test)]
 pub(crate) mod fixture;
-mod rows;
+pub(crate) mod rows;
 #[cfg(test)]
 use fixture::transaction;
 #[cfg(test)]

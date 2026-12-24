@@ -1,0 +1,113 @@
+use super::*;
+
+async fn until(condition: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !condition() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("publication did not advance");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn cancelling_after_sql_commit_and_account_promotion_keeps_publication() -> Result<()> {
+    use crate::backend::{VerificationStatus, database::Sqlite};
+    let temp = tempfile::tempdir()?;
+    let (instance, initial) = Instance::create_backend(
+        Box::new(Sqlite::open(temp.path().join("publication.db")).await?),
+        NewAccount::passwordless("owner"),
+    )
+    .await?;
+    drop(initial);
+    instance.enable_working_fixture();
+    let observer = instance.login_account("owner", "").await?;
+    let mut writer = instance.login_account("owner", "").await?;
+    let view = &observer.working.as_ref().unwrap().state;
+    let revision = || observer.key_view.read().unwrap().revision;
+    let key = writer.get_default_key()?;
+    let target = ID::from_bytes("target");
+    let root = working_root(&instance, writer.account().id()).await?;
+    let engine = instance.require_local_engine()?;
+    let before = engine.verified_snapshot(&root).await?;
+    let previous = revision();
+    let pause = view.sampling.lock().await;
+    // The revision changes under the tree lock, after durable commit. Hold
+    // only the observer's reader slot so the writer cannot acknowledge yet.
+    tokio::select! {
+        result = writer.map_key(&key, &target, SigKey::from_pubkey(&key)) => panic!("early reply: {result:?}"),
+        _ = until(|| revision() > previous) => {}
+    }
+    assert_ne!(engine.verified_snapshot(&root).await?, before);
+    assert_eq!(observer.find_key(&target)?, None);
+    drop(pause);
+    until(|| observer.find_key(&target).ok().flatten().is_some()).await;
+
+    let account = writer.account().database();
+    writer.set_reference("app", "target", &target).await?;
+    let tip = account.snapshot().await?.tips()[0].clone();
+    instance
+        .demote_to_unverified(account.root_id(), &tip)
+        .await?;
+    assert_eq!(
+        engine.get_verification_status(&tip).await?,
+        VerificationStatus::Unverified
+    );
+    let previous = revision();
+    let pause = view.sampling.lock().await;
+    tokio::select! {
+        result = account.verify() => panic!("early verification: {result:?}"),
+        _ = until(|| revision() > previous) => {}
+    }
+    assert_eq!(
+        engine.get_verification_status(&tip).await?,
+        VerificationStatus::Verified
+    );
+    assert!(observer.find_key(&target).is_err());
+    drop(pause);
+    until(|| observer.find_key(&target).ok().flatten().is_some()).await;
+    assert_eq!(observer.find_key(&target)?, Some(key));
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_proof_contention_retries_without_stale_fill() -> Result<()> {
+    let (instance, observer) = working_session().await?;
+    let mut writer = instance.login_account("owner", "").await?;
+    let view = &observer.working.as_ref().unwrap().state;
+    let key = writer.get_default_key()?;
+    let target = ID::from_bytes("target");
+    let earlier = observer.read_local_state().await?;
+    let before = observer.key_view.read().unwrap().revision;
+    let pause = view.sampling.lock().await;
+    let write = writer.map_key(&key, &target, SigKey::from_pubkey(&key));
+    let contend = async {
+        until(|| observer.key_view.read().unwrap().revision > before).await;
+        let busy = instance
+            .tree_lock(observer.account().id())
+            .lock_owned()
+            .await;
+        drop(pause);
+        busy
+    };
+    let (result, busy) = tokio::join!(write, contend);
+    result?;
+    assert!(
+        observer.find_key(&target).is_err(),
+        "an unknown read must retire mappings"
+    );
+    drop(busy);
+    until(|| observer.find_key(&target).ok().flatten().is_some()).await;
+    assert_eq!(observer.find_key(&target)?, Some(key.clone()));
+    assert!(
+        view.finish_sample(before, Ok(earlier))
+            .is_err_and(|error| error.is_conflict())
+    );
+    assert_eq!(observer.find_key(&target)?, Some(key.clone()));
+    // A full inventory, including a negative point lookup, repairs a view.
+    observer.key_view.write().unwrap().keys = None;
+    assert!(observer.tracked_database(&target).await?.is_none());
+    assert_eq!(observer.find_key(&target)?, Some(key));
+    Ok(())
+}
