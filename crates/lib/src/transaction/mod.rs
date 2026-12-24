@@ -47,14 +47,17 @@ use crate::{
         types::{AuthInfo, SigKey},
         validation::AuthValidator,
     },
-    backend::{RecordMutations, RecordRange, RecordView, VerificationStatus},
+    backend::{RecordMutations, RecordRange, RecordView},
     constants::{ENTRY_TIMESTAMPS, INDEX, ROOT, SETTINGS},
     crdt::{CRDT, Codec, Doc, doc::Value},
     entry::{Entry, EntryBuilder, ID},
     height::HeightStrategy,
-    instance::WriteSource,
+    instance::EntryWrite,
     store::{ProjectionDescriptor, RecordProjection, Registry, SettingsStore, StoreError, state},
 };
+
+#[cfg(test)]
+use crate::backend::VerificationStatus;
 
 #[cfg(test)]
 type SnapshotPause = (
@@ -1947,32 +1950,10 @@ impl Transaction {
             }
         }
 
-        let verification_status = VerificationStatus::Verified;
-
-        // Get the entry's ID
         let id = entry.id();
-
-        // Write entry through Instance which handles backend storage and callback dispatch
-        if let Some(guard) = guard {
-            instance
-                .put_entry_under_tree_lock(
-                    guard,
-                    self.db.root_id(),
-                    verification_status,
-                    entry.clone(),
-                    WriteSource::Local,
-                )
-                .await?;
-        } else {
-            instance
-                .put_entry(
-                    self.db.root_id(),
-                    verification_status,
-                    entry.clone(),
-                    WriteSource::Local,
-                )
-                .await?;
-        }
+        instance
+            .write_entry(self.db.root_id(), entry, EntryWrite::Commit, guard)
+            .await?;
 
         Ok(id)
     }

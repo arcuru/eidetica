@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
     Instance, Result,
-    backend::{BackendError, BackendImpl, VerificationStatus},
+    account::local_db,
+    backend::{BackendImpl, VerificationStatus},
     entry::{Entry, ID},
     sync::{error::SyncError, protocol::SyncRequest},
 };
@@ -15,7 +16,7 @@ use crate::{
 /// Only genesis determines locality. Never decode the marker: unknown or
 /// malformed state must stay local too, even before a login points at it.
 pub(crate) fn require_network_genesis(entry: &Entry) -> Result<()> {
-    if entry.in_subtree(crate::constants::LOCAL_ACCOUNT_STATE) && entry.root().is_none() {
+    if local_db::marked(entry) {
         return Err(SyncError::PermissionDenied("Instance-local database".into()).into());
     }
     Ok(())
@@ -23,13 +24,10 @@ pub(crate) fn require_network_genesis(entry: &Entry) -> Result<()> {
 
 /// Cold pulls and imports may lack genesis. Other read failures are not absence.
 pub(crate) async fn require_network_root(instance: &Instance, root: &ID) -> Result<()> {
-    match instance.get(root).await {
-        Ok(entry) => require_network_genesis(&entry),
-        Err(crate::Error::Backend(error)) if matches!(&*error, BackendError::EntryNotFound { id } if id == root) => {
-            Ok(())
-        }
-        Err(error) => Err(error),
+    if local_db::genesis(instance, root).await?.is_some() {
+        return Err(SyncError::PermissionDenied("Instance-local database".into()).into());
     }
+    Ok(())
 }
 
 /// A signed claim can name intermediate databases that have not themselves

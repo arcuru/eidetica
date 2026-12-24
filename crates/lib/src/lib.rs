@@ -242,6 +242,10 @@ impl Error {
     pub fn is_conflict(&self) -> bool {
         match self {
             Error::Instance(base_err) => base_err.is_already_exists(),
+            Error::Transaction(error) => matches!(
+                **error,
+                transaction::TransactionError::LocalAccountStateConflict
+            ),
             _ => false,
         }
     }

@@ -2,23 +2,51 @@
 use super::*;
 use crate::{
     Entry, NewAccount, Snapshot,
+    auth::{AuthKey, AuthSettings, SigKey},
     backend::{VerificationStatus, database::InMemory},
-    crdt::Doc,
+    constants::{LOCAL_ACCOUNT_STATE, SETTINGS},
+    crdt::{Codec, Doc},
     store::DocStore,
 };
 
-pub(super) async fn marked_database(instance: &Instance) -> Result<Database> {
-    Database::create_with_init(
-        instance,
-        instance.signing_key()?.clone(),
-        Doc::new(),
-        async |tx| {
-            // The marker's presence matters, not whether its contents can be decoded.
-            tx.update_subtree(crate::constants::LOCAL_ACCOUNT_STATE, vec![0xff])
-                .await
-        },
-    )
-    .await
+pub(super) async fn seed_verified_entry(instance: &Instance, entry: Entry) -> Result<ID> {
+    let engine = instance.require_local_engine()?;
+    let id = entry.id();
+    engine.put(entry).await?;
+    engine
+        .update_verification_status(&id, VerificationStatus::Verified)
+        .await?;
+    Ok(id)
+}
+
+pub(super) async fn seed_marked_history(instance: &Instance) -> Result<(ID, ID)> {
+    let key = instance.signing_key()?;
+    let pubkey = key.public_key();
+    let mut auth = AuthSettings::new();
+    auth.add_key(&pubkey, AuthKey::active(None, Permission::Admin(0)))?;
+    let mut settings = Doc::new();
+    settings.set("auth", auth.as_doc().clone());
+
+    // Model pre-existing local history without going through admission or verification.
+    // Genesis is local even when the marker payload cannot be decoded.
+    let root = Entry::root_builder()
+        .set_subtree_data(SETTINGS, settings.encode()?)
+        .set_subtree_data(LOCAL_ACCOUNT_STATE, vec![0xff])
+        .build()?
+        .with_auth(|auth| auth.key = SigKey::from_pubkey(&pubkey))
+        .sign(key)?;
+    let root = seed_verified_entry(instance, root).await?;
+    let mut data = Doc::new();
+    data.set("label", "child");
+    let child = Entry::builder(root.clone())
+        .add_parent(root.clone())
+        .set_height(1)
+        .set_subtree_data("data", data.encode()?)
+        .build()?
+        .with_auth(|auth| auth.key = SigKey::from_pubkey(&pubkey))
+        .sign(key)?;
+    let child = seed_verified_entry(instance, child).await?;
+    Ok((root, child))
 }
 
 #[tokio::test]
@@ -32,21 +60,15 @@ async fn local_account_genesis_blocks_sync_despite_stale_enablement() -> Result<
     let (instance, _) =
         Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
             .await?;
-    let db = marked_database(&instance).await?;
+    let (root, child) = seed_marked_history(&instance).await?;
+    let db = Database::open(&instance, &root).await?;
+    let root = db.root_id();
     let key = instance.signing_key()?;
     let control = Database::create(&instance, key.clone(), Doc::new()).await?;
     // A later write to a similarly named store cannot reclassify ordinary history.
     let tx = control.new_transaction().await?;
-    tx.update_subtree(crate::constants::LOCAL_ACCOUNT_STATE, vec![0xff])
-        .await?;
+    tx.update_subtree(LOCAL_ACCOUNT_STATE, vec![0xff]).await?;
     tx.commit().await?;
-    let root = db.root_id();
-    let tx = db.new_transaction().await?;
-    tx.get_store::<DocStore>("rows")
-        .await?
-        .set_string("label", "child")
-        .await?;
-    let child = tx.commit().await?;
     let engine = instance.require_local_engine()?;
     assert_eq!(
         engine.verified_snapshot(root).await?,
