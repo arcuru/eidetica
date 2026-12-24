@@ -1674,6 +1674,7 @@ impl Instance {
                 }
                 .into());
             }
+            crate::sync::utils::require_network_genesis(entry)?;
         }
         if entries.is_empty() {
             return Ok(crate::database::VerifyReport::default());
@@ -1683,6 +1684,8 @@ impl Instance {
         // `verify`, which acquires its own lock for verification and publication.
         {
             let guard = self.tree_lock(tree_id).lock_owned().await;
+            // Descendant-only batches must respect a retained genesis too.
+            crate::sync::utils::require_network_root(self, tree_id).await?;
             let mut count = 0;
             let mut ingestion = Ok(());
             for entry in entries {

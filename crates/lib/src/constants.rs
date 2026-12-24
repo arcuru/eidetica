@@ -16,6 +16,9 @@ pub const INDEX: &str = "_index";
 /// TODO: Improve root entry marking.
 pub const ROOT: &str = "_root";
 
+/// Presence in genesis reserves this tree for Instance-local Account state.
+pub(crate) const LOCAL_ACCOUNT_STATE: &str = "_local_account_state";
+
 /// System database name for Instance configuration and management
 pub const INSTANCE: &str = "_instance";
 

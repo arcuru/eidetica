@@ -78,6 +78,9 @@ mod pull {
         key: &PublicKey,
     ) -> Result<Snapshot> {
         let backend = instance.require_local_engine()?;
+        super::super::utils::require_network_root(instance, tree)
+            .await
+            .map_err(|_| denied())?;
         if backend.snapshot(tree).await?.is_empty() {
             match backend.get(tree).await {
                 Err(e) if e.is_not_found() => return Ok(Snapshot::EMPTY),

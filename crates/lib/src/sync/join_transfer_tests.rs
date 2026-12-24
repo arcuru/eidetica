@@ -30,6 +30,7 @@ use crate::{
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    GetRoot,
     Put,
     Promote,
     WatchSnapshot,
@@ -118,6 +119,15 @@ impl BackendImpl for FaultBackend {
         Ok(())
     }
     async fn get(&self, id: &ID) -> Result<Entry> {
+        if self
+            .fault
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(op, root)| matches!(op, Fault::GetRoot) && root == id)
+        {
+            return Err(std::io::Error::other("injected root lookup failure").into());
+        }
         self.inner.get(id).await
     }
     async fn get_verification_status(&self, id: &ID) -> Result<VerificationStatus> {
@@ -366,6 +376,62 @@ async fn exchange_with_access(
     drop(sync);
     task.await.unwrap();
     result
+}
+
+#[tokio::test]
+async fn join_transfer_checks_genesis_before_storage() -> Result<()> {
+    let (source, ordinary, entries) = source().await?;
+    let (local, sync, fault) = destination(Arc::new(InMemory::new())).await?;
+    *fault.lock().unwrap() = Some((Fault::GetRoot, ordinary.clone()));
+    let error = local
+        .put_remote_entries(&ordinary, entries.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("injected root lookup failure"));
+    *fault.lock().unwrap() = None;
+    assert!(local.get(&ordinary).await.unwrap_err().is_not_found());
+    exchange(&sync, &ordinary, bootstrap(&ordinary, &entries)).await?;
+
+    let db = super::verified_tests::marked_database(&source).await?;
+    let tree = db.root_id();
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("data")
+        .await?
+        .set_string("label", "child")
+        .await?;
+    let child = tx.commit().await?;
+    let batch = vec![source.get(&child).await?, source.get(tree).await?];
+    use super::{
+        handler::{SyncHandler, SyncHandlerImpl},
+        protocol::{RequestContext, SyncRequest},
+    };
+    let handler = SyncHandlerImpl::new(local.clone(), sync.sync_tree_root_id().clone());
+    let push = SyncRequest::SendEntries(batch.clone());
+    assert!(matches!(
+        handler
+            .handle_request(&push, &RequestContext::default())
+            .await,
+        SyncResponse::Error(_)
+    ));
+    assert!(local.put_remote_entries(tree, batch.clone()).await.is_err());
+    assert!(
+        exchange(&sync, tree, bootstrap(tree, &batch))
+            .await
+            .is_err()
+    );
+    for id in [tree, &child] {
+        assert!(local.get(id).await.unwrap_err().is_not_found());
+    }
+    // A descendant alone must be refused when the receiver owns genesis.
+    local.backend().put(source.get(tree).await?).await?;
+    assert!(
+        local
+            .put_remote_entries(tree, vec![source.get(&child).await?])
+            .await
+            .is_err()
+    );
+    assert!(local.get(&child).await.unwrap_err().is_not_found());
+    Ok(())
 }
 
 #[tokio::test]
