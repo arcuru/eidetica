@@ -1,10 +1,5 @@
 //! [`RemoteBackend`]: the seam backed by a service connection.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
-
 use async_trait::async_trait;
 
 use super::{Backend, MergeSlice};
@@ -12,8 +7,8 @@ use crate::{
     Result,
     auth::SigKey,
     backend::{
-        InstanceMetadata, RecordMutations, RecordPage, RecordRange, RecordView, StagingToken,
-        StoreStateRequest, VerificationStatus,
+        BackendError, InstanceMetadata, RecordMutations, RecordPage, RecordRange, RecordView,
+        StagingToken, StoreStateRequest, VerificationStatus,
     },
     entry::{Entry, ID},
     instance::WriteSource,
@@ -36,23 +31,38 @@ use crate::{
 /// `get` derives its gating tree server-side from the fetched entry, so it
 /// passes `ID::default()` as the (waved-through) request root.
 ///
-/// Views onto published record sets are server-issued opaque tokens that carry no database of
-/// their own, so `views` remembers which database each token was resolved
-/// against and every later record read is routed back to it.
+/// Published record views carry their own database route alongside the opaque
+/// server token, so the backend need not retain routes for discarded views.
 #[derive(Debug, Clone)]
 pub struct RemoteBackend {
     conn: RemoteConnection,
     identity: Option<SigKey>,
-    views: Arc<Mutex<BTreeMap<String, ID>>>,
+}
+
+const RECORD_VIEW_PREFIX: &str = "remote-view:";
+
+fn routed_view(database: &ID, token: &str) -> RecordView {
+    RecordView {
+        namespace_id: format!("{RECORD_VIEW_PREFIX}{database}:{token}"),
+    }
+}
+
+fn record_view_route(view: &RecordView) -> Result<(ID, &str)> {
+    let (database, token) = view
+        .namespace_id
+        .strip_prefix(RECORD_VIEW_PREFIX)
+        .and_then(|route| route.split_once(':'))
+        .filter(|(database, token)| !database.is_empty() && !token.is_empty())
+        .ok_or(BackendError::InvalidStoreStateView)?;
+    let database = ID::parse(database).map_err(|_| BackendError::InvalidStoreStateView)?;
+    // This is routing metadata, not authorization. The daemon still checks
+    // the acting identity and binds the unmodified token to its own context.
+    Ok((database, token))
 }
 
 impl RemoteBackend {
     pub fn new(conn: RemoteConnection, identity: Option<SigKey>) -> Self {
-        Self {
-            conn,
-            identity,
-            views: Arc::new(Mutex::new(BTreeMap::new())),
-        }
+        Self { conn, identity }
     }
 
     /// The acting identity for authenticated RPCs: the bound per-handle
@@ -68,17 +78,11 @@ impl RemoteBackend {
 #[async_trait]
 impl Backend for RemoteBackend {
     async fn resolve_store_state(&self, request: &StoreStateRequest) -> Result<Option<RecordView>> {
-        let view = self
+        let token = self
             .conn
             .resolve_store_state(self.identity(), request.clone())
             .await?;
-        if let Some(token) = &view {
-            self.views
-                .lock()
-                .unwrap()
-                .insert(token.clone(), request.database.clone());
-        }
-        Ok(view.map(|namespace_id| RecordView { namespace_id }))
+        Ok(token.map(|token| routed_view(&request.database, &token)))
     }
 
     async fn begin_store_state_staging(&self, request: StoreStateRequest) -> Result<StagingToken> {
@@ -141,16 +145,12 @@ impl Backend for RemoteBackend {
     }
 
     async fn publish_store_state(&self, token: StagingToken) -> Result<RecordView> {
-        let database = token.target.database.clone();
-        let namespace_id = self
+        let database = token.target.database;
+        let view_token = self
             .conn
-            .publish_store_state(token.target.database, self.identity(), token.namespace_id)
+            .publish_store_state(database.clone(), self.identity(), token.namespace_id)
             .await?;
-        self.views
-            .lock()
-            .unwrap()
-            .insert(namespace_id.clone(), database);
-        Ok(RecordView { namespace_id })
+        Ok(routed_view(&database, &view_token))
     }
 
     async fn abort_store_state(&self, token: StagingToken) -> Result<()> {
@@ -164,20 +164,9 @@ impl Backend for RemoteBackend {
         view: &RecordView,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        let database = self
-            .views
-            .lock()
-            .unwrap()
-            .get(&view.namespace_id)
-            .cloned()
-            .ok_or(crate::backend::BackendError::InvalidStoreStateView)?;
+        let (database, token) = record_view_route(view)?;
         self.conn
-            .store_state_record_get(
-                database,
-                self.identity(),
-                view.namespace_id.clone(),
-                key.to_vec(),
-            )
+            .store_state_record_get(database, self.identity(), token.to_owned(), key.to_vec())
             .await
     }
 
@@ -188,18 +177,12 @@ impl Backend for RemoteBackend {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<RecordPage> {
-        let database = self
-            .views
-            .lock()
-            .unwrap()
-            .get(&view.namespace_id)
-            .cloned()
-            .ok_or(crate::backend::BackendError::InvalidStoreStateView)?;
+        let (database, token) = record_view_route(view)?;
         self.conn
             .store_state_record_scan(
                 database,
                 self.identity(),
-                view.namespace_id.clone(),
+                token.to_owned(),
                 range.clone(),
                 after.map(ToOwned::to_owned),
                 u32::try_from(limit).unwrap_or(u32::MAX),
@@ -372,5 +355,101 @@ impl Backend for RemoteBackend {
 
     fn remote_connection(&self) -> Option<RemoteConnection> {
         Some(self.conn.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::{
+        Instance, NewAccount,
+        backend::{CacheScope, ProjectionDescriptor, StoreStateLifecycle, database::InMemory},
+        service::ServiceServer,
+    };
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)] // Unix sockets
+    async fn record_views_route_without_backend_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let socket = dir.path().join("record-views.sock");
+        let (server, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+                .await?;
+        let daemon = ServiceServer::bind(server, &socket).await?;
+        let (shutdown, wait) = tokio::sync::watch::channel(());
+        let server_task = tokio::spawn(daemon.run(wait));
+
+        let client = Instance::connect(format!("unix://{}", socket.display())).await?;
+        let mut admin = client.login_account("admin", "").await?;
+        let (db, _) = admin.new_database().build().await?;
+        let conn = client.remote_connection().unwrap();
+        let identity = db.auth_identity().cloned().expect("keyed database");
+        let request = StoreStateRequest {
+            database: db.root_id().clone(),
+            store: "records".to_owned(),
+            lifecycle: StoreStateLifecycle::Derived,
+            scope: CacheScope::Shared,
+            projection: ProjectionDescriptor {
+                name: "test-records".to_owned(),
+                version: 0,
+            },
+            source_key: b"tips".to_vec(),
+        };
+        let writer = RemoteBackend::new(conn.clone(), Some(identity.clone()));
+        let staging = writer.begin_store_state_staging(request.clone()).await?;
+        let (key, value) = (b"key".to_vec(), b"value".to_vec());
+        writer
+            .stage_store_state_records(&staging, [(key.clone(), Some(value.clone()))].into())
+            .await?;
+        let published = writer.publish_store_state(staging).await?;
+        let resolved = writer
+            .resolve_store_state(&request)
+            .await?
+            .expect("cache hit");
+        drop(writer);
+
+        // A new handle shares the authenticated socket, not any backend-local route history.
+        let reader = RemoteBackend::new(conn, Some(identity));
+        for view in [published, resolved] {
+            assert_eq!(
+                reader.store_state_record_get(&view, &key).await?,
+                Some(value.clone())
+            );
+            let page = reader
+                .store_state_record_scan(&view, &RecordRange::default(), None, 10)
+                .await?;
+            assert_eq!(page.records, vec![(key.clone(), value.clone())]);
+        }
+
+        for namespace_id in [
+            "raw-token".to_owned(),
+            format!("{RECORD_VIEW_PREFIX}{}", request.database),
+            "remote-view::token".to_owned(),
+            "remote-view:invalid-cid:token".to_owned(),
+            format!("{RECORD_VIEW_PREFIX}{}:", request.database),
+        ] {
+            let malformed = RecordView { namespace_id };
+            assert!(
+                reader
+                    .store_state_record_get(&malformed, &key)
+                    .await
+                    .unwrap_err()
+                    .is_invalid_store_state_view()
+            );
+            assert!(
+                reader
+                    .store_state_record_scan(&malformed, &RecordRange::default(), None, 10)
+                    .await
+                    .unwrap_err()
+                    .is_invalid_store_state_view()
+            );
+        }
+
+        let _ = shutdown.send(());
+        server_task.await.unwrap()?;
+        Ok(())
     }
 }
