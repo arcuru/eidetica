@@ -2722,9 +2722,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v0_2_server_rejects_legacy_and_wrong_revision() {
+    async fn v0_4_server_rejects_legacy_and_wrong_revision() {
         let (socket, _shutdown, _task, _instance) = start_test_server().await;
-        for revision in [None, Some(0), Some(1), Some(u32::MAX)] {
+        for revision in [None, Some(0), Some(1), Some(2), Some(3), Some(u32::MAX)] {
             let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let mut handshake = serde_json::json!({"protocol_version":0});
             if let Some(revision) = revision {
@@ -2735,7 +2735,7 @@ mod tests {
                 if revision.is_some() {
                     let ack: HandshakeAck = read_frame(&mut stream).await.unwrap().unwrap();
                     assert_eq!(ack.protocol_version, 0);
-                    assert_eq!(ack.protocol_revision, 2);
+                    assert_eq!(ack.protocol_revision, 4);
                 }
                 assert!(
                     read_frame::<_, serde_json::Value>(&mut stream)

@@ -58,9 +58,10 @@ use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
 /// `#[non_exhaustive]` protects Rust source compatibility, not the wire.
 pub const PROTOCOL_VERSION: u32 = 0;
 
-/// Breaking revision within unstable v0. Both peers must speak v0.2 for
+/// Breaking revision within unstable v0. Both peers must speak v0.4 for
 /// required Account format and locator publication after login proof.
-pub const PROTOCOL_REVISION: u32 = 2;
+/// Revisions 2 and 3 are reserved for incompatible experimental wire formats.
+pub const PROTOCOL_REVISION: u32 = 4;
 
 /// Maximum frame size: 64 MiB.
 pub const MAX_FRAME_SIZE: u32 = 64 * 1024 * 1024;
@@ -956,14 +957,14 @@ mod tests {
     }
 
     #[test]
-    fn v0_2_known_wire_fixtures_are_pinned() {
+    fn v0_4_known_wire_fixtures_are_pinned() {
         assert_eq!(
             serde_json::to_string(&Handshake {
                 protocol_version: 0,
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":2}"#
+            r#"{"protocol_version":0,"protocol_revision":4}"#
         );
         assert_eq!(
             serde_json::to_string(&HandshakeAck {
@@ -971,7 +972,7 @@ mod tests {
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":2}"#
+            r#"{"protocol_version":0,"protocol_revision":4}"#
         );
         for fixture in [
             r#""GetInstanceMetadata""#,
@@ -1418,7 +1419,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_complete_then_clean_eof() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":2}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":4}"#;
         let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(payload);
         let mut reader = frame.as_slice();
@@ -1435,7 +1436,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_truncated_body() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":2}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":4}"#;
         for received in 0..payload.len() {
             let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
             frame.extend_from_slice(&payload[..received]);

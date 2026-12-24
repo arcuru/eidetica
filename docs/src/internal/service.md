@@ -65,9 +65,10 @@ The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
 
 Each frame is a 4-byte big-endian length prefix followed by a JSON-serialized payload. Maximum frame size is 64 MiB (`MAX_FRAME_SIZE`); frames exceeding this are rejected on both read and write. `write_frame`/`read_frame` handle serialization and framing; `read_frame` returns `None` on clean EOF (before any length-prefix byte) and an `UnexpectedEof` I/O error when the stream ends mid-prefix or mid-payload.
 
-The unstable service protocol is v0.2: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 2`.
+The unstable service protocol is v0.4: handshakes and acknowledgments require `protocol_version: 0` and `protocol_revision: 4`.
 The revision marks the required publication of the Account format and locator after hosted login proof.
-Both the client and the daemon reject a mismatched version or revision before login or any other operation. This includes v0.1 and legacy v0 peers with no revision field.
+Revisions v0.2 and v0.3 are reserved for incompatible experimental wire formats and must not be reused.
+Both the client and the daemon reject a mismatched version or revision before login or any other operation. This includes v0.1, v0.2, v0.3, and legacy v0 peers with no revision field.
 Upgrade the daemon and all clients that use its socket together. There is no capability negotiation or downgrade.
 The revision bump does not change Snapshot watches, notification coalescing, or the peer-to-peer sync protocol. There is no legacy watch fallback.
 
