@@ -242,7 +242,10 @@ mod tests {
             .get(db.root_id())
             .unwrap()
             .clone();
-        callbacks[0].offer(selected.clone());
+        let super::super::Registration::Watch(callback) = &callbacks[0] else {
+            unreachable!()
+        };
+        callback.offer(selected.clone());
         // Explicitly hold publication's lock across a scheduling opportunity.
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());

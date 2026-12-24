@@ -1,5 +1,5 @@
-//! Private construction and access until there is a storage format and a
-//! session consumer. No marker, backend byte or public option enables this.
+//! Private construction and access. Only fresh fixtures can opt in; neither
+//! a marker, backend byte nor public option enables working storage.
 
 use super::*;
 use crate::{Transaction, account::AccountSigner, database::DatabaseKey};
@@ -96,7 +96,10 @@ pub(crate) async fn provision(instance: &Instance, signer: &AccountSigner) -> Re
 
 /// Take the working cut first. Refresh *every* proof hop against accepted
 /// history after that cut, even for a handle retained across Account edits.
-async fn open(instance: &Instance, signer: &AccountSigner) -> Result<(Database, Snapshot)> {
+pub(crate) async fn open(
+    instance: &Instance,
+    signer: &AccountSigner,
+) -> Result<(Database, Snapshot, Permission)> {
     let root = binding(instance, signer.account_id())
         .await?
         .ok_or(InvalidLocalState)?;
@@ -105,14 +108,20 @@ async fn open(instance: &Instance, signer: &AccountSigner) -> Result<(Database, 
     let identity = identity(signer);
     let _proof = lock_path(instance, path(&identity)?)?;
     let key = fresh_key(instance, signer, identity).await?;
-    resolve_identity_permission(&signer.key_id(), key.identity(), &auth, Some(instance)).await?;
-    Ok((Database::open(instance, &root).await?.with_key(key), cut))
+    let permission =
+        resolve_identity_permission(&signer.key_id(), key.identity(), &auth, Some(instance))
+            .await?;
+    Ok((
+        Database::open(instance, &root).await?.with_key(key),
+        cut,
+        permission,
+    ))
 }
 
 pub(crate) async fn transaction(
     instance: &Instance,
     signer: &AccountSigner,
 ) -> Result<Transaction> {
-    let (database, cut) = open(instance, signer).await?;
+    let (database, cut, _) = open(instance, signer).await?;
     database.new_transaction_at(&cut).await
 }

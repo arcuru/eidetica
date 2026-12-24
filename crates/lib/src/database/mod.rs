@@ -5,7 +5,10 @@
 //! the history and relationships between entries. Database holds a weak reference to its
 //! parent Instance, accessing storage and coordination services through that handle.
 
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{Arc, Weak},
+};
 
 use rand::{Rng, RngCore, distributions::Alphanumeric};
 use serde_json;
@@ -16,7 +19,10 @@ use crate::instance::backend::RemoteBackend;
 use crate::service::client::RemoteConnection;
 use crate::{
     Error, Instance, Result, Snapshot, Transaction, WeakInstance,
-    account::{AccountError, SyncSettings, TrackedDatabase},
+    account::{
+        AccountError, SyncSettings, TrackedDatabase, local_state::LocalAccountState,
+        session::Binding,
+    },
     auth::{
         crypto::{PrivateKey, PublicKey},
         errors::AuthError,
@@ -32,6 +38,13 @@ use crate::{
     store::{SettingsStore, Store},
     sync::DatabaseTicket,
 };
+
+#[derive(Clone, Debug)]
+struct Login {
+    id: String,
+    account: ID,
+    working: Option<Weak<Binding>>,
+}
 
 pub(crate) mod store_tips;
 #[cfg(test)]
@@ -213,7 +226,7 @@ pub struct Database {
     /// Private user context carried only by handles opened or created through
     /// an [`AccountSession`](crate::account::AccountSession) session. This owns caller-local sharing
     /// preferences; ordinary database handles remain context-free.
-    local_account: Option<(String, ID)>,
+    local_account: Option<Login>,
     /// When `false` (default), reads expose only the maximal all-`Verified`
     /// prefix of the DAG (the "Verified frontier"). When `true`, reads also
     /// include `Unverified` entries. `Failed` entries are dropped regardless.
@@ -562,9 +575,18 @@ impl Database {
         }
     }
 
-    pub(crate) fn with_local_account(self, login_id: &str, account_id: &ID) -> Self {
+    pub(crate) fn with_local_account(
+        self,
+        login_id: &str,
+        account_id: &ID,
+        working: Option<Weak<Binding>>,
+    ) -> Self {
         Self {
-            local_account: Some((login_id.to_owned(), account_id.clone())),
+            local_account: Some(Login {
+                id: login_id.to_owned(),
+                account: account_id.clone(),
+                working,
+            }),
             ..self
         }
     }
@@ -1010,9 +1032,9 @@ impl Database {
         if shared {
             crate::sync::utils::require_network_genesis(&self.get_entry(self.root_id()).await?)?;
         }
-        let (login_id, account_id) = self.account()?;
+        let (login, working) = self.account()?;
         let instance = self.instance()?;
-        crate::account::local_state::update(&instance, login_id, |state| {
+        let edit = |state: &mut LocalAccountState| {
             let tracked = state
                 .databases
                 .get_mut(&self.root_id().to_string())
@@ -1021,9 +1043,13 @@ impl Database {
                 })?;
             tracked.sync_settings.sync_enabled = shared;
             Ok(())
-        })
-        .await?;
-        crate::account::local_state::refresh_sync(&instance, login_id, account_id).await?;
+        };
+        if let Some(working) = working {
+            Box::pin(working.state.update(&instance, edit)).await?;
+        } else {
+            crate::account::local_state::update(&instance, &login.id, edit).await?;
+        }
+        crate::account::local_state::refresh_sync(&instance, &login.id, &login.account).await?;
         Ok(())
     }
 
@@ -1069,22 +1095,27 @@ impl Database {
         crate::account::ticket_locator(&self.instance()?, self.root_id()).await
     }
 
-    fn account(&self) -> Result<(&str, &ID)> {
-        self.local_account
+    fn account(&self) -> Result<(&Login, Option<Arc<Binding>>)> {
+        let missing = || AccountError::MissingDatabaseCapability {
+            database_id: self.root_id().clone(),
+        };
+        let login = self.local_account.as_ref().ok_or_else(missing)?;
+        let working = login
+            .working
             .as_ref()
-            .map(|(login, account)| (login.as_str(), account))
-            .ok_or_else(|| {
-                AccountError::MissingDatabaseCapability {
-                    database_id: self.root_id().clone(),
-                }
-                .into()
-            })
+            .map(|weak| weak.upgrade().ok_or_else(missing))
+            .transpose()?;
+        Ok((login, working))
     }
 
     async fn tracked_database(&self) -> Result<TrackedDatabase> {
-        let (login_id, _) = self.account()?;
-        crate::account::local_state::read(&self.instance()?, login_id)
-            .await?
+        let (login, working) = self.account()?;
+        let instance = self.instance()?;
+        let state = match working {
+            Some(working) => Box::pin(working.state.inventory(&instance)).await?,
+            None => crate::account::local_state::read(&instance, &login.id).await?,
+        };
+        state
             .databases
             .get(&self.root_id().to_string())
             .cloned()
@@ -2067,8 +2098,6 @@ impl Database {
     }
 
     pub(crate) async fn verify_with_source(&self, source: WriteSource) -> Result<VerifyReport> {
-        use std::collections::{HashMap, HashSet, VecDeque};
-
         let instance = self.instance()?;
 
         // Hold the per-tree write lock through frontier publication so the
@@ -2087,6 +2116,22 @@ impl Database {
             return Err(AccountError::InvalidLocalState.into());
         }
 
+        if instance.observes_account(self.root_id()) {
+            let db = self.clone();
+            return tokio::spawn(async move { db.verify_locked(instance, guard, source).await })
+                .await
+                .map_err(std::io::Error::other)?;
+        }
+        self.verify_locked(instance, guard, source).await
+    }
+
+    async fn verify_locked(
+        &self,
+        instance: Instance,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        source: WriteSource,
+    ) -> Result<VerifyReport> {
+        use std::collections::{HashMap, HashSet, VecDeque};
         // Suppress the access-time auto-verify hook for the whole pass:
         // validation reads the database (delegation → settings → tips) and
         // must not recurse back into verification.

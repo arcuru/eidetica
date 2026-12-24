@@ -447,6 +447,71 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn managed_login_repairs_projection_after_committed_preference_edit() -> Result<()> {
+        use tokio::time::{Duration, sleep, timeout};
+
+        let (instance, initial) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("first"))
+                .await?;
+        drop(initial);
+        instance.enable_working_fixture();
+        let mut session = instance.login_account("first", "").await?;
+        let account = session.account().id().clone();
+        let key = session.get_default_key()?;
+        let target = session.create_database(Doc::new(), &key).await?;
+        let root = target.root_id();
+
+        // Keep the background settings timer from repairing the projection first.
+        tokio::time::pause();
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let projected = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            AccountSyncManager::new(&tx)
+                .get_combined_settings(root)
+                .await
+        };
+        let durable = || async {
+            let policy = local_db::policy(&instance, &account).await?;
+            Ok::<_, Error>(policy.rows.get(root).cloned())
+        };
+        let disabled = SyncSettings::disabled();
+        let enabled = SyncSettings::enabled();
+        assert_eq!(projected().await?, Some(disabled.clone()));
+
+        timeout(Duration::from_secs(5), async {
+            {
+                let reconciliation = sync.reconciliation.lock().await;
+                let update = session.set_sync_preferences(root, true, false, None);
+                tokio::pin!(update);
+                tokio::select! {
+                    result = &mut update => panic!("edit finished before projection was released: {result:?}"),
+                    observed = async {
+                        while durable().await?.as_ref() != Some(&enabled) {
+                            sleep(Duration::from_millis(100)).await;
+                        }
+                        Ok::<_, Error>(())
+                    } => observed?,
+                }
+                // Fault the device read, not the already committed policy write.
+                let lock = instance.tree_lock(&account).lock_owned().await;
+                drop(reconciliation);
+                let result = update.await;
+                drop(lock);
+                assert!(result.unwrap_err().is_conflict());
+            }
+            assert_eq!(durable().await?, Some(enabled.clone()));
+            assert_eq!(projected().await?, Some(disabled));
+            drop(session);
+            drop(instance.login_account("first", "").await?);
+            assert_eq!(projected().await?, Some(enabled));
+            Ok(())
+        })
+        .await
+        .expect("preference edit or login retry timed out")
+    }
+
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn legacy_zero_cadence_restart_reprojects_without_rewriting_logins() -> Result<()> {
