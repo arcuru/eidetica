@@ -166,7 +166,7 @@ async fn working_logins_share_mappings_with_distinct_custody() -> Result<()> {
             .as_ref()
             .unwrap()
             .state
-            .finish_sample(revision, Ok(stale))
+            .finish_sample(revision, stale)
             .is_err_and(|e| e.is_conflict())
     );
     assert!(observer.key_mapping(&app, id).is_err());
@@ -187,6 +187,41 @@ async fn working_logins_share_mappings_with_distinct_custody() -> Result<()> {
     assert!(target.is_shared().await.is_err());
     assert!(target.stop_sharing().await.is_err());
     signed_write(&target, &app, "after-logout").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_is_shared_does_not_keep_login_alive() -> Result<()> {
+    use futures_util::FutureExt;
+
+    let (instance, mut owner) = working_session().await?;
+    let account = owner.account().id().clone();
+    let root = working_root(&instance, &account).await?;
+    let key = owner.get_default_key()?;
+    let target = owner.create_database(Doc::new(), &key).await?;
+    target.share().await?;
+    assert_eq!(instance.write_callback_count(&account), 1);
+    assert_eq!(instance.write_callback_count(&root), 1);
+
+    // Pause inventory without borrowing or retaining the login's binding.
+    let view = owner.working.as_ref().unwrap().state.clone();
+    let pause = view.sampling.lock().await;
+    let pending = tokio::task::unconstrained(target.is_shared());
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+
+    owner.logout()?;
+    assert_eq!(instance.write_callback_count(&account), 0);
+    assert_eq!(instance.write_callback_count(&root), 0);
+    assert!(matches!(
+        target.is_shared().now_or_never(),
+        Some(Err(Error::Account(error)))
+            if matches!(*error, AccountError::MissingDatabaseCapability { .. })
+    ));
+
+    drop(pause);
+    assert!(pending.await?);
+    signed_write(&target, &key, "after-logout").await?;
     Ok(())
 }
 
