@@ -359,6 +359,7 @@ impl Sync {
     /// # Returns
     /// A `DatabaseTicket` containing the database ID and transport address hints.
     pub async fn create_ticket(&self, database_id: &ID) -> Result<DatabaseTicket> {
+        super::utils::require_network_root(&self.instance()?, database_id).await?;
         let mut ticket = DatabaseTicket::new(database_id.clone());
         let addresses = self.get_all_server_addresses().await?;
         for (transport_type, address) in addresses {

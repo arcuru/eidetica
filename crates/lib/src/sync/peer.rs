@@ -137,6 +137,7 @@ impl Sync {
     /// # }
     /// ```
     pub async fn register_sync_peer(&self, info: SyncPeerInfo) -> Result<SyncHandle> {
+        super::utils::require_network_root(&self.instance()?, &info.tree_id).await?;
         let (txn, guard) = self.peer_address_transaction().await?;
         let peer_mgr = PeerManager::new(&txn);
 
@@ -240,6 +241,7 @@ impl Sync {
     /// A Result indicating success or an error.
     pub async fn add_tree_sync(&self, peer_pubkey: &PublicKey, tree_root_id: &ID) -> Result<()> {
         let instance = self.instance()?;
+        super::utils::require_network_root(&instance, tree_root_id).await?;
         self.sync_tree.snapshot().await?;
         let guard = instance
             .tree_lock(self.sync_tree.root_id())

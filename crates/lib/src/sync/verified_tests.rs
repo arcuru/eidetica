@@ -7,6 +7,172 @@ use crate::{
     store::DocStore,
 };
 
+pub(super) async fn marked_database(instance: &Instance) -> Result<Database> {
+    Database::create_with_init(
+        instance,
+        instance.signing_key()?.clone(),
+        Doc::new(),
+        async |tx| {
+            // The marker's presence matters, not whether its contents can be decoded.
+            tx.update_subtree(crate::constants::LOCAL_ACCOUNT_STATE, vec![0xff])
+                .await
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn local_account_genesis_blocks_sync_despite_stale_enablement() -> Result<()> {
+    use super::{
+        account_sync_manager::AccountSyncManager,
+        handler::{SyncHandler, SyncHandlerImpl},
+        peer_manager::PeerManager,
+        protocol::{RequestContext, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
+    };
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await?;
+    let db = marked_database(&instance).await?;
+    let key = instance.signing_key()?;
+    let control = Database::create(&instance, key.clone(), Doc::new()).await?;
+    // A later write to a similarly named store cannot reclassify ordinary history.
+    let tx = control.new_transaction().await?;
+    tx.update_subtree(crate::constants::LOCAL_ACCOUNT_STATE, vec![0xff])
+        .await?;
+    tx.commit().await?;
+    let root = db.root_id();
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("rows")
+        .await?
+        .set_string("label", "child")
+        .await?;
+    let child = tx.commit().await?;
+    let engine = instance.require_local_engine()?;
+    assert_eq!(
+        engine.verified_snapshot(root).await?,
+        Snapshot::new(vec![child.clone()])
+    );
+
+    let sync = Sync::new(instance.clone()).await?;
+    let peer = PublicKey::random();
+    sync.register_peer(&peer, None).await?;
+    // Seed stale settings and routing below the public admission checks.
+    let tx = sync.sync_tree.new_transaction().await?;
+    for tree in [root, control.root_id()] {
+        AccountSyncManager::new(&tx)
+            .set_combined_settings(tree, &crate::account::SyncSettings::on_commit())
+            .await?;
+    }
+    PeerManager::new(&tx).add_tree_sync(&peer, root).await?;
+    tx.commit().await?;
+    let sync = Sync::load(instance.clone(), sync.sync_tree_root_id()).await?;
+    let handler = SyncHandlerImpl::new(instance.clone(), sync.sync_tree_root_id().clone());
+    let available = handler.get_available_trees().await;
+    assert!(
+        available
+            .iter()
+            .any(|info| &info.tree_id == control.root_id())
+    );
+    assert!(!available.iter().any(|info| &info.tree_id == root));
+    for tree in [root, control.root_id()] {
+        for our_tips in [Snapshot::EMPTY, Snapshot::new(vec![tree.clone()])] {
+            let auth = SyncRequestAuth::try_sign(
+                key,
+                &instance.id(),
+                tree,
+                &our_tips,
+                &[],
+                instance.clock().now_millis(),
+            )?;
+            let request = SyncRequest::SyncTree(SyncTreeRequest {
+                tree_id: tree.clone(),
+                our_tips,
+                peer_pubkey: None,
+                requesting_key: Some(key.public_key()),
+                requesting_key_name: Some("owner".into()),
+                requested_permission: None,
+                metadata: None,
+                auth: Some(auth),
+                dependency_path: vec![],
+                bounds: None,
+            });
+            assert_eq!(
+                utils::check_outgoing_request(&instance, &request)
+                    .await
+                    .is_ok(),
+                tree != root
+            );
+            let reply = handler
+                .handle_request(&request, &RequestContext::default())
+                .await;
+            if tree == root {
+                assert_eq!(
+                    reply,
+                    SyncResponse::Error(format!("Tree not found: {root}"))
+                );
+            } else {
+                assert!(
+                    matches!(
+                        reply,
+                        SyncResponse::Bootstrap(_) | SyncResponse::Incremental(_)
+                    ),
+                    "{reply:?}"
+                );
+            }
+        }
+    }
+    let passive = SyncRequest::PassiveRead {
+        tree_id: root.clone(),
+        agent: control.root_id().clone(),
+        tips: Snapshot::EMPTY,
+        auth: SyncRequestAuth::try_sign_passive(
+            key,
+            &instance.id(),
+            root,
+            control.root_id(),
+            &Snapshot::EMPTY,
+            instance.clock().now_millis(),
+        )?,
+    };
+    assert!(
+        utils::check_outgoing_request(&instance, &passive)
+            .await
+            .is_err()
+    );
+    assert!(
+        matches!(sync.create_ticket(root).await, Err(crate::Error::Sync(e)) if matches!(*e, SyncError::PermissionDenied(_)))
+    );
+    assert!(sync.add_tree_sync(&peer, root).await.is_err());
+    assert!(
+        sync.register_sync_peer(SyncPeerInfo {
+            peer_pubkey: peer,
+            tree_id: root.clone(),
+            addresses: vec![],
+            auth: None,
+            display_name: None
+        })
+        .await
+        .is_err()
+    );
+    assert!(sync.tree_pull_tips(root).await.is_err());
+    // A peer that already has genesis cannot get just the child, even on retry.
+    assert!(
+        utils::require_verified_entries(engine.as_ref(), &[engine.get(&child).await?])
+            .await
+            .is_err()
+    );
+    assert!(
+        utils::collect_ancestors_to_send(engine.as_ref(), &[child], std::slice::from_ref(root))
+            .await
+            .is_err()
+    );
+    let (commands, _receiver) = mpsc::channel(1);
+    sync.background_tx.set(commands).unwrap();
+    sync.on_local_write(&db).await?;
+    assert!(sync.queue.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn verified_sync_owns_per_peer_checkpoints_independently_of_application_view() -> Result<()> {
     let (instance, mut owner) =

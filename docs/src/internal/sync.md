@@ -26,6 +26,14 @@ application opts into an unverified read view. Received Entries are still stored
 Unverified: a sender's acceptance is not evidence of the receiver's acceptance.
 The receiver runs its own validation. See the [verification contract](../design/verification.md).
 
+The `_local_account_state` subtree in a database's genesis reserves that database
+for Instance-local Account state. Its presence alone excludes the entire tree
+from sync, regardless of the marker bytes, verification status, sharing settings
+or whether a login references it. A later entry cannot change this decision.
+Cold pulls can request an unknown root, but the receiver checks the supplied
+genesis before storing the batch. A read failure is not evidence of absence.
+This rule neither creates local state databases nor changes existing history.
+
 The internal write hook owns a checkpoint per peer and database, independently
 of application notifications. The first queueing includes the Verified ancestry;
 later queueing walks from the current Verified frontier to the last queued one.

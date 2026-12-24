@@ -310,6 +310,8 @@ impl SyncHandlerImpl {
                 break;
             }
             // Explicit local serving choices win, including policy read errors.
+            super::utils::require_network_genesis(&backend.get(child).await?)
+                .map_err(|_| SyncError::PermissionDenied(format!("Tree not found: {child}")))?;
             let sync_tree = self.get_sync_tree().await?;
             let txn = sync_tree.new_transaction().await?;
             if AccountSyncManager::new(&txn)
@@ -604,6 +606,7 @@ impl SyncHandler for SyncHandlerImpl {
                 }
 
                 let mut stored_count = 0usize;
+                let mut denied = false;
                 for (tree_id, tree_entries) in by_tree {
                     let batch_size = tree_entries.len();
                     // Entries arrive over the wire without per-entry signature
@@ -614,6 +617,11 @@ impl SyncHandler for SyncHandlerImpl {
                         Ok(_) => {
                             stored_count += batch_size;
                             debug!(tree_id = %tree_id, requested = batch_size, stored = batch_size, "Stored entries");
+                        }
+                        Err(Error::Sync(error))
+                            if matches!(*error, SyncError::PermissionDenied(_)) =>
+                        {
+                            denied = true;
                         }
                         Err(e) => {
                             error!(tree_id = %tree_id, error = %e, "Failed to store entries batch");
@@ -626,7 +634,9 @@ impl SyncHandler for SyncHandlerImpl {
                     stored = stored_count,
                     "Completed entry synchronization"
                 );
-                if count <= 1 {
+                if denied {
+                    SyncResponse::Error("Entry import denied".into())
+                } else if count <= 1 {
                     SyncResponse::Ack
                 } else {
                     SyncResponse::Count(stored_count)
@@ -759,6 +769,14 @@ impl SyncHandlerImpl {
             Ok(i) => i,
             Err(_) => return false, // Fail closed
         };
+
+        // Neither direct preferences nor inherited policy override genesis.
+        let Ok(genesis) = instance.get(tree_id).await else {
+            return false;
+        };
+        if super::utils::require_network_genesis(&genesis).is_err() {
+            return false;
+        }
 
         let signing_key = match instance.signing_key() {
             Ok(k) => k.clone(),
@@ -1115,26 +1133,9 @@ impl SyncHandlerImpl {
             return SyncResponse::Error(format!("Tree not found: {tree_id}"));
         }
 
-        // Get the root entry (to verify tree exists)
         let instance = match self.instance() {
             Ok(i) => i,
             Err(e) => return SyncResponse::Error(format!("Instance dropped: {e}")),
-        };
-        let _root_entry = match instance.backend().get(tree_id).await {
-            Ok(entry) => entry,
-            Err(e) if e.is_not_found() => {
-                warn!(
-                    tree_id = %tree_id,
-                    requesting_key = ?requesting_key,
-                    requesting_key_name = ?requesting_key_name,
-                    "Bootstrap request rejected: a user has this tree marked sync-enabled but the backend has no root entry for it"
-                );
-                return SyncResponse::Error(format!("Tree not found: {tree_id}"));
-            }
-            Err(e) => {
-                error!(tree_id = %tree_id, error = %e, "Failed to get root entry");
-                return SyncResponse::Error(format!("Failed to get tree root: {e}"));
-            }
         };
 
         // Check if database has authentication configured

@@ -6,11 +6,80 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
-    Result,
-    backend::{BackendImpl, VerificationStatus},
+    Instance, Result,
+    backend::{BackendError, BackendImpl, VerificationStatus},
     entry::{Entry, ID},
-    sync::error::SyncError,
+    sync::{error::SyncError, protocol::SyncRequest},
 };
+
+/// Only genesis determines locality. Never decode the marker: unknown or
+/// malformed state must stay local too, even before a login points at it.
+pub(crate) fn require_network_genesis(entry: &Entry) -> Result<()> {
+    if entry.in_subtree(crate::constants::LOCAL_ACCOUNT_STATE) && entry.root().is_none() {
+        return Err(SyncError::PermissionDenied("Instance-local database".into()).into());
+    }
+    Ok(())
+}
+
+/// Cold pulls and imports may lack genesis. Other read failures are not absence.
+pub(crate) async fn require_network_root(instance: &Instance, root: &ID) -> Result<()> {
+    match instance.get(root).await {
+        Ok(entry) => require_network_genesis(&entry),
+        Err(crate::Error::Backend(error)) if matches!(&*error, BackendError::EntryNotFound { id } if id == root) => {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A signed claim can name intermediate databases that have not themselves
+/// been fetched. Check the path as well as the requested leaf.
+pub(super) async fn require_network_path(
+    instance: &Instance,
+    tree: &ID,
+    path: &[ID],
+) -> Result<()> {
+    for root in path.iter().chain([tree]) {
+        require_network_root(instance, root).await?;
+    }
+    Ok(())
+}
+
+/// Recheck at dispatch, including empty-tip joins signed outside this process.
+pub(super) async fn check_outgoing_request(
+    instance: &Instance,
+    request: &SyncRequest,
+) -> Result<()> {
+    match request {
+        SyncRequest::SendEntries(entries) => {
+            require_verified_entries(instance.require_local_engine()?.as_ref(), entries).await
+        }
+        SyncRequest::SyncTree(pull) => {
+            require_network_path(instance, &pull.tree_id, &pull.dependency_path).await
+        }
+        SyncRequest::PassiveRead { tree_id, agent, .. } => {
+            require_network_root(instance, tree_id).await?;
+            require_network_root(instance, agent).await
+        }
+        SyncRequest::Handshake(_) => Ok(()),
+    }
+}
+
+/// Outgoing data requires positive evidence, even if the peer already has
+/// genesis. Read it at most once per tree in this batch, never across retries.
+async fn check_outgoing_tree(
+    backend: &dyn BackendImpl,
+    checked: &mut HashSet<ID>,
+    entry: &Entry,
+) -> Result<()> {
+    match entry.root() {
+        Some(root) if checked.insert(root.clone()) => {
+            require_network_genesis(&backend.get(&root).await?)
+        }
+        Some(_) => Ok(()),
+        None => require_network_genesis(entry),
+    }
+}
 
 /// Collect all missing ancestors for given entry IDs using DAG traversal.
 ///
@@ -124,6 +193,7 @@ pub async fn collect_ancestors_to_send(
     their_tips: &[ID],
 ) -> Result<Vec<Entry>> {
     let mut entries_to_send = HashMap::new();
+    let mut checked = HashSet::new();
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     let their_tips_set: HashSet<&ID> = their_tips.iter().collect();
@@ -147,6 +217,7 @@ pub async fn collect_ancestors_to_send(
 
         match backend.get(&entry_id).await {
             Ok(entry) => {
+                check_outgoing_tree(backend, &mut checked, &entry).await?;
                 entries_to_send.insert(entry_id.clone(), entry.clone());
 
                 // Add parents to queue if peer might not have them
@@ -182,6 +253,7 @@ pub(super) async fn require_verified_entries(
     backend: &dyn BackendImpl,
     entries: &[Entry],
 ) -> Result<()> {
+    let mut checked = HashSet::new();
     for entry in entries {
         let status = backend.get_verification_status(&entry.id()).await?;
         if status != VerificationStatus::Verified {
@@ -191,6 +263,7 @@ pub(super) async fn require_verified_entries(
             ))
             .into());
         }
+        check_outgoing_tree(backend, &mut checked, entry).await?;
     }
     Ok(())
 }
