@@ -78,8 +78,8 @@ and [login behavior](../account_credentials.md#available-interfaces).
 
 ### Prepare a separate managed InMemory image
 
-Suppose two logins for one Account map the same key to different targets.
-Converting at first login would miss the other mapping. Repeating conversion at
+Suppose two logins for one Account track different databases.
+Converting at first login would miss the other database. Repeating conversion at
 each login could overwrite a conflicting preference or a newer managed edit.
 Instead, prepare the whole installation from one frozen backup:
 
@@ -100,9 +100,17 @@ Instead, prepare the whole installation from one frozen backup:
 The restore keeps credentials and login timestamps separate. It combines
 identical or disjoint working rows only within the exact Account. Conflicts,
 disabled or inaccessible logins, orphan records, opaque sync properties or a
-missing Account admin prevent **any** output. Resolve the issue on the native
-installation and take a new backup. After interruption, retry from the untouched
-backup. Existing sync history stays in place; Account links and policy are
+missing Account admin prevent **any** output.
+
+Even disjoint mappings for a shared key require identical key descriptions.
+Native logins record their registration time as the root key's creation time.
+Registering the same root key in different seconds therefore causes a conflict.
+There is no supported way to change that timestamp. Keep using native storage
+in this case, rather than editing the backup or dropping a login.
+
+For correctable issues, fix the native installation and take a new backup.
+After interruption, retry from the untouched backup. Existing sync history
+stays in place; Account links and policy are
 rebuilt under current device access before the image is returned.
 
 There is no SQL converter, automatic installation or downgrade. Before resuming

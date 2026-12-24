@@ -166,6 +166,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_restore_holds_different_creation_times_for_one_root_key() -> Result<()> {
+        use std::sync::Arc;
+
+        let clock = Arc::new(crate::FixedClock::new(1_700_000_000_000));
+        let _hold = clock.hold();
+        let (source, owner) = Instance::create_backend_with_clock(
+            Box::new(InMemory::new()),
+            clock.clone(),
+            NewAccount::passwordless("owner"),
+        )
+        .await?;
+        clock.advance(10_000);
+        let signer = owner.get_signing_key(&owner.get_default_key()?)?;
+        owner
+            .admin()
+            .await?
+            .register_account_login(
+                owner.account().id(),
+                signer,
+                NewAccount::passwordless("later"),
+            )
+            .await?;
+        source.login_account("later", "").await?;
+        let engine = source.require_local_engine()?;
+        let native = serde_json::to_value(engine.as_any().downcast_ref::<InMemory>().unwrap())?;
+        assert!(
+            matches!(prepare(&native).await, Err(crate::Error::Account(e))
+            if matches!(*e, AccountError::OfflineRestoreHeld { ref account_id, reason: "conflicting working-state rows" }
+                if account_id == owner.account().id()))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn offline_restore_requires_complete_active_directory_and_admin() -> Result<()> {
         let (source, mut owner) =
             Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
