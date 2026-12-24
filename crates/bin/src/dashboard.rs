@@ -39,6 +39,11 @@ use crate::{
     templates::{self, DatabaseInfo},
 };
 
+#[cfg(feature = "service-read-v1")]
+mod v1;
+#[cfg(feature = "service-read-v1")]
+pub use v1::run_v1;
+
 const COOKIE: &str = "eidetica_dashboard_session";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -63,16 +68,31 @@ pub struct Args {
     port: u16,
 }
 
-pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    if !args.host.is_loopback() {
-        return Err("the standalone dashboard listens on loopback only".into());
+impl Args {
+    fn validate(&self) -> Result<(), &'static str> {
+        if !self.host.is_loopback() {
+            return Err("the standalone dashboard listens on loopback only");
+        }
+        if !self.socket.is_absolute() {
+            return Err("socket path must be absolute");
+        }
+        Ok(())
     }
+
+    async fn listen(&self) -> std::io::Result<(tokio::net::TcpListener, SocketAddr)> {
+        let listener = tokio::net::TcpListener::bind((self.host, self.port)).await?;
+        let addr = listener.local_addr()?;
+        println!("Dashboard listening on http://{addr}");
+        Ok((listener, addr))
+    }
+}
+
+pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    args.validate()?;
     let path = args.socket.to_str().ok_or("socket path must be UTF-8")?;
     let url = format!("unix://{path}");
     timeout(CONNECT_TIMEOUT, Instance::connect(&url)).await??;
-    let listener = tokio::net::TcpListener::bind((args.host, args.port)).await?;
-    let addr = listener.local_addr()?;
-    println!("Dashboard listening on http://{addr}");
+    let (listener, addr) = args.listen().await?;
     let state = Web::new(url, addr, IDLE_TIMEOUT);
     let sweeper = state.sweep();
     let result = axum::serve(listener, router(state)).await;
@@ -189,17 +209,17 @@ fn router(state: Web) -> Router {
         .route("/register", get(register).post(handle_register_submit))
         .route("/health", get(health))
         .route("/stats", get(stats))
-        .layer(middleware::from_fn_with_state(state.clone(), local_host))
+        .layer(middleware::from_fn_with_state(state.address, local_host))
         .layer(CookieManagerLayer::new())
         .with_state(state)
 }
 
-async fn local_host(State(state): State<Web>, request: Request, next: Next) -> Response {
+async fn local_host(State(address): State<SocketAddr>, request: Request, next: Next) -> Response {
     let host = request
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
-    if !matches!(host, Some(host) if host == state.address.to_string() || host == format!("localhost:{}", state.address.port()))
+    if !matches!(host, Some(host) if host == address.to_string() || host == format!("localhost:{}", address.port()))
     {
         return StatusCode::FORBIDDEN.into_response();
     }
