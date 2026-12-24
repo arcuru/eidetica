@@ -156,6 +156,11 @@ async fn live_permission(
     resolve_identity_permission(key, identity, auth, Some(instance)).await
 }
 
+/// Only admission can authorize the single-transaction storage path.
+pub(crate) struct WorkingProof {
+    _locks: Vec<OwnedMutexGuard<()>>,
+}
+
 /// Instance::put_entry is also a raw import boundary. Neither a caller's
 /// Verified label nor a valid historical pin suffices for a working write.
 /// Keep the returned proof locks through storage and status publication.
@@ -164,9 +169,9 @@ pub(crate) async fn admit(
     tree: &ID,
     entry: &Entry,
     write: &EntryWrite,
-) -> Result<Vec<OwnedMutexGuard<()>>> {
+) -> Result<Option<WorkingProof>> {
     if instance.backend().local_engine().is_none() {
-        return Ok(Vec::new()); // The daemon owns admission.
+        return Ok(None); // The daemon owns admission.
     }
     let stored;
     let root = if let Some(id) = entry.root() {
@@ -178,14 +183,14 @@ pub(crate) async fn admit(
             .into());
         }
         let Some(found) = genesis(instance, tree).await? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         stored = found;
         &stored
     } else if marked(entry) {
         entry
     } else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
 
     instance.require_working_storage()?;
@@ -219,5 +224,5 @@ pub(crate) async fn admit(
         }
         rows::validate(entry)?;
     }
-    Ok(proof)
+    Ok(Some(WorkingProof { _locks: proof }))
 }
