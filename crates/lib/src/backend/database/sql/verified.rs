@@ -136,7 +136,12 @@ pub async fn update_verification_status(
                 .sql_context("Failed to remove verified parent tip")?;
         }
         insert_tip(&mut tx, &tree, id).await?;
-        for store in entry.subtrees() {
+        // Deserialized Entries can repeat a Store name. Like repair, publish
+        // one tip per Store without changing which node supplies its parents.
+        let mut stores = entry.subtrees();
+        stores.sort_unstable();
+        stores.dedup();
+        for store in stores {
             for parent in entry.subtree_parents(&store)? {
                 sqlx::query(
                     "DELETE FROM verified_store_tips

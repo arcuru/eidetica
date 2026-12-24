@@ -217,3 +217,40 @@ async fn test_store_snapshot_at_matches_full_cut_through_verification_changes() 
     promote(&join_id).await.unwrap();
     assert_verified_cut(backend, &tree, join_cut.tips(), "join reverified").await;
 }
+
+#[tokio::test]
+async fn test_store_snapshot_at_promotes_entry_with_repeated_store_name() {
+    let backend = test_backend().await;
+    let root = Entry::root_builder()
+        .set_subtree_data(DATA, b"root")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    backend.put_verified(root).await.unwrap();
+
+    let child = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .set_height(1)
+        .set_subtree_data(DATA, b"child")
+        .add_subtree_parent(DATA, tree.clone())
+        .set_subtree_data(SETTINGS, b"settings")
+        .build()
+        .unwrap();
+    // The builder emits one node per Store, but the wire Entry holds a list.
+    let mut wire = serde_json::to_value(&child).unwrap();
+    let stores = wire["subtrees"].as_array_mut().unwrap();
+    stores.insert(0, stores[1].clone());
+    let child: Entry = serde_json::from_value(wire).unwrap();
+    assert_eq!(child.subtrees(), [DATA, SETTINGS, DATA]);
+    child
+        .validate()
+        .expect("repeated Store fixture must validate");
+
+    let tips = [child.id()];
+    backend.put_verified(child).await.unwrap();
+    assert_verified_cut(&*backend, &tree, &tips, "after promotion").await;
+
+    let repair = backend.repair_verification(&tree).await.unwrap();
+    assert_eq!(repair.demoted, 0);
+    assert_verified_cut(&*backend, &tree, &tips, "after repair").await;
+}
