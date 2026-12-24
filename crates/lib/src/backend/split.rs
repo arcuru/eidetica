@@ -425,6 +425,12 @@ impl BackendImpl for SplitBackend {
         self.primary.verified_snapshot_bounded(tree, max_tips).await
     }
 
+    async fn verified_single_tip_contains(&self, tree: &ID, tip: &ID, member: &ID) -> Result<bool> {
+        self.primary
+            .verified_single_tip_contains(tree, tip, member)
+            .await
+    }
+
     async fn non_failed_snapshot(&self, tree: &ID) -> Result<Snapshot> {
         self.primary.non_failed_snapshot(tree).await
     }
