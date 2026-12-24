@@ -525,7 +525,10 @@ mod persistence_tests {
             serde_json::from_value::<InMemory>(future)
                 .unwrap_err()
                 .to_string()
-                .contains(&format!("unsupported persistence version {}", PERSISTENCE_VERSION + 1))
+                .contains(&format!(
+                    "unsupported persistence version {}",
+                    PERSISTENCE_VERSION + 1
+                ))
         );
     }
 

@@ -3923,7 +3923,7 @@ async fn blob_experimental_sql5_refused_without_mutation() {
 }
 
 #[tokio::test]
-async fn blob_experimental_sql6_and_sql7_refused_before_layout_changes() {
+async fn blob_experimental_sql6_through_sql8_refused_before_layout_changes() {
     let Some(db) = TestDatabase::new().await else {
         return;
     };
@@ -3931,7 +3931,11 @@ async fn blob_experimental_sql6_and_sql7_refused_before_layout_changes() {
     let backend = db.open().await.unwrap();
     db.close_backend(backend).await;
     let before = db.catalog().await;
-    for version in [6_i64, 7] {
+    for (version, expected_error) in [
+        (6_i64, "unsupported experimental blob layout"),
+        (7, "unsupported experimental blob layout"),
+        (8, "Unsupported SQL schema version 8"),
+    ] {
         sqlx::query("UPDATE schema_version SET version = $1")
             .bind(version)
             .execute(&db.pool)
@@ -3944,12 +3948,7 @@ async fn blob_experimental_sql6_and_sql7_refused_before_layout_changes() {
             }
             Err(error) => error,
         };
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported experimental blob layout"),
-            "{error}"
-        );
+        assert!(error.to_string().contains(expected_error), "{error}");
         assert_eq!(db.versions().await, [(version,)]);
         assert_eq!(db.catalog().await, before);
     }
@@ -3968,17 +3967,17 @@ async fn blob_missing_required_index_ancestry_refuses_without_writes() {
         .execute("DROP TABLE verified_index_parents")
         .await
         .unwrap();
-    // Pre-replay candidate v8 has blob tables but no ancestry table.
     let content = db.content().await;
-    for version in [8_i64, 7] {
-        if version == 7 {
+    for version in [SCHEMA_VERSION, 9, 7] {
+        if version == 9 {
             db.pool.execute("DROP TABLE blob_pins").await.unwrap();
             db.pool.execute("DROP TABLE blobs").await.unwrap();
-            db.pool
-                .execute("UPDATE schema_version SET version = 7")
-                .await
-                .unwrap();
         }
+        sqlx::query("UPDATE schema_version SET version = $1")
+            .bind(version)
+            .execute(&db.pool)
+            .await
+            .unwrap();
         let catalog = db.catalog().await;
         let error = match db.open().await {
             Ok(backend) => {
@@ -3997,5 +3996,42 @@ async fn blob_missing_required_index_ancestry_refuses_without_writes() {
         assert_eq!(db.catalog().await, catalog);
         assert_eq!(db.content().await, content);
     }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_upgrade_refuses_v9_missing_verified_store_frontier() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    db.close_backend(backend).await;
+    for statement in [
+        "DROP TABLE blob_pins",
+        "DROP TABLE blobs",
+        "DROP TABLE verified_store_tips",
+        "UPDATE schema_version SET version = 9",
+    ] {
+        db.pool.execute(statement).await.unwrap();
+    }
+    let catalog = db.catalog().await;
+    let content = db.content().await;
+    let error = match db.open().await {
+        Ok(backend) => {
+            db.close_backend(backend).await;
+            panic!("SQL v9 opened without its retained Store frontier");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("missing columns in verified_store_tips"),
+        "{error}"
+    );
+    assert_eq!(db.versions().await, [(9,)]);
+    assert_eq!(db.catalog().await, catalog);
+    assert_eq!(db.content().await, content);
     db.cleanup().await;
 }

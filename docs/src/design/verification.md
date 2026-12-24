@@ -401,27 +401,27 @@ advances the relevant counter and supplies an explicit supported forward path.
 Do not renumber existing data or infer a migration merely from integer ordering.
 The current supported matrix is:
 
-| Stored format                                             | Open/load behavior                                                                                                        |
-| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Fresh SQL database (no version row)                       | Initialize schema `10`. This does not repair populated unversioned databases.                                              |
-| Mainline SQL `0`                                          | Conservatively repair Verified state and build the non-Failed frontier; rebuild raw tips.                                 |
-| SQL `2`                                                   | Backfill cache accounting, add empty native account storage, build the non-Failed frontier and rebuild raw tips.          |
-| SQL `3`                                                   | Add empty native account storage, build the non-Failed frontier and rebuild raw tips without cache backfill.              |
-| Mainline SQL `4`                                          | Build the non-Failed frontier and rebuild raw tips; preserve local accounts, cache accounting and trust state.            |
-| SQL `5`                                                   | Rebuild raw main and Store tips, then backfill verified index ancestry.                                                   |
-| SQL `6`                                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
-| SQL `7`                                                   | Backfill Verified Store tips without changing trust decisions.                                                            |
-| SQL `8`                                                   | Refuse the incompatible experimental scoped verification layout.                                                          |
-| SQL `9`                                                   | Add empty blob storage without backfilling history or changing retained tips and index ancestry. |
-| SQL `10`                                                  | Use persisted frontiers, index ancestry and blob storage without history repair or backfill. |
-| SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
-| SQL above `10`, below `0`, or old markers with blob tables | Refuse before schema initialization, even for empty experimental blob tables. |
-| InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `5`. |
-| InMemory `_v: 2`                                          | Reconstruct the non-Failed frontier and child counts; next save writes `5` with empty local accounts and blob storage. |
-| Mainline InMemory `_v: 3`                                 | Reconstruct the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `5`. |
-| InMemory `_v: 4`                                          | Preserve persisted labels, frontiers, child counts and local accounts. Next save writes `5` with empty blob storage. |
-| InMemory `_v: 5`                                          | Preserve persisted state, blob bytes, access times and retention roots. Refuse missing authoritative blob fields. |
-| InMemory other `_v`, or old markers with blob fields     | Refuse without rewriting the input, even if experimental fields are empty. |
+| Stored format                                              | Open/load behavior                                                                                                     |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Fresh SQL database (no version row)                        | Initialize schema `10`. This does not repair populated unversioned databases.                                          |
+| Mainline SQL `0`                                           | Conservatively repair Verified state and build the non-Failed frontier; rebuild raw tips.                              |
+| SQL `2`                                                    | Backfill cache accounting, add empty native account storage, build the non-Failed frontier and rebuild raw tips.       |
+| SQL `3`                                                    | Add empty native account storage, build the non-Failed frontier and rebuild raw tips without cache backfill.           |
+| Mainline SQL `4`                                           | Build the non-Failed frontier and rebuild raw tips; preserve local accounts, cache accounting and trust state.         |
+| SQL `5`                                                    | Rebuild raw main and Store tips, then backfill verified index ancestry.                                                |
+| SQL `6`                                                    | Backfill verified index ancestry without changing trust decisions.                                                     |
+| SQL `7`                                                    | Backfill Verified Store tips without changing trust decisions.                                                         |
+| SQL `8`                                                    | Refuse the incompatible experimental scoped verification layout.                                                       |
+| SQL `9`                                                    | Add empty blob storage without backfilling history or changing retained tips and index ancestry.                       |
+| SQL `10`                                                   | Use persisted frontiers, index ancestry and blob storage without history repair or backfill.                           |
+| SQL `1`, or any SQL database containing `verified_prefix`  | Refuse the unsupported prefix-tracking candidate before schema initialization.                                         |
+| SQL above `10`, below `0`, or old markers with blob tables | Refuse before schema initialization, even for empty experimental blob tables.                                          |
+| InMemory absent `_v` or explicit `_v: 0`                   | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `5`.               |
+| InMemory `_v: 2`                                           | Reconstruct the non-Failed frontier and child counts; next save writes `5` with empty local accounts and blob storage. |
+| Mainline InMemory `_v: 3`                                  | Reconstruct the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `5`.   |
+| InMemory `_v: 4`                                           | Preserve persisted labels, frontiers, child counts and local accounts. Next save writes `5` with empty blob storage.   |
+| InMemory `_v: 5`                                           | Preserve persisted state, blob bytes, access times and retention roots. Refuse missing authoritative blob fields.      |
+| InMemory other `_v`, or old markers with blob fields       | Refuse without rewriting the input, even if experimental fields are empty.                                             |
 
 SQL migration preserves immutable Entry bytes, parent/subtree records and instance
 metadata/secrets. The v6 upgrade rebuilds raw tips from the existing relationships,
