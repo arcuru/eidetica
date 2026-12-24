@@ -1,19 +1,25 @@
-//! Admission for the Instance-local working database. A portable Account owns
+//! Admission and policy reads for the Instance-local working database. A portable Account owns
 //! the Auth, but neither its history nor the login directory owns the binding.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedMutexGuard;
 
 use super::AccountError::InvalidLocalState;
 use crate::{
-    Entry, ID, Instance, Result, Snapshot,
+    Database, Entry, Error, ID, Instance, Result, Snapshot,
+    account::SyncSettings,
     auth::{
-        AuthSettings, DelegatedTreeRef, DelegationStep, Permission, PermissionBounds, PublicKey,
-        SigKey, TreeReference,
-        validation::{delegation::MAX_DELEGATION_STEPS, permissions::resolve_identity_permission},
+        AuthError, AuthSettings, DelegatedTreeRef, DelegationStep, KeyHint, Permission,
+        PermissionBounds, PublicKey, SigKey, TreeReference,
+        validation::{
+            delegation::{DelegationResolver, MAX_DELEGATION_STEPS},
+            permissions::{resolve_identity_permission, select_effective_permission},
+        },
         verify_entry_signature,
     },
-    backend::BackendError,
+    backend::{BackendError, VerificationStatus},
     constants::{LOCAL_ACCOUNT_STATE, ROOT, SETTINGS},
     crdt::{Codec, Doc},
     instance::EntryWrite,
@@ -21,7 +27,7 @@ use crate::{
 };
 
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 mod rows;
 #[cfg(test)]
 use fixture::transaction;
@@ -60,6 +66,78 @@ async fn binding(instance: &Instance, account: &ID) -> Result<Option<ID>> {
         return Err(InvalidLocalState.into());
     }
     Ok(Some(locator.root))
+}
+
+/// Validate the bound root and select its cut while holding its tree lock.
+async fn bound_cut(
+    instance: &Instance,
+    account: &ID,
+    root: &ID,
+) -> Result<(AuthSettings, Snapshot)> {
+    let engine = instance.require_local_engine()?;
+    let entry = engine.get(root).await?;
+    let (owner, auth) = owner(instance, &entry)?;
+    let cut = engine.verified_snapshot(root).await?;
+    if owner != *account
+        || entry.id_ref() != root
+        || cut.is_empty()
+        || engine.get_verification_status(root).await? != VerificationStatus::Verified
+        || engine.non_failed_snapshot(root).await? != cut
+    {
+        return Err(InvalidLocalState.into());
+    }
+    Ok((auth, cut))
+}
+
+/// Failure to establish Read does not erase a known set of direct policies.
+#[derive(Default, Debug)]
+pub(crate) struct Policy {
+    pub rows: BTreeMap<ID, SyncSettings>,
+    pub retry: Option<Error>,
+}
+
+/// Read policy for one exact Account. A missing binding has no opinion. A
+/// denied device still supplies explicit disables for its bound tracking keys.
+pub(crate) async fn policy(instance: &Instance, account: &ID) -> Result<Policy> {
+    let Some(root) = binding(instance, account).await? else {
+        return Ok(Policy::default());
+    };
+    let _guard = instance.tree_lock(&root).lock_owned().await;
+    let (auth, cut) = bound_cut(instance, account, &root).await?;
+    let tx = Database::open(instance, &root)
+        .await?
+        .new_transaction_at(&cut)
+        .await?;
+    // Fold the ordinary verified Doc for presence (including tombstones).
+    // Table JSON values remain opaque until device authorization.
+    let tracked: Doc = tx.get_full_state(rows::TRACKED_DATABASES).await?;
+    let read = device_read(instance, account, &auth).await;
+    Ok(Policy {
+        rows: rows::policy(&tracked, matches!(read, Ok(true)))?,
+        retry: read.err(),
+    })
+}
+
+async fn device_read(instance: &Instance, account: &ID, auth: &AuthSettings) -> Result<bool> {
+    // Never wait on a second lock while holding the working root lock.
+    let _account_guard = instance
+        .tree_lock(account)
+        .try_lock_owned()
+        .map_err(|_| LocalAccountStateConflict)?;
+    // Enforce the working root's delegation floor as well as current Read.
+    let step = DelegationStep {
+        tree: account.clone(),
+        tips: Vec::new(),
+    };
+    let device = instance.id();
+    match DelegationResolver::new()
+        .resolve_live_delegation_path(&[step], &KeyHint::from_pubkey(&device), auth, instance)
+        .await
+    {
+        Ok(grants) => Ok(select_effective_permission(&grants, &device).is_some()),
+        Err(Error::Auth(error)) if matches!(*error, AuthError::KeyNotFound { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn marked(entry: &Entry) -> bool {

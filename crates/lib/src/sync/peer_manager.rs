@@ -505,11 +505,13 @@ impl<'a> PeerManager<'a> {
     /// tracked parent dependency edges when the database has no direct setting.
     pub(super) async fn inherited_settings(
         &self,
+        instance: &crate::Instance,
         database_id: &ID,
         user_mgr: &super::account_sync_manager::AccountSyncManager<'_>,
     ) -> Result<Option<crate::account::SyncSettings>> {
         let dependencies = self.txn.get_store::<DocStore>(DEPENDENCIES_SUBTREE).await?;
         let all = dependencies.get_all().await?;
+        let inventory = super::account::Inventory::current(instance).await?;
         let mut current = vec![database_id.clone()];
         let mut seen = std::collections::HashSet::new();
         let mut inherited = Vec::new();
@@ -517,11 +519,15 @@ impl<'a> PeerManager<'a> {
             if !seen.insert(candidate.clone()) {
                 continue;
             }
-            if let Some(settings) = user_mgr.get_combined_settings(&candidate).await? {
+            if let Some(settings) = user_mgr
+                .effective_settings(&candidate, inventory.as_ref())
+                .await?
+            {
                 if candidate == *database_id {
                     return Ok(Some(settings));
                 }
                 inherited.push(settings);
+                continue; // A direct policy also ends this branch of inheritance.
             }
             for parent in all.keys() {
                 let Ok(parent_id) = ID::parse(parent) else {
@@ -898,7 +904,7 @@ mod tests {
         peers.add_dependency(&parent_b, &dependency).await.unwrap();
 
         let inherited = peers
-            .inherited_settings(&dependency, &users)
+            .inherited_settings(&instance, &dependency, &users)
             .await
             .unwrap()
             .unwrap();
@@ -911,11 +917,19 @@ mod tests {
             .await
             .unwrap();
         let direct = peers
-            .inherited_settings(&dependency, &users)
+            .inherited_settings(&instance, &dependency, &users)
             .await
             .unwrap()
             .unwrap();
         assert!(!direct.sync_enabled, "direct settings must take precedence");
+
+        let nested = ID::from_bytes("nested");
+        peers.add_dependency(&dependency, &nested).await.unwrap();
+        let inherited = peers
+            .inherited_settings(&instance, &nested, &users)
+            .await
+            .unwrap();
+        assert_eq!(inherited, Some(direct), "do not skip a disabled ancestor");
     }
 
     #[tokio::test]
@@ -943,7 +957,7 @@ mod tests {
         peers.add_dependency(&parent, &dependency).await.unwrap();
         assert!(
             !peers
-                .inherited_settings(&dependency, &users)
+                .inherited_settings(&instance, &dependency, &users)
                 .await
                 .unwrap()
                 .unwrap()
@@ -959,7 +973,7 @@ mod tests {
             .await
             .unwrap();
         peers
-            .inherited_settings(&dependency, &users)
+            .inherited_settings(&instance, &dependency, &users)
             .await
             .expect_err("an invalid direct policy must not enable inherited serving");
     }

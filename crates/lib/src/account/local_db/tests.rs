@@ -74,6 +74,83 @@ async fn edit(tx: Transaction, signer: &AccountSigner) -> Result<ID> {
 }
 
 #[tokio::test]
+async fn policy_uses_current_device_read_and_tracks_only_live_keys() -> Result<()> {
+    let (instance, signer, account) = native().await?;
+    let account_id = signer.account_id();
+    assert!(
+        matches!(policy(&instance, account_id).await, Err(Error::Backend(error))
+            if matches!(*error, BackendError::LocalAccountStorageUnsupported))
+    );
+    instance.enable_working_fixture();
+    assert!(policy(&instance, account_id).await?.rows.is_empty());
+
+    let device = instance.id();
+    let tx = account.new_transaction().await?;
+    tx.get_settings()?.revoke_auth_key(&device).await?;
+    tx.commit().await?;
+    provision(&instance, &signer).await?;
+    assert!(policy(&instance, account_id).await?.rows.is_empty());
+
+    let kept = ID::from_dagcbor_bytes(b"kept");
+    let removed = ID::from_dagcbor_bytes(b"removed");
+    let tx = transaction(&instance, &signer).await?;
+    let table = tx
+        .get_store::<Table<serde_json::Value>>(rows::TRACKED_DATABASES)
+        .await?;
+    for (target, interval) in [(&kept, 60), (&removed, 120)] {
+        table
+            .set(
+                target.to_string(),
+                serde_json::json!({
+                    "database_id": target,
+                    "key_id": signer.key_id(),
+                    "sync_settings": {
+                        "sync_enabled": true,
+                        "sync_on_commit": true,
+                        "interval_seconds": interval,
+                    },
+                }),
+            )
+            .await?;
+    }
+    tx.commit().await?;
+    let tx = transaction(&instance, &signer).await?;
+    let table = tx
+        .get_store::<Table<serde_json::Value>>(rows::TRACKED_DATABASES)
+        .await?;
+    assert!(table.delete(removed.to_string()).await?);
+    tx.commit().await?;
+
+    let disabled = BTreeMap::from([(kept.clone(), SyncSettings::disabled())]);
+    assert_eq!(policy(&instance, account_id).await?.rows, disabled);
+    let tx = account.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&device, AuthKey::active(None, Permission::Read))
+        .await?;
+    let grant = tx.commit().await?;
+    instance.demote_to_unverified(account_id, &grant).await?;
+    assert_eq!(policy(&instance, account_id).await?.rows, disabled);
+    account.verify().await?;
+    assert_eq!(
+        policy(&instance, account_id).await?.rows,
+        BTreeMap::from([(kept, SyncSettings::on_commit().with_interval(60))])
+    );
+
+    let lock = instance.tree_lock(account_id).lock_owned().await;
+    let failed = policy(&instance, account_id).await?;
+    assert!(failed.retry.unwrap().is_conflict());
+    assert_eq!(failed.rows, disabled);
+    drop(lock);
+    let tx = account.new_transaction().await?;
+    tx.get_settings()?.revoke_auth_key(&device).await?;
+    tx.commit().await?;
+    let denied = policy(&instance, account_id).await?;
+    assert!(denied.retry.is_none());
+    assert_eq!(denied.rows, disabled);
+    Ok(())
+}
+
+#[tokio::test]
 async fn racing_admins_share_a_binding_and_only_the_winner_can_grow() -> Result<()> {
     let (instance, owner, account) = native().await?;
     instance.enable_working_fixture();
@@ -245,6 +322,7 @@ async fn native_and_broken_bindings_never_provision_over_a_present_record() -> R
                 .await?
         );
         assert!(provision(&instance, &signer).await.is_err());
+        assert!(policy(&instance, signer.account_id()).await.is_err());
         assert_eq!(engine.local_account_record(&name).await?, Some(bad));
     }
     assert!(edit(stale, &signer).await.is_err());
@@ -389,6 +467,7 @@ async fn pending_working_writes_are_not_promoted_by_generic_verification() -> Re
     assert!(local.verify().await.is_err());
     assert_eq!(local.snapshot().await?, Snapshot::from([root.clone()]));
     assert!(transaction(&instance, &signer).await.is_err());
+    assert!(policy(&instance, signer.account_id()).await.is_err());
     assert!(edit(local.new_transaction().await?, &signer).await.is_err());
     assert_eq!(
         instance

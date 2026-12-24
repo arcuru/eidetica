@@ -163,6 +163,8 @@ pub(crate) struct InstanceInternal {
     /// Synchronization module for this database instance
     /// TODO: Overengineered, Sync can be created by default but disabled
     sync: std::sync::OnceLock<Arc<Sync>>,
+    /// Serializes startup and lets native preference writers wait for publication.
+    sync_startup: tokio::sync::Mutex<()>,
     /// Single-use request state outlives handlers and listener restarts.
     spent_request_nonces: SpentRequestNonces,
     /// Public instance metadata (device identity, system database IDs)
@@ -743,6 +745,7 @@ impl Instance {
             backend,
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_startup: tokio::sync::Mutex::new(()),
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: None,
@@ -941,6 +944,7 @@ impl Instance {
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_startup: tokio::sync::Mutex::new(()),
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
@@ -994,6 +998,7 @@ impl Instance {
                 backend: Arc::new(LocalBackend::new(Arc::clone(&backend))),
                 clock: Arc::clone(&clock),
                 sync: std::sync::OnceLock::new(),
+                sync_startup: tokio::sync::Mutex::new(()),
                 spent_request_nonces: SpentRequestNonces::default(),
                 metadata: InstanceMetadata {
                     id: device_id.clone(),
@@ -1034,6 +1039,7 @@ impl Instance {
             backend: Arc::new(LocalBackend::new(backend)),
             clock,
             sync: std::sync::OnceLock::new(),
+            sync_startup: tokio::sync::Mutex::new(()),
             spent_request_nonces: SpentRequestNonces::default(),
             metadata,
             secrets: Some(secrets),
@@ -1372,18 +1378,13 @@ impl Instance {
 
     /// Initializes the Sync module for this instance.
     ///
-    /// Enables synchronization operations for this instance. This method is idempotent;
-    /// calling it multiple times has no effect.
+    /// Concurrent calls share one successful initialization. If the initializer
+    /// is cancelled, another call can retry.
     ///
     /// # Errors
     /// Returns an error if the sync settings database cannot be created or if device key
     /// generation/storage fails.
     pub async fn enable_sync(&self) -> Result<()> {
-        // Check if there is an existing Sync already loaded
-        if self.inner.sync.get().is_some() {
-            return Ok(());
-        }
-
         // A remote Instance must not run sync client-side: building a Sync
         // here would spin up a background sync engine that drives RPCs against
         // the daemon's backend — duplicating (and racing) the daemon's own
@@ -1401,6 +1402,11 @@ impl Instance {
         // `InstanceAdmin` so a client can enable sync remotely.
         #[cfg(all(unix, feature = "service"))]
         if self.remote_connection().is_some() {
+            return Ok(());
+        }
+
+        let _startup = self.inner.sync_startup.lock().await;
+        if self.inner.sync.get().is_some() {
             return Ok(());
         }
 
@@ -1426,19 +1432,15 @@ impl Instance {
             sync
         };
 
-        let sync_arc = Arc::new(sync);
+        #[cfg(test)]
+        tests::pause_sync_startup().await;
 
-        // Initialize the sync engine (no transports registered yet)
-        // Users should call register_transport() to add transports
+        // No awaits from engine startup through publication: cancellation
+        // must not strand a running coordinator or a registered callback.
+        let sync_arc = Arc::new(sync);
         sync_arc.start_background_sync()?;
 
-        // Sync wants to observe writes across *every* tree, including
-        // trees created after this point — there's no fixed tree set to
-        // register per-db callbacks against, so this is one of the few
-        // legitimate uses of `register_global_write_callback`. Idempotent
-        // because `enable_sync` early-returns at the top if sync is
-        // already initialized (`self.inner.sync.get().is_some()`); without
-        // that guard this would register a duplicate hook every call.
+        // Observe writes across every tree, including trees not yet created.
         let sync_for_callback = Arc::clone(&sync_arc);
         self.register_global_write_callback(move |source, database| {
             let sync = Arc::clone(&sync_for_callback);
@@ -1452,7 +1454,10 @@ impl Instance {
             }
         });
 
-        let _ = self.inner.sync.set(sync_arc);
+        self.inner
+            .sync
+            .set(sync_arc)
+            .expect("sync initializer holds the startup lock");
         Ok(())
     }
 
@@ -1465,6 +1470,17 @@ impl Instance {
     /// An `Option` containing an `Arc<Sync>` if the Sync module is initialized.
     pub fn sync(&self) -> Option<Arc<Sync>> {
         self.inner.sync.get().map(Arc::clone)
+    }
+
+    /// After a native preference write, wait for any startup scan that may
+    /// have read the old state. If startup has not begun (or was cancelled),
+    /// its next scan will read the durable write instead.
+    pub(crate) async fn sync_after_startup(&self) -> Option<Arc<Sync>> {
+        if let Some(sync) = self.sync() {
+            return Some(sync);
+        }
+        let _startup = self.inner.sync_startup.lock().await;
+        self.sync()
     }
 
     /// Flush all pending sync operations.
@@ -1584,12 +1600,21 @@ impl Instance {
     }
 
     // Native installations never opt in by presenting a locator or marker.
-    pub(crate) fn require_working_storage(&self) -> Result<()> {
+    pub(crate) fn uses_working_storage(&self) -> bool {
         #[cfg(test)]
-        if self.inner.working_fixture.get().is_some() {
-            return Ok(());
+        {
+            self.inner.working_fixture.get().is_some()
         }
-        Err(BackendError::LocalAccountStorageUnsupported.into())
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn require_working_storage(&self) -> Result<()> {
+        self.uses_working_storage()
+            .then_some(())
+            .ok_or_else(|| BackendError::LocalAccountStorageUnsupported.into())
     }
 
     /// Serialize mutation, selected-frontier publication and watch registration.

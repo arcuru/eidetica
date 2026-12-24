@@ -548,13 +548,29 @@ impl Sync {
             return Ok(());
         }
 
+        let instance = self.instance()?;
+        let tree_id = database.root_id();
+        // Don't turn projection commits into another Account inventory pass.
+        if tree_id == self.sync_tree_root_id() {
+            return Ok(());
+        }
+
         // Look up combined settings for this database
         let tx = self.sync_tree.new_transaction().await?;
         let user_mgr = AccountSyncManager::new(&tx);
         let peer_mgr = PeerManager::new(&tx);
 
+        // Most writes have no recipients. Do not scan private Account state
+        // for them or for roots that cannot participate in peer sync.
+        let peers = peer_mgr.get_tree_peers(tree_id).await?;
+        if peers.is_empty()
+            || super::utils::require_network_genesis(&instance.get(tree_id).await?).is_err()
+        {
+            return Ok(());
+        }
+
         let combined_settings = match peer_mgr
-            .inherited_settings(database.root_id(), &user_mgr)
+            .inherited_settings(&instance, tree_id, &user_mgr)
             .await?
         {
             Some(settings) => settings,
@@ -576,22 +592,9 @@ impl Sync {
             return Ok(());
         }
 
-        // Get list of peers for this database
-        let peers = peer_mgr.get_tree_peers(database.root_id()).await?;
-
-        if peers.is_empty() {
-            debug!(database_id = %database.root_id(), "No peers configured for database");
-            return Ok(());
-        }
-
         // Sync owns its checkpoints, not the application's delivered events.
         // Read after taking the cursor lock so concurrent hook tasks cannot
         // regress a checkpoint by processing an older event after a newer one.
-        let tree_id = database.root_id();
-        let instance = self.instance()?;
-        if super::utils::require_network_genesis(&instance.get(tree_id).await?).is_err() {
-            return Ok(());
-        }
         let mut cursors = self.write_cursors.lock().await;
         let latest = instance
             .require_local_engine()?
@@ -608,27 +611,6 @@ impl Sync {
             *cursor = latest.clone();
         }
 
-        Ok(())
-    }
-
-    /// Initialize combined settings for all users.
-    ///
-    /// This is called during Sync initialization. For new sync trees (just created),
-    /// it scans native local login records to register existing users. For existing
-    /// sync trees (loaded), it updates combined settings for already-tracked users.
-    pub(super) async fn initialize_account_settings(&self) -> Result<()> {
-        self.reconcile_account_settings().await
-    }
-
-    /// Reconcile native installation logins at startup. Subsequent supported
-    /// preference writes call `sync_account` for their exact login directly.
-    /// Activation tokens suppress unchanged combined-setting writes.
-    pub(crate) async fn reconcile_account_settings(&self) -> Result<()> {
-        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-        for (login_id, account_info) in crate::account::local_logins::records(&instance).await? {
-            self.sync_account(&login_id, &account_info.account_id)
-                .await?;
-        }
         Ok(())
     }
 
