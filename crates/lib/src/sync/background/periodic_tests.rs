@@ -8,9 +8,11 @@ use crate::{
     account::types::SyncSettings,
     auth::{AuthKey, Permission},
     backend::database::InMemory,
-    crdt::Doc,
+    crdt::{Doc, doc::path},
     sync::{
-        Sync, account_sync_manager::AccountSyncManager, operation_tests::Trace,
+        Sync,
+        account_sync_manager::{AccountSyncManager, DATABASE_USERS_SUBTREE},
+        operation_tests::Trace,
         transports::http::HttpTransport,
     },
 };
@@ -96,7 +98,7 @@ async fn expect_rounds(trace: &Trace, seconds: u64, count: usize) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn periodic_timer_ignores_legacy_zero_and_recovers_default() -> Result<()> {
+async fn periodic_timer_preserves_deadline_on_failed_refresh_and_recovers_default() -> Result<()> {
     let LocalPeer {
         instance: _instance,
         sync,
@@ -129,6 +131,18 @@ async fn periodic_timer_ignores_legacy_zero_and_recovers_default() -> Result<()>
         .await
         .unwrap();
     ready.await.expect("engine started its timers")?;
+
+    // The positive row becomes unreadable before the t=60 refresh. A failed
+    // scan is not evidence that the cadence changed; the t=90 round is due.
+    let tx = tree.new_transaction().await?;
+    tx.get_store::<DocStore>(DATABASE_USERS_SUBTREE)
+        .await?
+        .set_path(
+            path!(&positive.to_string(), "combined_settings"),
+            "not JSON",
+        )
+        .await?;
+    tx.commit().await?;
     expect_rounds(&trace, 89, 0).await;
     expect_rounds(&trace, 2, 1).await;
 
