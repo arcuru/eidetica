@@ -403,7 +403,8 @@ impl VerificationStatus {
 #[async_trait]
 pub trait BackendImpl: Send + Sync + Any {
     /// Whether this primary stores shared Account mappings in signed local databases.
-    /// Native per-login records remain the default.
+    /// Native per-login records remain the default. A wrapper around a primary
+    /// that supports managed storage must forward this query to that primary.
     fn uses_managed_local_account_state(&self) -> bool {
         false
     }

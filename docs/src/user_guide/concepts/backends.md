@@ -59,7 +59,9 @@ using that backend. `uses_managed_local_account_state()` returns a `bool`
 reporting the mode. InMemory, SQLite and PostgreSQL support activation;
 `SplitBackend` forwards activation and the mode query to its primary, not its
 cache. Custom backends default to native and reject activation unless they
-implement it.
+implement it. A wrapper around a managed primary must forward the mode query
+rather than inherit the native default. If the wrapper also exposes activation,
+it must activate its primary and wrap the returned backend.
 
 Activation changes the format only on positively fresh storage: no Entries,
 Instance metadata or secrets, or local account records. There is no conversion

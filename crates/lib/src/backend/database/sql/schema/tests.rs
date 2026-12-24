@@ -531,6 +531,58 @@ async fn managed_activation_waits_for_a_dispatched_first_write() {
     db.cleanup().await;
 }
 
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn managed_activation_after_cancelling_a_blocked_setter() {
+    use std::time::Duration;
+
+    if std::env::var("TEST_BACKEND").as_deref() != Ok("sqlite") {
+        return;
+    }
+    let db = TestDatabase::new().await.unwrap();
+    let mut primary = Box::new(db.open().await.unwrap());
+    // With one warm connection and no checkout ping, the unfixed setter
+    // queues its INSERT on the first poll rather than waiting for a connection.
+    let pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect(&db.url)
+        .await
+        .unwrap();
+    primary.pool.replace(pool).unwrap().close().await;
+
+    let lock = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let secrets = InstanceSecrets {
+        signing_key: PrivateKey::generate(),
+    };
+    let mut setter = primary.set_instance_secrets(&secrets);
+    assert!(futures_util::poll!(&mut setter).is_pending());
+    assert_eq!(
+        primary.pool().num_idle(),
+        0,
+        "setter must own the connection"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut setter)
+            .await
+            .is_err()
+    );
+    drop(setter);
+    lock.rollback().await.unwrap();
+
+    // This read checks out the same connection after the queued statement
+    // and any rollback have drained. A read on another connection can race.
+    assert!(primary.get_instance_secrets().await.unwrap().is_none());
+    let backend = primary
+        .activate_managed_local_account_state()
+        .await
+        .unwrap();
+    assert!(backend.uses_managed_local_account_state());
+    assert_eq!(db.versions().await, [(8,)]);
+    drop(backend);
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn native_and_managed_schema_require_verified_index_ancestry_before_ddl() {
     for version in [7_i64, 8] {

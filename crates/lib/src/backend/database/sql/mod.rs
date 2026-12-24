@@ -1544,15 +1544,25 @@ impl BackendImpl for SqlxBackend {
         expected: Option<&[u8]>,
         replacement: &[u8],
     ) -> Result<bool> {
+        // A blocked first write may still run after cancellation. It must
+        // roll back unless the write finished and we dispatched its commit.
+        let mut tx = self
+            .pool()
+            .begin()
+            .await
+            .sql_context("Failed to begin local account record write")?;
         let result = if let Some(expected) = expected {
             sqlx::query("UPDATE local_accounts SET data = $1 WHERE name = $2 AND data = $3")
                 .bind(replacement).bind(name).bind(expected)
-                .execute(self.pool()).await
+                .execute(&mut *tx).await
         } else {
             sqlx::query("INSERT INTO local_accounts (name, data) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING")
                 .bind(name).bind(replacement)
-                .execute(self.pool()).await
+                .execute(&mut *tx).await
         }.sql_context("Failed to persist local account record")?;
+        tx.commit()
+            .await
+            .sql_context("Failed to commit local account record write")?;
         Ok(result.rows_affected() == 1)
     }
 
