@@ -51,24 +51,79 @@ pub(super) async fn seed_marked_history(instance: &Instance) -> Result<(ID, ID)>
 
 #[tokio::test]
 async fn local_account_genesis_blocks_sync_despite_stale_enablement() -> Result<()> {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await?;
+    let (root, child) = seed_marked_history(&instance).await?;
+    let control = Database::create(&instance, instance.signing_key()?.clone(), Doc::new()).await?;
+    // A later write to a similarly named store cannot reclassify ordinary history.
+    let tx = control.new_transaction().await?;
+    tx.update_subtree(LOCAL_ACCOUNT_STATE, vec![0xff]).await?;
+    tx.commit().await?;
+    assert_peer_exclusion(instance, root, child, control.root_id()).await
+}
+
+#[tokio::test]
+async fn managed_restart_excludes_real_working_history_before_login() -> Result<()> {
+    use crate::{account::local_db, backend::BackendImpl};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("managed.json");
+    let backend = Box::new(InMemory::new())
+        .activate_managed_local_account_state()
+        .await?;
+    let (instance, mut login) =
+        Instance::create_backend(backend, NewAccount::passwordless("owner")).await?;
+    // Managed serving needs a live, device-readable contribution, not just
+    // a stale combined setting. Persist the control before closing the host.
+    let key = login.get_default_key()?;
+    let control = login.create_database(Doc::new(), &key).await?;
+    let tx = control.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&instance.id(), AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    login
+        .track_database(
+            control.root_id(),
+            &key,
+            crate::account::SyncSettings::on_commit(),
+        )
+        .await?;
+    let control_id = control.root_id().clone();
+    drop(control);
+    let root = local_db::binding(&instance, login.account().id())
+        .await?
+        .unwrap();
+    let child = instance
+        .require_local_engine()?
+        .verified_snapshot(&root)
+        .await?
+        .into_tips()
+        .pop()
+        .unwrap();
+    assert_ne!(child, root);
+    instance.snapshot_to_path(&file)?;
+    drop((login, instance));
+    let reopened = Instance::open_backend(Box::new(InMemory::load_from_file(&file).await?)).await?;
+    assert_peer_exclusion(reopened, root, child, &control_id).await
+}
+
+async fn assert_peer_exclusion(
+    instance: Instance,
+    root: ID,
+    child: ID,
+    control_id: &ID,
+) -> Result<()> {
     use super::{
         account_sync_manager::AccountSyncManager,
         handler::{SyncHandler, SyncHandlerImpl},
         peer_manager::PeerManager,
         protocol::{RequestContext, SyncRequest, SyncRequestAuth, SyncResponse, SyncTreeRequest},
     };
-    let (instance, _) =
-        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
-            .await?;
-    let (root, child) = seed_marked_history(&instance).await?;
     let db = Database::open(&instance, &root).await?;
     let root = db.root_id();
     let key = instance.signing_key()?;
-    let control = Database::create(&instance, key.clone(), Doc::new()).await?;
-    // A later write to a similarly named store cannot reclassify ordinary history.
-    let tx = control.new_transaction().await?;
-    tx.update_subtree(LOCAL_ACCOUNT_STATE, vec![0xff]).await?;
-    tx.commit().await?;
+    let control = Database::open(&instance, control_id).await?;
     let engine = instance.require_local_engine()?;
     assert_eq!(
         engine.verified_snapshot(root).await?,
@@ -76,6 +131,9 @@ async fn local_account_genesis_blocks_sync_despite_stale_enablement() -> Result<
     );
 
     let sync = Sync::new(instance.clone()).await?;
+    if instance.uses_working_storage() {
+        sync.reconcile_account_settings().await?;
+    }
     let peer = PublicKey::random();
     sync.register_peer(&peer, None).await?;
     // Seed stale settings and routing below the public admission checks.

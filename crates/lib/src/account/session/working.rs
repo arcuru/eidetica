@@ -502,8 +502,8 @@ impl AccountSession {
         Ok(id)
     }
 
-    /// Complete only the public half of a partial import. The private fixture
-    /// has no external repair API; a writable login also repairs missing rows.
+    /// Complete only the public half of a partial import. A writable login
+    /// also repairs missing rows.
     pub(super) async fn repair_key_metadata(
         &mut self,
         key: &PublicKey,

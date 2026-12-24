@@ -54,11 +54,13 @@ decision. Authenticating a peer or a service session does not authenticate every
 Entry it submits.
 
 A local `Transaction::commit()` validates before storage, then stores the Entry
-through the Unverified-only ingest path and promotes it locally. On the service
-wire, `SubmitSignedEntry` stores `Unverified` and invokes the **server's**
-verification pass. The call returns `EntryValidationFailed` if the Entry is
+through the Unverified-only ingest path and promotes it locally. For ordinary
+databases, the service's `SubmitSignedEntry` stores `Unverified` and invokes
+the **server's** verification pass. The call returns `EntryValidationFailed` if the Entry is
 not `Verified` after that pass. A rejected or undecidable Entry can remain
-stored without appearing in default reads.
+stored without appearing in default reads. The [managed working database](../internal/account_credentials.md#reserved-working-database)
+uses conditional admission and atomic Verified publication instead; the caller
+still cannot supply a status.
 
 Privileged `BackendImpl` status methods are a trusted, local validator/maintenance
 surface, not an alternative public authorization API. They enforce ancestry but
@@ -395,7 +397,8 @@ replace Doc's deterministic conflict resolution.
 ## Persistence, restart and forward migration
 
 SQL `schema_version` and InMemory JSON `_v` are **independent internal integer
-format revision counters**. SQL uses `7` and InMemory uses `4`; they are not release
+format revision counters**. Native stores use SQL `7` and InMemory JSON `_v: 4`;
+managed local Account state uses SQL `8` and JSON `_v: 5`. These are not release
 versions, SemVer or a stability scale. A format change requiring migration
 advances the relevant counter and supplies an explicit supported forward path.
 Do not renumber existing data or infer a migration merely from integer ordering.
@@ -409,14 +412,17 @@ The current supported matrix is:
 | SQL `3`                                                   | Add empty native account storage, build the non-Failed frontier and rebuild raw tips without cache backfill.              |
 | Mainline SQL `4`                                          | Build the non-Failed frontier and rebuild raw tips; preserve local accounts, cache accounting and trust state.            |
 | SQL `5`                                                   | Rebuild raw main and Store tips, then backfill verified index ancestry.                                                   |
-| SQL `6`                                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
-| SQL `7`                                                   | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
+| Mainline native SQL `6`                                   | Backfill verified index ancestry without changing trust decisions.                                                        |
+| SQL `7` with the required ancestry layout                 | Use persisted frontiers and index ancestry with no history repair or backfill.                                            |
+| SQL `7` missing the required ancestry layout              | Refuse before schema initialization, including earlier managed Account candidates.                                        |
+| SQL `8`                                                   | Same layout as native `7`, with managed local Account state; never produced by migration.                                 |
 | SQL `1`, or any SQL database containing `verified_prefix` | Refuse the unsupported prefix-tracking candidate before schema initialization.                                            |
-| SQL above `7`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
+| SQL above `8`, or below `0`                               | Refuse: newer schema or unknown migration path.                                                                           |
 | InMemory absent `_v` or explicit `_v: 0`                  | Reconstruct both frontiers, conservatively demoting inconsistent Verified regions. Next save writes `4`.                  |
 | InMemory `_v: 2`                                          | Reconstruct only the non-Failed frontier and child counts; next save writes `4` with empty local-account storage.         |
 | Mainline InMemory `_v: 3`                                 | Reconstruct only the non-Failed frontier and child counts; preserve local accounts and trust state. Next save writes `4`. |
 | InMemory `_v: 4`                                          | Use persisted labels, frontiers, child counts and local accounts without history repair.                                  |
+| InMemory `_v: 5`                                          | As `4`, with managed local Account state; saves keep `5`.                                                                 |
 | InMemory other `_v`                                       | Refuse; includes experimental `1` and future versions. Invalid encodings also fail deserialization.                       |
 
 SQL migration preserves immutable Entry bytes, parent/subtree records and instance
@@ -433,6 +439,25 @@ Promotion maintains these links atomically with verification. A lookup checks th
 owning tree and current status; the links contain no decoded Type or config data.
 The divergent experimental SQL `4` and JSON `3` non-Failed formats are not
 supported mainline upgrade sources.
+
+[Managed local Account state](../user_guide/concepts/backends.md#opt-in-to-managed-local-account-state)
+is a fresh-only SDK opt-in, not a migration. The consuming backend API requires
+exclusive ownership before Instance creation. Reopening SQL uses the committed
+marker, even after an interrupted activation or startup; saving managed JSON
+preserves `_v: 5`. Neither migration nor ordinary open activates native storage,
+and there is no conversion, image preparation or downgrade path. Native-only
+SQL `7` and JSON `4` readers do not support managed `8` and `5`, respectively.
+Some older CLIs treat a JSON load error as an empty database; do not use those
+CLIs to open or test a managed image.
+
+Earlier managed Account candidates are unsupported. SQL `7` candidates missing
+the required ancestry layout are refused. Do not use those candidate binaries
+on native SQL `7`: they assign a different meaning to the same marker. An
+earlier candidate also used SQL `6`; its marker alone cannot distinguish it
+from mainline native SQL `6`, so it is not automatically refused as a managed
+candidate. Do not reopen, relabel or convert either candidate; keep an untouched
+offline backup and follow the [CLI recovery guidance](../user_guide/cli.md#storage-compatibility-and-older-candidate-data).
+
 Exclusive startup may reclaim disposable retired/abandoned cache rows. Failed decisions remain Failed. Failure rolls back
 the migration; version refusal is not a wholly read-only open, since ownership
 bookkeeping and SQLite WAL setup can precede the schema check.
@@ -453,8 +478,8 @@ Keep an offline backup and follow the
 rather than editing markers or dropping tables to bypass refusal. Downgrading a
 binary does not undo persisted migrations; restore a compatible backup instead.
 
-SQLite's history file uses schema v7 with native local accounts and the retained
-non-Failed frontier. Separating Derived storage does not require an additional
+SQLite's history file uses schema `7` in native mode and `8` in managed mode;
+both retain the non-Failed frontier. Separating Derived storage does not require an additional
 history schema revision. Old in-history Derived rows may be reclaimed; all
 Authoritative records and local credentials stay durable. The
 unreleased history-identity candidate layout is refused, not treated as mainline

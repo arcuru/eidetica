@@ -22,6 +22,10 @@ pub enum BackendError {
     #[error("Local account storage is not supported by this backend")]
     LocalAccountStorageUnsupported,
 
+    /// Managed storage cannot be selected after the first durable write.
+    #[error("Managed account state requires an empty native backend")]
+    ManagedStorageRequiresFreshBackend,
+
     /// Another Eidetica backend already owns this storage namespace.
     #[error(
         "Eidetica storage `{namespace}` is already owned; connect through the owning Eidetica service instead"

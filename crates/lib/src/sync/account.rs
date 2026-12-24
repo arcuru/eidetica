@@ -332,13 +332,16 @@ mod tests {
 
     #[tokio::test]
     async fn exact_accounts_retry_independently_and_count_aliases_once() -> Result<()> {
+        use crate::backend::BackendImpl;
         use crate::{
             account::{AccountSigner, local_db::fixture},
             store::Table,
         };
+        let backend = Box::new(InMemory::new())
+            .activate_managed_local_account_state()
+            .await?;
         let (instance, first) =
-            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("first"))
-                .await?;
+            Instance::create_backend(backend, NewAccount::passwordless("first")).await?;
         let admin = first.admin().await?;
         let alias = admin
             .register_account_login(
@@ -351,7 +354,6 @@ mod tests {
             .create_account(NewAccount::passwordless("second"))
             .await?;
         let second = instance.login_account("second", "").await?;
-        instance.enable_working_fixture();
         let shared = ID::from_bytes("shared");
         let other = ID::from_bytes("other");
         let child = ID::from_bytes("dependency");
@@ -451,11 +453,13 @@ mod tests {
     async fn managed_login_repairs_projection_after_committed_preference_edit() -> Result<()> {
         use tokio::time::{Duration, sleep, timeout};
 
+        use crate::backend::BackendImpl;
+        let backend = Box::new(InMemory::new())
+            .activate_managed_local_account_state()
+            .await?;
         let (instance, initial) =
-            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("first"))
-                .await?;
+            Instance::create_backend(backend, NewAccount::passwordless("first")).await?;
         drop(initial);
-        instance.enable_working_fixture();
         let mut session = instance.login_account("first", "").await?;
         let account = session.account().id().clone();
         let key = session.get_default_key()?;

@@ -12,13 +12,11 @@ use crate::{
 };
 
 async fn working_session() -> Result<(Instance, AccountSession)> {
-    let (instance, initial) =
-        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
-            .await?;
-    drop(initial);
-    instance.enable_working_fixture();
-    let owner = instance.login_account("owner", "").await?;
-    Ok((instance, owner))
+    use crate::backend::BackendImpl;
+    let backend = Box::new(InMemory::new())
+        .activate_managed_local_account_state()
+        .await?;
+    Instance::create_backend(backend, NewAccount::passwordless("owner")).await
 }
 
 async fn working_root(instance: &Instance, account: &ID) -> Result<ID> {

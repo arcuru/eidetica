@@ -1,6 +1,6 @@
 # Local credential and signer ownership
 
-Login records, private keys, signer mappings, access timestamps and activation preferences use native installation-local records.
+Login records and encrypted private keys remain installation-local. Native mode keeps signer mappings and preferences in per-login records; [managed mode](#reserved-working-database) keeps shared bookkeeping in an installation-local working database.
 Fresh Account histories contain portable references and public Auth, not key or unlock records.
 Existing histories are not rewritten or scrubbed.
 Persisted convenience logins and caller-sealed bundles use the same authenticated `CredentialBundle` format. A caller-held signer needs neither a bundle nor a daemon login.
@@ -8,14 +8,15 @@ For setup, see [Linked Accounts and app login](../user_guide/linked_accounts.md)
 
 ## Storage boundaries
 
-| Data                                                        | Location and behavior                                                                                                                                                                    |
-| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Portable application references                             | Ordinary Account `refs:<namespace>` stores; references grant no authority and trigger no activation                                                                                      |
-| Portable authority                                          | `_settings.auth` on each Account, Identity, and application database independently. Delegations live here, not in reference stores.                                                      |
-| Explicit encrypted bundle                                   | `CredentialBundle` bytes; authenticated Account locator and supplied keys; no Entry or CRDT semantics                                                                                    |
-| Native local account record                                 | InMemory `local_accounts` map or SQL `local_accounts(name, data)`; mutable observed-value compare/exchange; not in any Entry DAG, tree enumeration, Store-state namespace or sync stream |
-| Convenience-login credentials, key mappings and preferences | Native `login:<name>` and `account-state:<login UUID>` records; no replicated credential/preference tables                                                                               |
-| Acting authority                                            | An immutable `AccountSigner` containing an Account ID and existing `DatabaseKey`; normal database Auth determines permission                                                             |
+| Data                                                           | Location and behavior                                                                                                                                                                    |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Portable application references                                | Ordinary Account `refs:<namespace>` stores; references grant no authority and trigger no activation                                                                                      |
+| Portable authority                                             | `_settings.auth` on each Account, Identity, and application database independently. Delegations live here, not in reference stores.                                                      |
+| Explicit encrypted bundle                                      | `CredentialBundle` bytes; authenticated Account locator and supplied keys; no Entry or CRDT semantics                                                                                    |
+| Native local account record                                    | InMemory `local_accounts` map or SQL `local_accounts(name, data)`; mutable observed-value compare/exchange; not in any Entry DAG, tree enumeration, Store-state namespace or sync stream |
+| Native convenience-login credentials, mappings and preferences | `login:<name>` and `account-state:<login UUID>` records; no replicated credential/preference tables                                                                                      |
+| Managed convenience-login credentials and bookkeeping          | `login:<name>` and `account-credentials:<login UUID>` keep custody per login; the reserved working database holds shared local mappings and preferences                                  |
+| Acting authority                                               | An immutable `AccountSigner` containing an Account ID and existing `DatabaseKey`; normal database Auth determines permission                                                             |
 
 ```text
 A: local login + state (key A) -- bundle locator --+
@@ -26,7 +27,7 @@ B: local login + state (key B) -- bundle locator --+      | Auth: separate grant
                                                        Identity root (its own Auth)
 ```
 
-Both logins name the same root in their bundles. Their UUIDs, key sets and tracking state remain local. In the portable DAG, the app Account's Auth grants each key separately. If an Account delegates to an owner Identity, that is a separate `_settings.auth.delegations` edge with a snapshot pointer and permission bounds. The Identity has its own Auth and can be public without giving either key membership. There is no reverse edge from the Identity to the Account unless the application explicitly publishes one.
+Both logins name the same root in their bundles. Their UUIDs, key sets and tracking state remain installation-local. In managed mode, those logins can share tracking state on the same installation. In the portable DAG, the app Account's Auth grants each key separately. If an Account delegates to an owner Identity, that is a separate `_settings.auth.delegations` edge with a snapshot pointer and permission bounds. The Identity has its own Auth and can be public without giving either key membership. There is no reverse edge from the Identity to the Account unless the application explicitly publishes one.
 
 `BackendImpl::local_account_record` returns the exact stored bytes.
 `compare_exchange_local_account_record(name, expected, replacement)` inserts only when absent (`expected = None`) or replaces only the exact previously observed bytes.
@@ -155,7 +156,7 @@ Provisioning reads the selected Identity member and proof tips at the same snaps
 
 On another installation, [join the existing Account root](../user_guide/linked_accounts.md#reuse-the-root-on-another-installation) with a new local key. The sharing peer's sync store tracks the request and decision, while the signed Auth grant lives in the Account DAG. A successful ticket transfer verifies that Auth and records routing and tracking for the requesting session. `InstanceAdmin::register_account_login` then checks an active direct grant and wraps the root and the same key in a **new local login record**. Tracking under the requesting login is not copied into the new login. Connected clients use daemon networking for the transfer but keep wrapping, unlock and signing client-side. Identity registration under the new login independently verifies explicit membership and records the selected key and sync preferences locally.
 
-The app logs in over a separate connection with its own password. Its `AccountSession` starts with the app key, not keys from the parent or from any referenced Identity. Additional local activation and key mappings remain scoped to that login, and a new `AccountSigner` freezes the actual key and optional delegation path for its own operations. Reference discovery reads only the ID. A caller must use the target's real authorization or see a denial; no alternative path is tried by an explicit acting handle. The linked-account tests exercise these boundaries on embedded instances and Unix sockets, including first login, returning login, direct and delegated writes, and an existing-root login on a second instance.
+The app logs in over a separate connection with its own password. Its `AccountSession` starts with the app key, not keys from the parent or from any referenced Identity. Local activation and key mappings are scoped to that login in native mode or to the exact app Account on that managed Instance. A new `AccountSigner` freezes the actual key and optional delegation path for its own operations. Reference discovery reads only the ID. A caller must use the target's real authorization or see a denial; no alternative path is tried by an explicit acting handle. The linked-account tests exercise these boundaries on embedded instances and Unix sockets, including first login, returning login, direct and delegated writes, and an existing-root login on a second instance.
 
 ## Bundle format and key lifetimes
 
@@ -241,9 +242,15 @@ The socket remains a filesystem-trusted local API. The combined dashboard unlock
 
 ## Reserved working database
 
-Native logins still use their own local records. Neither an embedded open nor a service submission can enable working storage by supplying a marker or locator. Only a private fixture provisions it. There is no image upgrade, migration or public activation option.
+Native logins still use per-login `account-state:<UUID>` records. On a backend
+[explicitly activated before Instance creation](../user_guide/concepts/backends.md#opt-in-to-managed-local-account-state),
+registered logins use managed working state instead. Neither embedded nor Unix
+login reads or writes native `account-state:` records in managed mode; a missing
+record is not an empty-state fallback. Supplying a working marker or locator
+cannot enable the format. Caller-held sessions still use their own in-memory
+bookkeeping and do not participate in managed storage.
 
-The fixture signs an empty genesis with `_local_account_state` identifying the Instance key and exact Account root. Its only grant delegates to that Account. Two logins for the same Account compete for one private `account-db:<Account ID>` record, not two login slots or one slot shared with a sibling. Publication checks the genesis signer's current Admin again and inserts only if absent. A loser or interrupted attempt leaves an empty, unsyncable root that cannot be edited. A present but unreadable, missing or foreign target is an error, not an invitation to provision a replacement.
+To provision a binding, an authorized login signs an empty genesis with `_local_account_state` identifying the Instance key and exact Account root. Its only grant delegates to that Account. Two logins for the same Account compete for one private `account-db:<Account ID>` record, not two login slots or one slot shared with a sibling. Publication checks the genesis signer's current Admin again and inserts only if absent. A loser or interrupted attempt leaves an empty, unsyncable root that cannot be edited. A present but unreadable, missing or foreign target is an error, not an invitation to provision a replacement.
 
 Each read selects the Verified working frontier, then checks live Read along the signer's complete Account path. A commit must consume that same frontier with fresh proof. The Instance holds the root and proof locks through publication. A busy proof or a changed cut is a conflict: start a fresh transaction. Ordinary databases still accept causal branches. Historical signatures remain checkable after revocation, but neither raw import nor generic verification can promote a pending working write.
 
@@ -251,9 +258,9 @@ For admitted working writes, InMemory and SQL publish the Entry, Verified status
 
 The only data Stores are Tables: key descriptions by public key, signer hints by `(target, public key)`, tracking by target and Identity enrollment by local name. A mapping is not target authority. Defaults, passwords, bundles, private keys and arbitrary preference maps are not row fields. Consumers that need strict deletion must propagate point-read errors before staging a tombstone. The fixture exercises that sequence; row validation alone cannot prove a read took place. Deletion does not erase history.
 
-### Two logins on the embedded fixture
+### Two embedded logins in managed mode
 
-Suppose two logins for the same Account already hold an app key. The first creates a target with that key and adds a reference. With native per-login records the second login can discover the target but still needs its own mapping. In the fixture it can open the reference immediately. The target still checks its own Auth. A sibling Account holding the same key sees neither the reference nor the mapping.
+Suppose two logins for the same Account already hold an app key. The first creates a target with that key and adds a reference. With native per-login records the second login can discover the target but still needs its own mapping. In managed mode it can open the reference with the shared mapping. The target still checks its own Auth. A sibling Account holding the same key sees neither the reference nor the mapping.
 
 The directory still wraps the login anchor. The private `account-credentials:<UUID>` record holds only the encrypted bundle and login time. The default comes from that login's root key, not the oldest shared description. Import compares and exchanges the complete observed bundle before inserting a missing description. A conflict retries only the description against fresh parents. `KeyMetadataIncomplete` identifies a saved key whose description write failed. Do not generate a replacement: a writable login repairs missing descriptions without replacing another login's name or mapping. A read-only login retains custody. Descriptions and mappings do not unlock keys.
 
@@ -261,11 +268,11 @@ A new open probes mappings for held keys at one Verified cut. It does not wait f
 
 Embedded sessions register on both the working root and Account through the Instance's existing callback registry. Publication fences earlier reads under the tree lock. An Account change immediately retires the old view; a working edit can retain the previous view until refresh. After unlocking, the writer waits for each login to refresh, not for application callbacks. Inventory reads (including publication) and mapping probes retry conflicts up to three times from fresh Verified cuts. This covers a busy proof or a write that supersedes an inventory sample. Exhausted reads return a conflict. A failed inventory retires the view rather than acknowledging a write with stale mappings. Transient publication failures schedule bounded retries with weak references; an inventory read can retry after that. Dropping the session unregisters both callbacks even if an earlier sharing operation is still pending. That operation can finish but cannot authorize another one.
 
-Once a working SQL commit is dispatched or an observed authority write or verification pass takes ownership, cancelling the waiter does not cancel publication. A sync refresh can still fail after a preference commits. Read back the direct preference; the next login retries the derived sync projection. These semantics are exercised only on fresh private fixtures. No service client can opt in.
+Once a working SQL commit is dispatched or an observed authority write or verification pass takes ownership, cancelling the waiter does not cancel publication. A sync refresh can still fail after a preference commits. Read back the direct preference; the next login retries the derived sync projection. The backend owner chooses the mode, not the login.
 
-### Two logins on the Unix fixture
+### Two Unix logins in managed mode
 
-The same two logins can use separate sockets. After proof the daemon identifies the storage format and, for working storage, the exact Account's local root. A missing operation is an error, not a reason to use native state. If no binding exists, a client can submit a signed empty candidate. Publication checks both the current publisher's Admin permission and the genesis signer's authority. A writer without Admin can use an existing binding but cannot create one. The existing login-scoped compare/exchange accepts only the custody record on this fixture.
+The same two logins can use separate sockets. After hosted login proof the daemon reports its backend's mode and, in managed mode, the exact Account's local root if bound. A socket client cannot opt the daemon in; a caller-held signer proof has no hosted login scope. A missing operation is an error, not a reason to use native state. If no binding exists, a client can submit a signed empty candidate. Publication checks both the current publisher's Admin permission and the genesis signer's authority. A writer without Admin can use an existing binding but cannot create one. The existing login-scoped compare/exchange accepts only the custody record in managed mode.
 
 The client watches the Account and working database before reading inventory. Verified writes invalidate the local mapping view asynchronously; a synchronous getter can still see the preceding view before the notification arrives. Each delivered hint fences any earlier sample. A single pending refresh is enough because the next read takes a new cut. After a failed refresh the view stays unavailable until a retry succeeds. Opening a reference reads current mapping rows directly and checks the target's Auth independently of the watch.
 

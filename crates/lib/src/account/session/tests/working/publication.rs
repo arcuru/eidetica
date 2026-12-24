@@ -13,15 +13,16 @@ async fn until(condition: impl Fn() -> bool) {
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn cancelling_after_sql_commit_and_account_promotion_keeps_publication() -> Result<()> {
-    use crate::backend::{VerificationStatus, database::Sqlite};
+    use crate::backend::{BackendImpl, VerificationStatus, database::Sqlite};
     let temp = tempfile::tempdir()?;
     let (instance, initial) = Instance::create_backend(
-        Box::new(Sqlite::open(temp.path().join("publication.db")).await?),
+        Box::new(Sqlite::open(temp.path().join("publication.db")).await?)
+            .activate_managed_local_account_state()
+            .await?,
         NewAccount::passwordless("owner"),
     )
     .await?;
     drop(initial);
-    instance.enable_working_fixture();
     let observer = instance.login_account("owner", "").await?;
     let mut writer = instance.login_account("owner", "").await?;
     let view = &observer.working.as_ref().unwrap().state;

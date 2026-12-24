@@ -125,6 +125,7 @@ pub(crate) struct RecordNamespace {
 /// without proper encryption or hardware security module integration.
 #[derive(Debug)]
 pub struct InMemory {
+    managed: bool,
     /// Core data protected by a single lock for atomic access and
     /// to eliminate lock ordering concerns between entries, verification
     /// status, and tips.
@@ -288,6 +289,7 @@ impl InMemory {
     /// Create a backend with explicit live derived-payload and namespace bounds.
     pub fn new_with_cache_policy(policy: DerivedCachePolicy) -> Self {
         Self {
+            managed: false,
             inner: RwLock::new(InMemoryInner {
                 #[cfg(feature = "testing")]
                 main_ancestry_walks: Default::default(),
@@ -559,6 +561,30 @@ fn check_private_staging(
 
 #[async_trait]
 impl BackendImpl for InMemory {
+    fn uses_managed_local_account_state(&self) -> bool {
+        self.managed
+    }
+
+    async fn activate_managed_local_account_state(
+        mut self: Box<Self>,
+    ) -> Result<Box<dyn BackendImpl>> {
+        let inner = self.inner.get_mut().unwrap();
+        if self.managed
+            || !inner.entries.is_empty()
+            || inner.instance_metadata.is_some()
+            || inner.instance_secrets.is_some()
+            || !inner.local_accounts.is_empty()
+            || !inner.verification_status.is_empty()
+            || !inner.tips.is_empty()
+            || !inner.verified.is_empty()
+            || !inner.non_failed.is_empty()
+        {
+            return Err(BackendError::ManagedStorageRequiresFreshBackend.into());
+        }
+        self.managed = true;
+        Ok(self)
+    }
+
     fn supports_private_cache_admission(&self) -> bool {
         true
     }

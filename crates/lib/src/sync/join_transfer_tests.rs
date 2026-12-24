@@ -55,6 +55,10 @@ struct FaultBackend {
 
 #[async_trait]
 impl BackendImpl for FaultBackend {
+    fn uses_managed_local_account_state(&self) -> bool {
+        self.inner.uses_managed_local_account_state()
+    }
+
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
         {
             let mut fault = self.fault.lock().unwrap();
@@ -1740,8 +1744,10 @@ async fn connected_working_login_retries_pending_projection() -> Result<()> {
     };
     use std::os::unix::fs::PermissionsExt;
 
-    let (instance, _, fault) = destination(Arc::new(InMemory::new())).await?;
-    instance.enable_working_fixture();
+    let backend = Box::new(InMemory::new())
+        .activate_managed_local_account_state()
+        .await?;
+    let (instance, _, fault) = destination(Arc::from(backend)).await?;
     instance.enable_sync().await?;
     let sync = instance.sync().unwrap();
     let dir = tempfile::tempdir()?;
@@ -1808,8 +1814,10 @@ async fn pending_working_opt_out_blocks_inheritance_through_restart() -> Result<
             .await
     }
     {
-        let (instance, _, fault) = destination(Arc::new(Sqlite::open(&path).await?)).await?;
-        instance.enable_working_fixture();
+        let backend = Box::new(Sqlite::open(&path).await?)
+            .activate_managed_local_account_state()
+            .await?;
+        let (instance, _, fault) = destination(Arc::from(backend)).await?;
         let login = instance.login_account("client", "").await?;
         let account = login.account().database();
         let signer = AccountSigner::new(account.root_id().clone(), login.default_signing_key()?);
@@ -1884,7 +1892,7 @@ async fn pending_working_opt_out_blocks_inheritance_through_restart() -> Result<
         write(child.clone(), false).await?;
     }
     let instance = Instance::open_backend(Box::new(Sqlite::open(&path).await?)).await?;
-    instance.enable_working_fixture();
+    assert!(instance.uses_working_storage());
     instance.enable_sync().await?;
     assert_eq!(
         decision(&instance, &child).await?,

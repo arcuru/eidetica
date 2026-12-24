@@ -1214,14 +1214,20 @@ pub async fn set_instance_metadata(
     backend: &SqlxBackend,
     metadata: &InstanceMetadata,
 ) -> Result<()> {
-    let pool = backend.pool();
     let json = serde_json::to_string(metadata)
         .map_err(|e| BackendError::SerializationFailed { source: e })?;
 
+    // A queued SQLite write can outlive its future. Do not dispatch a
+    // commit until the write has acquired the writer slot and finished.
+    let mut tx = backend
+        .pool()
+        .begin()
+        .await
+        .sql_context("Failed to begin instance metadata write")?;
     if backend.is_sqlite() {
         sqlx::query("INSERT OR REPLACE INTO instance_metadata (singleton, data) VALUES (1, $1)")
             .bind(&json)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .sql_context("Failed to set instance metadata")?;
     } else {
@@ -1230,12 +1236,14 @@ pub async fn set_instance_metadata(
              ON CONFLICT (singleton) DO UPDATE SET data = EXCLUDED.data",
         )
         .bind(&json)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .sql_context("Failed to set instance metadata")?;
     }
 
-    Ok(())
+    tx.commit()
+        .await
+        .sql_context("Failed to commit instance metadata write")
 }
 
 // === Instance Secrets ===
@@ -1262,14 +1270,19 @@ pub async fn get_instance_secrets(backend: &SqlxBackend) -> Result<Option<Instan
 
 /// Set instance secrets.
 pub async fn set_instance_secrets(backend: &SqlxBackend, secrets: &InstanceSecrets) -> Result<()> {
-    let pool = backend.pool();
     let json = serde_json::to_string(secrets)
         .map_err(|e| BackendError::SerializationFailed { source: e })?;
 
+    // Like metadata, secrets must not autocommit after a cancelled wait.
+    let mut tx = backend
+        .pool()
+        .begin()
+        .await
+        .sql_context("Failed to begin instance secrets write")?;
     if backend.is_sqlite() {
         sqlx::query("INSERT OR REPLACE INTO instance_secrets (singleton, data) VALUES (1, $1)")
             .bind(&json)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .sql_context("Failed to set instance secrets")?;
     } else {
@@ -1278,10 +1291,12 @@ pub async fn set_instance_secrets(backend: &SqlxBackend, secrets: &InstanceSecre
              ON CONFLICT (singleton) DO UPDATE SET data = EXCLUDED.data",
         )
         .bind(&json)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .sql_context("Failed to set instance secrets")?;
     }
 
-    Ok(())
+    tx.commit()
+        .await
+        .sql_context("Failed to commit instance secrets write")
 }

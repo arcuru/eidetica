@@ -7,7 +7,7 @@ use crate::{
     NewAccount,
     account::types::SyncSettings,
     auth::{AuthKey, Permission},
-    backend::database::InMemory,
+    backend::{BackendImpl, database::InMemory},
     crdt::{Doc, doc::path},
     sync::{
         Sync,
@@ -25,10 +25,13 @@ struct LocalPeer {
 
 impl LocalPeer {
     async fn new() -> Result<Self> {
+        Self::with_backend(Box::new(InMemory::new())).await
+    }
+
+    async fn with_backend(backend: Box<dyn BackendImpl>) -> Result<Self> {
         // Always local, including when the wider suite selects the service backend.
         let (instance, _) =
-            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
-                .await?;
+            Instance::create_backend(backend, NewAccount::passwordless("owner")).await?;
         let sync = Sync::new(instance.clone()).await?;
         let (_, command_rx) = mpsc::channel(1);
         let mut engine = BackgroundSync {
@@ -176,7 +179,12 @@ async fn periodic_timer_ignores_cached_managed_cadence_after_read_revocation() -
         instance,
         sync,
         mut engine,
-    } = LocalPeer::new().await?;
+    } = LocalPeer::with_backend(
+        Box::new(InMemory::new())
+            .activate_managed_local_account_state()
+            .await?,
+    )
+    .await?;
     let owner = instance.login_account("owner", "").await?;
     let account = owner.account();
     let key_id = owner.get_default_key()?;
@@ -184,7 +192,6 @@ async fn periodic_timer_ignores_cached_managed_cadence_after_read_revocation() -
     let target = Database::create(&instance, key.clone(), Doc::new()).await?;
     let signer = AccountSigner::new(account.id().clone(), key);
 
-    instance.enable_working_fixture();
     provision(&instance, &signer).await?;
     let tx = transaction(&instance, &signer).await?;
     tx.get_store::<Table<serde_json::Value>>("tracked_databases")

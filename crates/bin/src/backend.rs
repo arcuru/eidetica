@@ -220,16 +220,9 @@ pub async fn create_backend(
                 "Using in-memory backend with persistence at {}",
                 json_path.display()
             );
-            match InMemory::load_from_file_with_cache_policy(&json_path, policy).await {
-                Ok(backend) => {
-                    tracing::info!("Loaded existing data from {}", json_path.display());
-                    Ok(Box::new(backend))
-                }
-                Err(_) => {
-                    tracing::info!("Starting with fresh database");
-                    Ok(Box::new(InMemory::new_with_cache_policy(policy)))
-                }
-            }
+            // The loader starts fresh only on NotFound and applies the policy in either case.
+            let backend = InMemory::load_from_file_with_cache_policy(&json_path, policy).await?;
+            Ok(Box::new(backend))
         }
     }
 }

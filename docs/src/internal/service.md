@@ -84,7 +84,7 @@ They do not make required payload changes backward compatible.
 The earlier switch to Snapshot-only watches replaced bracket notifications, and `GetSnapshot { scope }` replaced `GetVerifiedTips`.
 `#[non_exhaustive]` protects Rust source compatibility, not the wire.
 
-The private fixture uses `PublishLocalAccountDatabase` with a candidate ID to publish a locator and `ReconcileLocalAccountSync` to refresh the daemon's derived settings. Neither operation transfers mappings, tracking rows or preferences. Those use the normal authenticated database operations. A signed working submission uses the daemon's conditional admission and atomic Verified commit, never the ordinary Unverified import path.
+On managed storage, a hosted login uses the existing `PublishLocalAccountDatabase` operation with a candidate ID to publish a locator and `ReconcileLocalAccountSync` to refresh the daemon's derived settings. Neither operation transfers mappings, tracking rows or preferences. Those use the normal authenticated database operations. A signed working submission uses the daemon's conditional admission and atomic Verified commit, never the ordinary Unverified import path.
 
 For these internal views `SubscribeWrites` supports `invalidations_only: true` at Verified scope. The daemon offers `DatabaseInvalidated` with just the root and subscription ID on publication, without selecting a Snapshot. The client reads its own initial inventory after subscribing. Ordinary Snapshot subscriptions omit the flag. Both use the same notification lane and cancellation by socket, subscription ID, tree and original identity. Cancellation requires neither a replacement proof nor renewed Read; the client retries refused cancellations on the next sweep.
 
@@ -129,7 +129,7 @@ sequenceDiagram
    Alternatively, `SignerChallenge { pubkey }` returns only a fresh challenge; `TrustedLoginProve` completes proof of a caller-held signer without a login record.
    `GetInstanceMetadata` is also permitted before authentication.
    Both authentication paths enter the same public-key session state; neither bypasses per-tree Auth.
-   Hosted clients then require an explicit `NativeAccountState` or `WorkingAccountState` reply to `TrustedLoginProve`. Only the [private working fixture](account_credentials.md#two-logins-on-the-unix-fixture) accepts the latter. An explicit signer has no login scope.
+   Hosted clients then require an explicit `NativeAccountState` or `WorkingAccountState` reply to `TrustedLoginProve`. The reply reflects the daemon's backend mode, not a client choice; see [managed Unix logins](account_credentials.md#two-unix-logins-in-managed-mode). An explicit signer has no login scope. Making activation public does not change the wire protocol.
 3. **Optional session-key registration**: once authenticated, the client may prove possession of additional pubkeys via `SessionKeyChallenge`/`SessionKeyRegister`. Each successfully proven pubkey joins the connection's `session_keyset` and can then act as the identity on subsequent ops. See [Session Keyset](#session-keyset) below.
 4. **Authenticated request loop**: every storage operation travels inside `ServiceRequest::AuthenticatedDb`. The server handles requests in connection order. `RemoteConnection` serializes frame writes, not response waits; its background reader associates responses with pending callers in FIFO order and dispatches notifications separately.
 
@@ -180,7 +180,7 @@ persisted state rather than assume cancellation undid it.
 The Unix service socket is for filesystem-trusted local clients. A scoped app login limits what its key can do under database Auth; it does not isolate the app from other users' encrypted login records or protect users sharing the backend files.
 
 - **Before proof**: the hosted login challenge includes the active login's UUID and full `AccountInfo` for the supplied login name, including its Account locator and initial encrypted `AccountCredentials`. This supports client-side unlock, but also means socket access is enough to receive that encrypted record. Treat the bundle as sensitive: password guesses are checkable offline and an empty password offers no meaningful confidentiality.
-- **After proof**: the server verifies the fresh challenge signature against the record's public key. Only that authenticated login can use the native-state RPCs for its updated complete bundle and metadata. Admin-only listing returns names, not bundles. Neither the plaintext key nor the password is sent over this socket. Possession is separate from per-tree Auth and proof-history verification.
+- **After proof**: the server verifies the fresh challenge signature against the record's public key. Only that authenticated login can use the login-scoped RPCs for its updated bundle. On managed storage these operations address custody only; shared bookkeeping uses the working database. Admin-only listing returns names, not bundles. Neither the plaintext key nor the password is sent over this socket. Possession is separate from per-tree Auth and proof-history verification.
 - **Encrypted stores**: the backend can merge encrypted Store payloads as `Vec<EncryptedBlob>` without decrypting them. This storage property is not a guarantee about memory in a process also running a web session.
 - **Filesystem permissions**: missing directories in the socket path are created with mode `0700`, including under a permissive process umask. The socket is mode `0660`.
 
@@ -228,7 +228,7 @@ The top-level request enum is intentionally flat, keeping the pre-auth surface v
 | `TicketBootstrap(Box<TicketBootstrapRequest>)`            | Post-auth — send a client-signed bootstrap request through the daemon's sync engine                         |
 | `RegisterLocalAccount { login_id, account_info }`         | Post-auth — native login registration, gated by instance-admin on `_users` Auth                             |
 | `ListLocalAccounts`                                       | Post-auth — instance-admin-gated login names, no credentials                                                |
-| `LocalAccountState { login_id }`                          | Post-auth — read only the exact authenticated login's native record                                         |
+| `LocalAccountState { login_id }`                          | Post-auth — read native state or managed custody for the exact authenticated login                          |
 | `ExchangeLocalAccountState { login_id, expected, value }` | Post-auth — observed-byte replacement in that same login scope                                              |
 | `AuthenticatedDb(Box<AuthenticatedDbRequest>)`            | A `DatabaseOp` — the envelope for tree-scoped storage operations                                            |
 
@@ -294,12 +294,12 @@ Published views and private builds use opaque random tokens scoped to the connec
 | `TrustedLoginChallenge { challenge, login_id, account_info }` | Challenge bytes + the user's full record (login)                    |
 | `TrustedLoginOk`                                              | Explicit signer proof succeeded (no login scope)                    |
 | `NativeAccountState`                                          | Hosted proof succeeded; read the login's native record              |
-| `WorkingAccountState(root)`                                   | Private fixture only: bound root or null before initial publication |
+| `WorkingAccountState(root)`                                   | Managed hosted login: bound root or null before initial publication |
 | `SessionKeyChallenge { challenge }`                           | Challenge bytes the client signs to register an additional key      |
 | `TicketBootstrapRoute { address, peer, tips }`                | Selected route, answering peer, and empty tips                      |
 | `TicketBootstrapOutcome(TicketBootstrapOutcome)`              | `Complete`, `Pending { .. }`, or `Rejected { .. }`                  |
 | `LocalAccounts(Vec<String>)`                                  | Installation-local login names                                      |
-| `LocalAccountState(Option<Vec<u8>>)`                          | Exact native account-state bytes, scoped to the authenticated login |
+| `LocalAccountState(Option<Vec<u8>>)`                          | Exact login-scoped bytes: native state or managed custody           |
 | `LocalAccountStateExchanged(bool)`                            | Whether observed-byte replacement succeeded                         |
 | `Error(ServiceError)`                                         | Error response                                                      |
 
@@ -318,7 +318,7 @@ A bootstrap request proof (`SyncRequestAuth`) is bound to the answering peer and
 
 Pending and rejected results travel as `TicketBootstrapOutcome` data rather than as `ServiceError`s, so the client rebuilds `SyncError::BootstrapPending` and `SyncError::BootstrapRejected` exactly.
 Neither outcome publishes a new serving relationship. Ordinary `join` on a Pending or Rejected result does not update Account mappings or preferences. `register_identity` additionally manages its own [reference and enrollment state](../design/accounts.md#identity-references-and-activation).
-Only after a successful exchange does the client discover the valid SigKey and record mapping and preferences atomically in its native local record, publishing cache from acknowledged or read-back persisted state.
+Only after a successful exchange does the client discover the valid SigKey and record mapping and preferences atomically in the native login record or managed working database, publishing cache from acknowledged or read-back persisted state.
 An identical retry does not append equivalent configuration history, and preferences changed during the network wait are not overwritten.
 Success returns an opened `Database` only after those client-side writes finish.
 Pending requires an explicit `join` retry after approval; rejection is terminal for the request.
@@ -629,7 +629,7 @@ The architectural seam — wire-path tests vs. subsystem tests — is explicit a
 This is a **fully trusted local-client** v1. Filesystem access to the socket grants the whole service API; the following are deferred with tracked follow-ups:
 
 - **Lock-poisoning posture**: the per-connection session `RwLock` and the `RemoteBackend` per-connection cache mutex are poison-tolerant (handlers recover the guard from a poisoned lock rather than panicking), but other `std::sync::Mutex` sites in the service path still use `lock().unwrap()`. Documented at the lock sites; the remaining ones must be audited before serving multiple or untrusted clients.
-- **Verification status is never asserted over the wire**: the service protocol carries no way for a client to assert a verification status; entries arriving over the wire are stored `Unverified` and earn `Verified` only via the daemon's own validation pass. The status model, the pinned-settings validation that makes it staleness-free, the disclosure posture, and the unbuilt authority-_reduction_ (revocation) gap are documented in the [Verification Model](../design/verification.md) design doc.
+- **Verification status is never asserted over the wire**: the service protocol carries no way for a client to assert a verification status; ordinary imports arrive as `Unverified` and earn `Verified` only via the daemon's validation. Managed working submissions use the daemon's conditional admission and atomic Verified commit described above. The status model, the pinned-settings validation that makes it staleness-free, the disclosure posture, and the unbuilt authority-_reduction_ (revocation) gap are documented in the [Verification Model](../design/verification.md) design doc.
 - **`snapshot()` on a connected Database delegates to `self.ops()`**: handles built via `Database::create` or `Database::open_remote` carry a `RemoteBackend` bound to a per-DB identity; reads use that identity (not the connection's login pubkey). Handles built via plain `Database::open` on a connected instance share the `Instance`'s `RemoteBackend` (which uses the connection's default session identity) — appropriate for code that wants the connection's login pubkey to drive reads. The previous heuristic remote-detection in `Database::snapshot` was replaced with an explicit ops delegation.
 - **No sync delegation**: `enable_sync()` on a remote Instance is a silent no-op (sync runs daemon-side; the client can't enable it from over the wire). A future admin-gated `EnableSync` RPC would let a client ask the daemon to enable its sync subsystem, parallel to the native registration RPC used by `InstanceAdmin::create_account`.
 

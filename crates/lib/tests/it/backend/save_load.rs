@@ -4,7 +4,7 @@ use tempfile::TempDir;
 
 use eidetica::{
     Entry, Result,
-    backend::{BackendImpl, database::InMemory},
+    backend::{BackendImpl, SplitBackend, database::InMemory},
 };
 
 fn save_backend(backend: &InMemory, path: &Path) -> Result<()> {
@@ -13,6 +13,88 @@ fn save_backend(backend: &InMemory, path: &Path) -> Result<()> {
 
 async fn load_backend(path: &Path) -> Result<InMemory> {
     InMemory::load_from_file(path).await
+}
+
+#[tokio::test]
+async fn managed_activation_rejects_partial_native_initialization() -> Result<()> {
+    use eidetica::{Instance, NewAccount};
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("native"),
+    )
+    .await?;
+    let engine = instance.backend().local_engine().unwrap();
+    let metadata = Box::new(InMemory::new());
+    metadata
+        .set_instance_metadata(&engine.get_instance_metadata().await?.unwrap())
+        .await?;
+    let secrets = Box::new(InMemory::new());
+    secrets
+        .set_instance_secrets(&engine.get_instance_secrets().await?.unwrap())
+        .await?;
+    let accounts = Box::new(InMemory::new());
+    assert!(
+        accounts
+            .compare_exchange_local_account_record("login:test", None, b"test")
+            .await?
+    );
+    let history = Box::new(InMemory::new());
+    history.put(Entry::root_builder().build()?).await?;
+    for primary in [metadata, secrets, accounts, history] {
+        assert!(
+            primary
+                .activate_managed_local_account_state()
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_split_snapshot_reopens_without_native_fallback() -> Result<()> {
+    use eidetica::{Instance, NewAccount, crdt::Doc};
+    let dir = TempDir::new()?;
+    let file = dir.path().join("managed.json");
+    let split = Box::new(SplitBackend::new(
+        Box::new(InMemory::new()),
+        Box::new(InMemory::new()),
+    ));
+    let backend = split.activate_managed_local_account_state().await?;
+    assert!(backend.uses_managed_local_account_state());
+    let (instance, mut session) =
+        Instance::create_backend(backend, NewAccount::passwordless("owner")).await?;
+    let key = session.add_private_key(Some("app")).await?;
+    let id = session
+        .create_database(Doc::new(), &key)
+        .await?
+        .root_id()
+        .clone();
+    session.logout()?;
+    instance.snapshot_to_path(&file)?;
+    drop(instance);
+    let primary = load_backend(&file).await?;
+    assert!(primary.uses_managed_local_account_state());
+    let names = primary.local_account_names().await?;
+    assert!(names.iter().any(|name| name.starts_with("account-db:")));
+    assert!(!names.iter().any(|name| name.starts_with("account-state:")));
+    let reopened = Instance::open_backend(Box::new(primary)).await?;
+    let login = reopened.login_account("owner", "").await?;
+    assert_eq!(login.find_key(&id)?, Some(key));
+    assert!(
+        login
+            .open_database(&id)
+            .await?
+            .current_permission()
+            .await?
+            .can_admin()
+    );
+    reopened.snapshot_to_path(&file)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(file)?)?["_v"],
+        5
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -188,7 +270,7 @@ async fn test_load_wrong_version_fails() {
         .await
         .unwrap();
     let mut value = serde_json::to_value(&backend).unwrap();
-    for version in [1, 5, 99] {
+    for version in [1, 6, 99] {
         value["_v"] = version.into();
         let original = serde_json::to_vec(&value).unwrap();
         fs::write(&path, &original).unwrap();

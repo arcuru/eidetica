@@ -275,8 +275,11 @@ Only an already tracked database whose recorded key/mapping still authorizes rea
 can be updated; this form cannot create a tracking record or repair access.
 
 These are preferences, not global daemon switches or a report of network health.
-Native local persistence and daemon reconciliation combine the enabled accounts'
-preferences: sync-on-commit uses OR and explicit intervals use the minimum.
+The daemon combines enabled Accounts' preferences: sync-on-commit uses OR and
+explicit intervals use the minimum. Hosted logins use the daemon's backend mode:
+native preferences are per login; on a [managed backend](concepts/backends.md#opt-in-to-managed-local-account-state),
+logins for the same Account share local preferences. Socket clients cannot
+change the backend mode; caller-held signer sessions do not use hosted preferences.
 Another account can therefore keep requesting sync after you disable it.
 Disabling neither cancels in-flight work nor revokes access.
 The current background scheduler uses a shared timer, so this is not an exact
@@ -286,7 +289,8 @@ Requests from one browser session hold its write lock through the complete
 read/modify/persist; reads in that session take the corresponding read lock.
 Separate logins and socket clients do not share that browser lock.
 Native observed-value compare/exchange preserves unrelated local changes;
-preferences do not replicate to other installations. This is not distributed
+managed writes check the working database's current Verified boundary.
+Preferences do not replicate to other installations. This is not distributed
 compare-and-swap or stale-form detection.
 Saving submits all three displayed preferences, so an older form can replace a
 newer edit to those fields. Reload before editing to see current values.

@@ -1,5 +1,4 @@
-//! Private construction and access. Only fresh fixtures can opt in; neither
-//! a marker, backend byte nor public option enables working storage.
+//! Construction and access for working databases on managed primaries.
 
 use super::*;
 #[cfg(test)]

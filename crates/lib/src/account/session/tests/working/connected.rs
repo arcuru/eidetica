@@ -1,5 +1,9 @@
 use super::*;
-use crate::service::ServiceServer;
+use crate::{
+    account::{local_db::binding, system_databases::lookup_account_record},
+    backend::BackendImpl,
+    service::ServiceServer,
+};
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
     sync::watch,
@@ -82,11 +86,26 @@ async fn connected_working_linked_apps_have_independent_bindings() -> Result<()>
 
 #[tokio::test]
 async fn connected_working_publisher_and_genesis_are_independent() -> Result<()> {
-    use crate::{account::local_db::fixture, service::protocol::ServiceResponse};
-    let (instance, owner) =
-        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
-            .await?;
-    let account = owner.account().database();
+    use crate::{
+        account::{Account, local_db::fixture},
+        auth::AuthSettings,
+        service::protocol::ServiceResponse,
+    };
+    let primary = Box::new(InMemory::new())
+        .activate_managed_local_account_state()
+        .await?;
+    let (instance, admin) =
+        Instance::create_backend(primary, NewAccount::passwordless("owner")).await?;
+    // The bootstrapped admin is already bound. Register the peer on a
+    // separate Account, leaving its first publication to the service.
+    let genesis_key = PrivateKey::generate();
+    let mut auth = AuthSettings::new();
+    auth.add_key(
+        &genesis_key.public_key(),
+        AuthKey::active(None, Permission::Admin(0)),
+    )?;
+    let account = Account::create(&instance, genesis_key.clone(), "unbound", auth).await?;
+    let account = account.database();
     let key = PrivateKey::generate();
     let public = key.public_key();
     let grant = async |permission| {
@@ -97,13 +116,12 @@ async fn connected_working_publisher_and_genesis_are_independent() -> Result<()>
         tx.commit().await
     };
     grant(Permission::Admin(5)).await?;
-    owner
+    admin
         .admin()
         .await?
         .register_account_login(account.root_id(), key, NewAccount::passwordless("peer"))
         .await?;
-    instance.enable_working_fixture();
-    let signer = AccountSigner::new(account.root_id().clone(), owner.default_signing_key()?);
+    let signer = AccountSigner::new(account.root_id().clone(), genesis_key);
     let candidate = fixture::candidate(&instance, &signer).await?;
     let dir = tempfile::tempdir()?;
     let (url, shutdown, server) = start_service(&instance, &dir).await?;
@@ -115,11 +133,7 @@ async fn connected_working_publisher_and_genesis_are_independent() -> Result<()>
     let publish = || conn.publish_account_database(&login, candidate.root_id().clone(), &proof);
     grant(Permission::Write(5)).await?;
     assert!(publish().await.is_err());
-    assert!(
-        crate::account::local_db::binding(&instance, account.root_id())
-            .await?
-            .is_none()
-    );
+    assert!(binding(&instance, account.root_id()).await?.is_none());
     assert!(client.login_account("peer", "").await.is_err());
     grant(Permission::Admin(5)).await?;
     let (_, _, _, Some((new_proof, None))) = conn.trusted_login("peer", "").await? else {
@@ -211,18 +225,28 @@ async fn connected_working_replacement_and_drop_during_delivery() -> Result<()> 
 
 #[tokio::test]
 async fn connected_working_same_login_publishes_to_retained_client() -> Result<()> {
-    // No embedded provision: the first connected admin must submit and bind
-    // its own empty candidate before either client can write working rows.
-    let (instance, initial) =
-        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
-            .await?;
-    initial.logout()?;
-    instance.enable_working_fixture();
+    // Register a separate Account without logging in. Its first connected
+    // login must submit and bind a candidate before either client can write.
+    let primary = Box::new(InMemory::new())
+        .activate_managed_local_account_state()
+        .await?;
+    let (instance, admin) =
+        Instance::create_backend(primary, NewAccount::passwordless("admin")).await?;
+    admin
+        .admin()
+        .await?
+        .create_account(NewAccount::passwordless("owner"))
+        .await?;
+    admin.logout()?;
+    let (_, info) = lookup_account_record(&instance.users_db().await?, "owner").await?;
+    assert!(binding(&instance, &info.account_id).await?.is_none());
     let dir = tempfile::tempdir()?;
     let (url, shutdown, server) = start_service(&instance, &dir).await?;
     let writer_client = Instance::connect(&url).await?;
     let observer_client = Instance::connect(&url).await?;
     let mut writer = writer_client.login_account("owner", "").await?;
+    assert_eq!(writer.account().id(), &info.account_id);
+    assert!(binding(&instance, &info.account_id).await?.is_some());
     let app = writer
         .import_private_key(PrivateKey::generate(), None)
         .await?;

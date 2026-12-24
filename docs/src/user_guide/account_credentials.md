@@ -15,16 +15,16 @@ For a normal daemon login with a separate app key, see [Linked Accounts and app 
 Use the [explicit-authority creation API](authentication_guide.md#creating-with-explicit-authority) to initialize a database with direct or delegated Auth and a selected `DatabaseKey` signer, without an implicit creator grant.
 Creating or referencing an Identity remains a separate operation.
 
-The ordinary `Instance::login_account` convenience path stores login credentials, additional keys, signer hints and sync preferences in native installation-local records.
-These records are not Entries and do not replicate with AccountDB.
+By default, `Instance::login_account` uses native installation-local records for credentials, additional keys, signer hints and sync preferences. These records are not Entries and do not replicate with AccountDB.
+A [fresh backend can opt in to managed local Account state](concepts/backends.md#opt-in-to-managed-local-account-state). Credentials and private keys remain per login, but mappings and preferences are stored in an installation-local working database shared by authorized logins for the same Account. This database does not sync to other installations.
 Adding an Account reference neither imports credentials nor activates its target.
-A retained login session reads its current native signer mappings when it opens a database, including through an Account reference. It can use a mapping added by another session of the same login, but only with a key it already holds and subject to the target's Auth.
+A retained login session reads current signer mappings when it opens a database, including through an Account reference. Native sessions see mappings for their own login; managed sessions can use mappings from another login for the same Account, but only with a key they already hold and subject to the target's Auth.
 `find_key` and `key_mapping` are synchronous lookups of the session's last observed mappings. A successful `databases` or `tracked_database` read updates that view without opening any target or refreshing credentials. An existing database handle keeps the signer and identity it was opened with.
 Existing Account histories are not made secret-free by removing current fields; this change does not delete or migrate live data.
 
 All convenience logins use the same authenticated `CredentialBundle` format as explicit caller-held credentials.
 `AccountSession::from_credentials` consumes an unlocked bundle and an explicit Account key selection; `from_signer` accepts one `AccountSigner`, including an explicit delegated identity.
-Neither constructor needs a registered daemon login.
+Neither constructor needs a registered daemon login. Caller-held sessions keep their bookkeeping in memory and do not use the managed working database, even on a managed Instance.
 Applications can hold their own keys or save sealed bundles, but there is no pluggable credential-store backend or built-in recovery/export service. Use the separate [ticket walkthrough](linked_accounts.md#reuse-the-root-on-another-installation) to authorize a new installation's key.
 
 ## Convenience login, logout and returning login

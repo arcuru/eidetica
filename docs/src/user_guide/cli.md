@@ -350,12 +350,23 @@ file or treats corrupt JSON as an empty instance.
 #### Storage compatibility and older candidate data
 
 SQL schema and InMemory persistence versions are independent internal integer
-format counters, not release versions or stability levels. Check the
-[supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
+format counters, not release versions or stability levels. Native stores use
+SQL `7` or JSON `_v: 4`; managed local Account state uses SQL `8` or JSON `_v: 5`.
+The CLI does not activate managed mode; it opens an existing managed store using
+its persisted marker. Activation is a [fresh-only SDK opt-in](concepts/backends.md#opt-in-to-managed-local-account-state),
+not an image preparation, migration, or downgrade command.
+
+The CLI rejects invalid InMemory images instead of treating them as empty. A
+missing image can start fresh; unreadable, malformed or unsupported images are
+errors. Do not point older CLIs at managed images: some older versions treat a
+load error as a fresh database. Roll back only by restoring a compatible backup
+to a separate location.
+
+Check the [supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
 for your stored format before upgrading. SQL schema, version and any label or tip
-changes commit together. The SQL v7 upgrade backfills verified index ancestry;
-subsequent opens use the persisted frontiers and index. InMemory rebuilds the
-index on load and still writes JSON `_v: 4`. Format migration does not reverify history.
+changes commit together. The native SQL `6` → `7` upgrade backfills verified index
+ancestry; subsequent opens use the persisted frontiers and index. InMemory rebuilds
+the index on load and retains the mode on save. Format migration does not reverify history.
 
 A matching version number does not make a candidate layout a supported mainline
 format. The divergent experimental SQL `4` and InMemory JSON `3` layouts are
@@ -363,6 +374,14 @@ unsupported even though their mainline counterparts can be upgraded. SQL
 version `1` and any SQL layout containing `verified_prefix` are refused before
 schema initialization. InMemory version `1` is also refused. A trust reset does
 not convert unsupported formats.
+
+Earlier managed Account candidates used SQL `7` without the required verified
+index ancestry layout. Those images are unsupported and refused before schema
+initialization. Do not use those candidate binaries on native SQL `7` stores.
+An earlier managed candidate also used SQL `6`. It is unsupported, but the
+marker cannot distinguish it from mainline native SQL `6`, so it is not
+automatically refused as a managed candidate. Do not reopen, relabel or try to
+convert either candidate.
 
 For an old candidate instance, keep it stopped and retain an untouched offline
 backup (including SQLite WAL/SHM files when present, or a consistent PostgreSQL
@@ -382,7 +401,7 @@ in-place version-1 conversion or automatic deletion is provided.
 
 Stop all users of the backend and retain a consistent offline backup before
 upgrading. Existing tips-only SQL version `2` databases migrate atomically to the
-current schema (`7`). The upgrade adds `size_bytes` and `last_access_tick` when
+native schema (`7`). The upgrade adds `size_bytes` and `last_access_tick` when
 absent and backfills record sizes once. It does not change trust labels or
 Verified tips and does not require a trust reset.
 

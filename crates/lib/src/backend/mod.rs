@@ -402,6 +402,32 @@ impl VerificationStatus {
 /// signature, causal-settings and delegation checks.
 #[async_trait]
 pub trait BackendImpl: Send + Sync + Any {
+    /// Whether this primary stores shared Account mappings in signed local databases.
+    /// Native per-login records remain the default. A wrapper around a primary
+    /// that supports managed storage must forward this query to that primary.
+    fn uses_managed_local_account_state(&self) -> bool {
+        false
+    }
+
+    /// Select managed storage on an empty primary before creating an Instance.
+    /// Pass the returned backend to [`crate::Instance::create_backend`].
+    /// Consuming the exclusive owner prevents a first write racing selection,
+    /// or a cancelled SQL commit leaving a usable handle with stale format state.
+    /// Reopen persistent storage to check the outcome after interruption.
+    /// Populated stores cannot be converted. There is no downgrade.
+    ///
+    /// ```compile_fail,E0505
+    /// use eidetica::{Entry, backend::BackendImpl};
+    /// async fn race(primary: Box<dyn BackendImpl>, entry: Entry) {
+    ///     let first_write = primary.put(entry);
+    ///     let _ = primary.activate_managed_local_account_state().await;
+    ///     first_write.await.unwrap();
+    /// }
+    /// ```
+    async fn activate_managed_local_account_state(self: Box<Self>) -> Result<Box<dyn BackendImpl>> {
+        Err(BackendError::LocalAccountStorageUnsupported.into())
+    }
+
     /// Whether login-scoped Derived builds have storage-owned per-login and
     /// aggregate admission across Begin, Stage and Publish. The service refuses
     /// optional uploads on engines that do not provide this boundary.

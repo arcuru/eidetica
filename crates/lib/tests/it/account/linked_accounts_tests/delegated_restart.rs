@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use eidetica::backend::database::Sqlite;
+use eidetica::backend::{BackendImpl, database::Sqlite};
 
 use super::{
     Account, AccountSession, AccountSigner, DatabaseKey, HttpTransport, IdentityRegistration,
@@ -11,13 +11,24 @@ use super::{
 
 #[test]
 fn test_delegated_account_restart_embedded() -> Result<()> {
-    run_two_installations(|| exercise_restart(false))
+    run_two_installations(|| exercise_restart(false, false))
 }
 
 #[cfg(all(unix, feature = "service"))]
 #[test]
 fn test_delegated_account_restart_service() -> Result<()> {
-    run_two_installations(|| exercise_restart(true))
+    run_two_installations(|| exercise_restart(true, false))
+}
+
+#[test]
+fn managed_delegated_account_restart_embedded() -> Result<()> {
+    run_two_installations(|| exercise_restart(false, true))
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[test]
+fn managed_delegated_account_restart_service() -> Result<()> {
+    run_two_installations(|| exercise_restart(true, true))
 }
 
 async fn with_client<T>(
@@ -44,7 +55,7 @@ async fn with_client<T>(
     app(instance.clone(), None).await
 }
 
-async fn exercise_restart(connected: bool) -> Result<()> {
+async fn exercise_restart(connected: bool, managed: bool) -> Result<()> {
     let first = installation().await?;
     let mut owner = first.login_account("admin", "").await?;
     let owner_key = owner.add_private_key(None).await?;
@@ -90,11 +101,13 @@ async fn exercise_restart(connected: bool) -> Result<()> {
     let socket_after = dir.path().join("after.sock");
     let password = "recipient-local password";
     let (key, exact_path) = {
-        let (second, bootstrap_admin) = Instance::create_backend(
-            Box::new(Sqlite::open(&db_path).await?),
-            NewAccount::with_password("recipient", password),
-        )
-        .await?;
+        let mut backend: Box<dyn BackendImpl> = Box::new(Sqlite::open(&db_path).await?);
+        if managed {
+            backend = backend.activate_managed_local_account_state().await?;
+        }
+        let (second, bootstrap_admin) =
+            Instance::create_backend(backend, NewAccount::with_password("recipient", password))
+                .await?;
         drop(bootstrap_admin);
         Box::pin(second.enable_sync()).await?;
         second
@@ -219,7 +232,9 @@ async fn exercise_restart(connected: bool) -> Result<()> {
         saved
     };
 
-    let second = Instance::open_backend(Box::new(Sqlite::open(&db_path).await?)).await?;
+    let backend = Sqlite::open(&db_path).await?;
+    assert_eq!(backend.uses_managed_local_account_state(), managed);
+    let second = Instance::open_backend(Box::new(backend)).await?;
     Box::pin(second.enable_sync()).await?;
     second
         .sync()
