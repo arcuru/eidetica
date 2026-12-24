@@ -554,11 +554,13 @@ async fn v0_unknown_required_login_enums_retire_connection() {
 }
 
 #[tokio::test]
-async fn v0_2_client_rejects_legacy_and_wrong_revision_ack() {
+async fn v0_4_client_rejects_legacy_and_wrong_revision_ack() {
     for ack in [
         r#"{"protocol_version":0}"#,
         r#"{"protocol_version":0,"protocol_revision":0}"#,
         r#"{"protocol_version":0,"protocol_revision":1}"#,
+        r#"{"protocol_version":0,"protocol_revision":2}"#,
+        r#"{"protocol_version":0,"protocol_revision":3}"#,
         r#"{"protocol_version":0,"protocol_revision":4294967295}"#,
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -568,7 +570,7 @@ async fn v0_2_client_rejects_legacy_and_wrong_revision_ack() {
             let (mut stream, _) = listener.accept().await.unwrap();
             let handshake: Handshake = read_frame(&mut stream).await.unwrap().unwrap();
             assert_eq!(handshake.protocol_version, 0);
-            assert_eq!(handshake.protocol_revision, 2);
+            assert_eq!(handshake.protocol_revision, 4);
             send_raw(&mut stream, ack).await;
             // Rejection must happen before any login/operation is sent.
             assert!(
