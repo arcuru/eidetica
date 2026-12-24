@@ -68,8 +68,7 @@ pub async fn list(
     Ok(())
 }
 
-/// Reset only local trust state. This must not use the general backend factory:
-/// that factory creates directories and treats corrupt in-memory files as empty.
+/// Reset only local trust state in an existing backend.
 pub async fn reset_local_verification(
     args: &DbResetArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -104,8 +103,7 @@ pub async fn repair_verification(args: &DbRepairArgs) -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// Maintenance must not use the general factory, which creates missing targets
-/// and treats corrupt in-memory persistence as empty.
+/// Maintenance must not use the general factory, which creates missing targets.
 async fn open_existing(
     config: &BackendConfig,
 ) -> Result<(Box<dyn BackendImpl>, Option<std::path::PathBuf>), Box<dyn std::error::Error>> {
