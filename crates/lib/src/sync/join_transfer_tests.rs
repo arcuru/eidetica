@@ -13,7 +13,11 @@ use super::{
     Sync,
     background::SyncCommand,
     error::SyncError,
-    protocol::{BootstrapResponse, IncrementalResponse, SyncResponse, SyncTreeRequest},
+    handler::{SyncHandler, SyncHandlerImpl},
+    protocol::{
+        BootstrapResponse, IncrementalResponse, RequestContext, SyncRequest, SyncResponse,
+        SyncTreeRequest,
+    },
 };
 use crate::{
     Database, Entry, Error, Instance, NewAccount, Result, Snapshot, WriteCallback, WriteSource,
@@ -379,6 +383,39 @@ async fn exchange_with_access(
 }
 
 #[tokio::test]
+async fn push_reports_genesis_lookup_failure_and_accepts_retry() -> Result<()> {
+    let (source, tree, entries) = source().await?;
+    let count = entries.len();
+    assert!(count > 1);
+    for (batch, success) in [
+        (vec![source.get(&tree).await?], SyncResponse::Ack),
+        (entries, SyncResponse::Count(count)),
+    ] {
+        let (local, sync, fault) = destination(Arc::new(InMemory::new())).await?;
+        let handler = SyncHandlerImpl::new(local.clone(), sync.sync_tree_root_id().clone());
+        let ids: Vec<_> = batch.iter().map(Entry::id).collect();
+        let push = SyncRequest::SendEntries(batch);
+        let context = RequestContext::default();
+
+        *fault.lock().unwrap() = Some((Fault::GetRoot, tree.clone()));
+        assert_eq!(
+            handler.handle_request(&push, &context).await,
+            SyncResponse::Error("Entry import failed".into())
+        );
+        *fault.lock().unwrap() = None;
+        for id in &ids {
+            assert!(local.get(id).await.unwrap_err().is_not_found());
+        }
+
+        assert_eq!(handler.handle_request(&push, &context).await, success);
+        for id in &ids {
+            local.get(id).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn join_transfer_checks_genesis_before_storage() -> Result<()> {
     let (source, ordinary, entries) = source().await?;
     let (local, sync, fault) = destination(Arc::new(InMemory::new())).await?;
@@ -387,7 +424,9 @@ async fn join_transfer_checks_genesis_before_storage() -> Result<()> {
         .put_remote_entries(&ordinary, entries.clone())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("injected root lookup failure"));
+    assert!(
+        matches!(error, Error::Io(error) if error.to_string() == "injected root lookup failure")
+    );
     *fault.lock().unwrap() = None;
     assert!(local.get(&ordinary).await.unwrap_err().is_not_found());
     exchange(&sync, &ordinary, bootstrap(&ordinary, &entries)).await?;
@@ -401,10 +440,6 @@ async fn join_transfer_checks_genesis_before_storage() -> Result<()> {
         .await?;
     let child = tx.commit().await?;
     let batch = vec![source.get(&child).await?, source.get(tree).await?];
-    use super::{
-        handler::{SyncHandler, SyncHandlerImpl},
-        protocol::{RequestContext, SyncRequest},
-    };
     let handler = SyncHandlerImpl::new(local.clone(), sync.sync_tree_root_id().clone());
     let push = SyncRequest::SendEntries(batch.clone());
     assert!(matches!(

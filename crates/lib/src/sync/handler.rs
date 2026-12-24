@@ -606,7 +606,7 @@ impl SyncHandler for SyncHandlerImpl {
                 }
 
                 let mut stored_count = 0usize;
-                let mut denied = false;
+                let mut import_failed = false;
                 for (tree_id, tree_entries) in by_tree {
                     let batch_size = tree_entries.len();
                     // Entries arrive over the wire without per-entry signature
@@ -618,13 +618,9 @@ impl SyncHandler for SyncHandlerImpl {
                             stored_count += batch_size;
                             debug!(tree_id = %tree_id, requested = batch_size, stored = batch_size, "Stored entries");
                         }
-                        Err(Error::Sync(error))
-                            if matches!(*error, SyncError::PermissionDenied(_)) =>
-                        {
-                            denied = true;
-                        }
                         Err(e) => {
-                            error!(tree_id = %tree_id, error = %e, "Failed to store entries batch");
+                            import_failed = true;
+                            error!(tree_id = %tree_id, error = %e, "Failed to import entries batch");
                         }
                     }
                 }
@@ -634,8 +630,9 @@ impl SyncHandler for SyncHandlerImpl {
                     stored = stored_count,
                     "Completed entry synchronization"
                 );
-                if denied {
-                    SyncResponse::Error("Entry import denied".into())
+                // Senders treat either Ack or Count as success for the whole request.
+                if import_failed {
+                    SyncResponse::Error("Entry import failed".into())
                 } else if count <= 1 {
                     SyncResponse::Ack
                 } else {
