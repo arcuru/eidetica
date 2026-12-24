@@ -359,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn denied_dependency_does_not_stop_independent_fetches() -> Result<()> {
         let (instance, sync, roots) = graph(3).await?;
-        let local = crate::sync::verified_tests::marked_database(&instance).await?;
+        let (local, _) = crate::sync::verified_tests::seed_marked_history(&instance).await?;
         let mut fetched = Vec::new();
         let result = acquire(&instance, &sync.sync_tree, &roots[0], None, |tree, _, _| {
             fetched.push(tree.clone());
@@ -367,7 +367,7 @@ mod tests {
                 Ok(blocked(vec![
                     roots[1].clone(),
                     roots[2].clone(),
-                    local.root_id().clone(),
+                    local.clone(),
                 ]))
             } else if tree == roots[1] {
                 Err(SyncError::PermissionDenied("child denied".into()).into())
@@ -381,7 +381,7 @@ mod tests {
             "an unresolved denial must not be reported as complete"
         );
         assert!(
-            !fetched.contains(local.root_id()),
+            !fetched.contains(&local),
             "local proof must never be requested"
         );
         assert!(

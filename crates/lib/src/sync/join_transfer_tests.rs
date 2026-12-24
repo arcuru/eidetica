@@ -417,6 +417,8 @@ async fn push_reports_genesis_lookup_failure_and_accepts_retry() -> Result<()> {
 
 #[tokio::test]
 async fn join_transfer_checks_genesis_before_storage() -> Result<()> {
+    use super::verified_tests::{seed_marked_history, seed_verified_entry};
+
     let (source, ordinary, entries) = source().await?;
     let (local, sync, fault) = destination(Arc::new(InMemory::new())).await?;
     *fault.lock().unwrap() = Some((Fault::GetRoot, ordinary.clone()));
@@ -431,14 +433,8 @@ async fn join_transfer_checks_genesis_before_storage() -> Result<()> {
     assert!(local.get(&ordinary).await.unwrap_err().is_not_found());
     exchange(&sync, &ordinary, bootstrap(&ordinary, &entries)).await?;
 
-    let db = super::verified_tests::marked_database(&source).await?;
-    let tree = db.root_id();
-    let tx = db.new_transaction().await?;
-    tx.get_store::<DocStore>("data")
-        .await?
-        .set_string("label", "child")
-        .await?;
-    let child = tx.commit().await?;
+    let (root, child) = seed_marked_history(&source).await?;
+    let tree = &root;
     let batch = vec![source.get(&child).await?, source.get(tree).await?];
     let handler = SyncHandlerImpl::new(local.clone(), sync.sync_tree_root_id().clone());
     let push = SyncRequest::SendEntries(batch.clone());
@@ -458,7 +454,7 @@ async fn join_transfer_checks_genesis_before_storage() -> Result<()> {
         assert!(local.get(id).await.unwrap_err().is_not_found());
     }
     // A descendant alone must be refused when the receiver owns genesis.
-    local.backend().put(source.get(tree).await?).await?;
+    seed_verified_entry(&local, source.get(tree).await?).await?;
     assert!(
         local
             .put_remote_entries(tree, vec![source.get(&child).await?])

@@ -57,6 +57,13 @@ pub enum WriteSource {
     Remote,
 }
 
+/// Only a Transaction has checked the author's signature and causal settings
+/// locally. A caller-supplied status, even Verified, is not that evidence.
+pub(crate) enum EntryWrite {
+    Commit,
+    Import(VerificationStatus, WriteSource),
+}
+
 /// Boxed future returned by a Snapshot callback.
 pub(crate) type AsyncWriteCallbackFuture =
     Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
@@ -186,6 +193,8 @@ pub(crate) struct InstanceInternal {
     /// Serialize tree mutation, selected-frontier publication and registration.
     /// No guard is held while invoking or awaiting application callbacks.
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
+    #[cfg(test)]
+    working_fixture: std::sync::OnceLock<()>,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -742,6 +751,8 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            working_fixture: Default::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -938,6 +949,8 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            working_fixture: Default::default(),
         });
         Ok(Self { inner })
     }
@@ -994,6 +1007,8 @@ impl Instance {
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                working_fixture: Default::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1027,6 +1042,8 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            working_fixture: Default::default(),
         });
 
         let instance = Self { inner };
@@ -1561,6 +1578,20 @@ impl Instance {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn enable_working_fixture(&self) {
+        self.inner.working_fixture.set(()).unwrap();
+    }
+
+    // Native installations never opt in by presenting a locator or marker.
+    pub(crate) fn require_working_storage(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.inner.working_fixture.get().is_some() {
+            return Ok(());
+        }
+        Err(BackendError::LocalAccountStorageUnsupported.into())
+    }
+
     /// Serialize mutation, selected-frontier publication and watch registration.
     pub(crate) fn tree_lock(&self, tree_id: &ID) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self
@@ -1607,30 +1638,48 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
-        let lock = self.tree_lock(tree_id);
-        let guard = lock.lock_owned().await;
-        self.put_entry_under_tree_lock(guard, tree_id, verification, entry, source)
-            .await
+        self.write_entry(
+            tree_id,
+            entry,
+            EntryWrite::Import(verification, source),
+            None,
+        )
+        .await
     }
 
-    /// Write an entry while the caller holds this tree's write lock.
-    pub(crate) async fn put_entry_under_tree_lock(
+    pub(crate) async fn write_entry(
         &self,
-        guard: tokio::sync::OwnedMutexGuard<()>,
         tree_id: &ID,
-        verification: crate::backend::VerificationStatus,
         entry: Entry,
-        source: WriteSource,
+        write: EntryWrite,
+        guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<()> {
+        // Database creation uses a temporary ID until signing. Serialize a
+        // working genesis with publication under its actual content ID.
+        let tree_id = if crate::account::local_db::marked(&entry) {
+            entry.id()
+        } else {
+            tree_id.clone()
+        };
+        let guard = match guard {
+            Some(guard) => guard,
+            None => self.tree_lock(&tree_id).lock_owned().await,
+        };
+        let proof = crate::account::local_db::admit(self, &tree_id, &entry, &write).await?;
+        let (verification, source) = match write {
+            EntryWrite::Commit => (VerificationStatus::Verified, WriteSource::Local),
+            EntryWrite::Import(status, source) => (status, source),
+        };
         self.backend()
             .write_entry(verification, entry, source)
             .await?;
+        drop(proof);
         // Connected writes are published only by the daemon. Locally even
         // Unverified/Failed insertion can change an opt-in selected frontier.
         if self.backend().local_engine().is_some() {
             self.publish_write(
                 guard,
-                tree_id,
+                &tree_id,
                 source,
                 verification == VerificationStatus::Verified,
             )
