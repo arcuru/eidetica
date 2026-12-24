@@ -12,7 +12,8 @@ use tonic::{
 };
 use tower::util::MapResponse;
 
-pub(super) type CheckedChannel = MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
+pub(in crate::service::read_v1) type CheckedChannel =
+    MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
 
 pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
     // Tonic accepts OK trailers even on HTTP errors. Both RPCs require a

@@ -71,6 +71,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
     let service = ReadService {
         instance,
         producer: [1; 16],
+        submissions: false,
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);

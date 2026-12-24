@@ -182,8 +182,10 @@ impl Writes for EarlyTerminal {
                 gate.queued.notified().await;
                 if release {
                     gate.release.notify_one();
-                    assert!(matches!(input.message().await?.and_then(|m| m.frame), Some(Input::Finish(_))));
-                    assert!(input.message().await?.is_none());
+                    let finish = input.message().await?;
+                    assert!(matches!(finish.and_then(|m| m.frame), Some(Input::Finish(_))));
+                    let end = input.message().await?;
+                    assert!(end.is_none());
                 }
             }
             // Without a gate the large request exceeds the stream window,
