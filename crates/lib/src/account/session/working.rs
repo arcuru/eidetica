@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Custody {
-    credentials: KeyStorage,
-    last_login: i64,
+    pub(in crate::account) credentials: KeyStorage,
+    pub(in crate::account) last_login: i64,
 }
 
 async fn custody(

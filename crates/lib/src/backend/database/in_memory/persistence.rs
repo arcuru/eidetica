@@ -130,9 +130,29 @@ impl<'de> Deserialize<'de> for InMemory {
     where
         D: Deserializer<'de>,
     {
-        // Version validation happens via deserialize_with on SerializableDatabase._v
-        let serializable = SerializableDatabase::deserialize(deserializer)?;
+        Self::from_snapshot(SerializableDatabase::deserialize(deserializer)?)
+    }
+}
 
+impl InMemory {
+    /// Only ever change mode on a newly decoded copy, after rebuilding the
+    /// source revision's indexes. Never expose a switch on an existing engine.
+    pub(crate) fn restore_candidate(bytes: &[u8]) -> Result<Self> {
+        use crate::account::AccountError::InvalidLocalState;
+        let snapshot: SerializableDatabase =
+            serde_json::from_slice(bytes).map_err(|_| InvalidLocalState)?;
+        if !matches!(snapshot.version, 3 | PERSISTENCE_VERSION) {
+            return Err(InvalidLocalState.into());
+        }
+        let mut candidate =
+            Self::from_snapshot::<serde_json::Error>(snapshot).map_err(|_| InvalidLocalState)?;
+        candidate.managed = true;
+        Ok(candidate)
+    }
+
+    fn from_snapshot<E: serde::de::Error>(
+        serializable: SerializableDatabase,
+    ) -> std::result::Result<Self, E> {
         if serializable.version == 3 && serializable.non_failed.is_some() {
             return Err(serde::de::Error::custom(
                 "unsupported experimental v3 non-Failed persistence layout",

@@ -1,5 +1,7 @@
 //! Installation-local key metadata and activation choices, never Account Entries.
 
+mod restore;
+
 use super::{AccountKey, TrackedDatabase};
 use crate::{ID, Instance, Result};
 use serde::{Deserialize, Serialize};

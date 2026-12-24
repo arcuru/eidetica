@@ -64,9 +64,8 @@ rather than inherit the native default. If the wrapper also exposes activation,
 it must activate its primary and wrap the returned backend.
 
 Activation changes the format only on positively fresh storage: no Entries,
-Instance metadata or secrets, or local account records. There is no conversion
-of a populated native backend, no bulk port of native login state, and no
-downgrade to native. The durable SQL
+Instance metadata or secrets, or local account records. It never converts a
+populated backend. The durable SQL
 marker selects managed mode on reopen, even if startup was interrupted after
 activation committed but before Instance creation finished. Reopen normally;
 if initialization finished, use `Instance::open_backend`, not activation. If
@@ -76,6 +75,47 @@ If bootstrap left roots or credentials without metadata, preserve the partial
 store for inspection and start over at a new location, not with a second identity in place.
 InMemory persists the mode when saved. See the [format matrix](../../design/verification.md#persistence-restart-and-forward-migration)
 and [login behavior](../account_credentials.md#available-interfaces).
+
+### Prepare a separate managed InMemory image
+
+Suppose two logins for one Account track different databases.
+Converting at first login would miss the other database. Repeating conversion at
+each login could overwrite a conflicting preference or a newer managed edit.
+Instead, prepare the whole installation from one frozen backup:
+
+1. Stop writers and sync. Keep a trusted, immutable native InMemory JSON backup
+   (mainline `_v: 3` or `4`). Both backup and replacement contain the plaintext
+   device key and private login material. Protect them like the installation,
+   not like Entry exports. Never log the bytes or passwords.
+2. Call `InMemory::prepare_managed_account_restore(&backup, password_for).await`.
+   The callback takes a local username and returns
+   `eidetica::Result<zeroize::Zeroizing<String>>` (empty password for passwordless).
+   Each login unlocks separately. Even a registered login with no state yet
+   needs its password. The SDK doesn't start sync or access any file.
+3. Save the returned `Zeroizing<Vec<u8>>` separately with restricted access.
+   Reopen the `_v: 5` candidate offline with `Instance::open_backend` and check
+   the device identity, logins, target access and preferences. Select it only
+   while the original is stopped. Never operate two copies of one device.
+
+The restore keeps credentials and login timestamps separate. It combines
+identical or disjoint working rows only within the exact Account. Conflicts,
+disabled or inaccessible logins, orphan records, opaque sync properties or a
+missing Account admin prevent **any** output.
+
+Even disjoint mappings for a shared key require identical key descriptions.
+Native logins record their registration time as the root key's creation time.
+Registering the same root key in different seconds therefore causes a conflict.
+There is no supported way to change that timestamp. Keep using native storage
+in this case, rather than editing the backup or dropping a login.
+
+For correctable issues, fix the native installation and take a new backup.
+After interruption, retry from the untouched backup. Existing sync history
+stays in place; Account links and policy are
+rebuilt under current device access before the image is returned.
+
+There is no SQL converter, automatic installation or downgrade. Before resuming
+writes you can discard the candidate and select the original. Afterward the
+old backup lacks new writes and cannot undo changes already sent to peers.
 
 ## Available Backend Implementations
 

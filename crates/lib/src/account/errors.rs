@@ -8,6 +8,12 @@ pub enum AccountError {
     #[error("Invalid installation-local account state")]
     InvalidLocalState,
 
+    #[error("Offline restore held for Account {account_id}: {reason}")]
+    OfflineRestoreHeld {
+        account_id: ID,
+        reason: &'static str,
+    },
+
     #[error("Periodic sync interval must be greater than zero")]
     InvalidSyncInterval,
 
