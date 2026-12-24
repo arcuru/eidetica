@@ -75,6 +75,7 @@ impl AccountSession {
     /// Initial network errors remove only newly provisional local tracking; an
     /// accepted/pending exchange retains state through mapping/activation failures.
     /// The Account reference is organizational and may remain after failure.
+    /// An explicit zero interval is rejected before any exchange or write.
     pub async fn register_identity(
         &mut self,
         name: &str,
@@ -83,6 +84,7 @@ impl AccountSession {
         requested_permission: Permission,
         sync_settings: SyncSettings,
     ) -> Result<IdentityRegistration> {
+        SyncSettings::validate_interval(sync_settings.interval_seconds)?;
         Account::validate_reference_name(IDENTITY_REFERENCES, name)?;
         let previous = self.tracked_identity(name).await?;
         let active = previous

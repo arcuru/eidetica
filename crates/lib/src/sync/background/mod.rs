@@ -299,7 +299,7 @@ impl BackgroundSync {
         for db_id_str in all_dbs.keys() {
             if let Ok(db_id) = ID::parse(db_id_str)
                 && let Ok(Some(settings)) = user_mgr.get_combined_settings(&db_id).await
-                && let Some(interval) = settings.interval_seconds
+                && let Some(interval) = settings.interval_seconds.filter(|&s| s > 0)
             {
                 min_interval = Some(match min_interval {
                     Some(current_min) => current_min.min(interval),
@@ -316,8 +316,11 @@ impl BackgroundSync {
         async move {
             info!("Starting background sync engine");
 
-            // Get initial sync interval from settings (default to 300 seconds if none set)
-            let mut current_interval_secs = self.get_min_sync_interval().await.unwrap_or(300);
+            const DEFAULT_PERIODIC_SECS: u64 = 300;
+            let mut current_interval_secs = self
+                .get_min_sync_interval()
+                .await
+                .unwrap_or(DEFAULT_PERIODIC_SECS);
             info!("Initial periodic sync interval: {} seconds", current_interval_secs);
 
             // Set up timers
@@ -366,8 +369,8 @@ impl BackgroundSync {
 
                     // Check if sync interval settings have changed
                     _ = settings_check.tick() => {
-                        if let Some(new_interval) = self.get_min_sync_interval().await
-                            && new_interval != current_interval_secs {
+                        let new_interval = self.get_min_sync_interval().await.unwrap_or(DEFAULT_PERIODIC_SECS);
+                        if new_interval != current_interval_secs {
                                 info!("Sync interval changed from {} to {} seconds", current_interval_secs, new_interval);
                                 current_interval_secs = new_interval;
                                 // Recreate the periodic sync timer with new interval

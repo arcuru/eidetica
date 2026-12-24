@@ -1,6 +1,6 @@
 //! Exercise the private periodic round against local engines and real HTTP
-//! transports. No event loops or write callbacks run, so only an explicit
-//! periodic round can move data or update liveness.
+//! transports. Round tests drive rounds directly; timer tests run the event
+//! loop with paused Tokio time.
 
 use super::*;
 use crate::{
@@ -9,7 +9,10 @@ use crate::{
     auth::{AuthKey, Permission},
     backend::database::InMemory,
     crdt::Doc,
-    sync::{Sync, transports::http::HttpTransport},
+    sync::{
+        Sync, account_sync_manager::AccountSyncManager, operation_tests::Trace,
+        transports::http::HttpTransport,
+    },
 };
 
 struct LocalPeer {
@@ -78,6 +81,71 @@ impl LocalPeer {
         }
         Ok(())
     }
+}
+
+async fn expect_rounds(trace: &Trace, seconds: u64, count: usize) {
+    // Let the loop process intervening deadlines in order with paused time.
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    let output = trace.output();
+    assert_eq!(
+        output.matches("Starting peer synchronization").count(),
+        count,
+        "unexpected periodic rounds after {seconds}s: {output}"
+    );
+    trace.clear();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_ignores_legacy_zero_and_recovers_default() -> Result<()> {
+    let LocalPeer {
+        instance: _instance,
+        sync,
+        mut engine,
+    } = LocalPeer::new().await?;
+    let zero = ID::from_bytes("legacy-target");
+    let positive = ID::from_bytes("disabled-target");
+    let tree = &sync.sync_tree;
+    let tx = tree.new_transaction().await?;
+    let manager = AccountSyncManager::new(&tx);
+    let legacy = SyncSettings::disabled().with_interval(0);
+    manager.set_combined_settings(&zero, &legacy).await?;
+    manager
+        .set_combined_settings(&positive, &SyncSettings::disabled().with_interval(90))
+        .await?;
+    tx.commit().await?;
+
+    // A peer with no trees makes each periodic round observable without network I/O.
+    let peer = crate::auth::crypto::PrivateKey::generate().public_key();
+    sync.register_peer(&peer, None).await?;
+    let trace = Trace::default();
+    let _guard = trace.capture();
+    tokio::time::pause();
+    let (commands, rx) = mpsc::channel(1);
+    engine.command_rx = rx;
+    let task = tokio::spawn(engine.run());
+    let (response, ready) = oneshot::channel();
+    commands
+        .send(SyncCommand::GetAllServerAddresses { response })
+        .await
+        .unwrap();
+    ready.await.expect("engine started its timers")?;
+    expect_rounds(&trace, 89, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+
+    let tx = tree.new_transaction().await?;
+    AccountSyncManager::new(&tx)
+        .set_combined_settings(&positive, &SyncSettings::disabled())
+        .await?;
+    tx.commit().await?;
+    let before = tree.snapshot().await?;
+    // Refresh at t=120 arms a 300s timer; neither a stale 90s timer nor an
+    // immediate periodic round should run before t=420.
+    expect_rounds(&trace, 328, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+    assert_eq!(tree.snapshot().await?, before, "timer rewrote legacy state");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    Ok(())
 }
 
 async fn write(database: &Database, message: &str) -> Result<ID> {
