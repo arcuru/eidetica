@@ -759,6 +759,37 @@ pub async fn get_verification_status(backend: &SqlxBackend, id: &ID) -> Result<V
 /// An entry already held is left untouched (content and status): a re-`put`
 /// never demotes a prior local promotion.
 pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
+    if let Some(tx) = insert(backend, &entry).await? {
+        tx.commit()
+            .await
+            .sql_context("Failed to commit transaction")?;
+    }
+    Ok(())
+}
+
+impl SqlxBackend {
+    /// Leave COMMIT to the owner of the admission locks. Never promote an
+    /// existing entry, even if the incoming bytes are identical.
+    pub(in crate::backend::database) async fn prepare_working(
+        &self,
+        entry: &Entry,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Any>> {
+        let mut tx = insert(self, entry)
+            .await?
+            .ok_or(crate::transaction::TransactionError::LocalAccountStateConflict)?;
+        let id = entry.id_ref();
+        #[cfg(test)]
+        crate::backend::database::after_insert(id)?;
+        let tree = entry.root();
+        super::verified::promote(&mut tx, tree.as_ref().unwrap_or(id), id).await?;
+        Ok(tx)
+    }
+}
+
+async fn insert(
+    backend: &SqlxBackend,
+    entry: &Entry,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Any>>> {
     // Validate entry before storing
     entry.validate()?;
 
@@ -770,7 +801,7 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
     // For non-root entries, entry.root() returns Some(root_id).
     let tree_id = entry.root().unwrap_or_else(|| id.clone());
 
-    let entry_cbor = serde_ipld_dagcbor::to_vec(&entry).map_err(|e| BackendError::SqlxError {
+    let entry_cbor = serde_ipld_dagcbor::to_vec(entry).map_err(|e| BackendError::SqlxError {
         reason: format!("CBOR serialization failed: {e}"),
         source: None,
     })?;
@@ -828,7 +859,7 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
         // not demote a prior local `Verified` promotion back to `Unverified`.
         // Status is owned solely by the local validation pass via
         // `update_verification_status`.
-        return Ok(());
+        return Ok(None);
     }
 
     // Insert new entry (we've already confirmed it doesn't exist)
@@ -893,14 +924,9 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
     }
 
     // Update tips incrementally
-    update_tips_for_entry(backend, &mut tx, &tree_id, &entry).await?;
-    super::non_failed::inserted(&mut tx, &tree_id, &entry).await?;
-
-    tx.commit()
-        .await
-        .sql_context("Failed to commit transaction")?;
-
-    Ok(())
+    update_tips_for_entry(backend, &mut tx, &tree_id, entry).await?;
+    super::non_failed::inserted(&mut tx, &tree_id, entry).await?;
+    Ok(Some(tx))
 }
 
 /// Helper to insert with OR IGNORE semantics (SQLite) or ON CONFLICT DO NOTHING (Postgres)

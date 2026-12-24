@@ -52,6 +52,17 @@ pub(crate) fn get(inner: &InMemoryInner, id: &ID) -> Result<Entry> {
 /// # Returns
 /// * `Ok(())` on successful storage
 pub(crate) fn put(inner: &mut InMemoryInner, entry: Entry) -> Result<()> {
+    insert(inner, entry, false)
+}
+
+impl super::InMemory {
+    pub(in crate::backend::database) fn commit_working(&self, entry: Entry) -> Result<()> {
+        entry.validate()?;
+        insert(&mut self.inner.write().unwrap(), entry, true)
+    }
+}
+
+fn insert(inner: &mut InMemoryInner, entry: Entry, working: bool) -> Result<()> {
     let entry_id = entry.id();
 
     // Content-addressed and immutable: if we already hold this entry, a
@@ -61,6 +72,9 @@ pub(crate) fn put(inner: &mut InMemoryInner, entry: Entry) -> Result<()> {
     // validation pass. Tips already account for this entry, so skipping the
     // recalculation below is correct (mirrors the SQL backend).
     if inner.entries.contains_key(&entry_id) {
+        if working {
+            return Err(crate::transaction::TransactionError::LocalAccountStateConflict.into());
+        }
         return Ok(());
     }
 
@@ -85,6 +99,22 @@ pub(crate) fn put(inner: &mut InMemoryInner, entry: Entry) -> Result<()> {
     inner
         .verification_status
         .insert(entry_id.clone(), VerificationStatus::Unverified);
+
+    // Promotion checks ancestry before mutating any verified index. Until it
+    // succeeds only these two new slots need undoing. Tip maintenance below
+    // is infallible and still under the same write lock.
+    if working {
+        let mut promote = || {
+            #[cfg(test)]
+            crate::backend::database::after_insert(&entry_id)?;
+            update_verification_status(inner, &entry_id, VerificationStatus::Verified)
+        };
+        if let Err(error) = promote() {
+            inner.entries.remove(&entry_id);
+            inner.verification_status.remove(&entry_id);
+            return Err(error);
+        }
+    }
 
     let selected = inner.non_failed.entry(tree_id.clone()).or_default();
     for parent in parents {

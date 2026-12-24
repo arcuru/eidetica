@@ -238,7 +238,8 @@ impl Error {
         }
     }
 
-    /// Check if this error indicates a conflict (already exists).
+    /// Check for an already-existing resource or a local Account transaction
+    /// that needs a fresh state snapshot and authority proof.
     pub fn is_conflict(&self) -> bool {
         match self {
             Error::Instance(base_err) => base_err.is_already_exists(),

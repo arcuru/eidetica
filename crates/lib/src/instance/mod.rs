@@ -1670,10 +1670,20 @@ impl Instance {
             EntryWrite::Commit => (VerificationStatus::Verified, WriteSource::Local),
             EntryWrite::Import(status, source) => (status, source),
         };
-        self.backend()
-            .write_entry(verification, entry, source)
-            .await?;
-        drop(proof);
+        let guard = if let Some(proof) = proof {
+            crate::backend::database::commit_working(
+                self.require_local_engine()?,
+                entry,
+                guard,
+                proof,
+            )
+            .await?
+        } else {
+            self.backend()
+                .write_entry(verification, entry, source)
+                .await?;
+            guard
+        };
         // Connected writes are published only by the daemon. Locally even
         // Unverified/Failed insertion can change an opt-in selected frontier.
         if self.backend().local_engine().is_some() {

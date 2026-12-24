@@ -6,14 +6,22 @@ use crate::{
     Database, NewAccount, Transaction,
     account::AccountSigner,
     auth::{AuthKey, PrivateKey},
-    backend::{VerificationStatus, database::InMemory},
+    backend::{
+        BackendImpl, VerificationStatus,
+        database::{FAIL_AFTER_INSERT, InMemory},
+    },
     store::Table,
 };
 
 async fn native() -> Result<(Instance, AccountSigner, Database)> {
+    native_with_backend(Box::new(InMemory::new())).await
+}
+
+async fn native_with_backend(
+    backend: Box<dyn BackendImpl>,
+) -> Result<(Instance, AccountSigner, Database)> {
     let (instance, login) =
-        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
-            .await?;
+        Instance::create_backend(backend, NewAccount::passwordless("owner")).await?;
     let account = login.account().database().clone();
     let signer = AccountSigner::new(
         account.root_id().clone(),
@@ -46,18 +54,23 @@ async fn revoke(account: &Database, signer: &AccountSigner) -> Result<()> {
     Ok(())
 }
 
-async fn edit(tx: Transaction, signer: &AccountSigner) -> Result<ID> {
+fn key_row(key: &PublicKey, display_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "key_id": key, "display_name": display_name, "created_at": 1, "last_used": null
+    })
+}
+
+async fn edit_key(tx: Transaction, signer: &AccountSigner, display_name: &str) -> Result<ID> {
     let key = signer.key_id();
     tx.get_store::<Table<serde_json::Value>>("keys")
         .await?
-        .set(
-            key.to_string(),
-            serde_json::json!({
-                "key_id": key, "display_name": "alias", "created_at": 1, "last_used": null
-            }),
-        )
+        .set(key.to_string(), key_row(&key, display_name))
         .await?;
     tx.commit().await
+}
+
+async fn edit(tx: Transaction, signer: &AccountSigner) -> Result<ID> {
+    edit_key(tx, signer, "alias").await
 }
 
 #[tokio::test]
@@ -258,6 +271,101 @@ async fn same_account_on_another_instance_has_an_independent_binding() -> Result
             .is_err()
     );
     Ok(())
+}
+
+async fn assert_key_row(instance: &Instance, signer: &AccountSigner, name: &str) -> Result<()> {
+    let tx = transaction(instance, signer).await?;
+    let key = signer.key_id();
+    let table = tx.get_store::<Table<serde_json::Value>>("keys").await?;
+    assert_eq!(table.get(key.to_string()).await?, key_row(&key, name));
+    Ok(())
+}
+
+async fn assert_working_edit_rolled_back(
+    instance: &Instance,
+    signer: &AccountSigner,
+    root: &ID,
+    committed: &ID,
+    attempted: &ID,
+) -> Result<()> {
+    assert_eq!(
+        binding(instance, signer.account_id()).await?.as_ref(),
+        Some(root)
+    );
+    let engine = instance.require_local_engine()?;
+    assert!(
+        matches!(engine.get(attempted).await, Err(crate::Error::Backend(err))
+        if matches!(&*err, BackendError::EntryNotFound { id } if id == attempted))
+    );
+    let expected = Snapshot::from([committed.clone()]);
+    assert_eq!(engine.snapshot(root).await?, expected);
+    assert_eq!(engine.non_failed_snapshot(root).await?, expected);
+    assert_eq!(engine.verified_snapshot(root).await?, expected);
+    for entry in engine.get_tree(root).await? {
+        assert_eq!(
+            engine.get_verification_status(entry.id_ref()).await?,
+            VerificationStatus::Verified
+        );
+    }
+    assert_key_row(instance, signer, "committed").await
+}
+
+async fn working_edit_rollback(
+    backend: Box<dyn BackendImpl>,
+    reopen: impl AsyncFnOnce(Instance) -> Result<Instance>,
+) -> Result<()> {
+    let (instance, signer, _) = native_with_backend(backend).await?;
+    instance.enable_working_fixture();
+    let root = provision(&instance, &signer).await?.root_id().clone();
+    let committed = edit_key(transaction(&instance, &signer).await?, &signer, "committed").await?;
+    let tx = transaction(&instance, &signer).await?;
+    let attempted = FAIL_AFTER_INSERT
+        .scope(Default::default(), async {
+            assert!(edit_key(tx, &signer, "rolled back").await.is_err());
+            FAIL_AFTER_INSERT.with(|cell| cell.get().cloned().unwrap())
+        })
+        .await;
+    assert_ne!(attempted, committed);
+    assert_working_edit_rolled_back(&instance, &signer, &root, &committed, &attempted).await?;
+
+    let reopened = reopen(instance).await?;
+    reopened.enable_working_fixture();
+    assert_working_edit_rolled_back(&reopened, &signer, &root, &committed, &attempted).await?;
+
+    let next = edit_key(transaction(&reopened, &signer).await?, &signer, "fresh").await?;
+    let engine = reopened.require_local_engine()?;
+    assert_eq!(engine.get(&next).await?.parents()?, vec![committed]);
+    assert_eq!(
+        engine.verified_snapshot(&root).await?,
+        Snapshot::from([next])
+    );
+    assert_key_row(&reopened, &signer, "fresh").await
+}
+
+#[tokio::test]
+async fn working_edit_rolls_back_in_memory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("state.json");
+    working_edit_rollback(Box::new(InMemory::new()), async |instance: Instance| {
+        instance.snapshot_to_path(&file)?;
+        drop(instance);
+        Instance::open_backend(Box::new(InMemory::load_from_file(&file).await?)).await
+    })
+    .await
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn working_edit_rolls_back_sqlite() -> Result<()> {
+    use crate::backend::database::Sqlite;
+
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("state.db");
+    working_edit_rollback(Box::new(Sqlite::open(&file).await?), async |instance| {
+        drop(instance);
+        Instance::open_backend(Box::new(Sqlite::open(&file).await?)).await
+    })
+    .await
 }
 
 #[tokio::test]

@@ -118,24 +118,7 @@ pub async fn update_verification_status(
         .into());
     }
     if status == VerificationStatus::Verified {
-        let (bytes,): (Vec<u8>,) = sqlx::query_as("SELECT entry_cbor FROM entries WHERE id = $1")
-            .bind(id.to_string())
-            .fetch_one(&mut *tx)
-            .await
-            .sql_context("Failed to read promotion entry")?;
-        let entry = decode_entry(id, &tree, &bytes)?;
-        let parents = entry.parents()?;
-        super::index_parents::promote(&mut tx, &tree, id, &entry, &parents).await?;
-        set_status(&mut tx, id, status).await?;
-        for parent in parents {
-            sqlx::query("DELETE FROM verified_tips WHERE tree_id = $1 AND entry_id = $2")
-                .bind(tree.to_string())
-                .bind(parent.to_string())
-                .execute(&mut *tx)
-                .await
-                .sql_context("Failed to remove verified parent tip")?;
-        }
-        insert_tip(&mut tx, &tree, id).await?;
+        promote(&mut tx, &tree, id).await?;
     } else {
         set_status(&mut tx, id, status).await?;
         if status == VerificationStatus::Failed {
@@ -151,6 +134,32 @@ pub async fn update_verification_status(
         .await
         .sql_context("Failed to commit status transaction")?;
     Ok(())
+}
+
+/// The caller holds the tree lock and has established Unverified status.
+pub(super) async fn promote(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tree: &ID,
+    id: &ID,
+) -> Result<()> {
+    let (bytes,): (Vec<u8>,) = sqlx::query_as("SELECT entry_cbor FROM entries WHERE id = $1")
+        .bind(id.to_string())
+        .fetch_one(&mut **tx)
+        .await
+        .sql_context("Failed to read promotion entry")?;
+    let entry = decode_entry(id, tree, &bytes)?;
+    let parents = entry.parents()?;
+    super::index_parents::promote(tx, tree, id, &entry, &parents).await?;
+    set_status(tx, id, VerificationStatus::Verified).await?;
+    for parent in parents {
+        sqlx::query("DELETE FROM verified_tips WHERE tree_id = $1 AND entry_id = $2")
+            .bind(tree.to_string())
+            .bind(parent.to_string())
+            .execute(&mut **tx)
+            .await
+            .sql_context("Failed to remove verified parent tip")?;
+    }
+    insert_tip(tx, tree, id).await
 }
 
 pub async fn repair_verification(backend: &SqlxBackend, tree: &ID) -> Result<VerificationRepair> {
