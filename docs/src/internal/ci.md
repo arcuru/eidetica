@@ -30,7 +30,7 @@ The primary CI runs on GitHub with these workflows. Main CI and its dependent de
 #### Pull requests and manual CI
 
 GitHub checks the merge candidate for every base branch, including stacked and draft PRs, when you open or reopen a PR, push changes to its head branch or change its base branch.
-After retargeting, look for a fresh `CI (aarch64-linux)` result against the new base. Title or body edits alone produce a skipped `PR metadata only` job without replacing or cancelling that check.
+After retargeting, look for a fresh `CI (aarch64-linux)` result against the new base. Title or body edits alone produce a separate skipped job without replacing or cancelling that check.
 
 `CI (aarch64-linux)` runs formatting (treefmt), lint (including Clippy), module evaluation, the debug binary build and the complete SQLite backend test suite (`legacyPackages.aarch64-linux.ci-pr`).
 SQLite is selected at runtime with `TEST_BACKEND=sqlite`; the test binaries still use all features.
