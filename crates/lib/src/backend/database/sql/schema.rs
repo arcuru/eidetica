@@ -6,7 +6,8 @@
 //! Mainline v0 migrates directly to v7 in one transaction. v6 rebuilds raw
 //! tips from the existing tree and Store edges; v7 backfills verified INDEX
 //! ancestry. Version 1 was an unsupported prefix-tracking candidate and is
-//! refused before schema writes. Ordinary opens do not reconstruct history.
+//! refused before schema writes. v8 uses the v7 layout but marks managed
+//! local account state. Ordinary opens do not reconstruct history.
 
 use crate::Result;
 use crate::backend::errors::BackendError;
@@ -16,10 +17,11 @@ use super::{SqlxBackend, SqlxResultExt};
 #[cfg(test)]
 mod tests;
 
-/// Internal SQL format revision counter, independent of release versions and
-/// the InMemory persistence counter. Increment for changes requiring migration,
-/// with an explicit forward path from each supported stored format.
+/// Current native SQL format revision, independent of release versions and
+/// the InMemory persistence counter. Fresh databases and migrations use it.
 pub const SCHEMA_VERSION: i64 = 7;
+/// Same layout as the native format, with managed local account state enabled.
+const MANAGED_SCHEMA_VERSION: i64 = 8;
 
 pub(super) const CREATE_STORE_STATE_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS store_state_namespaces (
@@ -176,7 +178,8 @@ pub const CREATE_INDEXES: &[&str] = &[
 ///
 /// Creates tables and indexes if they don't exist, and handles migrations
 /// if the schema version has changed. Refuses newer schemas before initialization DDL.
-pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
+/// Returns whether the database uses managed local account state.
+pub async fn initialize(backend: &SqlxBackend) -> Result<bool> {
     let pool = backend.pool();
 
     // A fresh database has no version table. Inspect existing markers before any
@@ -203,11 +206,11 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     }
     let row = versions.first().copied();
     if let Some((stored_version,)) = row
-        && stored_version > SCHEMA_VERSION
+        && stored_version > MANAGED_SCHEMA_VERSION
     {
         return Err(BackendError::SqlxError {
             reason: format!(
-                "Unsupported SQL schema version {stored_version}; supported version is {SCHEMA_VERSION}"
+                "Unsupported SQL schema version {stored_version}; supported version is {MANAGED_SCHEMA_VERSION}"
             ),
             source: None,
         }
@@ -313,7 +316,54 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     }
     tx.commit()
         .await
-        .sql_context("Failed to commit schema initialization")
+        .sql_context("Failed to commit schema initialization")?;
+    Ok(row == Some((MANAGED_SCHEMA_VERSION,)))
+}
+
+/// The caller exclusively owns the backend. Check freshness and publish the
+/// managed marker in the same statement; derived Store-state cache is not history.
+pub(super) async fn activate_managed_local_account_state(backend: &SqlxBackend) -> Result<()> {
+    let mut tx = backend
+        .pool()
+        .begin()
+        .await
+        .sql_context("Failed to begin format selection")?;
+    // SQLite's UPDATE takes the writer slot. On PostgreSQL wait out any
+    // first write dispatched before cancellation of its borrowing future;
+    // an UPDATE alone can read a snapshot predating that write's commit.
+    if !backend.is_sqlite() {
+        sqlx::query(
+            "LOCK TABLE entries, instance_metadata, instance_secrets, local_accounts IN SHARE MODE",
+        )
+        .execute(&mut *tx)
+        .await
+        .sql_context("Failed to lock primary storage")?;
+    }
+    let result = sqlx::query(
+        "UPDATE schema_version SET version = $1 WHERE version = $2
+         AND NOT EXISTS (SELECT 1 FROM entries)
+         AND NOT EXISTS (SELECT 1 FROM instance_metadata)
+         AND NOT EXISTS (SELECT 1 FROM instance_secrets)
+         AND NOT EXISTS (SELECT 1 FROM local_accounts)
+         AND NOT EXISTS (SELECT 1 FROM tree_parents)
+         AND NOT EXISTS (SELECT 1 FROM subtrees)
+         AND NOT EXISTS (SELECT 1 FROM store_parents)
+         AND NOT EXISTS (SELECT 1 FROM tips)
+         AND NOT EXISTS (SELECT 1 FROM verified_tips)
+         AND NOT EXISTS (SELECT 1 FROM verified_index_parents)
+         AND NOT EXISTS (SELECT 1 FROM non_failed_tips)",
+    )
+    .bind(MANAGED_SCHEMA_VERSION)
+    .bind(SCHEMA_VERSION)
+    .execute(&mut *tx)
+    .await
+    .sql_context("Failed to activate managed local account state")?;
+    if result.rows_affected() != 1 {
+        return Err(BackendError::ManagedStorageRequiresFreshBackend.into());
+    }
+    tx.commit()
+        .await
+        .sql_context("Failed to commit format selection")
 }
 
 /// Rebuild once under exclusive backend ownership. Older writers could omit

@@ -252,6 +252,17 @@ impl SplitBackend {
 
 #[async_trait]
 impl BackendImpl for SplitBackend {
+    fn uses_managed_local_account_state(&self) -> bool {
+        self.primary.uses_managed_local_account_state()
+    }
+
+    async fn activate_managed_local_account_state(
+        mut self: Box<Self>,
+    ) -> Result<Box<dyn BackendImpl>> {
+        self.primary = self.primary.activate_managed_local_account_state().await?;
+        Ok(self)
+    }
+
     fn supports_private_cache_admission(&self) -> bool {
         self.cache.supports_private_cache_admission()
     }

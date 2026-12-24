@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     Database, NewAccount, Transaction,
-    account::AccountSigner,
+    account::{Account, AccountSigner},
     auth::{AuthKey, PrivateKey},
     backend::{
         BackendImpl, VerificationStatus,
@@ -14,10 +14,10 @@ use crate::{
 };
 
 async fn native() -> Result<(Instance, AccountSigner, Database)> {
-    native_with_backend(Box::new(InMemory::new())).await
+    instance_with_backend(Box::new(InMemory::new())).await
 }
 
-async fn native_with_backend(
+async fn instance_with_backend(
     backend: Box<dyn BackendImpl>,
 ) -> Result<(Instance, AccountSigner, Database)> {
     let (instance, login) =
@@ -30,9 +30,31 @@ async fn native_with_backend(
     Ok((instance, signer, account))
 }
 
+async fn working_unbound() -> Result<(Instance, AccountSigner, Database)> {
+    let primary = Box::new(InMemory::new())
+        .activate_managed_local_account_state()
+        .await?;
+    let (instance, _) =
+        Instance::create_backend(primary, NewAccount::passwordless("owner")).await?;
+    // Bootstrap already binds the initial admin. Use a separate Account that
+    // has never logged in so these tests control its first publication.
+    let key = PrivateKey::generate();
+    let mut auth = AuthSettings::new();
+    auth.add_key(
+        &key.public_key(),
+        AuthKey::active(None, Permission::Admin(0)),
+    )?;
+    auth.add_key(
+        &instance.id(),
+        AuthKey::active(Some("device"), Permission::Read),
+    )?;
+    let account = Account::create(&instance, key.clone(), "unbound", auth).await?;
+    let signer = AccountSigner::new(account.id().clone(), key);
+    Ok((instance, signer, account.database().clone()))
+}
+
 pub(super) async fn fixture() -> Result<(Instance, AccountSigner, Database)> {
-    let (instance, signer, _) = native().await?;
-    instance.enable_working_fixture();
+    let (instance, signer, _) = working_unbound().await?;
     let local = provision(&instance, &signer).await?;
     Ok((instance, signer, local))
 }
@@ -75,13 +97,13 @@ async fn edit(tx: Transaction, signer: &AccountSigner) -> Result<ID> {
 
 #[tokio::test]
 async fn policy_uses_current_device_read_and_tracks_only_live_keys() -> Result<()> {
-    let (instance, signer, account) = native().await?;
-    let account_id = signer.account_id();
+    let (native_instance, native_signer, _) = native().await?;
     assert!(
-        matches!(policy(&instance, account_id).await, Err(Error::Backend(error))
+        matches!(policy(&native_instance, native_signer.account_id()).await, Err(Error::Backend(error))
             if matches!(*error, BackendError::LocalAccountStorageUnsupported))
     );
-    instance.enable_working_fixture();
+    let (instance, signer, account) = working_unbound().await?;
+    let account_id = signer.account_id();
     assert!(policy(&instance, account_id).await?.rows.is_empty());
 
     let device = instance.id();
@@ -152,11 +174,11 @@ async fn policy_uses_current_device_read_and_tracks_only_live_keys() -> Result<(
 
 #[tokio::test]
 async fn racing_admins_share_a_binding_and_only_the_winner_can_grow() -> Result<()> {
-    let (instance, owner, account) = native().await?;
-    instance.enable_working_fixture();
+    let (instance, owner, account) = working_unbound().await?;
     let other = grant(&account, Permission::Admin(5)).await?;
     let id = owner.account_id();
     // Force both provisioners past the absent read before either CAS.
+    assert_eq!(binding(&instance, id).await?, None);
     let a = candidate(&instance, &owner).await?;
     let b = candidate(&instance, &other).await?;
     assert_ne!(a.root_id(), b.root_id());
@@ -189,8 +211,7 @@ async fn racing_admins_share_a_binding_and_only_the_winner_can_grow() -> Result<
 
 #[tokio::test]
 async fn publication_rechecks_admin_but_not_historical_pins() -> Result<()> {
-    let (instance, owner, account) = native().await?;
-    instance.enable_working_fixture();
+    let (instance, owner, account) = working_unbound().await?;
     let writer = grant(&account, Permission::Write(1)).await?;
     assert!(provision(&instance, &writer).await.is_err());
     let admin = grant(&account, Permission::Admin(5)).await?;
@@ -221,8 +242,7 @@ async fn publication_rechecks_admin_but_not_historical_pins() -> Result<()> {
 
 #[tokio::test]
 async fn delegated_signer_needs_the_entire_live_path() -> Result<()> {
-    let (instance, owner, account) = native().await?;
-    instance.enable_working_fixture();
+    let (instance, owner, account) = working_unbound().await?;
     let authority = Database::create(&instance, owner.signing_key().clone(), Doc::new()).await?;
     let delegate = grant(&authority, Permission::Admin(5)).await?;
     let step = DelegationStep {
@@ -266,8 +286,7 @@ async fn delegated_signer_needs_the_entire_live_path() -> Result<()> {
 
 #[tokio::test]
 async fn interrupted_candidate_is_not_adopted_on_restart() -> Result<()> {
-    let (instance, signer, account) = native().await?;
-    instance.enable_working_fixture();
+    let (instance, signer, account) = working_unbound().await?;
     let orphan = candidate(&instance, &signer).await?;
     assert!(
         edit(orphan.new_transaction().await?, &signer)
@@ -280,8 +299,6 @@ async fn interrupted_candidate_is_not_adopted_on_restart() -> Result<()> {
     drop(account);
     drop(instance);
     let reopened = Instance::open_backend(Box::new(InMemory::load_from_file(&file).await?)).await?;
-    assert!(provision(&reopened, &signer).await.is_err());
-    reopened.enable_working_fixture();
     assert!(binding(&reopened, signer.account_id()).await?.is_none());
     let winner = provision(&reopened, &signer).await?;
     assert_ne!(orphan.root_id(), winner.root_id());
@@ -294,12 +311,30 @@ async fn interrupted_candidate_is_not_adopted_on_restart() -> Result<()> {
 
 #[tokio::test]
 async fn native_and_broken_bindings_never_provision_over_a_present_record() -> Result<()> {
-    let (instance, signer, account) = native().await?;
-    assert!(provision(&instance, &signer).await.is_err());
+    let (native_instance, native_signer, _) = native().await?;
+    assert!(provision(&native_instance, &native_signer).await.is_err());
+    let native_slot = slot(native_signer.account_id());
+    assert!(
+        native_instance
+            .require_local_engine()?
+            .local_account_record(&native_slot)
+            .await?
+            .is_none()
+    );
+
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("native.json");
+    native_instance.snapshot_to_path(&file)?;
+    drop(native_instance);
+    let reopened = Instance::open_backend(Box::new(InMemory::load_from_file(&file).await?)).await?;
+    assert!(
+        matches!(provision(&reopened, &native_signer).await, Err(Error::Backend(error))
+            if matches!(*error, BackendError::LocalAccountStorageUnsupported))
+    );
+
+    let (instance, signer, account) = working_unbound().await?;
     let engine = instance.require_local_engine()?;
     let name = slot(signer.account_id());
-    assert!(engine.local_account_record(&name).await?.is_none());
-    instance.enable_working_fixture();
     let sibling = Database::create(&instance, signer.signing_key().clone(), Doc::new()).await?;
     let other = AccountSigner::new(sibling.root_id().clone(), signer.signing_key().clone());
     let foreign = provision(&instance, &other).await?;
@@ -332,8 +367,10 @@ async fn native_and_broken_bindings_never_provision_over_a_present_record() -> R
 #[tokio::test]
 async fn same_account_on_another_instance_has_an_independent_binding() -> Result<()> {
     let (instance, signer, local) = fixture().await?;
-    let (second, _, _) = native().await?;
-    second.enable_working_fixture();
+    let backend = Box::new(InMemory::new())
+        .activate_managed_local_account_state()
+        .await?;
+    let (second, _, _) = instance_with_backend(backend).await?;
     let id = signer.account_id();
     second
         .put_remote_entries(id, instance.require_local_engine()?.get_tree(id).await?)
@@ -392,8 +429,8 @@ async fn working_edit_rollback(
     backend: Box<dyn BackendImpl>,
     reopen: impl AsyncFnOnce(Instance) -> Result<Instance>,
 ) -> Result<()> {
-    let (instance, signer, _) = native_with_backend(backend).await?;
-    instance.enable_working_fixture();
+    let backend = backend.activate_managed_local_account_state().await?;
+    let (instance, signer, _) = instance_with_backend(backend).await?;
     let root = provision(&instance, &signer).await?.root_id().clone();
     let committed = edit_key(transaction(&instance, &signer).await?, &signer, "committed").await?;
     let tx = transaction(&instance, &signer).await?;
@@ -407,7 +444,7 @@ async fn working_edit_rollback(
     assert_working_edit_rolled_back(&instance, &signer, &root, &committed, &attempted).await?;
 
     let reopened = reopen(instance).await?;
-    reopened.enable_working_fixture();
+    assert!(reopened.uses_working_storage());
     assert_working_edit_rolled_back(&reopened, &signer, &root, &committed, &attempted).await?;
 
     let next = edit_key(transaction(&reopened, &signer).await?, &signer, "fresh").await?;

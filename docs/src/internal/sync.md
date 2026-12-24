@@ -155,8 +155,8 @@ This also applies to edits made over a Unix socket: the daemon owns the scan.
 Startup includes disabled native logins and preserves the existing login records
 and activation tokens. Links and combined settings change in one transaction.
 
-The private working-database fixtures exercise a different source for the same
-projection. There is no public storage switch. Active aliases of one Account
+[Managed local Account state](../user_guide/concepts/backends.md#opt-in-to-managed-local-account-state)
+uses a different source for the same projection. Active aliases of one Account
 contribute once, using that Account's Verified local rows and current device Read.
 No login unlock is needed. This policy does not grant access to a target database.
 

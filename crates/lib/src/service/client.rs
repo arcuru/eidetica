@@ -806,7 +806,7 @@ impl RemoteConnection {
             .await?;
         let working = match resp {
             ServiceResponse::NativeAccountState => None,
-            ServiceResponse::WorkingAccountState(root) if cfg!(test) => Some(root),
+            ServiceResponse::WorkingAccountState(root) => Some(root),
             other => return Err(unexpected_response("hosted Account storage", &other)),
         };
         let proof = self

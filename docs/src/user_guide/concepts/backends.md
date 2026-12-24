@@ -34,6 +34,47 @@ For a standalone SQLite dependency recipe and a commit/reopen example, see [Gett
 
 For escape-hatch construction (custom sqlx pool config, custom clock, etc.) the per-backend constructors below remain `pub`; see [`Instance::open_backend`](../../rustdoc/eidetica/instance/struct.Instance.html#method.open_backend), [`connect_or_create_backend`](../../rustdoc/eidetica/instance/struct.Instance.html#method.connect_or_create_backend), and [`create_backend`](../../rustdoc/eidetica/instance/struct.Instance.html#method.create_backend) for the URL-less entry points.
 
+## Opt in to managed local Account state
+
+Fresh backends default to native per-login state. To share local mappings and
+preferences across logins for the same Account, opt in before creating the
+Instance. Use the backend constructor rather than a URL or CLI storage switch:
+
+<!-- Code block ignored: Shows the SDK initialization sequence in an async caller. -->
+
+```rust,ignore
+use eidetica::backend::{BackendImpl, database::InMemory};
+use eidetica::{Instance, NewAccount};
+
+// `password` is supplied by the application.
+let initial = NewAccount::with_password("alice", password);
+let backend = Box::new(InMemory::new()).activate_managed_local_account_state().await?;
+let (instance, session) = Instance::create_backend(backend, initial).await?;
+```
+
+`BackendImpl::activate_managed_local_account_state` consumes `Box<Self>` and
+returns `Result<Box<dyn BackendImpl>>`. Consuming the box lets the owner hand
+storage to the Instance only after activation; it cannot race a live Instance
+using that backend. `uses_managed_local_account_state()` returns a `bool`
+reporting the mode. InMemory, SQLite and PostgreSQL support activation;
+`SplitBackend` forwards activation and the mode query to its primary, not its
+cache. Custom backends default to native and reject activation unless they
+implement it.
+
+Activation changes the format only on positively fresh storage: no Entries,
+Instance metadata or secrets, or local account records. There is no conversion
+of a populated native backend, no bulk port of native login state, and no
+downgrade to native. The durable SQL
+marker selects managed mode on reopen, even if startup was interrupted after
+activation committed but before Instance creation finished. Reopen normally;
+if initialization finished, use `Instance::open_backend`, not activation. If
+the reopened managed backend is still fresh, proceed with `Instance::create_backend`.
+Cancellation can leave the namespace briefly owned while the write finishes.
+If bootstrap left roots or credentials without metadata, preserve the partial
+store for inspection and start over at a new location, not with a second identity in place.
+InMemory persists the mode when saved. See the [format matrix](../../design/verification.md#persistence-restart-and-forward-migration)
+and [login behavior](../account_credentials.md#available-interfaces).
+
 ## Available Backend Implementations
 
 ### SQLite
@@ -46,7 +87,7 @@ SQLite uses a cooperative advisory lock on a stable `.eidetica-owner` sidecar ne
 
 PostgreSQL stores an ownership token in the active schema: every pooled session holds a shared namespace lock and validates that token, while takeover requires the exclusive namespace lock. A surviving old session therefore blocks takeover, and a stale pool cannot reconnect after ownership changes. The operating system or database server releases the locks when their sessions exit or crash. Dropping a PostgreSQL backend closes its sessions without waiting for the server, so an immediate reopen of the same namespace can still briefly fail with `BackendError::StorageAlreadyOwned`.
 
-Both SQL backends use an internal integer schema counter, independent of releases and the InMemory file counter. Mainline schema `0` migrates directly to current `7`; current opens reuse persisted frontiers and local-account records. The v6 upgrade rebuilds raw main and Store tips; v7 backfills verified index ancestry. Neither changes verification decisions. The experimental `1` prefix format is unsupported. See the [migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
+Both SQL backends use an internal integer schema counter, independent of releases and the InMemory file counter. Mainline schema `0` migrates to native `7`; managed SQL uses `8`, never produced by migration. Current opens reuse persisted frontiers and local-account records. The v6 upgrade rebuilds raw main and Store tips; v7 backfills verified index ancestry. Neither changes verification decisions. The experimental `1` prefix format is unsupported. See the [migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
 Both SQL backends reject a stored schema version newer than the supported version before creating schema tables or indexes or running migrations.
 Refusal leaves the version marker, Entries, instance metadata and Store-state records unchanged.
 The error names both versions.
@@ -136,8 +177,9 @@ Online `clear_derived_store_state` instead preserves a generation for live reade
 its byte limit is live payload, not a physical filesystem quota. WAL/NORMAL
 synchronous defaults are unchanged for both files.
 
-The history file uses schema **6**, including `local_accounts` and the non-Failed
-frontier. Upgrading to v6 preserves local records and trust decisions; SQLite discards
+The history file uses schema **7** on native storage or **8** on managed storage,
+including `local_accounts` and the non-Failed frontier. The v6 and v7 upgrades
+preserve local records and trust decisions; SQLite discards
 legacy single-file Derived rows on open while retaining Authoritative records.
 Cache separation does not require another history revision. The unreleased `history_identity` H layout
 and `cache_binding` C format from an earlier candidate are unsupported and refused,
@@ -215,7 +257,7 @@ The in-process backend is intended for tests, examples, and embedded apps that d
 
 **Not for production.** Prefer `sqlite://` (file-backed) or `postgres://` for any deployed workload. Specifically:
 
-- JSON snapshots use internal integer format counter `_v` (currently `4`), not a release version or stability promise. Mainline unversioned/`0` files reconstruct both frontiers on load; versions `2` and `3` reconstruct only the non-Failed frontier and child counts. Experimental `1` and future formats are refused. See the [supported migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
+- JSON snapshots use internal integer format counter `_v` (`4` for native, `5` for managed), not a release version or stability promise. Mainline unversioned/`0` files reconstruct both frontiers on load; versions `2` and `3` reconstruct only the non-Failed frontier and child counts. Experimental `1` and future formats are refused. See the [supported migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
 - The snapshot serializes the device signing key **in plaintext**. For `memory:///path.json`, that key ends up on disk in cleartext — fine for tests, unsafe for production.
 - Every `flush()` rewrites the full backend state; there's no incremental persistence, MVCC, or multi-process access.
 

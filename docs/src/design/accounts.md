@@ -19,8 +19,7 @@ Neither an organizational link nor Account membership grants access to another d
 The model separates four relationships: a login unlocks local credentials; a reference locates a root; a grant authorizes a key on one database; and a delegation lets another database's members act within explicit bounds. Treating all four as one relationship would force every Account to have one Identity, make discovery double as authorization, or require replicating private keys. The separation keeps a scoped app and a personal Account independent and lets a person keep public personas separate. The cost is explicit key selection, proof acquisition and membership requests.
 
 The [explicit credential and signer API](../user_guide/account_credentials.md) supports caller-held keys and proof-only service connections without daemon login storage.
-Its [native local-record substrate](../internal/account_credentials.md) is separate from the Entry DAG.
-The ordinary login/key/preference writers also use native local records; AccountDB does not carry those records.
+Caller-held sessions keep bookkeeping in memory. Registered logins keep credentials in [local records](../internal/account_credentials.md) separate from the Entry DAG. By default those records also hold mappings and preferences. A [fresh backend can opt in](../user_guide/concepts/backends.md#opt-in-to-managed-local-account-state) to keep shared bookkeeping in a separate, installation-local working database for each Account. Neither mode puts it in the portable AccountDB.
 
 ## Explicit genesis authority
 
@@ -171,10 +170,10 @@ Each Identity is an ordinary globally readable database at creation. An explicit
 
 ### Mapping persistence and retry safety
 
-Key mappings and tracked-database preferences are written together in one native
-installation-local record. Staging a mapping does not update the session's key-manager cache: cache
-publication follows compare/exchange acknowledgement or a read-back of persisted
-local metadata. A failed or lost acknowledgement is not rollback; read-back can recover
+Native logins write key mappings and tracked-database preferences together in one
+installation-local record. Managed logins write them in the Account's [local working database](../internal/account_credentials.md#reserved-working-database).
+Staging a mapping does not update the session's key-manager cache: publication
+follows a durable write acknowledgement or a read-back of persisted metadata. A failed or lost acknowledgement is not rollback; read-back can recover
 an already committed mapping while the operation still reports its error.
 
 Tracking rediscovers the valid SigKey even for an unchanged key, so a legacy or

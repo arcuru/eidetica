@@ -324,10 +324,9 @@ async fn assert_future_refused(db: &TestDatabase, result: Result<SqlxBackend>) {
                 "expected explicit backend version error, got {error}"
             );
             assert!(
-                error.to_string().contains(&format!(
-                    "Unsupported SQL schema version {}; supported version is {SCHEMA_VERSION}",
-                    SCHEMA_VERSION + 1
-                )),
+                error
+                    .to_string()
+                    .contains("Unsupported SQL schema version 9; supported version is 8"),
                 "unexpected error: {error}"
             );
         }
@@ -339,7 +338,7 @@ async fn future_schema_refused_before_initialization_ddl() {
     let Some(db) = TestDatabase::new().await else {
         return;
     };
-    db.marker(Some(SCHEMA_VERSION + 1)).await;
+    db.marker(Some(9)).await;
     db.pool
         .execute("CREATE TABLE sentinel (value TEXT PRIMARY KEY)")
         .await
@@ -360,7 +359,7 @@ async fn future_schema_refused_before_initialization_ddl() {
         "refusal must not add or change tables, columns, constraints or indexes"
     );
     assert_eq!(sentinel, vec![("untouched".to_string(),)]);
-    assert_eq!(db.versions().await, vec![(SCHEMA_VERSION + 1,)]);
+    assert_eq!(db.versions().await, [(9,)]);
     assert_future_refused(&db, result).await;
     db.cleanup().await;
 }
@@ -374,7 +373,7 @@ async fn future_schema_preserves_populated_authoritative_data() {
     db.populate(&backend).await;
     db.close_backend(backend).await;
     sqlx::query("UPDATE schema_version SET version = $1")
-        .bind(SCHEMA_VERSION + 1)
+        .bind(9_i64)
         .execute(&db.pool)
         .await
         .unwrap();
@@ -387,7 +386,7 @@ async fn future_schema_preserves_populated_authoritative_data() {
     let result = db.open().await;
     assert_eq!(catalog, db.catalog().await);
     assert_eq!(content, db.content().await);
-    assert_eq!(db.versions().await, vec![(SCHEMA_VERSION + 1,)]);
+    assert_eq!(db.versions().await, [(9,)]);
     assert_future_refused(&db, result).await;
     db.cleanup().await;
 }
@@ -404,10 +403,169 @@ async fn fresh_and_current_schema_initialize() {
     let catalog = db.catalog().await;
     let content = db.content().await;
     let reopened = db.open().await.unwrap();
+    assert!(!reopened.uses_managed_local_account_state());
     assert_eq!(catalog, db.catalog().await);
     assert_eq!(content, db.content().await);
     db.close_backend(reopened).await;
     db.cleanup().await;
+}
+
+#[tokio::test]
+async fn managed_local_accounts_activate_and_reopen() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend: Box<dyn BackendImpl> = Box::new(db.open().await.unwrap());
+    assert!(!backend.uses_managed_local_account_state());
+    assert_eq!(db.versions().await, [(7,)]);
+    let catalog = db.catalog().await;
+
+    let backend = backend
+        .activate_managed_local_account_state()
+        .await
+        .unwrap();
+    assert!(backend.uses_managed_local_account_state());
+    assert_eq!(db.versions().await, [(8,)]);
+    assert_eq!(db.catalog().await, catalog);
+    let root = Entry::root_builder().build().unwrap();
+    let root_id = root.id();
+    backend.put(root).await.unwrap();
+    let backend: Box<dyn std::any::Any> = backend;
+    db.close_backend(*backend.downcast::<SqlxBackend>().ok().unwrap())
+        .await;
+
+    let reopened = db.open().await.unwrap();
+    assert!(reopened.uses_managed_local_account_state());
+    assert!(reopened.get(&root_id).await.is_ok());
+    assert_eq!(db.versions().await, [(8,)]);
+    db.close_backend(reopened).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn managed_bootstrap_refuses_interrupted_initialization() {
+    use crate::{Instance, NewAccount};
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let primary = Box::new(db.open().await.unwrap());
+    let backend = primary
+        .activate_managed_local_account_state()
+        .await
+        .unwrap();
+    // Bootstrap publishes system roots before credentials and metadata.
+    backend
+        .put(Entry::root_builder().build().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        Instance::connect_or_create_backend(backend, NewAccount::passwordless("again"))
+            .await
+            .is_err()
+    );
+    assert_eq!(db.versions().await, [(8,)]);
+    let (roots,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM entries")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(roots, 1);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn managed_local_accounts_refuse_each_nonfresh_table() {
+    // Each row is tested in isolation so entries do not mask a missing check
+    // for dangling history or a partially initialized instance.
+    for insert in [
+        "INSERT INTO entries (id, tree_id, entry_cbor) VALUES ('t', 't', '')",
+        "INSERT INTO instance_metadata (data) VALUES ('{}')",
+        "INSERT INTO instance_secrets (data) VALUES ('{}')",
+        "INSERT INTO local_accounts (name, data) VALUES ('login', '')",
+        "INSERT INTO tree_parents (child_id, parent_id) VALUES ('child', 'parent')",
+        "INSERT INTO subtrees VALUES ('t', 'entry', 'store', 0, NULL)",
+        "INSERT INTO store_parents VALUES ('child', 'parent', 'store')",
+        "INSERT INTO tips (entry_id, tree_id) VALUES ('entry', 't')",
+        "INSERT INTO verified_tips VALUES ('t', 'entry')",
+        "INSERT INTO verified_index_parents VALUES ('t', 'entry', 0, '')",
+        "INSERT INTO non_failed_tips VALUES ('t', 'entry')",
+    ] {
+        let Some(db) = TestDatabase::new().await else {
+            return;
+        };
+        let backend = Box::new(db.open().await.unwrap());
+        backend.pool().execute(insert).await.unwrap();
+        let result = backend.activate_managed_local_account_state().await;
+        assert!(
+            matches!(result, Err(crate::Error::Backend(inner))
+                if matches!(*inner, BackendError::ManagedStorageRequiresFreshBackend)),
+            "activation should refuse {insert}"
+        );
+        assert_eq!(db.versions().await, [(7,)]);
+        db.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn managed_activation_waits_for_a_dispatched_first_write() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let primary = Box::new(db.open().await.unwrap());
+    // Hold the write open on a separate connection, as if its caller had
+    // already dropped the future without observing the commit.
+    let mut write = db.pool.begin().await.unwrap();
+    write
+        .execute("INSERT INTO local_accounts (name, data) VALUES ('login', '')")
+        .await
+        .unwrap();
+    let activation = primary.activate_managed_local_account_state();
+    tokio::pin!(activation);
+    tokio::select! {
+        _ = &mut activation => panic!("format decided before first write committed"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+    }
+    write.commit().await.unwrap();
+    assert!(matches!(activation.await, Err(crate::Error::Backend(inner))
+        if matches!(*inner, BackendError::ManagedStorageRequiresFreshBackend)));
+    assert_eq!(db.versions().await, [(7,)]);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn native_and_managed_schema_require_verified_index_ancestry_before_ddl() {
+    for version in [7_i64, 8] {
+        let Some(db) = TestDatabase::new().await else {
+            return;
+        };
+        let backend = db.open().await.unwrap();
+        db.close_backend(backend).await;
+        sqlx::query("UPDATE schema_version SET version = $1")
+            .bind(version)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.pool
+            .execute("DROP TABLE verified_index_parents")
+            .await
+            .unwrap();
+        let catalog = db.catalog().await;
+        let error = match db.open().await {
+            Ok(backend) => {
+                db.close_backend(backend).await;
+                panic!("v{version} without verified INDEX ancestry was accepted");
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("missing columns in verified_index_parents"),
+            "unexpected v{version} error: {error}"
+        );
+        assert_eq!(db.catalog().await, catalog);
+        assert_eq!(db.versions().await, [(version,)]);
+        db.cleanup().await;
+    }
 }
 
 #[tokio::test]
@@ -1044,7 +1202,8 @@ async fn v6_backfills_verified_index_parents_without_inventing_closure() {
     }
     let before = db.content().await;
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    assert_eq!(db.versions().await, [(7,)]);
+    assert!(!backend.uses_managed_local_account_state());
     assert_eq!(db.content().await, before);
     assert_eq!(
         backend.verified_index_parents(&tree, &tree).await.unwrap(),

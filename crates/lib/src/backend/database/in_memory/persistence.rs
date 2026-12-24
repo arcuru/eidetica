@@ -26,6 +26,8 @@ use crate::{
 /// Verified tips; v3 adds local account records; v4 retains the non-Failed
 /// frontier and child counts. Unreleased v1 prefix files are refused.
 const PERSISTENCE_VERSION: u8 = 4;
+// Same frontier layout, but native readers must not open managed snapshots.
+const MANAGED_VERSION: u8 = 5;
 
 /// Helper to check if version is default (0) for serde skip_serializing_if
 fn is_v0(v: &u8) -> bool {
@@ -39,10 +41,10 @@ where
 {
     use serde::Deserialize;
     let version = u8::deserialize(deserializer)?;
-    if !matches!(version, 0 | 2 | 3 | PERSISTENCE_VERSION) {
+    if !matches!(version, 0 | 2 | 3 | PERSISTENCE_VERSION | MANAGED_VERSION) {
         return Err(serde::de::Error::custom(format!(
             "unsupported persistence version {version}; newest supported version \
-             is {PERSISTENCE_VERSION} (v0 files rebuild retained state on load)"
+             is {MANAGED_VERSION} (v0 files rebuild retained state on load)"
         )));
     }
     Ok(version)
@@ -102,7 +104,11 @@ impl Serialize for InMemory {
         let serializable = {
             let inner = self.inner.read().unwrap();
             SerializableDatabase {
-                version: PERSISTENCE_VERSION,
+                version: if self.managed {
+                    MANAGED_VERSION
+                } else {
+                    PERSISTENCE_VERSION
+                },
                 entries: inner.entries.clone(),
                 verification_status: inner.verification_status.clone(),
                 instance_metadata: inner.instance_metadata.clone(),
@@ -175,6 +181,7 @@ impl<'de> Deserialize<'de> for InMemory {
         }
 
         Ok(InMemory {
+            managed: serializable.version == MANAGED_VERSION,
             inner: RwLock::new(inner),
             store_state_point_reads: std::sync::atomic::AtomicUsize::new(0),
             store_state_scan_reads: std::sync::atomic::AtomicUsize::new(0),

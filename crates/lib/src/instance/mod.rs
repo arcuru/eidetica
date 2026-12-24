@@ -208,8 +208,6 @@ pub(crate) struct InstanceInternal {
     /// Serialize tree mutation, selected-frontier publication and registration.
     /// No guard is held while invoking or awaiting application callbacks.
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
-    #[cfg(test)]
-    working_fixture: std::sync::OnceLock<()>,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -767,8 +765,6 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
-            #[cfg(test)]
-            working_fixture: Default::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -966,8 +962,6 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
-            #[cfg(test)]
-            working_fixture: Default::default(),
         });
         Ok(Self { inner })
     }
@@ -984,6 +978,16 @@ impl Instance {
         use crate::account::system_databases::{
             create_accounts_database, create_databases_tracking,
         };
+
+        // A format decision can survive an interrupted bootstrap. Never start
+        // a second identity on top of the first one's roots or credentials.
+        if backend.uses_managed_local_account_state()
+            && (!backend.all_roots().await?.is_empty()
+                || backend.get_instance_secrets().await?.is_some()
+                || !backend.local_account_names().await?.is_empty())
+        {
+            return Err(InstanceError::InstanceAlreadyExists.into());
+        }
 
         // 1. Reserve the separate credential store before any bootstrap writes.
         // A stale or unavailable store must not leave new system roots behind.
@@ -1025,8 +1029,6 @@ impl Instance {
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
-                #[cfg(test)]
-                working_fixture: Default::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1061,8 +1063,6 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
-            #[cfg(test)]
-            working_fixture: Default::default(),
         });
 
         let instance = Self { inner };
@@ -1693,21 +1693,11 @@ impl Instance {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn enable_working_fixture(&self) {
-        self.inner.working_fixture.set(()).unwrap();
-    }
-
     // Native installations never opt in by presenting a locator or marker.
     pub(crate) fn uses_working_storage(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.inner.working_fixture.get().is_some()
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
+        self.backend()
+            .local_engine()
+            .is_some_and(|engine| engine.uses_managed_local_account_state())
     }
 
     pub(crate) fn require_working_storage(&self) -> Result<()> {
