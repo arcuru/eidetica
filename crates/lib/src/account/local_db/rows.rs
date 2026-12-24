@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod session;
+pub(in crate::account) use session::Rows;
 pub(crate) use session::{inventory, probe, stage};
 
 const KEYS: &str = "keys";

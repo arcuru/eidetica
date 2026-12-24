@@ -125,6 +125,7 @@ impl AccountSyncManager<'_> {
                 .collect(),
             Request::Refresh(login, id) => vec![(login.to_owned(), id.clone())],
             Request::Remove(login) => return Ok(BTreeSet::from([login.to_owned()])),
+            Request::Restore => return Err(AccountError::InvalidLocalState.into()),
         };
         let mut changed = BTreeSet::new();
         for (login, account) in sources {
@@ -190,11 +191,21 @@ impl AccountSyncManager<'_> {
 
 enum Request<'a> {
     All,
+    Restore,
     Refresh(&'a str, &'a ID),
     Remove(&'a str),
 }
 
 impl Sync {
+    /// Project onto the existing sync history without installing or starting a coordinator.
+    pub(crate) async fn restore_activation(instance: &Instance, root: &ID) -> Result<()> {
+        Self::open(instance, root)
+            .await?
+            .project(Request::Restore)
+            .await?;
+        Ok(())
+    }
+
     /// Refresh a login's direct policies after a local edit. A projection
     /// failure does not roll back the edit; repeating the refresh is safe.
     pub async fn sync_account(
@@ -242,6 +253,21 @@ impl Sync {
         // Only native updates stage activation tokens. Managed reconciliation
         // compares the actual projection so partial reads never bless a token.
         let mut dirty = !managed && !matches!(request, Request::Remove(_));
+        if matches!(request, Request::Restore) {
+            // A live coordinator can retry an incomplete observation. An
+            // offline replacement must not certify it as a complete image.
+            if let Some((_, error)) = inventory.failures.pop_first() {
+                return Err(error);
+            }
+            let tokens = tx
+                .get_store::<crate::store::DocStore>(
+                    super::account_sync_manager::USER_TRACKING_SUBTREE,
+                )
+                .await?;
+            for login in tokens.get_all().await?.keys() {
+                dirty |= tokens.delete_literal(login).await?;
+            }
+        }
 
         let mut additions = BTreeMap::<ID, Vec<String>>::new();
         for (source, rows) in &inventory.rows {
@@ -446,6 +472,139 @@ mod tests {
         sync.remove_account(first.login_id()).await?;
         check(1, 90).await?;
         assert!(serves_child().await?, "last alias removed; parent applies");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_snapshot_restore_preserves_peer_history_and_direct_denial() -> Result<()> {
+        use super::super::{
+            account_sync_manager::USER_TRACKING_SUBTREE, peer_manager::PeerManager,
+        };
+        use crate::{Database, Snapshot, auth::crypto::PrivateKey, store::DocStore, sync::PeerId};
+        use zeroize::Zeroizing;
+
+        let (source, mut login) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+                .await?;
+        assert!(!source.uses_working_storage());
+        let key = login.get_default_key()?;
+        let parent = login.create_database(Doc::new(), &key).await?;
+        login
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("other"))
+            .await?;
+        let mut other = source.login_account("other", "").await?;
+        let other_key = other.get_default_key()?;
+        let child = other.create_database(Doc::new(), &other_key).await?;
+        let (parent, child) = (parent.root_id(), child.root_id());
+        let enabled = SyncSettings::enabled().with_interval(120);
+        login.track_database(parent, &key, enabled.clone()).await?;
+        other
+            .track_database(child, &other_key, enabled.clone())
+            .await?;
+        // Native activation is enabled. The managed projection must keep
+        // direct presence but deny serving without device Read on this Account.
+        let tx = other.account().database().new_transaction().await?;
+        tx.get_settings()?.revoke_auth_key(&source.id()).await?;
+        tx.commit().await?;
+        source.enable_sync().await?;
+        let sync = source.sync().unwrap();
+        let sync_root = sync.sync_tree_root_id();
+        let peer = PrivateKey::generate().public_key();
+        let tx = sync.sync_tree().new_transaction().await?;
+        let peers = PeerManager::new(&tx);
+        peers.register_peer(&peer, Some("restore fixture")).await?;
+        peers.add_tree_sync(&peer, parent).await?;
+        peers.add_dependency(parent, child).await?;
+        let peer_history = Snapshot::new(vec![tx.commit().await?]);
+
+        let tx = sync.sync_tree().new_transaction_at(&peer_history).await?;
+        let original_peer = PeerManager::new(&tx).get_peer_info(&peer).await?.unwrap();
+        let manager = AccountSyncManager::new(&tx);
+        for (target, user) in [(parent, &login), (child, &other)] {
+            assert_eq!(
+                manager.get_linked_accounts(target).await?,
+                [user.login_id()]
+            );
+            assert_eq!(
+                manager.get_combined_settings(target).await?.as_ref(),
+                Some(&enabled)
+            );
+        }
+        assert!(
+            manager
+                .get_tracked_account_state(login.login_id())
+                .await?
+                .is_some()
+        );
+
+        let engine = source.require_local_engine()?;
+        let backend = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        let input = Zeroizing::new(serde_json::to_vec(backend)?);
+        let prepared = InMemory::prepare_managed_account_restore(&input, |_| {
+            Ok(Zeroizing::new(String::new()))
+        })
+        .await?;
+        let disabled = SyncSettings::disabled();
+
+        // Read the detached image first: loading Sync would reconcile it and
+        // could hide a missing offline rebuild. Then reopen it as on restart.
+        for restart in [false, true] {
+            let restored =
+                Instance::open_backend(Box::new(serde_json::from_slice::<InMemory>(&prepared)?))
+                    .await?;
+            assert!(restored.uses_working_storage());
+            assert!(restored.sync().is_none());
+            let tree = if restart {
+                restored.enable_sync().await?;
+                let sync = restored.sync().unwrap();
+                assert_eq!(sync.sync_tree_root_id(), sync_root);
+                sync.sync_tree().clone()
+            } else {
+                Database::open(&restored, sync_root).await?
+            };
+            let history = tree.new_transaction_at(&peer_history).await?;
+            let tx = tree.new_transaction().await?;
+            for view in [&history, &tx] {
+                assert_eq!(
+                    PeerManager::new(view).get_peer_info(&peer).await?.as_ref(),
+                    Some(&original_peer)
+                );
+            }
+            let peers = PeerManager::new(&tx);
+            assert_eq!(peers.get_tree_peers(parent).await?, [PeerId::from(&peer)]);
+            assert_eq!(
+                peers.get_dependencies(parent).await?,
+                std::slice::from_ref(child)
+            );
+            assert!(
+                tx.get_store::<DocStore>(USER_TRACKING_SUBTREE)
+                    .await?
+                    .get_all()
+                    .await?
+                    .is_empty()
+            );
+
+            let manager = AccountSyncManager::new(&tx);
+            for (target, user, policy) in [(parent, &login, &enabled), (child, &other, &disabled)] {
+                assert_eq!(
+                    manager.get_linked_accounts(target).await?,
+                    [format!("account:{}", user.account().id())]
+                );
+                assert_eq!(
+                    manager.get_combined_settings(target).await?.as_ref(),
+                    Some(policy)
+                );
+                assert_eq!(
+                    peers
+                        .inherited_settings(&restored, target, &manager)
+                        .await?
+                        .as_ref(),
+                    Some(policy)
+                );
+            }
+        }
         Ok(())
     }
 

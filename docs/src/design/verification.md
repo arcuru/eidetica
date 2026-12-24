@@ -441,11 +441,13 @@ The divergent experimental SQL `4` and JSON `3` non-Failed formats are not
 supported mainline upgrade sources.
 
 [Managed local Account state](../user_guide/concepts/backends.md#opt-in-to-managed-local-account-state)
-is a fresh-only SDK opt-in, not a migration. The consuming backend API requires
+can be activated on fresh storage. The consuming backend API requires
 exclusive ownership before Instance creation. Reopening SQL uses the committed
 marker, even after an interrupted activation or startup; saving managed JSON
-preserves `_v: 5`. Neither migration nor ordinary open activates native storage,
-and there is no conversion, image preparation or downgrade path. Native-only
+preserves `_v: 5`. Neither migration nor ordinary open activates native storage.
+The [offline InMemory restore](../user_guide/concepts/backends.md#prepare-a-separate-managed-inmemory-image)
+accepts mainline native JSON `3` or `4` and returns a separate `5` image.
+There is no SQL conversion or downgrade path. Native-only
 SQL `7` and JSON `4` readers do not support managed `8` and `5`, respectively.
 Some older CLIs treat a JSON load error as an empty database; do not use those
 CLIs to open or test a managed image.

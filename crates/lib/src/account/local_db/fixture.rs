@@ -1,7 +1,6 @@
 //! Construction and access for working databases on managed primaries.
 
 use super::*;
-#[cfg(test)]
 use crate::Transaction;
 use crate::{account::AccountSigner, database::DatabaseKey};
 
@@ -192,7 +191,6 @@ pub(crate) async fn connected(
     Ok((db.with_key(key), cut, permission))
 }
 
-#[cfg(test)]
 pub(crate) async fn transaction(
     instance: &Instance,
     signer: &AccountSigner,

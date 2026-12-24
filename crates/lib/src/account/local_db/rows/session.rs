@@ -142,8 +142,8 @@ impl TryFrom<&SyncSettings> for SyncRow {
     }
 }
 
-#[derive(Default)]
-struct Rows {
+#[derive(Default, Clone, PartialEq)]
+pub(in crate::account) struct Rows {
     keys: BTreeMap<String, KeyRow>,
     mappings: BTreeMap<String, SignerMappingRow>,
     databases: BTreeMap<String, TrackedDatabaseRow>,
@@ -199,6 +199,32 @@ impl TryFrom<&LocalAccountState> for Rows {
 }
 
 impl Rows {
+    /// Combine aliases by table key. A single native key description can
+    /// contain different, disjoint target mappings in different logins.
+    pub(in crate::account) fn merge(&mut self, account: &ID, other: Self) -> Result<()> {
+        fn merge<T: PartialEq>(
+            account: &ID,
+            rows: &mut BTreeMap<String, T>,
+            incoming: BTreeMap<String, T>,
+        ) -> Result<()> {
+            for (key, row) in incoming {
+                if rows.get(&key).is_some_and(|existing| existing != &row) {
+                    return Err(AccountError::OfflineRestoreHeld {
+                        account_id: account.clone(),
+                        reason: "conflicting working-state rows",
+                    }
+                    .into());
+                }
+                rows.insert(key, row);
+            }
+            Ok(())
+        }
+        merge(account, &mut self.keys, other.keys)?;
+        merge(account, &mut self.mappings, other.mappings)?;
+        merge(account, &mut self.databases, other.databases)?;
+        merge(account, &mut self.identities, other.identities)
+    }
+
     fn add_mappings(
         &mut self,
         key: &PublicKey,
@@ -253,9 +279,19 @@ pub(crate) async fn stage(
     // Validate both projections before registering or modifying any table.
     let before = Rows::try_from(before)?;
     let after = Rows::try_from(after)?;
-    let mut changed = stage_table(tx, KEYS, before.keys, after.keys).await?;
-    changed |= stage_table(tx, SIGNER_MAPPINGS, before.mappings, after.mappings).await?;
-    changed |= stage_table(tx, TRACKED_DATABASES, before.databases, after.databases).await?;
-    changed |= stage_table(tx, TRACKED_IDENTITIES, before.identities, after.identities).await?;
-    Ok(changed)
+    Rows::stage(tx, before, after).await
+}
+
+impl Rows {
+    pub(in crate::account) async fn stage(
+        tx: &Transaction,
+        before: Self,
+        after: Self,
+    ) -> Result<bool> {
+        let mut changed = stage_table(tx, KEYS, before.keys, after.keys).await?;
+        changed |= stage_table(tx, SIGNER_MAPPINGS, before.mappings, after.mappings).await?;
+        changed |= stage_table(tx, TRACKED_DATABASES, before.databases, after.databases).await?;
+        changed |= stage_table(tx, TRACKED_IDENTITIES, before.identities, after.identities).await?;
+        Ok(changed)
+    }
 }
