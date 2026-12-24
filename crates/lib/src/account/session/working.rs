@@ -63,6 +63,8 @@ pub(crate) struct Working {
     // Serialize readers, never writers. A late failing read cannot wipe out
     // a newer successful fill, and cancellation releases the reader slot.
     pub(super) sampling: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pub(super) after_sample: tokio::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 /// A refresh in flight may keep Working alive, but cannot extend the login.
@@ -75,6 +77,23 @@ fn retryable(error: &Error) -> bool {
     error.is_conflict() || error.is_io_error() || matches!(error, Error::Backend(_))
 }
 
+// A busy proof or a superseded cut requires a new transaction. Never
+// replay an edit, and don't spin while another writer holds the proof.
+async fn retry_read<F>(mut read: impl FnMut() -> F) -> Result<LocalAccountState>
+where
+    F: Future<Output = Result<LocalAccountState>>,
+{
+    for delay in [1, 4, 16] {
+        match read().await {
+            Err(error) if error.is_conflict() => {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            result => return result,
+        }
+    }
+    read().await
+}
+
 impl Working {
     pub(crate) fn invalidate(&self, tree: &ID) {
         let mut view = self.view.write().expect("key view lock poisoned");
@@ -85,13 +104,13 @@ impl Working {
     }
 
     pub(crate) async fn refresh(self: &Arc<Self>, instance: &Instance) {
-        let revision = self.revision();
         let Err(error) = self.inventory(instance).await else {
             return;
         };
-        if !retryable(&error) || self.revision() != revision {
+        if !retryable(&error) {
             return;
         }
+        let revision = self.revision();
         // Only a failed sample needs work beyond acknowledgement. Do not
         // keep the login or Instance alive, or race a newer successful fill.
         let weak = Arc::downgrade(self);
@@ -128,22 +147,30 @@ impl Working {
 
     pub(crate) async fn inventory(&self, instance: &Instance) -> Result<LocalAccountState> {
         let _reader = self.sampling.lock().await;
-        self.sample(instance, self.revision()).await
+        // Keep the reader slot across retries: even if a later write fences
+        // every sample, no newer fill can be erased on exhaustion.
+        let result = retry_read(|| self.sample(instance, self.revision())).await;
+        if result.is_err() {
+            self.view.write().expect("key view lock poisoned").keys = None;
+        }
+        result
     }
 
     async fn sample(&self, instance: &Instance, revision: u64) -> Result<LocalAccountState> {
-        let sample = async {
-            let tx = fixture::transaction(instance, &self.signer).await?;
-            rows::inventory(&tx).await
+        let tx = fixture::transaction(instance, &self.signer).await?;
+        let sample = rows::inventory(&tx).await?;
+        #[cfg(test)]
+        if let Some(pause) = self.after_sample.lock().await.take() {
+            pause.wait().await;
+            pause.wait().await;
         }
-        .await;
         self.finish_sample(revision, sample)
     }
 
     pub(super) fn finish_sample(
         &self,
         revision: u64,
-        sample: Result<LocalAccountState>,
+        sample: LocalAccountState,
     ) -> Result<LocalAccountState> {
         let mut view = self.view.write().expect("key view lock poisoned");
         // A failed or slow sample must not undo an intervening invalidation or
@@ -151,8 +178,8 @@ impl Working {
         if revision != view.revision {
             return Err(crate::transaction::TransactionError::LocalAccountStateConflict.into());
         }
-        view.keys = sample.as_ref().ok().map(|state| state.keys.clone());
-        sample
+        view.keys = Some(sample.keys.clone());
+        Ok(sample)
     }
 
     pub(crate) async fn update(
@@ -259,6 +286,8 @@ impl AccountSession {
             signer,
             view: Default::default(),
             sampling: Default::default(),
+            #[cfg(test)]
+            after_sample: Default::default(),
         });
         let callbacks = [
             instance.observe_account(account.root_id(), &working).await,
@@ -362,7 +391,10 @@ impl AccountSession {
         let Some(working) = &self.working else {
             return self.read_local_state().await;
         };
-        let tx = fixture::transaction(&self.instance, &working.state.signer).await?;
-        rows::probe(&tx, target, held).await
+        retry_read(|| async {
+            let tx = fixture::transaction(&self.instance, &working.state.signer).await?;
+            rows::probe(&tx, target, held).await
+        })
+        .await
     }
 }

@@ -20,8 +20,9 @@ use crate::service::client::RemoteConnection;
 use crate::{
     Error, Instance, Result, Snapshot, Transaction, WeakInstance,
     account::{
-        AccountError, SyncSettings, TrackedDatabase, local_state::LocalAccountState,
-        session::Binding,
+        AccountError, SyncSettings, TrackedDatabase,
+        local_state::LocalAccountState,
+        session::{Binding, Working},
     },
     auth::{
         crypto::{PrivateKey, PublicKey},
@@ -1045,7 +1046,7 @@ impl Database {
             Ok(())
         };
         if let Some(working) = working {
-            Box::pin(working.state.update(&instance, edit)).await?;
+            Box::pin(working.update(&instance, edit)).await?;
         } else {
             crate::account::local_state::update(&instance, &login.id, edit).await?;
         }
@@ -1095,15 +1096,21 @@ impl Database {
         crate::account::ticket_locator(&self.instance()?, self.root_id()).await
     }
 
-    fn account(&self) -> Result<(&Login, Option<Arc<Binding>>)> {
+    fn account(&self) -> Result<(&Login, Option<Arc<Working>>)> {
         let missing = || AccountError::MissingDatabaseCapability {
             database_id: self.root_id().clone(),
         };
         let login = self.local_account.as_ref().ok_or_else(missing)?;
+        // Target operations may retain working state, but not the login's
+        // binding or its callback registrations across an await.
         let working = login
             .working
             .as_ref()
-            .map(|weak| weak.upgrade().ok_or_else(missing))
+            .map(|weak| {
+                weak.upgrade()
+                    .map(|binding| Arc::clone(&binding.state))
+                    .ok_or_else(missing)
+            })
             .transpose()?;
         Ok((login, working))
     }
@@ -1112,7 +1119,7 @@ impl Database {
         let (login, working) = self.account()?;
         let instance = self.instance()?;
         let state = match working {
-            Some(working) => Box::pin(working.state.inventory(&instance)).await?,
+            Some(working) => Box::pin(working.inventory(&instance)).await?,
             None => crate::account::local_state::read(&instance, &login.id).await?,
         };
         state
