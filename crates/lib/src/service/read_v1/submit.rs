@@ -71,6 +71,8 @@ pub(super) struct SubmitService {
     active: Arc<Semaphore>,
     lookup_timeout: Duration,
     admission_timeout: Duration,
+    #[cfg(test)]
+    progress: Option<mpsc::UnboundedSender<tests::Progress>>,
 }
 
 impl SubmitService {
@@ -81,6 +83,8 @@ impl SubmitService {
             active: Arc::new(Semaphore::new(ACTIVE_SUBMITS)),
             lookup_timeout: LOOKUP_TIMEOUT,
             admission_timeout: ADMISSION_TIMEOUT,
+            #[cfg(test)]
+            progress: None,
         }
     }
 
@@ -118,6 +122,8 @@ impl writes_server::Writes for SubmitService {
         let producer = self.producer;
         let lookup_timeout = self.lookup_timeout;
         let admission_timeout = self.admission_timeout;
+        #[cfg(test)]
+        let progress = self.progress.clone();
         let mut input = request.into_inner();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
             let Ok(permit) = permit else {
@@ -142,7 +148,10 @@ impl writes_server::Writes for SubmitService {
                 yield rejected(SubmitOutcome::SubmitDenied);
                 return;
             }
-            let entry = match receive_entry(&mut input, header.entry_bytes as usize, &database, &id).await? {
+            let entry = match receive_entry(
+                &mut input, header.entry_bytes as usize, &database, &id,
+                #[cfg(test)] progress,
+            ).await? {
                 Ok(entry) => entry,
                 Err(outcome) => { yield rejected(outcome); return; }
             };
@@ -262,6 +271,7 @@ async fn receive_entry(
     length: usize,
     database: &ID,
     id: &ID,
+    #[cfg(test)] progress: Option<mpsc::UnboundedSender<tests::Progress>>,
 ) -> Result<Result<Entry, SubmitOutcome>, Status> {
     let deadline = Instant::now() + UPLOAD_TIMEOUT;
     let mut bytes = Vec::new();
@@ -282,11 +292,19 @@ async fn receive_entry(
         }
         bytes.extend_from_slice(&chunk);
     }
+    #[cfg(test)]
+    if let Some(tx) = &progress {
+        tx.send(tests::Progress::Finish).unwrap();
+    }
     if bytes.len() != length
         || next_input(input, deadline).await?.is_some()
         || &ID::from_dagcbor_bytes(&bytes) != id
     {
         return Ok(Err(SubmitOutcome::InvalidEntry));
+    }
+    #[cfg(test)]
+    if let Some(tx) = &progress {
+        tx.send(tests::Progress::CleanEnd).unwrap();
     }
     let decoded = serde_ipld_dagcbor::from_slice::<Entry>(&bytes);
     drop(bytes);
@@ -355,7 +373,10 @@ pub(super) async fn send(
     let (send, recv) = mpsc::channel(1);
     send.try_send(input(Input::Header(header.clone())))
         .map_err(|_| CommitError::Incomplete)?;
-    let mut request = Request::new(ReceiverStream::new(recv));
+    let stream = ReceiverStream::new(recv);
+    #[cfg(test)]
+    let stream = tests::gate_finish(stream);
+    let mut request = Request::new(stream);
     request.set_timeout(CALL_TIMEOUT);
     let deadline = Instant::now() + CALL_TIMEOUT;
     let response = timeout_at(deadline, rpc.submit(request))

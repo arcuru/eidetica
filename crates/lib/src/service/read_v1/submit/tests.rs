@@ -116,9 +116,39 @@ impl Writes for Fault {
     }
 }
 
+#[derive(Default)]
+struct FinishGate {
+    queued: Notify,
+    release: Notify,
+    attempts: AtomicUsize,
+}
+
+tokio::task_local! {
+    static FINISH_GATE: Arc<FinishGate>;
+}
+
+// Capture the gate on the SDK task; tonic polls the body on the transport task.
+pub(super) fn gate_finish(stream: ReceiverStream<SubmitInput>) -> impl Stream<Item = SubmitInput> {
+    let gate = FINISH_GATE.try_with(Arc::clone).ok();
+    stream.then(move |message| {
+        let gate = gate.clone();
+        async move {
+            if let Some(gate) = gate
+                && matches!(message.frame, Some(Input::Finish(_)))
+            {
+                // The queue accepted Finish, but the encoder cannot see it yet.
+                gate.queued.notify_one();
+                gate.release.notified().await;
+            }
+            message
+        }
+    })
+}
+
 struct EarlyTerminal {
     outcome: SubmitOutcome,
     input_hold: mpsc::Sender<Streaming<SubmitInput>>,
+    finish: Option<(Arc<FinishGate>, bool)>,
 }
 
 #[tonic::async_trait]
@@ -129,6 +159,10 @@ impl Writes for EarlyTerminal {
         &self,
         req: Request<Streaming<SubmitInput>>,
     ) -> Result<Response<Frames>, Status> {
+        let finish = self.finish.clone();
+        if let Some((gate, _)) = &finish {
+            gate.attempts.fetch_add(1, Relaxed);
+        }
         let mut input = req.into_inner();
         let Some(Input::Header(header)) = input.message().await?.and_then(|m| m.frame) else {
             return Err(Status::invalid_argument("expected header"));
@@ -144,7 +178,15 @@ impl Writes for EarlyTerminal {
             assert!(matches!(proof.and_then(|m| m.frame), Some(Input::Signature(_))));
             let data = input.message().await?;
             assert!(matches!(data.and_then(|m| m.frame), Some(Input::Data(_))));
-            // Leave the rest unread. The request exceeds the stream window,
+            if let Some((gate, release)) = finish {
+                gate.queued.notified().await;
+                if release {
+                    gate.release.notify_one();
+                    assert!(matches!(input.message().await?.and_then(|m| m.frame), Some(Input::Finish(_))));
+                    assert!(input.message().await?.is_none());
+                }
+            }
+            // Without a gate the large request exceeds the stream window,
             // so the SDK cannot enqueue Finish before receiving this terminal.
             // Keep input alive until the verdict so a send error cannot mask
             // the SDK's classification of the terminal with clean trailers.
@@ -181,6 +223,7 @@ async fn expect_uncertain_early_terminal(outcome: SubmitOutcome) {
             .add_service(writes_server::WritesServer::new(EarlyTerminal {
                 outcome,
                 input_hold,
+                finish: None,
             }))
             .serve_with_incoming_shutdown(listener, async {
                 let _ = shutdown.await;
@@ -198,6 +241,70 @@ async fn expect_uncertain_early_terminal(outcome: SubmitOutcome) {
     assert!(
         matches!(&result, Err(CommitError::Uncertain { entry }) if entry == &id),
         "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_v1_submit_finish_transport_progress() {
+    let (instance, db, key, entry) = fixture().await;
+    let id = entry.id();
+    let mut failures = Vec::new();
+    for outcome in [
+        SubmitOutcome::SubmitVerified,
+        SubmitOutcome::NotVerified,
+        SubmitOutcome::SubmitLookupUnavailable,
+    ] {
+        for release in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("submit.sock");
+            let listener = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+            let (stop, shutdown) = oneshot::channel::<()>();
+            let (input_hold, held_input) = mpsc::channel(1);
+            let gate = Arc::new(FinishGate::default());
+            let task = tokio::spawn(
+                Server::builder()
+                    .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
+                    .add_service(writes_server::WritesServer::new(EarlyTerminal {
+                        outcome,
+                        input_hold,
+                        finish: Some((gate.clone(), release)),
+                    }))
+                    .serve_with_incoming_shutdown(listener, async {
+                        let _ = shutdown.await;
+                    }),
+            );
+            let client = ReadClient::connect(&socket).await.unwrap();
+            let result = timeout(
+                TEST_TIMEOUT,
+                FINISH_GATE.scope(
+                    gate.clone(),
+                    client.submit_signed_entry(&key, db.root_id(), &entry),
+                ),
+            )
+            .await
+            .unwrap();
+            gate.release.notify_one();
+            drop((client, held_input, stop));
+            timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+            assert_eq!(gate.attempts.load(Relaxed), 1);
+            eprintln!("{outcome:?} released={release} expected ID={id}: {result:?}");
+            let expected = match (&result, release, outcome) {
+                (Err(CommitError::Uncertain { entry }), false, _) => entry == &id,
+                (Ok(entry), true, SubmitOutcome::SubmitVerified) => entry == &id,
+                (Err(CommitError::NotVerified { entry }), true, SubmitOutcome::NotVerified) => {
+                    entry == &id
+                }
+                (Err(CommitError::Refused), true, SubmitOutcome::SubmitLookupUnavailable) => true,
+                _ => false,
+            };
+            if !expected {
+                failures.push((outcome, release, result));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "unexpected Submit verdicts: {failures:?}"
     );
 }
 
@@ -865,15 +972,16 @@ async fn test_v1_submit_requires_status_in_trailers_without_replay() {
     let bytes = entry.canonical_bytes().unwrap();
     let expected = header(&db, &key, &entry, &bytes);
     let dir = tempfile::tempdir().unwrap();
-    for (initial_ok, trailers, incomplete) in [
-        (true, false, false),
-        (false, false, false),
-        (false, true, true),
-        (false, true, false),
+    for (case, initial_ok, incomplete, statuses) in [
+        ("initial", true, false, &[][..]),
+        ("missing", false, false, &[][..]),
+        ("truncated", false, true, &["0"][..]),
+        ("single-ok", false, false, &["0"][..]),
+        ("duplicate-ok", false, false, &["0", "0"][..]),
+        // OK first: a client that reads only the first value would accept the receipt.
+        ("conflicting", false, false, &["0", "13"][..]),
     ] {
-        let socket = dir
-            .path()
-            .join(format!("status-{initial_ok}-{trailers}-{incomplete}.sock"));
+        let socket = dir.path().join(format!("status-{case}.sock"));
         let listener = UnixListener::bind(&socket).unwrap();
         let expected = expected.clone();
         let key_for_peer = key.public_key();
@@ -887,11 +995,12 @@ async fn test_v1_submit_requires_status_in_trailers_without_replay() {
                 let (req, mut reply) = request.unwrap();
                 let response =
                     || http::Response::builder().header("content-type", "application/grpc");
-                let ok = || {
-                    http::HeaderMap::from_iter([(
-                        http::HeaderName::from_static("grpc-status"),
-                        http::HeaderValue::from_static("0"),
-                    )])
+                let trailers = |statuses: &[&'static str]| {
+                    let mut trailers = http::HeaderMap::new();
+                    for &status in statuses {
+                        trailers.append("grpc-status", http::HeaderValue::from_static(status));
+                    }
+                    trailers
                 };
                 match req.uri().path() {
                     "/eidetica.service.v1.Reads/GetCapabilities" => {
@@ -908,7 +1017,7 @@ async fn test_v1_submit_requires_status_in_trailers_without_replay() {
                             false,
                         )
                         .unwrap();
-                        send.send_trailers(ok()).unwrap();
+                        send.send_trailers(trailers(&["0"])).unwrap();
                     }
                     SUBMIT_PATH => {
                         submits += 1;
@@ -970,17 +1079,15 @@ async fn test_v1_submit_requires_status_in_trailers_without_replay() {
                                 outcome: SubmitOutcome::SubmitVerified.into(),
                                 receipt: Some(receipt(PRODUCER, expected)),
                             }));
-                            if trailers {
-                                send_split(&mut send, end.clone());
+                            if statuses.is_empty() {
+                                send.send_data(grpc_data(end), true).unwrap();
                             } else {
-                                send.send_data(grpc_data(end.clone()), true).unwrap();
-                            }
-                            if incomplete {
-                                let next = grpc_data(end);
-                                send.send_data(next.slice(..next.len() - 1), false).unwrap();
-                            }
-                            if trailers {
-                                send.send_trailers(ok()).unwrap();
+                                send_split(&mut send, end.clone());
+                                if incomplete {
+                                    let next = grpc_data(end);
+                                    send.send_data(next.slice(..next.len() - 1), false).unwrap();
+                                }
+                                send.send_trailers(trailers(statuses)).unwrap();
                             }
                         });
                     }
@@ -1002,56 +1109,78 @@ async fn test_v1_submit_requires_status_in_trailers_without_replay() {
             (result, task.await.unwrap())
         })
         .await
-        .expect("Submit status transport sequence timed out");
-        assert_eq!(submits, 1);
+        .unwrap_or_else(|_| panic!("{case}: Submit status transport sequence timed out"));
+        assert_eq!(submits, 1, "{case}: expected exactly one Submit");
         if initial_ok {
-            assert!(matches!(result, Err(CommitError::Incomplete)), "{result:?}");
-        } else if trailers && !incomplete {
-            assert_eq!(result.unwrap(), id);
+            assert!(
+                matches!(result, Err(CommitError::Incomplete)),
+                "{case}: {result:?}"
+            );
+        } else if statuses == ["0"] && !incomplete {
+            assert!(
+                matches!(&result, Ok(entry) if entry == &id),
+                "{case}: {result:?}"
+            );
         } else {
             assert!(
                 matches!(&result, Err(CommitError::Uncertain { entry }) if entry == &id),
-                "{result:?}"
+                "{case}: {result:?}"
             );
         }
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum Progress {
+    Finish,
+    CleanEnd,
+}
+
 #[tokio::test]
 async fn test_v1_submit_stream_reset_preserves_capture_and_needs_clean_half_close() {
-    timeout(TEST_TIMEOUT, async {
-        let (instance, db, key, entry) = fixture().await;
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("submit.sock");
-        let server = ReadServer::bind(instance, &socket)
-            .await
-            .unwrap()
-            .with_signed_submission();
-        let permits = server.submissions.as_ref().unwrap().slots();
-        let (stop, shutdown) = watch::channel(());
-        let task = tokio::spawn(server.run(shutdown));
-        let (mut conn, mut driver) =
-            h2::client::handshake(UnixStream::connect(&socket).await.unwrap())
-                .await
-                .unwrap();
-        let mut ping = driver.ping_pong().unwrap();
-        let driver = tokio::spawn(driver);
-        let bytes = entry.canonical_bytes().unwrap();
-        let header = header(&db, &key, &entry, &bytes);
-        let id = entry.id();
-        let snap = db.snapshot().await.unwrap();
-        let db_key = DatabaseKey::new(key.clone());
-        let public = db_key.public_key();
-        let query = Query {
-            revision: REVISION,
-            database: db.root_id().to_string(),
-            public_key: public.to_prefixed_string(),
-            identity: Some(wire::identity(db_key.identity(), &public).unwrap()),
-            require: Vec::new(),
-            operation: Some(query::Operation::Capture(Capture {})),
-        };
-        let plan = Plan::parse(query.clone()).unwrap();
+    check_reset(h2::Reason::CANCEL).await;
+}
 
+#[tokio::test]
+async fn test_v1_submit_no_error_reset_is_not_a_clean_half_close() {
+    check_reset(h2::Reason::NO_ERROR).await;
+}
+
+async fn check_reset(reason: h2::Reason) {
+    let (instance, db, key, entry) = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("submit.sock");
+    let mut server = ReadServer::bind(instance, &socket)
+        .await
+        .unwrap()
+        .with_signed_submission();
+    let (tx, mut progress) = mpsc::unbounded_channel();
+    server.submissions.as_mut().unwrap().progress = Some(tx);
+    let permits = server.submissions.as_ref().unwrap().slots();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let (mut conn, mut driver) = h2::client::handshake(UnixStream::connect(&socket).await.unwrap())
+        .await
+        .unwrap();
+    let mut ping = driver.ping_pong().unwrap();
+    let driver = tokio::spawn(driver);
+    let bytes = entry.canonical_bytes().unwrap();
+    let header = header(&db, &key, &entry, &bytes);
+    let id = entry.id();
+    let snap = db.snapshot().await.unwrap();
+    let db_key = DatabaseKey::new(key.clone());
+    let public = db_key.public_key();
+    let query = Query {
+        revision: REVISION,
+        database: db.root_id().to_string(),
+        public_key: public.to_prefixed_string(),
+        identity: Some(wire::identity(db_key.identity(), &public).unwrap()),
+        require: Vec::new(),
+        operation: Some(query::Operation::Capture(Capture {})),
+    };
+    let plan = Plan::parse(query.clone()).unwrap();
+
+    timeout(TEST_TIMEOUT, async {
         for (finish, reset, incomplete) in [
             (false, true, false),
             (true, true, false),
@@ -1083,6 +1212,7 @@ async fn test_v1_submit_stream_reset_preserves_capture_and_needs_clean_half_clos
             if finish {
                 send.send_data(grpc_data(input(Input::Finish(SubmitFinish {}))), false)
                     .unwrap();
+                assert_eq!(progress.recv().await, Some(Progress::Finish));
             }
             // A peer ACK confirms transport progress without sending END_STREAM.
             ping.ping(h2::Ping::opaque()).await.unwrap();
@@ -1108,13 +1238,11 @@ async fn test_v1_submit_stream_reset_preserves_capture_and_needs_clean_half_clos
                 else {
                     panic!("expected a Capture challenge");
                 };
-                send.send_reset(h2::Reason::CANCEL);
+                send.send_reset(reason);
                 let all = permits.acquire_many(ACTIVE_SUBMITS as u32).await.unwrap();
-                assert!(
-                    db.get_entry(&id).await.unwrap_err().is_not_found(),
-                    "stream reset admitted Entry (Finish sent: {finish})"
-                );
-                assert_eq!(db.snapshot().await.unwrap(), snap);
+                let observed = progress.try_recv();
+                let absent = db.get_entry(&id).await.is_err_and(|e| e.is_not_found());
+                let unchanged = db.snapshot().await.unwrap() == snap;
                 drop(all);
                 capture
                     .send_data(
@@ -1137,6 +1265,9 @@ async fn test_v1_submit_stream_reset_preserves_capture_and_needs_clean_half_clos
                 };
                 assert_eq!(end.outcome, i32::from(Outcome::Complete));
                 capture_body.expect_ok().await;
+                eprintln!("reset={reason:?} finish={finish} slots returned, Capture complete, end={observed:?} absent={absent} unchanged={unchanged}");
+                assert!(matches!(observed, Err(mpsc::error::TryRecvError::Empty)));
+                assert!(absent && unchanged);
             } else if incomplete {
                 let next = grpc_data(input(Input::Finish(SubmitFinish {})));
                 send.send_data(next.slice(..5), true).unwrap();
@@ -1157,6 +1288,7 @@ async fn test_v1_submit_stream_reset_preserves_capture_and_needs_clean_half_clos
                     Some(receipt(nonce.producer.try_into().unwrap(), header.clone()))
                 );
                 body.expect_ok().await;
+                assert_eq!(progress.recv().await, Some(Progress::CleanEnd));
                 assert_eq!(db.get_entry(&id).await.unwrap(), entry);
             }
         }
