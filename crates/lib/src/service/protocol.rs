@@ -47,8 +47,8 @@ pub use crate::state::ReadScope;
 use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
 
 /// Protocol version. Version 0 indicates an unstable protocol that may change
-/// without notice between releases. The required revision below makes this
-/// breaking watch shape v0.1; clients and daemons upgrade together.
+/// without notice between releases. Clients and daemons must match the
+/// required revision below and upgrade together.
 ///
 /// Updated peers reject unknown operations with [`ServiceResponse::Unsupported`],
 /// fail one call for unknown responses, and ignore unknown optional notification
@@ -58,9 +58,9 @@ use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
 /// `#[non_exhaustive]` protects Rust source compatibility, not the wire.
 pub const PROTOCOL_VERSION: u32 = 0;
 
-/// Breaking revision within unstable v0. Both peers must speak v0.1;
-/// no legacy watch payload or visibility fallback is supported.
-pub const PROTOCOL_REVISION: u32 = 1;
+/// Breaking revision within unstable v0. Both peers must speak v0.2 for
+/// required Account format and locator publication after login proof.
+pub const PROTOCOL_REVISION: u32 = 2;
 
 /// Maximum frame size: 64 MiB.
 pub const MAX_FRAME_SIZE: u32 = 64 * 1024 * 1024;
@@ -232,6 +232,10 @@ pub enum DatabaseOp {
     SubscribeWrites {
         subscription_id: u64,
         scope: ReadScope,
+        /// Private working views take their own initial cut after registration.
+        /// Notify on Verified writes even when a Snapshot cannot be selected.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        invalidations_only: bool,
     },
 
     /// Release exactly this connection's registration. The request must use
@@ -402,6 +406,10 @@ pub enum ServiceRequest {
     },
     /// List login names, instance-admin only. Never returns personal bundles.
     ListLocalAccounts,
+    /// Publish an empty candidate on behalf of the proved login.
+    PublishLocalAccountDatabase { login_id: String, candidate: ID },
+    /// Recompute activation on the owning daemon, never from client-supplied rows.
+    ReconcileLocalAccountSync { login_id: String },
     /// Read only the authenticated login's installation-local state. An
     /// explicit signer connection without a login record has no such scope.
     LocalAccountState { login_id: String },
@@ -469,6 +477,10 @@ pub enum ServiceRequest {
 /// gated against current authorization. This does not grant sync any opt-in view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Notification {
+    DatabaseInvalidated {
+        root_id: ID,
+        subscription_id: u64,
+    },
     DatabaseWrite {
         root_id: ID,
         subscription_id: u64,
@@ -557,7 +569,7 @@ pub enum ServiceResponse {
         #[serde(rename = "user_info")]
         account_info: AccountInfo,
     },
-    /// Trusted login succeeded; the connection is now authenticated.
+    /// Explicit signer proof succeeded. Hosted proofs require a storage reply.
     TrustedLoginOk,
     /// Challenge for an explicit client-held signer (no credential record).
     SignerChallenge {
@@ -584,6 +596,10 @@ pub enum ServiceResponse {
     },
     /// Installation-local login names.
     LocalAccounts(Vec<String>),
+    /// Native observed-byte state. An unsupported response is not native.
+    NativeAccountState,
+    /// The private working format; no root until the first successful publication.
+    WorkingAccountState(Option<ID>),
     /// Opaque installation-local state, never a replicated Entry.
     LocalAccountState(Option<Vec<u8>>),
     /// Whether observed-byte replacement succeeded.
@@ -601,6 +617,8 @@ const REQUEST_VARIANTS: &[&str] = &[
     "ListLocalAccounts",
     "LocalAccountState",
     "ExchangeLocalAccountState",
+    "PublishLocalAccountDatabase",
+    "ReconcileLocalAccountSync",
     "SignerChallenge",
     "TrustedLoginUser",
     "TrustedLoginProve",
@@ -644,6 +662,8 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "LocalAccounts",
     "LocalAccountState",
     "LocalAccountStateExchanged",
+    "NativeAccountState",
+    "WorkingAccountState",
     "SignerChallenge",
     "Entry",
     "Entries",
@@ -777,7 +797,10 @@ impl<'de> Deserialize<'de> for IncomingServerFrame {
                     Ok(Self::Response(Box::new(response)))
                 }
                 Envelope::Notification(raw) => {
-                    let notification = if variant_name(&raw)? == "DatabaseWrite" {
+                    let notification = if matches!(
+                        variant_name(&raw)?.as_str(),
+                        "DatabaseWrite" | "DatabaseInvalidated"
+                    ) {
                         Some(serde_json::from_str(raw.get())?)
                     } else {
                         None
@@ -933,14 +956,14 @@ mod tests {
     }
 
     #[test]
-    fn v0_1_known_wire_fixtures_are_pinned() {
+    fn v0_2_known_wire_fixtures_are_pinned() {
         assert_eq!(
             serde_json::to_string(&Handshake {
                 protocol_version: 0,
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":1}"#
+            r#"{"protocol_version":0,"protocol_revision":2}"#
         );
         assert_eq!(
             serde_json::to_string(&HandshakeAck {
@@ -948,12 +971,15 @@ mod tests {
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":1}"#
+            r#"{"protocol_version":0,"protocol_revision":2}"#
         );
         for fixture in [
             r#""GetInstanceMetadata""#,
             r#"{"TrustedLoginUser":{"username":"alice"}}"#,
             r#"{"TrustedLoginProve":{"signature":[1,2,3]}}"#,
+            r#"{"PublishLocalAccountDatabase":{"login_id":"alice","candidate":""}}"#,
+            r#"{"ReconcileLocalAccountSync":{"login_id":"alice"}}"#,
+            r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"SubscribeWrites":{"subscription_id":42,"scope":"Verified","invalidations_only":true}}}}"#,
             r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"BeginTransaction":{"stores":["data"],"scope":"Verified"}}}}"#,
             r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"GetSnapshot":{"scope":"Verified"}}}}"#,
             r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"VerifyEntrySignature":{"id":""}}}}"#,
@@ -966,6 +992,10 @@ mod tests {
         for fixture in [
             r#"{"Response":"Ok"}"#,
             r#"{"Response":{"Ids":[]}}"#,
+            r#"{"Response":"NativeAccountState"}"#,
+            r#"{"Response":{"WorkingAccountState":null}}"#,
+            r#"{"Response":{"WorkingAccountState":""}}"#,
+            r#"{"Notification":{"DatabaseInvalidated":{"root_id":"","subscription_id":42}}}"#,
             r#"{"Response":{"EntrySignatureValid":true}}"#,
             r#"{"Response":{"EntrySignatureValid":false}}"#,
             r#"{"Response":{"InstanceMetadata":null}}"#,
@@ -1224,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_watch_v0_1_rejects_legacy_required_payloads() {
+    fn snapshot_watch_rejects_legacy_required_payloads() {
         assert!(serde_json::from_str::<Handshake>(r#"{"protocol_version":0}"#).is_err());
         assert!(serde_json::from_str::<HandshakeAck>(r#"{"protocol_version":0}"#).is_err());
         assert!(serde_json::from_str::<DatabaseOp>(r#"{"SubscribeWrites":{"tips":[]}}"#).is_err());
@@ -1254,6 +1284,7 @@ mod tests {
             let req = wrap(DatabaseOp::SubscribeWrites {
                 subscription_id: 42,
                 scope,
+                invalidations_only: false,
             });
             let json = serde_json::to_string(&req).unwrap();
             let decoded: ServiceRequest = serde_json::from_str(&json).unwrap();
@@ -1261,6 +1292,7 @@ mod tests {
                 DatabaseOp::SubscribeWrites {
                     subscription_id,
                     scope: actual,
+                    invalidations_only: false,
                 } => {
                     assert_eq!(subscription_id, 42);
                     assert_eq!(actual, scope);
@@ -1270,7 +1302,8 @@ mod tests {
             assert_eq!(
                 DatabaseOp::SubscribeWrites {
                     subscription_id: 42,
-                    scope
+                    scope,
+                    invalidations_only: false,
                 }
                 .required_permission(),
                 Permission::Read
@@ -1385,12 +1418,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_complete_then_clean_eof() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":1}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":2}"#;
         let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(payload);
         let mut reader = frame.as_slice();
         let handshake: Handshake = read_frame(&mut reader).await.unwrap().unwrap();
         assert_eq!(handshake.protocol_version, 0);
+        assert_eq!(handshake.protocol_revision, PROTOCOL_REVISION);
         assert!(
             read_frame::<_, Handshake>(&mut reader)
                 .await
@@ -1401,7 +1435,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_truncated_body() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":1}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":2}"#;
         for received in 0..payload.len() {
             let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
             frame.extend_from_slice(&payload[..received]);

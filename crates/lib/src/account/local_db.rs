@@ -51,7 +51,7 @@ fn slot(account: &ID) -> String {
     format!("account-db:{account}")
 }
 
-async fn binding(instance: &Instance, account: &ID) -> Result<Option<ID>> {
+pub(crate) async fn binding(instance: &Instance, account: &ID) -> Result<Option<ID>> {
     instance.require_working_storage()?;
     let Some(bytes) = instance
         .require_local_engine()?
@@ -271,8 +271,29 @@ pub(crate) async fn admit(
     };
 
     instance.require_working_storage()?;
-    if !matches!(write, EntryWrite::Commit) || root.id_ref() != tree {
+    if matches!(write, EntryWrite::Import(..)) || root.id_ref() != tree {
         return Err(InvalidLocalState.into());
+    }
+    #[cfg(all(unix, feature = "service"))]
+    if matches!(write, EntryWrite::WorkingSubmit) {
+        // Unlike an embedded Transaction, a wire Submit has not yet passed
+        // local structure and ancestry checks. Only genesis carries Settings.
+        entry.validate()?;
+        let db = Database::from_parts(
+            tree.clone(),
+            instance.downgrade(),
+            instance.backend().clone(),
+        );
+        let pin: crate::transaction::EntryMetadata =
+            serde_json::from_slice(entry.metadata().ok_or(EntryValidationFailed)?)?;
+        let expected = if entry.is_root() {
+            Snapshot::EMPTY
+        } else {
+            Snapshot::from([tree.clone()])
+        };
+        if pin.settings_snapshot != expected || !db.validate_entry_parents(entry).await? {
+            return Err(EntryValidationFailed.into());
+        }
     }
     let (account, auth) = owner(instance, root)?;
     let engine = instance.require_local_engine()?;

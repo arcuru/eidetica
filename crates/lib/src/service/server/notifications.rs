@@ -156,6 +156,7 @@ mod tests {
             );
         };
         let pop = || match lane.pop().unwrap() {
+            Notification::DatabaseInvalidated { .. } => panic!("expected a snapshot"),
             Notification::DatabaseWrite {
                 subscription_id, ..
             } => subscription_id,

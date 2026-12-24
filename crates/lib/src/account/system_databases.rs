@@ -257,7 +257,15 @@ pub async fn login_account(
         .credentials
         .unlock(&account_info.account_id, password)?;
 
-    let user = build_account_session(instance, &login_id, &account_info, unlocked).await?;
+    let user = build_account_session(
+        instance,
+        &login_id,
+        &account_info,
+        unlocked,
+        #[cfg(all(unix, feature = "service"))]
+        None,
+    )
+    .await?;
 
     Ok(user)
 }
@@ -267,13 +275,17 @@ pub async fn login_account(
 /// retaining the password or introducing a second per-key encryption format.
 ///
 /// Shared by local login and service login after client-side root unlock.
-/// Additional keys/mappings are read only from this installation's native record.
+/// Only an explicit native response selects per-login state on a socket.
 /// The private Account database supplies references and Auth, never credentials.
 pub(crate) async fn build_account_session(
     instance: &Instance,
     login_id: &str,
     account_info: &AccountInfo,
     unlocked: super::UnlockedCredentials,
+    #[cfg(all(unix, feature = "service"))] proof: Option<(
+        std::sync::Weak<super::session::LoginProof>,
+        Option<crate::ID>,
+    )>,
 ) -> Result<super::AccountSession> {
     // Match the authenticated payload to the directory locator before using it.
     if unlocked.account_id() != &account_info.account_id {
@@ -282,7 +294,29 @@ pub(crate) async fn build_account_session(
     let root_signing_key = unlocked.signer(&account_info.credentials.root_key_id)?;
     let signer = super::AccountSigner::new(account_info.account_id.clone(), root_signing_key);
     let account_database = signer.open_account(instance).await?.database().clone();
-    let session = if instance.uses_working_storage() {
+    let working = instance.uses_working_storage();
+    #[cfg(all(unix, feature = "service"))]
+    let remote = match proof {
+        None => None,
+        Some((proof, Some(root))) => Some((proof, root)),
+        Some((proof, None)) => {
+            use crate::service::protocol::ServiceResponse;
+            let conn = instance
+                .remote_connection()
+                .ok_or(AccountError::InvalidLocalState)?;
+            let candidate = super::local_db::fixture::candidate(instance, &signer).await?;
+            let ServiceResponse::WorkingAccountState(Some(root)) = conn
+                .publish_account_database(login_id, candidate.root_id().clone(), &proof)
+                .await?
+            else {
+                return Err(AccountError::InvalidLocalState.into());
+            };
+            Some((proof, root))
+        }
+    };
+    #[cfg(all(unix, feature = "service"))]
+    let working = working || remote.is_some();
+    let session = if working {
         Box::pin(AccountSession::working_login(
             instance,
             login_id,
@@ -290,6 +324,8 @@ pub(crate) async fn build_account_session(
             unlocked,
             account_database.clone(),
             signer,
+            #[cfg(all(unix, feature = "service"))]
+            remote,
         ))
         .await?
     } else {
@@ -308,10 +344,10 @@ pub(crate) async fn build_account_session(
     if let Err(error) = bootstrap_account_tree_if_needed(instance, &account_database).await {
         tracing::debug!(%error, "Account device bootstrap skipped");
     }
-    if instance.uses_working_storage() {
+    if working {
         // Retry the derived projection even when the previous edit committed
         // and only its sync refresh failed.
-        super::local_state::refresh_sync(instance, login_id, &account_info.account_id).await?;
+        session.refresh_local_sync().await?;
     }
     Ok(session)
 }
