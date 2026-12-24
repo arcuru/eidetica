@@ -297,8 +297,9 @@ pub struct Sync {
     /// Queue for entries pending synchronization
     queue: Arc<SyncQueue>,
     /// Serialize user-preference reconciliation so concurrent service writes
-    /// cannot race updates to the persisted combined settings tree.
-    reconciliation: Arc<tokio::sync::Mutex<()>>,
+    /// cannot race updates to the persisted combined settings tree. Keep
+    /// explicit alias removals here until the login is refreshed or restarted.
+    reconciliation: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     /// Per-peer liveness state, written by the background engine.
     peer_state: Arc<PeerStates>,
     /// Last Verified frontier queued for each peer/tree, independent of application
@@ -347,13 +348,13 @@ impl Sync {
             instance: instance.downgrade(),
             sync_tree,
             queue: Arc::new(SyncQueue::new()),
-            reconciliation: Arc::new(tokio::sync::Mutex::new(())),
+            reconciliation: Default::default(),
             peer_state: Arc::new(PeerStates::default()),
             write_cursors: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
 
         // Initialize combined settings for all tracked users
-        sync.initialize_account_settings().await?;
+        sync.reconcile_account_settings().await?;
 
         Ok(sync)
     }
@@ -378,13 +379,13 @@ impl Sync {
             instance: instance.downgrade(),
             sync_tree,
             queue: Arc::new(SyncQueue::new()),
-            reconciliation: Arc::new(tokio::sync::Mutex::new(())),
+            reconciliation: Default::default(),
             peer_state: Arc::new(PeerStates::default()),
             write_cursors: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
 
         // Initialize combined settings for all tracked users
-        sync.initialize_account_settings().await?;
+        sync.reconcile_account_settings().await?;
 
         Ok(sync)
     }

@@ -90,7 +90,7 @@ pub(crate) async fn refresh_sync(
     login_id: &str,
     account_id: &ID,
 ) -> Result<()> {
-    if let Some(sync) = instance.sync() {
+    if let Some(sync) = instance.sync_after_startup().await {
         sync.sync_account(login_id, account_id).await?;
     }
     Ok(())

@@ -1,201 +1,451 @@
-//! AccountSession synchronization methods for the sync system.
+//! Reconcile installation policy into the existing sync tree. Direct policy
+//! and the derived links commit independently; a missing link proves nothing.
 
-use tracing::{debug, info};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use super::{Sync, SyncError, account_sync_manager::AccountSyncManager};
-use crate::{Instance, Result, Snapshot, entry::ID, instance::settings_merge::merge_sync_settings};
+use super::{Sync, account_sync_manager::AccountSyncManager};
+use crate::{
+    Error, Instance, Result,
+    account::{AccountError, AccountStatus, SyncSettings, local_db, local_logins, local_state},
+    entry::ID,
+    instance::settings_merge::merge_sync_settings,
+};
+
+type Policies = BTreeMap<ID, SyncSettings>;
+
+// A failed source remains distinct from an observed empty source. In
+// particular it cannot authorize inheritance or contribute a cached cadence.
+#[derive(Default)]
+pub(super) struct Inventory {
+    rows: BTreeMap<String, Policies>,
+    failures: BTreeMap<String, Error>,
+}
+
+fn combined(mut settings: Vec<SyncSettings>) -> SyncSettings {
+    // Disabled rows can set cadence, but cannot turn on commit push for
+    // another contributor. Legacy native zeros must not mask a positive value.
+    let interval = settings
+        .iter()
+        .filter_map(|s| s.interval_seconds.filter(|&s| s > 0))
+        .min();
+    if settings.iter().any(|s| s.sync_enabled) {
+        settings.retain(|s| s.sync_enabled);
+    }
+    let mut result = merge_sync_settings(settings);
+    result.interval_seconds = interval;
+    result
+}
+
+impl Inventory {
+    async fn working(
+        instance: &Instance,
+        removed: &mut HashSet<String>,
+        request: &Request<'_>,
+    ) -> Result<Self> {
+        let mut result = Self::default();
+        let mut accounts = BTreeSet::new();
+        for (login, info) in local_logins::records(instance).await? {
+            if info.status != AccountStatus::Active {
+                continue;
+            }
+            match *request {
+                Request::Remove(id) if login == id => {
+                    removed.insert(login);
+                    continue;
+                }
+                Request::Refresh(id, account) if login == id && info.account_id == *account => {
+                    removed.remove(&login);
+                }
+                _ => {}
+            }
+            if !removed.contains(&login) {
+                accounts.insert(info.account_id);
+            }
+        }
+        for account in accounts {
+            let source = format!("account:{account}");
+            match Box::pin(local_db::policy(instance, &account)).await {
+                Ok(policy) => {
+                    if let Some(error) = policy.retry {
+                        result.failures.insert(source.clone(), error);
+                    }
+                    result.rows.insert(source, policy.rows);
+                }
+                Err(error) => {
+                    tracing::warn!(%account, %error, "Cannot observe direct sync policy");
+                    result.failures.insert(source, error);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Take one current observation for a dependency walk. Never wait on a
+    /// projection from a write hook; during an edit check all aliases.
+    pub(super) async fn current(instance: &Instance) -> Result<Option<Self>> {
+        if !instance.uses_working_storage() {
+            return Ok(None);
+        }
+        let mut removed = instance
+            .sync()
+            .and_then(|sync| sync.reconciliation.try_lock().ok().map(|ids| ids.clone()))
+            .unwrap_or_default();
+        Ok(Some(
+            Self::working(instance, &mut removed, &Request::All).await?,
+        ))
+    }
+
+    fn unknown(&self, source: &str) -> bool {
+        self.failures.contains_key(source) && !self.rows.contains_key(source)
+    }
+
+    pub(super) fn cadence(&self) -> Option<u64> {
+        self.rows
+            .values()
+            .flat_map(|rows| rows.values())
+            .filter_map(|s| s.interval_seconds.filter(|&n| n > 0))
+            .min()
+    }
+}
+
+impl AccountSyncManager<'_> {
+    /// Keep the native token format and targeted edit path. Unchanged logins
+    /// can contribute to a shared target without another storage read.
+    async fn native_changes(
+        &self,
+        instance: &Instance,
+        request: &Request<'_>,
+        inventory: &mut Inventory,
+    ) -> Result<BTreeSet<String>> {
+        let sources = match *request {
+            Request::All => local_logins::records(instance)
+                .await?
+                .into_iter()
+                .map(|(login, info)| (login, info.account_id))
+                .collect(),
+            Request::Refresh(login, id) => vec![(login.to_owned(), id.clone())],
+            Request::Remove(login) => return Ok(BTreeSet::from([login.to_owned()])),
+        };
+        let mut changed = BTreeSet::new();
+        for (login, account) in sources {
+            let local = local_state::read(instance, &login).await?;
+            let mut rows: Vec<_> = local.databases.into_values().collect();
+            rows.sort_by_key(|row| row.database_id.to_string());
+            let bytes = serde_json::to_vec(&("direct-serving-policy-v2", &rows))
+                .map_err(|_| AccountError::InvalidLocalState)?;
+            let token = ID::from_bytes(bytes);
+            inventory.rows.insert(
+                login.clone(),
+                rows.into_iter()
+                    .map(|row| (row.database_id, row.sync_settings))
+                    .collect(),
+            );
+            match self.get_tracked_account_state(&login).await? {
+                Some((_, tips)) if tips == std::slice::from_ref(&token) => continue,
+                None => self.track_account_preferences(&login, &account).await?,
+                _ => {}
+            }
+            self.update_tracked_tips(&login, &[token]).await?;
+            changed.insert(login);
+        }
+        Ok(changed)
+    }
+
+    pub(super) async fn effective_settings(
+        &self,
+        target: &ID,
+        current: Option<&Inventory>,
+    ) -> Result<Option<SyncSettings>> {
+        let stored = self.get_combined_settings(target).await?;
+        let Some(current) = current else {
+            return Ok(stored);
+        };
+        // A fresh row can veto inheritance before projection, not enable
+        // serving. Only linked, currently device-readable contributions count.
+        let Some(policy) = stored else {
+            if current.rows.values().any(|rows| rows.contains_key(target)) {
+                return Ok(Some(SyncSettings::disabled()));
+            }
+            if current
+                .failures
+                .keys()
+                .any(|source| current.unknown(source))
+            {
+                return Err(AccountError::InvalidLocalState.into());
+            }
+            return Ok(None);
+        };
+        if !policy.sync_enabled {
+            return Ok(Some(policy));
+        }
+        let linked = self.get_linked_accounts(target).await?;
+        Ok(Some(combined(
+            linked
+                .iter()
+                .filter_map(|source| current.rows.get(source)?.get(target).cloned())
+                .collect(),
+        )))
+    }
+}
+
+enum Request<'a> {
+    All,
+    Refresh(&'a str, &'a ID),
+    Remove(&'a str),
+}
 
 impl Sync {
-    // === AccountSession Synchronization Methods ===
-
-    /// Synchronize a user's preferences with the sync system.
-    ///
-    /// This establishes tracking for a user's native local preferences and synchronizes
-    /// their current local preferences to the sync tree. Native preference writers notify the
-    /// sync coordinator, which configures replication according to those settings.
-    ///
-    /// This method ensures the user is tracked and reads their preferences database
-    /// to update sync configuration. It detects changes via a token of sorted activation data and only
-    /// processes updates when preferences have changed.
-    ///
-    /// This operation is idempotent and can be called multiple times safely.
-    ///
-    /// **CRITICAL**: All updates to the sync tree happen in a single transaction
-    /// to ensure atomicity.
-    ///
-    /// # Arguments
-    /// * `login_id` - The user's unique identifier
-    /// * `preferences_db_id` - The ID of the user's private database
-    ///
-    /// # Returns
-    /// A Result indicating success or an error.
-    ///
-    /// # Example
-    /// ```rust,ignore
-    /// // After creating or logging in a user
-    /// let user = instance.login_account("alice", "password")?;
-    /// sync.sync_account(user.login_id(), user.account().id())?;
-    /// ```
+    /// Refresh a login's direct policies after a local edit. A projection
+    /// failure does not roll back the edit; repeating the refresh is safe.
     pub async fn sync_account(
         &self,
         login_id: impl AsRef<str>,
         preferences_db_id: &ID,
     ) -> Result<()> {
-        // Native CAS protects each login's inputs, not the shared scalar
-        // linked-account lists derived from them. Serialize every entry point.
-        let _guard = self.reconciliation.lock().await;
-        let user_uuid_str = login_id.as_ref();
-
-        // CRITICAL: Single transaction for all sync tree updates
-        let tx = self.sync_tree.new_transaction().await?;
-        let user_mgr = AccountSyncManager::new(&tx);
-
-        // Ensure user is tracked, get their current preferences state
-        let old_tips = match user_mgr.get_tracked_account_state(user_uuid_str).await? {
-            Some((_stored_prefs_db_id, tips)) => tips,
-            None => {
-                // AccountSession not yet tracked - register them
-                user_mgr
-                    .track_account_preferences(user_uuid_str, preferences_db_id)
-                    .await?;
-                Vec::new() // Empty tips means this is first sync
-            }
-        };
-
-        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-        let local = crate::account::local_state::read(&instance, user_uuid_str).await?;
-        let mut all_tracked: Vec<_> = local.databases.into_values().collect();
-        all_tracked.sort_by_key(|tracked| tracked.database_id.to_string());
-        // Recompute older observer-local projections, where zero could mask a
-        // positive cadence. The underlying login records do not change.
-        let bytes = serde_json::to_vec(&("direct-serving-policy-v2", &all_tracked))
-            .map_err(|_| crate::account::AccountError::InvalidLocalState)?;
-        let current_snapshot = Snapshot::from(vec![ID::from_bytes(bytes)]);
-        if current_snapshot == Snapshot::from(old_tips) {
-            return Ok(());
-        }
-
-        // Get databases user previously tracked
-        let old_databases = user_mgr.get_linked_databases(user_uuid_str).await?;
-
-        // Build set of current database IDs
-        let current_databases: std::collections::HashSet<_> =
-            all_tracked.iter().map(|t| t.database_id.clone()).collect();
-
-        // Track which databases need settings recomputation
-        let mut affected_databases = std::collections::HashSet::new();
-
-        // Remove user from databases they no longer track
-        for old_db in &old_databases {
-            if !current_databases.contains(old_db) {
-                user_mgr
-                    .unlink_account_from_database(old_db, user_uuid_str)
-                    .await?;
-                affected_databases.insert(old_db.clone());
-                debug!(login_id = %user_uuid_str, database_id = %old_db, "Removed user from database");
-            }
-        }
-
-        // Add/update user for current databases
-        // Disabled direct tracking is still an explicit policy. Dropping it
-        // would incorrectly restore inherited dependency serving settings.
-        for tracked in &all_tracked {
-            user_mgr
-                .link_account_to_database(&tracked.database_id, user_uuid_str)
-                .await?;
-            affected_databases.insert(tracked.database_id.clone());
-        }
-
-        // Recompute combined settings for all affected databases
-        let affected_count = affected_databases.len();
-        for db_id in affected_databases {
-            refresh_combined_settings(&instance, &user_mgr, &db_id).await?;
-        }
-
-        // Update stored tips to reflect processed state
-        user_mgr
-            .update_tracked_tips(user_uuid_str, current_snapshot.tips())
-            .await?;
-
-        // Commit all changes atomically
-        tx.commit().await?;
-
-        info!(login_id = %user_uuid_str, affected_count = affected_count, "Updated user database sync configuration");
-        Ok(())
+        self.project(Request::Refresh(login_id.as_ref(), preferences_db_id))
+            .await
+            .map(|_| ())
     }
 
-    /// Remove a user from the sync system.
-    ///
-    /// Removes all tracking for this user and updates affected databases'
-    /// combined settings. This should be called when a user is deleted.
-    ///
-    /// # Arguments
-    /// * `login_id` - The user's unique identifier
-    ///
-    /// # Returns
-    /// A Result indicating success or an error.
+    /// Stop projecting a login. Other aliases of the same Account still count.
     pub async fn remove_account(&self, login_id: impl AsRef<str>) -> Result<()> {
-        let _guard = self.reconciliation.lock().await;
-        let instance = self.instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-        let user_uuid_str = login_id.as_ref();
+        self.project(Request::Remove(login_id.as_ref()))
+            .await
+            .map(|_| ())
+    }
+
+    /// The settings timer can use the same observation to retry incomplete
+    /// projections and refresh cadence without reading the Accounts twice.
+    pub(super) async fn reconcile_account_settings(&self) -> Result<Option<u64>> {
+        self.project(Request::All).await
+    }
+
+    async fn project(&self, request: Request<'_>) -> Result<Option<u64>> {
+        let mut removed = self.reconciliation.lock().await;
+        let instance = self.instance()?;
         let tx = self.sync_tree.new_transaction().await?;
-        let user_mgr = AccountSyncManager::new(&tx);
-
-        // Get all databases this user was tracking
-        let databases = user_mgr.get_linked_databases(user_uuid_str).await?;
-
-        // Remove user from each database
-        for db_id in &databases {
-            user_mgr
-                .unlink_account_from_database(db_id, user_uuid_str)
+        let manager = AccountSyncManager::new(&tx);
+        let managed = instance.uses_working_storage();
+        let mut inventory = Inventory::default();
+        let changed = if managed {
+            inventory = Inventory::working(&instance, &mut removed, &request).await?;
+            BTreeSet::new()
+        } else {
+            let changed = manager
+                .native_changes(&instance, &request, &mut inventory)
                 .await?;
+            if changed.is_empty() {
+                return Ok(None);
+            }
+            changed
+        };
+        // Only native updates stage activation tokens. Managed reconciliation
+        // compares the actual projection so partial reads never bless a token.
+        let mut dirty = !managed && !matches!(request, Request::Remove(_));
 
-            refresh_combined_settings(&instance, &user_mgr, db_id).await?;
+        let mut additions = BTreeMap::<ID, Vec<String>>::new();
+        for (source, rows) in &inventory.rows {
+            if managed || changed.contains(source) {
+                for target in rows.keys() {
+                    additions
+                        .entry(target.clone())
+                        .or_default()
+                        .push(source.clone());
+                }
+            }
         }
-
-        tx.commit().await?;
-
-        info!(login_id = %user_uuid_str, database_count = databases.len(), "Removed user from sync system");
-        Ok(())
-    }
-}
-
-/// Keep disabled direct preferences distinct from no tracking; otherwise a
-/// remaining disabled user would inherit another database's serving policy.
-async fn refresh_combined_settings(
-    instance: &Instance,
-    manager: &AccountSyncManager<'_>,
-    database: &ID,
-) -> Result<()> {
-    let mut settings = Vec::new();
-    let key = database.to_string();
-    for login in manager.get_linked_accounts(database).await? {
-        let state = crate::account::local_state::read(instance, &login).await?;
-        if let Some(tracked) = state.databases.get(&key) {
-            settings.push(tracked.sync_settings.clone());
+        let mut targets = manager.linked_databases().await?;
+        for id in additions.keys() {
+            targets.entry(id.clone()).or_default();
         }
+        for (target, previous) in targets {
+            let mut added = additions.remove(&target).unwrap_or_default();
+            if !managed && added.is_empty() && !previous.iter().any(|s| changed.contains(s)) {
+                continue;
+            }
+            let mut sources = previous.clone();
+            // Retain failed links as disabled until a successful retry. Never
+            // treat failure as an untrack or reuse its old enabled settings.
+            sources.retain(|s| {
+                if managed {
+                    inventory.unknown(s)
+                } else {
+                    // Keep existing merge order for native property overrides.
+                    !changed.contains(s) || added.contains(s)
+                }
+            });
+            added.retain(|s| !sources.contains(s));
+            sources.extend(added);
+            if managed {
+                sources.sort();
+            }
+            if sources != previous {
+                manager.set_linked_accounts(&target, &sources).await?;
+                dirty = true;
+            }
+            if sources.is_empty() {
+                continue;
+            }
+            let mut settings = Vec::new();
+            for source in sources {
+                if !managed && !inventory.rows.contains_key(&source) {
+                    let local = local_state::read(&instance, &source).await?;
+                    inventory.rows.insert(
+                        source.clone(),
+                        local
+                            .databases
+                            .into_values()
+                            .map(|row| (row.database_id, row.sync_settings))
+                            .collect(),
+                    );
+                }
+                if let Some(policy) = inventory
+                    .rows
+                    .get(&source)
+                    .and_then(|rows| rows.get(&target))
+                {
+                    settings.push(policy.clone());
+                }
+            }
+            let policy = combined(settings);
+            if manager.get_combined_settings(&target).await?.as_ref() != Some(&policy) {
+                manager.set_combined_settings(&target, &policy).await?;
+                dirty = true;
+            }
+        }
+        if dirty {
+            tx.commit().await?;
+        }
+        if let Request::Refresh(_, account) = request
+            && let Some(error) = inventory.failures.remove(&format!("account:{account}"))
+        {
+            return Err(error);
+        }
+        Ok(inventory.cadence())
     }
-    if settings.is_empty() {
-        return Ok(()); // Unlinking the last user already removed the record.
-    }
-    // Cadence is independent of serving policy: disabled rows still count,
-    // and legacy zeros must not mask a positive interval on the same target.
-    let interval = settings
-        .iter()
-        .filter_map(|policy| policy.interval_seconds.filter(|&s| s > 0))
-        .min();
-    if settings.iter().any(|policy| policy.sync_enabled) {
-        settings.retain(|policy| policy.sync_enabled);
-    }
-    let mut combined = merge_sync_settings(settings);
-    combined.interval_seconds = interval;
-    manager.set_combined_settings(database, &combined).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{NewAccount, account::SyncSettings, backend::database::InMemory, crdt::Doc};
+
+    #[tokio::test]
+    async fn exact_accounts_retry_independently_and_count_aliases_once() -> Result<()> {
+        use crate::{
+            account::{AccountSigner, local_db::fixture},
+            store::Table,
+        };
+        let (instance, first) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("first"))
+                .await?;
+        let admin = first.admin().await?;
+        let alias = admin
+            .register_account_login(
+                first.account().id(),
+                first.default_signing_key()?,
+                NewAccount::passwordless("alias"),
+            )
+            .await?;
+        admin
+            .create_account(NewAccount::passwordless("second"))
+            .await?;
+        let second = instance.login_account("second", "").await?;
+        instance.enable_working_fixture();
+        let shared = ID::from_bytes("shared");
+        let other = ID::from_bytes("other");
+        let child = ID::from_bytes("dependency");
+        for (login, targets, interval) in [
+            (&first, vec![&shared, &child], 30),
+            (&second, vec![&shared, &other], 90),
+        ] {
+            let signer =
+                AccountSigner::new(login.account().id().clone(), login.default_signing_key()?);
+            fixture::provision(&instance, &signer).await?;
+            let tx = fixture::transaction(&instance, &signer).await?;
+            let table = tx
+                .get_store::<Table<serde_json::Value>>("tracked_databases")
+                .await?;
+            for id in targets {
+                table.set(id.to_string(), serde_json::json!({
+                    "database_id": id, "key_id": signer.key_id(),
+                    "sync_settings": {"sync_enabled": id != &child, "sync_on_commit": false, "interval_seconds": interval}
+                })).await?;
+            }
+            tx.commit().await?;
+        }
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let tx = sync.sync_tree.new_transaction().await?;
+        super::super::peer_manager::PeerManager::new(&tx)
+            .add_dependency(&other, &child)
+            .await?;
+        tx.commit().await?;
+        let serves_child = || async {
+            let tx = sync.sync_tree.new_transaction().await?;
+            let setting = super::super::peer_manager::PeerManager::new(&tx)
+                .inherited_settings(&instance, &child, &AccountSyncManager::new(&tx))
+                .await?;
+            Ok::<_, Error>(setting.unwrap().sync_enabled)
+        };
+        assert!(!serves_child().await?, "startup lost the direct opt-out");
+        let check = |count, seconds| {
+            let sync = &sync;
+            let shared = &shared;
+            let other = &other;
+            async move {
+                let tx = sync.sync_tree.new_transaction().await?;
+                let manager = AccountSyncManager::new(&tx);
+                assert_eq!(manager.get_linked_accounts(shared).await?.len(), count);
+                assert_eq!(
+                    manager.get_combined_settings(shared).await?,
+                    Some(SyncSettings::enabled().with_interval(seconds))
+                );
+                assert_eq!(
+                    manager.get_combined_settings(other).await?,
+                    Some(SyncSettings::enabled().with_interval(90))
+                );
+                Ok::<_, Error>(())
+            }
+        };
+        check(2, 30).await?;
+        sync.remove_account(&alias).await?;
+        check(2, 30).await?;
+        let refresh = || sync.sync_account(first.login_id(), first.account().id());
+        let lock = instance.tree_lock(first.account().id()).lock_owned().await;
+        assert!(refresh().await.unwrap_err().is_conflict());
+        sync.sync_account(second.login_id(), second.account().id())
+            .await?;
+        check(2, 90).await?;
+        drop(lock);
+        // The minute check retries an unchanged contributor in one pass.
+        assert_eq!(sync.reconcile_account_settings().await?, Some(30));
+        check(2, 30).await?;
+        let before = sync.sync_tree.snapshot().await?;
+        refresh().await?;
+        assert_eq!(sync.sync_tree.snapshot().await?, before);
+        let tx = first.account().database().new_transaction().await?;
+        tx.get_settings()?.revoke_auth_key(&instance.id()).await?;
+        tx.commit().await?;
+        assert!(!serves_child().await?, "denial cannot restore inheritance");
+        let tx = sync.sync_tree.new_transaction().await?;
+        let manager = AccountSyncManager::new(&tx);
+        let current = Inventory::current(&instance).await?;
+        assert_eq!(
+            manager
+                .effective_settings(&shared, current.as_ref())
+                .await?,
+            Some(SyncSettings::enabled().with_interval(90))
+        );
+        refresh().await?; // confirmed denial, not a retryable fault
+        assert_eq!(sync.reconcile_account_settings().await?, Some(90));
+        check(2, 90).await?;
+        assert!(!serves_child().await?);
+        sync.remove_account(first.login_id()).await?;
+        check(1, 90).await?;
+        assert!(serves_child().await?, "last alias removed; parent applies");
+        Ok(())
+    }
 
     #[cfg(feature = "sqlite")]
     #[tokio::test]

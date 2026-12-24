@@ -145,6 +145,33 @@ A process that connects to a service daemon (`Instance::connect`) runs no Sync m
 the daemon's instance owns transports, queues and rounds, and the client signs only the request proofs it is asked for.
 See [Service](service.md).
 
+### Account activation
+
+`Instance::enable_sync` serializes initialization, including the initial login scan.
+Concurrent callers share one coordinator and one write callback. If initialization
+is interrupted, a retry can reopen the saved sync tree. A native preference edit
+that commits during the scan waits for publication and refreshes that login.
+This also applies to edits made over a Unix socket: the daemon owns the scan.
+Startup includes disabled native logins and preserves the existing login records
+and activation tokens. Links and combined settings change in one transaction.
+
+The private working-database fixtures exercise a different source for the same
+projection. There is no public storage switch. Active aliases of one Account
+contribute once, using that Account's Verified local rows and current device Read.
+No login unlock is needed. This policy does not grant access to a target database.
+
+- A disabled direct policy blocks inheritance, including between the working
+  commit and the projection commit. Serving checks current policy as well as
+  the projection. Only a verified absence permits inheritance.
+- Denial leaves direct keys disabled without using their values. If a read fails,
+  the affected refresh reports the error; an unknown key set blocks inheritance
+  but does not disable other Accounts' verified direct contributions. A retry
+  recomputes from current rows, even if their contents have not changed.
+- The existing minute settings check retries working projections and rechecks
+  Read. Disabled but readable rows still contribute positive intervals. With no
+  verified interval the timer returns to 300 seconds. A failed native settings
+  scan alone does not reset a running timer.
+
 ### Multi-Transport Support
 
 The `TransportManager` enables simultaneous use of multiple transports:

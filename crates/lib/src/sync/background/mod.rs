@@ -305,6 +305,33 @@ impl BackgroundSync {
         }
     }
 
+    async fn sync_interval(&self, initial: bool) -> Result<Option<u64>> {
+        let instance = self.instance()?;
+        if !instance.uses_working_storage() {
+            return self.get_min_sync_interval().await;
+        }
+        // Only the owning coordinator just reconciled at startup. Thereafter
+        // recheck Read, even when no preference row has changed.
+        let owner = instance
+            .sync_after_startup()
+            .await
+            .filter(|sync| sync.sync_tree_root_id() == &self.sync_tree_id);
+        let observed = match owner {
+            Some(_) if initial => self.get_min_sync_interval().await,
+            Some(sync) => sync.reconcile_account_settings().await,
+            None => super::account::Inventory::current(&instance)
+                .await
+                .map(|current| current.and_then(|inventory| inventory.cadence())),
+        };
+        match observed {
+            Ok(interval) => Ok(interval),
+            Err(error) => {
+                tracing::warn!(%error, "Cannot verify working Account cadence; using default");
+                Ok(None)
+            }
+        }
+    }
+
     /// Main event loop that handles all sync operations
     async fn run(mut self) {
         async move {
@@ -312,7 +339,7 @@ impl BackgroundSync {
 
             const DEFAULT_PERIODIC_SECS: u64 = 300;
             let mut current_interval_secs = self
-                .get_min_sync_interval()
+                .sync_interval(true)
                 .await
                 .ok()
                 .flatten()
@@ -365,7 +392,7 @@ impl BackgroundSync {
 
                     // Check if sync interval settings have changed
                     _ = settings_check.tick() => {
-                        if let Ok(cadence) = self.get_min_sync_interval().await {
+                        if let Ok(cadence) = self.sync_interval(false).await {
                             let new_interval = cadence.unwrap_or(DEFAULT_PERIODIC_SECS);
                             if new_interval != current_interval_secs {
                                 info!("Sync interval changed from {} to {} seconds", current_interval_secs, new_interval);

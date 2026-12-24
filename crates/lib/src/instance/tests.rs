@@ -1,8 +1,15 @@
 //! Tests for the instance module.
 
 use super::*;
-use crate::{Error, NewAccount, account::AccountSession, backend::database::InMemory, crdt::Doc};
-use std::path::Path;
+use crate::{
+    Error, NewAccount,
+    account::{AccountSession, SyncSettings, local_state},
+    backend::database::InMemory,
+    crdt::Doc,
+    store::DocStore,
+};
+use std::{path::Path, time::Duration};
+use tokio::{sync::Notify, task::JoinHandle, time::timeout};
 
 async fn save_in_memory_backend(instance: &Instance, path: &Path) -> Result<(), Error> {
     let backend = instance.require_local_engine().expect("local backend");
@@ -30,6 +37,183 @@ async fn list_accounts_via(admin: &AccountSession) -> Result<Vec<String>, Error>
 /// a logged-in admin to play with.
 async fn instance_with_admin() -> Result<(Instance, AccountSession), Error> {
     Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin")).await
+}
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct SyncStartupPause {
+    scanned: Notify,
+    resume: Notify,
+}
+
+tokio::task_local! {
+    static SYNC_STARTUP_PAUSE: Arc<SyncStartupPause>;
+}
+
+pub(super) async fn pause_sync_startup() {
+    if let Ok(pause) = SYNC_STARTUP_PAUSE.try_with(Arc::clone) {
+        pause.scanned.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
+async fn paused_sync_startup(
+    instance: &Instance,
+) -> (Arc<SyncStartupPause>, JoinHandle<Result<()>>) {
+    let instance = instance.clone();
+    let pause = Arc::new(SyncStartupPause::default());
+    let task = tokio::spawn(
+        SYNC_STARTUP_PAUSE.scope(pause.clone(), async move { instance.enable_sync().await }),
+    );
+    timeout(STARTUP_TIMEOUT, pause.scanned.notified())
+        .await
+        .expect("initial scan did not reach the publication barrier");
+    (pause, task)
+}
+
+#[tokio::test]
+async fn concurrent_enable_sync_publishes_once_even_if_first_is_cancelled() -> Result<()> {
+    for cancel in [false, true] {
+        let (instance, _) = instance_with_admin().await?;
+        let (pause, first) = paused_sync_startup(&instance).await;
+        let root = instance
+            .backend()
+            .get_instance_metadata()
+            .await?
+            .unwrap()
+            .sync_db
+            .expect("initial settings tree was not persisted");
+        assert!(instance.sync().is_none());
+        assert!(
+            instance
+                .inner
+                .global_write_callbacks
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        let second = instance.enable_sync();
+        tokio::pin!(second);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(second.as_mut().poll(cx)))
+                .await
+                .is_pending(),
+            "a competing enable completed before the initializer published"
+        );
+        if cancel {
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            assert!(instance.sync().is_none());
+            assert!(
+                instance
+                    .inner
+                    .global_write_callbacks
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        } else {
+            pause.resume.notify_one();
+            timeout(STARTUP_TIMEOUT, first).await.unwrap().unwrap()?;
+        }
+        timeout(STARTUP_TIMEOUT, second).await.unwrap()?;
+
+        let sync = instance.sync().expect("sync coordinator was not published");
+        assert_eq!(sync.sync_tree_root_id(), &root);
+        instance.enable_sync().await?;
+        assert!(Arc::ptr_eq(&sync, &instance.sync().unwrap()));
+        assert_eq!(
+            instance.inner.global_write_callbacks.lock().unwrap().len(),
+            1
+        );
+    }
+    Ok(())
+}
+
+async fn instance_with_disabled_sync_target() -> Result<(Instance, AccountSession, ID)> {
+    let (instance, mut admin) = instance_with_admin().await?;
+    let key = admin.get_default_key()?;
+    let target = admin.create_database(Doc::new(), &key).await?;
+    Ok((instance, admin, target.root_id().clone()))
+}
+
+async fn assert_sync_startup_observes_edit(
+    instance: &Instance,
+    login_id: &str,
+    target: &ID,
+    edit: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let (pause, startup) = paused_sync_startup(instance).await;
+    let target_key = target.to_string();
+    let cas_committed = async {
+        loop {
+            let state = local_state::read(instance, login_id).await?;
+            if state.databases[&target_key].sync_settings.sync_enabled {
+                return Ok::<_, Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::pin!(edit);
+    tokio::select! {
+        result = &mut edit => panic!("preference edit returned before startup published: {result:?}"),
+        result = timeout(STARTUP_TIMEOUT, cas_committed) => result.expect("native CAS did not commit")?,
+    }
+    assert!(instance.sync().is_none());
+    pause.resume.notify_one();
+    timeout(STARTUP_TIMEOUT, startup).await.unwrap().unwrap()?;
+    timeout(STARTUP_TIMEOUT, edit).await.unwrap()?;
+
+    // Native persistence alone is not enough: the finished startup must have
+    // the new preference in the projection consumed by the sync engine.
+    let sync = instance.sync().unwrap();
+    let policy: String = sync
+        .sync_tree()
+        .get_store_viewer::<DocStore>("database_users")
+        .await?
+        .get_path_as(crate::path!(&target_key, "combined_settings"))
+        .await?;
+    let policy: SyncSettings = serde_json::from_str(&policy).unwrap();
+    assert!(policy.sync_enabled);
+    assert_eq!(policy.interval_seconds, Some(90));
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_preference_edit_after_initial_scan_reaches_sync() -> Result<()> {
+    let (instance, mut admin, target) = instance_with_disabled_sync_target().await?;
+    let login_id = admin.login_id().to_owned();
+    let edit = admin.set_sync_preferences(&target, true, true, Some(90));
+    assert_sync_startup_observes_edit(&instance, &login_id, &target, edit).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+#[cfg_attr(miri, ignore)] // Unix sockets
+async fn service_preference_edit_after_initial_scan_reaches_sync() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (instance, _, target) = instance_with_disabled_sync_target().await?;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("sync-startup.sock");
+    let service = crate::service::ServiceServer::bind(instance.clone(), &socket).await?;
+    let (shutdown, wait) = tokio::sync::watch::channel(());
+    let service_task = tokio::spawn(service.run(wait));
+
+    let client = Instance::connect_unix_socket(socket, Arc::new(crate::SystemClock)).await?;
+    client.enable_sync().await?;
+    assert!(client.sync().is_none());
+    let mut admin = client.login_account("admin", "").await?;
+    let login_id = admin.login_id().to_owned();
+    let edit = admin.set_sync_preferences(&target, true, true, Some(90));
+    assert_sync_startup_observes_edit(&instance, &login_id, &target, edit).await?;
+
+    let _ = shutdown.send(());
+    service_task.await.unwrap()?;
+    Ok(())
 }
 
 #[tokio::test]

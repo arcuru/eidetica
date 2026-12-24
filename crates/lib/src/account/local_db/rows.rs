@@ -1,7 +1,7 @@
 //! Payload allowlist for appends to the installation-local Account database.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     num::NonZeroU64,
 };
@@ -14,7 +14,7 @@ use serde_json::value::RawValue;
 
 use crate::{
     Entry, ID, Registered, Result,
-    account::{Account, AccountError, IdentityStatus},
+    account::{Account, AccountError, IdentityStatus, SyncSettings},
     auth::{Permission, PublicKey, SigKey},
     constants::INDEX,
     store::Table,
@@ -22,7 +22,7 @@ use crate::{
 
 const KEYS: &str = "keys";
 const SIGNER_MAPPINGS: &str = "signer_mappings";
-const TRACKED_DATABASES: &str = "tracked_databases";
+pub(super) const TRACKED_DATABASES: &str = "tracked_databases";
 const TRACKED_IDENTITIES: &str = "tracked_identities";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -170,9 +170,10 @@ fn registration(raw: &RawValue) -> Result<()> {
     )
 }
 
-fn database_key(key: &str) -> Result<()> {
+fn database_key(key: &str) -> Result<ID> {
     let id = ID::parse(key).map_err(|_| invalid())?;
-    require(!id.is_empty() && id.to_string() == key)
+    require(!id.is_empty() && id.to_string() == key)?;
+    Ok(id)
 }
 
 fn public_key(key: &str) -> Result<()> {
@@ -190,7 +191,7 @@ fn validate_key(store: &str, key: &str) -> Result<()> {
             database_key(target)?;
             public_key(key)
         }
-        TRACKED_DATABASES => database_key(key),
+        TRACKED_DATABASES => database_key(key).map(|_| ()),
         TRACKED_IDENTITIES => Account::validate_reference_name(store, key).map_err(|_| invalid()),
         _ => Err(invalid()),
     }
@@ -234,6 +235,34 @@ fn validate_row(store: &str, key: &str, raw: &RawValue) -> Result<()> {
         TRACKED_IDENTITIES => require(!row::<TrackedIdentityRow>(&text)?.root_id.is_empty()),
         _ => Err(invalid()),
     }
+}
+
+pub(super) fn policy(
+    tracked: &crate::crdt::Doc,
+    readable: bool,
+) -> Result<BTreeMap<ID, SyncSettings>> {
+    tracked
+        .keys()
+        .map(|key| {
+            let id = database_key(key)?;
+            if !readable {
+                return Ok((id, SyncSettings::disabled()));
+            }
+            let text = tracked.get_as::<String>(key).ok_or_else(invalid)?;
+            let row: TrackedDatabaseRow = row(&text)?;
+            require(row.database_id == id)?;
+            let sync = row.sync_settings;
+            Ok((
+                id,
+                SyncSettings {
+                    sync_enabled: sync.sync_enabled,
+                    sync_on_commit: sync.sync_on_commit,
+                    interval_seconds: sync.interval_seconds.map(NonZeroU64::get),
+                    properties: Default::default(),
+                },
+            ))
+        })
+        .collect()
 }
 
 pub(super) fn validate(entry: &Entry) -> Result<()> {
@@ -369,6 +398,19 @@ mod tests {
         assert_deleted::<SignerMappingRow>(&tx, SIGNER_MAPPINGS, &mapping_key).await?;
         assert_deleted::<TrackedDatabaseRow>(&tx, TRACKED_DATABASES, &database_key).await?;
         assert_deleted::<TrackedIdentityRow>(&tx, TRACKED_IDENTITIES, name).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn denied_policy_does_not_decode_row_payload() -> Result<()> {
+        let target = ID::from_dagcbor_bytes(b"target");
+        let mut entries = crate::crdt::Doc::new();
+        entries.set(target.to_string(), "not a row");
+        assert_eq!(
+            policy(&entries, false)?,
+            BTreeMap::from([(target, SyncSettings::disabled())])
+        );
+        assert!(policy(&entries, true).is_err());
         Ok(())
     }
 
