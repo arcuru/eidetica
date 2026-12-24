@@ -60,6 +60,35 @@ pub(super) async fn verified_snapshot_bounded(
     read_frontier(backend, tree, Some(max_tips)).await
 }
 
+pub(super) async fn verified_single_tip_contains(
+    backend: &SqlxBackend,
+    tree: &ID,
+    tip: &ID,
+    member: &ID,
+) -> Result<bool> {
+    // One statement observes the frontier and both statuses together. A
+    // second frontier row disproves the singleton, regardless of row order.
+    sqlx::query_scalar::<_, i32>(
+        "SELECT 1 WHERE (
+             SELECT COUNT(*) = 1 AND MIN(entry_id) = $2 FROM (
+                 SELECT entry_id FROM verified_tips WHERE tree_id = $1 LIMIT 2
+             ) AS frontier
+         ) AND EXISTS (
+             SELECT 1 FROM entries WHERE id = $2 AND tree_id = $1 AND verification_status = $4
+         ) AND EXISTS (
+             SELECT 1 FROM entries WHERE id = $3 AND tree_id = $1 AND verification_status = $4
+         )",
+    )
+    .bind(tree.to_string())
+    .bind(tip.to_string())
+    .bind(member.to_string())
+    .bind(VerificationStatus::Verified.as_db_int())
+    .fetch_optional(backend.pool())
+    .await
+    .map(|row| row.is_some())
+    .sql_context("Failed to check verified singleton membership")
+}
+
 async fn read_frontier(
     backend: &SqlxBackend,
     tree: &ID,
@@ -271,3 +300,83 @@ async fn insert_tip(tx: &mut sqlx::Transaction<'_, sqlx::Any>, tree: &ID, id: &I
 
 #[cfg(all(test, feature = "postgres"))]
 mod tests;
+
+#[cfg(all(test, feature = "sqlite"))]
+mod sqlite_tests {
+    use super::*;
+    use crate::backend::BackendImpl;
+
+    #[tokio::test]
+    async fn verified_single_tip_contains_uses_retained_frontier() {
+        let backend = SqlxBackend::sqlite_in_memory().await.unwrap();
+        let root = Entry::root_builder().build().unwrap();
+        let tree = root.id();
+        backend.put(root).await.unwrap();
+        assert!(
+            !backend
+                .verified_single_tip_contains(&tree, &tree, &tree)
+                .await
+                .unwrap()
+        );
+        backend
+            .update_verification_status(&tree, VerificationStatus::Verified)
+            .await
+            .unwrap();
+
+        let child = |parent: &ID, height, data: &[u8]| {
+            Entry::builder(tree.clone())
+                .add_parent(parent.clone())
+                .set_height(height)
+                .set_subtree_data("test", data)
+                .build()
+                .unwrap()
+        };
+        let tip = child(&tree, 1, b"tip");
+        let tip_id = tip.id();
+        backend.put(tip).await.unwrap();
+        backend
+            .update_verification_status(&tip_id, VerificationStatus::Verified)
+            .await
+            .unwrap();
+        let ahead = child(&tip_id, 2, b"ahead");
+        let ahead_id = ahead.id();
+        backend.put(ahead).await.unwrap();
+
+        assert_eq!(
+            backend.snapshot(&tree).await.unwrap(),
+            Snapshot::from([ahead_id.clone()])
+        );
+        assert!(
+            backend
+                .verified_single_tip_contains(&tree, &tip_id, &tree)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !backend
+                .verified_single_tip_contains(&tree, &tip_id, &ahead_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !backend
+                .verified_single_tip_contains(&tree, &tree, &tree)
+                .await
+                .unwrap()
+        );
+
+        let sibling = child(&tree, 1, b"sibling");
+        let sibling_id = sibling.id();
+        backend.put(sibling).await.unwrap();
+        backend
+            .update_verification_status(&sibling_id, VerificationStatus::Verified)
+            .await
+            .unwrap();
+        assert!(
+            !backend
+                .verified_single_tip_contains(&tree, &tip_id, &tree)
+                .await
+                .unwrap()
+        );
+    }
+}
