@@ -90,6 +90,9 @@ pub fn service_error_to_eidetica_error(err: ServiceError) -> crate::Error {
         ("instance", "InstanceAlreadyExists") => InstanceError::InstanceAlreadyExists.into(),
         ("instance", "DeviceKeyNotFound") => InstanceError::DeviceKeyNotFound.into(),
         ("instance", "AuthenticationRequired") => InstanceError::AuthenticationRequired.into(),
+        ("transaction", "LocalAccountStateConflict") => {
+            crate::transaction::TransactionError::LocalAccountStateConflict.into()
+        }
         ("transaction", "EntryValidationFailed") => {
             crate::transaction::TransactionError::EntryValidationFailed.into()
         }

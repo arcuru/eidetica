@@ -151,6 +151,9 @@ impl BackendImpl for FaultBackend {
         }
         self.inner.get(id).await
     }
+    async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {
+        self.inner.verified_index_parents(tree, id).await
+    }
     async fn get_verification_status(&self, id: &ID) -> Result<VerificationStatus> {
         self.inner.get_verification_status(id).await
     }
@@ -1727,6 +1730,62 @@ async fn join_concurrent_approval_and_routing_are_idempotent() -> Result<()> {
     assert_eq!(after, sync.sync_tree.snapshot().await?);
     Ok(())
 }
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn connected_working_login_retries_pending_projection() -> Result<()> {
+    use super::account_sync_manager::AccountSyncManager;
+    use crate::{
+        account::{SyncSettings, local_db},
+        service::ServiceServer,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let (instance, _, fault) = destination(Arc::new(InMemory::new())).await?;
+    instance.enable_working_fixture();
+    instance.enable_sync().await?;
+    let sync = instance.sync().unwrap();
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let socket = dir.path().join("retry.sock");
+    let service = ServiceServer::bind(instance.clone(), &socket).await?;
+    let (shutdown, rx) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(service.run(rx));
+    let client = Instance::connect(format!("unix://{}", socket.display())).await?;
+    let mut user = client.login_account("client", "").await?;
+    let key = user.get_default_key()?;
+    let db = user.create_database(Doc::new(), &key).await?;
+    let id = db.root_id();
+    let projected = || async {
+        let tx = sync.sync_tree.new_transaction().await?;
+        AccountSyncManager::new(&tx).get_combined_settings(id).await
+    };
+    assert_eq!(projected().await?, Some(SyncSettings::disabled()));
+    *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree_root_id().clone()));
+    let error = user
+        .set_sync_preferences(id, true, false, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("injected"), "{error}");
+    let account = user.account().id();
+    assert_eq!(
+        local_db::policy(&instance, account).await?.rows.get(id),
+        Some(&SyncSettings::enabled())
+    );
+    assert_eq!(projected().await?, Some(SyncSettings::disabled()));
+    let root = local_db::binding(&instance, account).await?.unwrap();
+    let engine = instance.require_local_engine()?;
+    let cut = engine.verified_snapshot(&root).await?;
+    *fault.lock().unwrap() = None;
+    drop(user);
+    let retry = client.login_account("client", "").await?;
+    assert!(retry.is_sync_enabled(id).await?);
+    assert_eq!(projected().await?, Some(SyncSettings::enabled()));
+    assert_eq!(engine.verified_snapshot(&root).await?, cut);
+    drop(shutdown);
+    task.await.unwrap()?;
+    Ok(())
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn pending_working_opt_out_blocks_inheritance_through_restart() -> Result<()> {

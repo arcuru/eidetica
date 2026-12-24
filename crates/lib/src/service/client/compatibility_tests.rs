@@ -390,6 +390,25 @@ async fn v0_unsupported_login_proof_does_not_establish_a_session() {
 }
 
 #[tokio::test]
+async fn missing_account_storage_is_not_native() {
+    let (conn, mut peer) = connect_peer().await;
+    let key = PrivateKey::generate();
+    let client = conn.clone();
+    let call = tokio::spawn(async move { client.trusted_login("alice", "").await });
+    send_login_challenge_and_check_proof(&mut peer, &key).await;
+    send_raw(&mut peer, r#"{"Response":"TrustedLoginOk"}"#).await;
+    assert!(
+        tokio::time::timeout(TIMEOUT, call)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(conn.session_identity().is_none());
+    assert_next_metadata_call(&conn, &mut peer).await;
+}
+
+#[tokio::test]
 async fn v0_unsupported_key_registration_preserves_session_and_retries() {
     for fail_after_challenge in [false, true] {
         for unsupported in [
@@ -401,8 +420,8 @@ async fn v0_unsupported_key_registration_preserves_session_and_retries() {
             let login_conn = conn.clone();
             let login = tokio::spawn(async move { login_conn.trusted_login("alice", "").await });
             send_login_challenge_and_check_proof(&mut peer, &login_key).await;
-            send_raw(&mut peer, r#"{"Response":"TrustedLoginOk"}"#).await;
-            let (uuid, info, key) = tokio::time::timeout(TIMEOUT, login)
+            send_raw(&mut peer, r#"{"Response":"NativeAccountState"}"#).await;
+            let (uuid, info, key, _) = tokio::time::timeout(TIMEOUT, login)
                 .await
                 .unwrap()
                 .unwrap()
@@ -535,10 +554,12 @@ async fn v0_unknown_required_login_enums_retire_connection() {
 }
 
 #[tokio::test]
-async fn snapshot_watch_v0_1_client_rejects_legacy_and_wrong_revision_ack() {
+async fn v0_2_client_rejects_legacy_and_wrong_revision_ack() {
     for ack in [
         r#"{"protocol_version":0}"#,
         r#"{"protocol_version":0,"protocol_revision":0}"#,
+        r#"{"protocol_version":0,"protocol_revision":1}"#,
+        r#"{"protocol_version":0,"protocol_revision":4294967295}"#,
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.sock");
@@ -546,7 +567,8 @@ async fn snapshot_watch_v0_1_client_rejects_legacy_and_wrong_revision_ack() {
         let peer = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let handshake: Handshake = read_frame(&mut stream).await.unwrap().unwrap();
-            assert_eq!(handshake.protocol_revision, PROTOCOL_REVISION);
+            assert_eq!(handshake.protocol_version, 0);
+            assert_eq!(handshake.protocol_revision, 2);
             send_raw(&mut stream, ack).await;
             // Rejection must happen before any login/operation is sent.
             assert!(
@@ -561,7 +583,7 @@ async fn snapshot_watch_v0_1_client_rejects_legacy_and_wrong_revision_ack() {
         })
         .await
         .unwrap();
-        assert!(result.is_err(), "legacy watch peer was silently accepted");
+        assert!(result.is_err(), "mismatched handshake accepted: {ack}");
     }
 }
 

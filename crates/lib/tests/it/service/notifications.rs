@@ -1,4 +1,4 @@
-//! End-to-end v0.1 Snapshot watches: distinct registration/view/identity,
+//! End-to-end Snapshot watches: distinct registration/view/identity,
 //! initial ordering, coalescing and cancellation.
 
 use std::{
@@ -352,8 +352,24 @@ async fn snapshot_watch_service_keyless_remote_identity_and_revocation() {
 
 #[tokio::test]
 async fn snapshot_watch_service_scope_binding_unsubscribe_and_disconnect_cleanup() {
+    use eidetica::{
+        ID,
+        auth::{AuthKey, Permission, crypto::generate_keypair},
+        service::protocol::{Notification, ServerFrame, ServiceResponse, read_frame},
+    };
+
     let (socket, _shutdown, server, _dir) = start_test_server().await;
     let (owner, _) = server_database(&server).await;
+    let (replacement, pubkey) = generate_keypair();
+    let new_identity = SigKey::from_pubkey(&pubkey);
+    owner
+        .with_transaction(|tx| async move {
+            tx.get_settings()?
+                .set_auth_key(&pubkey, AuthKey::active(None, Permission::Read))
+                .await
+        })
+        .await
+        .unwrap();
     let (instance, db) = client(&socket, owner.root_id()).await;
     let (mut reader, mut writer) = super::raw_handshake(&socket).await;
     let user = server.login_account("alice", "").await.unwrap();
@@ -364,9 +380,7 @@ async fn snapshot_watch_service_scope_binding_unsubscribe_and_disconnect_cleanup
         username: "alice".into(),
     };
     let response = raw_call(&mut reader, &mut writer, call).await;
-    let eidetica::service::protocol::ServiceResponse::TrustedLoginChallenge { challenge, .. } =
-        response
-    else {
+    let ServiceResponse::TrustedLoginChallenge { challenge, .. } = response else {
         panic!("no challenge")
     };
     let proof = eidetica::auth::crypto::create_challenge_response(&challenge, &key);
@@ -377,30 +391,36 @@ async fn snapshot_watch_service_scope_binding_unsubscribe_and_disconnect_cleanup
             ServiceRequest::TrustedLoginProve { signature: proof }
         )
         .await,
-        eidetica::service::protocol::ServiceResponse::TrustedLoginOk
+        ServiceResponse::NativeAccountState
     ));
-    let request = |op| {
+    let old_identity = SigKey::from_pubkey(&key.public_key());
+    let scoped_request = |root_id: &ID, identity: &SigKey, op| {
         ServiceRequest::AuthenticatedDb(Box::new(AuthenticatedDbRequest {
-            root_id: owner.root_id().clone(),
-            identity: SigKey::from_pubkey(&key.public_key()),
+            root_id: root_id.clone(),
+            identity: identity.clone(),
             op,
         }))
     };
+    let request = |op| scoped_request(owner.root_id(), &old_identity, op);
     let baseline = server.write_callback_count(owner.root_id());
-    for _ in 0..2 {
+    for (id, count) in [(999, 1), (999, 1), (1000, 2)] {
         assert!(matches!(
             raw_call(
                 &mut reader,
                 &mut writer,
                 request(DatabaseOp::SubscribeWrites {
-                    subscription_id: 999,
+                    subscription_id: id,
+                    invalidations_only: false,
                     scope: ReadScope::Verified
                 })
             )
             .await,
-            eidetica::service::protocol::ServiceResponse::Ok
+            ServiceResponse::Ok
         ));
-        assert_eq!(server.write_callback_count(owner.root_id()), baseline + 1);
+        assert_eq!(
+            server.write_callback_count(owner.root_id()),
+            baseline + count
+        );
     }
     assert!(matches!(
         raw_call(
@@ -408,22 +428,120 @@ async fn snapshot_watch_service_scope_binding_unsubscribe_and_disconnect_cleanup
             &mut writer,
             request(DatabaseOp::SubscribeWrites {
                 subscription_id: 999,
+                invalidations_only: false,
                 scope: ReadScope::AllowUnverified
             })
         )
         .await,
-        eidetica::service::protocol::ServiceResponse::Error(_)
+        ServiceResponse::Error(_)
+    ));
+    let ServiceResponse::SignerChallenge { challenge } = raw_call(
+        &mut reader,
+        &mut writer,
+        ServiceRequest::SignerChallenge {
+            pubkey: replacement.public_key(),
+        },
+    )
+    .await
+    else {
+        panic!("expected replacement signer challenge");
+    };
+    let unsubscribe = |subscription_id| DatabaseOp::UnsubscribeWrites { subscription_id };
+    // One old watch cancels while proof is pending; the other cancels after
+    // successful proof replaces the connection's keyset.
+    assert!(matches!(
+        raw_call(&mut reader, &mut writer, request(unsubscribe(999))).await,
+        ServiceResponse::Ok
+    ));
+    assert_eq!(server.write_callback_count(owner.root_id()), baseline + 1);
+    let proof = eidetica::auth::crypto::create_challenge_response(&challenge, &replacement);
+    assert!(matches!(
+        raw_call(
+            &mut reader,
+            &mut writer,
+            ServiceRequest::TrustedLoginProve { signature: proof }
+        )
+        .await,
+        ServiceResponse::TrustedLoginOk
     ));
     assert!(matches!(
         raw_call(
             &mut reader,
             &mut writer,
-            request(DatabaseOp::UnsubscribeWrites {
-                subscription_id: 999
-            })
+            request(DatabaseOp::GetSnapshot {
+                scope: ReadScope::Verified,
+            }),
         )
         .await,
-        eidetica::service::protocol::ServiceResponse::Ok
+        ServiceResponse::Error(_)
+    ));
+    assert!(matches!(
+        raw_call(
+            &mut reader,
+            &mut writer,
+            scoped_request(
+                owner.root_id(),
+                &new_identity,
+                DatabaseOp::SubscribeWrites {
+                    subscription_id: 1001,
+                    invalidations_only: false,
+                    scope: ReadScope::Verified,
+                },
+            )
+        )
+        .await,
+        ServiceResponse::Ok
+    ));
+    for mismatched in [
+        scoped_request(
+            &ID::from_bytes("wrong root"),
+            &old_identity,
+            unsubscribe(1000),
+        ),
+        scoped_request(owner.root_id(), &new_identity, unsubscribe(1000)),
+    ] {
+        assert!(matches!(
+            raw_call(&mut reader, &mut writer, mismatched).await,
+            ServiceResponse::Error(_)
+        ));
+        assert_eq!(server.write_callback_count(owner.root_id()), baseline + 2);
+    }
+    assert!(matches!(
+        raw_call(&mut reader, &mut writer, request(unsubscribe(1000))).await,
+        ServiceResponse::Ok
+    ));
+    assert_eq!(server.write_callback_count(owner.root_id()), baseline + 1);
+
+    let latest = Snapshot::new(vec![
+        commit_data_value(&owner, "replacement proof watch").await,
+    ]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match read_frame(&mut reader).await.unwrap().unwrap() {
+                ServerFrame::Notification(Notification::DatabaseWrite {
+                    root_id,
+                    subscription_id,
+                    snapshot,
+                }) if snapshot == latest => {
+                    assert_eq!(&root_id, owner.root_id());
+                    assert_eq!(subscription_id, 1001);
+                    break;
+                }
+                ServerFrame::Notification(_) => {} // Initial snapshots may still be in flight.
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("replacement watch did not deliver the new snapshot");
+    assert!(matches!(
+        raw_call(
+            &mut reader,
+            &mut writer,
+            scoped_request(owner.root_id(), &new_identity, unsubscribe(1001)),
+        )
+        .await,
+        ServiceResponse::Ok
     ));
     assert_eq!(server.write_callback_count(owner.root_id()), baseline);
     drop(reader);

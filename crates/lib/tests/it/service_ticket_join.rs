@@ -1674,7 +1674,7 @@ async fn daemon_refuses_unproven_keys_and_mismatched_proofs() {
         },
     )
     .await;
-    assert!(matches!(response, ServiceResponse::TrustedLoginOk));
+    assert!(matches!(response, ServiceResponse::NativeAccountState));
 
     let ServiceResponse::TicketBootstrapRoute {
         address,
@@ -1997,7 +1997,7 @@ async fn disconnected_join_requires_explicit_retry_after_peer_approval() {
             },
         )
         .await,
-        ServiceResponse::TrustedLoginOk
+        ServiceResponse::NativeAccountState
     ));
     let ServiceResponse::TicketBootstrapRoute {
         address,

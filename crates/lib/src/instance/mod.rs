@@ -61,6 +61,8 @@ pub enum WriteSource {
 /// locally. A caller-supplied status, even Verified, is not that evidence.
 pub(crate) enum EntryWrite {
     Commit,
+    #[cfg(all(unix, feature = "service"))]
+    WorkingSubmit,
     Import(VerificationStatus, WriteSource),
 }
 
@@ -85,6 +87,8 @@ use watch::PerDbCallbackEntry;
 enum Registration {
     Watch(Arc<PerDbCallbackEntry>),
     Account(CallbackId, Weak<Working>),
+    #[cfg(all(unix, feature = "service"))]
+    Invalidate(CallbackId, Arc<dyn Fn() + Send + std::marker::Sync>),
 }
 type PerDbCallbackVec = Vec<Registration>;
 
@@ -1085,6 +1089,8 @@ impl Instance {
             account_info
                 .credentials
                 .unlock(&account_info.account_id, &initial.password)?,
+            #[cfg(all(unix, feature = "service"))]
+            None,
         )
         .await?;
 
@@ -1309,13 +1315,14 @@ impl Instance {
         // native state; neither the daemon nor the socket carries plaintext keys.
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.remote_connection() {
-            let (login_id, account_info, signing_key) =
+            let (login_id, account_info, signing_key, proof) =
                 conn.trusted_login(user_id, password).await?;
             return crate::account::system_databases::build_account_session(
                 self,
                 &login_id,
                 &account_info,
                 signing_key,
+                proof,
             )
             .await;
         }
@@ -1541,7 +1548,40 @@ impl Instance {
         id
     }
 
-    pub(crate) async fn observe_account(&self, tree: &ID, working: &Arc<Working>) -> WriteCallback {
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) async fn observe_invalidations(
+        &self,
+        tree: &ID,
+        offer: impl Fn() + Send + std::marker::Sync + 'static,
+    ) -> WriteCallback {
+        self.register_observer(tree, |id| Registration::Invalidate(id, Arc::new(offer)))
+            .await
+    }
+
+    pub(crate) async fn observe_account(
+        &self,
+        db: &Database,
+        working: &Arc<Working>,
+    ) -> Result<WriteCallback> {
+        let tree = db.root_id();
+        let guard = self
+            .register_observer(tree, |id| {
+                Registration::Account(id, Arc::downgrade(working))
+            })
+            .await;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = db.ops().remote_connection() {
+            conn.subscribe_writes(guard.id, tree.clone(), db.ops().remote_identity(), None)
+                .await?;
+        }
+        Ok(guard)
+    }
+
+    async fn register_observer(
+        &self,
+        tree: &ID,
+        registration: impl FnOnce(CallbackId) -> Registration,
+    ) -> WriteCallback {
         let _guard = self.tree_lock(tree).lock_owned().await;
         let id = CallbackId(self.inner.next_callback_id.fetch_add(1, Ordering::Relaxed));
         self.inner
@@ -1550,7 +1590,7 @@ impl Instance {
             .unwrap_or_else(|p| p.into_inner())
             .entry(tree.clone())
             .or_default()
-            .push(Registration::Account(id, Arc::downgrade(working)));
+            .push(registration(id));
         WriteCallback::new_per_database(self.downgrade(), tree.clone(), id)
     }
 
@@ -1567,7 +1607,7 @@ impl Instance {
                 .is_some_and(|entries| {
                     entries
                         .iter()
-                        .any(|e| matches!(e, Registration::Account(..)))
+                        .any(|entry| !matches!(entry, Registration::Watch(_)))
                 })
     }
 
@@ -1594,6 +1634,8 @@ impl Instance {
         if let Some(entries) = callbacks.get_mut(tree_id) {
             entries.retain(|entry| match entry {
                 Registration::Account(other, _) => *other != id,
+                #[cfg(all(unix, feature = "service"))]
+                Registration::Invalidate(other, _) => *other != id,
                 Registration::Watch(entry) if entry.id == id => {
                     entry.cancel();
                     false
@@ -1615,6 +1657,23 @@ impl Instance {
             .unwrap_or_else(|p| p.into_inner())
             .get(tree)
             .map_or(0, Vec::len)
+    }
+
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) fn deliver_invalidation(&self, tree: &ID, id: CallbackId) {
+        let entries = self
+            .inner
+            .write_callbacks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(view) = entries.get(tree).and_then(|entries| {
+            entries.iter().find_map(|entry| match entry {
+                Registration::Account(other, weak) if *other == id => weak.upgrade(),
+                _ => None,
+            })
+        }) {
+            view.notify();
+        }
     }
 
     /// Target exactly one registration; never fan a remote view into other
@@ -1733,6 +1792,13 @@ impl Instance {
         let proof = crate::account::local_db::admit(self, &tree_id, &entry, &write).await?;
         let (verification, source) = match write {
             EntryWrite::Commit => (VerificationStatus::Verified, WriteSource::Local),
+            #[cfg(all(unix, feature = "service"))]
+            EntryWrite::WorkingSubmit => {
+                if proof.is_none() {
+                    return Err(crate::account::AccountError::InvalidLocalState.into());
+                }
+                (VerificationStatus::Verified, WriteSource::Local)
+            }
             EntryWrite::Import(status, source) => (status, source),
         };
         let verified = verification == VerificationStatus::Verified;
@@ -1922,6 +1988,10 @@ impl Instance {
         let mut views = Vec::new();
         if run_hooks {
             for registration in &entries {
+                #[cfg(all(unix, feature = "service"))]
+                if let Registration::Invalidate(_, offer) = registration {
+                    offer();
+                }
                 if let Registration::Account(_, weak) = registration
                     && let Some(view) = weak.upgrade()
                 {
@@ -1955,7 +2025,7 @@ impl Instance {
         .await;
         drop(guard);
         for view in views {
-            Box::pin(view.refresh(self)).await;
+            view.refresh(self).await;
         }
         // Watch reads can fail after the write commits. Still notify sync of eligible writes.
         if run_hooks {
