@@ -354,16 +354,20 @@ format counters, not release versions or stability levels. Check the
 [supported migration matrix](../design/verification.md#persistence-restart-and-forward-migration)
 for your stored format before upgrading. SQL schema, version and any label or tip
 changes commit together. The SQL v7 upgrade backfills verified index ancestry;
-subsequent opens use the persisted frontiers and index. InMemory rebuilds the
-index on load. SQL `8` and InMemory JSON `_v: 5` add empty scoped decision
-storage on upgrade. Format migration does not reverify history.
+v9 adds Verified Store tips. Rehearse on an offline copy first. An inconsistent
+Verified prefix aborts the v9 backfill; preserve the backup rather than rewriting
+labels. SQL v10 adds empty scoped storage. Upgrading from v9 and reopening v10
+both reuse the persisted frontiers and indexes without backfill. InMemory rebuilds
+both indexes on load and writes JSON `_v: 5`, with empty scoped state when loaded
+from an older supported format. Format migration does not reverify history.
 
 A matching version number does not make a candidate layout a supported mainline
 format. The divergent experimental SQL `4` and InMemory JSON `3` layouts are
 unsupported even though their mainline counterparts can be upgraded. SQL
 version `1` and any SQL layout containing `verified_prefix` are refused before
-schema initialization. InMemory version `1` is also refused. A trust reset does
-not convert unsupported formats.
+schema initialization. SQL version `8` (the conflicting scoped draft) and
+InMemory version `1` are also refused. A trust reset does not convert unsupported
+formats.
 
 For an old candidate instance, keep it stopped and retain an untouched offline
 backup (including SQLite WAL/SHM files when present, or a consistent PostgreSQL
@@ -383,9 +387,9 @@ in-place version-1 conversion or automatic deletion is provided.
 
 Stop all users of the backend and retain a consistent offline backup before
 upgrading. Existing tips-only SQL version `2` databases migrate atomically to the
-current schema (`8`). The upgrade adds `size_bytes` and `last_access_tick` when
+current schema (`10`). The upgrade adds `size_bytes` and `last_access_tick` when
 absent and backfills record sizes once. It does not change trust labels or
-Verified tips and does not require a trust reset.
+Verified main tips. The format migration alone does not require a trust reset.
 
 Snapshot digest keys miss old-key cache rows and rebuild from immutable Entries;
 old keys are never relabelled. SQLite moves only Derived storage to a separate
