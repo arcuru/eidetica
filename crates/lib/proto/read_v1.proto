@@ -1,13 +1,16 @@
 syntax = "proto3";
 package eidetica.service.v1;
 
-// Local UDS Capture adapter. No credential release or server-side signing.
+// Local UDS read adapter. No credential release or server-side signing.
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
   // Server: Challenge, then Start, then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
+  // Client: Request, then proof of that exact request, then half-close.
+  // Server: Challenge, then exactly one Result and OK trailers on success.
+  rpc FetchBlobRange(stream FetchBlobRangeInput) returns (stream FetchBlobRangeFrame);
 }
 
 message CapabilityRequest {}
@@ -15,6 +18,46 @@ message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
+  bool fetch_blob_range = 30;
+}
+
+message FetchBlobRangeRequest {
+  uint32 revision = 1;
+  string database = 2;
+  string public_key = 3;
+  SignerIdentity identity = 4;
+  string cid = 5; // Canonical base32lower raw BLAKE3-256 CIDv1.
+  uint64 start = 6;
+  uint64 end = 7;
+}
+message FetchBlobRangeInput {
+  oneof frame {
+    FetchBlobRangeRequest request = 1;
+    bytes signature = 2;
+  }
+}
+message FetchBlobRangeFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    FetchBlobRangeResult result = 2;
+  }
+}
+message FetchBlobRangeResult {
+  oneof value {
+    bytes data = 1; // Present even when the verified range is empty.
+    BlobAbsent absent = 2;
+    BlobFetchAttempt unavailable = 3;
+  }
+}
+message BlobAbsent {}
+message BlobFetchAttempt {
+  uint32 providers = 1;
+  uint32 absent = 2;
+  uint32 unreachable = 3;
+  uint32 stalled = 4;
+  uint32 invalid = 5;
+  uint32 unsupported = 6;
+  uint32 failed = 7;
 }
 
 message ReadInput {
