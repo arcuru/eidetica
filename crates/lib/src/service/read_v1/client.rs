@@ -10,17 +10,17 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Endpoint};
 
 use crate::{
-    ID,
+    ID, Snapshot,
     crdt::{Codec, Doc},
     database::DatabaseKey,
     state::{ComputedDoc, ReadContext, ReadScope},
 };
 
 use super::{
-    DeliveredDoc, ReadError, Source,
+    DeliveredDoc, DeliveredParents, ReadError, Source,
     wire::{
-        self, Challenge, End, Outcome, Plan, ReadFrame, ReadInput, read_frame, read_input,
-        reads_client::ReadsClient,
+        self, Challenge, End, Outcome, Plan, ReadFrame, ReadInput, StoreKind, read_frame,
+        read_input, reads_client::ReadsClient,
     },
 };
 
@@ -40,6 +40,8 @@ pub struct ReadClient {
     producer: [u8; 16],
     state: Option<BodyLimits>,
     table: Option<BodyLimits>,
+    store_parents: Option<BodyLimits>,
+    store_doc: Option<BodyLimits>,
 }
 
 #[derive(Clone, Copy)]
@@ -99,6 +101,8 @@ impl ReadClient {
             producer,
             state: limits.filter(|_| capabilities.state_v1),
             table: limits.filter(|_| capabilities.table_v1),
+            store_parents: limits.filter(|_| capabilities.store_parents_v1),
+            store_doc: limits.filter(|_| capabilities.store_doc_v1),
         })
     }
 
@@ -149,6 +153,102 @@ impl ReadClient {
         })
     }
 
+    /// Read the Store parent set for a transaction at this exact Verified main cut.
+    /// An unwritten Store has no parents. `max_bytes` caps the encoded result locally.
+    /// Current Read is required; no result is returned before clean completion.
+    pub async fn read_store_parents(
+        &self,
+        key: &DatabaseKey,
+        at: &ReadContext,
+        store: &str,
+        max_bytes: usize,
+    ) -> Result<DeliveredParents, ReadError> {
+        // The canonical JSON for at most MAX_TIPS CIDs fits within one chunk.
+        // Bound allocation for a malformed array before decoding it.
+        let (source, data) = self
+            .read_store(
+                key,
+                at,
+                store,
+                max_bytes.min(wire::CHUNK_BYTES),
+                StoreKind::Parents,
+            )
+            .await?;
+        let tips: Vec<String> = serde_json::from_slice(&data)
+            .map_err(|_| ReadError::InvalidData("invalid Store parents body"))?;
+        if tips.len() > wire::MAX_TIPS {
+            return Err(ReadError::InvalidData("too many Store parents"));
+        }
+        let tips = tips
+            .iter()
+            .map(|tip| wire::id(tip))
+            .collect::<Result<Vec<_>, _>>()?;
+        if tips.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(ReadError::InvalidData(
+                "Store parents are not sorted and unique",
+            ));
+        }
+        Ok(DeliveredParents {
+            source,
+            store: store.to_owned(),
+            parents: Snapshot::new(tips),
+        })
+    }
+
+    /// Read ordinary plaintext Doc history at this exact Verified main cut.
+    /// Unlike State, this needs no registered Store and returns an empty Doc
+    /// for absent history. `max_bytes` caps the encoded Doc locally.
+    /// Current Read is required; no result is returned before clean completion.
+    pub async fn read_store_doc(
+        &self,
+        key: &DatabaseKey,
+        at: &ReadContext,
+        store: &str,
+        max_bytes: usize,
+    ) -> Result<DeliveredDoc, ReadError> {
+        let (source, data) = self
+            .read_store(key, at, store, max_bytes, StoreKind::Doc)
+            .await?;
+        let value = Doc::decode(&data).map_err(|_| ReadError::InvalidData("invalid Doc body"))?;
+        Ok(DeliveredDoc {
+            source,
+            store: store.to_owned(),
+            value,
+        })
+    }
+
+    async fn read_store(
+        &self,
+        key: &DatabaseKey,
+        at: &ReadContext,
+        store: &str,
+        max_bytes: usize,
+        kind: StoreKind,
+    ) -> Result<(Source, Vec<u8>), ReadError> {
+        if at.scope() != ReadScope::Verified {
+            return Err(ReadError::Unsupported);
+        }
+        let limits = match kind {
+            StoreKind::Parents => self.store_parents,
+            StoreKind::Doc => self.store_doc,
+        }
+        .ok_or(ReadError::Unsupported)?;
+        let max_bytes = max_bytes.min(wire::OBJECT_BYTES);
+        if max_bytes == 0 || at.snapshot().len() > wire::MAX_TIPS {
+            return Err(ReadError::LocalLimit);
+        }
+        let select = wire::StoreAt {
+            at: Some(wire::snapshot(at.snapshot())),
+            store: store.to_owned(),
+        };
+        let operation = match kind {
+            StoreKind::Parents => wire::query::Operation::StoreParents(select),
+            StoreKind::Doc => wire::query::Operation::StoreDoc(select),
+        };
+        self.read(key, at.database(), operation, Some((limits, max_bytes)))
+            .await
+    }
+
     async fn read(
         &self,
         key: &DatabaseKey,
@@ -165,12 +265,10 @@ impl ReadClient {
                 let (limits, max_bytes) =
                     limits.ok_or(ReadError::InvalidData("unexpected Capture data"))?;
                 if chunk.is_empty() || chunk.len() > limits.chunk {
-                    return Err(ReadError::InvalidData("invalid State chunk"));
+                    return Err(ReadError::InvalidData("invalid read chunk"));
                 }
                 if chunk.len() > limits.object - data.len() {
-                    return Err(ReadError::InvalidData(
-                        "State exceeds advertised object cap",
-                    ));
+                    return Err(ReadError::InvalidData("read exceeds advertised object cap"));
                 }
                 if chunk.len() > max_bytes - data.len() {
                     return Err(ReadError::LocalLimit);
@@ -195,10 +293,10 @@ impl ReadClient {
             wire::query::Operation::Capture(_) => Vec::new(),
             wire::query::Operation::State(_) => vec![wire::STATE.to_owned()],
             wire::query::Operation::Table(_) => vec![wire::TABLE.to_owned()],
-            // These server extensions have no SDK entry points yet.
-            wire::query::Operation::StoreParents(_) | wire::query::Operation::StoreDoc(_) => {
-                return Err(ReadError::Unsupported);
+            wire::query::Operation::StoreParents(_) => {
+                vec![StoreKind::Parents.extension().to_owned()]
             }
+            wire::query::Operation::StoreDoc(_) => vec![StoreKind::Doc.extension().to_owned()],
         };
         Ok(wire::Query {
             revision: wire::REVISION,
@@ -274,6 +372,7 @@ impl ReadClient {
         };
         let at = match &plan.operation {
             wire::Operation::Table(table) => table.selection.target.clone(),
+            wire::Operation::Store { at, .. } => at.clone(),
             _ => wire::cut(start.at.as_ref())
                 .map_err(|_| ReadError::InvalidData("invalid Start cut"))?,
         };

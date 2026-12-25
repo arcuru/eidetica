@@ -32,6 +32,8 @@ use crate::{
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
 
+mod store_reads;
+
 #[cfg(feature = "sqlite")]
 use crate as eidetica;
 #[cfg(feature = "sqlite")]
@@ -855,6 +857,17 @@ enum Script {
     StrayTableComplete,
     StrayTableFailure,
     Table(TableScript),
+    Store(StoreScript),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StoreScript {
+    Complete,
+    WrongStart(fn(&mut Context)),
+    WrongEnd,
+    MissingTerminal,
+    LostTrailers,
+    BadData(&'static [u8]),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1000,10 +1013,13 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
-            state_v1: !matches!(self, Script::CaptureOnly | Script::Table(_)),
+            state_v1: !matches!(
+                self,
+                Script::CaptureOnly | Script::Table(_) | Script::Store(_)
+            ),
             table_v1: matches!(self, Script::Table(_)),
-            store_parents_v1: false,
-            store_doc_v1: false,
+            store_parents_v1: matches!(self, Script::Store(_)),
+            store_doc_v1: matches!(self, Script::Store(_)),
             chunk_bytes: match self {
                 Script::Table(TableScript::InvalidCaps) => 0,
                 Script::Table(_) => 16,
@@ -1133,7 +1149,25 @@ impl reads_server::Reads for Script {
             if matches!(script, Script::StrayTableStart) {
                 context.table = Some(TableContext::default());
             }
+            if let Script::Store(StoreScript::WrongStart(mutate)) = script {
+                mutate(&mut context);
+            }
             yield frame(Frame::Start(context.clone()));
+            if let Script::Store(script) = script {
+                let data = match (&plan.operation, script) {
+                    (Operation::Store { .. }, StoreScript::BadData(bytes)) => bytes.to_vec(),
+                    (Operation::Store { kind: StoreKind::Parents, .. }, _) => b"[]".to_vec(),
+                    (Operation::Store { kind: StoreKind::Doc, .. }, _) => serde_json::to_vec(&Doc::new()).unwrap(),
+                    _ => panic!("expected Store query"),
+                };
+                yield frame(Frame::Data(data));
+                if matches!(script, StoreScript::MissingTerminal) {
+                    return;
+                }
+                if matches!(script, StoreScript::WrongEnd) {
+                    context.store.push('x');
+                }
+            }
             if matches!(plan.operation, Operation::State { .. }) {
                 // Even a complete, decodable body must remain provisional.
                 yield frame(Frame::Data(serde_json::to_vec(&Doc::new()).unwrap()));
@@ -1160,7 +1194,7 @@ impl reads_server::Reads for Script {
                 context: Some(context),
                 table: matches!(script, Script::StrayTableComplete).then(TableCompletion::default),
             }));
-            if matches!(script, Script::LostTrailers) {
+            if matches!(script, Script::LostTrailers | Script::Store(StoreScript::LostTrailers)) {
                 // Make the terminal available before injecting non-OK trailers.
                 tokio::task::yield_now().await;
                 Err(Status::unavailable("injected loss after Complete"))?;
