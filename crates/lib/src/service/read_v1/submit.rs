@@ -280,11 +280,16 @@ async fn next_input(
     input: &mut Streaming<SubmitInput>,
     deadline: Instant,
 ) -> Result<Option<Input>, Status> {
-    input_frame(
-        timeout_at(deadline, input.message())
-            .await
-            .map_err(|_| Status::deadline_exceeded("signed upload timed out"))??,
-    )
+    let expired = || Status::deadline_exceeded("signed upload timed out");
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let message = timeout_at(deadline, input.message()).await;
+    // Tokio can return a ready message or EOF before checking its timer.
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
+    input_frame(message.map_err(|_| expired())??)
 }
 
 fn input_frame(message: Option<SubmitInput>) -> Result<Option<Input>, Status> {
