@@ -556,6 +556,98 @@ async fn test_v1_submit_lookup_timeout_and_error_refuse_before_storage() {
     timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn test_v1_submit_requires_an_existing_verified_root() {
+    let (instance, db, key, entry) = fixture().await;
+    let engine = instance.require_local_engine().unwrap();
+    let (_other, foreign, foreign_key, foreign_entry) = fixture().await;
+    let root = foreign.root_id();
+    let genesis = foreign.get_entry(root).await.unwrap();
+    assert!(genesis.is_root());
+    engine.put(genesis).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("submit.sock");
+    let server = ReadServer::bind(instance, &socket)
+        .await
+        .unwrap()
+        .with_signed_submission();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let client = ReadClient::connect(&socket).await.unwrap();
+    timeout(TEST_TIMEOUT, async {
+        let before = db.verified_frontier().await.unwrap();
+        for status in [VerificationStatus::Unverified, VerificationStatus::Failed] {
+            engine
+                .update_verification_status(root, status)
+                .await
+                .unwrap();
+            let result = client
+                .submit_signed_entry(&foreign_key, root, &foreign_entry)
+                .await;
+            assert!(
+                matches!(result, Err(CommitError::Denied)),
+                "{status:?}: {result:?}"
+            );
+            assert!(
+                engine
+                    .get(foreign_entry.id_ref())
+                    .await
+                    .unwrap_err()
+                    .is_not_found()
+            );
+            assert_eq!(engine.get_verification_status(root).await.unwrap(), status);
+            assert!(
+                engine
+                    .verified_snapshot(root)
+                    .await
+                    .unwrap()
+                    .into_tips()
+                    .is_empty()
+            );
+            assert_eq!(db.verified_frontier().await.unwrap(), before);
+        }
+
+        assert_eq!(
+            engine.get_verification_status(db.root_id()).await.unwrap(),
+            VerificationStatus::Verified
+        );
+        let child = client
+            .submit_signed_entry(&key, db.root_id(), &entry)
+            .await
+            .unwrap();
+        assert_eq!(&child, entry.id_ref());
+        assert_eq!(db.verified_frontier().await.unwrap(), vec![child.clone()]);
+        assert!(!entry.is_root());
+        let candidate = Entry::builder(child.clone())
+            .set_parents(vec![child.clone()])
+            .set_auth(crate::auth::AuthInfo::from_pubkey(&key.public_key()))
+            .build()
+            .unwrap()
+            .sign(&key)
+            .unwrap();
+        let result = client.submit_signed_entry(&key, &child, &candidate).await;
+        assert!(matches!(result, Err(CommitError::Denied)), "{result:?}");
+        assert!(
+            engine
+                .get(candidate.id_ref())
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+        assert_eq!(
+            engine.get_verification_status(&child).await.unwrap(),
+            VerificationStatus::Verified
+        );
+        assert_eq!(db.verified_frontier().await.unwrap(), vec![child]);
+    })
+    .await
+    .expect("Submit root eligibility checks timed out");
+    drop(client);
+    drop(stop);
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+}
+
 async fn elapse(duration: Duration) {
     // Pause only for the jump; don't auto-advance through socket I/O waits.
     pause();
@@ -748,6 +840,7 @@ async fn test_v1_submit_connection_age_drains_inflight_admission() {
         .unwrap()
         .with_signed_submission();
     let (stop, shutdown) = watch::channel(());
+    let permits = server.submissions.as_ref().unwrap().slots();
     let task = tokio::spawn(server.run(shutdown));
     let ready = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -770,6 +863,8 @@ async fn test_v1_submit_connection_age_drains_inflight_admission() {
         elapse(TEST_TIMEOUT + Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         elapse(TEST_TIMEOUT).await;
+        // The expired proof timer must not release a live admission slot.
+        assert_eq!(permits.available_permits(), ACTIVE_SUBMITS - 1);
         // The old stream may finish, but this pinned connection must not
         // start another Submit once it has received GOAWAY.
         let result = timeout(

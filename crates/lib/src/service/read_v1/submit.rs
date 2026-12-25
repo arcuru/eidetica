@@ -26,6 +26,7 @@ use crate::{
 
 use super::{
     CALL_SLACK, PROOF_TIMEOUT,
+    server::InputLease,
     wire::{self, *},
 };
 use submit_frame::Frame as Output;
@@ -123,7 +124,12 @@ impl writes_server::Writes for SubmitService {
         &self,
         request: Request<Streaming<SubmitInput>>,
     ) -> Result<Response<Frames>, Status> {
-        let permit = self.active.clone().try_acquire_owned();
+        let proof_lease = self
+            .active
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .map(InputLease::new);
         let instance = self.instance.clone();
         let producer = self.producer;
         let lookup_timeout = self.lookup_timeout;
@@ -132,53 +138,65 @@ impl writes_server::Writes for SubmitService {
         let progress = self.progress.clone();
         let mut input = request.into_inner();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
-            let Ok(permit) = permit else {
+            let Some(proof_lease) = proof_lease else {
                 yield rejected(SubmitOutcome::SubmitRefused);
                 return;
             };
-            let proof_deadline = Instant::now() + PROOF_TIMEOUT;
-            let Some(Input::Header(header)) = next_input(&mut input, proof_deadline).await? else {
-                yield rejected(SubmitOutcome::InvalidEntry);
-                return;
+            let header = match proof_lease.next_message(&mut input).await.and_then(input_frame) {
+                Ok(Some(Input::Header(header))) => header,
+                Ok(_) => {
+                    drop(proof_lease);
+                    yield rejected(SubmitOutcome::InvalidEntry);
+                    return;
+                }
+                Err(error) => { drop(proof_lease); Err(error)?; return; }
             };
             let (database, id, key) = match parse(&header) {
                 Ok(parsed) => parsed,
-                Err(outcome) => { yield rejected(outcome); return; }
+                Err(outcome) => { drop(proof_lease); yield rejected(outcome); return; }
             };
             let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
             yield frame(Output::Challenge(challenge.clone()));
-            let proof = next_input(&mut input, proof_deadline).await?;
+            let proof = match proof_lease.next_message(&mut input).await.and_then(input_frame) {
+                Ok(proof) => proof,
+                Err(error) => { drop(proof_lease); Err(error)?; return; }
+            };
             if !matches!(proof, Some(Input::Signature(sig)) if key.verify(&transcript(&header, &challenge), &sig).is_ok())
                 || &database == instance.users_db_id()
             {
+                drop(proof_lease);
                 yield rejected(SubmitOutcome::SubmitDenied);
                 return;
             }
+            // Taking the permit checks the same deadline again after signature
+            // verification. From here through admission it cannot expire.
+            let permit = proof_lease.take()?;
             let entry = match receive_entry(
                 &mut input, header.entry_bytes as usize, &database, &id,
                 #[cfg(test)] progress,
-            ).await? {
-                Ok(entry) => entry,
-                Err(outcome) => { yield rejected(outcome); return; }
+            ).await {
+                Ok(Ok(entry)) => entry,
+                Ok(Err(outcome)) => { drop(permit); yield rejected(outcome); return; }
+                Err(error) => { drop(permit); Err(error)?; return; }
             };
             drop(input);
 
             // The shared admission path stores before opening the database.
             // This endpoint is not a creation or bootstrap path.
-            if entry.root().is_none() {
-                yield rejected(SubmitOutcome::SubmitDenied);
+            let rejection = if entry.root().is_none() {
+                Some(SubmitOutcome::SubmitDenied)
+            } else {
+                match timeout(lookup_timeout, existing_database(&instance, &database)).await {
+                    Ok(Ok(true)) => None,
+                    Ok(Ok(false)) => Some(SubmitOutcome::SubmitDenied),
+                    Ok(Err(_)) | Err(_) => Some(SubmitOutcome::SubmitLookupUnavailable),
+                }
+            };
+            if let Some(outcome) = rejection {
+                drop(entry);
+                drop(permit);
+                yield rejected(outcome);
                 return;
-            }
-            match timeout(lookup_timeout, existing_database(&instance, &database)).await {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => {
-                    yield rejected(SubmitOutcome::SubmitDenied);
-                    return;
-                }
-                Ok(Err(_)) | Err(_) => {
-                    yield rejected(SubmitOutcome::SubmitLookupUnavailable);
-                    return;
-                }
             }
 
             // Before this point a reset drops staging. After a complete upload,
@@ -262,9 +280,15 @@ async fn next_input(
     input: &mut Streaming<SubmitInput>,
     deadline: Instant,
 ) -> Result<Option<Input>, Status> {
-    timeout_at(deadline, input.message())
-        .await
-        .map_err(|_| Status::deadline_exceeded("signed upload timed out"))??
+    input_frame(
+        timeout_at(deadline, input.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("signed upload timed out"))??,
+    )
+}
+
+fn input_frame(message: Option<SubmitInput>) -> Result<Option<Input>, Status> {
+    message
         .map(|m| {
             m.frame
                 .ok_or_else(|| Status::invalid_argument("unknown submit frame"))

@@ -291,7 +291,7 @@ impl reads_server::Reads for ReadService {
         let producer = self.producer;
         let query_lease = InputLease::new(permit);
         let response = async_stream::try_stream! {
-            let query = match query_lease.next_input(&mut input).await? {
+            let query = match next_read_input(&query_lease, &mut input).await? {
                 Some(read_input::Frame::Query(q)) => q,
                 _ => Err(Status::invalid_argument("expected read query"))?,
             };
@@ -302,7 +302,7 @@ impl reads_server::Reads for ReadService {
             let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
             let proof_lease = InputLease::new(query_lease.take()?);
             yield frame(read_frame::Frame::Challenge(challenge.clone()));
-            let signature = match proof_lease.next_input(&mut input).await? {
+            let signature = match next_read_input(&proof_lease, &mut input).await? {
                 Some(read_input::Frame::Signature(signature)) => signature,
                 _ => Err(Status::invalid_argument("expected proof"))?,
             };
@@ -312,7 +312,7 @@ impl reads_server::Reads for ReadService {
                 yield failure(ReadError::Denied)?;
                 return;
             }
-            if proof_lease.next_input(&mut input).await?.is_some() {
+            if next_read_input(&proof_lease, &mut input).await?.is_some() {
                 Err(Status::invalid_argument("request must end after proof"))?;
             }
             drop(input);
@@ -337,14 +337,14 @@ impl reads_server::Reads for ReadService {
 
 // Output flow control can stop polling the response while it owns a slot.
 // Only permit expiry runs separately; request and backend work stay in the stream.
-struct InputLease {
+pub(super) struct InputLease {
     permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     deadline: Instant,
     timer: JoinHandle<()>,
 }
 
 impl InputLease {
-    fn new(permit: OwnedSemaphorePermit) -> Self {
+    pub(super) fn new(permit: OwnedSemaphorePermit) -> Self {
         let permit = Arc::new(Mutex::new(Some(permit)));
         let deadline = Instant::now() + PROOF_TIMEOUT;
         let weak = Arc::downgrade(&permit);
@@ -368,23 +368,17 @@ impl InputLease {
         Ok(())
     }
 
-    async fn next_input(
+    pub(super) async fn next_message<M>(
         &self,
-        input: &mut Streaming<ReadInput>,
-    ) -> Result<Option<read_input::Frame>, Status> {
+        input: &mut Streaming<M>,
+    ) -> Result<Option<M>, Status> {
         self.check_deadline()?;
         let message = timeout_at(self.deadline, input.message()).await;
         self.check_deadline()?;
-        message
-            .map_err(|_| proof_timed_out())??
-            .map(|m| {
-                m.frame
-                    .ok_or_else(|| Status::invalid_argument("unknown input frame"))
-            })
-            .transpose()
+        message.map_err(|_| proof_timed_out())?
     }
 
-    fn take(self) -> Result<OwnedSemaphorePermit, Status> {
+    pub(super) fn take(self) -> Result<OwnedSemaphorePermit, Status> {
         let mut permit = self.permit.lock().unwrap();
         self.check_deadline()?;
         permit.take().ok_or_else(proof_timed_out)
@@ -399,7 +393,21 @@ impl Drop for InputLease {
 }
 
 fn proof_timed_out() -> Status {
-    Status::deadline_exceeded("read proof timed out")
+    Status::deadline_exceeded("request proof timed out")
+}
+
+async fn next_read_input(
+    lease: &InputLease,
+    input: &mut Streaming<ReadInput>,
+) -> Result<Option<read_input::Frame>, Status> {
+    lease
+        .next_message(input)
+        .await?
+        .map(|m| {
+            m.frame
+                .ok_or_else(|| Status::invalid_argument("unknown input frame"))
+        })
+        .transpose()
 }
 
 fn frame(frame: read_frame::Frame) -> ReadFrame {

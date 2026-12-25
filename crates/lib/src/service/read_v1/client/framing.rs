@@ -106,9 +106,14 @@ impl HttpBody for CheckedBody {
             self.observe(data);
         } else if self.filled != 0 || self.remaining != 0 {
             return Poll::Ready(Some(Err(Status::internal("truncated gRPC message"))));
-        } else if matches!(self.direction, Direction::Response)
-            && let Some(trailers) = frame.as_ref().and_then(Frame::trailers_ref)
-        {
+        } else if matches!(self.direction, Direction::Request) {
+            // Hyper can report NO_ERROR as None without an HTTP/2 END_STREAM.
+            // Check the transport flag before Tonic turns EOF (or trailers)
+            // into a successful request half-close.
+            if !self.inner.is_end_stream() {
+                return Poll::Ready(Some(Err(Status::internal("interrupted gRPC request"))));
+            }
+        } else if let Some(trailers) = frame.as_ref().and_then(Frame::trailers_ref) {
             // Tonic reads only the first status. Details are only valid for
             // non-OK status; never let Tonic decode them on this path either.
             if !trailers.get_all(Status::GRPC_STATUS).iter().eq(["0"])
