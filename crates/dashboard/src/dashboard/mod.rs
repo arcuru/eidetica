@@ -1,4 +1,6 @@
-//! Standalone HTTP adapter for the shared dashboard presentation.
+//! Web dashboard backed by ordinary Unix Service clients.
+
+mod accounts;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -32,7 +34,6 @@ use tower_cookies::{Cookie, CookieManagerLayer, Cookies, cookie::SameSite};
 use uuid::Uuid;
 
 use crate::{
-    commands::serve::{accounts, form_origin, handle_register_submit},
     forms::{
         self, AccessDecisionForm, DatabaseQuery, LoginForm, SyncPreferencesForm, TrackDatabaseForm,
     },
@@ -109,20 +110,35 @@ struct Active {
 
 struct Session {
     instance: Instance,
-    connection: RemoteConnection,
+    connections: [RemoteConnection; 2],
     user: RwLock<AccountSession>,
+    // A peer wait occupies both its AccountSession and the daemon's serial
+    // request loop. Keep one separate authenticated lane for ticket joins.
+    join_user: tokio::sync::Mutex<AccountSession>,
     generation: String,
     // In-flight handlers still count against the bound until their keys drop.
     _slot: OwnedSemaphorePermit,
+}
+
+impl Session {
+    fn is_closed(&self) -> bool {
+        self.connections.iter().any(RemoteConnection::is_closed)
+    }
+
+    fn retire(&self) {
+        for connection in &self.connections {
+            connection.retire();
+        }
+    }
 }
 
 impl Browsers {
     fn prune(&mut self, now: Instant, idle: Duration) {
         self.intents.retain(|_, intent| intent.expires > now);
         self.sessions.retain(|_, active| {
-            let live = !active.session.connection.is_closed() && now - active.last_seen < idle;
+            let live = now - active.last_seen < idle && !active.session.is_closed();
             if !live {
-                active.session.connection.retire();
+                active.session.retire();
             }
             live
         });
@@ -194,6 +210,48 @@ fn router(state: Web) -> Router {
         .with_state(state)
 }
 
+// All browser form writes (including login) require an Origin matching the
+// request's own Host.
+fn form_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|h| h.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let parsed = url::Url::parse(origin).map_err(|_| StatusCode::FORBIDDEN)?;
+    let default_port = if parsed.scheme() == "https" { 443 } else { 80 };
+    let host = if host.contains(':') && !host.ends_with(']') {
+        host.to_string()
+    } else {
+        format!("{host}:{default_port}")
+    };
+    if matches!(parsed.scheme(), "http" | "https")
+        && parsed.path() == "/"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed
+            .host_str()
+            .is_some_and(|h| format!("{h}:{}", parsed.port_or_known_default().unwrap_or(0)) == host)
+    {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+/// Handler for POST /register - Registration is disabled
+async fn handle_register_submit(headers: HeaderMap) -> Response {
+    if let Err(code) = form_origin(&headers) {
+        return code.into_response();
+    }
+    Html(templates::register_page()).into_response()
+}
+
 async fn local_host(State(state): State<Web>, request: Request, next: Next) -> Response {
     let host = request
         .headers()
@@ -207,9 +265,11 @@ async fn local_host(State(state): State<Web>, request: Request, next: Next) -> R
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    // `no-referrer` makes browsers send Origin: null on form navigation.
+    // Keep the origin for local POSTs without sending referrers off-site.
     response
         .headers_mut()
-        .insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+        .insert(header::REFERRER_POLICY, "same-origin".parse().unwrap());
     response
 }
 
@@ -228,7 +288,7 @@ async fn require_session(
     // Do not return protected content from a request that finished after its
     // generation was removed. In particular, never set a new cookie here.
     if response.is_err() {
-        session.connection.retire();
+        session.retire();
     }
     let live = state
         .session(&cookies, false)
@@ -355,7 +415,7 @@ async fn login(
         intent.started = true;
         slot
     };
-    let authenticate = async {
+    let authenticate = || async {
         let instance = Instance::connect(&*state.url).await?;
         let connection = instance
             .remote_connection()
@@ -363,7 +423,26 @@ async fn login(
         let user = instance.login_account(&form.username, &password).await?;
         Ok::<_, Error>((instance, connection, user))
     };
-    let result = tokio::time::timeout(LOGIN_TIMEOUT, authenticate).await;
+    let result = timeout(LOGIN_TIMEOUT, async {
+        let (instance, connection, user) = authenticate().await?;
+        let (_, join_connection, join_user) = authenticate().await?;
+        // Never pair two different logins if the name changed hands.
+        if user.login_id() != join_user.login_id()
+            || user.account().id() != join_user.account().id()
+            || user.get_default_key()? != join_user.get_default_key()?
+        {
+            return Err(eidetica::account::AccountError::InvalidLocalState.into());
+        }
+        Ok::<_, Error>(Session {
+            instance,
+            connections: [connection, join_connection],
+            user: RwLock::new(user),
+            join_user: tokio::sync::Mutex::new(join_user),
+            generation: random(),
+            _slot: slot,
+        })
+    })
+    .await;
     drop(password);
     let mut browsers = state.browsers.lock().unwrap();
     if browsers
@@ -374,15 +453,9 @@ async fn login(
         return (StatusCode::CONFLICT, "Sign-in expired; load /login again.").into_response();
     }
     match result {
-        Ok(Ok((instance, connection, user))) if !connection.is_closed() => {
+        Ok(Ok(session)) if !session.is_closed() => {
             let token = random();
-            let session = Arc::new(Session {
-                instance,
-                connection,
-                user: RwLock::new(user),
-                generation: random(),
-                _slot: slot,
-            });
+            let session = Arc::new(session);
             browsers.sessions.insert(
                 token.clone(),
                 Active {
@@ -440,7 +513,7 @@ async fn logout(
             return StatusCode::FORBIDDEN.into_response();
         }
         let session = browsers.sessions.remove(cookie.value()).unwrap();
-        session.session.connection.retire();
+        session.session.retire();
     } else if let Some(intent) = browsers.intents.get(cookie.value()) {
         if input.generation != intent.generation {
             return StatusCode::FORBIDDEN.into_response();
@@ -624,7 +697,9 @@ async fn track(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let root = ticket.database_id();
-    let mut user = session.user.write().await;
+    let Ok(mut user) = session.join_user.try_lock() else {
+        return (StatusCode::CONFLICT, "Another join is in progress.").into_response();
+    };
     let Ok(key) = user.get_default_key() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -849,3 +924,50 @@ fn unavailable() -> Response {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    fn headers(host: &str, origin: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::HOST, host.parse().unwrap());
+        if let Some(origin) = origin {
+            headers.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn form_posts_require_same_origin() {
+        let host = "127.0.0.1:3000";
+        assert_eq!(
+            form_origin(&headers(host, None)),
+            Err(StatusCode::FORBIDDEN)
+        );
+        for bad in ["http://elsewhere:3000", "http://127.0.0.1:3001", "null"] {
+            assert_eq!(
+                form_origin(&headers(host, Some(bad))),
+                Err(StatusCode::FORBIDDEN),
+                "accepted {bad}"
+            );
+        }
+        assert_eq!(
+            form_origin(&headers(host, Some("http://127.0.0.1:3000"))),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn form_origin_applies_default_ports() {
+        let proxied = headers("db.example.com", Some("https://db.example.com"));
+        assert_eq!(form_origin(&proxied), Ok(()));
+        let downgraded = headers("db.example.com", Some("http://db.example.com:443"));
+        assert_eq!(form_origin(&downgraded), Err(StatusCode::FORBIDDEN));
+        assert_eq!(
+            form_origin(&headers("[::1]:3000", Some("http://[::1]:3000"))),
+            Ok(())
+        );
+        assert_eq!(form_origin(&headers("[::1]", Some("http://[::1]"))), Ok(()));
+    }
+}

@@ -47,7 +47,7 @@ Direct-key access needs no Identity database.
 Delegation uses an explicit SigKey path and verified proof history, with no silent direct-key fallback.
 Selecting another handle leaves existing handles unchanged.
 Service clients prove possession before the daemon accepts an acting key; they still sign Entries on the client.
-The socket remains filesystem-trusted: the login challenge carries the initial encrypted credential before proof, whereas current native state requires the exact authenticated login. The combined dashboard is a [daemon-process signing exception](../internal/service.md#security-model); the standalone dashboard signs in its own process.
+The socket remains filesystem-trusted: the login challenge carries the initial encrypted credential before proof, whereas current native state requires the exact authenticated login. The standalone dashboard [unlocks and signs in its own process](../internal/service.md#security-model).
 
 ## Updates, lifetime and loss
 

@@ -198,9 +198,9 @@ For a service, use `acting.connect("unix:///path/to/eidetica.sock").await` to cr
 Then use `open_database` on that instance.
 The daemon receives public keys and challenge signatures, not the caller's password or private keys.
 A new selection does not reauthenticate or silently rebind existing connections.
-No GUI split or untrusted-app sandbox is provided.
+Proof-only connections do not provide an untrusted-app sandbox.
 
 The existing socket is for filesystem-trusted local callers, not hostile clients.
 The hosted-login challenge discloses the initial encrypted login record before proof of possession; the updated complete bundle is scoped to the authenticated login. See the [service security model](../internal/service.md#security-model) before granting an app socket access.
-The [combined dashboard](service.md#combined-web-dashboard) signs in the daemon process; the [standalone dashboard](service.md#standalone-web-dashboard) signs in its own process.
+The [standalone dashboard](service.md#standalone-web-dashboard) signs in its own process as a socket client.
 See [local storage and session ownership](../internal/account_credentials.md).
