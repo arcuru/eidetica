@@ -416,6 +416,99 @@ async fn blob_wanted_daemon_rejects_tracked_but_unreadable_target() -> eidetica:
     Box::pin(wanted_read_scenario(ReadGrant::Delegated, true)).await
 }
 
+#[tokio::test]
+async fn blob_wanted_multiple_keys_embedded() -> eidetica::Result<()> {
+    multiple_keys(false).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn blob_wanted_multiple_keys_daemon() -> eidetica::Result<()> {
+    multiple_keys(true).await
+}
+
+async fn multiple_keys(remote: bool) -> eidetica::Result<()> {
+    let (instance, mut account) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("receiver"),
+    )
+    .await?;
+    let a = account.add_private_key(Some("a")).await?;
+    let b = account.add_private_key(Some("b")).await?;
+    let early = instance.login_account("receiver", "").await?;
+    let db = account.create_database(Doc::new(), &a).await?;
+    let root = db.root_id();
+    add_auth_key(&db, &b, AuthKey::active(None, Permission::Read)).await;
+    let tx = db.new_transaction().await?;
+    tx.get_store::<eidetica::store::DocStore>("content")
+        .await?
+        .set("key", "value")
+        .await?;
+    let tip = tx.commit().await?;
+    account
+        .track_database(root, &b, SyncSettings::disabled())
+        .await?;
+    let first = account.find_key(root)?.unwrap();
+    let tracked = if first == a { b } else { a };
+    account
+        .track_database(root, &tracked, SyncSettings::disabled())
+        .await?;
+    let identity = SigKey::from_pubkey(&tracked);
+    assert_eq!(
+        early.open_database(root).await?.auth_identity(),
+        Some(&identity)
+    );
+    #[cfg(all(unix, feature = "service"))]
+    let daemon = if remote {
+        Some(Daemon::serve(&instance).await)
+    } else {
+        None
+    };
+    #[cfg(all(unix, feature = "service"))]
+    let client = match &daemon {
+        Some(server) => server.client().await,
+        None => instance.clone(),
+    };
+    #[cfg(not(all(unix, feature = "service")))]
+    let client = {
+        assert!(!remote);
+        instance.clone()
+    };
+    let user = client.login_account("receiver", "").await?;
+    let alternate = user.open_database_with_key(root, &first).await?;
+    let cid = ID::from_bytes(b"multi-key");
+    assert!(alternate.set_wanted_blobs([cid.clone()]).await.is_err());
+    assert!(alternate.fetch_wanted_blobs().await.is_err());
+    let ordinary = user.open_database(root).await?;
+    assert_eq!(ordinary.auth_identity(), Some(&identity));
+    assert_eq!(
+        alternate.auth_identity(),
+        Some(&SigKey::from_pubkey(&first))
+    );
+    assert_eq!(
+        user.try_verified_store_tips(root, "content")
+            .await?
+            .unwrap()[0]
+            .id,
+        tip
+    );
+    ordinary.set_wanted_blobs([cid.clone()]).await?;
+    ordinary.fetch_wanted_blobs().await?;
+    assert_eq!(user.wanted_blobs(root).await?, vec![cid.clone()]);
+    user.set_wanted_blobs(root, [cid.clone()]).await?;
+    assert!(alternate.set_wanted_blobs([cid.clone()]).await.is_err());
+    assert!(alternate.fetch_wanted_blobs().await.is_err());
+    assert_eq!(alternate.wanted_blobs().await?, vec![cid]);
+    alternate.set_wanted_blobs([]).await?;
+    assert!(ordinary.wanted_blobs().await?.is_empty());
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(server) = daemon {
+        drop((ordinary, alternate, user, client));
+        server.stop().await;
+    }
+    Ok(())
+}
+
 async fn wanted_read_scenario(grant: ReadGrant, remote: bool) -> eidetica::Result<()> {
     let (instance, mut owner) =
         Instance::create_backend(test_backend().await, NewAccount::passwordless("owner")).await?;
@@ -697,6 +790,12 @@ async fn blob_wanted_set_survives_restart_before_presence() {
     let bytes = data("wanted across restart");
     let cid = ID::from_bytes(&bytes);
     database.set_wanted_blobs([cid.clone()]).await.unwrap();
+    let reader = account.add_private_key(Some("new reader")).await.unwrap();
+    add_auth_key(&database, &reader, AuthKey::active(None, Permission::Read)).await;
+    account
+        .track_database(&root, &reader, SyncSettings::disabled())
+        .await
+        .unwrap();
 
     let path = tempfile::tempdir().unwrap();
     let file = path.path().join("instance.json");
@@ -755,12 +854,14 @@ async fn blob_wanted_sqlite_daemon_restart_before_presence_preserves_paused_owne
     let key = account.get_default_key().unwrap();
     let database = account.create_database(Doc::new(), &key).await.unwrap();
     let root = database.root_id().clone();
+    let reader = account.add_private_key(Some("new reader")).await.unwrap();
+    add_auth_key(&database, &reader, AuthKey::active(None, Permission::Read)).await;
     drop((database, account));
 
     let bytes = data("wanted across daemon restart");
     let cid = ID::from_bytes(&bytes);
     let daemon = Daemon::serve(&instance).await;
-    let caller = daemon_caller(&daemon, &root).await;
+    let mut caller = daemon_caller(&daemon, &root).await;
     caller.database.stop_sharing().await.unwrap();
     caller
         .database
@@ -771,6 +872,11 @@ async fn blob_wanted_sqlite_daemon_restart_before_presence_preserves_paused_owne
         status(&caller.database, &cid).await.state,
         WantedBlobState::Pending { last_fetch: None }
     );
+    caller
+        .account
+        .track_database(&root, &reader, SyncSettings::disabled())
+        .await
+        .unwrap();
     drop(caller);
     daemon.stop().await;
     drop(instance);
@@ -788,12 +894,27 @@ async fn blob_wanted_sqlite_daemon_restart_before_presence_preserves_paused_owne
     link(&sync, &holder.pubkey(), holder.address.clone(), Some(&root)).await;
 
     let daemon = Daemon::serve(&instance).await;
-    let mut caller = daemon_caller(&daemon, &root).await;
+    // Resume with the original admin handle: proving the reader again on the
+    // new socket would mask a missing durable proof from the key transition.
+    let client = daemon.client().await;
+    let login = client.login_account("receiver", "").await.unwrap();
+    let admin = login.open_database_with_key(&root, &key).await.unwrap();
+    let mut caller = Caller {
+        instance: client,
+        account: login,
+        database: admin,
+    };
     assert_eq!(
         caller.database.wanted_blobs().await.unwrap(),
         vec![cid.clone()]
     );
-    caller.database.fetch_wanted_blobs().await.unwrap();
+    assert!(!caller.account.is_sync_enabled(&root).await.unwrap());
+    drive_automatic_retry(
+        &instance,
+        &mut instance.login_account("receiver", "").await.unwrap(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         status(&caller.database, &cid).await.state,
         WantedBlobState::Pending { last_fetch: None },

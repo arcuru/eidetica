@@ -16,6 +16,27 @@ pub(crate) struct LocalAccountState {
     pub identities: BTreeMap<String, super::TrackedIdentity>,
 }
 
+impl LocalAccountState {
+    pub(crate) fn tracked_identity_for_database(
+        &self,
+        tracked: &TrackedDatabase,
+        database: &ID,
+    ) -> Result<crate::auth::SigKey> {
+        let key = &tracked.key_id;
+        if &tracked.database_id != database {
+            return Err(invalid_state());
+        }
+        Ok(self
+            .keys
+            .get(&key.to_string())
+            .filter(|metadata| &metadata.key_id == key)
+            .and_then(|metadata| metadata.database_sigkeys.get(database))
+            .ok_or(super::AccountError::InsufficientPermissions)?
+            .clone()
+            .unwrap_or_else(|| crate::auth::SigKey::from_pubkey(key)))
+    }
+}
+
 fn record_name(login_id: &str) -> String {
     format!("account-state:{login_id}")
 }
@@ -35,6 +56,13 @@ pub(crate) async fn read_raw(instance: &Instance, login_id: &str) -> Result<Opti
         .await
 }
 
+#[cfg(all(unix, feature = "service"))]
+pub(crate) struct SessionProofs<'a> {
+    pub owner: crate::instance::wanted_blobs::BlobOwner,
+    pub login_key: &'a crate::auth::crypto::PublicKey,
+    pub proven: &'a std::collections::HashSet<crate::auth::crypto::PublicKey>,
+}
+
 /// `None` is a CAS miss. Otherwise report Database IDs removed by this
 /// local exchange; a remote exchange leaves cleanup to the daemon.
 pub(crate) async fn exchange_raw(
@@ -42,6 +70,7 @@ pub(crate) async fn exchange_raw(
     login_id: &str,
     expected: Option<&[u8]>,
     value: &[u8],
+    #[cfg(all(unix, feature = "service"))] session: Option<SessionProofs<'_>>,
 ) -> Result<Option<Vec<ID>>> {
     // Refuse malformed state before enabling a durable writer. No old DAG data
     // is imported or deleted; missing native state starts empty.
@@ -52,6 +81,20 @@ pub(crate) async fn exchange_raw(
             .exchange_local_account_state(login_id, expected, value)
             .await?
             .then(Vec::new));
+    }
+    // Only authenticated session keys can supply proof. Never infer it
+    // from the client's choice of tracked key or its editable key metadata.
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(session) = session
+        && session.proven.len() > 1
+    {
+        let mut seen = std::collections::HashSet::new();
+        for tracked in after.databases.values() {
+            let key = &tracked.key_id;
+            if key != session.login_key && session.proven.contains(key) && seen.insert(key) {
+                instance.remember_blob_key(&session.owner, key).await?;
+            }
+        }
     }
     // Persisted state is always valid, so unparsable expected bytes cannot
     // match it: they add no registration and the exchange below reports a
@@ -121,9 +164,16 @@ pub(crate) async fn update(
         };
         edit(&mut state)?;
         let bytes = serde_json::to_vec(&state).map_err(|_| invalid_state())?;
-        if exchange_raw(instance, login_id, before.as_deref(), &bytes)
-            .await?
-            .is_some()
+        if exchange_raw(
+            instance,
+            login_id,
+            before.as_deref(),
+            &bytes,
+            #[cfg(all(unix, feature = "service"))]
+            None,
+        )
+        .await?
+        .is_some()
         {
             return Ok(state);
         }

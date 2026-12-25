@@ -1118,7 +1118,18 @@ impl Database {
     // checks the registration's proven key and live mapping on admission.
     async fn authorize_wanted(&self) -> Result<()> {
         #[cfg(all(unix, feature = "service"))]
-        if self.instance()?.remote_connection().is_some() {
+        if let Some(conn) = self.instance()?.remote_connection() {
+            // The daemon checks registration Read and possession on the
+            // connection. A different handle may already have proved that
+            // key; require this handle to supply it independently.
+            let key = self
+                .key
+                .as_ref()
+                .ok_or(AccountError::InsufficientPermissions)?;
+            if key.public_key() != self.tracked_database().await?.key_id {
+                return Err(AccountError::InsufficientPermissions.into());
+            }
+            conn.register_session_key(key.signing_key()).await?;
             self.ops.get(self.root_id()).await?;
             return Ok(());
         }
