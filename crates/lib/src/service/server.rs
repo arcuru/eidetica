@@ -2184,6 +2184,16 @@ mod tests {
     use crate::service::client::RemoteConnection;
     use crate::service::protocol::{Handshake, write_frame};
     use crate::store::DocStore;
+    use crate::{DatabaseKey, Snapshot};
+
+    #[derive(Clone, Copy)]
+    enum GatePath {
+        Service,
+        Embedded,
+        CurrentDoc,
+        ExplicitDoc,
+        Discovery,
+    }
 
     enum GateDrift {
         AdvanceAt(usize),
@@ -2193,6 +2203,10 @@ mod tests {
     }
 
     async fn gate_drift(drift: GateDrift, delegated: bool) -> usize {
+        live_drift(GatePath::Service, drift, delegated).await
+    }
+
+    async fn live_drift(path: GatePath, drift: GateDrift, delegated: bool) -> usize {
         use crate::auth::types::{
             DelegatedTreeRef, DelegationStep, KeyHint, PermissionBounds, TreeReference,
         };
@@ -2206,7 +2220,8 @@ mod tests {
         let db = Database::create(&instance, PrivateKey::generate(), Doc::new())
             .await
             .unwrap();
-        let member = PublicKey::random();
+        let signing_key = PrivateKey::generate();
+        let member = signing_key.public_key();
         let tx = db.new_transaction().await.unwrap();
         tx.get_settings()
             .unwrap()
@@ -2249,9 +2264,49 @@ mod tests {
             (db.clone(), SigKey::from_pubkey(&member))
         };
         let tree = target.root_id();
-        let gate =
-            || gate_tree_permission(&instance, &member, &identity, tree, Permission::Read, true);
-        gate().await.unwrap();
+        let key = DatabaseKey::with_identity(signing_key, identity);
+        let embedded = target.clone().with_key(key.clone());
+        let state = StateReader::new(&instance, &key);
+        let observe = || async {
+            match path {
+                GatePath::Service => {
+                    gate_tree_permission(
+                        &instance,
+                        &member,
+                        key.identity(),
+                        tree,
+                        Permission::Read,
+                        true,
+                    )
+                    .await?;
+                }
+                GatePath::Embedded => {
+                    assert_eq!(embedded.current_permission().await?, Permission::Read);
+                }
+                GatePath::CurrentDoc => {
+                    let doc = state
+                        .read_current_doc(tree, crate::constants::SETTINGS)
+                        .await?;
+                    return Ok(Some(doc.context.snapshot().clone()));
+                }
+                GatePath::ExplicitDoc => {
+                    // Genesis predates the grant, so historical access alone cannot pass.
+                    let context = crate::state::ReadContext::at(
+                        tree.clone(),
+                        Snapshot::from([tree.clone()]),
+                        crate::state::ReadScope::Verified,
+                    );
+                    state.read_doc(&context, crate::constants::SETTINGS).await?;
+                }
+                GatePath::Discovery => {
+                    let found = Database::find_sigkeys(&instance, tree, &member).await?;
+                    assert_eq!(found.len(), 1);
+                    assert_eq!(found[0].1, Permission::Read);
+                }
+            }
+            Ok::<Option<Snapshot>, crate::Error>(None)
+        };
+        let old_snapshot = observe().await.unwrap();
 
         let (pauses, mut paused) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
         let writer = async {
@@ -2298,24 +2353,38 @@ mod tests {
             checks
         };
         let (result, checks) = tokio::time::timeout(Duration::from_secs(5), async {
-            // Drop the scoped sender as soon as the gate returns.
-            tokio::join!(async { LIVE_CHECK.scope(pauses, gate()).await }, writer)
+            // Drop the scoped sender as soon as the observation returns.
+            tokio::join!(async { LIVE_CHECK.scope(pauses, observe()).await }, writer)
         })
         .await
         .expect("gate and writer must finish within the bound");
 
         match drift {
             GateDrift::AdvanceAt(at) => {
-                assert!(checks >= at, "scheduled advance must run");
-                result.unwrap();
+                let snapshot = result.unwrap();
+                assert!(checks > at, "must retry after the scheduled advance");
+                if let Some(snapshot) = snapshot {
+                    assert_eq!(snapshot, target.snapshot().await.unwrap());
+                    assert_ne!(snapshot, old_snapshot.unwrap());
+                }
             }
             GateDrift::RevokeAtResolve | GateDrift::DemoteAtResolve | GateDrift::AdvanceAlways => {
-                let expected = format!("tree {tree}: pubkey {member} not permitted for Read");
-                assert!(matches!(
-                    result.unwrap_err(),
-                    crate::Error::Auth(error)
-                        if matches!(error.as_ref(), AuthError::PermissionDenied { reason } if reason == &expected)
-                ));
+                let error = result.unwrap_err();
+                match path {
+                    GatePath::Service => {
+                        let expected =
+                            format!("tree {tree}: pubkey {member} not permitted for Read");
+                        assert!(matches!(
+                            error,
+                            crate::Error::Auth(error)
+                                if matches!(error.as_ref(), AuthError::PermissionDenied { reason } if reason == &expected)
+                        ));
+                    }
+                    GatePath::Embedded | GatePath::Discovery => {}
+                    GatePath::CurrentDoc | GatePath::ExplicitDoc => {
+                        assert!(matches!(error, crate::Error::State(StateError::Denied)));
+                    }
+                }
             }
         }
         checks
@@ -2354,6 +2423,47 @@ mod tests {
     #[tokio::test]
     async fn gate_drift_exhausts_four_attempts() {
         assert_eq!(gate_drift(GateDrift::AdvanceAlways, false).await, 4);
+    }
+
+    #[tokio::test]
+    async fn current_permission_retries_direct_and_delegated_advance() {
+        for delegated in [false, true] {
+            live_drift(GatePath::Embedded, GateDrift::AdvanceAt(2), delegated).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn current_permission_denies_exhaustion_reset_and_revocation() {
+        let path = GatePath::Embedded;
+        assert_eq!(live_drift(path, GateDrift::AdvanceAlways, false).await, 4);
+        assert_eq!(live_drift(path, GateDrift::DemoteAtResolve, false).await, 2);
+        assert_eq!(live_drift(path, GateDrift::RevokeAtResolve, false).await, 3);
+        assert!(live_drift(path, GateDrift::RevokeAtResolve, true).await >= 3);
+    }
+
+    #[tokio::test]
+    async fn state_live_drift_refreshes_selected_target() {
+        live_drift(GatePath::CurrentDoc, GateDrift::AdvanceAt(1), false).await;
+    }
+
+    #[tokio::test]
+    async fn state_live_drift_rechecks_current_grant_for_older_cut() {
+        let path = GatePath::ExplicitDoc;
+        live_drift(path, GateDrift::AdvanceAt(2), false).await;
+        live_drift(path, GateDrift::RevokeAtResolve, false).await;
+    }
+
+    #[tokio::test]
+    async fn state_live_drift_denies_exhaustion_reset_and_revocation() {
+        let path = GatePath::CurrentDoc;
+        assert_eq!(live_drift(path, GateDrift::AdvanceAlways, false).await, 4);
+        assert_eq!(live_drift(path, GateDrift::DemoteAtResolve, false).await, 2);
+        assert_eq!(live_drift(path, GateDrift::RevokeAtResolve, false).await, 3);
+    }
+
+    #[tokio::test]
+    async fn discovery_live_drift_rechecks_delegated_source() {
+        live_drift(GatePath::Discovery, GateDrift::AdvanceAt(2), true).await;
     }
 
     // Fail the first ordinary reply write, without closing the underlying socket.
