@@ -44,14 +44,47 @@ pub(crate) async fn register(
     if let Some(connection) = instance.remote_connection() {
         return connection.register_local_account(login_id, info).await;
     }
+    // Older directories only indexed usernames. Check those records too,
+    // then reserve the ID before publishing a new name. CAS protects against
+    // concurrent registrations even through separate handles to the backend.
+    let engine = instance.require_local_engine()?;
+    let name = format!("{PREFIX}{}", info.username);
+    if engine.local_account_record(&name).await?.is_some() {
+        return Err(AccountError::LoginNameAlreadyExists {
+            username: info.username.clone(),
+        }
+        .into());
+    }
+    if login_id.is_empty()
+        || records(instance)
+            .await?
+            .iter()
+            .any(|(id, _)| id == login_id)
+    {
+        return Err(AccountError::InvalidLocalState.into());
+    }
     let bytes = serde_json::to_vec(&LoginRecord {
         login_id: login_id.to_owned(),
         info: info.clone(),
     })
     .map_err(|_| AccountError::InvalidLocalState)?;
-    if !instance
-        .require_local_engine()?
-        .compare_exchange_local_account_record(&format!("{PREFIX}{}", info.username), None, &bytes)
+    let reservation = format!("login-id:{login_id}");
+    // A cancelled writer can retry its own binding, never repurpose the ID.
+    let binding = serde_json::to_vec(&(
+        &info.username,
+        &info.account_id,
+        &info.credentials.root_key_id,
+    ))
+    .map_err(|_| AccountError::InvalidLocalState)?;
+    if !engine
+        .compare_exchange_local_account_record(&reservation, None, &binding)
+        .await?
+        && engine.local_account_record(&reservation).await?.as_ref() != Some(&binding)
+    {
+        return Err(AccountError::InvalidLocalState.into());
+    }
+    if !engine
+        .compare_exchange_local_account_record(&name, None, &bytes)
         .await?
     {
         return Err(AccountError::LoginNameAlreadyExists {
@@ -63,25 +96,39 @@ pub(crate) async fn register(
 }
 
 pub(crate) async fn lookup(instance: &Instance, username: &str) -> Result<(String, AccountInfo)> {
-    let bytes = instance
-        .require_local_engine()?
-        .local_account_record(&format!("{PREFIX}{username}"))
-        .await?
-        .ok_or_else(|| AccountError::AccountNotFound {
-            username: username.to_owned(),
-        })?;
-    let record: LoginRecord =
-        serde_json::from_slice(&bytes).map_err(|_| AccountError::InvalidLocalState)?;
-    if record.info.username != username || record.login_id.is_empty() {
-        return Err(AccountError::InvalidLocalState.into());
-    }
-    if record.info.status != AccountStatus::Active {
+    let (id, info) =
+        lookup_record(instance, username)
+            .await?
+            .ok_or_else(|| AccountError::AccountNotFound {
+                username: username.to_owned(),
+            })?;
+    if info.status != AccountStatus::Active {
         return Err(AccountError::AccountDisabled {
             username: username.to_owned(),
         }
         .into());
     }
-    Ok((record.login_id, record.info))
+    Ok((id, info))
+}
+
+/// Directory lookup, not authentication. Inactive logins still own local state.
+pub(crate) async fn lookup_record(
+    instance: &Instance,
+    username: &str,
+) -> Result<Option<(String, AccountInfo)>> {
+    let Some(bytes) = instance
+        .require_local_engine()?
+        .local_account_record(&format!("{PREFIX}{username}"))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let record: LoginRecord =
+        serde_json::from_slice(&bytes).map_err(|_| AccountError::InvalidLocalState)?;
+    if record.info.username != username || record.login_id.is_empty() {
+        return Err(AccountError::InvalidLocalState.into());
+    }
+    Ok(Some((record.login_id, record.info)))
 }
 
 pub(crate) async fn list(users_db: &Database) -> Result<Vec<String>> {
@@ -104,17 +151,10 @@ pub(crate) async fn records(instance: &Instance) -> Result<Vec<(String, AccountI
     let backend = instance.require_local_engine()?;
     let mut records = Vec::new();
     for name in backend.local_account_names().await? {
-        if let Some(username) = name.strip_prefix(PREFIX) {
-            let bytes = backend
-                .local_account_record(&name)
-                .await?
-                .ok_or(AccountError::InvalidLocalState)?;
-            let record: LoginRecord =
-                serde_json::from_slice(&bytes).map_err(|_| AccountError::InvalidLocalState)?;
-            if record.info.username != username || record.login_id.is_empty() {
-                return Err(AccountError::InvalidLocalState.into());
-            }
-            records.push((record.login_id, record.info));
+        if let Some(username) = name.strip_prefix(PREFIX)
+            && let Some(record) = lookup_record(instance, username).await?
+        {
+            records.push(record);
         }
     }
     Ok(records)

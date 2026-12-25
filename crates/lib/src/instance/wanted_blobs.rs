@@ -33,7 +33,8 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct BlobFetchState {
     // Only a lookup hint: always re-read the named record before using it.
-    login_names: HashMap<String, String>,
+    // None marks duplicate IDs in pre-existing, append-only directories.
+    login_names: HashMap<String, Option<String>>,
     outcomes: HashMap<ID, BlobFetchAttempt>,
     last_provider_start: HashMap<ID, ID>, // CID → last starting Database
     in_flight: HashSet<ID>,
@@ -194,18 +195,36 @@ impl Instance {
             .get(login_id)
             .cloned();
         if let Some(name) = name {
-            let (id, info) = local_logins::lookup(self, &name).await?;
-            return Ok((id == login_id).then_some(info));
+            let name = name.ok_or(AccountError::InvalidLocalState)?;
+            if let Some((id, info)) = local_logins::lookup_record(self, &name).await?
+                && id == login_id
+            {
+                return Ok(Some(info));
+            }
+            self.inner
+                .blob_fetch
+                .lock()
+                .unwrap()
+                .login_names
+                .remove(login_id);
         }
-        let records = local_logins::records(self).await?;
-        let mut state = self.inner.blob_fetch.lock().unwrap();
-        for (id, info) in &records {
-            state.login_names.insert(id.clone(), info.username.clone());
+        let mut names = HashMap::new();
+        let mut found = None;
+        for (id, info) in local_logins::records(self).await? {
+            names
+                .entry(id.clone())
+                .and_modify(|name| *name = None)
+                .or_insert_with(|| Some(info.username.clone()));
+            if id == login_id {
+                found = Some(info);
+            }
         }
-        Ok(records
-            .into_iter()
-            .find(|(id, _)| id == login_id)
-            .map(|(_, info)| info))
+        let ambiguous = matches!(names.get(login_id), Some(None));
+        self.inner.blob_fetch.lock().unwrap().login_names = names;
+        if ambiguous {
+            return Err(AccountError::InvalidLocalState.into());
+        }
+        Ok(found)
     }
 
     /// Read whether a registration still exists and whether it is syncing.
@@ -217,18 +236,18 @@ impl Instance {
         owner: &BlobOwner,
         database: &ID,
     ) -> Result<Option<bool>> {
-        if !self
+        let Some(info) = self
             .blob_login(&owner.login_id)
             .await?
-            .is_some_and(|info| info.account_id == owner.account_id)
-        {
+            .filter(|info| info.account_id == owner.account_id)
+        else {
             return Ok(None);
-        }
+        };
         let state = crate::account::local_state::read(self, &owner.login_id).await?;
-        Ok(state
-            .databases
-            .get(&database.to_string())
-            .map(|tracked| tracked.sync_settings.sync_enabled))
+        Ok(state.databases.get(&database.to_string()).map(|tracked| {
+            info.status == crate::account::AccountStatus::Active
+                && tracked.sync_settings.sync_enabled
+        }))
     }
 
     /// Resolve the current tracked mapping, including delegated identities,
@@ -400,15 +419,19 @@ impl Instance {
     }
 
     async fn release_if_unregistered_locked(&self, owner: &BlobOwner, database: &ID) -> Result<()> {
-        if self
-            .registration_sync_enabled(owner, database)
-            .await?
-            .is_none()
-        {
-            self.replace_wanted_blobs_locked(owner, database, &BTreeSet::new())
-                .await?;
+        match self.registration_sync_enabled(owner, database).await {
+            Ok(None) => {
+                self.replace_wanted_blobs_locked(owner, database, &BTreeSet::new())
+                    .await
+            }
+            Ok(Some(_)) => Ok(()),
+            // Ambiguous or malformed local state cannot prove removal. Keep
+            // these pins without blocking collection for unrelated owners.
+            Err(crate::Error::Account(e)) if matches!(*e, AccountError::InvalidLocalState) => {
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     /// Called before the local CAS creates a registration, with the blob lock
@@ -1187,6 +1210,140 @@ mod blob_ownership_tests {
         assert!(matches!(database.set_wanted_blobs(over_limit).await,
             Err(Error::Account(e)) if matches!(*e, AccountError::TooManyWantedBlobs { .. })
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blob_login_rejects_duplicate_registration() -> Result<()> {
+        let (instance, _) = instance_with_account().await?;
+        let (id, mut info) = local_logins::lookup(&instance, "owner").await?;
+        info.username = "alias".into();
+        assert!(local_logins::register(&instance, &id, &info).await.is_err());
+        assert!(local_logins::lookup(&instance, "alias").await.is_err());
+
+        let mut other = info.clone();
+        other.username = "other".into();
+        let (first, second) = tokio::join!(
+            local_logins::register(&instance, "same-id", &info),
+            local_logins::register(&instance, "same-id", &other),
+        );
+        assert_ne!(first.is_ok(), second.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blob_login_ambiguous_on_reopen_preserves_pins_without_admission() -> Result<()> {
+        let (instance, mut account) = instance_with_account().await?;
+        let owner = owner_of(&account);
+        let db = account
+            .create_database(Doc::new(), &account.get_default_key()?)
+            .await?;
+        db.share().await?;
+        let cid = instance.put_blob(vec![1]).await?;
+        db.set_wanted_blobs([cid.clone()]).await?;
+        let root = db.root_id().clone();
+        let engine = instance.require_local_engine()?;
+        // Pre-existing installations could contain a second login with the same ID.
+        let (_, mut alias) = local_logins::lookup(&instance, "owner").await?;
+        alias.username = "zzz".into();
+        alias.account_id = root.clone();
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"login_id": account.login_id(), "info": alias}))
+                .unwrap();
+        assert!(
+            engine
+                .compare_exchange_local_account_record("login:zzz", None, &bytes)
+                .await?
+        );
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("snapshot");
+        instance.snapshot_to_path(&path)?;
+        let reopened =
+            Instance::open_backend(Box::new(InMemory::load_from_file(&path).await?)).await?;
+        for _ in 0..2 {
+            assert!(
+                reopened
+                    .readable_registration(&owner, &root, BlobAccess::Retry)
+                    .await
+                    .is_err()
+            );
+            assert!(reopened.active_wanted_registrations().await?.is_empty());
+            reopened.put_blob(vec![2]).await?;
+            assert_eq!(
+                reopened
+                    .gc_blobs(GcOptions {
+                        min_age_ms: 0,
+                        ..Default::default()
+                    })
+                    .await?
+                    .evicted_count,
+                1
+            );
+            assert_eq!(
+                reopened.registration_wanted(&owner, &root).await?,
+                BTreeSet::from([cid.clone()])
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blob_login_inactive_preserves_pins_and_missing_releases() -> Result<()> {
+        use crate::account::AccountStatus;
+        let (instance, mut account) = instance_with_account().await?;
+        let owner = owner_of(&account);
+        let db = account
+            .create_database(Doc::new(), &account.get_default_key()?)
+            .await?;
+        db.share().await?;
+        let cid = instance.put_blob(vec![1]).await?;
+        db.set_wanted_blobs([cid.clone()]).await?;
+        let engine = instance.require_local_engine()?;
+        let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        let collect = GcOptions {
+            min_age_ms: 0,
+            ..Default::default()
+        };
+        let (_, mut info) = local_logins::lookup(&instance, "owner").await?;
+        for status in [AccountStatus::Locked, AccountStatus::Disabled] {
+            if status == AccountStatus::Disabled {
+                instance
+                    .inner
+                    .blob_fetch
+                    .lock()
+                    .unwrap()
+                    .login_names
+                    .clear();
+            }
+            info.status = status;
+            let bytes = serde_json::to_vec(
+                &serde_json::json!({"login_id": account.login_id(), "info": info}),
+            )
+            .unwrap();
+            memory
+                .inner
+                .write()
+                .unwrap()
+                .local_accounts
+                .insert("login:owner".into(), bytes);
+            instance.put_blob(vec![2]).await?;
+            assert_eq!(instance.gc_blobs(collect.clone()).await?.evicted_count, 1);
+            assert!(
+                instance
+                    .readable_registration(&owner, db.root_id(), BlobAccess::Retry)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(db.wanted_blobs().await?, vec![cid.clone()]);
+        }
+        memory
+            .inner
+            .write()
+            .unwrap()
+            .local_accounts
+            .remove("login:owner");
+        assert_eq!(instance.gc_blobs(collect).await?.evicted_count, 1);
+        assert!(instance.get_blob_local(&cid).await?.is_none());
         Ok(())
     }
 
