@@ -113,12 +113,47 @@ impl Writes for Fault {
 mod fixture {
     use std::{io, path::PathBuf, time::Duration};
 
-    use tokio::{sync::watch, task::JoinHandle, time::timeout};
+    use tokio::{
+        sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch},
+        task::JoinHandle,
+        time::timeout,
+    };
 
     use crate::Instance;
 
     use super::{super::ReadServer, *};
     use crate::service::read_v1::submit::{ACTIVE_SUBMITS, writes_rpc};
+    use wire::writes_server::WritesServer;
+
+    struct DispatchGuard {
+        _held: Option<OwnedSemaphorePermit>,
+        _live: oneshot::Sender<()>,
+    }
+
+    struct FixtureWrites {
+        inner: CountedWrites<Fault>,
+        guard: Arc<DispatchGuard>,
+    }
+
+    #[tonic::async_trait]
+    impl Writes for FixtureWrites {
+        type SubmitStream = Frames;
+
+        async fn submit(
+            &self,
+            req: Request<Streaming<SubmitInput>>,
+        ) -> Result<Response<Frames>, Status> {
+            let response = self.inner.submit(req).await?;
+            // A response can still record an admitted ID after dispatch returns.
+            let guard = self.guard.clone();
+            Ok(response.map(|body| -> Frames {
+                Box::pin(body.map(move |frame| {
+                    let _guard = &guard;
+                    frame
+                }))
+            }))
+        }
+    }
 
     /// Fault to apply to every Submit on a test listener. Signed Capture is unaffected.
     #[derive(Clone, Copy, Debug)]
@@ -143,6 +178,8 @@ mod fixture {
     pub struct SubmitFaultServer {
         stop: watch::Sender<()>,
         task: JoinHandle<Result<(), tonic::transport::Error>>,
+        quiesced: oneshot::Receiver<()>,
+        slots: Arc<Semaphore>,
         attempts: Arc<AtomicUsize>,
         admitted: Arc<Mutex<Vec<ID>>>,
     }
@@ -155,6 +192,13 @@ mod fixture {
             fault: SubmitFault,
         ) -> crate::Result<Self> {
             let server = ReadServer::bind(instance, path).await?;
+            Ok(Self::start_bound(server, fault).0)
+        }
+
+        fn start_bound(
+            server: ReadServer,
+            fault: SubmitFault,
+        ) -> (Self, WritesServer<FixtureWrites>) {
             let service =
                 SubmitService::new(server.service.instance.clone(), server.service.producer);
             let slots = service.slots();
@@ -174,42 +218,59 @@ mod fixture {
                     (None, Completion::Lost(Some(admitted.clone())))
                 }
             };
-            let writes = writes_rpc(CountedWrites {
-                service: Fault {
-                    service,
-                    completion,
+            let (live, quiesced) = oneshot::channel();
+            let writes = writes_rpc(FixtureWrites {
+                inner: CountedWrites {
+                    service: Fault {
+                        service,
+                        completion,
+                    },
+                    attempts: attempts.clone(),
                 },
-                attempts: attempts.clone(),
+                // A transport dispatch can outlive the listener task. In Refuse
+                // mode all such dispatches must still see exhausted capacity.
+                guard: Arc::new(DispatchGuard {
+                    _held: held,
+                    _live: live,
+                }),
             });
             let (stop, shutdown) = watch::channel(());
+            let routed = writes.clone();
             let task = tokio::spawn(async move {
-                let result =
-                    ReadServer::serve(&server.socket, server.service, Some(writes), shutdown).await;
-                // Keep slots occupied until the listener has no more RPCs to count.
-                drop(held);
-                result?;
-                SubmitService::drain(slots).await;
-                Ok(())
+                ReadServer::serve(&server.socket, server.service, Some(routed), shutdown).await
             });
-            Ok(Self {
-                stop,
-                task,
-                attempts,
-                admitted,
-            })
+            (
+                Self {
+                    stop,
+                    task,
+                    quiesced,
+                    slots,
+                    attempts,
+                    admitted,
+                },
+                writes,
+            )
         }
 
         /// Stop the listener and return terminal observations. A shutdown taking
         /// over five seconds returns an error, not a partial report.
         pub async fn shutdown(mut self) -> io::Result<SubmitFaultReport> {
             let _ = self.stop.send(());
-            timeout(Duration::from_secs(5), &mut self.task)
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "stopping Submit fault server")
-                })?
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)?;
+            timeout(Duration::from_secs(5), async {
+                (&mut self.task)
+                    .await
+                    .map_err(io::Error::other)?
+                    .map_err(io::Error::other)?;
+                // Only the last dispatch/response owner drops the sender. Wait
+                // before draining, since that owner also holds the Refuse slots.
+                let _ = (&mut self.quiesced).await;
+                SubmitService::drain(self.slots.clone()).await;
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "stopping Submit fault server")
+            })??;
             Ok(SubmitFaultReport {
                 attempts: self.attempts.load(Relaxed),
                 admitted: std::mem::take(&mut *self.admitted.lock().unwrap()),
@@ -220,6 +281,99 @@ mod fixture {
     impl Drop for SubmitFaultServer {
         fn drop(&mut self) {
             self.task.abort();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use futures_util::{poll, stream};
+        use tokio::task::{AbortHandle, yield_now};
+
+        use crate::{NewAccount, backend::database::InMemory};
+        use wire::writes_client::WritesClient;
+
+        use super::*;
+
+        async fn fixture(
+            dir: &tempfile::TempDir,
+            fault: SubmitFault,
+        ) -> (SubmitFaultServer, WritesServer<FixtureWrites>) {
+            let (instance, _) = Instance::create_backend(
+                Box::new(InMemory::new()),
+                NewAccount::passwordless("test-admin"),
+            )
+            .await
+            .unwrap();
+            let server = ReadServer::bind(instance, dir.path().join("v1.sock"))
+                .await
+                .unwrap();
+            SubmitFaultServer::start_bound(server, fault)
+        }
+
+        async fn wait_for_transport(task: AbortHandle) {
+            timeout(Duration::from_secs(5), async {
+                while !task.is_finished() {
+                    yield_now().await;
+                }
+            })
+            .await
+            .expect("fixture transport task to stop");
+        }
+
+        async fn dispatch_empty_submit(writes: WritesServer<FixtureWrites>) -> SubmitOutcome {
+            // Invoke the actual generated gRPC route, as a retained stream task
+            // would after the transport no longer owns this Writes clone.
+            let mut client = WritesClient::new(writes);
+            let mut body = timeout(
+                Duration::from_secs(5),
+                client.submit(stream::empty::<SubmitInput>()),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner();
+            let Some(submit_frame::Frame::End(end)) = body.message().await.unwrap().unwrap().frame
+            else {
+                panic!("expected a terminal Submit response");
+            };
+            assert!(body.message().await.unwrap().is_none());
+            SubmitOutcome::try_from(end.outcome).unwrap()
+        }
+
+        #[tokio::test]
+        async fn test_v1_submit_fault_shutdown_waits_for_late_dispatch() {
+            let dir = tempfile::tempdir().unwrap();
+            let (fixture, retained) = fixture(&dir, SubmitFault::LoseAcknowledgement).await;
+            let task = fixture.task.abort_handle();
+            let mut shutdown = Box::pin(fixture.shutdown());
+            assert!(poll!(&mut shutdown).is_pending());
+            wait_for_transport(task).await;
+            assert!(
+                poll!(&mut shutdown).is_pending(),
+                "report preceded late dispatch"
+            );
+            assert_eq!(
+                dispatch_empty_submit(retained).await,
+                SubmitOutcome::InvalidEntry
+            );
+            let report = shutdown.await.unwrap();
+            assert_eq!(report.attempts, 1);
+            assert!(report.admitted.is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_v1_submit_fault_cancelled_shutdown_keeps_refusal() {
+            let dir = tempfile::tempdir().unwrap();
+            let (fixture, retained) = fixture(&dir, SubmitFault::Refuse).await;
+            let task = fixture.task.abort_handle();
+            let mut shutdown = Box::pin(fixture.shutdown());
+            assert!(poll!(&mut shutdown).is_pending());
+            drop(shutdown);
+            wait_for_transport(task).await;
+            assert_eq!(
+                dispatch_empty_submit(retained).await,
+                SubmitOutcome::SubmitRefused
+            );
         }
     }
 }
