@@ -3,11 +3,11 @@
 //! This module contains the database schema used by SQL backends.
 //! The schema is designed to be portable between SQLite and Postgres.
 //!
-//! Mainline v0 migrates directly to v9 in one transaction. v6 rebuilds raw
+//! Mainline v0 migrates directly to v10 in one transaction. v6 rebuilds raw
 //! tips from the existing tree and Store edges; v7 backfills verified INDEX
-//! ancestry; v9 backfills the verified Store frontier. Versions 1 and 8 were
-//! unsupported drafts and are refused before schema writes. Ordinary opens do
-//! not reconstruct history.
+//! ancestry; v9 backfills the verified Store frontier; v10 adds blob storage.
+//! Versions 1 and 8 were unsupported drafts and are refused before schema
+//! writes. Ordinary opens do not reconstruct history.
 
 use crate::Result;
 use crate::backend::errors::BackendError;
@@ -21,7 +21,7 @@ mod tests;
 /// Internal SQL format revision counter, independent of release versions and
 /// the InMemory persistence counter. Increment for changes requiring migration,
 /// with an explicit forward path from each supported stored format.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 pub(super) const CREATE_STORE_STATE_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS store_state_namespaces (
@@ -160,6 +160,45 @@ pub const CREATE_TABLES: &[&str] = &[
         singleton BIGINT PRIMARY KEY DEFAULT 1 CHECK (singleton = 1),
         data TEXT NOT NULL
     )",
+    // Content-addressed blob storage (durable, out-of-band from the entry DAG).
+    //
+    // A blob is keyed by `cid` (the raw-codec `0x55` BLAKE3 CIDv1 of its
+    // bytes), giving dedup within a database. `size` caches the byte length so
+    // callers don't have to materialize the blob to learn how big it is.
+    // Inline rows store the payload in `data`. Disk rows use a unique `file_id`
+    // and store its 16 UUID bytes in `data` as an independent witness. The CID
+    // alone cannot establish file ownership when databases share a directory.
+    //
+    // `last_accessed` (epoch ms) drives LRU eviction in `gc_blobs`. It is
+    // stamped on Instance puts and successful reads. Blob bytes are removed
+    // only by an explicit GC pass, and even then
+    // only when it is not pinned (see `blob_pins`). This column is part of the
+    // v10 additive blob tables; earlier supported layouts gain them atomically.
+    //
+    // `outboard` holds the pre-order bao hash tree — the interior BLAKE3
+    // nodes, ~0.4% of `size` at the 16 KiB block size. Persisting it means a
+    // verified range *serve* reads only the requested window of `data` (via a
+    // ranged read) plus this small sidecar, instead of whole-loading and
+    // re-hashing the blob. The blob's CID is the bao root, so `outboard` needs
+    // no address of its own.
+    "CREATE TABLE IF NOT EXISTS blobs (
+        cid           TEXT PRIMARY KEY,
+        size          BIGINT NOT NULL,
+        file_id       TEXT,
+        last_accessed BIGINT NOT NULL DEFAULT 0,
+        data          BLOB,
+        outboard      BLOB NOT NULL
+    )",
+    // Trusted engine retention roots; not a separate application registry.
+    // Any row naming a CID keeps it alive. The legacy `user_id` column is an
+    // opaque owner key, not a login label. Empty database_id denotes a root
+    // without a database (PostgreSQL disallows NULL in a primary key).
+    "CREATE TABLE IF NOT EXISTS blob_pins (
+        user_id      TEXT NOT NULL,
+        database_id  TEXT NOT NULL DEFAULT '',
+        blob_cid     TEXT NOT NULL,
+        PRIMARY KEY (user_id, database_id, blob_cid)
+    )",
 ];
 
 /// SQL statements to create indexes.
@@ -179,6 +218,9 @@ pub const CREATE_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_store_parents_child ON store_parents(store_name, child_id)",
     // Tip lookups
     "CREATE INDEX IF NOT EXISTS idx_tips_tree_store ON tips(tree_id, store_name)",
+    // Blob pin reverse lookups (DISTINCT blob_cid for the GC root set; the
+    // PK prefix already covers per-user queries).
+    "CREATE INDEX IF NOT EXISTS idx_blob_pins_cid ON blob_pins(blob_cid)",
 ];
 
 /// Initialize the database schema.
@@ -272,6 +314,23 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
         }
     }
 
+    // Experimental blob builds reused mainline markers. Refuse their
+    // authoritative tables, including empty ones, before any migration DDL.
+    if row != Some((SCHEMA_VERSION,)) {
+        let query = if backend.is_sqlite() {
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('blobs', 'blob_pins')"
+        } else {
+            "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE oid IN (to_regclass('blobs'), to_regclass('blob_pins'))"
+        };
+        let (blob_tables,): (i64,) = sqlx::query_as(query)
+            .fetch_one(pool)
+            .await
+            .sql_context("Failed to inspect experimental blob storage")?;
+        if blob_tables != 0 {
+            return Err(malformed("unsupported experimental blob layout"));
+        }
+    }
+
     validate_layout(backend, row.map(|(v,)| v)).await?;
 
     // Schema, repair, cache-column backfill, and version publication roll back
@@ -317,6 +376,8 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
     }
     if matches!(row, Some((0 | 2..=7,))) {
         rebuild_verified_store_tips(&mut tx).await?;
+    }
+    if matches!(row, Some((0 | 2..=7 | 9,))) {
         sqlx::query("UPDATE schema_version SET version = $1")
             .bind(SCHEMA_VERSION)
             .execute(&mut *tx)
@@ -455,6 +516,18 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
             "store_state_records",
             &["namespace_id", "record_key", "record_value"],
         ),
+        (
+            "blobs",
+            &[
+                "cid",
+                "size",
+                "file_id",
+                "last_accessed",
+                "data",
+                "outboard",
+            ],
+        ),
+        ("blob_pins", &["user_id", "database_id", "blob_cid"]),
     ];
     for (table, required) in tables {
         let existing = columns(backend, table).await?;
@@ -471,6 +544,9 @@ async fn validate_layout(backend: &SqlxBackend, version: Option<i64>) -> Result<
             || (*table == "verified_index_parents" && version.is_some_and(|v| v < 7))
             || (*table == "verified_store_tips" && version.is_some_and(|v| v < 9))
         {
+            continue;
+        }
+        if matches!(*table, "blobs" | "blob_pins") && version.is_some_and(|v| v < SCHEMA_VERSION) {
             continue;
         }
         if version == Some(0)

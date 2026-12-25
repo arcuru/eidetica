@@ -12,3 +12,6 @@ mod database_operations;
 mod helpers;
 mod settings_operations;
 mod sync_integration;
+
+mod blob_gc;
+pub(crate) mod blob_storage;

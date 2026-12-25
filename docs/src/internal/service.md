@@ -632,3 +632,18 @@ This is a **fully trusted local-client** v1. Filesystem access to the socket gra
 - **PAKE for network transport**: `TrustedLogin` is safe only because the socket is filesystem-gated. A network transport must replace it with a password-authenticated key exchange.
 - **Sync delegation**: as above.
 - **Derived-key caching**: cache the Argon2id-derived encryption key in an OS secret store with a TTL, evolving the daemon into an ssh-agent-like key agent to eliminate repeated password prompts for CLI tools.
+
+## Local blob operations
+
+`GetBlob`, `GetBlobRef`, `PutBlob`, `GetBlobRange` and `GcBlobs` require an authenticated session and operate on daemon-local storage only.
+They carry neither a Database root nor an acting identity; naming a CID permits reading it, but never enumerating stored CIDs.
+Puts re-verify the CID and enforce the 64 MiB raw blob limit.
+The compact JSON byte array in a put or reply has a separate 63 MiB budget, leaving room for its envelope under the unchanged 64 MiB frame cap.
+The client checks a put's array size before serializing it; the daemon rechecks before publication.
+Window reads use the persisted Bao outboard; GC shares the local publication/read lock and returns only aggregate counts.
+Backend retention records are internal substrate; no application pin/unpin operation is exposed.
+The daemon checks the actual verified whole or range response against the service-frame budget before stamping access, within the same lock used by GC.
+`GetBlobRef` also checks the reference's declared length under that lock; a mismatch returns only the actual length and does not stamp access.
+Clients do not fall back to `GetBlob` when the daemon does not support `GetBlobRef`.
+An oversized response returns `BlobResponseTooLarge` without refreshing recency, so a client can continue with smaller ranges on the same connection.
+See [Blob Storage](../user_guide/concepts/blobs.md).

@@ -9,7 +9,7 @@ use async_trait::async_trait;
 
 use super::{Backend, MergeSlice};
 use crate::{
-    Result,
+    Clock, Result,
     auth::SigKey,
     backend::{
         InstanceMetadata, RecordMutations, RecordPage, RecordRange, RecordView, StagingToken,
@@ -356,6 +356,17 @@ impl Backend for RemoteBackend {
         self.conn
             .submit_signed_entry(tree_root, self.identity(), entry)
             .await
+    }
+
+    async fn put_blob(&self, cid: &ID, data: Vec<u8>, _clock: &dyn Clock) -> Result<()> {
+        // Blobs are global/unscoped: the op carries no `root_id` and
+        // no acting identity, only an authenticated connection. The daemon
+        // re-verifies `cid == hash(data)`.
+        self.conn.put_blob_remote(cid.clone(), data).await
+    }
+
+    async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>> {
+        self.conn.get_blob_remote(cid.clone()).await
     }
 
     async fn get_instance_metadata(&self) -> Result<Option<InstanceMetadata>> {

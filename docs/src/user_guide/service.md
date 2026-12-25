@@ -59,6 +59,15 @@ Do not run direct commands against a live service's owned files; use socket clie
 
 The daemon prints its socket path on startup and runs until interrupted (SIGINT/SIGTERM).
 
+With `--backend inmemory`, use the same backend and data directory for both
+`daemon init` and `daemon`. Initialization and shutdown save `eidetica.json`
+in that directory. Once local and sync writers have stopped, the daemon saves
+local state even if the outbound sync flush failed or timed out. Shutdown still
+reports any sync or save errors. If the daemon cannot confirm that writers
+stopped, it reports that it skipped the save. Socket acknowledgements do not
+imply on-disk durability: a crash or forced stop can lose changes since the last
+snapshot.
+
 ### Standalone web dashboard
 
 Run `eidetica-dashboard` as a client of a regular headless daemon. Start the
@@ -574,3 +583,10 @@ Retry explicitly to repair or inspect the recorded state.
 The network wait does not hold the per-session lock, and bookkeeping preserves a
 tracked preference/key selection changed while that request was waiting.
 This observed-state check is not distributed compare-and-set or background completion.
+
+## Local blobs
+
+Connected clients use the same local `Instance` blob put/get/range/GC methods as embedded callers; the daemon owns the bytes and evaluates access times.
+These calls never fetch from sync peers.
+Use `--blob-dir` / `EIDETICA_BLOB_DIR` to override the SQL disk tier's default `<data-dir>/blobs`; InMemory does not use a disk tier.
+See [Blob Storage](concepts/blobs.md) for cache lifetime, verification and the separate byte/frame limits.

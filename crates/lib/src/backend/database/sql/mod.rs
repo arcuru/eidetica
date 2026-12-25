@@ -21,6 +21,7 @@
 //!
 //! See [`schema`] module documentation for details on adding migrations.
 
+mod blob_disk;
 mod cache;
 mod index_parents;
 #[cfg(feature = "sqlite")]
@@ -62,7 +63,6 @@ use sqlx::any::AnyPoolOptions;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{AnyPool, Executor};
 
-use crate::Result;
 use crate::backend::errors::BackendError;
 use crate::backend::{
     BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, RecordMutations,
@@ -71,6 +71,7 @@ use crate::backend::{
 };
 use crate::entry::{Entry, ID};
 use crate::snapshot::Snapshot;
+use crate::{Clock, Result};
 
 use super::recency::RecencyState;
 
@@ -132,6 +133,16 @@ pub struct SqlxBackend {
     derived_pool: Option<AnyPool>,
     _cache_owner: Option<StorageOwner>,
     kind: DbKind,
+    /// Directory for the on-disk blob tier, or `None` to keep every blob
+    /// inline in the SQL `data` column. Orthogonal to [`kind`](Self::kind): the
+    /// blob storage is local to the owning `Instance` (one backend = its
+    /// database + blob dir + cache), so it applies equally to SQLite and
+    /// Postgres. Set it via [`with_blob_dir`](Self::with_blob_dir);
+    /// [`open_sqlite`](Self::open_sqlite) seeds a sensible default
+    /// (`<db>.blobs`). In-memory SQLite leaves it `None` (nothing is on disk).
+    blob_dir: Option<std::path::PathBuf>,
+    /// Keep a selected file generation live until a raw backend range read finishes.
+    blob_files: tokio::sync::RwLock<()>,
     _owner: Option<StorageOwner>,
     #[cfg(all(feature = "postgres", feature = "testing"))]
     postgres_token: Option<String>,
@@ -450,6 +461,31 @@ impl SqlxBackend {
         self.kind
     }
 
+    /// The on-disk blob-tier directory, if this backend has one. `None` means
+    /// every blob is stored inline in SQL.
+    pub(crate) fn blob_dir(&self) -> Option<&std::path::Path> {
+        self.blob_dir.as_deref()
+    }
+
+    /// Attach an on-disk blob tier rooted at `dir`, regardless of
+    /// database kind. Blobs larger than the inline threshold are then stored as
+    /// row-owned files under `dir` (read via `pread`), while the
+    /// database keeps the metadata; smaller blobs stay inline. The directory is
+    /// created lazily on first write.
+    ///
+    /// Reopen with the same directory to access those rows. Independent SQL
+    /// databases may use the same directory, but a copy of a database must use
+    /// its own copy of the files.
+    ///
+    /// ```ignore
+    /// let backend = Postgres::connect(url).await?.with_blob_dir("/var/lib/eidetica/blobs");
+    /// let backend = Sqlite::open(path).await?.with_blob_dir("/var/lib/eidetica/blobs");
+    /// ```
+    pub fn with_blob_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.blob_dir = Some(dir.into());
+        self
+    }
+
     /// Check if this backend is using SQLite.
     pub fn is_sqlite(&self) -> bool {
         self.kind == DbKind::Sqlite
@@ -735,16 +771,30 @@ impl SqlxBackend {
     /// }
     /// ```
     pub async fn open_sqlite<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
         // mode=rwc: read-write-create (create file if it doesn't exist)
-        let url = sqlite_path_url(path.as_ref())?;
-        Self::connect_sqlite(&url).await
+        let url = sqlite_path_url(path)?;
+        // The on-disk blob tier lives in a sibling directory named
+        // "<db-file>.blobs", so it shares the DB file's device (atomic renames)
+        // and travels with it. Large blobs go here; small ones stay inline.
+        let mut blob_dir = path.as_os_str().to_owned();
+        blob_dir.push(".blobs");
+        let blob_dir = PathBuf::from(blob_dir);
+        Ok(Self::connect_sqlite_configured(&url, None, None)
+            .await?
+            .with_blob_dir(blob_dir))
     }
 
     /// Connect to a SQLite database using a connection URL.
     ///
+    /// Blobs are stored inline in SQL (no on-disk tier); use [`open_sqlite`] for
+    /// a file-based database with the hybrid inline/disk tier.
+    ///
     /// # Arguments
     ///
     /// * `url` - SQLite connection URL (e.g., "sqlite:./my.db")
+    ///
+    /// [`open_sqlite`]: Self::open_sqlite
     pub async fn connect_sqlite(url: &str) -> Result<Self> {
         Self::connect_sqlite_configured(url, None, None).await
     }
@@ -762,7 +812,13 @@ impl SqlxBackend {
         path: P,
         policy: DerivedCachePolicy,
     ) -> Result<Self> {
-        Self::connect_sqlite_with_cache_policy(&sqlite_path_url(path.as_ref())?, policy).await
+        let mut blob_dir = path.as_ref().as_os_str().to_owned();
+        blob_dir.push(".blobs");
+        Ok(
+            Self::connect_sqlite_with_cache_policy(&sqlite_path_url(path.as_ref())?, policy)
+                .await?
+                .with_blob_dir(PathBuf::from(blob_dir)),
+        )
     }
 
     /// Connect with a separately provisioned cache path and explicit bounds.
@@ -849,6 +905,8 @@ impl SqlxBackend {
             recency_flushes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             boundary_rows: Default::default(),
+            blob_dir: None,
+            blob_files: Default::default(),
         };
 
         let cache_url = if let Some(url) = fixed_cache_url {
@@ -1138,6 +1196,10 @@ impl SqlxBackend {
             recency_flushes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             boundary_rows: Default::default(),
+            // Attach an on-disk blob tier via `with_blob_dir`; bare connections
+            // keep blobs inline (Postgres TOASTs large BYTEA out of line).
+            blob_dir: None,
+            blob_files: Default::default(),
         };
 
         // Initialize schema (tables will be created in the current search_path)
@@ -1486,6 +1548,74 @@ impl BackendImpl for SqlxBackend {
 
     async fn store_at(&self, tree: &ID, store: &str, snapshot: &Snapshot) -> Result<Vec<Entry>> {
         traversal::store_at(self, tree, store, snapshot.tips()).await
+    }
+
+    async fn put_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()> {
+        storage::put_blob(self, cid, data, None).await
+    }
+
+    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, clock: &dyn Clock) -> Result<()> {
+        storage::put_blob(self, cid, data, Some(clock)).await
+    }
+
+    async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>> {
+        let blob = storage::get_blob(self, cid).await?;
+        if let Some(bytes) = &blob {
+            crate::backend::verify_blob_cid(cid, bytes)?;
+        }
+        Ok(blob)
+    }
+
+    async fn get_blob_range(
+        &self,
+        cid: &ID,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        storage::get_blob_range(self, cid, range).await
+    }
+
+    async fn get_blob_header(&self, cid: &ID) -> Result<Option<(u64, Vec<u8>)>> {
+        storage::get_blob_header(self, cid).await
+    }
+
+    async fn has_blob(&self, cid: &ID) -> Result<bool> {
+        storage::has_blob(self, cid).await
+    }
+
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<bool> {
+        Ok(storage::stamp_blob_accessed(self.pool(), &cid.to_string(), now_ms).await? == 1)
+    }
+
+    async fn delete_blob(&self, cid: &ID) -> Result<bool> {
+        storage::delete_blob(self, cid, None).await
+    }
+
+    async fn evict_blob(&self, observed: &crate::backend::BlobMeta) -> Result<bool> {
+        storage::delete_blob(self, &observed.cid, Some(observed)).await
+    }
+
+    async fn all_blob_meta(&self) -> Result<Vec<crate::backend::BlobMeta>> {
+        storage::all_blob_meta(self).await
+    }
+
+    async fn pin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<()> {
+        storage::pin_blob(self, user_id, database_id, blob_cid).await
+    }
+
+    async fn unpin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
+        storage::unpin_blob(self, user_id, database_id, blob_cid).await
+    }
+
+    async fn all_blob_pins(&self) -> Result<Vec<(String, String, ID)>> {
+        storage::all_blob_pins(self).await
+    }
+
+    async fn pinned_cids(&self) -> Result<std::collections::HashSet<ID>> {
+        storage::pinned_cids(self).await
+    }
+
+    async fn pinned_size_by_user(&self, user_id: &str) -> Result<u64> {
+        storage::pinned_size_by_user(self, user_id).await
     }
 
     async fn get_sorted_store_parents(

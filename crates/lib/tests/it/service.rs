@@ -408,21 +408,20 @@ async fn raw_handshake(socket_path: &PathBuf) -> (ReadHalf<UnixStream>, WriteHal
     (reader, writer)
 }
 
-#[tokio::test]
-async fn test_trusted_login_challenge_response_round_trip() {
-    let (socket_path, _tx, server, _dir) = start_test_server().await;
-
-    create_user_via_admin(&server, "alice").await;
-    let alice = server.login_account("alice", "").await.unwrap();
-    let alice_pubkey = alice.get_default_key().unwrap();
-    let alice_signing_key = alice.get_signing_key(&alice_pubkey).unwrap();
-
-    let (mut reader, mut writer) = raw_handshake(&socket_path).await;
+async fn raw_passwordless_login(
+    server: &Instance,
+    socket_path: &PathBuf,
+    username: &str,
+) -> (ReadHalf<UnixStream>, WriteHalf<UnixStream>) {
+    let account = server.login_account(username, "").await.unwrap();
+    let pubkey = account.get_default_key().unwrap();
+    let signing_key = account.get_signing_key(&pubkey).unwrap();
+    let (mut reader, mut writer) = raw_handshake(socket_path).await;
 
     write_frame(
         &mut writer,
         &ServiceRequest::TrustedLoginAccount {
-            username: "alice".to_string(),
+            username: username.to_string(),
         },
     )
     .await
@@ -434,7 +433,7 @@ async fn test_trusted_login_challenge_response_round_trip() {
     };
     assert_eq!(challenge.len(), 32, "challenge must be 32 random bytes");
 
-    let signature = create_challenge_response(&challenge, &alice_signing_key);
+    let signature = create_challenge_response(&challenge, &signing_key);
     write_frame(
         &mut writer,
         &ServiceRequest::TrustedLoginProve { signature },
@@ -443,6 +442,14 @@ async fn test_trusted_login_challenge_response_round_trip() {
     .unwrap();
     let resp: ServiceResponse = read_response(&mut reader).await;
     assert!(matches!(resp, ServiceResponse::TrustedLoginOk));
+    (reader, writer)
+}
+
+#[tokio::test]
+async fn test_trusted_login_challenge_response_round_trip() {
+    let (socket_path, _tx, server, _dir) = start_test_server().await;
+    create_user_via_admin(&server, "alice").await;
+    raw_passwordless_login(&server, &socket_path, "alice").await;
 }
 
 #[tokio::test]
@@ -3845,4 +3852,414 @@ async fn test_service_store_main_descendant_keeps_unconsumed_tip() {
             );
         }
     }
+}
+
+// === Content-addressed blob storage over the service wire ===
+
+#[tokio::test]
+async fn test_blob_round_trip_over_service() {
+    // put_blob on a remote (daemon-backed) instance submits over the wire;
+    // get_blob fetches it back. Routing through the backend seam makes the
+    // blob API work transparently on a connected instance.
+    let (socket_path, _tx, server, _dir) = start_test_server().await;
+    let (client, _root, _identity) = setup_db(&server, &socket_path, "blobuser").await;
+
+    let data = b"blob bytes over the wire".to_vec();
+    let cid = client.put_blob(data.clone()).await.unwrap();
+
+    let got = client.get_blob(&cid).await.unwrap();
+    assert_eq!(got.as_deref(), Some(data.as_slice()));
+
+    // The store is global/unscoped: the daemon holds it under the same CID.
+    let server_side = server.get_blob_local(&cid).await.unwrap();
+    assert_eq!(server_side.as_deref(), Some(data.as_slice()));
+
+    // Known-CID reads also work for bytes put directly on the daemon.
+    let local_data = b"stored on the daemon first".to_vec();
+    let local_cid = server.put_blob(local_data.clone()).await.unwrap();
+    assert_eq!(
+        client.get_blob(&local_cid).await.unwrap().as_deref(),
+        Some(local_data.as_slice())
+    );
+    crate::instance::blob_storage::assert_blob_ref_recency(
+        &client,
+        &server,
+        &local_cid,
+        &local_data,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_blob_ops_require_authentication() {
+    // Blob ops are gated by an authenticated connection (no per-tree gate, but
+    // not anonymous). An un-logged-in connection is rejected.
+    let (socket_path, _tx, _server, _dir) = start_test_server().await;
+    let client = Instance::connect(format!("unix://{}", socket_path.display()))
+        .await
+        .unwrap();
+
+    let put_err = client
+        .put_blob(b"x".to_vec())
+        .await
+        .expect_err("unauthenticated put_blob must be rejected");
+    assert!(
+        put_err
+            .to_string()
+            .contains("requires an authenticated connection"),
+        "expected an auth error, got: {put_err}"
+    );
+
+    let missing = eidetica::entry::ID::from_bytes(b"x");
+    let get_err = client
+        .get_blob(&missing)
+        .await
+        .expect_err("unauthenticated get_blob must be rejected");
+    assert!(
+        get_err
+            .to_string()
+            .contains("requires an authenticated connection"),
+        "expected an auth error, got: {get_err}"
+    );
+    let reference = eidetica::BlobRef::new(missing.clone(), 1);
+    let ref_err = client.get_blob_ref(&reference).await.unwrap_err();
+    assert!(
+        ref_err
+            .to_string()
+            .contains("requires an authenticated connection")
+    );
+    let range_err = client.get_blob_range(&missing, 0..1).await.unwrap_err();
+    assert!(
+        range_err
+            .to_string()
+            .contains("requires an authenticated connection")
+    );
+}
+
+#[tokio::test]
+async fn test_blob_range_over_service() {
+    // A connected client gets a true windowed read: the daemon serves only the
+    // requested range (`GetBlobRange`), never the whole blob, and the bytes
+    // match what an embedded instance reads from its own engine.
+    let (socket_path, _tx, server, _dir) = start_test_server().await;
+    let (client, _root, _identity) = setup_db(&server, &socket_path, "blobuser").await;
+
+    // Larger than the inline threshold so the range is a genuine window.
+    let data: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    let cid = client.put_blob(data.clone()).await.unwrap();
+
+    let range = 10_000u64..25_000u64;
+    let got = client.get_blob_range(&cid, range.clone()).await.unwrap();
+    assert_eq!(
+        got.as_deref(),
+        Some(&data[range.start as usize..range.end as usize]),
+        "client range read must equal the blob slice"
+    );
+
+    // Parity: the embedded (server-side) instance reads the identical window.
+    let server_side = server.get_blob_range(&cid, range).await.unwrap();
+    assert_eq!(got, server_side, "remote range read must match embedded");
+
+    // An over-long `end` clamps to the blob tail, same as a local read.
+    let tail = client
+        .get_blob_range(&cid, 39_000..1_000_000)
+        .await
+        .unwrap();
+    assert_eq!(tail.as_deref(), Some(&data[39_000..]));
+
+    // Missing blob → None (not an error).
+    let missing = eidetica::entry::ID::from_bytes(b"never stored");
+    assert!(
+        client
+            .get_blob_range(&missing, 0..10)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_blob_gc_requires_authentication() {
+    // GC over the wire is gated by an authenticated connection, like
+    // GetBlob/PutBlob.
+    let (socket_path, _tx, _server, _dir) = start_test_server().await;
+    let client = Instance::connect(format!("unix://{}", socket_path.display()))
+        .await
+        .unwrap();
+
+    let gc_err = client
+        .gc_blobs(eidetica::GcOptions {
+            max_total_bytes: None,
+            min_age_ms: 0,
+        })
+        .await
+        .expect_err("unauthenticated gc_blobs must be rejected");
+    assert!(
+        gc_err
+            .to_string()
+            .contains("requires an authenticated connection"),
+        "expected an auth error, got: {gc_err}"
+    );
+}
+
+#[tokio::test]
+async fn test_blob_too_large_for_one_frame_is_refused_not_hung() {
+    // A stored blob under the size cap can still encode past one service frame
+    // (JSON spends up to four bytes per blob byte). The daemon must refuse it
+    // with an error instead of dropping the connection, and the blob stays
+    // readable in windows.
+    let (socket_path, _tx, server, _dir) = start_test_server().await;
+    let (client, _root, _identity) = setup_db(&server, &socket_path, "blobuser").await;
+
+    // All three-digit elements put the array exactly one encoded byte over
+    // budget. Both this request and its response still fit the outer frame.
+    let mut data = vec![200u8; 63 * 1024 * 1024 / 4];
+    #[cfg(feature = "testing")]
+    let sent_before = remote_conn(&client).requests_sent();
+    let result = tokio::time::timeout(Duration::from_secs(30), client.put_blob(data.clone()))
+        .await
+        .expect("an oversized request must not hang the client");
+    let err = result.unwrap_err();
+    assert!(matches!(err, eidetica::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData));
+    #[cfg(feature = "testing")]
+    assert_eq!(remote_conn(&client).requests_sent(), sent_before);
+    let cid = eidetica::ID::from_bytes(&data);
+    assert_eq!(server.get_blob(&cid).await.unwrap(), None);
+
+    // A raw authenticated client bypasses SDK preflight, but not daemon admission.
+    let (mut reader, mut writer) = raw_passwordless_login(&server, &socket_path, "blobuser").await;
+    let response = tokio::time::timeout(Duration::from_secs(30), async {
+        write_frame(
+            &mut writer,
+            &ServiceRequest::PutBlob {
+                cid: cid.clone(),
+                data: data.clone(),
+            },
+        )
+        .await
+        .expect("request fits the outer frame");
+        read_response(&mut reader).await
+    })
+    .await
+    .expect("daemon must answer an over-budget put");
+    assert!(
+        matches!(response, ServiceResponse::Error(e) if e.message.contains("JSON array budget"))
+    );
+    assert_eq!(server.get_blob(&cid).await.unwrap(), None);
+    write_frame(&mut writer, &ServiceRequest::GetBlob { cid: cid.clone() })
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_response(&mut reader).await,
+        ServiceResponse::Blob(None)
+    ));
+
+    // The locally rejected request must not retire this authenticated socket.
+    data[0] = 99; // Exactly at the JSON array budget.
+    let fitting_cid = client.put_blob(data.clone()).await.unwrap();
+    let engine = server.backend().engine();
+    let old = 1;
+    let accessed = async |cid: &eidetica::ID| {
+        engine
+            .all_blob_meta()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|meta| &meta.cid == cid)
+            .unwrap()
+            .last_accessed
+    };
+    assert!(
+        accessed(&fitting_cid).await > old,
+        "fitting put stamps recency"
+    );
+    engine.touch_blob_accessed(&fitting_cid, old).await.unwrap();
+    assert_eq!(
+        client.get_blob(&fitting_cid).await.unwrap().as_deref(),
+        Some(data.as_slice())
+    );
+    assert!(
+        accessed(&fitting_cid).await > old,
+        "fitting whole read refreshes recency"
+    );
+
+    data[0] = 200;
+    assert_eq!(server.put_blob(data.clone()).await.unwrap(), cid);
+    engine.touch_blob_accessed(&cid, old).await.unwrap();
+    assert!(client.put_blob(data.clone()).await.is_err());
+    assert_eq!(
+        accessed(&cid).await,
+        old,
+        "refused retry must not stamp recency"
+    );
+
+    let err = tokio::time::timeout(Duration::from_secs(30), client.get_blob(&cid))
+        .await
+        .expect("an oversized blob response must not hang the client")
+        .expect_err("an oversized blob response must be refused");
+    assert!(
+        matches!(
+            err,
+            eidetica::Error::Backend(ref e)
+                if matches!(**e, eidetica::backend::BackendError::BlobResponseTooLarge { .. })
+        ),
+        "expected BlobResponseTooLarge, got: {err}"
+    );
+    let after_whole_refusal = accessed(&cid).await;
+    engine.touch_blob_accessed(&cid, old).await.unwrap();
+
+    let reference = eidetica::BlobRef::new(cid.clone(), data.len() as u64);
+    let err = tokio::time::timeout(Duration::from_secs(30), client.get_blob_ref(&reference))
+        .await
+        .expect("an oversized checked blob response must not hang the client")
+        .expect_err("an oversized checked blob response must be refused");
+    assert!(matches!(err, eidetica::Error::Backend(e)
+        if matches!(*e, eidetica::backend::BackendError::BlobResponseTooLarge { .. })));
+    let after_ref_refusal = accessed(&cid).await;
+    engine.touch_blob_accessed(&cid, old).await.unwrap();
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.get_blob_range(&cid, 0..u64::MAX),
+    )
+    .await
+    .expect("an oversized range response must not hang the client")
+    .expect_err("an oversized range response must be refused");
+    assert!(
+        matches!(
+            err,
+            eidetica::Error::Backend(ref e)
+                if matches!(**e, eidetica::backend::BackendError::BlobResponseTooLarge { .. })
+        ),
+        "expected BlobResponseTooLarge, got: {err}"
+    );
+    let after_range_refusal = accessed(&cid).await;
+
+    // The connection survives, and a window of the same blob is readable.
+    engine.touch_blob_accessed(&cid, old).await.unwrap();
+    let window = client
+        .get_blob_range(&cid, 1_000..2_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(window, data[1_000..2_000]);
+    assert!(
+        accessed(&cid).await > old,
+        "fitting range read refreshes recency"
+    );
+
+    assert_eq!(
+        (after_whole_refusal, after_ref_refusal, after_range_refusal),
+        (old, old, old),
+        "refused responses (whole, reference, range) must not refresh recency"
+    );
+}
+
+/// Both embedded and connected reads verify stored content, including a
+/// windowed range whose persisted Bao outboard no longer matches the file.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_blob_corrupted_disk_refused_locally_and_over_service() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket_path = dir.path().join("test.sock");
+    let backend = eidetica::backend::database::Sqlite::open(dir.path().join("test.db"))
+        .await
+        .unwrap();
+    let (instance, _admin) =
+        Instance::create_backend(Box::new(backend), NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let (_tx, rx) = watch::channel(());
+    let server = ServiceServer::bind(instance.clone(), socket_path.clone())
+        .await
+        .unwrap();
+    tokio::spawn(server.run(rx));
+    let (client, _root, _identity) = setup_db(&instance, &socket_path, "blobuser").await;
+
+    let mut data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let cid = instance.put_blob(data.clone()).await.unwrap();
+    // Prove a positive window before changing the file behind the backend.
+    assert_eq!(
+        client.get_blob_range(&cid, 40_000..40_123).await.unwrap(),
+        Some(data[40_000..40_123].to_vec())
+    );
+    data[40_000] ^= 0xff;
+    let file = crate::helpers::only_blob_file(&dir.path().join("test.db.blobs"));
+    std::fs::write(file, &data).unwrap();
+
+    for (reader, remote) in [(&instance, false), (&client, true)] {
+        let err = reader
+            .get_blob(&cid)
+            .await
+            .expect_err("corrupt whole read must fail");
+        if remote {
+            // The service's generic error envelope preserves module/kind in
+            // the message for variants without typed client reconstruction.
+            assert!(
+                matches!(err, eidetica::Error::Io(ref io)
+                    if io.to_string().starts_with("[backend::BlobHashMismatch]")),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, eidetica::Error::Backend(ref b)
+                if matches!(**b, eidetica::backend::BackendError::BlobHashMismatch { .. })),
+                "{err:?}"
+            );
+        }
+        let err = reader
+            .get_blob_range(&cid, 40_000..40_123)
+            .await
+            .expect_err("corrupt window must fail");
+        if remote {
+            assert!(
+                matches!(err, eidetica::Error::Io(ref io)
+                    if io.to_string().starts_with("[backend::BlobStreamInvalid]")),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, eidetica::Error::Backend(ref b)
+                if matches!(**b, eidetica::backend::BackendError::BlobStreamInvalid { .. })),
+                "{err:?}"
+            );
+        }
+        // A different, intact window remains readable without whole-loading.
+        assert_eq!(
+            reader.get_blob_range(&cid, 70_000..70_123).await.unwrap(),
+            Some(data[70_000..70_123].to_vec())
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_blob_gc_unowned_over_service() {
+    let (socket, _tx, server, _dir) = start_test_server().await;
+    let (client, _, _) = setup_db(&server, &socket, "blobuser").await;
+    let cid = client.put_blob(b"cache bytes".to_vec()).await.unwrap();
+    server.backend().clear_derived_store_state().await.unwrap();
+    assert_eq!(
+        client
+            .gc_blobs(eidetica::GcOptions::default())
+            .await
+            .unwrap()
+            .evicted_count,
+        0
+    );
+    assert_eq!(
+        client.get_blob(&cid).await.unwrap(),
+        Some(b"cache bytes".to_vec())
+    );
+    let report = client
+        .gc_blobs(eidetica::GcOptions {
+            min_age_ms: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.evicted_count, 1);
+    assert_eq!(report.reclaimed_bytes, 11);
+    assert!(client.get_blob(&cid).await.unwrap().is_none());
+    assert!(server.get_blob(&cid).await.unwrap().is_none());
 }

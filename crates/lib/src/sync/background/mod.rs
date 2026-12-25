@@ -4,7 +4,7 @@
 //! in a single background thread, removing circular dependency issues and providing
 //! automatic retry, periodic sync, and reconnection handling.
 
-use std::{sync::Arc, time::Duration};
+use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{mpsc, oneshot},
@@ -43,8 +43,10 @@ pub enum SyncCommand {
     SendEntries { peer: PeerId, entries: Vec<Entry> },
     /// Trigger immediate sync with a peer
     SyncWithPeer { peer: PeerId },
-    /// Shutdown the background engine
-    Shutdown,
+    /// Stop all sync listeners and exit without running another loop iteration.
+    Shutdown {
+        response: oneshot::Sender<Result<()>>,
+    },
 
     // Transport management
     /// Add a named transport to the transport manager
@@ -122,7 +124,7 @@ impl std::fmt::Debug for SyncCommand {
             Self::SyncWithPeer { peer } => {
                 f.debug_struct("SyncWithPeer").field("peer", peer).finish()
             }
-            Self::Shutdown => write!(f, "Shutdown"),
+            Self::Shutdown { .. } => write!(f, "Shutdown"),
             Self::AddTransport {
                 name, transport, ..
             } => f
@@ -337,10 +339,10 @@ impl BackgroundSync {
             loop {
                 tokio::select! {
                     // Handle commands from frontend
-                    Some(cmd) = self.command_rx.recv() => {
-                        if let Err(e) = self.handle_command(cmd).await {
-                            // Log errors but continue running - background sync should be resilient
-                            tracing::error!("Background sync command error: {e}");
+                    command = self.command_rx.recv() => {
+                        let Some(cmd) = command else { break };
+                        if self.handle_command(cmd).await.is_break() {
+                            break;
                         }
                     }
 
@@ -375,22 +377,16 @@ impl BackgroundSync {
                                 periodic_sync.tick().await; // Skip initial tick
                             }
                     }
-
-                    // Channel closed, shutdown
-                    else => {
-                        // Normal shutdown when channel closes
-                        info!("Background sync engine shutting down");
-                        break;
-                    }
                 }
             }
+            info!("Background sync engine shutting down");
         }
         .instrument(info_span!("background_sync"))
         .await
     }
 
     /// Handle a single command from the frontend
-    async fn handle_command(&mut self, command: SyncCommand) -> Result<()> {
+    async fn handle_command(&mut self, command: SyncCommand) -> ControlFlow<()> {
         match command {
             SyncCommand::SendEntries { peer, entries } => {
                 if let Err(e) = self.send_to_peer(&peer, entries.clone()).await {
@@ -556,12 +552,13 @@ impl BackgroundSync {
                 let _ = response.send(result);
             }
 
-            SyncCommand::Shutdown => {
-                // Shutdown command received - exit cleanly
-                return Err(SyncError::Network("Shutdown requested".to_string()).into());
+            SyncCommand::Shutdown { response } => {
+                let result = self.stop_server(None).await;
+                let _ = response.send(result);
+                return ControlFlow::Break(());
             }
         }
-        Ok(())
+        ControlFlow::Continue(())
     }
 
     /// Select among already-filtered outbound addresses, proving the expected identity.
