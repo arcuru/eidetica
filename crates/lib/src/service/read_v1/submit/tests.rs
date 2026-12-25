@@ -959,12 +959,13 @@ async fn test_v1_submit_connection_age_drains_inflight_admission() {
     timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
 }
 
-async fn connected_submit_error(
+async fn with_connected_submit<T>(
     instance: &Instance,
     db: &Database,
     key: PrivateKey,
     writes: impl Writes<SubmitStream = Frames>,
-) -> CommitError {
+    run: impl AsyncFnOnce(Database, ReadClient, Arc<AtomicUsize>) -> T,
+) -> T {
     let dir = tempfile::tempdir().unwrap();
     let legacy_path = dir.path().join("legacy.sock");
     let legacy = ServiceServer::bind(instance.clone(), &legacy_path)
@@ -999,33 +1000,8 @@ async fn connected_submit_error(
             }),
     );
     let client = ReadClient::connect(&path).await.unwrap();
-    let tx = remote.new_transaction_v1(&client).await.unwrap();
-    tx.get_store::<DocStore>("notes")
-        .await
-        .unwrap()
-        .set("key", "value")
-        .await
-        .unwrap();
+    let result = run(remote, client, attempts).await;
 
-    let err = timeout(TEST_TIMEOUT, tx.clone().commit())
-        .await
-        .unwrap()
-        .unwrap_err();
-    let Error::Transaction(tx_err) = err else {
-        panic!("expected transaction error, got {err:?}")
-    };
-    let TransactionError::V1Submit(submit_err) = *tx_err else {
-        panic!("expected v1 submit error, got {tx_err:?}");
-    };
-    assert!(
-        timeout(TEST_TIMEOUT, tx.commit())
-            .await
-            .unwrap()
-            .unwrap_err()
-            .is_already_committed()
-    );
-
-    drop(client);
     drop(stop);
     timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
     drop(stop_legacy);
@@ -1034,8 +1010,118 @@ async fn connected_submit_error(
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(attempts.load(Relaxed), 1);
-    submit_err
+    result
+}
+
+async fn connected_submit_error(
+    instance: &Instance,
+    db: &Database,
+    key: PrivateKey,
+    writes: impl Writes<SubmitStream = Frames>,
+) -> CommitError {
+    with_connected_submit(
+        instance,
+        db,
+        key,
+        writes,
+        async |remote, client, attempts| {
+            let tx = remote.new_transaction_v1(&client).await.unwrap();
+            tx.get_store::<DocStore>("notes")
+                .await
+                .unwrap()
+                .set("key", "value")
+                .await
+                .unwrap();
+
+            let err = timeout(TEST_TIMEOUT, tx.clone().commit())
+                .await
+                .unwrap()
+                .unwrap_err();
+            let Error::Transaction(tx_err) = err else {
+                panic!("expected transaction error, got {err:?}")
+            };
+            let TransactionError::V1Submit(submit_err) = *tx_err else {
+                panic!("expected v1 submit error, got {tx_err:?}");
+            };
+            assert!(
+                timeout(TEST_TIMEOUT, tx.commit())
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is_already_committed()
+            );
+            assert_eq!(attempts.load(Relaxed), 1);
+            submit_err
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_connected_v1_transaction_rejects_entry_too_large_for_legacy_readback() {
+    use crate::service::protocol::MAX_FRAME_SIZE;
+
+    let (instance, db, key) = database_fixture(Box::new(InMemory::new())).await;
+    let before = db.snapshot().await.unwrap();
+    let writes = SubmitService::new(instance.clone(), PRODUCER);
+    with_connected_submit(
+        &instance,
+        &db,
+        key,
+        writes,
+        async |remote, client, attempts| {
+            let tx = remote.new_transaction_v1(&client).await.unwrap();
+            // Fits the canonical Submit limit, but each `x` is `120,` in the legacy
+            // JSON byte array, so the GetEntry response is over the frame cap.
+            tx.get_store::<DocStore>("notes")
+                .await
+                .unwrap()
+                .set("large", "x".repeat((MAX_FRAME_SIZE as usize / 4) + 1))
+                .await
+                .unwrap();
+            let result = timeout(Duration::from_secs(30), tx.clone().commit())
+                .await
+                .unwrap();
+            if let Ok(id) = &result {
+                let readback = timeout(Duration::from_secs(30), remote.get_entry(id))
+                    .await
+                    .unwrap();
+                assert!(readback.is_err(), "fixture must exceed legacy GetEntry");
+                panic!(
+                    "Submit admitted {id}, but legacy GetEntry failed: {}",
+                    readback.unwrap_err()
+                );
+            }
+            assert!(
+                matches!(result, Err(Error::Transaction(ref err))
+            if matches!(**err, TransactionError::ConnectedEntryTooLarge { limit: MAX_FRAME_SIZE })),
+                "expected local GetEntry limit, got {result:?}"
+            );
+            assert!(tx.commit().await.unwrap_err().is_already_committed());
+            assert_eq!(attempts.load(Relaxed), 0);
+            assert_eq!(db.snapshot().await.unwrap(), before);
+            assert_eq!(db.get_all_entries().await.unwrap().len(), 1);
+            assert_eq!(remote.snapshot().await.unwrap(), before);
+
+            // The same connected handle can still commit and read a Verified Entry.
+            let tx = remote.new_transaction_v1(&client).await.unwrap();
+            tx.get_store::<DocStore>("notes")
+                .await
+                .unwrap()
+                .set("small", "value")
+                .await
+                .unwrap();
+            let id = tx.commit().await.unwrap();
+            assert_eq!(attempts.load(Relaxed), 1);
+            assert_eq!(remote.get_entry(&id).await.unwrap().id(), id);
+            assert_eq!(remote.snapshot().await.unwrap().tips(), &[id]);
+            let tx = remote.new_transaction_v1(&client).await.unwrap();
+            let notes = tx.get_store::<DocStore>("notes").await.unwrap();
+            assert_eq!(notes.get_string("small").await.unwrap(), "value");
+            assert_eq!(notes.try_get("large").await.unwrap(), None);
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

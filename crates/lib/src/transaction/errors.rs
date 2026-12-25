@@ -29,6 +29,11 @@ pub enum TransactionError {
     #[error("transaction submission: {0}")]
     V1Submit(#[source] crate::service::read_v1::CommitError),
 
+    /// The signed Entry cannot fit in the connected handle's legacy GetEntry response.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    #[error("transaction entry exceeds the connected GetEntry frame limit ({limit} bytes)")]
+    ConnectedEntryTooLarge { limit: u32 },
+
     /// Transaction has already been committed and cannot be used again
     #[error("Transaction has already been committed")]
     TransactionAlreadyCommitted,
