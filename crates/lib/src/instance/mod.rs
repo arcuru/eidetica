@@ -204,7 +204,8 @@ pub(crate) struct InstanceInternal {
     /// What this running Instance observed while fetching wanted blobs.
     blob_fetch: Arc<std::sync::Mutex<wanted_blobs::BlobFetchState>>,
     blob_fetch_slots: Arc<tokio::sync::Semaphore>,
-    blob_runner: std::sync::OnceLock<wanted_blobs::WantedBlobRunner>,
+    // Terminal drain can win initialization (None), or join the sole runner.
+    blob_runner: std::sync::OnceLock<Option<wanted_blobs::WantedBlobRunner>>,
 }
 
 impl std::fmt::Debug for InstanceInternal {

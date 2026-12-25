@@ -167,6 +167,48 @@ async fn assert_engine_stops_blob_work(explicit: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn blob_shutdown_joins_automatic_publication_before_snapshot() -> Result<()> {
+    let (instance, mut account) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await?;
+    let db = account
+        .create_database(crate::crdt::Doc::new(), &account.get_default_key()?)
+        .await?;
+    db.share().await?;
+    instance.enable_sync().await?;
+    let sync = instance.sync().unwrap();
+    let (started, _starts) = mpsc::unbounded_channel();
+    sync.add_transport("fixture", Box::new(Transport(started)))
+        .await?;
+    let peer = crate::auth::crypto::generate_keypair().1;
+    sync.register_peer(&peer, None).await?;
+    sync.add_peer_address(&peer, address("held")).await?;
+    sync.add_tree_sync(&peer, db.root_id()).await?;
+    let cid = ID::from_bytes(b"held");
+    let gate = instance.gate_next_wanted_write();
+    db.set_wanted_blobs([cid.clone()]).await?;
+    let publication = timeout(SHORT, gate).await.unwrap().unwrap();
+    timeout(SHORT, sync.stop_server_for_shutdown())
+        .await
+        .unwrap()?;
+    timeout(SHORT, sync.drain_peer_work_for_shutdown())
+        .await
+        .unwrap();
+    assert!(
+        publication.is_closed(),
+        "publication outlived terminal drain"
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("snapshot");
+    instance.snapshot_to_path(&path)?;
+    let reopened = Instance::open_backend(Box::new(InMemory::load_from_file(path).await?)).await?;
+    let owner = reopened.login_account("owner", "").await?;
+    assert_eq!(owner.wanted_blobs(db.root_id()).await?, vec![cid.clone()]);
+    assert!(reopened.get_blob_local(&cid).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn blob_shutdown_cancels_both_commands() {
     assert_engine_stops_blob_work(true).await;
 }

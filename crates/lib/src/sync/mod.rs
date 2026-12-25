@@ -401,9 +401,13 @@ impl Sync {
     }
 
     /// Close peer work admission and wait for already admitted requests and
-    /// detached handshakes. Call after [`Self::stop_server_for_shutdown`],
+    /// detached handshakes, including automatic blob publication and cleanup.
+    /// Call after [`Self::stop_server_for_shutdown`],
     /// even if stopping the listeners failed, before taking a final snapshot.
     pub async fn drain_peer_work_for_shutdown(&self) {
+        if let Some(instance) = self.instance.upgrade() {
+            instance.drain_wanted_blobs_for_shutdown().await;
+        }
         *self.peer_work_closed.write().await = true;
     }
 
