@@ -216,6 +216,20 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
     );
     let reader = StateReader::new(&instance, &key);
     compare(&reader, &db, false).await?;
+    // Transaction preparation uses live delegation, not the State pointer.
+    let before = ReadContext::at(
+        db.root_id().clone(),
+        db.snapshot().await?,
+        ReadScope::Verified,
+    );
+    assert_eq!(
+        reader
+            .read_store_parents_bounded(&before, SETTINGS, limits())
+            .await?,
+        db.ops()
+            .store_snapshot_at(db.root_id(), SETTINGS, before.snapshot())
+            .await?
+    );
     point_at(&db, child.root_id(), grant.clone()).await?;
     compare(&reader, &db, true).await?;
     let granted = reader.capture(db.root_id(), ReadScope::Verified).await?;
@@ -245,6 +259,13 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
         .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&pubkey).await })
         .await?;
     compare(&reader, &db, true).await?;
+    // Neither the stale adopted pointer nor the pinned grant authorizes this.
+    assert!(matches!(
+        reader
+            .read_store_parents_bounded(&granted, SETTINGS, limits())
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
     point_at(&db, child.root_id(), child.snapshot().await?).await?;
     compare(&reader, &db, false).await?;
 
@@ -255,6 +276,12 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
     );
     compare_doc_error(&reader, &latest, SETTINGS, StateError::Denied).await;
     // Current Read is gone, but the pinned target still adopts the grant.
+    assert!(matches!(
+        reader
+            .read_store_parents_bounded(&granted, SETTINGS, limits())
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
     let native = reader.read_doc(&granted, SETTINGS).await?;
     let bounded = reader
         .read_doc_bounded(&granted, SETTINGS, limits())
@@ -870,7 +897,7 @@ async fn bounded_doc_read_distinguishes_empty_and_missing_only_after_authorizati
 }
 
 #[tokio::test]
-async fn bounded_doc_classifies_unreached_cut_tips_like_native() -> Result<()> {
+async fn bounded_reads_classify_unreached_cut_tips_like_native() -> Result<()> {
     let instance = instance().await?;
     let owner = DatabaseKey::new(generate_keypair().0);
     let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
@@ -906,6 +933,16 @@ async fn bounded_doc_classifies_unreached_cut_tips_like_native() -> Result<()> {
             StateError::InvalidBoundary,
         ),
     ] {
+        assert!(matches!(
+            reader.read_store_parents_bounded(cut, SETTINGS, limits()).await,
+            Err(Error::State(error)) if error == expected
+        ));
+        assert!(matches!(
+            outsider
+                .read_store_parents_bounded(cut, SETTINGS, limits())
+                .await,
+            Err(Error::State(StateError::Denied))
+        ));
         compare_doc_error(&reader, cut, SETTINGS, expected).await;
         compare_doc_error(&outsider, cut, SETTINGS, StateError::Denied).await;
     }
@@ -959,6 +996,100 @@ async fn bounded_doc_classifies_unreached_cut_tips_like_native() -> Result<()> {
         StateError::UnavailableHistory,
     )
     .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_parents_match_native_at_pinned_and_forked_cuts() -> Result<()> {
+    const PAYLOAD: &str = "payload";
+    const UNWRITTEN: &str = "unwritten";
+    let instance = instance().await?;
+    let owner = DatabaseKey::new(generate_keypair().0);
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let reader = StateReader::new(&instance, &owner);
+    let root = db.root_id();
+
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>(PAYLOAD)
+        .await?
+        .set("base", "base")
+        .await?;
+    let base = Snapshot::from([tx.commit().await?]);
+
+    let tx = db.new_transaction_at(&base).await?;
+    tx.get_store::<DocStore>(PAYLOAD)
+        .await?
+        .set("first", "first")
+        .await?;
+    let first = tx.commit().await?;
+    // Advance main without advancing payload, so its frontier is not the main cut.
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("other")
+        .await?
+        .set("value", "other")
+        .await?;
+    let other = tx.commit().await?;
+    let pinned = reader.capture(root, ReadScope::Verified).await?;
+    assert_eq!(pinned.snapshot(), &Snapshot::from([other.clone()]));
+
+    let tx = db.new_transaction_at(&base).await?;
+    tx.get_store::<DocStore>(PAYLOAD)
+        .await?
+        .set("sibling", "later")
+        .await?;
+    let sibling = tx.commit().await?;
+    let latest = reader.capture(root, ReadScope::Verified).await?;
+    assert_eq!(latest.snapshot(), &Snapshot::from([other, sibling.clone()]));
+
+    let pinned_payload = db
+        .ops()
+        .store_snapshot_at(root, PAYLOAD, pinned.snapshot())
+        .await?;
+    let latest_payload = db
+        .ops()
+        .store_snapshot_at(root, PAYLOAD, latest.snapshot())
+        .await?;
+    assert_eq!(pinned_payload, Snapshot::from([first.clone()]));
+    assert_eq!(latest_payload, Snapshot::from([first, sibling]));
+    assert_ne!(pinned_payload, latest_payload);
+    assert_eq!(
+        reader
+            .read_store_parents_bounded(&pinned, PAYLOAD, limits())
+            .await?,
+        pinned_payload
+    );
+
+    for store in [INDEX, SETTINGS, UNWRITTEN] {
+        let native = db
+            .ops()
+            .store_snapshot_at(root, store, pinned.snapshot())
+            .await?;
+        assert_eq!(native.is_empty(), store == UNWRITTEN, "{store}: {native:?}");
+        let bounded = reader
+            .read_store_parents_bounded(&pinned, store, limits())
+            .await?;
+        assert_eq!(bounded, native, "{store}");
+    }
+
+    // The current anchor and requested cut count separately even when equal.
+    let exact_tips = latest.snapshot().len() + latest.snapshot().len() + latest_payload.len();
+    let tip_limits = |max_tips| ReadLimits {
+        max_tips,
+        ..limits()
+    };
+    assert_eq!(
+        reader
+            .read_store_parents_bounded(&latest, PAYLOAD, tip_limits(exact_tips))
+            .await?,
+        latest_payload
+    );
+    let one_short = reader
+        .read_store_parents_bounded(&latest, PAYLOAD, tip_limits(exact_tips - 1))
+        .await;
+    assert!(
+        matches!(one_short, Err(Error::State(StateError::Limit))),
+        "one tip short: {one_short:?}"
+    );
     Ok(())
 }
 
