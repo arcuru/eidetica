@@ -136,6 +136,145 @@ async fn source() -> Result<(Instance, Sync, Database)> {
     Ok((instance, sync, tree))
 }
 
+#[cfg(all(unix, feature = "service-read-v1"))]
+#[tokio::test]
+async fn v1_blob_hints_cannot_authorize_http_or_widen_provider_window()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::{sync::atomic::AtomicUsize, time::Duration};
+
+    use axum::{Router, http::StatusCode, routing::post};
+    use tokio::{net::TcpListener, sync::watch, time::timeout};
+
+    use super::{peer_manager::TREES_SUBTREE, transports::http::HttpTransport};
+    use crate::{
+        DatabaseKey, ID, PrivateKey,
+        crdt::doc::path,
+        service::read_v1::{ReadClient, ReadError, ReadServer},
+        store::DocStore,
+    };
+
+    async fn probe() -> (Address, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Address::http(listener.local_addr().unwrap().to_string());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let range_count = hits.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route(
+                        "/api/v0/blob/has",
+                        post(move || async move {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            r#"{"available":[false]}"#
+                        }),
+                    )
+                    .route(
+                        "/api/v0/blob",
+                        post(move || async move {
+                            range_count.fetch_add(1, Ordering::Relaxed);
+                            (StatusCode::NOT_FOUND, [("x-eidetica-blob", "0")])
+                        }),
+                    ),
+            )
+            .await
+            .unwrap();
+        });
+        (address, hits, task)
+    }
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("route-admin"),
+    )
+    .await?;
+    let key = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+    let root = db.root_id();
+    instance.enable_sync().await?;
+    let sync = instance.sync().unwrap();
+    sync.register_transport("http", HttpTransport::builder())
+        .await?;
+    let (denied_addr, denied_hits, denied_task) = probe().await;
+    let (allowed_addr, allowed_hits, allowed_task) = probe().await;
+    let unconfigured = PrivateKey::generate().public_key();
+    sync.register_peer(&unconfigured, None).await?;
+    sync.add_tree_sync(&unconfigured, root).await?;
+    let txn = sync.sync_tree.new_transaction().await?;
+    // Mimic an existing learned address without the daemon's outbound marker.
+    PeerManager::new(&txn)
+        .add_address(&unconfigured, denied_addr.clone())
+        .await?;
+    txn.commit().await?;
+    let mut allowed = Vec::new();
+    for _ in 0..Sync::MAX_BLOB_PROVIDERS {
+        let peer = PrivateKey::generate().public_key();
+        sync.register_peer(&peer, None).await?;
+        sync.add_tree_sync(&peer, root).await?;
+        sync.add_peer_address(&peer, allowed_addr.clone()).await?;
+        allowed.push(peer);
+    }
+    let outside_window = PrivateKey::generate().public_key();
+    sync.register_peer(&outside_window, None).await?;
+    sync.add_tree_sync(&outside_window, root).await?;
+    sync.add_peer_address(&outside_window, denied_addr).await?;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path).await?;
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let client = ReadClient::connect(&path).await?;
+    let cids = [ID::from_bytes(b"missing")];
+    let hints = [unconfigured.into(), outside_window.clone().into()];
+    assert_eq!(
+        timeout(
+            Duration::from_secs(20),
+            client.database_blob_availability(&key, root, &cids, &hints)
+        )
+        .await??,
+        [false]
+    );
+    assert_eq!(
+        allowed_hits.load(Ordering::Relaxed),
+        Sync::MAX_BLOB_PROVIDERS
+    );
+    assert_eq!(denied_hits.load(Ordering::Relaxed), 0);
+
+    // The scan can now see just one eligible peer, with another beyond the
+    // candidate scan cap. Its definitive no is not a conclusive round.
+    let txn = sync.sync_tree.new_transaction().await?;
+    let trees = txn.get_store::<DocStore>(TREES_SUBTREE).await?;
+    let mut sparse = vec!["invalid key".to_owned(); 255];
+    sparse.extend([allowed[0].to_string(), outside_window.to_string()]);
+    trees
+        .set_path(
+            path!(&root.to_string(), "peer_pubkeys"),
+            serde_json::to_string(&sparse)?,
+        )
+        .await?;
+    txn.commit().await?;
+    assert!(matches!(
+        client.database_blob_availability(&key, root, &cids, &hints).await,
+        Err(ReadError::BlobAvailabilityUnavailable { answered: 1, failures }) if failures.had_no_providers()
+    ));
+    assert!(matches!(
+        client.fetch_blob_range_with_hints(&key, root, &cids[0], 0..1, &hints).await,
+        Err(ReadError::BlobUnavailable { attempt, .. }) if attempt.providers == 1 && attempt.absent == 1
+    ));
+    assert_eq!(
+        allowed_hits.load(Ordering::Relaxed),
+        Sync::MAX_BLOB_PROVIDERS + 2
+    );
+    assert_eq!(denied_hits.load(Ordering::Relaxed), 0);
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task).await???;
+    denied_task.abort();
+    allowed_task.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn route_preference_ticket_and_known_peer_pull() -> Result<()> {
     let (source, source_sync, tree) = source().await?;

@@ -5,6 +5,7 @@
 //! identify the serving incarnation within the locally trusted socket, not an
 //! independently authenticated remote or an independently verified replica.
 
+mod availability;
 mod blob;
 mod client;
 mod delivery;
@@ -15,6 +16,9 @@ pub use client::ReadClient;
 pub use server::ReadServer;
 
 use crate::{ID, state::ReadContext};
+
+/// Maximum number of peer hints per Database blob request, including duplicates.
+pub const MAX_BLOB_PEER_HINTS: usize = 16;
 
 /// Source and exact root cut of a read. Producer identity is local to this
 /// socket peer and server incarnation; it is not a portable trust credential.
@@ -47,6 +51,16 @@ pub enum ReadError {
     BlobUnavailable {
         cid: ID,
         attempt: crate::blob::BlobFetchAttempt,
+    },
+    /// Some positions could not be resolved, or there were no eligible providers.
+    #[error(
+        "Database blob availability is unknown ({answered} providers answered; failures: {failures:?})"
+    )]
+    BlobAvailabilityUnavailable {
+        /// Providers that returned a valid positional answer.
+        answered: u32,
+        /// Outcome counts for failed providers only; `absent` is always zero.
+        failures: crate::blob::BlobFetchAttempt,
     },
     #[error("daemon sync is disabled")]
     BlobSyncDisabled,
