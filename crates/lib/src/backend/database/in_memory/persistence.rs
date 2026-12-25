@@ -217,6 +217,8 @@ impl<'de> Deserialize<'de> for InMemory {
             store_history_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "testing")]
             entry_loads: Default::default(),
+            #[cfg(feature = "testing")]
+            fail_verified_snapshot_for: Default::default(),
             #[cfg(test)]
             read_trace: Mutex::new(None),
             // Derived Store-state namespaces are disposable performance

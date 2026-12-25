@@ -219,6 +219,11 @@ pub enum DatabaseOp {
     /// Read-gated; never accepts client-supplied verification status.
     VerifyEntrySignature { id: ID },
 
+    /// Check current Write authority and the configured signing identity on an
+    /// existing tree without authoring an Entry. Opportunistic verification
+    /// can advance the Verified frontier.
+    CheckWritePermission,
+
     /// Rewrite the daemon's instance metadata (system-DB pointers). Gated by
     /// `Admin` on `_databases` (a daemon-global system tree, resolved
     /// server-side — *not* the request's `root_id`), so the per-tree gate is
@@ -251,7 +256,9 @@ impl DatabaseOp {
     /// database. Operations with special dispatcher gates return advisory roles.
     pub fn required_permission(&self) -> Permission {
         match self {
-            DatabaseOp::SubmitSignedEntry { .. } => Permission::Write(0),
+            DatabaseOp::SubmitSignedEntry { .. } | DatabaseOp::CheckWritePermission => {
+                Permission::Write(0)
+            }
             // Gated against `_databases`, not the request's `root_id`; the
             // dispatcher special-cases this so the value here is advisory.
             DatabaseOp::SetInstanceMetadata { .. } => Permission::Admin(0),
@@ -635,6 +642,7 @@ const DATABASE_OP_VARIANTS: &[&str] = &[
     "GetEntry",
     "VerifiedIndexParents",
     "VerifyEntrySignature",
+    "CheckWritePermission",
     "SetInstanceMetadata",
     "SubscribeWrites",
     "UnsubscribeWrites",
@@ -957,6 +965,7 @@ mod tests {
             r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"BeginTransaction":{"stores":["data"],"scope":"Verified"}}}}"#,
             r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"GetSnapshot":{"scope":"Verified"}}}}"#,
             r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"VerifyEntrySignature":{"id":""}}}}"#,
+            r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":"CheckWritePermission"}}"#,
         ] {
             let IncomingRequest::Known(request) = serde_json::from_str(fixture).unwrap() else {
                 panic!("known fixture was classified Unsupported: {fixture}");

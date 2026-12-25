@@ -21,7 +21,7 @@ use crate::account::system_databases::lookup_account_record;
 use crate::auth::crypto::{PublicKey, generate_challenge, verify_challenge_response};
 use crate::auth::errors::AuthError;
 use crate::auth::types::{Permission, SigKey};
-use crate::auth::validation::permissions::resolve_identity_permission;
+use crate::auth::validation::permissions::{LiveMode, resolve_live_permission};
 use crate::backend::{
     BackendError, CacheScope, StagingToken, StoreStateLifecycle, StoreStateRequest,
     VerificationStatus, private_cache::SIGNER_SCOPE_PREFIX,
@@ -839,7 +839,7 @@ async fn gate_local_login_admin(instance: &Instance, state: &ConnectionState) ->
         &SigKey::from_pubkey(pubkey),
         instance.users_db_id(),
         Permission::Admin(0),
-        true,
+        TreeGate::RequireExisting,
     )
     .await
 }
@@ -1078,8 +1078,8 @@ async fn dispatch_inner(
             // system DBs. It is gated against `_databases` (a server-known
             // tree), not the request's `root_id`, so an instance admin — by
             // construction a user with Admin on `_databases` via the
-            // first-user bootstrap — is required. Fail closed (require_existing
-            // = true): `_databases` always exists on an initialized daemon and
+            // first-user bootstrap — is required. Fail closed: `_databases`
+            // always exists on an initialized daemon and
             // this is never a creation flow, so the create-flow passthrough
             // must not apply (it would let any authenticated user rewrite
             // system-DB pointers if `_databases` were ever unreadable).
@@ -1108,6 +1108,7 @@ async fn dispatch_inner(
             // cancellation drops a connection-, root- and identity-bound handle
             // without needing an active Read grant. Private cache staging and
             // indexed reads require Read, not create-flow passthrough.
+            // An explicit Write check must also fail closed on a missing tree.
             if is_set_metadata {
                 gate_tree_permission(
                     instance,
@@ -1115,29 +1116,30 @@ async fn dispatch_inner(
                     &identity,
                     instance.databases_db_id(),
                     Permission::Admin(0),
-                    true,
+                    TreeGate::RequireExisting,
                 )
                 .await?;
             } else if !is_submit
                 && !has_own_read_gate
                 && !matches!(op, DatabaseOp::UnsubscribeWrites { .. })
             {
-                let require_existing = matches!(
-                    &op,
+                let gate = match &op {
+                    DatabaseOp::CheckWritePermission => TreeGate::CheckWrite,
                     DatabaseOp::BeginStoreStateStaging { .. }
-                        | DatabaseOp::StageStoreStateRecords { .. }
-                        | DatabaseOp::PublishStoreState { .. }
-                        | DatabaseOp::AbortStoreState { .. }
-                        | DatabaseOp::TryVerifiedStoreSnapshot { .. }
-                        | DatabaseOp::VerifiedIndexParents { .. }
-                );
+                    | DatabaseOp::StageStoreStateRecords { .. }
+                    | DatabaseOp::PublishStoreState { .. }
+                    | DatabaseOp::AbortStoreState { .. }
+                    | DatabaseOp::TryVerifiedStoreSnapshot { .. }
+                    | DatabaseOp::VerifiedIndexParents { .. } => TreeGate::RequireExisting,
+                    _ => TreeGate::AllowMissing,
+                };
                 gate_tree_permission(
                     instance,
                     &acting_pubkey,
                     &identity,
                     &root_id,
                     op.required_permission(),
-                    require_existing,
+                    gate,
                 )
                 .await?;
             }
@@ -1213,6 +1215,7 @@ async fn dispatch_database_op(
     op: DatabaseOp,
 ) -> crate::Result<ServiceResponse> {
     match op {
+        DatabaseOp::CheckWritePermission => Ok(ServiceResponse::Ok),
         DatabaseOp::ResolveStoreState { request } => {
             let request = session_store_state_request(request, login_id, &root_id)?;
             let view = match instance.backend().resolve_store_state(&request).await? {
@@ -1461,7 +1464,7 @@ async fn dispatch_database_op(
                         identity,
                         &step.tree,
                         Permission::Read,
-                        false,
+                        TreeGate::AllowMissing,
                     )
                     .await?;
                 }
@@ -1992,7 +1995,7 @@ async fn handle_ticket_bootstrap(
         &SigKey::from_pubkey(&request.auth.key),
         &request.database_id,
         Permission::Read,
-        false,
+        TreeGate::AllowMissing,
     )
     .await?;
 
@@ -2036,11 +2039,19 @@ async fn handle_ticket_bootstrap(
     Ok(ServiceResponse::TicketBootstrapOutcome(outcome))
 }
 
+#[derive(Clone, Copy)]
+enum TreeGate {
+    AllowMissing,
+    RequireExisting,
+    /// Report authority read failures without exposing identity resolution errors.
+    CheckWrite,
+}
+
 /// Resolve `pubkey`'s permission against `tree_id`'s `auth_settings` and reject
 /// the request if the resolved level doesn't cover `required`.
 ///
-/// If the database doesn't exist on this daemon yet and `require_existing`
-/// is false, the gate passes through so the dispatched op surfaces its own
+/// With `AllowMissing`, if the database doesn't exist on this daemon yet,
+/// the gate passes through so the dispatched op surfaces its own
 /// response (NotFound, empty result, or — for write coordination — a
 /// no-op). This is what keeps the legitimate "create a new database" flow
 /// working: `Database::create` reads tips on the tree before its root entry
@@ -2049,15 +2060,12 @@ async fn handle_ticket_bootstrap(
 /// "exists but no access"; closing that existence-leak channel is filed as
 /// a follow-up.
 ///
-/// `require_existing = true` flips that to **fail closed**: an absent
-/// target is denied rather than waved through. Used for the
-/// `SetInstanceMetadata` admin gate and private cache staging; neither is
-/// part of database creation.
+/// `RequireExisting` and `CheckWrite` deny an absent target. `CheckWrite`
+/// additionally reports authority read failures as opaque I/O errors, since
+/// callers must distinguish an unavailable check from an actual refusal.
 ///
-/// When the gate does fire, the denial error is the same shape regardless
-/// of which sub-check failed (key not in auth_settings, mismatched hint,
-/// insufficient permission level): no internal detail about *why* leaks
-/// back over the wire.
+/// Identity resolution failures (key not in auth_settings, mismatched hint)
+/// and insufficient permission share the same opaque denial.
 ///
 /// System databases (`_users`, `_databases`, `_sync`, `_instance`) are gated
 /// like any other tree: callers must hold the required permission in the
@@ -2073,7 +2081,7 @@ async fn gate_tree_permission(
     identity: &SigKey,
     tree_id: &ID,
     required: Permission,
-    require_existing: bool,
+    gate: TreeGate,
 ) -> crate::Result<()> {
     let role = match required {
         Permission::Read => "Read",
@@ -2085,26 +2093,72 @@ async fn gate_tree_permission(
             reason: format!("tree {tree_id}: pubkey {pubkey} not permitted for {role}"),
         }))
     };
+    let target_unavailable = |error| {
+        // These reads precede authorization, so only the daemon gets the cause.
+        tracing::debug!(%tree_id, %error, "Could not read live target authority");
+        crate::Error::from(std::io::Error::other(
+            "could not read live target authority",
+        ))
+    };
 
-    if !instance.has_database(tree_id).await {
-        return if require_existing {
-            Err(denied())
-        } else {
+    let exists = match gate {
+        TreeGate::CheckWrite => !instance
+            .backend()
+            .snapshot(tree_id)
+            .await
+            .map_err(target_unavailable)?
+            .is_empty(),
+        _ => instance.has_database(tree_id).await,
+    };
+    if !exists {
+        return if matches!(gate, TreeGate::AllowMissing) {
             Ok(())
+        } else {
+            Err(denied())
         };
     }
 
-    let database = Database::open(instance, tree_id).await?;
-    let auth_settings = database.live_auth_settings().await.map_err(|_| denied())?;
+    let database = match Database::open(instance, tree_id).await {
+        Err(error) if matches!(gate, TreeGate::CheckWrite) => {
+            return Err(target_unavailable(error));
+        }
+        result => result?,
+    };
+    let authority: crate::Result<_> = async {
+        let cut = database.live_auth_snapshot().await?;
+        let auth = database.auth_settings_at(&cut).await?;
+        Ok((cut, auth))
+    }
+    .await;
+    let (cut, auth_settings) = match authority {
+        Ok(authority) => authority,
+        Err(error) if matches!(gate, TreeGate::CheckWrite) => {
+            return Err(target_unavailable(error));
+        }
+        Err(_) => return Err(denied()),
+    };
 
-    let resolved =
-        match resolve_identity_permission(pubkey, identity, &auth_settings, Some(instance)).await {
-            Ok(p) => p,
-            // Resolution failures (key not found, mismatch, etc.) collapse to the
-            // same shape as an insufficient-permission denial, so the client
-            // can't tell whether its identity was unknown or merely too low.
-            Err(_) => return Err(denied()),
-        };
+    let mode = if matches!(gate, TreeGate::CheckWrite) {
+        LiveMode::WriteCheck {
+            tree: tree_id,
+            cut: &cut,
+        }
+    } else {
+        LiveMode::Live
+    };
+    let resolution =
+        resolve_live_permission(pubkey, identity, &auth_settings, Some(instance), mode).await;
+    let resolved = match resolution {
+        Ok(permission) => permission,
+        Err(error) if matches!(gate, TreeGate::CheckWrite) && error.is_io_error() => {
+            // A request may name a configured authority without having Read on
+            // it. Keep backend diagnostics on the daemon, not on the wire.
+            tracing::debug!(%error, "Could not read live delegated authority");
+            return Err(std::io::Error::other("could not read live delegated authority").into());
+        }
+        // Unknown, invalid, or revoked identities all deny opaquely.
+        Err(_) => return Err(denied()),
+    };
 
     let allowed = match required {
         Permission::Read => true,
@@ -2137,7 +2191,7 @@ async fn gate_entry_read(
     entry: &crate::entry::Entry,
 ) -> crate::Result<()> {
     let owning_tree = entry.root().unwrap_or_else(|| entry.id());
-    // create-flow passthrough (false): a Get against a tree not yet
+    // Create-flow passthrough: a Get against a tree not yet
     // registered on this daemon must be waved through, same as the
     // inline-tree-id path.
     gate_tree_permission(
@@ -2146,7 +2200,7 @@ async fn gate_entry_read(
         identity,
         &owning_tree,
         Permission::Read,
-        false,
+        TreeGate::AllowMissing,
     )
     .await
 }
@@ -3030,9 +3084,8 @@ mod tests {
         assert!(!socket_path.exists());
     }
 
-    /// D8 regression: `require_existing` flips the create-flow passthrough
-    /// to fail-closed. An absent target is waved through with `false` (the
-    /// `Database::create` path) but denied with `true` (the
+    /// An absent target is waved through with AllowMissing (the
+    /// `Database::create` path) but denied with RequireExisting (the
     /// `SetInstanceMetadata` admin gate), so an unreadable `_databases`
     /// can't become a fail-open hole.
     #[tokio::test]
@@ -3054,24 +3107,29 @@ mod tests {
             &SigKey::default(),
             &absent,
             Permission::Admin(0),
-            false,
+            TreeGate::AllowMissing,
         )
         .await
         .expect("create-flow passthrough must wave an absent tree through");
 
-        let err = gate_tree_permission(
-            &instance,
-            &pubkey,
-            &SigKey::default(),
-            &absent,
-            Permission::Admin(0),
-            true,
-        )
-        .await
-        .expect_err("require_existing must deny an absent tree");
-        assert!(
-            matches!(&err, crate::Error::Auth(b) if matches!(**b, AuthError::PermissionDenied { .. })),
-            "expected PermissionDenied, got: {err:?}",
-        );
+        for (required, gate) in [
+            (Permission::Admin(0), TreeGate::RequireExisting),
+            (Permission::Write(0), TreeGate::CheckWrite),
+        ] {
+            let err = gate_tree_permission(
+                &instance,
+                &pubkey,
+                &SigKey::default(),
+                &absent,
+                required,
+                gate,
+            )
+            .await
+            .expect_err("the gate must deny an absent tree");
+            assert!(
+                matches!(&err, crate::Error::Auth(b) if matches!(**b, AuthError::PermissionDenied { .. })),
+                "expected PermissionDenied, got: {err:?}",
+            );
+        }
     }
 }
