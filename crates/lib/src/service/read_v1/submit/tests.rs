@@ -32,7 +32,10 @@ use crate::{
 };
 
 use super::{
-    super::tests::{RequestBody, grpc_data},
+    super::{
+        submit_fault::{Completion, CountedWrites, Fault},
+        tests::{RequestBody, grpc_data},
+    },
     writes_server::Writes,
     *,
 };
@@ -92,68 +95,6 @@ impl reads_server::Reads for Capability {
         Err(Status::unimplemented(
             "test fixture only serves capabilities and writes",
         ))
-    }
-}
-
-struct CountedWrites<W> {
-    service: W,
-    attempts: Arc<AtomicUsize>,
-}
-
-#[tonic::async_trait]
-impl<W: Writes> Writes for CountedWrites<W> {
-    type SubmitStream = W::SubmitStream;
-
-    async fn submit(
-        &self,
-        req: Request<Streaming<SubmitInput>>,
-    ) -> Result<Response<Self::SubmitStream>, Status> {
-        self.attempts.fetch_add(1, Relaxed);
-        self.service.submit(req).await
-    }
-}
-
-struct Fault {
-    service: SubmitService,
-    delay_receipt: Option<Arc<(Notify, Notify)>>,
-}
-
-impl Fault {
-    fn lost_ack(service: SubmitService) -> Self {
-        Self {
-            service,
-            delay_receipt: None,
-        }
-    }
-}
-
-#[tonic::async_trait]
-impl Writes for Fault {
-    type SubmitStream = Frames;
-
-    async fn submit(
-        &self,
-        req: Request<Streaming<SubmitInput>>,
-    ) -> Result<Response<Frames>, Status> {
-        let mut body = self.service.submit(req).await?.into_inner();
-        let delay = self.delay_receipt.clone();
-        Ok(Response::new(Box::pin(async_stream::try_stream! {
-            while let Some(frame) = body.next().await {
-                let frame = frame?;
-                let verified = matches!(&frame.frame, Some(Output::End(end)) if end.outcome == i32::from(SubmitOutcome::SubmitVerified));
-                if let Some((ready, release)) = delay.as_deref().filter(|_| verified) {
-                    ready.notify_one();
-                    release.notified().await;
-                }
-                yield frame;
-                if verified && delay.is_none() {
-                    // Commit and its matching receipt are real, but the RPC
-                    // loses its success status before reaching the SDK.
-                    tokio::task::yield_now().await;
-                    Err(Status::unavailable("test: verified reply lost its OK trailers"))?;
-                }
-            }
-        })))
     }
 }
 
@@ -741,7 +682,7 @@ async fn test_v1_submit_sdk_waits_past_old_deadline_for_reply() {
             .add_service(writes_server::WritesServer::new(CountedWrites {
                 service: Fault {
                     service: SubmitService::new(instance, PRODUCER),
-                    delay_receipt: Some(delay.clone()),
+                    completion: Completion::Delayed(delay.clone()),
                 },
                 attempts: attempts.clone(),
             }))

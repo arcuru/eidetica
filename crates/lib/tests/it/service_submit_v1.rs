@@ -3,13 +3,119 @@
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 use eidetica::{
-    Database, DatabaseKey, Instance, NewAccount, Snapshot,
+    Database, DatabaseKey, Error, Instance, NewAccount, Snapshot,
     auth::{AuthKey, Permission, PrivateKey, verify_entry_signature},
+    backend::VerificationStatus,
     crdt::Doc,
-    service::read_v1::{CommitError, ReadClient, ReadServer},
+    service::{
+        ServiceServer,
+        read_v1::{CommitError, ReadClient, ReadServer},
+    },
     store::DocStore,
+    testing::{SubmitFault, SubmitFaultServer},
+    transaction::TransactionError,
 };
 use tokio::{sync::watch, time::timeout};
+
+#[tokio::test]
+async fn test_v1_submit_fault_fixture_refuses_without_mutation() {
+    timeout(
+        Duration::from_secs(20),
+        exercise_submit_fault(SubmitFault::Refuse),
+    )
+    .await
+    .expect("paired Submit refusal timed out")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_v1_submit_fault_fixture_loses_only_verified_replies() {
+    timeout(
+        Duration::from_secs(20),
+        exercise_submit_fault(SubmitFault::LoseAcknowledgement),
+    )
+    .await
+    .expect("paired Submit reply loss timed out")
+    .unwrap();
+}
+
+async fn exercise_submit_fault(fault: SubmitFault) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let (instance, mut owner) = Instance::create_backend(
+        crate::helpers::test_backend().await,
+        NewAccount::passwordless("admin"),
+    )
+    .await?;
+    let db = owner
+        .create_database(Doc::new(), &owner.get_default_key()?)
+        .await?;
+    let legacy = dir.path().join("legacy.sock");
+    let server = ServiceServer::bind(instance.clone(), &legacy).await?;
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let connected = Instance::connect(format!("unix://{}", legacy.display())).await?;
+    let account = connected.login_account("admin", "").await?;
+    let remote = account.open_database(db.root_id()).await?;
+    let path = dir.path().join("v1.sock");
+    let fixture = SubmitFaultServer::start(instance.clone(), &path, fault).await?;
+    let client = ReadClient::connect(&path).await?;
+    let before = db.snapshot().await?;
+    let mut expected = before.clone();
+    let mut uncertain = Vec::new();
+
+    for key in ["first", "second"] {
+        // Each distinct write starts with real signed Capture (also while Submit is full).
+        let tx = remote.new_transaction_v1(&client).await?;
+        tx.get_store::<DocStore>("notes")
+            .await?
+            .set(key, "value")
+            .await?;
+        let err = tx.commit().await.unwrap_err();
+        let Error::Transaction(tx_err) = err else {
+            panic!("expected transaction error, got {err:?}");
+        };
+        match (fault, *tx_err) {
+            (SubmitFault::Refuse, TransactionError::V1Submit(CommitError::Refused)) => {}
+            (
+                SubmitFault::LoseAcknowledgement,
+                TransactionError::V1Submit(CommitError::Uncertain { entry }),
+            ) => {
+                let stored = remote.get_entry(&entry).await?;
+                assert_eq!(stored.id(), entry);
+                assert_eq!(stored.parents()?.as_slice(), expected.tips());
+                assert_eq!(
+                    instance
+                        .backend()
+                        .local_engine()
+                        .expect("fixture owns a local engine")
+                        .get_verification_status(&entry)
+                        .await?,
+                    VerificationStatus::Verified
+                );
+                expected = Snapshot::from([entry.clone()]);
+                uncertain.push(entry);
+            }
+            (fault, err) => panic!("unexpected outcome for {fault:?}: {err:?}"),
+        }
+        assert_eq!(db.snapshot().await?, expected);
+    }
+
+    drop(client);
+    let report = fixture.shutdown().await?;
+    assert_eq!(report.attempts, 2);
+    assert_eq!(report.admitted, uncertain);
+    assert!(!path.exists(), "v1 socket must be removed on shutdown");
+    assert_eq!(db.get_all_entries().await?.len(), 1 + uncertain.len());
+    assert_eq!(remote.snapshot().await?, expected);
+    drop((remote, account, connected, stop));
+    task.await??;
+    assert!(
+        !legacy.exists(),
+        "legacy socket must be removed on shutdown"
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn test_v1_submit_acknowledges_the_exact_signed_entry_at_a_fixed_cut()

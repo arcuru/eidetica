@@ -32,7 +32,7 @@ use super::{
 use submit_frame::Frame as Output;
 use submit_input::Frame as Input;
 
-const ACTIVE_SUBMITS: usize = 4;
+pub(super) const ACTIVE_SUBMITS: usize = 4;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,7 +44,7 @@ pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(
         + CALL_SLACK.as_secs(),
 );
 
-type Frames = Pin<Box<dyn Stream<Item = Result<SubmitFrame, Status>> + Send>>;
+pub(super) type Frames = Pin<Box<dyn Stream<Item = Result<SubmitFrame, Status>> + Send>>;
 
 /// Signed submission failures. Only a completed upload and a matching Verified
 /// receipt followed by clean transport completion acknowledge a commit.
@@ -110,10 +110,14 @@ impl SubmitService {
     }
 
     pub(super) fn rpc(self) -> writes_server::WritesServer<Self> {
-        writes_server::WritesServer::new(self)
-            .max_decoding_message_size(MESSAGE_BYTES)
-            .max_encoding_message_size(MESSAGE_BYTES)
+        writes_rpc(self)
     }
+}
+
+pub(super) fn writes_rpc<W: writes_server::Writes>(service: W) -> writes_server::WritesServer<W> {
+    writes_server::WritesServer::new(service)
+        .max_decoding_message_size(MESSAGE_BYTES)
+        .max_encoding_message_size(MESSAGE_BYTES)
 }
 
 #[tonic::async_trait]

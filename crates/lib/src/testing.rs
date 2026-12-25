@@ -86,6 +86,11 @@ use std::{cell::Cell, future::Future};
 
 use async_trait::async_trait;
 
+#[cfg(all(unix, feature = "testing", feature = "service-read-v1"))]
+pub use crate::service::read_v1::submit_fault::{
+    SubmitFault, SubmitFaultReport, SubmitFaultServer,
+};
+
 use crate::{
     Database, Entry, Instance, NewAccount, Result, Snapshot,
     account::{AccountSession, types::SyncSettings},
