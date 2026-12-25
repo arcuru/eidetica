@@ -195,6 +195,10 @@ impl ReadClient {
             wire::query::Operation::Capture(_) => Vec::new(),
             wire::query::Operation::State(_) => vec![wire::STATE.to_owned()],
             wire::query::Operation::Table(_) => vec![wire::TABLE.to_owned()],
+            // These server extensions have no SDK entry points yet.
+            wire::query::Operation::StoreParents(_) | wire::query::Operation::StoreDoc(_) => {
+                return Err(ReadError::Unsupported);
+            }
         };
         Ok(wire::Query {
             revision: wire::REVISION,
