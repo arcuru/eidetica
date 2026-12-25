@@ -572,13 +572,37 @@ impl AccountSession {
     /// - Returns an error if no SigKey mapping exists
     /// - Returns an error if the key is not in the AccountKeyManager
     pub async fn open_database(&self, root_id: &ID) -> Result<Database> {
-        // No signer choice is possible in a single-key session. Preserve the
-        // ordinary one-probe open when its mapping is already loaded. Wanted
-        // operations still check the current registration independently.
-        if let [only] = self.key_manager.list_key_ids().as_slice()
-            && self.key_mapping(only, root_id)?.is_some()
+        // A session with one key may predate a second key's import. Fold
+        // the live selection check into the usual root probe for direct opens.
+        #[cfg(all(unix, feature = "service"))]
+        if self.caller_state.is_none()
+            && let Some(conn) = self.instance.remote_connection()
+            && let [only] = self.key_manager.list_key_ids().as_slice()
         {
-            return self.open_database_with_key(root_id, only).await;
+            let signer = self.get_signing_key(only)?;
+            conn.register_session_key(&signer).await?;
+            match conn
+                .probe_login_database(&self.login_id, root_id, only.clone())
+                .await
+            {
+                Ok(true) => {
+                    let db = Database::remote_handle(
+                        &self.instance,
+                        conn.with_signer(signer.clone()),
+                        root_id,
+                        SigKey::from_pubkey(only),
+                    );
+                    return Ok(self.with_local_account(db.with_key(signer)));
+                }
+                Ok(false) => (),
+                Err(e) if e.is_not_found() => {
+                    return Err(AccountError::DatabaseAccessPending {
+                        database_id: root_id.clone(),
+                    }
+                    .into());
+                }
+                Err(e) => return Err(e),
+            }
         }
         let key = match self.tracked_database_key(root_id).await? {
             Some(key) => key,
@@ -1712,11 +1736,7 @@ impl AccountSession {
             })?;
         // A key switch preserves the wanted set. Establish possession before
         // publishing the new mapping, even when discovery used the login key.
-        if let Some(info) = &self.account_info
-            && info.credentials.root_key_id != *key_id
-        {
-            self.prove_tracked_key(&tracked.database_id, signer).await?;
-        }
+        self.prove_tracked_key(&tracked.database_id, signer).await?;
         let result = self
             .update_local_state(|state| {
                 Self::map_key_in_state(state, key_id, &tracked.database_id, sigkey.clone())?;
@@ -1742,12 +1762,19 @@ impl AccountSession {
         database: &ID,
         signer: &crate::auth::crypto::PrivateKey,
     ) -> Result<()> {
+        let Some(info) = &self.account_info else {
+            return Ok(());
+        };
+        let key = signer.public_key();
+        if info.credentials.root_key_id == key {
+            return Ok(());
+        }
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.instance.remote_connection() {
             return conn.register_session_key(signer).await;
         }
         self.instance
-            .remember_blob_key(&self.blob_owner(database)?, &signer.public_key())
+            .remember_blob_key(&self.blob_owner(database)?, &key)
             .await
     }
 

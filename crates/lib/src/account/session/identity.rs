@@ -183,6 +183,9 @@ impl AccountSession {
         let identity = self.open_tracked_identity(name, previous).await?;
         let root = &previous.root_id;
         let key_id = &previous.key_id;
+        // Repair can switch a registration with existing wanted pins. Record
+        // the verified member before publishing that choice to automatic retries.
+        self.prove_tracked_key(root, identity.signing_key()).await?;
         let database_key = root.to_string();
         let result = self
             .update_local_state(|state| {

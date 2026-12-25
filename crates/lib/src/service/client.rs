@@ -644,6 +644,28 @@ impl RemoteConnection {
         }
     }
 
+    /// Older daemons need a separate live mapping lookup and root probe.
+    pub(crate) async fn probe_login_database(
+        &self,
+        login_id: &str,
+        database: &ID,
+        signer: PublicKey,
+    ) -> crate::Result<bool> {
+        match self
+            .request(ServiceRequest::ProbeLoginDatabase {
+                login_id: login_id.to_owned(),
+                database: database.clone(),
+                signer,
+            })
+            .await?
+        {
+            ServiceResponse::LoginDatabaseProbed(opened) => Ok(opened),
+            ServiceResponse::Unsupported => Ok(false),
+            ServiceResponse::Error(e) => Err(service_error_to_eidetica_error(e)),
+            other => Err(unexpected_response("LoginDatabaseProbed", &other)),
+        }
+    }
+
     pub(crate) async fn local_account_state(
         &self,
         login_id: &str,
@@ -1620,6 +1642,23 @@ impl RemoteConnection {
         Ok(())
     }
 
+    pub(crate) async fn set_wanted_blobs_as(
+        &self,
+        login_id: &str,
+        database: ID,
+        signer: PublicKey,
+        cids: Vec<ID>,
+    ) -> crate::Result<()> {
+        self.request_ok(ServiceRequest::SetWantedBlobsAs {
+            login_id: login_id.to_owned(),
+            database,
+            signer,
+            cids,
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Read the authenticated login's wanted set for `database`.
     pub(crate) async fn wanted_blobs_remote(
         &self,
@@ -1643,10 +1682,12 @@ impl RemoteConnection {
         &self,
         login_id: &str,
         database: ID,
+        signer: PublicKey,
     ) -> crate::Result<()> {
-        self.request_ok(ServiceRequest::FetchWantedBlobs {
+        self.request_ok(ServiceRequest::FetchWantedBlobsAs {
             login_id: login_id.to_owned(),
             database,
+            signer,
         })
         .await?;
         Ok(())
