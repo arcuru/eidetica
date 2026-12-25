@@ -2402,10 +2402,20 @@ async fn traced_cli(
         .path()
         .join(format!("trace-{}.sock", Uuid::new_v4().simple()));
     let listener = UnixListener::bind(&path).unwrap();
+    let cli = async {
+        let began = Instant::now();
+        let output = run_cli_command(shistory_command(bin, &path), args, stdin).await;
+        (output, began.elapsed())
+    };
+    tokio::pin!(cli);
+    let (client, _) = tokio::select! {
+        accepted = listener.accept() => accepted.unwrap(),
+        (output, _) = &mut cli => panic!("CLI exited before connecting to legacy: {output:?}"),
+    };
+
     let target = daemon.socket.clone();
     let history = history.clone();
     let proxy = async move {
-        let (client, _) = listener.accept().await.unwrap();
         let began = Instant::now();
         let server = UnixStream::connect(target).await.unwrap();
         let (mut client_read, mut client_write) = client.into_split();
@@ -2437,18 +2447,29 @@ async fn traced_cli(
             }
             let _ = server_write.shutdown().await;
         };
-        let responses = tokio::io::copy(&mut server_read, &mut client_write);
-        tokio::select! { () = requests => {}, _ = responses => {} }
+        let responses = async move {
+            let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+        };
+        // A closed response half must not discard requests already sent by the CLI.
+        tokio::join!(requests, responses);
         (roots, history_snapshots, legacy_submits, pre_submit)
     };
-    let cli = async {
-        let began = Instant::now();
-        let output = run_cli_command(shistory_command(bin, &path), args, stdin).await;
-        (output, began.elapsed())
+    let ((output, total), (roots, history_snapshots, legacy_submits, pre_submit)) = tokio::select! {
+        biased;
+        extra = listener.accept() => {
+            extra.unwrap();
+            panic!("unexpected extra legacy connection");
+        }
+        trace = async { tokio::join!(cli, proxy) } => trace,
     };
-    let ((output, total), (roots, history_snapshots, legacy_submits, pre_submit)) =
-        tokio::join!(cli, proxy);
-    std::fs::remove_file(path).unwrap();
+    // The CLI can connect and exit in the same poll. Check the kernel backlog
+    // directly after exit rather than relying on Tokio to deliver readiness first.
+    match listener.into_std().unwrap().accept() {
+        Ok(_) => panic!("unexpected extra legacy connection"),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(err) => panic!("legacy listener accept: {err}"),
+    }
+    std::fs::remove_file(&path).unwrap();
     CaptureTrace {
         output,
         roots,
