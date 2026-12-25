@@ -14,6 +14,7 @@ use table::{DeltaPage, Page};
 
 enum ProjectionRequest<'a> {
     StoreParents,
+    StoreDoc,
     Doc,
     Table(PageRequest<'a>),
     Delta(&'a ReadContext, DeltaRequest<'a>),
@@ -21,6 +22,7 @@ enum ProjectionRequest<'a> {
 
 enum Projection {
     StoreParents(Snapshot),
+    StoreDoc(ComputedDoc),
     Doc(ComputedDoc),
     Table(Page),
     Delta(DeltaPage),
@@ -47,6 +49,25 @@ impl StateReader<'_> {
             .await?
         {
             Projection::StoreParents(parents) => Ok(parents),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Ordinary plaintext Store history as a Doc at this exact Verified main
+    /// cut. Requires current Read at every delegation hop. Like a transaction's
+    /// historical Doc read, this does not consult the Store registry, returns
+    /// an empty Doc when there is no history, and propagates decode errors.
+    pub async fn read_store_doc_bounded(
+        &self,
+        context: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+    ) -> Result<ComputedDoc> {
+        match self
+            .read_bounded_inner(context, store, limits, ProjectionRequest::StoreDoc, |_| {})
+            .await?
+        {
+            Projection::StoreDoc(doc) => Ok(doc),
             _ => unreachable!(),
         }
     }
@@ -121,7 +142,10 @@ impl StateReader<'_> {
             };
             let cold = !matches!(request, ProjectionRequest::Doc);
             let settings = read.settings(&anchor, true, cold).await.map_err(mask)?;
-            let live = matches!(request, ProjectionRequest::StoreParents);
+            let live = matches!(
+                request,
+                ProjectionRequest::StoreParents | ProjectionRequest::StoreDoc
+            );
             let authority = if live {
                 BoundedDelegation::Current(&mut *read.budget)
             } else {
@@ -153,6 +177,17 @@ impl StateReader<'_> {
                         .store_parents(context.snapshot(), store)
                         .await
                         .map(Projection::StoreParents);
+                }
+                ProjectionRequest::StoreDoc => {
+                    if store.is_empty() {
+                        return Err(StateError::UnsupportedProjection.into());
+                    }
+                    let value = read.fold_cold(context.snapshot(), store).await?;
+                    return Ok(Projection::StoreDoc(ComputedDoc {
+                        context: context.clone(),
+                        store: store.to_owned(),
+                        value,
+                    }));
                 }
                 ProjectionRequest::Table(request) => {
                     return read
@@ -315,6 +350,20 @@ impl Read<'_> {
         let ids = rows.into_iter().map(|(id, _)| id).collect();
         self.budget.checkpoint()?;
         Ok(ids)
+    }
+
+    /// Keep only order metadata in the cold walk, then charge each reload
+    /// while folding. No cached state or registration participates.
+    async fn fold_cold(&mut self, cut: &Snapshot, store: &str) -> Result<Doc> {
+        let mut doc = Doc::new();
+        for id in self.ordered_ids(cut, store).await? {
+            let entry = self.load(&id).await?;
+            self.budget.checkpoint()?;
+            if let Ok(data) = entry.data(store) {
+                doc = doc.merge(&Doc::decode(data)?)?;
+            }
+        }
+        Ok(doc)
     }
 
     async fn store_parents(&mut self, cut: &Snapshot, store: &str) -> Result<Snapshot> {
@@ -563,7 +612,7 @@ impl Read<'_> {
 
     async fn settings(&mut self, cut: &Snapshot, current: bool, cold: bool) -> Result<Doc> {
         if cold {
-            self.fold_metadata(cut, SETTINGS).await
+            self.fold_cold(cut, SETTINGS).await
         } else {
             self.fold(cut, SETTINGS, current).await
         }

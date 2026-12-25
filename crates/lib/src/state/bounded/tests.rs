@@ -222,12 +222,25 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
         db.snapshot().await?,
         ReadScope::Verified,
     );
+    let native = db.clone().with_key(key.clone());
+    assert_eq!(native.current_permission().await?, Permission::Read);
     assert_eq!(
         reader
             .read_store_parents_bounded(&before, SETTINGS, limits())
             .await?,
         db.ops()
             .store_snapshot_at(db.root_id(), SETTINGS, before.snapshot())
+            .await?
+    );
+    assert_eq!(
+        reader
+            .read_store_doc_bounded(&before, SETTINGS, limits())
+            .await?
+            .value,
+        native
+            .new_transaction_at(before.snapshot())
+            .await?
+            .get_full_state::<Doc>(SETTINGS)
             .await?
     );
     point_at(&db, child.root_id(), grant.clone()).await?;
@@ -260,6 +273,13 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
         .await?;
     compare(&reader, &db, true).await?;
     // Neither the stale adopted pointer nor the pinned grant authorizes this.
+    assert!(native.current_permission().await.is_err());
+    assert!(matches!(
+        reader
+            .read_store_doc_bounded(&granted, SETTINGS, limits())
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
     assert!(matches!(
         reader
             .read_store_parents_bounded(&granted, SETTINGS, limits())
@@ -1089,6 +1109,117 @@ async fn bounded_store_parents_match_native_at_pinned_and_forked_cuts() -> Resul
     assert!(
         matches!(one_short, Err(Error::State(StateError::Limit))),
         "one tip short: {one_short:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_doc_matches_native_without_registry_at_exact_cut() -> Result<()> {
+    const RAW: &str = "raw";
+    const REGISTERED: &str = "registered";
+    const MALFORMED: &str = "malformed";
+    let instance = instance().await?;
+    let owner = DatabaseKey::new(generate_keypair().0);
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let reader = StateReader::new(&instance, &owner);
+    let base = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    // Like Account.reference, the ordinary path must see historical data
+    // even when no registration exists, and distinguish it from absence.
+    let mut original = Doc::new();
+    original.set("reference", "first");
+    let tx = db.new_transaction_at(base.snapshot()).await?;
+    tx.update_subtree(RAW, original.encode()?).await?;
+    tx.get_store::<DocStore>(REGISTERED)
+        .await?
+        .set("value", "registered")
+        .await?;
+    tx.update_subtree(MALFORMED, b"not a Doc").await?;
+    let written = tx.commit().await?;
+    let pinned = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    // The current auth fold and pinned Doc fold each walk both Entries, then
+    // reload one contributor. The Doc fold cannot reset the auth byte budget.
+    let backend = instance.require_local_engine()?;
+    let (_, root_bytes) = backend.get_bounded(db.root_id(), usize::MAX).await?;
+    let (_, written_bytes) = backend.get_bounded(&written, usize::MAX).await?;
+    let charged_bytes = 3 * (root_bytes + written_bytes);
+    let with_bytes = |max_bytes| ReadLimits {
+        max_bytes,
+        ..limits()
+    };
+    assert_eq!(
+        reader
+            .read_store_doc_bounded(&pinned, RAW, with_bytes(charged_bytes))
+            .await?
+            .value,
+        original
+    );
+    assert!(matches!(
+        reader
+            .read_store_doc_bounded(&pinned, RAW, with_bytes(charged_bytes - 1))
+            .await,
+        Err(Error::State(StateError::Limit))
+    ));
+
+    let mut later = Doc::new();
+    later.set("sibling", "later");
+    let tx = db.new_transaction_at(base.snapshot()).await?;
+    tx.update_subtree(RAW, later.encode()?).await?;
+    tx.commit().await?;
+    let latest = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    let native_base = db.new_transaction_at(base.snapshot()).await?;
+    let absent = reader.read_store_doc_bounded(&base, RAW, limits()).await?;
+    assert_eq!(absent.context, base);
+    assert_eq!(absent.value, native_base.get_full_state::<Doc>(RAW).await?);
+    assert!(absent.value.is_empty());
+
+    let native_pinned = db.new_transaction_at(pinned.snapshot()).await?;
+    for store in [RAW, REGISTERED, SETTINGS, INDEX] {
+        let bounded = reader
+            .read_store_doc_bounded(&pinned, store, limits())
+            .await?;
+        assert_eq!(bounded.context, pinned);
+        assert_eq!(bounded.store, store);
+        assert_eq!(
+            bounded.value,
+            native_pinned.get_full_state::<Doc>(store).await?
+        );
+        assert!(!bounded.value.is_empty(), "{store}");
+        if store == RAW {
+            assert_eq!(bounded.value, original);
+        }
+    }
+    assert_eq!(latest.snapshot().len(), 2);
+    let native_latest = db.new_transaction_at(latest.snapshot()).await?;
+    let bounded = reader
+        .read_store_doc_bounded(&latest, RAW, limits())
+        .await?;
+    assert_eq!(
+        bounded.value,
+        native_latest.get_full_state::<Doc>(RAW).await?
+    );
+    assert_eq!(bounded.value, original.merge(&later)?);
+
+    assert!(matches!(
+        native_pinned.get_full_state::<Doc>(MALFORMED).await,
+        Err(Error::Serialize(_))
+    ));
+    assert!(matches!(
+        reader
+            .read_store_doc_bounded(&pinned, MALFORMED, limits())
+            .await,
+        Err(Error::Serialize(_))
+    ));
+    compare_doc_error(&reader, &base, RAW, StateError::StoreNotFound).await;
+    compare_doc_error(&reader, &pinned, RAW, StateError::StoreNotFound).await;
+    assert_eq!(
+        reader
+            .read_doc_bounded(&pinned, REGISTERED, limits())
+            .await?
+            .value,
+        native_pinned.get_full_state::<Doc>(REGISTERED).await?
     );
     Ok(())
 }
