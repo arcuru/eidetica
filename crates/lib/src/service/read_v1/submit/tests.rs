@@ -1020,6 +1020,56 @@ async fn test_v1_submit_proof_lease_expires_without_response_polling() {
     assert_eq!(db.verified_frontier().await.unwrap(), before);
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_v1_submit_rejects_half_close_after_upload_deadline() {
+    let (instance, db, key, entry) = fixture().await;
+    let bytes = entry.canonical_bytes().unwrap();
+    let header = header(&db, &key, &entry, &bytes);
+    let before = db.verified_frontier().await.unwrap();
+    let (finished, mut progress) = mpsc::unbounded_channel();
+    let mut service = SubmitService::new(instance, PRODUCER);
+    service.progress = Some(finished);
+    let (send, recv) = mpsc::channel(4);
+    let push = |frame| {
+        send.try_send(Ok(http_body::Frame::data(grpc_data(input(frame)))))
+            .unwrap();
+    };
+    push(Input::Header(header.clone()));
+    let decoder = tonic_prost::ProstCodec::<SubmitFrame, SubmitInput>::default().decoder();
+    let request = Streaming::new_request(decoder, RequestBody(recv), None, Some(MESSAGE_BYTES));
+    let mut response = service
+        .submit(Request::new(request))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(Output::Challenge(nonce)) = response.next().await.unwrap().unwrap().frame else {
+        panic!("expected submission challenge");
+    };
+    push(Input::Signature(key.sign(&transcript(&header, &nonce))));
+    push(Input::Data(bytes.into()));
+    push(Input::Finish(SubmitFinish {}));
+    assert!(futures_util::poll!(response.next()).is_pending());
+    assert_eq!(progress.try_recv().unwrap(), Progress::Finish);
+    assert_eq!(service.active.available_permits(), ACTIVE_SUBMITS - 1);
+
+    // Finish was timely, but the half-close is ready only after the deadline.
+    advance(UPLOAD_TIMEOUT + Duration::from_millis(1)).await;
+    drop(send);
+    assert_eq!(
+        response.next().await.unwrap().unwrap_err().code(),
+        Code::DeadlineExceeded
+    );
+    assert_eq!(service.active.available_permits(), ACTIVE_SUBMITS);
+    assert!(response.next().await.is_none());
+    assert!(
+        db.get_entry(entry.id_ref())
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert_eq!(db.verified_frontier().await.unwrap(), before);
+}
+
 fn header(db: &Database, key: &PrivateKey, entry: &Entry, bytes: &[u8]) -> SubmitHeader {
     SubmitHeader {
         revision: REVISION,
