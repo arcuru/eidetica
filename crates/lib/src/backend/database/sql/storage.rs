@@ -1168,12 +1168,12 @@ pub async fn get_store(backend: &SqlxBackend, tree: &ID, store: &str) -> Result<
 // === Instance Metadata ===
 
 /// Get instance metadata if it exists.
-pub async fn get_instance_metadata(backend: &SqlxBackend) -> Result<Option<InstanceMetadata>> {
-    let pool = backend.pool();
-
+pub(super) async fn get_instance_metadata<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+) -> Result<Option<InstanceMetadata>> {
     let row: Option<(String,)> =
         sqlx::query_as("SELECT data FROM instance_metadata WHERE singleton = 1")
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await
             .sql_context("Failed to get instance metadata")?;
 

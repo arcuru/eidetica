@@ -46,7 +46,7 @@ impl ReadServer {
     pub async fn bind(instance: Instance, path: impl Into<PathBuf>) -> crate::Result<Self> {
         instance.require_local_engine()?;
         Ok(Self {
-            socket: BoundSocket::bind(path.into()).await?,
+            socket: BoundSocket::bind(&instance, path.into()).await?,
             service: ReadService {
                 instance,
                 producer: *uuid::Uuid::new_v4().as_bytes(),

@@ -176,6 +176,98 @@ truncate a WAL of at least 4 MiB without waiting for a reader or writer to
 release its lock. If the backend is busy, they try again at the next pass.
 They do not run full `VACUUM` or maintain the separate Derived cache file.
 
+### `account` (offline account maintenance)
+
+Stop the daemon and any other process using the store first. Account maintenance
+requires exclusive ownership of an existing SQLite or PostgreSQL instance. Use
+the daemon's storage flags, including `--device-key-dir` if configured. JSON
+InMemory stores are not supported. These commands do not use the daemon socket.
+
+```bash
+eidetica account --data-dir ./data --username alice inventory --json
+eidetica account --data-dir ./data --username alice grant-admin bob
+eidetica account --data-dir ./data --username bob revoke-admin alice
+eidetica account --data-dir ./data --username alice change-password
+```
+
+Inventory reports login IDs, names, status, Account roots and public login keys.
+It lists active direct admin keys on each system tree separately (including keys
+with no login, but excluding the instance device key). Inventory does not change
+roles or credentials; signing in uses the usual login bookkeeping.
+
+Grant a replacement admin first, then sign in as that distinct login to revoke
+the old login's admin role. Self-demotion and changes to a named login whose
+signing key is shared by another login are refused. The two system trees commit
+separately. If a change is interrupted, inspect inventory and rerun the command
+as a login with admin on both trees. Revocation does not remove the login, its
+Account, or access to tracked application databases.
+
+Passwords are prompted without echo. On Unix, `--password-file` (before the
+subcommand) and `change-password --new-password-file` accept files owned by the
+invoking user with mode `0400` or `0600`. Each must contain one nonempty UTF-8
+line, at most 4096 bytes including an optional trailing newline. Passwordless
+logins use an empty response at the current-password prompt. These commands take
+no plaintext passwords in arguments or environment variables.
+
+`change-password` rewraps stored credentials, not the password file itself.
+After success, update or replace any private client password files before
+restarting clients. The login ID, keys, Account root and tracked databases stay
+the same. Rewrapping does not invalidate already unlocked keys or old backups.
+
+To rotate an ordinary login's signing key, read its current public key from
+`inventory`. If it holds instance admin on either system tree, first use a
+separate admin login to demote it. A login that shares its key with another
+login or does not have direct Admin on its Account cannot rotate this way.
+
+```bash
+eidetica account --data-dir ./data --username alice stage-key-rotation --old-key "$old"
+eidetica account --data-dir ./data --username alice finish-key-rotation --old-key "$old" --new-key "$new"
+```
+
+Set `$new` to the public key printed by the first command. Keep both public IDs.
+The second command grants the replacement the old key's direct Account role,
+switches the native login anchor, then revokes the old direct grant. If you lose
+the first command's output, rerun it with the **original** old ID; it returns the
+same replacement. If finishing is interrupted, rerun the second command with
+the same pair and the current password, even if inventory now shows the new ID.
+A finished pair remains retryable until another rotation is staged.
+
+Only one rotation may be pending per installation. Finish it before starting
+the daemon, enabling sync, registering logins, changing instance-admin roles,
+or downgrading to a release that does not understand the rotation record. Keep
+independent changes to the Account's Auth paused until completion; a conflicting
+grant causes rotation to stop rather than overwrite it. Grant instance admin
+again separately if needed. If service or sync startup failed or was cancelled,
+drop all handles and reopen the installation offline before attempting rotation.
+
+**Reconciling an Auth conflict.** A conflict is not a transient write failure.
+Keep the installation offline and preserve the receipt and both public IDs.
+Use `inventory` to identify the current login anchor. With an independently
+trusted Account admin, inspect the verified Account settings and compare the
+direct grants with the original name and Admin priority at staging. Investigate
+any unexpected revocation before authorizing a correction. Use an embedded
+Account database transaction (`get_settings().set_auth_key` and `commit`),
+not an instance-admin grant, to correct only the approved discrepancy:
+
+- **Old anchor:** the old grant must still be active and unchanged. The new
+  grant may be absent or an exact active copy of the old grant.
+- **New anchor:** the new grant must be an exact active copy. The old record
+  must retain the original name and priority; leave it revoked if already
+  revoked. Do not reactivate it to finish rotation.
+
+Verify the corrected settings and rerun `finish-key-rotation` with the same
+pair. If the anchor is neither key, the original role cannot be established,
+or no trusted signer can authorize the correction, stop and seek recovery
+from the Account owner. Never delete the receipt or force a grant to bypass
+an intentional revocation.
+
+Rotation keeps the login ID, Account root and tracked database mappings. The
+old key stays in the local bundle for existing mappings. Each rotation adds
+one retained private key and its metadata, even for an unmapped key. Rotation does not
+revoke independent database or Identity access, public access, historical
+signatures or copies of private keys. Use separate Auth maintenance on those
+targets if the old key is no longer trusted.
+
 ### `db list`
 
 Lists all user-created databases with their root IDs and tip counts. System databases are excluded.
