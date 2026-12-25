@@ -616,6 +616,12 @@ async fn wanted_read_scenario(grant: ReadGrant, remote: bool) -> eidetica::Resul
     assert_eq!(explicit_hits, warm_hits, "explicit retry hit the provider");
     assert_eq!(retry_hits, warm_hits, "automatic retry hit the provider");
     assert_eq!(account.wanted_blobs(root).await?, wanted);
+    assert_eq!(database.wanted_blobs().await?, wanted);
+    let statuses = database.wanted_blob_status().await?;
+    assert!(statuses.iter().map(|status| &status.cid).eq(&wanted));
+    for status in statuses {
+        assert_eq!(status.is_available(), status.cid == held);
+    }
     client.gc_blobs(COLLECT_ALL).await?;
     assert!(client.get_blob(&held).await?.is_some());
 
@@ -1041,6 +1047,32 @@ async fn blob_wanted_wait_keeps_its_original_set() {
     })
     .await
     .expect("wanted replacement and original blob wait timed out");
+}
+
+#[cfg(all(unix, feature = "service", feature = "testing"))]
+#[tokio::test]
+async fn blob_wanted_unbound_daemon_handle_rejects_before_rpc() -> eidetica::Result<()> {
+    use eidetica::{Error, account::AccountError};
+
+    let (instance, registered) = sharing_registration(vec![]).await;
+    let daemon = Daemon::serve(&instance).await;
+    let client = daemon.client().await;
+    let account = client.login_account("receiver", "").await?;
+    let root = registered.root_id();
+    let unbound = Database::open(&client, root).await?;
+    let conn = client.remote_connection().unwrap();
+    let sent = conn.requests_sent();
+    for error in [
+        unbound.wanted_blobs().await.unwrap_err(),
+        unbound.fetch_wanted_blobs().await.unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::Account(e) if matches!(&*e,
+            AccountError::MissingDatabaseCapability { database_id } if database_id == root)));
+    }
+    assert_eq!(conn.requests_sent(), sent, "unbound handle sent an RPC");
+    drop((conn, unbound, account, client));
+    daemon.stop().await;
+    Ok(())
 }
 
 #[cfg(all(unix, feature = "service"))]
