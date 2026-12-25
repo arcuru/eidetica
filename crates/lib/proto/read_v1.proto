@@ -1,7 +1,7 @@
 syntax = "proto3";
 package eidetica.service.v1;
 
-// Local UDS read adapter. No credential release or server-side signing.
+// Local UDS adapter. No credential release or server-side signing.
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
@@ -12,6 +12,41 @@ service Reads {
   // Server: Challenge, then terminal result and clean OK trailers. A typed
   // failure may terminate before the challenge. No DB or registration scope.
   rpc BlobStatus(stream BlobStatusInput) returns (stream BlobStatusFrame);
+  // One query, then one recorded-root proof and EOF. No session is created.
+  // The server sends one fresh Challenge then one terminal and OK trailers;
+  // failure can terminate early. Replacement is atomic, never chunked.
+  rpc SetWantedBlobs(stream WantedInput) returns (stream WantedFrame);
+  rpc WantedBlobs(stream WantedInput) returns (stream WantedFrame);
+}
+
+message WantedInput {
+  oneof frame {
+    WantedQuery query = 1;
+    bytes signature = 2;
+  }
+}
+message WantedQuery {
+  uint32 revision = 1;
+  string username = 2;
+  string login_id = 3;
+  string database = 4;
+  repeated string cids = 5; // Empty for read. For set, empty releases all.
+}
+message WantedFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    WantedSet complete = 2; // Empty ack for set; normalized list for read.
+    WantedFailure failure = 3;
+  }
+}
+message WantedSet { repeated string cids = 1; }
+enum WantedFailure {
+  WANTED_FAILURE_UNSPECIFIED = 0;
+  WANTED_UNSUPPORTED = 1;
+  WANTED_DENIED = 2;
+  WANTED_LIMIT = 3;
+  WANTED_INVALID = 4;
+  WANTED_NOT_TRACKED = 5;
 }
 
 message CapabilityRequest {}
@@ -20,6 +55,7 @@ message Capabilities {
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
   bool blob_status = 28;
+  bool wanted_blobs = 29; // Both exact-login operations. Missing means unsupported.
 }
 
 message ReadInput {

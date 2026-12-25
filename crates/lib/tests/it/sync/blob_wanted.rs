@@ -1681,6 +1681,147 @@ async fn blob_wanted_replacement_and_late_fetch_do_not_restore_ownership() {
     holder.sync.stop_server().await.unwrap();
 }
 
+#[cfg(all(unix, feature = "service-read-v1"))]
+#[tokio::test]
+async fn blob_wanted_v1_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::{
+        PrivateKey,
+        service::read_v1::{ReadClient, ReadServer},
+    };
+    use tokio::{sync::watch, time::timeout};
+
+    let mut receiver = Node::new("receiver", Transport::Http).await;
+    let database = receiver.database().await;
+    let root = database.root_id();
+    let local = &receiver.instance;
+    receiver
+        .account
+        .admin()
+        .await?
+        .create_account(NewAccount::passwordless("other"))
+        .await?;
+    let mut other = local.login_account("other", "").await?;
+    let key = other.get_default_key()?;
+    let other_db = other.create_database(Doc::new(), &key).await?;
+    let other_root = other_db.root_id();
+
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("wanted-v1.sock");
+    let server = ReadServer::bind(local.clone(), &socket)
+        .await?
+        .with_blob_status()
+        .with_wanted_blobs();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&socket).await?;
+    let account = local.login_account("receiver", "").await?;
+    let signer = PrivateKey::generate();
+    let x_bytes = data("v1 late X");
+    let x = ID::from_bytes(&x_bytes);
+    let y = ID::from_bytes(b"v1 shared Y");
+    let mut original = [x.clone(), y.clone()];
+    original.sort();
+    client.set_wanted_blobs(&account, root, &original).await?;
+    client
+        .set_wanted_blobs(&other, other_root, std::slice::from_ref(&y))
+        .await?;
+
+    // A fresh connection and local login can read the intent before any bytes arrive.
+    drop((client, account));
+    let client = ReadClient::connect(&socket).await?;
+    let mut account = local.login_account("receiver", "").await?;
+    assert_eq!(client.wanted_blobs(&account, root).await?, original);
+    let rows = client.blob_status(&signer, &original).await?;
+    assert_eq!(rows.len(), original.len());
+    for row in rows {
+        assert_eq!(row.state, WantedBlobState::Pending { last_fetch: None });
+    }
+
+    assert_eq!(local.put_blob(b"v1 shared Y".to_vec()).await?, y);
+    let z = local.put_blob(b"v1 first owner only Z".to_vec()).await?;
+    let holder = Node::new("holder", Transport::Http).await;
+    assert_eq!(holder.instance.put_blob(x_bytes.clone()).await?, x);
+    let encoded = SyncHandlerImpl::new(
+        holder.instance.clone(),
+        holder.sync.sync_tree_root_id().clone(),
+    )
+    .serve_blob_range(&x, 0..u64::MAX)
+    .await?
+    .unwrap();
+    let gate = Arc::new(Notify::new());
+    let provider = gated_peer(encoded, gate.clone()).await;
+    link(
+        &receiver.sync,
+        &PrivateKey::generate().public_key(),
+        provider.address.clone(),
+        Some(root),
+    )
+    .await;
+    database.share().await?;
+    eventually("the v1-declared X fetch to reach the provider", || async {
+        provider.hits.load(Ordering::SeqCst) > 0
+    })
+    .await;
+
+    let mut replacement = [y.clone(), z.clone()];
+    replacement.sort();
+    {
+        let wait = client.wait_for_blobs(&signer, &original);
+        tokio::pin!(wait);
+        assert!(
+            timeout(Duration::from_millis(250), &mut wait)
+                .await
+                .is_err()
+        );
+        client
+            .set_wanted_blobs(&account, root, &replacement)
+            .await?;
+        assert_eq!(client.wanted_blobs(&account, root).await?, replacement);
+        assert!(
+            timeout(Duration::from_millis(500), &mut wait)
+                .await
+                .is_err(),
+            "replacing the wanted set must not release the wait or retarget it to available Y and Z"
+        );
+        gate.notify_waiters();
+        gate.notify_one();
+        timeout(WAIT, wait).await??;
+    }
+
+    // Late X completes the original wait, but does not regain ownership.
+    assert_eq!(
+        local.get_blob(&x).await?.as_deref(),
+        Some(x_bytes.as_slice())
+    );
+    assert_eq!(client.wanted_blobs(&account, root).await?, replacement);
+    assert_eq!(local.gc_blobs(COLLECT_ALL).await?.evicted_count, 1);
+    assert!(local.get_blob(&x).await?.is_none());
+    assert!(local.get_blob(&y).await?.is_some());
+    assert!(local.get_blob(&z).await?.is_some());
+
+    account.untrack_database(root).await?;
+    assert!(client.wanted_blobs(&account, root).await?.is_empty());
+    assert_eq!(
+        client.wanted_blobs(&other, other_root).await?,
+        vec![y.clone()]
+    );
+    assert_eq!(local.gc_blobs(COLLECT_ALL).await?.evicted_count, 1);
+    assert!(local.get_blob(&z).await?.is_none());
+    assert!(
+        local.get_blob(&y).await?.is_some(),
+        "the other owner still wants Y"
+    );
+    client.set_wanted_blobs(&other, other_root, &[]).await?;
+    assert_eq!(local.gc_blobs(COLLECT_ALL).await?.evicted_count, 1);
+    assert!(local.get_blob(&y).await?.is_none());
+
+    drop((client, stop));
+    timeout(WAIT, task).await???;
+    receiver.sync.stop_server().await?;
+    holder.sync.stop_server().await?;
+    Ok(())
+}
+
 /// Two registrations of different Accounts want X. Releasing or pausing one
 /// keeps X while the other owns it; releasing the last makes it collectible.
 #[tokio::test]
