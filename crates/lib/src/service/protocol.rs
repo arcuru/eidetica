@@ -442,6 +442,12 @@ pub enum ServiceRequest {
     /// Read only the authenticated login's installation-local state. An
     /// explicit signer connection without a login record has no such scope.
     LocalAccountState { login_id: String },
+    /// Probe a tracked root in one round trip if it still uses this direct key.
+    ProbeLoginDatabase {
+        login_id: String,
+        database: ID,
+        signer: PublicKey,
+    },
     /// Atomic observed-byte replacement within that same login scope.
     ExchangeLocalAccountState {
         login_id: String,
@@ -454,6 +460,20 @@ pub enum ServiceRequest {
         login_id: String,
         database: ID,
         cids: Vec<ID>,
+    },
+    /// Handle-bound replacement. A distinct operation prevents older daemons
+    /// silently ignoring the expected signer on a warm connection.
+    SetWantedBlobsAs {
+        login_id: String,
+        database: ID,
+        signer: PublicKey,
+        cids: Vec<ID>,
+    },
+    /// Handle-bound explicit fetch, with the same signer constraint.
+    FetchWantedBlobsAs {
+        login_id: String,
+        database: ID,
+        signer: PublicKey,
     },
     /// Read that login's wanted blob set for `database`.
     WantedBlobs { login_id: String, database: ID },
@@ -689,6 +709,8 @@ pub enum ServiceResponse {
     LocalAccounts(Vec<String>),
     /// Opaque installation-local state, never a replicated Entry.
     LocalAccountState(Option<Vec<u8>>),
+    /// False means resolve the current mapping and perform a normal open.
+    LoginDatabaseProbed(bool),
     /// Whether observed-byte replacement succeeded.
     LocalAccountStateExchanged(bool),
     /// Result of a ticket bootstrap (response to `TicketBootstrap`).
@@ -704,6 +726,9 @@ const REQUEST_VARIANTS: &[&str] = &[
     "ListLocalAccounts",
     "LocalAccountState",
     "ExchangeLocalAccountState",
+    "ProbeLoginDatabase",
+    "SetWantedBlobsAs",
+    "FetchWantedBlobsAs",
     "SetWantedBlobs",
     "WantedBlobs",
     "FetchWantedBlobs",
@@ -757,6 +782,7 @@ const DATABASE_OP_VARIANTS: &[&str] = &[
 const RESPONSE_VARIANTS: &[&str] = &[
     "LocalAccounts",
     "LocalAccountState",
+    "LoginDatabaseProbed",
     "LocalAccountStateExchanged",
     "SignerChallenge",
     "Blob",

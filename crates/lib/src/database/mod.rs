@@ -523,17 +523,28 @@ impl Database {
         // already been proof-of-possession registered into the connection's
         // session keyset by the caller, so this is the same identity every
         // subsequent read and write on the handle travels as.
-        let ops = Arc::new(RemoteBackend::new(conn, Some(identity)));
-        ops.get(root_id).await?;
-        Ok(Self {
+        let database = Self::remote_handle(instance, conn, root_id, identity);
+        database.ops.get(root_id).await?;
+        Ok(database)
+    }
+
+    /// Construct only after a successful root probe or to perform that probe.
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) fn remote_handle(
+        instance: &Instance,
+        conn: RemoteConnection,
+        root_id: &ID,
+        identity: SigKey,
+    ) -> Self {
+        Self {
             root: root_id.clone(),
             instance: instance.downgrade(),
-            ops,
+            ops: Arc::new(RemoteBackend::new(conn, Some(identity))),
             key: None,
             local_account: None,
             allow_unverified: false,
             writer_scope: None,
-        })
+        }
     }
 
     /// Attach a signing key to this database handle.
@@ -1119,16 +1130,12 @@ impl Database {
     async fn authorize_wanted(&self) -> Result<()> {
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.instance()?.remote_connection() {
-            // The daemon checks registration Read and possession on the
-            // connection. A different handle may already have proved that
-            // key; require this handle to supply it independently.
+            // The daemon checks the supplied signer at admission. Also check
+            // Read through this handle's bound service identity.
             let key = self
                 .key
                 .as_ref()
                 .ok_or(AccountError::InsufficientPermissions)?;
-            if key.public_key() != self.tracked_database().await?.key_id {
-                return Err(AccountError::InsufficientPermissions.into());
-            }
             conn.register_session_key(key.signing_key()).await?;
             self.ops.get(self.root_id()).await?;
             return Ok(());
@@ -1162,10 +1169,20 @@ impl Database {
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = instance.remote_connection() {
             let (login_id, _) = self.account()?;
+            if wanted.is_empty() {
+                return conn
+                    .set_wanted_blobs_remote(login_id, self.root_id().clone(), vec![])
+                    .await;
+            }
+            let key = self
+                .key
+                .as_ref()
+                .ok_or(AccountError::InsufficientPermissions)?;
             return conn
-                .set_wanted_blobs_remote(
+                .set_wanted_blobs_as(
                     login_id,
                     self.root_id().clone(),
+                    key.public_key(),
                     wanted.into_iter().collect(),
                 )
                 .await;
@@ -1237,8 +1254,12 @@ impl Database {
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = instance.remote_connection() {
             let (login_id, _) = self.account()?;
+            let key = self
+                .key
+                .as_ref()
+                .ok_or(AccountError::InsufficientPermissions)?;
             return conn
-                .fetch_wanted_blobs_remote(login_id, self.root_id().clone())
+                .fetch_wanted_blobs_remote(login_id, self.root_id().clone(), key.public_key())
                 .await;
         }
         instance

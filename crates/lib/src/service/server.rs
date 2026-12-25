@@ -901,11 +901,15 @@ async fn local_blob_owner(
     BlobOwner::new(login_id, &account_id)
 }
 
-fn blob_access(state: &ConnectionState) -> crate::Result<BlobAccess<'_>> {
+fn blob_access<'a>(
+    state: &'a ConnectionState,
+    expected: Option<&'a PublicKey>,
+) -> crate::Result<BlobAccess<'a>> {
     match state {
-        ConnectionState::Authenticated { session_keyset, .. } => {
-            Ok(BlobAccess::Session(session_keyset))
-        }
+        ConnectionState::Authenticated { session_keyset, .. } => Ok(BlobAccess::Session {
+            proven: session_keyset,
+            expected,
+        }),
         _ => Err(crate::account::AccountError::InsufficientPermissions.into()),
     }
 }
@@ -925,6 +929,7 @@ async fn dispatch_inner(
                 | ServiceRequest::RegisterLocalAccount { .. }
                 | ServiceRequest::ListLocalAccounts
                 | ServiceRequest::LocalAccountState { .. }
+                | ServiceRequest::ProbeLoginDatabase { .. }
                 | ServiceRequest::ExchangeLocalAccountState { .. }
         )
     {
@@ -1039,6 +1044,26 @@ async fn dispatch_inner(
                 crate::account::local_logins::list(&instance.users_db().await?).await?,
             ))
         }
+        ServiceRequest::ProbeLoginDatabase {
+            login_id,
+            database,
+            signer,
+        } => {
+            require_local_login(state, &login_id)?;
+            let local = crate::account::local_state::read(instance, &login_id).await?;
+            let Some(tracked) = local.databases.get(&database.to_string()) else {
+                return Ok(ServiceResponse::LoginDatabaseProbed(false));
+            };
+            let identity = local.tracked_identity_for_database(tracked, &database)?;
+            if tracked.key_id != signer || identity != SigKey::from_pubkey(&signer) {
+                return Ok(ServiceResponse::LoginDatabaseProbed(false));
+            }
+            // Same possession and owning-tree Read gates as GetEntry.
+            let acting = proven_acting_key(state, &identity)?;
+            let entry = instance.backend().get(&database).await?;
+            gate_entry_read(instance, &acting, &identity, &entry).await?;
+            Ok(ServiceResponse::LoginDatabaseProbed(true))
+        }
         ServiceRequest::LocalAccountState { login_id } => {
             require_local_login(state, &login_id)?;
             Ok(ServiceResponse::LocalAccountState(
@@ -1148,6 +1173,34 @@ async fn dispatch_inner(
         // A wanted set is part of a login's Database registration, so these
         // carry the same login scope as `LocalAccountState`: a connection can
         // only read or change its own login's registrations.
+        ServiceRequest::SetWantedBlobsAs {
+            signer,
+            login_id,
+            database,
+            cids,
+        } => {
+            let owner = local_blob_owner(instance, state, &login_id).await?;
+            instance
+                .set_wanted_blobs_local(
+                    &owner,
+                    &database,
+                    crate::instance::wanted_blobs::normalize_wanted(cids)?,
+                    blob_access(state, Some(&signer))?,
+                )
+                .await?;
+            Ok(ServiceResponse::Ok)
+        }
+        ServiceRequest::FetchWantedBlobsAs {
+            login_id,
+            database,
+            signer,
+        } => {
+            let owner = local_blob_owner(instance, state, &login_id).await?;
+            instance
+                .fetch_registration_blobs(&owner, &database, blob_access(state, Some(&signer))?)
+                .await?;
+            Ok(ServiceResponse::Ok)
+        }
         ServiceRequest::SetWantedBlobs {
             login_id,
             database,
@@ -1159,7 +1212,7 @@ async fn dispatch_inner(
                     &owner,
                     &database,
                     crate::instance::wanted_blobs::normalize_wanted(cids)?,
-                    blob_access(state)?,
+                    blob_access(state, None)?,
                 )
                 .await?;
             Ok(ServiceResponse::Ok)
@@ -1173,7 +1226,7 @@ async fn dispatch_inner(
         ServiceRequest::FetchWantedBlobs { login_id, database } => {
             let owner = local_blob_owner(instance, state, &login_id).await?;
             instance
-                .fetch_registration_blobs(&owner, &database, blob_access(state)?)
+                .fetch_registration_blobs(&owner, &database, blob_access(state, None)?)
                 .await?;
             Ok(ServiceResponse::Ok)
         }
@@ -2687,7 +2740,7 @@ mod tests {
                     .map(|_| ()),
                 conn.set_wanted_blobs_remote(asking_as, root.clone(), vec![])
                     .await,
-                conn.fetch_wanted_blobs_remote(asking_as, root.clone())
+                conn.fetch_wanted_blobs_remote(asking_as, root.clone(), key.clone())
                     .await,
                 conn.request_ok(ServiceRequest::ReleaseUntrackedBlobs {
                     login_id: asking_as.to_owned(),

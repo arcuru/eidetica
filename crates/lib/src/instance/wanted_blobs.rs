@@ -163,7 +163,10 @@ type WantedBlobPlan<'a> = BTreeMap<ID, Vec<&'a Registration>>;
 pub(crate) enum BlobAccess<'a> {
     Key(Option<&'a crate::auth::crypto::PrivateKey>),
     #[cfg(all(unix, feature = "service"))]
-    Session(&'a HashSet<crate::auth::crypto::PublicKey>),
+    Session {
+        proven: &'a HashSet<crate::auth::crypto::PublicKey>,
+        expected: Option<&'a crate::auth::crypto::PublicKey>,
+    },
     Retry,
 }
 
@@ -344,7 +347,9 @@ impl Instance {
         let proven = match access {
             BlobAccess::Key(actual) => actual.is_some_and(|signer| signer.public_key() == *key),
             #[cfg(all(unix, feature = "service"))]
-            BlobAccess::Session(keys) => keys.contains(key),
+            BlobAccess::Session { proven, expected } => {
+                expected.is_none_or(|signer| signer == key) && proven.contains(key)
+            }
             BlobAccess::Retry => {
                 !extra
                     || self
@@ -687,7 +692,13 @@ impl Instance {
         database: &ID,
         access: BlobAccess<'_>,
     ) -> Result<()> {
-        if self.readable_registration(owner, database, access).await? && self.sync().is_some() {
+        // Admit the caller against one selection, serialized with retracking
+        // just like replacement. Release before planning or waiting for slots.
+        let enabled = {
+            let _guard = self.inner.blob_lock.lock().await;
+            self.readable_registration(owner, database, access).await?
+        };
+        if enabled && self.sync().is_some() {
             let registration = (owner.clone(), database.clone());
             let plan = self.plan_registration_blobs(&registration).await?;
             Self::fetch_wanted_plan(&self.downgrade(), plan).await;

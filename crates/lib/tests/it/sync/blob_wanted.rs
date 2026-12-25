@@ -427,6 +427,132 @@ async fn blob_wanted_multiple_keys_daemon() -> eidetica::Result<()> {
     multiple_keys(true).await
 }
 
+#[tokio::test]
+async fn blob_wanted_transition_single_key_open() -> eidetica::Result<()> {
+    let (instance, mut owner) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("receiver"),
+    )
+    .await?;
+    let first = owner.get_default_key()?;
+    let db = owner.create_database(Doc::new(), &first).await?;
+    let root = db.root_id();
+    let early = instance.login_account("receiver", "").await?;
+    #[cfg(all(unix, feature = "service"))]
+    let daemon = Daemon::serve(&instance).await;
+    #[cfg(all(unix, feature = "service"))]
+    let connected = daemon.client().await.login_account("receiver", "").await?;
+    let second = owner.add_private_key(Some("later")).await?;
+    add_auth_key(&db, &second, AuthKey::active(None, Permission::Read)).await;
+    owner
+        .track_database(root, &second, SyncSettings::disabled())
+        .await?;
+    for session in [
+        early,
+        #[cfg(all(unix, feature = "service"))]
+        connected,
+    ] {
+        assert!(matches!(session.open_database(root).await,
+            Err(eidetica::Error::Account(e)) if matches!(e.as_ref(),
+                eidetica::account::AccountError::KeyNotFound { key_id } if *key_id == second.to_string())));
+    }
+    #[cfg(all(unix, feature = "service"))]
+    daemon.stop().await;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn blob_wanted_transition_warm_socket() -> eidetica::Result<()> {
+    let (instance, mut owner) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("receiver"),
+    )
+    .await?;
+    let first = owner.get_default_key()?;
+    let db = owner.create_database(Doc::new(), &first).await?;
+    let root = db.root_id().clone();
+    let second = owner.add_private_key(Some("alternate")).await?;
+    add_auth_key(&db, &second, AuthKey::active(None, Permission::Read)).await;
+    owner
+        .track_database(&root, &second, SyncSettings::disabled())
+        .await?;
+    owner
+        .track_database(&root, &first, SyncSettings::disabled())
+        .await?;
+    let original = ID::from_bytes(b"unchanged");
+    db.set_wanted_blobs([original.clone()]).await?;
+
+    // Forward real traffic. Stop each final request after the handle's
+    // checks but before the daemon can admit it on the warm connection.
+    let daemon = Daemon::serve(&instance).await;
+    let path = daemon.socket.with_file_name("gate.sock");
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    let upstream = daemon.socket.clone();
+    let (pause, mut paused) = tokio::sync::mpsc::channel(1);
+    let proxy = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = UnixStream::connect(upstream).await.unwrap();
+        let hello: Handshake = read_frame(&mut client).await.unwrap().unwrap();
+        write_frame(&mut server, &hello).await.unwrap();
+        let ack: HandshakeAck = read_frame(&mut server).await.unwrap().unwrap();
+        write_frame(&mut client, &ack).await.unwrap();
+        while let Some(request) = read_frame::<_, ServiceRequest>(&mut client).await.unwrap() {
+            if matches!(
+                request,
+                ServiceRequest::SetWantedBlobsAs { .. } | ServiceRequest::FetchWantedBlobsAs { .. }
+            ) {
+                let (resume, wait) = tokio::sync::oneshot::channel();
+                pause.send(resume).await.unwrap();
+                wait.await.unwrap();
+            }
+            write_frame(&mut server, &request).await.unwrap();
+            let response: ServerFrame = read_frame(&mut server).await.unwrap().unwrap();
+            write_frame(&mut client, &response).await.unwrap();
+        }
+    });
+    let client = Instance::connect(format!("unix://{}", path.display())).await?;
+    let session = client.login_account("receiver", "").await?;
+    session.open_database_with_key(&root, &second).await?;
+    let handle = session.open_database(&root).await?;
+    let replacement = ID::from_bytes(b"replacement");
+    let mut rejected = Vec::new();
+    for fetch in [true, false] {
+        owner
+            .track_database(&root, &first, SyncSettings::disabled())
+            .await?;
+        let operation = async {
+            if fetch {
+                handle.fetch_wanted_blobs().await
+            } else {
+                handle.set_wanted_blobs([replacement.clone()]).await
+            }
+        };
+        let switch = async {
+            let resume = paused.recv().await.unwrap();
+            owner
+                .track_database(&root, &second, SyncSettings::disabled())
+                .await
+                .unwrap();
+            resume.send(()).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(operation, switch) })
+            .await
+            .unwrap();
+        rejected.push(result.is_err());
+        assert!(db.fetch_wanted_blobs().await.is_err());
+        assert!(db.set_wanted_blobs([replacement.clone()]).await.is_err());
+    }
+    proxy.abort();
+    let _ = proxy.await;
+    daemon.stop().await;
+    assert_eq!(
+        (rejected, db.wanted_blobs().await?),
+        (vec![true, true], vec![original])
+    );
+    Ok(())
+}
+
 async fn multiple_keys(remote: bool) -> eidetica::Result<()> {
     let (instance, mut account) = Instance::create_backend(
         Box::new(InMemory::new()),
@@ -797,6 +923,85 @@ async fn blob_wanted_set_survives_restart_before_presence() {
         .await
         .unwrap();
 
+    drop((database, account));
+    restart_and_resume(instance, root, bytes, key).await;
+}
+
+#[tokio::test]
+async fn blob_wanted_transition_identity_embedded() -> eidetica::Result<()> {
+    Box::pin(identity_transition(false)).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn blob_wanted_transition_identity_daemon() -> eidetica::Result<()> {
+    Box::pin(identity_transition(true)).await
+}
+
+async fn identity_transition(remote: bool) -> eidetica::Result<()> {
+    let (instance, mut setup) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("receiver"),
+    )
+    .await?;
+    let key = setup.get_default_key()?;
+    let identity = setup.create_identity("personal", &key).await?;
+    let root = identity.root_id().clone();
+    let second = setup.add_private_key(Some("second member")).await?;
+    identity
+        .add_key(&second, AuthKey::active(None, Permission::Admin(0)))
+        .await?;
+    drop((identity, setup));
+    #[cfg(all(unix, feature = "service"))]
+    let daemon = if remote {
+        Some(Daemon::serve(&instance).await)
+    } else {
+        None
+    };
+    #[cfg(all(unix, feature = "service"))]
+    let client = match &daemon {
+        Some(server) => server.client().await,
+        None => instance.clone(),
+    };
+    #[cfg(not(all(unix, feature = "service")))]
+    let client = {
+        assert!(!remote);
+        instance.clone()
+    };
+    let mut account = client.login_account("receiver", "").await?;
+    let bytes = data("wanted across active identity key change");
+    let cid = ID::from_bytes(&bytes);
+    account.set_wanted_blobs(&root, [cid.clone()]).await?;
+    account.select_identity_key("personal", &second).await?;
+    // Active repair uses the original enrollment parameters, not the new signer.
+    Box::pin(account.register_identity(
+        "personal",
+        &eidetica::sync::DatabaseTicket::new(root.clone()),
+        &key,
+        Permission::Admin(0),
+        SyncSettings::enabled(),
+    ))
+    .await?;
+    let tracked = account.database(&root).await?;
+    assert_eq!(tracked.key_id, second);
+    assert!(!tracked.sync_settings.sync_enabled);
+    assert_eq!(account.wanted_blobs(&root).await?, vec![cid]);
+    drop((account, client));
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(server) = daemon {
+        server.stop().await;
+    }
+    restart_and_resume(instance, root, bytes, key).await;
+    Ok(())
+}
+
+async fn restart_and_resume(
+    instance: Instance,
+    root: ID,
+    bytes: Vec<u8>,
+    original: eidetica::auth::crypto::PublicKey,
+) {
+    let cid = ID::from_bytes(&bytes);
     let path = tempfile::tempdir().unwrap();
     let file = path.path().join("instance.json");
     instance
@@ -807,13 +1012,17 @@ async fn blob_wanted_set_survives_restart_before_presence() {
         .unwrap()
         .save_to_file(&file)
         .unwrap();
-    drop((database, account, instance));
+    drop(instance);
 
     let instance = Instance::open_backend(Box::new(InMemory::load_from_file(&file).await.unwrap()))
         .await
         .unwrap();
     let account = instance.login_account("receiver", "").await.unwrap();
-    let database = account.open_database(&root).await.unwrap();
+    // Resume without re-proving the selected member on the reopened Instance.
+    let database = account
+        .open_database_with_key(&root, &original)
+        .await
+        .unwrap();
     assert_eq!(database.wanted_blobs().await.unwrap(), vec![cid.clone()]);
     assert!(!status(&database, &cid).await.is_available());
 
