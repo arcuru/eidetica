@@ -1022,20 +1022,25 @@ async fn blob_wanted_wait_keeps_its_original_set() {
     let cids = [x];
     let wait = database.wait_for_blobs(&cids);
     tokio::pin!(wait);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), &mut wait)
-            .await
-            .is_err()
-    );
-    database.set_wanted_blobs([y.clone()]).await.unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), &mut wait)
-            .await
-            .is_err()
-    );
-    instance.put_blob(b"original".to_vec()).await.unwrap();
-    tokio::time::timeout(WAIT, wait).await.unwrap().unwrap();
-    assert_eq!(database.wanted_blobs().await.unwrap(), vec![y]);
+    tokio::time::timeout(WAIT, async {
+        // Keep polling the same wait: a pending status read can hold the lock
+        // needed by both replacement and insertion.
+        tokio::select! {
+            biased;
+            result = &mut wait => panic!("missing original blob ended wait: {result:?}"),
+            () = async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                database.set_wanted_blobs([y.clone()]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            } => {}
+        }
+        let (result, inserted) = tokio::join!(wait, instance.put_blob(b"original".to_vec()));
+        inserted.unwrap();
+        result.unwrap();
+        assert_eq!(database.wanted_blobs().await.unwrap(), vec![y]);
+    })
+    .await
+    .expect("wanted replacement and original blob wait timed out");
 }
 
 #[cfg(all(unix, feature = "service"))]
@@ -1057,19 +1062,24 @@ async fn blob_wanted_wait_does_not_hold_the_daemon_connection() {
     let cids = [cid.clone()];
     let wait = caller.database.wait_for_blobs(&cids);
     tokio::pin!(wait);
-    tokio::select! {
-        result = &mut wait => panic!("missing blob ended wait: {result:?}"),
-        () = eventually("the provider hit and the wait's first request", || async {
-            provider.hits.load(Ordering::SeqCst) > 0 && conn.requests_sent() > sent_before_wait
-        }) => {}
-    }
-    let probe = tokio::time::timeout(Duration::from_secs(1), caller.database.snapshot());
-    tokio::select! {
-        result = &mut wait => panic!("missing blob ended wait: {result:?}"),
-        result = probe => assert!(result.expect("Database read occupied by blob wait").is_ok()),
-    }
-    instance.put_blob(b"held back".to_vec()).await.unwrap();
-    tokio::time::timeout(WAIT, wait).await.unwrap().unwrap();
+    tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            result = &mut wait => panic!("missing blob ended wait: {result:?}"),
+            () = async {
+                eventually("the provider hit and the wait's first request", || async {
+                    provider.hits.load(Ordering::SeqCst) > 0 && conn.requests_sent() > sent_before_wait
+                })
+                .await;
+                let probe = tokio::time::timeout(Duration::from_secs(1), caller.database.snapshot());
+                assert!(probe.await.expect("Database read occupied by blob wait").is_ok());
+            } => {}
+        }
+        let (result, inserted) = tokio::join!(wait, instance.put_blob(b"held back".to_vec()));
+        inserted.unwrap();
+        result.unwrap();
+    })
+    .await
+    .expect("daemon probe and blob wait timed out");
     daemon.stop().await;
 }
 
