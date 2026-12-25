@@ -373,6 +373,56 @@ impl LiveRevision {
     }
 }
 
+/// One budget for target capture and all delegated hops. Only ordinary
+/// frontier progress can restart the observation, never a trust reset.
+#[derive(Default)]
+pub(crate) struct LiveRetry {
+    generation: Option<i64>,
+    retries: u8,
+}
+
+impl LiveRetry {
+    pub(crate) async fn settings_at(
+        &mut self,
+        db: &Database,
+        verified: &Snapshot,
+    ) -> Result<LiveSettings> {
+        let settings = db.live_auth_settings_at(verified).await?;
+        let generation = settings.revision.as_ref().map(|r| r.generation);
+        if self.generation.is_some() && self.generation != generation {
+            return Err(ScopedError::StaleView.into());
+        }
+        self.generation = generation;
+        Ok(settings)
+    }
+
+    pub(crate) async fn resolve_at(
+        &mut self,
+        db: &Database,
+        verified: &Snapshot,
+        key: &crate::auth::crypto::PublicKey,
+        identity: &crate::auth::SigKey,
+        instance: &Instance,
+    ) -> Result<crate::auth::types::Permission> {
+        self.settings_at(db, verified)
+            .await?
+            .resolve(key, identity, instance)
+            .await
+    }
+
+    pub(crate) fn should_retry<T>(&mut self, result: &Result<T>) -> bool {
+        if let Err(Error::Scoped(ScopedError::LiveFrontierChanged(observed))) = result
+            && self.retries < 3
+            && self.generation.is_none_or(|g| g == *observed)
+        {
+            self.generation = Some(*observed);
+            self.retries += 1;
+            return true;
+        }
+        false
+    }
+}
+
 pub(crate) struct LiveSettings {
     pub(super) auth: AuthSettings,
     pub(super) revision: Option<LiveRevision>,
@@ -386,10 +436,6 @@ impl std::ops::Deref for LiveSettings {
 }
 
 impl LiveSettings {
-    pub(crate) fn generation(&self) -> Option<i64> {
-        self.revision.as_ref().map(|revision| revision.generation)
-    }
-
     pub(crate) async fn resolve(
         &self,
         key: &crate::auth::crypto::PublicKey,

@@ -190,6 +190,36 @@ async fn test_create_rejects_unauthorized_explicit_auth() -> Result<()> {
 }
 
 #[tokio::test]
+async fn live_authority_retry_cannot_cross_a_rebuilt_trust_generation() -> Result<()> {
+    let (instance, db) = setup_callback_test().await;
+    let before = db.snapshot().await?;
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("data")
+        .await?
+        .set("value", "new")
+        .await?;
+    let advanced = Snapshot::from([tx.commit().await?]);
+    let mut retry = scoped::LiveRetry::default();
+    let drift = retry.settings_at(&db, &before).await;
+    assert!(retry.should_retry(&drift));
+
+    // Even if the same tips are Verified again before recapture, only a
+    // new request may use the rebuilt authority.
+    instance
+        .require_local_engine()?
+        .reset_local_verification()
+        .await?;
+    db.verify().await?;
+    assert_eq!(db.snapshot().await?, advanced);
+    assert!(db.current_permission().await?.can_admin());
+    assert!(matches!(
+        retry.settings_at(&db, &advanced).await,
+        Err(Error::Scoped(scoped::ScopedError::StaleView))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_authority_target_ignores_diagnostic_unverified_view() -> Result<()> {
     let (instance, db) = setup_callback_test().await;
     let (key, member) = generate_keypair();

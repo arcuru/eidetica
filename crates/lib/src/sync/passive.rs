@@ -25,19 +25,21 @@ pub(super) async fn authorized_snapshot(
     agent: &ID,
     key: &PublicKey,
 ) -> Result<Snapshot> {
-    let snapshot = instance
-        .require_local_engine()?
-        .verified_snapshot(tree)
-        .await?;
-    if snapshot.is_empty() {
-        return Err(super::SyncError::PermissionDenied("no verified target".into()).into());
+    let backend = instance.require_local_engine()?;
+    let mut retry = crate::database::scoped::LiveRetry::default();
+    loop {
+        let snapshot = backend.verified_snapshot(tree).await?;
+        if snapshot.is_empty() {
+            return Err(super::SyncError::PermissionDenied("no verified target".into()).into());
+        }
+        let db = Database::open(instance, tree).await?;
+        let result = retry
+            .resolve_at(&db, &snapshot, key, &identity(agent, key), instance)
+            .await;
+        if !retry.should_retry(&result) {
+            return result.map(|_| snapshot);
+        }
     }
-    let auth = Database::open(instance, tree)
-        .await?
-        .live_auth_settings_at(&snapshot)
-        .await?;
-    auth.resolve(key, &identity(agent, key), instance).await?;
-    Ok(snapshot)
 }
 
 /// One pull under an existing delegation, never a membership request.

@@ -25,7 +25,7 @@ use crate::backend::{
     BackendError, CacheScope, StagingToken, StoreStateLifecycle, StoreStateRequest,
     VerificationStatus, private_cache::SIGNER_SCOPE_PREFIX,
 };
-use crate::database::{Database, scoped::ScopedError, store_tips::StoreTipObservation};
+use crate::database::{Database, store_tips::StoreTipObservation};
 use crate::entry::ID;
 use crate::instance::{WriteCallback, WriteSource};
 use crate::service::error::ServiceError;
@@ -2094,33 +2094,10 @@ async fn gate_tree_permission(
     }
 
     let database = Database::open(instance, tree_id).await?;
-    // Retry only the authorization observation, never the operation. A
-    // delegated hop and every fresh capture must stay in the same trust
-    // generation as the target. All other failures remain opaque denials.
-    let mut generation = None;
-    let mut attempts_left = 4;
-    let resolved = loop {
-        attempts_left -= 1;
-        let result = match database.live_auth_settings().await {
-            Ok(settings) => {
-                if generation.is_some() && settings.generation() != generation {
-                    return Err(denied());
-                }
-                generation = settings.generation();
-                settings.resolve(pubkey, identity, instance).await
-            }
-            Err(e) => Err(e),
-        };
-        match result {
-            Ok(permission) => break permission,
-            Err(crate::Error::Scoped(ScopedError::LiveFrontierChanged(observed)))
-                if attempts_left > 0 && generation.is_none_or(|g| g == observed) =>
-            {
-                generation = Some(observed);
-            }
-            Err(_) => return Err(denied()),
-        }
-    };
+    let resolved = database
+        .live_permission(pubkey, identity)
+        .await
+        .map_err(|_| denied())?;
 
     let allowed = match required {
         Permission::Read => true,

@@ -192,13 +192,7 @@ impl<'a> StateReader<'a> {
     pub async fn read_doc(&self, context: &ReadContext, store: &str) -> Result<ComputedDoc> {
         self.admit(context.database(), StateOperation::ReadDoc { store })?;
         let backend = self.instance.require_local_engine()?;
-        let (db, verified) = self.verified_database(context.database()).await?;
-        // An unadopted live grant is not sufficient, and a grant at the
-        // target's current Verified cut cannot bypass a live revocation.
-        let current_read = match self.authorize_current_cut(&db, &verified).await {
-            Ok(()) => self.authorize_live(&db, &verified).await,
-            denied => denied,
-        };
+        let (verified, current_read) = self.live_read(context.database(), true).await?;
         if context.scope() != ReadScope::Verified {
             current_read?;
             return Err(StateError::UnsupportedProjection.into());
@@ -256,8 +250,8 @@ impl<'a> StateReader<'a> {
     #[cfg(all(unix, feature = "service"))]
     pub(crate) async fn read_current_doc(&self, database: &ID, store: &str) -> Result<ComputedDoc> {
         self.admit(database, StateOperation::ReadDoc { store })?;
-        let (db, verified) = self.verified_database(database).await?;
-        self.authorize_live(&db, &verified).await?;
+        let (verified, current_read) = self.live_read(database, false).await?;
+        current_read?;
         let context = ReadContext::at(database.clone(), verified, ReadScope::Verified);
         let backend = self.instance.require_local_engine()?;
         match compute_doc(&*backend, &context, store, None).await {
@@ -300,16 +294,31 @@ impl<'a> StateReader<'a> {
         Ok(())
     }
 
-    async fn authorize_live(&self, db: &Database, verified: &Snapshot) -> Result<()> {
-        let settings = db
-            .live_auth_settings_at(verified)
-            .await
-            .map_err(|_| StateError::Denied)?;
-        settings
-            .resolve(&self.pubkey, self.identity, self.instance)
-            .await
-            .map_err(|_| StateError::Denied)?;
-        Ok(())
+    // Keep the final Verified boundary even on denial: an explicit read can
+    // still prove permission at its own cut. Every retry must also refresh
+    // the adopted grant, except for the legacy live-only JSON operation.
+    async fn live_read(
+        &self,
+        database: &ID,
+        require_adopted: bool,
+    ) -> Result<(Snapshot, Result<()>)> {
+        let mut retry = crate::database::scoped::LiveRetry::default();
+        loop {
+            let (db, verified) = self.verified_database(database).await?;
+            if require_adopted && let Err(denied) = self.authorize_current_cut(&db, &verified).await
+            {
+                return Ok((verified, Err(denied)));
+            }
+            let result = retry
+                .resolve_at(&db, &verified, &self.pubkey, self.identity, self.instance)
+                .await;
+            if !retry.should_retry(&result) {
+                return Ok((
+                    verified,
+                    result.map(|_| ()).map_err(|_| StateError::Denied.into()),
+                ));
+            }
+        }
     }
 }
 
