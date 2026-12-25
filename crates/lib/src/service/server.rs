@@ -1130,6 +1130,7 @@ async fn dispatch_inner(
                         | DatabaseOp::AbortStoreState { .. }
                         | DatabaseOp::TryVerifiedStoreSnapshot { .. }
                         | DatabaseOp::VerifiedIndexParents { .. }
+                        | DatabaseOp::VerifyEntryWriter { .. }
                 );
                 gate_tree_permission(
                     instance,
@@ -1436,11 +1437,13 @@ async fn dispatch_database_op(
             Ok(ServiceResponse::VerifiedIndexParents(parents))
         }
 
-        DatabaseOp::VerifyEntrySignature { id } => {
+        DatabaseOp::VerifyEntrySignature { ref id }
+        | DatabaseOp::VerifyEntryWriter { ref id, .. } => {
+            let writer = matches!(op, DatabaseOp::VerifyEntryWriter { .. });
             let db = Database::open(instance, &root_id).await?;
             // Membership is checked before inspecting any signature dependencies;
             // an authorized envelope must not query a foreign entry's verdict.
-            let entry = db.get_entry(&id).await?;
+            let entry = db.get_entry(id).await?;
             if let SigKey::Delegation { path, .. } = &entry.auth().key {
                 use crate::auth::validation::delegation::{
                     MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS,
@@ -1452,7 +1455,11 @@ async fn dispatch_database_op(
                         .iter()
                         .any(|step| step.tips.len() > MAX_DELEGATION_TIPS)
                 {
-                    return Ok(ServiceResponse::EntrySignatureValid(false));
+                    return Ok(if writer {
+                        ServiceResponse::EntryWriterValid(false)
+                    } else {
+                        ServiceResponse::EntrySignatureValid(false)
+                    });
                 }
                 for step in path {
                     gate_tree_permission(
@@ -1461,14 +1468,20 @@ async fn dispatch_database_op(
                         identity,
                         &step.tree,
                         Permission::Read,
-                        false,
+                        writer,
                     )
                     .await?;
                 }
             }
-            Ok(ServiceResponse::EntrySignatureValid(
-                db.verify_entry_signature(id).await?,
-            ))
+            if let DatabaseOp::VerifyEntryWriter { signer, .. } = &op {
+                Ok(ServiceResponse::EntryWriterValid(
+                    db.validate_entry_writer(id, &entry, signer).await?,
+                ))
+            } else {
+                Ok(ServiceResponse::EntrySignatureValid(
+                    db.verify_entry_signature(id).await?,
+                ))
+            }
         }
 
         DatabaseOp::GetSnapshot { scope } => {

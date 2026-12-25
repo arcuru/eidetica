@@ -219,6 +219,9 @@ pub enum DatabaseOp {
     /// Read-gated; never accepts client-supplied verification status.
     VerifyEntrySignature { id: ID },
 
+    /// Check historical and live writer authority for this Verified entry.
+    VerifyEntryWriter { id: ID, signer: PublicKey },
+
     /// Rewrite the daemon's instance metadata (system-DB pointers). Gated by
     /// `Admin` on `_databases` (a daemon-global system tree, resolved
     /// server-side — *not* the request's `root_id`), so the per-tree gate is
@@ -268,6 +271,7 @@ impl DatabaseOp {
             | DatabaseOp::GetEntry { .. }
             | DatabaseOp::VerifiedIndexParents { .. }
             | DatabaseOp::VerifyEntrySignature { .. }
+            | DatabaseOp::VerifyEntryWriter { .. }
             | DatabaseOp::ResolveStoreState { .. }
             | DatabaseOp::BeginStoreStateStaging { .. }
             | DatabaseOp::StageStoreStateRecords { .. }
@@ -515,6 +519,8 @@ pub enum ServiceResponse {
     Unsupported,
     /// Native historical signature/permission verdict, not a stored status.
     EntrySignatureValid(bool),
+    /// Concrete signer authenticated the Verified entry and can still write.
+    EntryWriterValid(bool),
     /// One optional opaque record.
     Record(Option<Vec<u8>>),
     /// One bounded, ordered record page.
@@ -635,6 +641,7 @@ const DATABASE_OP_VARIANTS: &[&str] = &[
     "GetEntry",
     "VerifiedIndexParents",
     "VerifyEntrySignature",
+    "VerifyEntryWriter",
     "SetInstanceMetadata",
     "SubscribeWrites",
     "UnsubscribeWrites",
@@ -653,6 +660,7 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "Ok",
     "Unsupported",
     "EntrySignatureValid",
+    "EntryWriterValid",
     "Record",
     "RecordPage",
     "RecordView",

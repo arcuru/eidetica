@@ -253,6 +253,7 @@ Every storage operation rides a single `DatabaseOp` enum carried in `Authenticat
 | `ComputeMergeState { store, .. }`               | Lowest common ancestor + path to tip entries in a store DAG, fused into one RPC. Read.                                                                                           |
 | `GetEntry { id }`                               | Fetch a single entry by id (gating tree resolved server-side post-fetch). Read.                                                                                                  |
 | `VerifyEntrySignature { id }`                   | Re-run native historical authentication for one Entry; target and delegated-proof Read gates apply.                                                                              |
+| `VerifyEntryWriter { id, signer }`              | Check a concrete signer against Verified history and current Write authority. Read on the target and each delegated proof database.                                              |
 | `CreateTicket`                                  | Build a point-in-time database locator after the request is gated for Read on the target database.                                                                               |
 | Store-state resolve / staging / record get/scan | Read permission. Resolve and lazily read published records; only build or publish private Derived state, subject to admission.                                                   |
 | `SetInstanceMetadata { metadata }`              | Rewrite daemon-level pointers to its own system DBs. Special-cased server-side to gate `Admin` on `_databases` (a daemon-global system tree) instead of the request's `root_id`. |
@@ -261,6 +262,11 @@ Every storage operation rides a single `DatabaseOp` enum carried in `Authenticat
 The Entry must belong to the requested database; the session-keyset-validated acting identity needs current Read on that database and every claimed delegated tree.
 The 10-step/64-tip bounds are checked before delegated Read queries.
 The verdict does not set verification status, acquire missing evidence or fall back to privileged reads; access gates may still perform their normal opportunistic verification.
+`Database::verify_entry_writer` additionally requires a locally Verified Entry and restricts historical validation to the supplied public key.
+Only then does the daemon resolve that key through the Entry's signed identity against current accepted settings and delegation bounds.
+A direct public key or name hint must still authorize the same active signer; it cannot fall back to a global grant as general access checks can.
+An Entry signed with an explicit global hint checks the current global grant instead.
+Only `Ok(true)` establishes Write or Admin at check time. An older daemon returning `Unsupported` is not an affirmative result; upgrade it rather than substituting historical validation.
 Legacy v0 peers must upgrade before using these operations.
 
 Operations deliberately **not** exposed over the wire — `update_verification_status`, `get_instance_secrets`, `all_roots`, and raw verification-status/enumeration queries — live on the concrete local `BackendImpl` engine (reached via `Backend::local_engine`), so a `RemoteBackend` simply does not provide them.
@@ -277,6 +283,7 @@ Published views and private builds use opaque random tokens stored only in the c
 | ------------------------------------------------------------- | ------------------------------------------------------------------- |
 | `Entry(Entry)` / `Entries(Vec<Entry>)`                        | One or many entries                                                 |
 | `EntrySignatureValid(bool)`                                   | Historical signature verdict, not verification status               |
+| `EntryWriterValid(bool)`                                      | Verified entry signer with current Write or Admin authority         |
 | `Ids(Vec<ID>)`                                                | One or many IDs                                                     |
 | `Ok`                                                          | Success with no data                                                |
 | `Unsupported`                                                 | Unknown operation; no action performed                              |
