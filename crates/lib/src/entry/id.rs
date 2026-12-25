@@ -63,12 +63,20 @@ impl PartialOrd for ID {
 /// Deterministic ordering: empty IDs sort before non-empty, then by CID fields.
 impl Ord for ID {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (&self.0, &other.0) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(a), Some(b)) => a.cmp(b),
+        // Preserve CID field order, but like Eq and Hash ignore unused digest
+        // storage, which can retain nonzero bytes after Multihash::truncate.
+        fn key(cid: &Cid) -> (cid::Version, u64, u64, u8, &[u8]) {
+            let hash = cid.hash();
+            (
+                cid.version(),
+                cid.codec(),
+                hash.code(),
+                hash.size(),
+                hash.digest(),
+            )
         }
+
+        self.as_cid().map(key).cmp(&other.as_cid().map(key))
     }
 }
 
@@ -308,15 +316,52 @@ mod tests {
     }
 
     #[test]
-    fn test_ordering() {
-        let id1 = ID::from_bytes("aaa");
-        let id2 = ID::from_bytes("bbb");
-        let empty = ID::default();
+    fn test_imported_cid_key_roundtrip() {
+        use std::{cmp::Ordering, collections::BTreeMap, hash::BuildHasher};
 
-        // Empty is less than non-empty
-        assert!(empty < id1);
-        assert!(empty < id2);
-        assert!(id1 != id2);
+        // Truncation leaves a nonzero byte beyond the active digest.
+        let hash = cid::multihash::Multihash::wrap(0, &[1, 2]).unwrap();
+        let imported = ID::from(Cid::new_v1(RAW_CODEC, hash.truncate(1)));
+        let parsed = ID::parse(&imported.to_string()).unwrap();
+        assert_eq!(imported, parsed);
+        assert_eq!(
+            serde_ipld_dagcbor::to_vec(&imported).unwrap(),
+            serde_ipld_dagcbor::to_vec(&parsed).unwrap()
+        );
+        let hasher = std::collections::hash_map::RandomState::new();
+        assert_eq!(hasher.hash_one(&imported), hasher.hash_one(&parsed));
+        let map = BTreeMap::from([(imported.clone(), 42)]);
+        assert_eq!(map.get(&parsed), Some(&42));
+        assert_eq!(imported.cmp(&parsed), Ordering::Equal);
+        assert_eq!(parsed.partial_cmp(&imported), Some(Ordering::Equal));
+    }
+
+    #[test]
+    fn test_ordering() {
+        let raw = |bytes: &[u8]| {
+            ID::from(Cid::new_v1(
+                RAW_CODEC,
+                cid::multihash::Multihash::wrap(0, bytes).unwrap(),
+            ))
+        };
+        // Size precedes digest bytes; codec precedes hash code.
+        let ids = [
+            ID::default(),
+            raw(&[1]),
+            raw(&[2]),
+            raw(&[0, 0]),
+            ID::from_bytes_with("aaa", Code::Sha2_256),
+            ID::from_bytes("aaa"),
+            ID::from_dagcbor_bytes_with("aaa", Code::Sha2_256),
+        ];
+        for pair in ids.windows(2) {
+            assert_ne!(pair[0], pair[1]);
+            assert!(pair[0] < pair[1]);
+            assert_eq!(
+                pair[0].cmp(&pair[1]),
+                pair[0].as_cid().cmp(&pair[1].as_cid())
+            );
+        }
     }
 
     #[test]
