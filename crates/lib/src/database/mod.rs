@@ -1171,9 +1171,9 @@ impl Database {
             .await
     }
 
-    /// The blobs this registration currently wants, sorted.
+    /// The blobs this registration currently wants, sorted. Like clearing
+    /// the set, listing local intent does not require continued target Read.
     pub async fn wanted_blobs(&self) -> Result<Vec<ID>> {
-        self.authorize_wanted().await?;
         let owner = self.blob_owner()?;
         let instance = self.instance()?;
         #[cfg(all(unix, feature = "service"))]
@@ -1220,8 +1220,8 @@ impl Database {
     /// a connected Instance this occupies the service connection until the
     /// round returns.
     pub async fn fetch_wanted_blobs(&self) -> Result<()> {
-        self.authorize_wanted().await?;
         let owner = self.blob_owner()?;
+        self.authorize_wanted().await?;
         let instance = self.instance()?;
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = instance.remote_connection() {
