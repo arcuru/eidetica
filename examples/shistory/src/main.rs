@@ -10,14 +10,14 @@ use std::{
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use eidetica::{
-    ID, Instance, Result,
+    Database, ID, Instance, Result,
     service::{default_socket_path, default_socket_url},
     store::StoreError,
     sync::{DatabaseTicket, SyncError},
 };
 use shistory::{
     DEFAULT_LIMIT, HOST_DISPLAY_LIMIT, bounded_escaped, connect, finish_in, host, login_account,
-    open_capture_database, open_database, print_entries, print_summary, query, rename, setup,
+    open_capture_database, open_database, print_entries, print_summary, query, rename_in, setup,
     setup_existing, start_in, summarize, ticket,
 };
 use uuid::Uuid;
@@ -70,24 +70,29 @@ struct CaptureOptions {
 }
 
 impl CaptureOptions {
-    async fn transaction(
+    async fn capture_transaction(
         &self,
         user: &eidetica::AccountSession,
         host_id: Uuid,
     ) -> Result<eidetica::Transaction> {
         #[cfg(feature = "service-read-v1")]
+        if self.v1_socket.is_some() {
+            // Opt-in capture must not migrate a legacy selection or write a reference.
+            return self.transaction(&open_database(user).await?).await;
+        }
+        self.transaction(&open_capture_database(user, host_id).await?)
+            .await
+    }
+
+    async fn transaction(&self, database: &Database) -> Result<eidetica::Transaction> {
+        #[cfg(feature = "service-read-v1")]
         if let Some(path) = &self.v1_socket {
             let client = eidetica::service::read_v1::ReadClient::connect(path)
                 .await
                 .map_err(eidetica::transaction::TransactionError::V1Capture)?;
-            // Opt-in capture must not migrate a legacy selection or write a reference.
-            let database = open_database(user).await?;
             return database.new_transaction_v1(&client).await;
         }
-        open_capture_database(user, host_id)
-            .await?
-            .new_transaction()
-            .await
+        database.new_transaction().await
     }
 }
 
@@ -107,7 +112,11 @@ enum Command {
         name: String,
     },
     /// Change this host's display name without changing its UUID or Store.
-    Rename { name: String },
+    Rename {
+        #[command(flatten)]
+        capture: CaptureOptions,
+        name: String,
+    },
     /// Print an Eidetica ticket for setting up another host.
     Ticket,
     /// Start a history record, printing its ID.
@@ -225,10 +234,11 @@ async fn run(cli: Cli) -> Result<()> {
             );
             println!("host id: {}", host.id);
         }
-        Command::Rename { name } => {
+        Command::Rename { capture, name } => {
             let host_id = required_host_id(cli.host_id)?;
             let (_instance, user) = login().await?;
-            rename(&open_database(&user).await?, host_id, &name).await?;
+            let database = open_database(&user).await?;
+            rename_in(capture.transaction(&database), host_id, &name).await?;
         }
         Command::Ticket => {
             let (_instance, user) = login().await?;
@@ -249,7 +259,7 @@ async fn run(cli: Cli) -> Result<()> {
             let id = capture_with_deadline(capture_deadline(extended_capture_deadline), async {
                 let (_instance, user) = login().await?;
                 start_in(
-                    capture.transaction(&user, host_id).await?,
+                    capture.capture_transaction(&user, host_id).await?,
                     host_id,
                     &session,
                     &cwd,
@@ -274,7 +284,7 @@ async fn run(cli: Cli) -> Result<()> {
             capture_with_deadline(capture_deadline(extended_capture_deadline), async {
                 let (_instance, user) = login().await?;
                 finish_in(
-                    capture.transaction(&user, host_id).await?,
+                    capture.capture_transaction(&user, host_id).await?,
                     host_id,
                     &id,
                     duration_ms,

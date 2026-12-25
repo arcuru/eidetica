@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
+    future::Future,
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
@@ -273,8 +274,17 @@ pub async fn ticket(session: &AccountSession) -> Result<DatabaseTicket> {
 }
 
 pub async fn rename(database: &Database, host_id: Uuid, name: &str) -> Result<()> {
+    rename_in(database.new_transaction(), host_id, name).await
+}
+
+/// Change the display name and commit, opening the selected transaction only after validation.
+pub async fn rename_in(
+    transaction: impl Future<Output = Result<Transaction>>,
+    host_id: Uuid,
+    name: &str,
+) -> Result<()> {
     validate_name(name)?;
-    let transaction = database.new_transaction().await?;
+    let transaction = transaction.await?;
     let hosts = transaction.get_store::<Table<Host>>(HOSTS_STORE).await?;
     let mut host = hosts.get(&host_id.to_string()).await?;
     host.name = name.to_owned();
