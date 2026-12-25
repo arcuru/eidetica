@@ -56,11 +56,11 @@ async fn missing_delegation_entries(
     Ok(missing)
 }
 
-enum AuthorityState<'a, 'b> {
-    ClaimedSnapshot(Option<&'a mut DerivedFloors>),
+enum AuthorityState<'a, 'e> {
+    ClaimedSnapshot(Option<&'a mut DerivedFloors<'e>>),
     CommittedPointers,
     CurrentAccepted,
-    CurrentIndexed(&'a mut IndexedAuthority<'b>),
+    CurrentIndexed(&'a mut IndexedAuthority<'e>),
     #[cfg(all(unix, feature = "service-read-v1"))]
     BoundedCommitted(&'a mut crate::state::bounded::CaptureBudget),
 }
@@ -202,7 +202,7 @@ impl DelegationResolver {
         final_hint: &KeyHint,
         auth_settings: &AuthSettings,
         instance: &Instance,
-        floors: &mut DerivedFloors,
+        floors: &mut DerivedFloors<'_>,
     ) -> Result<Vec<ResolvedAuth>> {
         self.resolve_delegation_path_inner(
             steps,
@@ -247,6 +247,7 @@ impl DelegationResolver {
         let mut current_auth_settings = auth_settings.clone();
         let current_backend = instance.require_local_engine()?;
         let mut cumulative_bounds: Option<PermissionBounds> = None;
+        let mut revisions = Vec::new();
 
         // Process all delegation steps (tree traversal)
         for step in steps {
@@ -284,6 +285,11 @@ impl DelegationResolver {
                 },
                 None => bounds,
             });
+            // Later hops only tighten max. Even conflicting minima cannot
+            // exceed it: clamp_permission falls back to the maximum alone.
+            if let AuthorityState::ClaimedSnapshot(Some(floors)) = &mut authority {
+                floors.signer_ceiling = cumulative_bounds.as_ref().map(|bounds| bounds.max);
+            }
             if let AuthorityState::CurrentIndexed(indexed) = &mut authority {
                 current_auth_settings = indexed.current_auth(&root_id, Some(&floor)).await?;
                 continue;
@@ -304,11 +310,19 @@ impl DelegationResolver {
 
             // For live access, read the retained frontier directly so we never
             // start cross-tree verification or expose raw tips.
-            let snapshot = match &authority {
-                AuthorityState::ClaimedSnapshot(_) => Snapshot::from(&step.tips),
-                AuthorityState::CommittedPointers => floor.clone(),
+            let (snapshot, live_evidence) = match &authority {
+                AuthorityState::ClaimedSnapshot(_) => (Snapshot::from(&step.tips), None),
+                AuthorityState::CommittedPointers => (floor.clone(), None),
                 AuthorityState::CurrentAccepted => {
-                    current_backend.verified_snapshot(&root_id).await?
+                    let legacy = current_backend.verified_snapshot(&root_id).await?;
+                    let (snapshot, evidence, revision) = crate::database::scoped::live_boundary(
+                        current_backend.as_ref(),
+                        &root_id,
+                        &legacy,
+                    )
+                    .await?;
+                    revisions.extend(revision);
+                    (snapshot, evidence)
                 }
                 AuthorityState::CurrentIndexed(_) => unreachable!(),
                 #[cfg(all(unix, feature = "service-read-v1"))]
@@ -450,11 +464,17 @@ impl DelegationResolver {
                 }
             }
 
-            DerivedFloors::proof_on(current_backend.as_ref(), &root_id, &snapshot).await?;
+            let evidence = match &authority {
+                AuthorityState::ClaimedSnapshot(Some(floors)) => floors.evidence,
+                _ => live_evidence,
+            };
+            DerivedFloors::proof_on_with(current_backend.as_ref(), &root_id, &snapshot, evidence)
+                .await?;
             // Each parent tree's configured pointer needs a complete locally
             // verified proof, including the middle steps of a nested path.
             if floor != snapshot {
-                DerivedFloors::proof_on(current_backend.as_ref(), &root_id, &floor).await?;
+                DerivedFloors::proof_on_with(current_backend.as_ref(), &root_id, &floor, evidence)
+                    .await?;
             }
 
             // Materialize the same immutable boundary proved above.
@@ -471,7 +491,11 @@ impl DelegationResolver {
                         }
                         .into());
                     }
-                    crate::database::fold_settings_entries(&entries)?
+                    if evidence.is_some() {
+                        crate::database::scoped::strict_settings(&entries)?
+                    } else {
+                        crate::database::fold_settings_entries(&entries)?
+                    }
                 }
                 Err(e) if e.is_not_found() => {
                     let missing = e
@@ -505,6 +529,9 @@ impl DelegationResolver {
             }
         }
 
+        for revision in revisions {
+            revision.check(current_backend.as_ref()).await?;
+        }
         Ok(matches)
     }
 }

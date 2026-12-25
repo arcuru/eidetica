@@ -190,6 +190,36 @@ async fn test_create_rejects_unauthorized_explicit_auth() -> Result<()> {
 }
 
 #[tokio::test]
+async fn live_authority_retry_cannot_cross_a_rebuilt_trust_generation() -> Result<()> {
+    let (instance, db) = setup_callback_test().await;
+    let before = db.snapshot().await?;
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("data")
+        .await?
+        .set("value", "new")
+        .await?;
+    let advanced = Snapshot::from([tx.commit().await?]);
+    let mut retry = scoped::LiveRetry::default();
+    let drift = retry.settings_at(&db, &before).await;
+    assert!(retry.should_retry(&drift));
+
+    // Even if the same tips are Verified again before recapture, only a
+    // new request may use the rebuilt authority.
+    instance
+        .require_local_engine()?
+        .reset_local_verification()
+        .await?;
+    db.verify().await?;
+    assert_eq!(db.snapshot().await?, advanced);
+    assert!(db.current_permission().await?.can_admin());
+    assert!(matches!(
+        retry.settings_at(&db, &advanced).await,
+        Err(Error::Scoped(scoped::ScopedError::StaleView))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_authority_target_ignores_diagnostic_unverified_view() -> Result<()> {
     let (instance, db) = setup_callback_test().await;
     let (key, member) = generate_keypair();
@@ -250,6 +280,72 @@ async fn setup_callback_test() -> (Instance, Database) {
         .await
         .unwrap();
     (instance, db)
+}
+
+#[tokio::test]
+async fn scoped_commit_acknowledges_persisted_write_after_notification_failure() -> Result<()> {
+    use crate::backend::database::FAIL_NON_FAILED_SNAPSHOT;
+
+    let (instance, db) = setup_callback_test().await;
+    let engine = instance.require_local_engine()?;
+    let base = db.new_transaction().await?;
+    base.get_store::<DocStore>("data")
+        .await?
+        .set("value", "base")
+        .await?;
+    let base_id = base.commit().await?;
+    let view = db
+        .snapshot_scoped(&Snapshot::from([base_id.clone()]), scoped::Selection::All)
+        .await?;
+    let _watch = db
+        .clone()
+        .allow_unverified()
+        .on_write(|_, _| async { Ok(()) })
+        .await?;
+    let tx = db.transaction_scoped(&view).await?;
+    tx.get_store::<DocStore>("data")
+        .await?
+        .set("value", "committed")
+        .await?;
+
+    let id = FAIL_NON_FAILED_SNAPSHOT
+        .scope(std::cell::OnceCell::new(), async {
+            let id = tx.commit().await?;
+            FAIL_NON_FAILED_SNAPSHOT.with(|observed| {
+                // The failed subscriber read saw the new tip, not the pre-write cut.
+                assert_eq!(observed.get(), Some(&Snapshot::from([id.clone()])));
+            });
+            Ok::<_, Error>(id)
+        })
+        .await?;
+
+    let entries = engine.get_tree(db.root_id()).await?;
+    assert!(
+        entries
+            .iter()
+            .map(Entry::id)
+            .eq([db.root_id().clone(), base_id, id.clone()])
+    );
+    let facts = engine
+        .scoped_decision(&id, view.report().generation)
+        .await?
+        .expect("the scoped decisions must be persisted with the Entry");
+    assert_eq!(facts.stores["data"], scoped::Decision::Accepted);
+    let view = db
+        .snapshot_scoped(&Snapshot::from([id]), scoped::Selection::All)
+        .await?;
+    let tx = db.transaction_scoped(&view).await?;
+    let data = tx.get_store::<DocStore>("data").await?;
+    assert_eq!(data.get_string("value").await?, "committed");
+
+    data.set("value", "rejected").await?;
+    engine.reset_local_verification().await?;
+    assert!(matches!(
+        tx.commit().await,
+        Err(Error::Scoped(scoped::ScopedError::StaleView))
+    ));
+    assert_eq!(engine.get_tree(db.root_id()).await?, entries);
+    Ok(())
 }
 
 struct DelegatedVerificationFixture {

@@ -12,6 +12,7 @@ use std::any::Any;
 
 use async_trait::async_trait;
 
+use crate::database::scoped::ScopedEntry;
 use crate::{
     Result,
     backend::{
@@ -364,6 +365,38 @@ impl BackendImpl for SplitBackend {
 
     async fn clear_derived_store_state(&self) -> Result<()> {
         self.cache.clear_derived_store_state().await
+    }
+
+    async fn scoped_generation(&self) -> Result<i64> {
+        self.primary.scoped_generation().await
+    }
+
+    async fn scoped_shared_snapshot(&self, tree: &ID, generation: i64) -> Result<Snapshot> {
+        self.primary.scoped_shared_snapshot(tree, generation).await
+    }
+
+    async fn scoped_required_snapshot(&self, tree: &ID, generation: i64) -> Result<Snapshot> {
+        self.primary
+            .scoped_required_snapshot(tree, generation)
+            .await
+    }
+
+    async fn scoped_decision(&self, id: &ID, generation: i64) -> Result<Option<ScopedEntry>> {
+        self.primary.scoped_decision(id, generation).await
+    }
+
+    async fn publish_scoped_decisions(
+        &self,
+        generation: i64,
+        entries: &[(ID, ScopedEntry)],
+    ) -> Result<()> {
+        self.primary
+            .publish_scoped_decisions(generation, entries)
+            .await
+    }
+
+    async fn put_scoped(&self, generation: i64, entry: Entry, decision: ScopedEntry) -> Result<()> {
+        self.primary.put_scoped(generation, entry, decision).await
     }
 
     /// Cache first: interruption can lose cached values, never keep them

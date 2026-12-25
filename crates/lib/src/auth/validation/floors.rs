@@ -1,7 +1,7 @@
 //! Disposable, per-entry authorization frontiers. Only locally Verified parents
 //! can contribute to a child's floor; the cache is never an authority.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +10,7 @@ use crate::{
     auth::{
         errors::AuthError,
         settings::AuthSettings,
-        types::{DelegatedTreeRef, SigKey},
+        types::{DelegatedTreeRef, Permission, SigKey},
     },
     backend::{
         BackendError, BackendImpl, CacheScope, ProjectionDescriptor, RecordMutations,
@@ -18,18 +18,24 @@ use crate::{
     },
     constants::SETTINGS,
     crdt::doc::Value,
+    database::scoped::{
+        Decision, Need, ScopedEvidence, in_database, partial_delegated_history, strict_settings,
+    },
     entry::ID,
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct State {
+pub(crate) struct State {
     // Direct declarations/claims are reset on effective removal. Observations
     // through deeper paths survive even when the same root is also direct.
     direct: HashMap<ID, Snapshot>,
     nested: HashMap<ID, Snapshot>,
 }
 
-pub(crate) struct DerivedFloors {
+pub(crate) struct DerivedFloors<'a> {
+    pub(super) evidence: Option<ScopedEvidence<'a>>,
+    // Bound from the resolved prefix only. Never published in State.
+    pub(super) signer_ceiling: Option<Permission>,
     backend: std::sync::Arc<dyn BackendImpl>,
     tree: ID,
     state: State,
@@ -38,40 +44,43 @@ pub(crate) struct DerivedFloors {
     removed_direct: HashMap<ID, Snapshot>,
 }
 
+pub(crate) fn prune_settings<'a>(
+    candidates: Vec<ID>,
+    node: impl Fn(&ID) -> Option<&'a Entry>,
+) -> Result<Snapshot> {
+    let candidates = Snapshot::from(candidates);
+    if candidates.len() <= 1 {
+        return Ok(candidates);
+    }
+    let mut dominated = HashSet::new();
+    let mut stack = candidates.tips().to_vec();
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if seen.insert(id.clone())
+            && let Some(ancestor) = node(&id)
+        {
+            for parent in ancestor.subtree_parents(SETTINGS)? {
+                dominated.insert(parent.clone());
+                stack.push(parent);
+            }
+        }
+    }
+    Ok(Snapshot::from(
+        candidates
+            .iter()
+            .filter(|id| !dominated.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>(),
+    ))
+}
+
 /// Derive the complete canonical settings frontier at the specified main tips.
 /// `entries` must be a complete, root-first main ancestry for those tips.
 /// A signed settings write must consume exactly its main parents' frontier.
-pub(crate) fn causal_settings_frontier(entries: &[Entry], tips: &[ID]) -> Result<Snapshot> {
-    fn prune(candidates: Vec<ID>, nodes: &HashMap<ID, &Entry>) -> Result<Snapshot> {
-        let candidates = Snapshot::from(candidates);
-        if candidates.len() <= 1 {
-            return Ok(candidates);
-        }
-        let mut dominated = HashSet::new();
-        for tip in &candidates {
-            let mut stack = vec![tip.clone()];
-            let mut seen = HashSet::new();
-            while let Some(id) = stack.pop() {
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                if id != *tip && candidates.tips().contains(&id) {
-                    dominated.insert(id.clone());
-                }
-                if let Some(ancestor) = nodes.get(&id) {
-                    stack.extend(ancestor.subtree_parents(SETTINGS)?);
-                }
-            }
-        }
-        Ok(Snapshot::from(
-            candidates
-                .iter()
-                .filter(|id| !dominated.contains(*id))
-                .cloned()
-                .collect::<Vec<_>>(),
-        ))
-    }
-
+pub(crate) fn causal_settings_frontier<'a>(
+    entries: impl IntoIterator<Item = &'a Entry>,
+    tips: &[ID],
+) -> Result<Snapshot> {
     let mut frontiers: HashMap<ID, Snapshot> = HashMap::new();
     let mut settings_nodes: HashMap<ID, &Entry> = HashMap::new();
     for node in entries {
@@ -85,7 +94,7 @@ pub(crate) fn causal_settings_frontier(entries: &[Entry], tips: &[ID]) -> Result
                     })?;
             candidates.extend(frontier.iter().cloned());
         }
-        let expected = prune(candidates, &settings_nodes)?;
+        let expected = prune_settings(candidates, |id| settings_nodes.get(id).copied())?;
         let frontier = if node.in_subtree(SETTINGS) {
             if Snapshot::from(node.subtree_parents(SETTINGS)?) != expected {
                 return Err(AuthError::InvalidAuthConfiguration {
@@ -109,12 +118,14 @@ pub(crate) fn causal_settings_frontier(entries: &[Entry], tips: &[ID]) -> Result
             })?;
         candidates.extend(frontier.iter().cloned());
     }
-    prune(candidates, &settings_nodes)
+    prune_settings(candidates, |id| settings_nodes.get(id).copied())
 }
 
-impl DerivedFloors {
+impl<'a> DerivedFloors<'a> {
     pub(crate) fn for_entry(backend: std::sync::Arc<dyn BackendImpl>, entry: &Entry) -> Self {
         Self {
+            evidence: None,
+            signer_ceiling: None,
             backend,
             tree: entry.root().unwrap_or_else(|| entry.id()),
             state: State::default(),
@@ -130,6 +141,8 @@ impl DerivedFloors {
         cut: &Snapshot,
     ) -> Result<Self> {
         let mut floors = Self {
+            evidence: None,
+            signer_ceiling: None,
             backend,
             tree: tree.clone(),
             state: State::default(),
@@ -220,7 +233,7 @@ impl DerivedFloors {
     }
 
     async fn verified(&self, id: &ID) -> Result<()> {
-        match self.backend.get_verification_status(id).await {
+        match proof_status(self.backend.as_ref(), &self.tree, id, self.evidence).await {
             Ok(VerificationStatus::Verified) => Ok(()),
             Ok(VerificationStatus::Unverified) => Err(self.unsynced(vec![id.clone()])),
             Err(e) if e.is_not_found() => Err(self.unsynced(vec![id.clone()])),
@@ -235,12 +248,22 @@ impl DerivedFloors {
 
     /// Complete locally verified ancestry, not just tip membership. A bad
     /// entry is a verdict; an existing Unverified one is a retry dependency.
+    #[cfg(test)]
     pub(crate) async fn proof_on(
         backend: &dyn BackendImpl,
         root: &ID,
         tips: &Snapshot,
     ) -> Result<()> {
-        Self::verified_history(backend, root, tips)
+        Self::proof_on_with(backend, root, tips, None).await
+    }
+
+    pub(crate) async fn proof_on_with(
+        backend: &dyn BackendImpl,
+        root: &ID,
+        tips: &Snapshot,
+        evidence: Option<ScopedEvidence<'_>>,
+    ) -> Result<()> {
+        Self::verified_history_with(backend, root, tips, evidence)
             .await
             .map(|_| ())
     }
@@ -250,6 +273,25 @@ impl DerivedFloors {
         root: &ID,
         tips: &Snapshot,
     ) -> Result<Vec<Entry>> {
+        Self::verified_history_with(backend, root, tips, None).await
+    }
+
+    pub(crate) async fn verified_history_with(
+        backend: &dyn BackendImpl,
+        root: &ID,
+        tips: &Snapshot,
+        evidence: Option<ScopedEvidence<'_>>,
+    ) -> Result<Vec<Entry>> {
+        Self::checked_history(backend, root, tips, evidence, None).await
+    }
+
+    async fn checked_history(
+        backend: &dyn BackendImpl,
+        root: &ID,
+        tips: &Snapshot,
+        evidence: Option<ScopedEvidence<'_>>,
+        floor: Option<&Snapshot>,
+    ) -> Result<Vec<Entry>> {
         if tips.is_empty() {
             return Err(AuthError::InvalidDelegationTips {
                 tree_id: root.clone(),
@@ -257,8 +299,11 @@ impl DerivedFloors {
             }
             .into());
         }
-        let entries = match backend.get_tree_from_tips(root, tips).await {
-            Ok(entries) => entries,
+        let (entries, mut pending) = match backend.get_tree_from_tips(root, tips).await {
+            Ok(entries) => (entries, Vec::new()),
+            Err(e) if e.is_not_found() && evidence.is_some_and(|e| !e.allows_legacy()) => {
+                partial_delegated_history(backend, root, tips).await?
+            }
             Err(e) if e.is_not_found() => {
                 return Err(AuthError::DelegatedTreeUnsynced {
                     tree_id: root.clone(),
@@ -278,25 +323,48 @@ impl DerivedFloors {
             }
             Err(e) => return Err(e),
         };
-        if !entries.iter().any(|entry| entry.id() == *root) {
+        // A complete walk must reach the root. A hole remains the retry
+        // boundary unless the mandatory root behind it is already rejected.
+        if !entries.iter().any(|entry| entry.id_ref() == root)
+            && (pending.is_empty()
+                || proof_status(backend, root, root, evidence).await? == VerificationStatus::Failed)
+        {
             return Err(AuthError::InvalidDelegationTips {
                 tree_id: root.clone(),
                 claimed_tips: tips.tips().to_vec(),
             }
             .into());
         }
-        let mut pending = Vec::new();
+        // A complete walk proves noncoverage even if a target itself is
+        // missing or some held entries still await authentication. A hole
+        // in the claimed ancestry, by contrast, could hide the target.
+        if pending.is_empty()
+            && let Some(floor) = floor.filter(|f| !f.is_empty())
+        {
+            let covered: HashSet<_> = entries.iter().map(Entry::id_ref).collect();
+            if floor.iter().any(|id| !covered.contains(id)) {
+                return Err(AuthError::DelegationSnapshotRegressed {
+                    tree_id: Box::new(root.clone()),
+                    claimed_tips: tips.tips().to_vec(),
+                }
+                .into());
+            }
+        }
         for entry in &entries {
             // A backend must not turn a foreign ancestor into a complete
             // delegated proof, even if that ancestor is locally Verified.
-            if !entry.in_tree(root) {
+            if !(if evidence.is_some() {
+                in_database(entry, root)
+            } else {
+                entry.in_tree(root)
+            }) {
                 return Err(AuthError::InvalidDelegationTips {
                     tree_id: root.clone(),
                     claimed_tips: tips.tips().to_vec(),
                 }
                 .into());
             }
-            match backend.get_verification_status(&entry.id()).await? {
+            match proof_status(backend, root, entry.id_ref(), evidence).await? {
                 VerificationStatus::Verified => {}
                 VerificationStatus::Unverified => pending.push(entry.id()),
                 VerificationStatus::Failed => {
@@ -322,6 +390,11 @@ impl DerivedFloors {
     // frontier. Check signed subtree edges before trusting the post-entry
     // settings state; then fold only the actual settings DAG, not main ancestry.
     async fn settings_at(&self, entry: &Entry) -> Result<AuthSettings> {
+        if let Some(pass) = self.evidence.and_then(|e| e.pass) {
+            return pass
+                .settings_at(self.backend.as_ref(), &self.tree, entry)
+                .await;
+        }
         let parents = entry.parents()?;
         let mut entries = if parents.is_empty() {
             vec![]
@@ -357,12 +430,15 @@ impl DerivedFloors {
                 stack.extend(node.subtree_parents(SETTINGS)?);
             }
         }
-        crate::database::fold_settings_entries(
-            &entries
-                .into_iter()
-                .filter(|e| reachable.contains(&e.id()))
-                .collect::<Vec<_>>(),
-        )
+        let selected = &entries
+            .into_iter()
+            .filter(|e| reachable.contains(&e.id()))
+            .collect::<Vec<_>>();
+        if self.evidence.is_some() {
+            strict_settings(selected)
+        } else {
+            crate::database::fold_settings_entries(selected)
+        }
     }
 
     fn claim(entry: &Entry) -> impl Iterator<Item = (ID, Snapshot)> + '_ {
@@ -375,8 +451,8 @@ impl DerivedFloors {
             .map(|step| (step.tree.clone(), Snapshot::from(&step.tips)))
     }
 
-    fn active(settings: &AuthSettings) -> Result<HashMap<ID, DelegatedTreeRef>> {
-        let mut active = HashMap::new();
+    fn active(settings: &AuthSettings) -> Result<BTreeMap<ID, DelegatedTreeRef>> {
+        let mut active = BTreeMap::new();
         let Some(value) = settings.as_doc().get("delegations") else {
             return Ok(active);
         };
@@ -429,11 +505,70 @@ impl DerivedFloors {
         }
     }
 
+    async fn check_pointer(
+        &self,
+        root: &ID,
+        pointer: &Snapshot,
+        floor: Option<&Snapshot>,
+        needs: &mut Vec<Need>,
+    ) -> Result<()> {
+        if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
+            return Err(AuthError::DelegationTipsTooMany {
+                tree_id: root.clone(),
+                len: pointer.len(),
+                max: super::delegation::MAX_DELEGATION_TIPS,
+            }
+            .into());
+        }
+        let result =
+            Self::checked_history(self.backend.as_ref(), root, pointer, self.evidence, floor)
+                .await
+                .map(|_| ());
+        // Only exact scoped verification collects dependencies. Legacy callers
+        // still get the original retry error, and a bad pointer always fails.
+        if self.evidence.is_none_or(ScopedEvidence::allows_legacy) {
+            return result;
+        }
+        let Err(Error::Auth(error)) = result else {
+            return result;
+        };
+        needs.extend(Need::delegated(*error)?);
+        Ok(())
+    }
+
+    /// Resolution can stop at a missing hop or an indeterminate reachability
+    /// check. Each signed snapshot still has to belong to its named tree.
+    pub(super) async fn check_claims(&self, entry: &Entry, needs: &mut Vec<Need>) -> Result<()> {
+        let SigKey::Delegation { path, .. } = &entry.auth().key else {
+            return Ok(());
+        };
+        // The resolver already bounded path depth, but may not have visited
+        // every step. Bound raw fan-out before canonicalizing each snapshot.
+        for step in path {
+            if step.tips.len() > super::delegation::MAX_DELEGATION_TIPS {
+                return Err(AuthError::DelegationTipsTooMany {
+                    tree_id: step.tree.clone(),
+                    len: step.tips.len(),
+                    max: super::delegation::MAX_DELEGATION_TIPS,
+                }
+                .into());
+            }
+            self.check_pointer(
+                &step.tree,
+                &Snapshot::from(&step.tips),
+                Some(&self.floor_for(&step.tree)),
+                needs,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn transition(
         &self,
         entry: &Entry,
         mut state: State,
-        check_pointer: bool,
+        mut pointer_needs: Option<&mut Vec<Need>>,
     ) -> Result<State> {
         let settings = self.settings_at(entry).await?;
         let active = Self::active(&settings)?;
@@ -443,16 +578,8 @@ impl DerivedFloors {
         if entry.in_subtree(SETTINGS) || entry.parents()?.is_empty() {
             for (root, reference) in &active {
                 let pointer = Snapshot::from(reference.tree.tips.clone());
-                if check_pointer {
-                    if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
-                        return Err(AuthError::DelegationTipsTooMany {
-                            tree_id: root.clone(),
-                            len: pointer.len(),
-                            max: super::delegation::MAX_DELEGATION_TIPS,
-                        }
-                        .into());
-                    }
-                    Self::proof_on(self.backend.as_ref(), root, &pointer).await?;
+                if let Some(needs) = pointer_needs.as_deref_mut() {
+                    self.check_pointer(root, &pointer, None, needs).await?;
                 }
                 let old = state.direct.remove(root).unwrap_or_default();
                 state.direct.insert(
@@ -468,7 +595,7 @@ impl DerivedFloors {
         }
         // Cold Verified parents already passed their signature gate. For the
         // entry being validated, keep inherited tips until its claim is checked.
-        if !check_pointer {
+        if pointer_needs.is_none() {
             Self::apply_claims(entry, &mut state);
         }
         Ok(state)
@@ -485,7 +612,16 @@ impl DerivedFloors {
                 continue;
             }
             self.verified(&current).await?;
-            if let Some(state) = self.cached(&current).await? {
+            let pass = self.evidence.and_then(|e| e.pass);
+            if let Some(pass) = pass
+                && let Some(state) = pass.floors.lock().unwrap().get(&current).cloned()
+            {
+                built.insert(current, state);
+                continue;
+            }
+            if self.evidence.is_none()
+                && let Some(state) = self.cached(&current).await?
+            {
                 built.insert(current, state);
                 continue;
             }
@@ -517,8 +653,15 @@ impl DerivedFloors {
                     .iter()
                     .map(|p| built.get(p).expect("verified parent was built")),
             );
-            let state = self.transition(&entry, state, false).await?;
-            self.publish(&current, &state).await?;
+            let state = self.transition(&entry, state, None).await?;
+            if let Some(pass) = pass {
+                pass.floors
+                    .lock()
+                    .unwrap()
+                    .insert(current.clone(), state.clone());
+            } else if self.evidence.is_none() {
+                self.publish(&current, &state).await?;
+            }
             built.insert(current, state);
         }
         built
@@ -547,19 +690,22 @@ impl DerivedFloors {
 
     /// Load all immediate-parent states, then account for this entry's
     /// resulting settings before checking its signed claims.
-    pub(crate) async fn prepare(&mut self, entry: &Entry) -> Result<()> {
+    pub(crate) async fn prepare(&mut self, entry: &Entry) -> Result<Vec<Need>> {
         let mut parents = Vec::new();
         for parent in entry.parents()? {
             parents.push(self.parent_state(&parent).await?);
         }
         let inherited = self.join(parents.iter());
         let inherited_direct = inherited.direct.clone();
-        self.state = self.transition(entry, inherited, true).await?;
+        let mut needs = Vec::new();
+        // Even when a pointer is pending, the signer's claim must cover the
+        // full provisional floor. Only finish may publish this entry's state.
+        self.state = self.transition(entry, inherited, Some(&mut needs)).await?;
         self.removed_direct = inherited_direct
             .into_iter()
             .filter(|(root, _)| !self.state.direct.contains_key(root))
             .collect();
-        Ok(())
+        Ok(needs)
     }
 
     pub(crate) fn floor_for(&self, root: &ID) -> Snapshot {
@@ -576,10 +722,41 @@ impl DerivedFloors {
         )
     }
 
-    /// Called only after the entry passed signature and permission checks.
-    pub(crate) async fn finish(&mut self, entry: &Entry) -> Result<()> {
+    /// A valid signer cannot discharge an outstanding pointer requirement.
+    pub(super) async fn finish(&mut self, entry: &Entry, needs: Vec<Need>) -> Result<Decision> {
+        if !needs.is_empty() {
+            return Ok(Decision::pending(needs));
+        }
         Self::apply_claims(entry, &mut self.state);
-        self.publish(&entry.id(), &self.state).await
+        if let Some(pass) = self.evidence.and_then(|e| e.pass) {
+            pass.floors
+                .lock()
+                .unwrap()
+                .insert(entry.id(), self.state.clone());
+        } else if self.evidence.is_none() {
+            self.publish(&entry.id(), &self.state).await?;
+        }
+        Ok(Decision::Accepted)
+    }
+}
+
+pub(crate) async fn proof_status(
+    backend: &dyn BackendImpl,
+    tree: &ID,
+    id: &ID,
+    evidence: Option<ScopedEvidence<'_>>,
+) -> Result<VerificationStatus> {
+    if let Some(evidence) = evidence {
+        Ok(match evidence.shared(backend, tree, id).await? {
+            Some(Decision::Accepted) => VerificationStatus::Verified,
+            Some(Decision::Invalid(_)) => VerificationStatus::Failed,
+            // An independently Verified legacy entry may fill an unexamined
+            // part of a live cut, never overrule an outstanding proof need.
+            None if evidence.allows_legacy() => backend.get_verification_status(id).await?,
+            _ => VerificationStatus::Unverified,
+        })
+    } else {
+        backend.get_verification_status(id).await
     }
 }
 

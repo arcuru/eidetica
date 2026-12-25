@@ -15,6 +15,7 @@ use crate::{
         types::{AuthKey, DelegatedTreeRef, Operation, Permission, ResolvedAuth, SigKey},
     },
     crdt::{CRDT, Codec, Doc, doc::Value},
+    database::scoped::ScopedError,
 };
 
 /// Resolve live access for a pubkey + identity against current accepted auth settings.
@@ -167,7 +168,10 @@ pub(crate) async fn resolve_permission(
                         })?,
                     )
                     .await
-                    .map_err(legacy_error)?,
+                    .map_err(|e| match e {
+                        Error::Scoped(ScopedError::LiveFrontierChanged(_)) => e,
+                        _ => legacy_error(e).into(),
+                    })?,
                 Authority::Indexed(indexed) => {
                     resolver
                         .resolve_indexed_delegation_path(path, hint, auth_settings, indexed)
@@ -305,11 +309,12 @@ pub(crate) fn required_auth_change_permission(
 
 /// Check if a resolved authentication has sufficient permissions for an operation
 pub fn check_permissions(resolved: &ResolvedAuth, operation: &Operation) -> Result<bool> {
+    Ok(allows_operation(resolved.effective_permission, operation))
+}
+
+pub(super) fn allows_operation(permission: Permission, operation: &Operation) -> bool {
     match operation {
-        Operation::WriteData => {
-            Ok(resolved.effective_permission.can_write()
-                || resolved.effective_permission.can_admin())
-        }
-        Operation::WriteSettings => Ok(resolved.effective_permission.can_admin()),
+        Operation::WriteData => permission.can_write() || permission.can_admin(),
+        Operation::WriteSettings => permission.can_admin(),
     }
 }

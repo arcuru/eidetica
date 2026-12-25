@@ -16,6 +16,7 @@ use crate::{
         types::{Operation, ResolvedAuth, SigKey},
     },
     constants::SETTINGS,
+    database::scoped::{Decision, Need, Rejection, ScopedEvidence},
 };
 
 /// Authentication validator for validating entries and resolving auth information
@@ -63,10 +64,26 @@ impl AuthValidator {
         auth_settings: &AuthSettings,
         instance: Option<&Instance>,
     ) -> Result<bool> {
+        // The shared resolver can reconstruct delegated floors and Settings;
+        // don't inline its whole future into every legacy transaction.
+        let decision =
+            Box::pin(self.validate_entry_with_evidence(entry, auth_settings, instance, None))
+                .await?;
+        Ok(decision == Decision::Accepted)
+    }
+
+    pub(crate) async fn validate_entry_with_evidence(
+        &mut self,
+        entry: &Entry,
+        auth_settings: &AuthSettings,
+        instance: Option<&Instance>,
+        evidence: Option<ScopedEvidence<'_>>,
+    ) -> Result<Decision> {
+        let invalid = Decision::Invalid(Rejection::HistoricalAuthority);
         // Malformed entries fail validation
         if entry.auth().malformed_reason().is_some() {
             debug!("Malformed entry detected");
-            return Ok(false);
+            return Ok(invalid);
         }
 
         // Delegation-only databases are authenticated too, at genesis and later.
@@ -74,39 +91,49 @@ impl AuthValidator {
             || !auth_settings.get_all_delegated_trees()?.is_empty()
             || auth_settings.has_global_permission();
 
-        // Handle unsigned entries
-        if entry.auth().is_unsigned() {
-            if has_auth {
-                // Auth is configured but entry is unsigned - invalid
-                debug!("Unsigned entry in authenticated database");
-                return Ok(false);
+        // The pre-state selects signature mode. A first unsigned Settings
+        // write still has to prove the pointers in its resulting state.
+        let unsigned = entry.auth().is_unsigned();
+        if unsigned == has_auth {
+            return Ok(invalid);
+        }
+        let operation = if entry.in_subtree(SETTINGS) {
+            // Settings replay must follow the causal pre-write state.
+            if entry.subtree_height(SETTINGS)? != entry.height() {
+                return Ok(invalid);
             }
-            // No auth configured, unsigned is valid
-            debug!("Unsigned entry allowed (no auth configured)");
-            return Ok(true);
-        }
+            Operation::WriteSettings
+        } else if unsigned {
+            return Ok(Decision::Accepted);
+        } else {
+            Operation::WriteData
+        };
 
-        // Entry is signed but no auth configured - invalid
-        if !has_auth {
-            debug!("Signed entry but no auth configured");
-            return Ok(false);
-        }
-
+        let mut needs = Vec::new();
         let mut floors =
             if let Some(engine) = instance.and_then(|inst| inst.backend().local_engine()) {
                 let mut floors = DerivedFloors::for_entry(engine, entry);
+                floors.evidence = evidence;
                 match floors.prepare(entry).await {
                     Err(Error::Auth(e)) if e.is_delegated_tree_unsynced() => {
                         return Err(Error::Auth(e));
                     }
-                    Err(Error::Auth(_)) => return Ok(false),
+                    Err(Error::Auth(_)) => return Ok(invalid),
                     Err(e) => return Err(e),
-                    Ok(()) => {}
+                    Ok(pointer_needs) => needs = pointer_needs,
                 }
                 Some(floors)
             } else {
                 None
             };
+
+        if unsigned {
+            // Without a local engine we cannot establish the post-write floors.
+            let Some(floors) = floors.as_mut() else {
+                return Ok(invalid);
+            };
+            return floors.finish(entry, needs).await;
+        }
 
         // Resolve matching keys against the signature's pinned snapshots,
         // not live delegated heads. Each step must cover its parent-joined
@@ -125,35 +152,29 @@ impl AuthValidator {
             }
         };
         let resolved_auths = match resolution {
-            Ok(auths) => auths,
+            Ok(auths) => Some(auths),
             // Not a verdict: the history needed to decide is not held locally.
             // Surface it so the caller can keep the entry unverified and retry.
             Err(Error::Auth(e)) if e.is_delegated_tree_unsynced() => {
-                return Err(Error::Auth(e));
+                let Some(floors) = floors
+                    .as_ref()
+                    .filter(|_| evidence.is_some_and(|e| !e.allows_legacy()))
+                else {
+                    return Err(Error::Auth(e));
+                };
+                needs.extend(Need::delegated(*e)?);
+                match floors.check_claims(entry, &mut needs).await {
+                    Ok(()) => None,
+                    Err(Error::Auth(_)) => return Ok(invalid),
+                    Err(e) => return Err(e),
+                }
             }
             Err(Error::Auth(e)) => {
                 debug!("Key resolution failed: {:?}", e);
-                return Ok(false);
+                return Ok(invalid);
             }
             Err(e) => return Err(e),
         };
-
-        // Determine operation type from entry content
-        let operation = if entry.subtrees().contains(&SETTINGS.to_string()) {
-            Operation::WriteSettings
-        } else {
-            Operation::WriteData
-        };
-
-        // Settings replay orders by `_settings` height. System subtrees inherit
-        // the entry height, which keeps a settings delta after its causal
-        // pre-write state; an explicit override could replay it elsewhere.
-        if matches!(operation, Operation::WriteSettings)
-            && entry.subtree_height(SETTINGS)? != entry.height()
-        {
-            debug!("Settings subtree height differs from entry height");
-            return Ok(false);
-        }
 
         // Auth changes additionally require the signer to outrank every grant
         // they touch, judged against this entry's pre-write auth state.
@@ -163,11 +184,23 @@ impl AuthValidator {
                     Ok(required) => required,
                     Err(e) => {
                         debug!("Undecodable settings delta: {:?}", e);
-                        return Ok(false);
+                        return Ok(invalid);
                     }
                 }
             }
             _ => None,
+        };
+
+        let Some(resolved_auths) = resolved_auths else {
+            // Missing proof cannot give a signer more than the already
+            // established delegation ceiling, including for grant changes.
+            if let Some(max) = floors.as_ref().and_then(|f| f.signer_ceiling)
+                && (!super::permissions::allows_operation(max, &operation)
+                    || required_auth.is_some_and(|required| max < required))
+            {
+                return Ok(invalid);
+            }
+            return Ok(Decision::pending(needs));
         };
 
         // Try signature verification + permission check against each candidate
@@ -187,9 +220,9 @@ impl AuthValidator {
                 {
                     debug!("Entry valid: signature verified with sufficient permissions");
                     if let Some(floors) = floors.as_mut() {
-                        floors.finish(entry).await?;
+                        return floors.finish(entry, needs).await;
                     }
-                    return Ok(true);
+                    return Ok(Decision::Accepted);
                 }
                 debug!("Signature valid but insufficient permissions, trying next key");
                 // Continue to try other keys that might have higher permissions
@@ -198,7 +231,7 @@ impl AuthValidator {
 
         // No key verified with sufficient permissions
         debug!("Entry invalid: no key verified with sufficient permissions");
-        Ok(false)
+        Ok(invalid)
     }
 
     /// Resolve authentication identifier to concrete authentication information

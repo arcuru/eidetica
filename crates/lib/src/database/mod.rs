@@ -33,6 +33,7 @@ use crate::{
     sync::DatabaseTicket,
 };
 
+pub mod scoped;
 pub(crate) mod store_tips;
 #[cfg(test)]
 mod store_tips_tests;
@@ -623,29 +624,52 @@ impl Database {
     /// to fail fast on an invalid key should call
     /// [`current_permission`](Self::current_permission), which wraps this.
     async fn validate_key(&self, key: &DatabaseKey) -> Result<Permission> {
-        let auth_settings = self.live_auth_settings().await?;
-        let actual_pubkey = key.public_key();
-        let instance = match key.identity() {
-            // Delegation resolution needs an Instance for cross-tree lookups;
-            // direct identities resolve from `auth_settings` alone.
-            SigKey::Delegation { .. } => Some(self.instance()?),
-            _ => None,
-        };
-        crate::auth::validation::permissions::resolve_identity_permission(
-            &actual_pubkey,
-            key.identity(),
-            &auth_settings,
-            instance.as_ref(),
+        self.live_permission(&key.public_key(), key.identity())
+            .await
+    }
+
+    pub(crate) async fn live_permission(
+        &self,
+        pubkey: &PublicKey,
+        identity: &SigKey,
+    ) -> Result<Permission> {
+        let instance = &self.instance()?;
+        self.observe_live(
+            |settings| async move { settings.resolve(pubkey, identity, instance).await },
         )
         .await
+    }
+
+    pub(crate) async fn live_auth_settings(&self) -> Result<scoped::LiveSettings> {
+        self.observe_live(|settings| std::future::ready(Ok(settings)))
+            .await
+    }
+
+    // Retry only read-only observations. Rebuild the entire result, including
+    // discovery candidates, when either target or delegated authority advances.
+    async fn observe_live<T, F: Future<Output = Result<T>>>(
+        &self,
+        mut observe: impl FnMut(scoped::LiveSettings) -> F,
+    ) -> Result<T> {
+        let mut retry = scoped::LiveRetry::default();
+        loop {
+            let snapshot = self.live_snapshot().await?;
+            let result = match retry.settings_at(self, &snapshot).await {
+                Ok(settings) => observe(settings).await,
+                Err(e) => Err(e),
+            };
+            if !retry.should_retry(&result) {
+                return result;
+            }
+        }
     }
 
     /// Live authority ignores diagnostic read scopes and verification's raw view.
     /// Pin the accepted frontier before reading settings; never cache a permission
     /// verdict or recursively verify another database under the caller's lock.
-    pub(crate) async fn live_auth_settings(&self) -> Result<AuthSettings> {
+    async fn live_snapshot(&self) -> Result<Snapshot> {
         let instance = self.instance()?;
-        let snapshot = match instance.backend().local_engine() {
+        match instance.backend().local_engine() {
             Some(backend) => {
                 // Preserve access-time verification of completed local writes
                 // (including retries after interrupted status publication), but
@@ -653,11 +677,38 @@ impl Database {
                 if !auto_verify_suppressed() {
                     self.snapshot().await?;
                 }
-                backend.verified_snapshot(self.root_id()).await?
+                backend.verified_snapshot(self.root_id()).await
             }
-            None => self.snapshot().await?, // The service returns its Verified frontier.
+            None => self.snapshot().await, // The service owns live authorization remotely.
+        }
+    }
+
+    pub(crate) async fn live_auth_settings_at(
+        &self,
+        legacy: &Snapshot,
+    ) -> Result<scoped::LiveSettings> {
+        let instance = self.instance()?;
+        let Some(engine) = instance.backend().local_engine() else {
+            return Ok(scoped::LiveSettings {
+                auth: self.auth_settings_at(legacy).await?,
+                revision: None,
+            });
         };
-        self.auth_settings_at(&snapshot).await
+        let (cut, evidence, revision) =
+            scoped::live_boundary(&*engine, self.root_id(), legacy).await?;
+        let auth = if evidence.is_some() {
+            use crate::auth::validation::floors::DerivedFloors;
+            let entries =
+                DerivedFloors::verified_history_with(&*engine, self.root_id(), &cut, evidence)
+                    .await?;
+            scoped::strict_settings(&entries)?
+        } else {
+            self.auth_settings_at(legacy).await?
+        };
+        if let Some(revision) = &revision {
+            revision.check(&*engine).await?;
+        }
+        Ok(scoped::LiveSettings { auth, revision })
     }
 
     pub(crate) async fn auth_settings_at(&self, snapshot: &Snapshot) -> Result<AuthSettings> {
@@ -724,15 +775,18 @@ impl Database {
         root_id: &ID,
         pubkey: &PublicKey,
     ) -> Result<Vec<(SigKey, Permission)>> {
-        use crate::auth::{
-            types::{DelegationStep, KeyHint},
-            validation::permissions::resolve_identity_permission,
-        };
+        Self::open(instance, root_id)
+            .await?
+            .observe_live(|settings| Self::discover_sigkeys(instance, pubkey, settings))
+            .await
+    }
 
-        // Create temporary database to load settings (no key source needed for reading)
-        let temp_db = Self::open(instance, root_id).await?;
-
-        let auth_settings = temp_db.live_auth_settings().await?;
+    async fn discover_sigkeys(
+        instance: &Instance,
+        pubkey: &PublicKey,
+        auth_settings: scoped::LiveSettings,
+    ) -> Result<Vec<(SigKey, Permission)>> {
+        use crate::auth::types::{DelegationStep, KeyHint};
 
         // Find direct SigKeys for this pubkey
         let mut results = auth_settings.find_all_sigkeys_for_pubkey(pubkey);
@@ -755,15 +809,15 @@ impl Database {
                     }],
                     hint: KeyHint::from_pubkey(pubkey),
                 };
-                if let Ok(permission) = resolve_identity_permission(
-                    pubkey,
-                    &delegation_sigkey,
-                    &auth_settings,
-                    Some(instance),
-                )
-                .await
+                match auth_settings
+                    .resolve(pubkey, &delegation_sigkey, instance)
+                    .await
                 {
-                    results.push((delegation_sigkey, permission));
+                    Ok(permission) => results.push((delegation_sigkey, permission)),
+                    Err(e @ Error::Scoped(scoped::ScopedError::LiveFrontierChanged(_))) => {
+                        return Err(e);
+                    }
+                    Err(_) => continue,
                 }
             }
         }

@@ -13,7 +13,7 @@ use crate::{
     auth::settings::AuthSettings,
     backend::{BackendImpl, VerificationStatus, database::sorting},
     constants::SETTINGS,
-    database::fold_settings_entries,
+    database::{fold_settings_entries, scoped::ScopedError},
     state::StateError,
 };
 
@@ -22,6 +22,7 @@ const MAX_SETTINGS_ENTRIES: usize = 64;
 struct AuthorityCut {
     main: Snapshot,
     settings: Snapshot,
+    scoped: Option<i64>,
     _guard: OwnedMutexGuard<()>,
 }
 
@@ -50,16 +51,47 @@ impl<'a> IndexedAuthority<'a> {
         &self.authority[tree].main
     }
 
+    async fn scoped_revision(&self, tree: &ID) -> Result<Option<i64>> {
+        let generation = match self.backend.scoped_generation().await {
+            Ok(generation) => generation,
+            Err(Error::Scoped(ScopedError::Unsupported)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(self
+            .backend
+            .scoped_decision(tree, generation)
+            .await?
+            .map(|_| generation))
+    }
+
     pub(crate) async fn recheck(&self) -> Result<()> {
         for (root, cut) in &self.authority {
             let (main, settings) = self.indexed(root, SETTINGS).await?;
-            if main != cut.main || settings != cut.settings {
+            if main != cut.main
+                || settings != cut.settings
+                || self.scoped_revision(root).await? != cut.scoped
+            {
+                return Err(StateError::UnavailableHistory.into());
+            }
+            // Raw == Verified alone does not rule out a conflicting shared
+            // decision inside that ancestry. Without walking history, require
+            // shared coverage of the whole cut once scoped checks have begun.
+            if let Some(generation) = cut.scoped
+                && self
+                    .backend
+                    .scoped_shared_snapshot(root, generation)
+                    .await?
+                    != main
+            {
                 return Err(StateError::UnavailableHistory.into());
             }
         }
         Ok(())
     }
 
+    // At both capture and recheck the backend excludes rebuild obligations.
+    // Raw == Verified plus ancestor closure covers every shared tip, including
+    // ordinary scoped publications between these reads. No history walk here.
     pub(crate) async fn indexed(&self, tree: &ID, store: &str) -> Result<(Snapshot, Snapshot)> {
         let (main, tips) = self
             .backend
@@ -112,9 +144,11 @@ impl<'a> IndexedAuthority<'a> {
                 .tree_lock(tree)
                 .try_lock_owned()
                 .map_err(|_| StateError::UnavailableHistory)?;
+            let scoped = self.scoped_revision(tree).await?;
             self.authority.insert(
                 tree.clone(),
                 AuthorityCut {
+                    scoped,
                     main,
                     settings,
                     _guard: guard,
@@ -164,6 +198,10 @@ impl<'a> IndexedAuthority<'a> {
             .any(|entry| entry.id_ref() == tree && entry.is_root())
         {
             return Err(StateError::UnavailableHistory.into());
+        }
+        if cut.scoped.is_some() {
+            return crate::database::scoped::strict_settings(&entries)
+                .map_err(|_| StateError::UnavailableHistory.into());
         }
         if floor.is_some() {
             // Match live delegation's main-order fold of Settings contributions.

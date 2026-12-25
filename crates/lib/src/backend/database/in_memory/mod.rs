@@ -29,6 +29,7 @@ use crate::{
         StagingToken, StoreStateLifecycle, StoreStateRequest, VerificationStatus,
         errors::BackendError, private_cache,
     },
+    database::scoped::{Decision, ScopedEntry, ScopedError},
     entry::{Entry, ID},
     snapshot::Snapshot,
 };
@@ -74,6 +75,10 @@ pub(crate) struct InMemoryInner {
     pub(crate) entries: HashMap<ID, Entry>,
     pub(crate) store_state_namespaces: HashMap<String, RecordNamespace>,
     pub(crate) verification_status: HashMap<ID, VerificationStatus>,
+    pub(crate) scoped: HashMap<ID, ScopedEntry>,
+    pub(crate) scoped_generation: i64,
+    pub(crate) scoped_tips: HashMap<ID, HashSet<ID>>,
+    pub(crate) scoped_required: HashMap<ID, HashSet<ID>>,
     /// Instance metadata containing device public key and system database IDs.
     ///
     /// When `None`, the backend is uninitialized. When `Some`, contains the
@@ -94,6 +99,85 @@ pub(crate) struct InMemoryInner {
     /// Nearest INDEX ancestors (excluding self). Presence proves verified main closure.
     verified_index_parents: HashMap<ID, Vec<ID>>,
     pub(crate) non_failed: HashMap<ID, NonFailedState>,
+}
+
+impl InMemoryInner {
+    fn invalidate_scoped(&mut self, source: Option<&ID>) {
+        self.scoped_generation += 1;
+        let owner = |id: &ID| self.entries[id].root().unwrap_or_else(|| id.clone());
+        let mut affected = HashSet::new();
+        if let Some(source) = source {
+            let mut dependents = HashMap::<_, HashSet<ID>>::new();
+            for (id, facts) in &self.scoped {
+                for tree in &facts.sources {
+                    dependents
+                        .entry(tree.clone())
+                        .or_default()
+                        .insert(owner(id));
+                }
+            }
+            let mut pending = vec![source.clone()];
+            while let Some(tree) = pending.pop() {
+                if affected.insert(tree.clone())
+                    && let Some(children) = dependents.remove(&tree)
+                {
+                    pending.extend(children);
+                }
+            }
+            self.scoped.retain(|id, _| !affected.contains(&owner(id)));
+        } else {
+            self.scoped.clear();
+            affected.extend(self.scoped_tips.keys().cloned());
+        }
+        for tree in affected {
+            if let Some(mut tips) = self.scoped_tips.remove(&tree) {
+                // A future proof of an outstanding tip must already prove
+                // all of its ancestors. Don't accumulate old prefixes.
+                let required = self.scoped_required.entry(tree).or_default();
+                let mut pending: Vec<_> = required.iter().cloned().collect();
+                let mut seen = HashSet::new();
+                while let Some(id) = pending.pop() {
+                    if seen.insert(id.clone()) {
+                        tips.remove(&id);
+                        if let Some(entry) = self.entries.get(&id)
+                            && let Ok(parents) = entry.parents()
+                        {
+                            pending.extend(parents);
+                        }
+                    }
+                }
+                required.extend(tips);
+            }
+        }
+    }
+
+    fn publish_scoped(&mut self, id: &ID, decision: ScopedEntry) -> Result<()> {
+        let eligible = decision.shared == Decision::Accepted
+            && self
+                .scoped
+                .get(id)
+                .is_none_or(|old| matches!(old.shared, Decision::Unchecked | Decision::Pending(_)));
+        if eligible {
+            let entry = self
+                .entries
+                .get(id)
+                .ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
+            let tree = entry.root().unwrap_or_else(|| id.clone());
+            if let Some(required) = self.scoped_required.get_mut(&tree) {
+                required.remove(id);
+            }
+            let tips = self.scoped_tips.entry(tree).or_default();
+            for parent in entry.parents()? {
+                tips.remove(&parent);
+            }
+            tips.insert(id.clone());
+        }
+        self.scoped
+            .entry(id.clone())
+            .and_modify(|old| old.extend(decision.clone()))
+            .or_insert(decision);
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -140,6 +224,8 @@ pub struct InMemory {
     entry_loads: AtomicUsize,
     #[cfg(test)]
     read_trace: Mutex<Option<Vec<ReadEvent>>>,
+    #[cfg(test)]
+    pub(crate) fail_generation_read: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Bounds for the derived Store-state materialization cache (one policy
     /// surface; see [`DerivedCachePolicy`]).
     derived_cache_policy: RwLock<DerivedCachePolicy>,
@@ -157,6 +243,12 @@ pub(crate) enum ReadEvent {
     Indexed(String),
     IndexedCopies(usize),
     General(&'static str),
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    // Capture the frontier observed by the injected failure.
+    pub(crate) static FAIL_NON_FAILED_SNAPSHOT: std::cell::OnceCell<Snapshot>;
 }
 
 impl InMemory {
@@ -181,7 +273,14 @@ impl InMemory {
         {
             return None;
         }
-        if verified.is_empty() || tips.is_empty() || &raw.tree_tips != verified {
+        if verified.is_empty()
+            || tips.is_empty()
+            || inner
+                .scoped_required
+                .get(tree)
+                .is_some_and(|tips| !tips.is_empty())
+            || &raw.tree_tips != verified
+        {
             return None;
         }
 
@@ -297,6 +396,10 @@ impl InMemory {
                 entries: HashMap::new(),
                 store_state_namespaces: HashMap::new(),
                 verification_status: HashMap::new(),
+                scoped: HashMap::new(),
+                scoped_generation: 0,
+                scoped_tips: HashMap::new(),
+                scoped_required: HashMap::new(),
                 instance_metadata: None,
                 instance_secrets: None,
                 local_accounts: BTreeMap::new(),
@@ -313,6 +416,8 @@ impl InMemory {
             entry_loads: Default::default(),
             #[cfg(test)]
             read_trace: Mutex::new(None),
+            #[cfg(test)]
+            fail_generation_read: Mutex::new(None),
             derived_cache_policy: RwLock::new(policy),
             cache_recency: Mutex::new(RecencyState::default()),
         }
@@ -845,6 +950,90 @@ impl BackendImpl for InMemory {
         Ok(page)
     }
 
+    async fn scoped_generation(&self) -> Result<i64> {
+        #[cfg(test)]
+        if let Some(failed) = self.fail_generation_read.lock().unwrap().take() {
+            let _ = failed.send(());
+            return Err(ScopedError::StaleView.into());
+        }
+        Ok(self.inner.read().unwrap().scoped_generation)
+    }
+
+    async fn scoped_shared_snapshot(&self, tree: &ID, generation: i64) -> Result<Snapshot> {
+        let inner = self.inner.read().unwrap();
+        if generation != inner.scoped_generation {
+            return Err(ScopedError::StaleView.into());
+        }
+        Ok(Snapshot::new(
+            inner
+                .scoped_tips
+                .get(tree)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+        ))
+    }
+
+    async fn scoped_required_snapshot(&self, tree: &ID, generation: i64) -> Result<Snapshot> {
+        let inner = self.inner.read().unwrap();
+        if generation != inner.scoped_generation {
+            return Err(ScopedError::StaleView.into());
+        }
+        Ok(Snapshot::new(
+            inner
+                .scoped_required
+                .get(tree)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+        ))
+    }
+
+    async fn scoped_decision(&self, id: &ID, generation: i64) -> Result<Option<ScopedEntry>> {
+        let inner = self.inner.read().unwrap();
+        if generation != inner.scoped_generation {
+            return Err(ScopedError::StaleView.into());
+        }
+        Ok(inner.scoped.get(id).cloned())
+    }
+
+    async fn publish_scoped_decisions(
+        &self,
+        generation: i64,
+        entries: &[(ID, ScopedEntry)],
+    ) -> Result<()> {
+        let mut inner = self.inner.write().unwrap();
+        if generation != inner.scoped_generation {
+            return Err(ScopedError::StaleView.into());
+        }
+        // Check the entire batch before touching any decision or authority
+        // tip. A malformed storage request must not publish a prefix.
+        for (id, _) in entries {
+            inner
+                .entries
+                .get(id)
+                .ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?
+                .parents()?;
+        }
+        for (id, decision) in entries {
+            inner.publish_scoped(id, decision.clone())?;
+        }
+        Ok(())
+    }
+
+    async fn put_scoped(&self, generation: i64, entry: Entry, decision: ScopedEntry) -> Result<()> {
+        entry.validate()?;
+        let id = entry.id();
+        let mut inner = self.inner.write().unwrap();
+        if generation != inner.scoped_generation {
+            return Err(ScopedError::StaleView.into());
+        }
+        storage::put(&mut inner, entry)?;
+        inner.publish_scoped(&id, decision)
+    }
+
     async fn reset_local_verification(&self) -> Result<()> {
         let mut inner = self.inner.write().unwrap();
         // Build before mutating labels: a malformed entry must not leave a
@@ -858,6 +1047,7 @@ impl BackendImpl for InMemory {
         // reset atomically, so no reader observes a stale retained frontier.
         inner.verified.clear();
         inner.verified_index_parents.clear();
+        inner.invalidate_scoped(None);
         inner.non_failed = non_failed;
         // The ordinary clear unlinks a generation for active readers. A reset
         // instead requires exclusive offline ownership and drops all disposable
@@ -972,7 +1162,14 @@ impl BackendImpl for InMemory {
         #[cfg(test)]
         self.record_read(ReadEvent::General("update_verification_status"));
         let mut inner = self.inner.write().unwrap();
-        storage::update_verification_status(&mut inner, id, verification_status)
+        let demoted = inner.verification_status.get(id) == Some(&VerificationStatus::Verified)
+            && verification_status != VerificationStatus::Verified;
+        storage::update_verification_status(&mut inner, id, verification_status)?;
+        if demoted {
+            let tree = inner.entries[id].root().unwrap_or_else(|| id.clone());
+            inner.invalidate_scoped(Some(&tree));
+        }
+        Ok(())
     }
 
     /// Gets all entries with a specific verification status.
@@ -1018,11 +1215,19 @@ impl BackendImpl for InMemory {
         #[cfg(test)]
         self.record_read(ReadEvent::General("non_failed_snapshot"));
         let inner = self.inner.read().unwrap();
-        Ok(inner
+        let snapshot = inner
             .non_failed
             .get(tree)
             .map(|state| Snapshot::new(state.frontier.iter().cloned().collect()))
-            .unwrap_or(Snapshot::EMPTY))
+            .unwrap_or(Snapshot::EMPTY);
+        #[cfg(test)]
+        if FAIL_NON_FAILED_SNAPSHOT
+            .try_with(|observed| observed.set(snapshot.clone()).is_ok())
+            .unwrap_or(false)
+        {
+            return Err(std::io::Error::other("injected selected-frontier read failure").into());
+        }
+        Ok(snapshot)
     }
 
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
@@ -1052,7 +1257,11 @@ impl BackendImpl for InMemory {
 
     async fn repair_verification(&self, tree: &ID) -> Result<crate::backend::VerificationRepair> {
         let mut inner = self.inner.write().unwrap();
-        storage::repair_verification(&mut inner, tree)
+        let result = storage::repair_verification(&mut inner, tree)?;
+        if result.demoted > 0 {
+            inner.invalidate_scoped(Some(tree));
+        }
+        Ok(result)
     }
 
     async fn store_snapshot(&self, tree: &ID, subtree: &str) -> Result<Snapshot> {

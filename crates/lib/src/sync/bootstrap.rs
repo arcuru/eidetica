@@ -781,18 +781,11 @@ impl Sync {
         if root_id == self.sync_tree.root_id() || !instance.has_database(root_id).await {
             return Err(denied().into());
         }
-        let auth = Database::open(&instance, root_id)
+        let permission = Database::open(&instance, root_id)
             .await?
-            .live_auth_settings()
-            .await?;
-        let permission = crate::auth::validation::permissions::resolve_identity_permission(
-            key,
-            identity,
-            &auth,
-            Some(&instance),
-        )
-        .await
-        .map_err(|_| denied())?;
+            .live_permission(key, identity)
+            .await
+            .map_err(|_| denied())?;
         if !permission.can_admin() {
             return Err(denied().into());
         }

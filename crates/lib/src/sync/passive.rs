@@ -2,10 +2,7 @@
 
 use crate::{
     Database, Instance, Result, Snapshot,
-    auth::{
-        DelegationStep, SigKey, crypto::PublicKey, types::KeyHint,
-        validation::permissions::resolve_identity_permission,
-    },
+    auth::{DelegationStep, SigKey, crypto::PublicKey, types::KeyHint},
     entry::ID,
 };
 
@@ -28,19 +25,21 @@ pub(super) async fn authorized_snapshot(
     agent: &ID,
     key: &PublicKey,
 ) -> Result<Snapshot> {
-    let snapshot = instance
-        .require_local_engine()?
-        .verified_snapshot(tree)
-        .await?;
-    if snapshot.is_empty() {
-        return Err(super::SyncError::PermissionDenied("no verified target".into()).into());
+    let backend = instance.require_local_engine()?;
+    let mut retry = crate::database::scoped::LiveRetry::default();
+    loop {
+        let snapshot = backend.verified_snapshot(tree).await?;
+        if snapshot.is_empty() {
+            return Err(super::SyncError::PermissionDenied("no verified target".into()).into());
+        }
+        let db = Database::open(instance, tree).await?;
+        let result = retry
+            .resolve_at(&db, &snapshot, key, &identity(agent, key), instance)
+            .await;
+        if !retry.should_retry(&result) {
+            return result.map(|_| snapshot);
+        }
     }
-    let auth = Database::open(instance, tree)
-        .await?
-        .auth_settings_at(&snapshot)
-        .await?;
-    resolve_identity_permission(key, &identity(agent, key), &auth, Some(instance)).await?;
-    Ok(snapshot)
 }
 
 /// One pull under an existing delegation, never a membership request.

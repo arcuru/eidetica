@@ -181,6 +181,9 @@ pub(crate) struct InstanceInternal {
     /// Global callbacks fired for every write across every database.
     /// Tree-agnostic — no per-callback cursor.
     global_write_callbacks: Mutex<GlobalCallbackVec>,
+    // None is the fallback for unresolved cross-tree evidence. Each channel
+    // retains one dirty bit per receiver, not a queue of individual writes.
+    scoped_changes: Mutex<HashMap<Option<ID>, tokio::sync::watch::Sender<()>>>,
     /// Monotonic id source for [`CallbackId`].
     next_callback_id: AtomicU64,
     /// Serialize tree mutation, selected-frontier publication and registration.
@@ -740,6 +743,7 @@ impl Instance {
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
+            scoped_changes: Mutex::default(),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
         });
@@ -936,6 +940,7 @@ impl Instance {
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
+            scoped_changes: Mutex::default(),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
         });
@@ -992,6 +997,7 @@ impl Instance {
                 snapshot_path: Mutex::new(None),
                 write_callbacks: Mutex::new(HashMap::new()),
                 global_write_callbacks: Mutex::new(Vec::new()),
+                scoped_changes: Mutex::default(),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
             }),
@@ -1025,6 +1031,7 @@ impl Instance {
             snapshot_path: Mutex::new(None),
             write_callbacks: Mutex::new(HashMap::new()),
             global_write_callbacks: Mutex::new(Vec::new()),
+            scoped_changes: Mutex::default(),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
         });
@@ -1622,12 +1629,20 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
+        // Bootstrap transactions use a placeholder until the root ID is known.
+        let stored_tree = entry.root().unwrap_or_else(|| entry.id());
         self.backend()
             .write_entry(verification, entry, source)
             .await?;
         // Connected writes are published only by the daemon. Locally even
         // Unverified/Failed insertion can change an opt-in selected frontier.
         if self.backend().local_engine().is_some() {
+            if verification == VerificationStatus::Failed {
+                // Demoting an existing Verified entry changes the global generation.
+                self.publish_scoped_change(None);
+            } else if stored_tree != *tree_id {
+                self.publish_scoped_change(Some(&stored_tree));
+            }
             self.publish_write(
                 guard,
                 tree_id,
@@ -1757,7 +1772,47 @@ impl Instance {
         }
         backend
             .update_verification_status(entry_id, VerificationStatus::Unverified)
-            .await
+            .await?;
+        self.publish_scoped_change(None);
+        Ok(())
+    }
+
+    pub(crate) fn scoped_changes(&self, tree: &ID) -> [tokio::sync::watch::Receiver<()>; 2] {
+        let mut channels = self
+            .inner
+            .scoped_changes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Reclaim unused channels before growing the map, not on every write.
+        [Some(tree.clone()), None].map(|key| {
+            if channels.len() == channels.capacity() && !channels.contains_key(&key) {
+                channels.retain(|_, channel| channel.receiver_count() != 0);
+            }
+            channels
+                .entry(key)
+                .or_insert_with(|| tokio::sync::watch::channel(()).0)
+                .subscribe()
+        })
+    }
+
+    pub(crate) fn publish_scoped_change(&self, tree: Option<&ID>) {
+        let channels = self
+            .inner
+            .scoped_changes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(tree) = tree {
+            for key in [None, Some(tree.clone())] {
+                if let Some(channel) = channels.get(&key) {
+                    channel.send_replace(());
+                }
+            }
+        } else {
+            // Trust generation is engine-wide, even for unrelated trees.
+            for channel in channels.values() {
+                channel.send_replace(());
+            }
+        }
     }
 
     /// Publish retained selected frontiers under the tree lock, then release
@@ -1770,6 +1825,7 @@ impl Instance {
         source: WriteSource,
         run_hooks: bool,
     ) -> Result<()> {
+        self.publish_scoped_change(Some(tree_id));
         let entries = self
             .inner
             .write_callbacks

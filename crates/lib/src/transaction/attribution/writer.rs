@@ -149,7 +149,8 @@ impl Transaction {
         let literal = literal || !store.contains('.');
         let project = if literal { project } else { project_legacy };
         let (cache, key) = self.attribution_cache(store, literal)?;
-        let cached = cache.get(&key);
+        // Legacy checkpoints do not carry scoped proof or generation evidence.
+        let cached = self.scoped.is_none().then(|| cache.get(&key)).flatten();
         let mut inherited = None;
         if let ([tip], Some((boundary, mut cut))) = (parents, cached)
             && self
@@ -206,7 +207,9 @@ impl Transaction {
                 }
             }
         };
-        if let [tip] = parents {
+        if self.scoped.is_none()
+            && let [tip] = parents
+        {
             cache.insert(key, tip.clone(), cut.clone());
         }
         if let Some(index) = staged {

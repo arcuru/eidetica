@@ -1,8 +1,8 @@
 //! Explicit genesis authority uses the same native validator as remote ingest.
 
-use crate::helpers::{LocalBackendTestExt, test_instance, test_local_instance};
+use crate::helpers::{LocalBackendTestExt, test_backend, test_instance, test_local_instance};
 use eidetica::{
-    Database, Entry, Error, ID, Instance,
+    Database, Entry, Error, ID, Instance, NewAccount, Snapshot,
     auth::{
         AuthSettings,
         crypto::{PrivateKey, verify_entry_signature},
@@ -14,7 +14,10 @@ use eidetica::{
     backend::VerificationStatus,
     constants::SETTINGS,
     crdt::{Codec, Doc, doc::Value},
-    database::DatabaseKey,
+    database::{
+        DatabaseKey,
+        scoped::{Decision, Need, Rejection, Selection},
+    },
     store::DocStore,
 };
 
@@ -38,11 +41,18 @@ fn delegation(root: &ID, tips: Vec<ID>) -> DelegatedTreeRef {
 }
 
 fn delegated_identity(reference: &DelegatedTreeRef, signer: &PrivateKey) -> SigKey {
+    delegated_path(&[reference], signer)
+}
+
+fn delegated_path(references: &[&DelegatedTreeRef], signer: &PrivateKey) -> SigKey {
     SigKey::Delegation {
-        path: vec![DelegationStep {
-            tree: reference.tree.root.clone(),
-            tips: reference.tree.tips.clone(),
-        }],
+        path: references
+            .iter()
+            .map(|reference| DelegationStep {
+                tree: reference.tree.root.clone(),
+                tips: reference.tree.tips.clone(),
+            })
+            .collect(),
         hint: KeyHint::from_pubkey(&signer.public_key()),
     }
 }
@@ -219,6 +229,183 @@ async fn ingest_child(instance: &Instance, db: &Database, entry: Entry) -> Verif
         .get_verification_status(&id)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn unsigned_first_delegation_requires_independent_source_proof() {
+    use eidetica::{
+        Snapshot,
+        database::scoped::{Decision, Need, Rejection, Selection},
+    };
+    let (instance, _) = Instance::create_backend(
+        crate::helpers::test_backend().await,
+        eidetica::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let source = Database::create(&instance, PrivateKey::generate(), Doc::new())
+        .await
+        .unwrap();
+    let root = raw_genesis(AuthSettings::new(), None);
+    let id = root.id();
+    assert_eq!(ingest(&instance, root).await, VerificationStatus::Verified);
+    let db = Database::open(&instance, &id).await.unwrap();
+    let first = |references: &[DelegatedTreeRef]| {
+        let mut auth = AuthSettings::new();
+        for reference in references {
+            auth.add_delegated_tree(reference.clone()).unwrap();
+        }
+        Entry::builder(id.clone())
+            .add_parent(id.clone())
+            .set_height(1)
+            .set_metadata(
+                serde_json::to_vec(&serde_json::json!({"settings_tips": [id], "entropy": null}))
+                    .unwrap(),
+            )
+            .set_subtree_parents(SETTINGS, vec![id.clone()])
+            .set_subtree_data(SETTINGS, settings(auth).encode().unwrap())
+            .build()
+            .unwrap()
+    };
+    let at_source = |tip| first(&[delegation(source.root_id(), vec![tip])]);
+    let valid = at_source(source.root_id().clone());
+    let foreign = at_source(id.clone());
+    let missing = at_source(ID::from_bytes("missing"));
+    for entry in [&valid, &foreign, &missing] {
+        instance.backend().put(entry.clone()).await.unwrap();
+    }
+    let cut = Snapshot::from([valid.id(), foreign.id(), missing.id()]);
+    let before = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert!(
+        matches!(before.entries[&valid.id()].shared, Decision::Pending(_)),
+        "unexpected verdict: {:?}",
+        before.entries[&valid.id()].shared
+    );
+    source
+        .verify_scoped(&source.snapshot().await.unwrap(), Selection::All)
+        .await
+        .unwrap();
+    let after = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert_eq!(after.entries[&valid.id()].shared, Decision::Accepted);
+    assert!(matches!(
+        after.entries[&foreign.id()].shared,
+        Decision::Invalid(_)
+    ));
+    assert!(matches!(
+        after.entries[&missing.id()].shared,
+        Decision::Pending(_)
+    ));
+    db.verify().await.unwrap();
+    for (entry, expected) in [
+        (valid, VerificationStatus::Verified),
+        (foreign, VerificationStatus::Failed),
+        (missing, VerificationStatus::Unverified),
+    ] {
+        assert_eq!(
+            instance
+                .backend()
+                .get_verification_status(&entry.id())
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+
+    let x = ID::from_bytes("missing delegation root x");
+    let y = ID::from_bytes("missing delegation root y");
+    let both_missing = first(&[
+        delegation(&x, vec![x.clone()]),
+        delegation(&y, vec![y.clone()]),
+    ]);
+    let both_missing_id = both_missing.id();
+    instance.backend().put(both_missing).await.unwrap();
+    let cut = Snapshot::from([both_missing_id.clone()]);
+    let mut needs = [x.clone(), y]
+        .into_iter()
+        .map(|root| Need::Shared {
+            database: root.clone(),
+            entry: root,
+        })
+        .collect::<Vec<_>>();
+    needs.sort_unstable();
+    let expected = Decision::Pending(needs);
+    let report = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    let repeated = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    for observation in [&report, &repeated] {
+        assert_eq!(observation.entries[&both_missing_id].shared, expected);
+    }
+    assert_eq!(report.revision().unwrap(), repeated.revision().unwrap());
+
+    let other_source = Database::create(&instance, PrivateKey::generate(), Doc::new())
+        .await
+        .unwrap();
+    // Swap which root has the foreign tip, and combine both tips on one root.
+    for mixed in [
+        first(&[
+            delegation(source.root_id(), vec![x.clone()]),
+            delegation(other_source.root_id(), vec![id.clone()]),
+        ]),
+        first(&[
+            delegation(source.root_id(), vec![id.clone()]),
+            delegation(other_source.root_id(), vec![x.clone()]),
+        ]),
+        first(&[delegation(source.root_id(), vec![x, id.clone()])]),
+    ] {
+        let mixed_id = mixed.id();
+        instance.backend().put(mixed).await.unwrap();
+        let cut = Snapshot::from([mixed_id.clone()]);
+        let report = db.verify_scoped(&cut, Selection::All).await.unwrap();
+        assert_eq!(
+            report.entries[&mixed_id].shared,
+            Decision::Invalid(Rejection::HistoricalAuthority)
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_verified_genesis_cannot_override_shared_rejection() {
+    use eidetica::database::scoped::{Decision, Selection};
+    let (instance, account) = Instance::create_backend(
+        crate::helpers::test_backend().await,
+        eidetica::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let owner = PrivateKey::generate();
+    let signer =
+        eidetica::account::AccountSigner::new(account.account().id().clone(), owner.clone());
+    let mut auth = AuthSettings::new();
+    auth.add_key(
+        &owner.public_key(),
+        AuthKey::active(None, Permission::Admin(0)),
+    )
+    .unwrap();
+    // Native lookup ignores a malformed optional name; scoped policy rejects it.
+    auth.as_doc_mut()
+        .set(format!("keys.{}.name", owner.public_key()), 42i64);
+    let root = raw_genesis(
+        auth,
+        Some((&owner, SigKey::from_pubkey(&owner.public_key()))),
+    );
+    let id = root.id();
+    assert_eq!(ingest(&instance, root).await, VerificationStatus::Verified);
+    let db = Database::open(&instance, &id)
+        .await
+        .unwrap()
+        .with_key(owner);
+    let legacy = db.snapshot().await.unwrap();
+    let report = db.verify_scoped(&legacy, Selection::All).await.unwrap();
+    assert!(matches!(report.entries[&id].shared, Decision::Invalid(_)));
+    assert_eq!(db.snapshot().await.unwrap(), legacy);
+    let indexed = signer
+        .try_verified_store_tips(&instance, &id, SETTINGS)
+        .await
+        .unwrap();
+    let live = db.current_permission().await;
+    assert!(
+        indexed.is_none() && live.is_err(),
+        "indexed={indexed:?}, live={live:?}"
+    );
 }
 
 /// The same tests use a genuinely connected instance under TEST_BACKEND=service.
@@ -664,6 +851,488 @@ async fn explicit_mixed_genesis_requires_verified_owner_pointer_even_for_direct_
                 .await
                 .is_err()
         );
+    }
+}
+
+#[tokio::test]
+async fn test_scoped_mixed_genesis_checks_signer_despite_missing_pointer() {
+    let instance = test_local_instance().await;
+    let owner = PrivateKey::generate();
+    let reader = PrivateKey::generate();
+    let unknown = PrivateKey::generate();
+    let identity = Database::create(&instance, owner.clone(), Doc::new())
+        .await
+        .unwrap();
+    let unrelated = Database::create(&instance, owner.clone(), Doc::new())
+        .await
+        .unwrap();
+    let valid_path = delegation(identity.root_id(), vec![identity.root_id().clone()]);
+    let foreign_path = delegation(identity.root_id(), vec![unrelated.root_id().clone()]);
+    identity
+        .verify_scoped(
+            &Snapshot::from([identity.root_id().clone()]),
+            Selection::All,
+        )
+        .await
+        .unwrap();
+
+    let withheld = raw_child(
+        &instance,
+        &unrelated,
+        "data",
+        Doc::new(),
+        Some((&owner, SigKey::from_pubkey(&owner.public_key()))),
+    )
+    .await;
+    let missing_pointer = delegation(unrelated.root_id(), vec![withheld.id()]);
+    let pointer_need = Need::Shared {
+        database: unrelated.root_id().clone(),
+        entry: withheld.id(),
+    };
+    let mut policy = AuthSettings::new();
+    policy
+        .add_key(
+            &owner.public_key(),
+            AuthKey::active(None, Permission::Admin(0)),
+        )
+        .unwrap();
+    policy
+        .add_key(
+            &reader.public_key(),
+            AuthKey::active(None, Permission::Read),
+        )
+        .unwrap();
+    policy.add_delegated_tree(valid_path.clone()).unwrap();
+
+    let cases = [
+        (
+            "authorized direct signer",
+            &owner,
+            SigKey::from_pubkey(&owner.public_key()),
+            true,
+        ),
+        (
+            "authorized delegated signer",
+            &owner,
+            delegated_identity(&valid_path, &owner),
+            true,
+        ),
+        (
+            "unknown direct signer",
+            &unknown,
+            SigKey::from_pubkey(&unknown.public_key()),
+            false,
+        ),
+        (
+            "read-only direct signer",
+            &reader,
+            SigKey::from_pubkey(&reader.public_key()),
+            false,
+        ),
+        (
+            "foreign delegated claim",
+            &owner,
+            delegated_identity(&foreign_path, &owner),
+            false,
+        ),
+    ];
+    // First establish each signer's verdict without the unrelated pointer.
+    for with_missing in [false, true] {
+        let mut auth = policy.clone();
+        if with_missing {
+            auth.add_delegated_tree(missing_pointer.clone()).unwrap();
+        }
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (label, signer, sigkey, authorized) in &cases {
+            let entry = raw_genesis(auth.clone(), Some((signer, sigkey.clone())));
+            verify_entry_signature(&entry, &signer.public_key()).unwrap();
+            let id = entry.id();
+            instance.backend().put(entry).await.unwrap();
+            let db = Database::open(&instance, &id).await.unwrap();
+            let report = db
+                .verify_scoped(&Snapshot::from([id.clone()]), Selection::All)
+                .await
+                .unwrap();
+            actual.push((*label, report.entries[&id].shared.clone()));
+            expected.push((
+                *label,
+                match (*authorized, with_missing) {
+                    (false, _) => Decision::Invalid(Rejection::HistoricalAuthority),
+                    (true, false) => Decision::Accepted,
+                    (true, true) => Decision::Pending(vec![pointer_need.clone()]),
+                },
+            ));
+        }
+        assert_eq!(
+            actual, expected,
+            "unrelated pointer missing: {with_missing}"
+        );
+    }
+
+    // A missing signer snapshot adds a requirement, not a replacement for
+    // the configured pointer. Arrival of just one does not authorize a write.
+    let claim = raw_child(
+        &instance,
+        &identity,
+        "data",
+        Doc::new(),
+        Some((&owner, SigKey::from_pubkey(&owner.public_key()))),
+    )
+    .await;
+    let path = delegation(identity.root_id(), vec![claim.id()]);
+    policy.add_delegated_tree(missing_pointer).unwrap();
+    let entry = raw_genesis(policy, Some((&owner, delegated_identity(&path, &owner))));
+    let id = entry.id();
+    instance.backend().put(entry).await.unwrap();
+    let db = Database::open(&instance, &id).await.unwrap();
+    let cut = Snapshot::from([id.clone()]);
+    let mut needs = vec![
+        pointer_need.clone(),
+        Need::Shared {
+            database: identity.root_id().clone(),
+            entry: claim.id(),
+        },
+    ];
+    needs.sort_unstable();
+    for (source, child, expected) in [
+        (&identity, claim, Decision::Pending(needs)),
+        (&unrelated, withheld, Decision::Pending(vec![pointer_need])),
+    ] {
+        let report = db.verify_scoped(&cut, Selection::All).await.unwrap();
+        assert_eq!(report.entries[&id].shared, expected);
+        let tip = child.id();
+        instance.backend().put(child).await.unwrap();
+        source
+            .verify_scoped(&Snapshot::from([tip]), Selection::All)
+            .await
+            .unwrap();
+    }
+    let report = db.verify_scoped(&cut, Selection::All).await.unwrap();
+    assert_eq!(report.entries[&id].shared, Decision::Accepted);
+}
+
+async fn scoped_auth_instance() -> Instance {
+    Instance::create_backend(test_backend().await, NewAccount::passwordless("admin"))
+        .await
+        .unwrap()
+        .0
+}
+
+async fn scoped_shared(db: &Database, id: &ID) -> Decision {
+    db.verify_scoped(&Snapshot::from([id.clone()]), Selection::All)
+        .await
+        .unwrap()
+        .entries[id]
+        .shared
+        .clone()
+}
+
+async fn scoped_database(
+    instance: &Instance,
+    signer: &PrivateKey,
+    references: impl IntoIterator<Item = DelegatedTreeRef>,
+) -> Database {
+    let mut auth = AuthSettings::new();
+    auth.add_key(
+        &signer.public_key(),
+        AuthKey::active(None, Permission::Admin(0)),
+    )
+    .unwrap();
+    for reference in references {
+        auth.add_delegated_tree(reference).unwrap();
+    }
+    let db = Database::create(instance, signer.clone(), settings(auth))
+        .await
+        .unwrap();
+    assert_eq!(scoped_shared(&db, db.root_id()).await, Decision::Accepted);
+    db
+}
+
+fn shared_need(db: &Database, entry: &Entry) -> Need {
+    Need::Shared {
+        database: db.root_id().clone(),
+        entry: entry.id(),
+    }
+}
+
+#[tokio::test]
+async fn test_scoped_delegation_checks_later_claim_floors_with_first_hop_missing() {
+    let instance = scoped_auth_instance().await;
+    let owner = PrivateKey::generate();
+    let direct = SigKey::from_pubkey(&owner.public_key());
+    let leaf = scoped_database(&instance, &owner, []).await;
+    let older = delegation(leaf.root_id(), vec![leaf.root_id().clone()]);
+    let middle = scoped_database(&instance, &owner, [older.clone()]).await;
+    let advanced = write_data(&leaf).await;
+    assert_eq!(scoped_shared(&leaf, &advanced).await, Decision::Accepted);
+    let current = delegation(leaf.root_id(), vec![advanced.clone()]);
+    // The direct pointer sets a floor for this root even when the signer
+    // reaches it through the middle database instead.
+    let destination = scoped_database(
+        &instance,
+        &owner,
+        [
+            delegation(middle.root_id(), vec![middle.root_id().clone()]),
+            current.clone(),
+        ],
+    )
+    .await;
+
+    let withheld_middle = raw_child(
+        &instance,
+        &middle,
+        "data",
+        Doc::new(),
+        Some((&owner, direct.clone())),
+    )
+    .await;
+    let withheld_leaf =
+        raw_child(&instance, &leaf, "data", Doc::new(), Some((&owner, direct))).await;
+    let first = delegation(middle.root_id(), vec![withheld_middle.id()]);
+    let incomplete = delegation(leaf.root_id(), vec![withheld_leaf.id()]);
+    let first_need = shared_need(&middle, &withheld_middle);
+    let mut both_needs = vec![first_need.clone(), shared_need(&leaf, &withheld_leaf)];
+    both_needs.sort_unstable();
+    let invalid = Decision::Invalid(Rejection::HistoricalAuthority);
+
+    // This Settings update adds an absent target alongside the known unmet
+    // target; the provisional floor must not hide the proven regression.
+    let mut mixed = Doc::new();
+    mixed.set(
+        format!("auth.delegations.{}", leaf.root_id()),
+        delegation(leaf.root_id(), vec![advanced, withheld_leaf.id()]),
+    );
+    let mut cases = Vec::new();
+    for (label, later, store, delta, expected) in [
+        (
+            "older complete claim",
+            &older,
+            "data",
+            Doc::new(),
+            invalid.clone(),
+        ),
+        (
+            "mixed missing and unmet targets",
+            &older,
+            SETTINGS,
+            mixed.clone(),
+            invalid,
+        ),
+        (
+            "complete claim covering the floor",
+            &current,
+            "data",
+            Doc::new(),
+            Decision::Pending(vec![first_need]),
+        ),
+        (
+            "incomplete later claim",
+            &incomplete,
+            "data",
+            Doc::new(),
+            Decision::Pending(both_needs.clone()),
+        ),
+        (
+            "incomplete later claim with mixed targets",
+            &incomplete,
+            SETTINGS,
+            mixed,
+            Decision::Pending(both_needs),
+        ),
+    ] {
+        let signer = delegated_path(&[&first, later], &owner);
+        let entry = raw_child(
+            &instance,
+            &destination,
+            store,
+            delta,
+            Some((&owner, signer)),
+        )
+        .await;
+        cases.push((label, entry, expected));
+    }
+    let mut retry = Vec::new();
+    let mut verdicts = Vec::new();
+    for (label, entry, expected) in cases {
+        verify_entry_signature(&entry, &owner.public_key()).unwrap();
+        let id = entry.id();
+        instance.backend().put(entry).await.unwrap();
+        let actual = scoped_shared(&destination, &id).await;
+        if matches!(expected, Decision::Pending(_)) {
+            retry.push(id);
+        }
+        verdicts.push((label, actual, expected));
+    }
+    for (label, actual, expected) in verdicts {
+        assert_eq!(actual, expected, "{label}");
+    }
+    for (source, entry) in [(&middle, withheld_middle), (&leaf, withheld_leaf)] {
+        let id = entry.id();
+        instance.backend().put(entry).await.unwrap();
+        assert_eq!(scoped_shared(source, &id).await, Decision::Accepted);
+    }
+    for id in retry {
+        assert_eq!(scoped_shared(&destination, &id).await, Decision::Accepted);
+    }
+}
+
+#[tokio::test]
+async fn test_scoped_delegation_checks_known_root_behind_absent_tip() {
+    let instance = scoped_auth_instance().await;
+    let owner = PrivateKey::generate();
+    let direct = SigKey::from_pubkey(&owner.public_key());
+    for valid in [true, false] {
+        let mut policy = AuthSettings::new();
+        policy
+            .add_key(
+                &owner.public_key(),
+                AuthKey::active(
+                    None,
+                    if valid {
+                        Permission::Admin(0)
+                    } else {
+                        Permission::Read
+                    },
+                ),
+            )
+            .unwrap();
+        let root = raw_genesis(policy, Some((&owner, direct.clone())));
+        let root_id = root.id();
+        instance.backend().put(root).await.unwrap();
+        let source = Database::open(&instance, &root_id).await.unwrap();
+        let invalid = Decision::Invalid(Rejection::HistoricalAuthority);
+        assert_eq!(
+            scoped_shared(&source, &root_id).await,
+            if valid {
+                Decision::Accepted
+            } else {
+                invalid.clone()
+            }
+        );
+
+        let withheld = Entry::builder(root_id.clone())
+            .set_parents(vec![root_id.clone()])
+            .set_height(1)
+            .set_metadata(
+                serde_json::to_vec(&serde_json::json!({
+                    "settings_tips": [root_id], "entropy": null
+                }))
+                .unwrap(),
+            )
+            .set_subtree_data("data", Doc::new().encode().unwrap())
+            .build()
+            .unwrap()
+            .with_auth(|auth| auth.key = direct.clone())
+            .sign(&owner)
+            .unwrap();
+        let mut auth = AuthSettings::new();
+        auth.add_key(
+            &owner.public_key(),
+            AuthKey::active(None, Permission::Admin(0)),
+        )
+        .unwrap();
+        // The configured pointer names only the missing tip, not the root as a tip.
+        auth.add_delegated_tree(delegation(source.root_id(), vec![withheld.id()]))
+            .unwrap();
+        let dependent = raw_genesis(auth, Some((&owner, direct.clone())));
+        let id = dependent.id();
+        instance.backend().put(dependent).await.unwrap();
+        let destination = Database::open(&instance, &id).await.unwrap();
+        assert_eq!(
+            scoped_shared(&destination, &id).await,
+            if valid {
+                Decision::Pending(vec![shared_need(&source, &withheld)])
+            } else {
+                invalid
+            },
+            "source root accepted: {valid}"
+        );
+        if valid {
+            let tip = withheld.id();
+            instance.backend().put(withheld).await.unwrap();
+            assert_eq!(scoped_shared(&source, &tip).await, Decision::Accepted);
+            assert_eq!(scoped_shared(&destination, &id).await, Decision::Accepted);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_scoped_delegation_checks_cumulative_permission_before_missing_proof() {
+    let instance = scoped_auth_instance().await;
+    let owner = PrivateKey::generate();
+    let grantee = PrivateKey::generate();
+    let leaf = scoped_database(&instance, &owner, []).await;
+    let withheld = raw_child(
+        &instance,
+        &leaf,
+        "data",
+        Doc::new(),
+        Some((&owner, SigKey::from_pubkey(&owner.public_key()))),
+    )
+    .await;
+    let claim = delegation(leaf.root_id(), vec![withheld.id()]);
+    let pending = Decision::Pending(vec![shared_need(&leaf, &withheld)]);
+    let mut grant = Doc::new();
+    grant.set(
+        format!("auth.keys.{}", grantee.public_key()),
+        AuthKey::active(None, Permission::Admin(10)),
+    );
+    let mut cases = Vec::new();
+    for (store, delta, insufficient) in [
+        ("data", Doc::new(), Permission::Read),
+        // Admin(20) can write Settings, but cannot add an Admin(10) grant.
+        (SETTINGS, grant, Permission::Admin(20)),
+    ] {
+        let permissive = Permission::Admin(0);
+        for (outer_max, inner_max) in [
+            (insufficient, permissive),
+            (permissive, insufficient),
+            (permissive, permissive),
+        ] {
+            let mut inner = delegation(leaf.root_id(), vec![leaf.root_id().clone()]);
+            inner.permission_bounds.max = inner_max;
+            let middle = scoped_database(&instance, &owner, [inner]).await;
+            let mut outer = delegation(middle.root_id(), vec![middle.root_id().clone()]);
+            outer.permission_bounds.max = outer_max;
+            let destination = scoped_database(&instance, &owner, [outer.clone()]).await;
+            let signer = delegated_path(&[&outer, &claim], &owner);
+            let entry = raw_child(
+                &instance,
+                &destination,
+                store,
+                delta.clone(),
+                Some((&owner, signer)),
+            )
+            .await;
+            cases.push((store, outer_max, inner_max, destination, entry));
+        }
+    }
+    let mut retry = Vec::new();
+    for (store, outer_max, inner_max, destination, entry) in cases {
+        verify_entry_signature(&entry, &owner.public_key()).unwrap();
+        let id = entry.id();
+        instance.backend().put(entry).await.unwrap();
+        let allowed = outer_max.min(inner_max) == Permission::Admin(0);
+        assert_eq!(
+            scoped_shared(&destination, &id).await,
+            if allowed {
+                pending.clone()
+            } else {
+                Decision::Invalid(Rejection::HistoricalAuthority)
+            },
+            "{store}: outer cap {outer_max:?}, inner cap {inner_max:?}"
+        );
+        if allowed {
+            retry.push((destination, id));
+        }
+    }
+
+    let tip = withheld.id();
+    instance.backend().put(withheld).await.unwrap();
+    assert_eq!(scoped_shared(&leaf, &tip).await, Decision::Accepted);
+    for (destination, id) in retry {
+        assert_eq!(scoped_shared(&destination, &id).await, Decision::Accepted);
     }
 }
 

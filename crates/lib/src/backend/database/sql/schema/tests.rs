@@ -1203,7 +1203,7 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
     expected.sort();
     for _ in 0..2 {
         let backend = db.open().await.unwrap();
-        assert_eq!(db.versions().await, [(9,)]);
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
         assert_eq!(db.verified_store_tip_rows().await, expected);
         assert_eq!(db.content().await, before);
         assert_eq!(db.verified_index_rows().await, index_before);
@@ -1213,7 +1213,7 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
         );
         db.close_backend(backend).await;
     }
-    // At v9, ordinary reopen must not scan/rebuild the retained frontier.
+    // At the current version, ordinary reopen must not scan/rebuild the retained frontier.
     db.pool
         .execute("DELETE FROM verified_store_tips")
         .await
@@ -1280,7 +1280,7 @@ async fn v7_inconsistent_verified_prefix_rolls_back_v9_migration() {
         .await
         .unwrap();
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(9,)]);
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
     assert_eq!(db.verified_store_tip_rows().await.len(), 2); // _root and data
     db.close_backend(backend).await;
     db.cleanup().await;
@@ -1923,6 +1923,212 @@ async fn raw_tips_only_consider_children_in_the_owning_tree() {
 }
 
 #[tokio::test]
+async fn sql_current_schema_rejects_missing_scoped_generation() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    backend.reset_local_verification().await.unwrap();
+    let generation = backend.scoped_generation().await.unwrap();
+    assert!(generation > 0);
+    db.close_backend(backend).await;
+    let backend = db.open().await.unwrap();
+    assert_eq!(backend.scoped_generation().await.unwrap(), generation);
+    db.close_backend(backend).await;
+
+    db.pool
+        .execute("DELETE FROM scoped_generation WHERE singleton = 1")
+        .await
+        .unwrap();
+    let result = db.open().await;
+    let error = match result {
+        Ok(backend) => {
+            db.close_backend(backend).await;
+            panic!("current schema opened without a scoped generation");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, crate::Error::Backend(inner) if matches!(inner.as_ref(), BackendError::SqlxError { reason, source: None } if reason.contains("missing scoped_generation singleton"))),
+        "unexpected error: {error}"
+    );
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    let rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM scoped_generation")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, (0,), "opening must not reseed the trust generation");
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_v9_migration_preserves_history_and_verified_store_cuts() {
+    use crate::{Snapshot, backend::VerificationStatus, constants::ROOT};
+
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+
+    let root = Entry::root_builder()
+        .set_subtree_data("data", b"root")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    let child = |parent: &Entry, height, payload: &[u8]| {
+        Entry::builder(tree.clone())
+            .add_parent(parent.id())
+            .add_subtree_parent("data", parent.id())
+            .set_height(height)
+            .set_subtree_data("data", payload)
+            .build()
+            .unwrap()
+    };
+    let accepted = child(&root, 1, b"accepted");
+    let pending = child(&accepted, 2, b"pending");
+    let failed = child(&root, 1, b"failed");
+    let history = [
+        (&root, VerificationStatus::Verified),
+        (&accepted, VerificationStatus::Verified),
+        (&pending, VerificationStatus::Unverified),
+        (&failed, VerificationStatus::Failed),
+    ];
+    for (entry, status) in history {
+        backend.put(entry.clone()).await.unwrap();
+        backend
+            .update_verification_status(&entry.id(), status)
+            .await
+            .unwrap();
+    }
+    db.close_backend(backend).await;
+
+    // The only layout difference between v9 and v10 is these five tables.
+    for statement in [
+        "DROP TABLE scoped_generation",
+        "DROP TABLE scoped_decisions",
+        "DROP TABLE scoped_dependencies",
+        "DROP TABLE scoped_shared_tips",
+        "DROP TABLE scoped_required_tips",
+        "UPDATE schema_version SET version = 9",
+    ] {
+        db.pool.execute(statement).await.unwrap();
+    }
+    assert_eq!(db.versions().await, [(9,)]);
+    let catalog = db.catalog().await;
+    assert!(!catalog.iter().any(|(name, _)| {
+        name.starts_with("table:scoped_") || name.starts_with("relation:scoped_")
+    }));
+
+    let before = db.content().await;
+    assert_eq!(before.entries.len(), history.len());
+    let index_before = db.verified_index_rows().await;
+    let store_cuts = db.verified_store_tip_rows().await;
+    assert_eq!(store_cuts.len(), 2);
+    for (store, tip) in [(ROOT, tree.clone()), ("data", accepted.id())] {
+        assert!(store_cuts.contains(&(tree.to_string(), store.to_string(), tip.to_string())));
+    }
+    for _ in 0..2 {
+        let backend = db.open().await.unwrap();
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+        assert_eq!(db.content().await, before);
+        for (entry, status) in history {
+            assert_eq!(&backend.get(&entry.id()).await.unwrap(), entry);
+            assert_eq!(
+                backend.get_verification_status(&entry.id()).await.unwrap(),
+                status
+            );
+        }
+        let verified = backend.verified_snapshot(&tree).await.unwrap();
+        assert_eq!(verified, Snapshot::from([accepted.id()]));
+        assert_eq!(
+            backend
+                .store_snapshot_at(&tree, "data", &verified)
+                .await
+                .unwrap(),
+            Snapshot::from([accepted.id()])
+        );
+        assert_eq!(
+            backend.non_failed_snapshot(&tree).await.unwrap(),
+            Snapshot::from([pending.id()])
+        );
+        assert_eq!(db.verified_index_rows().await, index_before);
+        assert_eq!(db.verified_store_tip_rows().await, store_cuts);
+        assert_eq!(backend.scoped_generation().await.unwrap(), 0);
+        for statement in [
+            "SELECT COUNT(*) FROM scoped_decisions",
+            "SELECT COUNT(*) FROM scoped_dependencies",
+            "SELECT COUNT(*) FROM scoped_shared_tips",
+            "SELECT COUNT(*) FROM scoped_required_tips",
+        ] {
+            let (count,): (i64,) = sqlx::query_as(statement).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(count, 0, "{statement}");
+        }
+        db.close_backend(backend).await;
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_v7_adds_empty_scoped_storage_without_rebuilding_raw_tips_or_index_ancestry() {
+    use crate::{backend::VerificationStatus, constants::INDEX};
+
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    let root = Entry::root_builder()
+        .set_subtree_data(INDEX, b"root")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    let child = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .build()
+        .unwrap();
+    let child_id = child.id();
+    for entry in [root, child] {
+        let id = entry.id();
+        backend.put(entry).await.unwrap();
+        backend
+            .update_verification_status(&id, VerificationStatus::Verified)
+            .await
+            .unwrap();
+    }
+    let index_before = db.verified_index_rows().await;
+    assert_eq!(index_before.len(), 2);
+    db.close_backend(backend).await;
+    for statement in [
+        "DROP TABLE scoped_generation",
+        "DROP TABLE scoped_decisions",
+        "DROP TABLE scoped_dependencies",
+        "DROP TABLE scoped_shared_tips",
+        "DROP TABLE scoped_required_tips",
+        "UPDATE schema_version SET version = 7",
+        // A missing row makes an unintended second raw-tip rebuild observable.
+        "DELETE FROM tips",
+    ] {
+        db.pool.execute(statement).await.unwrap();
+    }
+    let before = db.content().await;
+    for _ in 0..2 {
+        let backend = db.open().await.unwrap();
+        assert_eq!(backend.scoped_generation().await.unwrap(), 0);
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+        assert_eq!(db.content().await, before);
+        assert_eq!(db.verified_index_rows().await, index_before);
+        assert_eq!(
+            backend
+                .verified_index_parents(&tree, &child_id)
+                .await
+                .unwrap(),
+            Some(vec![tree.clone()])
+        );
+        db.close_backend(backend).await;
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn sql_v5_rebuilds_raw_tips_without_changing_trust_or_content() {
     use crate::{ID, Snapshot, backend::VerificationStatus};
 
@@ -2040,6 +2246,17 @@ async fn non_failed_v4_migration_and_current_reopen_preserve_accounts_and_trust(
             .unwrap();
     let backend = db.open().await.unwrap();
     assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    assert!(
+        backend
+            .scoped_shared_snapshot(&tree, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        backend.scoped_decision(&tree, 0).await.unwrap().is_none(),
+        "legacy Verified is not migrated into scoped proof"
+    );
     assert_eq!(
         backend.local_account_record("app").await.unwrap().unwrap(),
         b"encrypted"
