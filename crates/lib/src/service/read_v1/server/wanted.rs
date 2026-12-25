@@ -120,19 +120,17 @@ async fn apply(
             Some(set)
         }
     };
-    let (owner, proven) = match login
-        .prove(instance, &query.login_id, transcript, &signature)
-        .await
-    {
+    let (owner, proven) = match login.prove(&query.login_id, transcript, &signature) {
         Ok(principal) => principal,
         Err(error) if login_denied(&error) => {
             return Ok(frame(Frame::Failure(Failure::WantedDenied.into())));
         }
         Err(error) => return Err(wanted_internal(error)),
     };
+    let validate = login.revalidate(instance);
     let result = match wanted {
         Some(set) => instance
-            .set_wanted_blobs_local(
+            .set_wanted_blobs_local_checked(
                 &owner,
                 &database,
                 set,
@@ -140,10 +138,15 @@ async fn apply(
                     proven: &proven,
                     expected: None,
                 },
+                validate,
             )
             .await
             .map(|()| Vec::new()),
-        None => instance.wanted_blobs_local(&owner, &database).await,
+        None => {
+            instance
+                .wanted_blobs_local_checked(&owner, &database, validate)
+                .await
+        }
     };
     let cids = match result {
         Ok(cids) => cids,
