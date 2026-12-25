@@ -21,7 +21,7 @@ use crate::{
     account::AccountError,
     blob::{BlobFetchAttempt, MAX_WANTED_BLOBS, WantedBlobState, WantedBlobStatus},
     entry::ID,
-    sync::{Sync, peer_types::PeerInfo},
+    sync::{Sync, peer_manager::BlobProvider},
 };
 
 /// Fetch bookkeeping for requested blobs. Not durable: it describes what this
@@ -464,7 +464,7 @@ impl Instance {
         sync: &Sync,
         cid: &ID,
         registrations: &[&Registration],
-    ) -> Result<Option<Vec<PeerInfo>>> {
+    ) -> Result<Option<Vec<BlobProvider>>> {
         let _guard = self.inner.blob_lock.lock().await;
         if self.has_blob_local(cid).await? {
             return Ok(None);
@@ -500,9 +500,12 @@ impl Instance {
         let mut peers = HashSet::new();
         for database in databases {
             match sync.blob_providers(database).await {
-                Ok(current) => {
-                    providers.extend(current.into_iter().filter(|p| peers.insert(p.id.clone())))
-                }
+                Ok(current) => providers.extend(
+                    current
+                        .providers
+                        .into_iter()
+                        .filter(|p| peers.insert(p.id.clone())),
+                ),
                 Err(e) => {
                     tracing::debug!(%database, %cid, error = %e, "Skipping unreadable blob providers")
                 }
@@ -763,7 +766,7 @@ mod blob_ownership_tests {
             .await?
             .unwrap();
         assert_eq!(current.len(), 1);
-        assert_eq!(current[0].addresses, vec![valid_address]);
+        assert_eq!(current[0].addresses(), &[valid_address]);
         assert_eq!(kept.wanted_blobs().await?, vec![cid]);
         Ok(())
     }

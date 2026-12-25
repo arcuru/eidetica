@@ -683,7 +683,7 @@ impl Sync {
     /// Blob fetching reuses the Database/peer relationship rather than asking
     /// every peer this Instance knows or consulting any content directory.
     /// Peers without eligible outbound routes are skipped.
-    pub(super) async fn blob_providers(&self, database: &ID) -> Result<BlobProviders> {
+    pub(crate) async fn blob_providers(&self, database: &ID) -> Result<BlobProviders> {
         let txn = self.sync_tree.new_transaction().await?;
         PeerManager::new(&txn)
             .blob_providers(
@@ -829,7 +829,7 @@ impl Sync {
     /// attempt summary keeps "absent" distinct from unreachable, stalled,
     /// unsupported and invalid outcomes so a failure is never reported as an
     /// authoritative "no".
-    pub(super) async fn fetch_blob_from_providers(
+    pub(crate) async fn fetch_blob_from_providers(
         &self,
         providers: &[BlobProvider],
         cid: &ID,

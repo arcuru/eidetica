@@ -27,14 +27,21 @@ pub(super) const TREES_SUBTREE: &str = "trees"; // Maps tree ID -> list of peer 
 pub(super) const DEPENDENCIES_SUBTREE: &str = "dependencies"; // Maps parent tree -> delegated database roots
 const CONFIGURED_HTTP: &str = "configured_http";
 
-pub(super) struct BlobProvider {
-    pub(super) id: PeerId,
+pub(crate) struct BlobProvider {
+    pub(crate) id: PeerId,
     pub(super) addresses: Vec<Address>,
 }
 
+#[cfg(test)]
+impl BlobProvider {
+    pub(crate) fn addresses(&self) -> &[Address] {
+        &self.addresses
+    }
+}
+
 #[derive(Default)]
-pub(super) struct BlobProviders {
-    pub(super) providers: Vec<BlobProvider>,
+pub(crate) struct BlobProviders {
+    pub(crate) providers: Vec<BlobProvider>,
     /// A scan limit may have hidden an otherwise eligible provider.
     pub(super) incomplete: bool,
     #[cfg(test)]
