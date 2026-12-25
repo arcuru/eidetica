@@ -209,7 +209,10 @@ If the round expires, it counts the provider cut short as stalled, keeps earlier
 ## Wanted blob reconciliation
 
 Registration-owned wanted sets are engine retention records keyed by the registration owner (Account root and local login record) and Database.
+Only pins within the installation's randomly allocated local namespace are managed; historical engine owners are not inferred from their spelling.
+Duplicate login IDs in older directories block registration work without releasing pins. Inactive logins retain ownership but cannot fetch.
 The Instance coalesces declarations, sync preference refreshes and 30-second retry ticks into one automatic runner with at most one pending wakeup.
+Terminal peer drain prevents lazy startup and cancels and joins this runner before the final InMemory snapshot, including any local publication or cleanup after network work ends.
 A shared CID rotates its starting Database across retries so that the 16-provider round limit cannot permanently exclude a later Database.
 After getting a slot, the runner checks membership, sharing, current Read authority and local provider eligibility before releasing the blob lock for network I/O. Revocation prevents new admissions, not completion of work already admitted.
 A round releases records whose registration no longer exists, such as after an interrupted untrack, and fetches missing blobs for registrations that are sharing; paused or unreadable registrations keep their records.

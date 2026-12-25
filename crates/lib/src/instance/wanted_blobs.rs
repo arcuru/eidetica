@@ -40,13 +40,15 @@ pub(crate) struct BlobFetchState {
     in_flight: HashSet<ID>,
     #[cfg(test)]
     planned: Option<tokio::sync::mpsc::UnboundedSender<Vec<ID>>>,
+    #[cfg(test)]
+    write_gate: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// Owned by the Instance, but the worker only upgrades a weak reference for
 /// local reads and writes, never while waiting for a slot or a peer.
 pub(super) struct WantedBlobRunner {
     dirty: Arc<Notify>,
-    task: JoinHandle<()>,
+    task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WantedBlobRunner {
@@ -61,13 +63,29 @@ impl WantedBlobRunner {
                 }
             }
         });
-        Self { dirty, task }
+        Self {
+            dirty,
+            task: tokio::sync::Mutex::new(Some(task)),
+        }
+    }
+
+    async fn shutdown(&self) {
+        // Keep the handle in place until joined: a timed-out drain must not
+        // detach the writer or let a second drain return prematurely.
+        let mut task = self.task.lock().await;
+        if let Some(handle) = task.as_mut() {
+            handle.abort();
+            let _ = handle.await;
+            *task = None;
+        }
     }
 }
 
 impl Drop for WantedBlobRunner {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self.task.get_mut() {
+            task.abort();
+        }
     }
 }
 
@@ -179,6 +197,25 @@ pub(crate) fn validate_status_cids(cids: &[ID]) -> Result<()> {
 }
 
 impl Instance {
+    #[cfg(test)]
+    pub(crate) fn gate_next_wanted_write(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<()>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.inner.blob_fetch.lock().unwrap().write_gate = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    async fn before_wanted_write(&self) {
+        let gate = self.inner.blob_fetch.lock().unwrap().write_gate.take();
+        if let Some(gate) = gate {
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            gate.send(resume).unwrap();
+            let _ = wait.await;
+        }
+    }
+
     pub(crate) fn blob_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.inner.blob_lock
     }
@@ -471,11 +508,21 @@ impl Instance {
         if self.sync().is_none() || self.inner.backend.local_engine().is_none() {
             return;
         }
-        self.inner
+        if let Some(runner) = self
+            .inner
             .blob_runner
-            .get_or_init(|| WantedBlobRunner::start(self.downgrade()))
-            .dirty
-            .notify_one();
+            .get_or_init(|| Some(WantedBlobRunner::start(self.downgrade())))
+        {
+            runner.dirty.notify_one();
+        }
+    }
+
+    /// Race lazy startup through the same OnceLock. No signal can create a
+    /// replacement after the sole notification consumer has been joined.
+    pub(crate) async fn drain_wanted_blobs_for_shutdown(&self) {
+        if let Some(runner) = self.inner.blob_runner.get_or_init(|| None) {
+            runner.shutdown().await;
+        }
     }
 
     /// The registration's current wanted set, sorted.
@@ -590,6 +637,8 @@ impl Instance {
         for ((owner, database), cids) in self.wanted_registrations().await? {
             match self.registration_sync_enabled(&owner, &database).await {
                 Ok(None) => {
+                    #[cfg(test)]
+                    self.before_wanted_write().await;
                     self.release_if_unregistered(&owner, &database).await?;
                     continue;
                 }
@@ -798,6 +847,8 @@ impl Instance {
                         };
                         // The persist path re-verifies that the bytes hash to
                         // the CID, so only a whole verified blob is published.
+                        #[cfg(test)]
+                        local.before_wanted_write().await;
                         match local.persist_blob(&cid, bytes).await {
                             Ok(()) => published = true,
                             Err(e) => {
@@ -1344,6 +1395,42 @@ mod blob_ownership_tests {
             .remove("login:owner");
         assert_eq!(instance.gc_blobs(collect).await?.evicted_count, 1);
         assert!(instance.get_blob_local(&cid).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blob_shutdown_prevents_late_runner_start() -> Result<()> {
+        let (instance, _) = instance_with_account().await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        sync.stop_server_for_shutdown().await?;
+        sync.drain_peer_work_for_shutdown().await;
+        instance.request_blob_reconciliation();
+        assert!(matches!(instance.inner.blob_runner.get(), Some(None)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blob_shutdown_joins_automatic_pin_cleanup() -> Result<()> {
+        let (instance, mut account) = instance_with_account().await?;
+        let db = account
+            .create_database(Doc::new(), &account.get_default_key()?)
+            .await?;
+        db.set_wanted_blobs([ID::from_bytes(b"missing")]).await?;
+        remove_row_only(&instance, &account, db.root_id()).await;
+        let gate = instance.gate_next_wanted_write();
+        instance.enable_sync().await?;
+        instance.request_blob_reconciliation();
+        let limit = std::time::Duration::from_secs(5);
+        let cleanup = tokio::time::timeout(limit, gate).await.unwrap().unwrap();
+        let sync = instance.sync().unwrap();
+        tokio::time::timeout(limit, sync.stop_server_for_shutdown())
+            .await
+            .unwrap()?;
+        tokio::time::timeout(limit, sync.drain_peer_work_for_shutdown())
+            .await
+            .unwrap();
+        assert!(cleanup.is_closed(), "cleanup outlived terminal drain");
         Ok(())
     }
 
