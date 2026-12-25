@@ -701,7 +701,10 @@ async fn store_reads_charge_anchor_and_requested_cut_before_start() -> crate::Re
     let owner = key();
     let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
     let base = db.snapshot().await?;
-    for n in 0..=(MAX_TIPS / 2) {
+    // Two anchor observations leave room for the single base tip but not
+    // for a third copy of the entire frontier as the requested cut.
+    let width = MAX_TIPS / 3 + 1;
+    for n in 0..width {
         let tx = db.new_transaction_at(&base).await?;
         let mut doc = Doc::new();
         doc.set("id", n.to_string());
@@ -709,7 +712,7 @@ async fn store_reads_charge_anchor_and_requested_cut_before_start() -> crate::Re
         tx.commit().await?;
     }
     let cut = db.snapshot().await?;
-    assert_eq!(cut.len(), MAX_TIPS / 2 + 1);
+    assert_eq!(cut.len(), width);
     let dir = tempfile::tempdir().unwrap();
     let server = ReadServer::bind(instance, dir.path().join("read.sock"))
         .await?
