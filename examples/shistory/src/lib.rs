@@ -8,7 +8,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use eidetica::{
-    AccountSession, Database, ID, Instance, Result,
+    AccountSession, Database, ID, Instance, Result, Transaction,
     account::SyncSettings,
     auth::{AuthKey, Permission},
     crdt::Doc,
@@ -300,6 +300,14 @@ pub async fn host(database: &Database, host_id: Uuid) -> Result<Host> {
         .await
 }
 
+/// Validate the host against the same cut as the history write.
+async fn host_in(transaction: &Transaction, host_id: Uuid) -> Result<Host> {
+    Table::<Host>::load(transaction, HOSTS_STORE.to_owned())
+        .await?
+        .get(&host_id.to_string())
+        .await
+}
+
 pub async fn start(
     database: &Database,
     host_id: Uuid,
@@ -311,11 +319,30 @@ pub async fn start(
     if command.starts_with(' ') {
         return Ok(None);
     }
-    let transaction = database.new_transaction().await?;
-    Table::<Host>::load(&transaction, HOSTS_STORE.to_owned())
-        .await?
-        .get(&host_id.to_string())
-        .await?;
+    start_in(
+        database.new_transaction().await?,
+        host_id,
+        session,
+        cwd,
+        command,
+        started_at,
+    )
+    .await
+}
+
+/// Append and commit on the selected transaction. Never retry an uncertain commit.
+pub async fn start_in(
+    transaction: Transaction,
+    host_id: Uuid,
+    session: &str,
+    cwd: &str,
+    command: &str,
+    started_at: DateTime<Utc>,
+) -> Result<Option<String>> {
+    if command.starts_with(' ') {
+        return Ok(None);
+    }
+    host_in(&transaction, host_id).await?;
     let id = transaction
         .get_store::<Table<HistoryEntry>>(&history_store(host_id))
         .await?
@@ -342,7 +369,25 @@ pub async fn finish(
     duration_ms: i64,
     exit_status: i32,
 ) -> Result<()> {
-    let transaction = database.new_transaction().await?;
+    finish_in(
+        database.new_transaction().await?,
+        host_id,
+        id,
+        duration_ms,
+        exit_status,
+    )
+    .await
+}
+
+/// Complete and commit a record on the selected transaction.
+pub async fn finish_in(
+    transaction: Transaction,
+    host_id: Uuid,
+    id: &str,
+    duration_ms: i64,
+    exit_status: i32,
+) -> Result<()> {
+    host_in(&transaction, host_id).await?;
     let history = transaction
         .get_store::<Table<HistoryEntry>>(&history_store(host_id))
         .await?;
@@ -361,7 +406,26 @@ pub async fn query(
     duplicates: bool,
 ) -> Result<Vec<HistoryEntry>> {
     validate_limit(limit)?;
-    let mut entries = matching_entries(database, host_id, text).await?;
+    query_in(
+        &database.new_transaction().await?,
+        host_id,
+        text,
+        limit,
+        duplicates,
+    )
+    .await
+}
+
+/// Resolve hosts and their history at one transaction boundary.
+pub async fn query_in(
+    transaction: &Transaction,
+    host_id: Option<Uuid>,
+    text: Option<&str>,
+    limit: usize,
+    duplicates: bool,
+) -> Result<Vec<HistoryEntry>> {
+    validate_limit(limit)?;
+    let mut entries = matching_entries(transaction, host_id, text).await?;
     if !duplicates {
         let mut commands = HashSet::new();
         entries.retain(|entry| commands.insert(entry.command.clone()));
@@ -371,7 +435,7 @@ pub async fn query(
 }
 
 pub async fn summarize(database: &Database, host_id: Option<Uuid>) -> Result<HistorySummary> {
-    let entries = matching_entries(database, host_id, None).await?;
+    let entries = matching_entries(&database.new_transaction().await?, host_id, None).await?;
     Ok(HistorySummary::from_entries(entries))
 }
 
@@ -513,12 +577,11 @@ fn entry_tie_key(entry: &HistoryEntry) -> (&str, Uuid, DateTime<Utc>, &str, &str
 }
 
 async fn matching_entries(
-    database: &Database,
+    transaction: &Transaction,
     host_id: Option<Uuid>,
     text: Option<&str>,
 ) -> Result<Vec<HistoryEntry>> {
-    let transaction = database.new_transaction().await?;
-    let hosts = Table::<Host>::load(&transaction, HOSTS_STORE.to_owned()).await?;
+    let hosts = Table::<Host>::load(transaction, HOSTS_STORE.to_owned()).await?;
     let mut host_ids = match host_id {
         Some(host_id) => vec![host_id],
         None => configured_hosts(&hosts).await?,
@@ -527,7 +590,7 @@ async fn matching_entries(
     let mut entries = Vec::new();
     for host_id in host_ids {
         let host_name = hosts.get(&host_id.to_string()).await?.name;
-        let history = Table::<HistoryEntry>::load(&transaction, history_store(host_id)).await?;
+        let history = Table::<HistoryEntry>::load(transaction, history_store(host_id)).await?;
         entries.extend(
             history
                 .search(|entry| text.is_none_or(|text| entry.command.contains(text)))

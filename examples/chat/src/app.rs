@@ -319,3 +319,43 @@ impl App {
         self.status_message = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eidetica::NewAccount;
+    use std::time::Duration;
+
+    async fn peer(username: &str) -> Result<App> {
+        let (instance, user) =
+            Instance::connect_or_create("memory://", NewAccount::passwordless(username)).await?;
+        instance.enable_sync().await?;
+        App::new(instance, user.unwrap(), username.to_owned(), "http")
+    }
+
+    #[tokio::test]
+    async fn http_room_loads_committed_message_on_a_fresh_peer() -> Result<()> {
+        let mut alice = peer("alice").await?;
+        let mut bob = peer("bob").await?;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            alice.create_room("Disposable room").await?;
+            alice.input = "hello from alice".to_owned();
+            alice.send_message().await?;
+            assert!(alice.input.is_empty());
+
+            // Bob starts with a separate in-memory backend, so his read must
+            // come from HTTP sync rather than Alice's optimistic UI update.
+            bob.connect_to_room(alice.current_room_address.as_deref().unwrap())
+                .await?;
+            assert_eq!(bob.messages.len(), 1);
+            assert_eq!(bob.messages[0].author, "alice");
+            assert_eq!(bob.messages[0].content, "hello from alice");
+
+            bob.instance.sync().unwrap().stop_server().await?;
+            alice.instance.sync().unwrap().stop_server().await
+        })
+        .await
+        .expect("HTTP chat smoke timed out")
+    }
+}

@@ -10,6 +10,7 @@ publish = false
 [features]
 # Opt-in test hooks; not enabled in normal builds.
 testing = []
+service-read-v1 = ["eidetica/service-read-v1"]
 
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }

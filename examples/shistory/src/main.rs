@@ -16,9 +16,9 @@ use eidetica::{
     sync::{DatabaseTicket, SyncError},
 };
 use shistory::{
-    DEFAULT_LIMIT, HOST_DISPLAY_LIMIT, bounded_escaped, connect, finish, host, login_account,
+    DEFAULT_LIMIT, HOST_DISPLAY_LIMIT, bounded_escaped, connect, finish_in, host, login_account,
     open_capture_database, open_database, print_entries, print_summary, query, rename, setup,
-    setup_existing, start, summarize, ticket,
+    setup_existing, start_in, summarize, ticket,
 };
 use uuid::Uuid;
 
@@ -60,6 +60,37 @@ struct Cli {
     command: Command,
 }
 
+#[derive(clap::Args)]
+struct CaptureOptions {
+    /// Use this daemon's v1 socket for snapshot capture and signed submission.
+    /// Login, database selection and Store reads still use the regular socket.
+    #[cfg(feature = "service-read-v1")]
+    #[arg(long)]
+    v1_socket: Option<PathBuf>,
+}
+
+impl CaptureOptions {
+    async fn transaction(
+        &self,
+        user: &eidetica::AccountSession,
+        host_id: Uuid,
+    ) -> Result<eidetica::Transaction> {
+        #[cfg(feature = "service-read-v1")]
+        if let Some(path) = &self.v1_socket {
+            let client = eidetica::service::read_v1::ReadClient::connect(path)
+                .await
+                .map_err(eidetica::transaction::TransactionError::V1Capture)?;
+            // Opt-in capture must not migrate a legacy selection or write a reference.
+            let database = open_database(user).await?;
+            return database.new_transaction_v1(&client).await;
+        }
+        open_capture_database(user, host_id)
+            .await?
+            .new_transaction()
+            .await
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Create the first history database or join one using an Eidetica ticket.
@@ -81,6 +112,8 @@ enum Command {
     Ticket,
     /// Start a history record, printing its ID.
     Start {
+        #[command(flatten)]
+        capture: CaptureOptions,
         #[arg(long)]
         session: String,
         #[arg(long)]
@@ -93,6 +126,8 @@ enum Command {
     },
     /// Complete the history record with duration and exit status.
     Finish {
+        #[command(flatten)]
+        capture: CaptureOptions,
         id: String,
         #[arg(long)]
         duration_ms: i64,
@@ -200,6 +235,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{}", ticket(&user).await?);
         }
         Command::Start {
+            capture,
             session,
             cwd,
             started_at,
@@ -212,8 +248,8 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let id = capture_with_deadline(capture_deadline(extended_capture_deadline), async {
                 let (_instance, user) = login().await?;
-                start(
-                    &open_capture_database(&user, host_id).await?,
+                start_in(
+                    capture.transaction(&user, host_id).await?,
                     host_id,
                     &session,
                     &cwd,
@@ -228,6 +264,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Finish {
+            capture,
             id,
             duration_ms,
             exit_status,
@@ -236,8 +273,8 @@ async fn run(cli: Cli) -> Result<()> {
             let host_id = required_host_id(cli.host_id)?;
             capture_with_deadline(capture_deadline(extended_capture_deadline), async {
                 let (_instance, user) = login().await?;
-                finish(
-                    &open_capture_database(&user, host_id).await?,
+                finish_in(
+                    capture.transaction(&user, host_id).await?,
                     host_id,
                     &id,
                     duration_ms,
@@ -303,7 +340,7 @@ async fn capture_with_deadline<T>(
                 store: "shistory".to_owned(),
                 operation: "capture".to_owned(),
                 reason: format!(
-                    "daemon request exceeded the {} second capture deadline",
+                    "daemon request exceeded the {} second capture deadline; write outcome unknown, check history before retrying",
                     deadline.as_secs_f64()
                 ),
             }
@@ -523,4 +560,37 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>> {
 
 fn parse_id(value: &str) -> std::result::Result<ID, String> {
     ID::parse(value).map_err(|error| error.to_string())
+}
+
+#[cfg(all(test, feature = "service-read-v1"))]
+mod tests {
+    use eidetica::{service::read_v1::CommitError, transaction::TransactionError};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_deadline_preserves_uncertain_v1_entry() {
+        let entry = ID::from_bytes("uncertain shistory submission");
+        let mut attempts = 0;
+        let result: Result<Option<String>> =
+            capture_with_deadline(EXTENDED_CAPTURE_DEADLINE, async {
+                attempts += 1;
+                Err(TransactionError::V1Submit(CommitError::Uncertain {
+                    entry: entry.clone(),
+                })
+                .into())
+            })
+            .await;
+
+        let eidetica::Error::Transaction(error) =
+            result.expect_err("capture must not report success")
+        else {
+            panic!("capture must preserve the transaction error");
+        };
+        let TransactionError::V1Submit(CommitError::Uncertain { entry: actual }) = *error else {
+            panic!("capture must preserve the uncertain submission: {error:?}");
+        };
+        assert_eq!(actual, entry);
+        assert_eq!(attempts, 1);
+    }
 }
