@@ -572,6 +572,14 @@ impl AccountSession {
     /// - Returns an error if no SigKey mapping exists
     /// - Returns an error if the key is not in the AccountKeyManager
     pub async fn open_database(&self, root_id: &ID) -> Result<Database> {
+        // No signer choice is possible in a single-key session. Preserve the
+        // ordinary one-probe open when its mapping is already loaded. Wanted
+        // operations still check the current registration independently.
+        if let [only] = self.key_manager.list_key_ids().as_slice()
+            && self.key_mapping(only, root_id)?.is_some()
+        {
+            return self.open_database_with_key(root_id, only).await;
+        }
         let key = match self.tracked_database_key(root_id).await? {
             Some(key) => key,
             None => self.resolve_database_key(root_id, &self.select_database_key(root_id)?)?,
