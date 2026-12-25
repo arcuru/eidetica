@@ -1113,6 +1113,18 @@ impl Database {
         crate::instance::wanted_blobs::BlobOwner::new(login_id, account_id)
     }
 
+    // A connected handle's identity-bound backend gates reads on the
+    // daemon, where delegated trees are available. The daemon separately
+    // checks the registration's proven key and live mapping on admission.
+    async fn authorize_wanted(&self) -> Result<()> {
+        #[cfg(all(unix, feature = "service"))]
+        if self.instance()?.remote_connection().is_some() {
+            self.ops.get(self.root_id()).await?;
+            return Ok(());
+        }
+        self.authorize_sharing().await
+    }
+
     /// Replace the set of blobs this registration wants the Instance to keep.
     ///
     /// The Instance retains every named blob while this (or any other)
@@ -1130,9 +1142,11 @@ impl Database {
     /// [`AccountSession`](crate::account::AccountSession) whose registration is
     /// stored on the Instance.
     pub async fn set_wanted_blobs(&self, cids: impl IntoIterator<Item = ID>) -> Result<()> {
-        self.authorize_sharing().await?;
         let wanted = crate::instance::wanted_blobs::normalize_wanted(cids)?;
         let owner = self.blob_owner()?;
+        if !wanted.is_empty() {
+            self.authorize_wanted().await?;
+        }
         let instance = self.instance()?;
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = instance.remote_connection() {
@@ -1146,13 +1160,20 @@ impl Database {
                 .await;
         }
         instance
-            .set_wanted_blobs_local(&owner, self.root_id(), wanted)
+            .set_wanted_blobs_local(
+                &owner,
+                self.root_id(),
+                wanted,
+                crate::instance::wanted_blobs::BlobAccess::Key(
+                    self.key.as_ref().map(DatabaseKey::signing_key),
+                ),
+            )
             .await
     }
 
     /// The blobs this registration currently wants, sorted.
     pub async fn wanted_blobs(&self) -> Result<Vec<ID>> {
-        self.authorize_sharing().await?;
+        self.authorize_wanted().await?;
         let owner = self.blob_owner()?;
         let instance = self.instance()?;
         #[cfg(all(unix, feature = "service"))]
@@ -1199,7 +1220,7 @@ impl Database {
     /// a connected Instance this occupies the service connection until the
     /// round returns.
     pub async fn fetch_wanted_blobs(&self) -> Result<()> {
-        self.authorize_sharing().await?;
+        self.authorize_wanted().await?;
         let owner = self.blob_owner()?;
         let instance = self.instance()?;
         #[cfg(all(unix, feature = "service"))]
@@ -1210,7 +1231,13 @@ impl Database {
                 .await;
         }
         instance
-            .fetch_registration_blobs(&owner, self.root_id())
+            .fetch_registration_blobs(
+                &owner,
+                self.root_id(),
+                crate::instance::wanted_blobs::BlobAccess::Key(
+                    self.key.as_ref().map(DatabaseKey::signing_key),
+                ),
+            )
             .await
     }
 

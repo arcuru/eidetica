@@ -27,7 +27,10 @@ use crate::backend::{
 };
 use crate::database::{Database, store_tips::StoreTipObservation};
 use crate::entry::ID;
-use crate::instance::{WriteCallback, WriteSource, wanted_blobs::BlobOwner};
+use crate::instance::{
+    WriteCallback, WriteSource,
+    wanted_blobs::{BlobAccess, BlobOwner},
+};
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
     AuthenticatedDbRequest, DatabaseOp, EncodedFrame, HandshakeAck, IncomingRequest,
@@ -882,6 +885,15 @@ async fn local_blob_owner(
     BlobOwner::new(login_id, &account_id)
 }
 
+fn blob_access(state: &ConnectionState) -> crate::Result<BlobAccess<'_>> {
+    match state {
+        ConnectionState::Authenticated { session_keyset, .. } => {
+            Ok(BlobAccess::Session(session_keyset))
+        }
+        _ => Err(crate::account::AccountError::InsufficientPermissions.into()),
+    }
+}
+
 /// Inner dispatch that returns Result for ergonomic error handling.
 async fn dispatch_inner(
     instance: &Instance,
@@ -1118,6 +1130,7 @@ async fn dispatch_inner(
                     &owner,
                     &database,
                     crate::instance::wanted_blobs::normalize_wanted(cids)?,
+                    blob_access(state)?,
                 )
                 .await?;
             Ok(ServiceResponse::Ok)
@@ -1130,7 +1143,9 @@ async fn dispatch_inner(
         }
         ServiceRequest::FetchWantedBlobs { login_id, database } => {
             let owner = local_blob_owner(instance, state, &login_id).await?;
-            instance.fetch_registration_blobs(&owner, &database).await?;
+            instance
+                .fetch_registration_blobs(&owner, &database, blob_access(state)?)
+                .await?;
             Ok(ServiceResponse::Ok)
         }
         ServiceRequest::ReleaseUntrackedBlobs { login_id, database } => {

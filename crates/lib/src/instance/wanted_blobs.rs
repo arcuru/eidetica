@@ -18,7 +18,11 @@ use tokio::{sync::Notify, task::JoinHandle};
 use super::{Instance, WeakInstance};
 use crate::{
     Result,
-    account::AccountError,
+    account::{AccountError, AccountInfo, local_logins, local_state},
+    auth::{
+        types::{Permission, SigKey},
+        validation::permissions::resolve_identity_permission,
+    },
     blob::{BlobFetchAttempt, MAX_WANTED_BLOBS, WantedBlobState, WantedBlobStatus},
     entry::ID,
     sync::{Sync, peer_manager::BlobProvider},
@@ -28,7 +32,10 @@ use crate::{
 /// running Instance observed, never what it owns.
 #[derive(Default)]
 pub(crate) struct BlobFetchState {
+    // Only a lookup hint: always re-read the named record before using it.
+    login_names: HashMap<String, String>,
     outcomes: HashMap<ID, BlobFetchAttempt>,
+    last_provider_start: HashMap<ID, ID>, // CID → last starting Database
     in_flight: HashSet<ID>,
     #[cfg(test)]
     planned: Option<tokio::sync::mpsc::UnboundedSender<Vec<ID>>>,
@@ -100,6 +107,7 @@ pub(crate) struct BlobOwner {
 }
 
 impl BlobOwner {
+    const PREFIX: &'static str = "eidetica:wanted:v1/";
     pub(crate) fn new(login_id: &str, account_id: &ID) -> Result<Self> {
         // Explicit signer connections have no login record and own nothing.
         if login_id.is_empty() || login_id.starts_with("signer:") {
@@ -114,21 +122,31 @@ impl BlobOwner {
     /// The owner key in the engine's retention records. An Account root's
     /// text form never contains `/`, so the first one separates the parts.
     fn key(&self) -> String {
-        format!("{}/{}", self.account_id, self.login_id)
+        format!("{}{}/{}", Self::PREFIX, self.account_id, self.login_id)
     }
 
     /// Parse an owner key. Records that do not name a registration owner are
     /// not this module's to manage and are left untouched.
     fn parse(key: &str) -> Option<Self> {
-        let (account, login) = key.split_once('/')?;
+        let (account, login) = key.strip_prefix(Self::PREFIX)?.split_once('/')?;
         let account_id = ID::parse(account).ok()?;
-        Self::new(login, &account_id).ok()
+        let owner = Self::new(login, &account_id).ok()?;
+        (owner.key() == key).then_some(owner)
     }
 }
 
 /// A registration: its owner and the Database it tracks.
 type Registration = (BlobOwner, ID);
 type WantedBlobPlan<'a> = BTreeMap<ID, Vec<&'a Registration>>;
+
+/// Public mappings are mutable by the login. They select a key but cannot
+/// establish that this login ever proved possession of it.
+pub(crate) enum BlobAccess<'a> {
+    Key(Option<&'a crate::auth::crypto::PrivateKey>),
+    #[cfg(all(unix, feature = "service"))]
+    Session(&'a HashSet<crate::auth::crypto::PublicKey>),
+    Retry,
+}
 
 /// Validate and deduplicate a named blob set.
 pub(crate) fn normalize_wanted(cids: impl IntoIterator<Item = ID>) -> Result<BTreeSet<ID>> {
@@ -165,6 +183,32 @@ impl Instance {
         &self.inner.blob_lock
     }
 
+    // The directory is keyed by username, not login ID. Index its immutable
+    // names once, but never cache membership, status, keys or permissions.
+    async fn blob_login(&self, login_id: &str) -> Result<Option<AccountInfo>> {
+        let name = self
+            .inner
+            .blob_fetch
+            .lock()
+            .unwrap()
+            .login_names
+            .get(login_id)
+            .cloned();
+        if let Some(name) = name {
+            let (id, info) = local_logins::lookup(self, &name).await?;
+            return Ok((id == login_id).then_some(info));
+        }
+        let records = local_logins::records(self).await?;
+        let mut state = self.inner.blob_fetch.lock().unwrap();
+        for (id, info) in &records {
+            state.login_names.insert(id.clone(), info.username.clone());
+        }
+        Ok(records
+            .into_iter()
+            .find(|(id, _)| id == login_id)
+            .map(|(_, info)| info))
+    }
+
     /// Read whether a registration still exists and whether it is syncing.
     ///
     /// `None` means the login record no longer belongs to the Account root or
@@ -174,13 +218,11 @@ impl Instance {
         owner: &BlobOwner,
         database: &ID,
     ) -> Result<Option<bool>> {
-        let linked = crate::account::local_logins::records(self)
+        if !self
+            .blob_login(&owner.login_id)
             .await?
-            .into_iter()
-            .any(|(login_id, info)| {
-                login_id == owner.login_id && info.account_id == owner.account_id
-            });
-        if !linked {
+            .is_some_and(|info| info.account_id == owner.account_id)
+        {
             return Ok(None);
         }
         let state = crate::account::local_state::read(self, &owner.login_id).await?;
@@ -188,6 +230,77 @@ impl Instance {
             .databases
             .get(&database.to_string())
             .map(|tracked| tracked.sync_settings.sync_enabled))
+    }
+
+    /// Resolve the current tracked mapping, including delegated identities,
+    /// against accepted target settings. Neither the local-state CAS nor a
+    /// previous successful fetch is a permission verdict.
+    async fn readable_registration(
+        &self,
+        owner: &BlobOwner,
+        database: &ID,
+        access: BlobAccess<'_>,
+    ) -> Result<bool> {
+        let denied = || AccountError::InsufficientPermissions;
+        let info = self
+            .blob_login(&owner.login_id)
+            .await?
+            .filter(|info| {
+                info.account_id == owner.account_id
+                    && info.status == crate::account::AccountStatus::Active
+            })
+            .ok_or_else(denied)?;
+        let state = local_state::read(self, &owner.login_id).await?;
+        let tracked = state
+            .databases
+            .get(&database.to_string())
+            .filter(|tracked| &tracked.database_id == database)
+            .ok_or_else(|| AccountError::DatabaseNotTracked {
+                database_id: database.clone(),
+            })?;
+        let key = &tracked.key_id;
+        let identity = state
+            .keys
+            .get(&key.to_string())
+            .filter(|metadata| &metadata.key_id == key)
+            .and_then(|metadata| metadata.database_sigkeys.get(database))
+            .ok_or_else(denied)?
+            .clone()
+            .unwrap_or_else(|| SigKey::from_pubkey(key));
+
+        // Only the login key has an immutable binding in the login record.
+        // Remember proof for additional keys outside client-writable state so
+        // unattended retries can check possession even after daemon restart.
+        // This stores no credentials, pin set or target permission.
+        let extra = *key != info.credentials.root_key_id;
+        let proof = format!("wanted-key:{key}/{}", owner.key());
+        let engine = self.require_local_engine()?;
+        let proven = match access {
+            BlobAccess::Key(actual) => actual.is_some_and(|signer| signer.public_key() == *key),
+            #[cfg(all(unix, feature = "service"))]
+            BlobAccess::Session(keys) => keys.contains(key),
+            BlobAccess::Retry => !extra || engine.local_account_record(&proof).await?.is_some(),
+        };
+        if !proven {
+            return Err(denied().into());
+        }
+        let db = crate::Database::open(self, database)
+            .await
+            .map_err(|_| denied())?;
+        let settings = db.live_auth_settings().await.map_err(|_| denied())?;
+        if resolve_identity_permission(key, &identity, &settings, Some(self))
+            .await
+            .map_err(|_| denied())?
+            < Permission::Read
+        {
+            return Err(denied().into());
+        }
+        if extra && !matches!(access, BlobAccess::Retry) {
+            engine
+                .compare_exchange_local_account_record(&proof, None, b"1")
+                .await?;
+        }
+        Ok(tracked.sync_settings.sync_enabled)
     }
 
     /// Replace a registration's wanted set for a caller holding `blob_lock`.
@@ -216,10 +329,13 @@ impl Instance {
         owner: &BlobOwner,
         database: &ID,
         wanted: BTreeSet<ID>,
+        access: BlobAccess<'_>,
     ) -> Result<()> {
         {
             let _guard = self.inner.blob_lock.lock().await;
-            if self
+            if !wanted.is_empty() {
+                self.readable_registration(owner, database, access).await?;
+            } else if self
                 .registration_sync_enabled(owner, database)
                 .await?
                 .is_none()
@@ -269,21 +385,14 @@ impl Instance {
         login_id: &str,
         databases: &BTreeSet<&str>,
     ) -> Result<()> {
-        let engine = self.local_blob_engine()?;
-        let abandoned: BTreeSet<_> = engine
-            .all_blob_pins()
+        let info = self
+            .blob_login(login_id)
             .await?
-            .into_iter()
-            .filter(|(key, db, _)| {
-                databases.contains(db.as_str())
-                    && BlobOwner::parse(key).is_some_and(|owner| owner.login_id == login_id)
-            })
-            .map(|(key, db, _)| (key, db))
-            .collect();
-        for (key, db) in abandoned {
-            engine
-                .replace_blob_pins(&key, &db, &BTreeSet::new())
-                .await?;
+            .ok_or(AccountError::InvalidLocalState)?;
+        let key = BlobOwner::new(login_id, &info.account_id)?.key();
+        let engine = self.local_blob_engine()?;
+        for db in databases {
+            engine.replace_blob_pins(&key, db, &BTreeSet::new()).await?;
         }
         Ok(())
     }
@@ -431,12 +540,11 @@ impl Instance {
             }
             wanted.extend(cids);
         }
-        // Forget outcomes for blobs no registration wants any more.
-        self.inner
-            .blob_fetch
-            .lock()
-            .unwrap()
-            .outcomes
+        // Forget fetch history for blobs no registration wants any more.
+        let mut state = self.inner.blob_fetch.lock().unwrap();
+        state.outcomes.retain(|cid, _| wanted.contains(cid));
+        state
+            .last_provider_start
             .retain(|cid, _| wanted.contains(cid));
         Ok(active)
     }
@@ -446,10 +554,9 @@ impl Instance {
         &self,
         owner: &BlobOwner,
         database: &ID,
+        access: BlobAccess<'_>,
     ) -> Result<()> {
-        if self.registration_sync_enabled(owner, database).await? == Some(true)
-            && self.sync().is_some()
-        {
+        if self.readable_registration(owner, database, access).await? && self.sync().is_some() {
             let registration = (owner.clone(), database.clone());
             let plan = self.plan_registration_blobs(&registration).await?;
             Self::fetch_wanted_plan(&self.downgrade(), plan).await;
@@ -477,9 +584,11 @@ impl Instance {
             }
             let eligible = async {
                 Ok::<_, crate::Error>(
-                    self.registration_sync_enabled(owner, database).await? == Some(true)
-                        && engine
-                            .has_blob_pin(&owner.key(), &database.to_string(), cid)
+                    engine
+                        .has_blob_pin(&owner.key(), &database.to_string(), cid)
+                        .await?
+                        && self
+                            .readable_registration(owner, database, BlobAccess::Retry)
                             .await?,
                 )
             };
@@ -496,15 +605,36 @@ impl Instance {
         if databases.is_empty() {
             return Ok(None);
         }
+        let databases: Vec<_> = databases.into_iter().collect();
+        let start = if databases.len() > 1 {
+            let mut state = self.inner.blob_fetch.lock().unwrap();
+            // Resume after the previous starting DB, even if it is no longer
+            // eligible. Single-DB fetches do not reset a shared CID's rotation.
+            let start = state.last_provider_start.get(cid).map_or(0, |last| {
+                databases.partition_point(|db| *db <= last) % databases.len()
+            });
+            state
+                .last_provider_start
+                .insert(cid.clone(), databases[start].clone());
+            start
+        } else {
+            0
+        };
+
         let mut providers = Vec::new();
         let mut peers = HashSet::new();
-        for database in databases {
+        for &database in databases[start..].iter().chain(&databases[..start]) {
+            let remaining = Sync::MAX_BLOB_PROVIDERS - providers.len();
+            if remaining == 0 {
+                break;
+            }
             match sync.blob_providers(database).await {
                 Ok(current) => providers.extend(
                     current
                         .providers
                         .into_iter()
-                        .filter(|p| peers.insert(p.id.clone())),
+                        .filter(|p| peers.insert(p.id.clone()))
+                        .take(remaining),
                 ),
                 Err(e) => {
                     tracing::debug!(%database, %cid, error = %e, "Skipping unreadable blob providers")
@@ -608,6 +738,7 @@ impl Instance {
                     let mut state = state.lock().unwrap();
                     if published {
                         state.outcomes.remove(&cid);
+                        state.last_provider_start.remove(&cid);
                     } else {
                         state.outcomes.insert(cid.clone(), attempt);
                     }
@@ -621,8 +752,12 @@ impl Instance {
 mod blob_ownership_tests {
     use super::*;
     use crate::{
-        Error, NewAccount, account::AccountSession, backend::database::InMemory, crdt::Doc,
+        Database, Error, NewAccount,
+        account::AccountSession,
+        backend::database::InMemory,
+        crdt::Doc,
         instance::GcOptions,
+        sync::{Address, SyncPeerInfo, transports::http::HttpTransport},
     };
 
     async fn instance_with_account() -> Result<(Instance, AccountSession)> {
@@ -719,7 +854,30 @@ mod blob_ownership_tests {
     }
 
     #[tokio::test]
-    async fn blob_wanted_shared_cid_keeps_only_current_owners_providers() -> Result<()> {
+    async fn blob_wanted_pause_serializes_with_local_admission() -> Result<()> {
+        let (instance, mut account) = instance_with_account().await?;
+        let key = account.get_default_key()?;
+        let db = account.create_database(Doc::new(), &key).await?;
+        db.share().await?;
+        // Hold the exact lock used during provider preparation. On the
+        // synchronous InMemory backend a bypass would complete in this poll.
+        let admission = instance.blob_lock().lock().await;
+        let mut pause = std::pin::pin!(db.stop_sharing());
+        assert!(futures_util::poll!(&mut pause).is_pending());
+        assert!(account.is_sync_enabled(db.root_id()).await?);
+        drop(admission);
+        pause.await?;
+        assert!(!account.is_sync_enabled(db.root_id()).await?);
+        Ok(())
+    }
+
+    /// Two owners, with one Database each and any extra Databases on the
+    /// first owner. Record intent before enabling sync so it cannot start a
+    /// fetch while the test is still setting up peers.
+    async fn shared_cid_databases(
+        cid: &ID,
+        count: usize,
+    ) -> Result<(Instance, Vec<(BlobOwner, Database)>)> {
         let (instance, mut first) = instance_with_account().await?;
         first
             .admin()
@@ -729,36 +887,67 @@ mod blob_ownership_tests {
         let mut second = instance.login_account("other", "").await?;
         let first_key = first.get_default_key()?;
         let second_key = second.get_default_key()?;
-        let cleared = first.create_database(Doc::new(), &first_key).await?;
-        let kept = second.create_database(Doc::new(), &second_key).await?;
-        let cid = ID::from_bytes(b"shared wanted blob, not present");
-        for db in [&cleared, &kept] {
+        let mut databases = vec![(
+            owner_of(&second),
+            second.create_database(Doc::new(), &second_key).await?,
+        )];
+        let first_owner = owner_of(&first);
+        for index in 1..count {
+            let mut settings = Doc::new();
+            settings.set("name", format!("shared CID {index}"));
+            databases.push((
+                first_owner.clone(),
+                first.create_database(settings, &first_key).await?,
+            ));
+        }
+        databases.sort_by(|(_, left), (_, right)| left.root_id().cmp(right.root_id()));
+        for (_, db) in &databases {
             db.share().await?;
             db.set_wanted_blobs([cid.clone()]).await?;
         }
+        Ok((instance, databases))
+    }
+
+    #[tokio::test]
+    async fn blob_wanted_shared_cid_keeps_only_current_owners_providers() -> Result<()> {
+        let cid = ID::from_bytes(b"shared wanted blob, not present");
+        let (instance, databases) = shared_cid_databases(&cid, 2).await?;
+        let (cleared_owner, cleared) = &databases[0];
+        let (kept_owner, kept) = &databases[1];
         instance.enable_sync().await?;
         let sync = instance.sync().unwrap();
         let stale = crate::auth::crypto::generate_keypair().1;
         let valid = crate::auth::crypto::generate_keypair().1;
-        let stale_address = crate::sync::Address::http("127.0.0.1:1");
-        let valid_address = crate::sync::Address::http("127.0.0.1:2");
+        let stale_address = Address::http("127.0.0.1:1");
+        let valid_address = Address::http("127.0.0.1:2");
         for (db, key, address) in [
-            (&cleared, &stale, &stale_address),
-            (&kept, &valid, &valid_address),
+            (cleared, &stale, &stale_address),
+            (kept, &valid, &valid_address),
         ] {
             sync.register_peer(key, None).await?;
             sync.add_peer_address(key, address.clone()).await?;
             sync.add_tree_sync(key, db.root_id()).await?;
         }
+        sync.add_tree_sync(&valid, cleared.root_id()).await?;
         // Both registrations were in the round's original snapshot.
-        let first_registration = (owner_of(&first), cleared.root_id().clone());
-        let second_registration = (owner_of(&second), kept.root_id().clone());
+        let first_registration = (cleared_owner.clone(), cleared.root_id().clone());
+        let second_registration = (kept_owner.clone(), kept.root_id().clone());
         let snapshot = [&first_registration, &second_registration];
+        let engine = instance.local_blob_engine()?;
+        let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        memory.start_read_trace();
         let initial = instance
             .wanted_blob_providers(&sync, &cid, &snapshot)
             .await?
             .unwrap();
-        assert_eq!(initial.len(), 2);
+        assert_eq!(initial.len(), 2, "the shared peer is collected only once");
+        assert!(
+            !memory
+                .take_read_trace()
+                .contains(&crate::backend::database::ReadEvent::General(
+                    "local_account_names"
+                ))
+        );
 
         cleared.set_wanted_blobs([]).await?;
         let current = instance
@@ -769,6 +958,84 @@ mod blob_ownership_tests {
         assert_eq!(current[0].addresses(), &[valid_address]);
         assert_eq!(kept.wanted_blobs().await?, vec![cid]);
         Ok(())
+    }
+
+    async fn serve_blob_peer(instance: &Instance) -> Result<(Arc<Sync>, Address)> {
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+            .await?;
+        sync.accept_connections().await?;
+        let address = Address::http(sync.get_server_address_for("http").await?);
+        Ok((sync, address))
+    }
+
+    #[tokio::test]
+    async fn blob_wanted_rotates_past_saturated_database_and_publishes() -> Result<()> {
+        let bytes = b"shared CID held by a later database peer";
+        let (holder, _) = instance_with_account().await?;
+        let cid = holder.put_blob(bytes.to_vec()).await?;
+        let (nonholder, _) = instance_with_account().await?;
+        let (instance, databases) =
+            shared_cid_databases(&cid, Sync::MAX_BLOB_PROVIDERS + 2).await?;
+        let first = databases.first().unwrap().1.root_id();
+        let last = databases.last().unwrap().1.root_id();
+        let (holder_sync, holder_address) = serve_blob_peer(&holder).await?;
+        let (nonholder_sync, nonholder_address) = serve_blob_peer(&nonholder).await?;
+
+        // Drive both rounds explicitly, before the first periodic retry (30s).
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            instance.enable_sync().await?;
+            let sync = instance.sync().unwrap();
+            sync.register_transport("http", HttpTransport::builder())
+                .await?;
+            // Distinct registered providers reuse one HTTP endpoint that
+            // answers absent. The only holder belongs to the last Database.
+            for _ in 0..Sync::MAX_BLOB_PROVIDERS {
+                sync.register_sync_peer(SyncPeerInfo {
+                    peer_pubkey: crate::auth::crypto::generate_keypair().1,
+                    tree_id: first.clone(),
+                    addresses: vec![nonholder_address.clone()],
+                    auth: None,
+                    display_name: None,
+                })
+                .await?;
+            }
+            sync.register_sync_peer(SyncPeerInfo {
+                peer_pubkey: holder.id(),
+                tree_id: last.clone(),
+                addresses: vec![holder_address],
+                auth: None,
+                display_name: None,
+            })
+            .await?;
+
+            Instance::reconcile_wanted_blobs(&instance.downgrade()).await?;
+            assert!(instance.get_blob_local(&cid).await?.is_none());
+            let status = instance
+                .blob_status_local(std::slice::from_ref(&cid))
+                .await?;
+            assert!(
+                matches!(
+                    status[0].state,
+                    WantedBlobState::Pending { last_fetch: Some(attempt) }
+                        if attempt.absent_from_all_queried()
+                            && attempt.providers as usize == Sync::MAX_BLOB_PROVIDERS
+                ),
+                "the first round should exhaust its budget on the first Database: {status:?}"
+            );
+
+            Instance::reconcile_wanted_blobs(&instance.downgrade()).await?;
+            assert_eq!(
+                instance.get_blob_local(&cid).await?.as_deref(),
+                Some(&bytes[..])
+            );
+            holder_sync.stop_server().await?;
+            nonholder_sync.stop_server().await?;
+            Ok(())
+        })
+        .await
+        .expect("wanted blob reconciliation did not finish before the retry timer")
     }
 
     #[tokio::test]
@@ -899,6 +1166,9 @@ mod blob_ownership_tests {
             .set_wanted_blobs([ID::from_bytes(b"old set")])
             .await?;
         remove_row_only(&instance, &account, database.root_id()).await;
+        let engine = instance.local_blob_engine()?;
+        let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        memory.start_read_trace();
         account
             .track_database(
                 database.root_id(),
@@ -907,6 +1177,13 @@ mod blob_ownership_tests {
             )
             .await?;
         assert!(database.wanted_blobs().await?.is_empty());
+        assert!(
+            !memory
+                .take_read_trace()
+                .contains(&crate::backend::database::ReadEvent::General(
+                    "all_blob_pins"
+                ))
+        );
         Ok(())
     }
 
@@ -1023,7 +1300,12 @@ mod blob_ownership_tests {
         let impostor = BlobOwner::new(account.login_id(), database.root_id())?;
         assert!(
             instance
-                .set_wanted_blobs_local(&impostor, database.root_id(), BTreeSet::from([blob]))
+                .set_wanted_blobs_local(
+                    &impostor,
+                    database.root_id(),
+                    BTreeSet::from([blob]),
+                    BlobAccess::Key(Some(&account.get_signing_key(&key)?))
+                )
                 .await
                 .is_err()
         );

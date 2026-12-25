@@ -2911,6 +2911,16 @@ async fn blob_wanted_failed_full_replacement_survives_sqlite_reopen() -> Result<
         .require_local_engine()?
         .pin_blob("operation-hold", "", &held)
         .await?;
+    // A legacy engine owner can look like an Account root and a login ID.
+    let legacy = instance.put_blob(b"legacy engine root".to_vec()).await?;
+    instance
+        .require_local_engine()?
+        .pin_blob(
+            &format!("{}/archive", account.account().id()),
+            &root.to_string(),
+            &legacy,
+        )
+        .await?;
     other.set_wanted_blobs([shared.clone()]).await?;
 
     let common: Vec<_> = (0..MAX_WANTED_BLOBS - 2)
@@ -2966,7 +2976,7 @@ async fn blob_wanted_failed_full_replacement_survives_sqlite_reopen() -> Result<
     };
     assert_eq!(instance.gc_blobs(collect.clone()).await?.evicted_count, 1);
     assert!(instance.get_blob_local(&replacement).await?.is_none());
-    for cid in [&retired, &shared, &held] {
+    for cid in [&retired, &shared, &held, &legacy] {
         assert!(instance.get_blob_local(cid).await?.is_some());
     }
 
@@ -2982,7 +2992,7 @@ async fn blob_wanted_failed_full_replacement_survives_sqlite_reopen() -> Result<
     assert_eq!(other.wanted_blobs().await?, vec![shared.clone()]);
     assert_eq!(instance.gc_blobs(collect).await?.evicted_count, 1);
     assert!(instance.get_blob_local(&retired).await?.is_none());
-    for cid in [&replacement, &shared, &held] {
+    for cid in [&replacement, &shared, &held, &legacy] {
         assert!(instance.get_blob_local(cid).await?.is_some());
     }
     println!(

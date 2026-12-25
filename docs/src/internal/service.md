@@ -668,6 +668,8 @@ This adds no persisted record format; connect clients and daemons with blob prot
 `SetWantedBlobs`, `WantedBlobs`, `FetchWantedBlobs` and `ReleaseUntrackedBlobs` carry a `login_id` and a Database ID, and use the same login scope as `LocalAccountState`: the connection must be authenticated as that login.
 The daemon derives the registration owner from the authenticated login's record and its Account root, so a client can read or change only its own registrations.
 `SetWantedBlobs` refuses even an empty set for a Database the login does not track; the registration is re-read under the blob/GC lock.
+For a nonempty declaration or an explicit fetch the daemon checks that the connection has proven the tracked key and resolves its recorded identity against current target Database permissions. A client-supplied tracking record is not proof of key possession.
+Automatic attempts recheck target Read without unlocking credentials. Listing or clearing one's own set does not require continued target access.
 After an authenticated `ExchangeLocalAccountState` commits a removal, the daemon releases that registration's wanted set.
 It rechecks absence under the blob/GC lock so a registration tracked again in the meantime keeps its new set.
 Reconciliation and explicit GC also prune pins left by an interrupted release.

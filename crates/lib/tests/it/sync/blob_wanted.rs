@@ -14,7 +14,8 @@ use std::{
 use axum::{Router, http::StatusCode, routing::post};
 use eidetica::{
     Database, Instance, NewAccount,
-    account::AccountSession,
+    account::{AccountSession, SyncSettings},
+    auth::{AuthKey, Permission, PermissionBounds, SigKey},
     backend::database::InMemory,
     blob::{WantedBlobState, WantedBlobStatus},
     crdt::Doc,
@@ -26,10 +27,20 @@ use eidetica::{
         transports::http::HttpTransport,
     },
 };
+#[cfg(all(unix, feature = "service"))]
+use eidetica::{
+    auth::crypto::create_challenge_response,
+    service::protocol::{
+        Handshake, HandshakeAck, PROTOCOL_REVISION, PROTOCOL_VERSION, ServerFrame, ServiceRequest,
+        ServiceResponse, read_frame, write_frame,
+    },
+};
+#[cfg(all(unix, feature = "service"))]
+use tokio::net::UnixStream;
 use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 
 use super::blob_transfer::{Node, Transport, WAIT, fake_peer, link};
-use crate::helpers::{LocalBackendTestExt, test_backend};
+use crate::helpers::{LocalBackendTestExt, add_auth_key, test_backend};
 
 const COLLECT_ALL: GcOptions = GcOptions {
     max_total_bytes: None,
@@ -117,6 +128,53 @@ impl Daemon {
             .await
             .unwrap()
     }
+    // Test the daemon's own fetch gate, independently of the Database handle's
+    // authorization check. Authenticate as the actual registration owner.
+    async fn wire_login(&self, account: &AccountSession) -> UnixStream {
+        let mut stream = UnixStream::connect(&self.socket).await.unwrap();
+        write_frame(
+            &mut stream,
+            &Handshake {
+                protocol_version: PROTOCOL_VERSION,
+                protocol_revision: PROTOCOL_REVISION,
+            },
+        )
+        .await
+        .unwrap();
+        let _: HandshakeAck = tokio::time::timeout(WAIT, read_frame(&mut stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response = wanted_request(
+            &mut stream,
+            ServiceRequest::TrustedLoginAccount {
+                username: account.username().to_owned(),
+            },
+        )
+        .await;
+        let ServiceResponse::TrustedLoginChallenge {
+            challenge,
+            login_id,
+            ..
+        } = response
+        else {
+            panic!("expected login challenge, got {response:?}");
+        };
+        assert_eq!(login_id, account.login_id());
+        let key = account
+            .get_signing_key(&account.get_default_key().unwrap())
+            .unwrap();
+        let response = wanted_request(
+            &mut stream,
+            ServiceRequest::TrustedLoginProve {
+                signature: create_challenge_response(&challenge, &key),
+            },
+        )
+        .await;
+        assert!(matches!(response, ServiceResponse::TrustedLoginOk));
+        stream
+    }
     async fn stop(self) {
         self.shutdown.send(()).unwrap();
         tokio::time::timeout(WAIT, self.task)
@@ -125,6 +183,19 @@ impl Daemon {
             .unwrap()
             .unwrap();
     }
+}
+
+#[cfg(all(unix, feature = "service"))]
+async fn wanted_request(stream: &mut UnixStream, request: ServiceRequest) -> ServiceResponse {
+    tokio::time::timeout(WAIT, async {
+        write_frame(stream, &request).await.unwrap();
+        match read_frame(stream).await.unwrap().unwrap() {
+            ServerFrame::Response(response) => *response,
+            other => panic!("expected a service response, got {other:?}"),
+        }
+    })
+    .await
+    .expect("wanted blob service request timed out")
 }
 
 /// The caller's view: an Instance, its AccountSession and the Database handle.
@@ -315,6 +386,293 @@ async fn blob_wanted_http_daemon_owns_fetches_and_releases() {
 #[tokio::test]
 async fn blob_wanted_iroh_daemon_owns_fetches_and_releases() {
     wanted_scenario(Transport::Iroh, true).await;
+}
+
+#[derive(Clone, Copy)]
+enum ReadGrant {
+    Direct,
+    Delegated,
+}
+
+#[tokio::test]
+async fn blob_wanted_embedded_rejects_revoked_read() -> eidetica::Result<()> {
+    Box::pin(wanted_read_scenario(ReadGrant::Direct, false)).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn blob_wanted_daemon_rejects_revoked_read() -> eidetica::Result<()> {
+    Box::pin(wanted_read_scenario(ReadGrant::Direct, true)).await
+}
+
+#[tokio::test]
+async fn blob_wanted_embedded_rejects_tracked_but_unreadable_target() -> eidetica::Result<()> {
+    Box::pin(wanted_read_scenario(ReadGrant::Delegated, false)).await
+}
+
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+async fn blob_wanted_daemon_rejects_tracked_but_unreadable_target() -> eidetica::Result<()> {
+    Box::pin(wanted_read_scenario(ReadGrant::Delegated, true)).await
+}
+
+async fn wanted_read_scenario(grant: ReadGrant, remote: bool) -> eidetica::Result<()> {
+    let (instance, mut owner) =
+        Instance::create_backend(test_backend().await, NewAccount::passwordless("owner")).await?;
+    owner
+        .admin()
+        .await?
+        .create_account(NewAccount::passwordless("receiver"))
+        .await?;
+    let mut receiver = instance.login_account("receiver", "").await?;
+    // The tracked key, not the login key, has Read on the target.
+    let reader = receiver.add_private_key(Some("blob reader")).await?;
+    let owner_key = owner.get_default_key()?;
+    let target = owner.create_database(Doc::new(), &owner_key).await?;
+    let root = target.root_id();
+    let identity = match grant {
+        ReadGrant::Direct => {
+            add_auth_key(&target, &reader, AuthKey::active(None, Permission::Read)).await;
+            None
+        }
+        ReadGrant::Delegated => {
+            let identity = owner.create_identity("readers", &owner_key).await?;
+            identity
+                .add_key(&reader, AuthKey::active(None, Permission::Read))
+                .await?;
+            let delegation = identity.as_delegation(PermissionBounds::default()).await?;
+            let tx = target.new_transaction().await?;
+            tx.get_settings()?.add_delegated_tree(delegation).await?;
+            tx.commit().await?;
+            Some(identity)
+        }
+    };
+    receiver
+        .track_database(root, &reader, SyncSettings::enabled())
+        .await?;
+    let registered = receiver.open_database(root).await?;
+    assert_eq!(registered.current_permission().await?, Permission::Read);
+    assert_eq!(
+        matches!(registered.auth_identity(), Some(SigKey::Delegation { .. })),
+        identity.is_some()
+    );
+
+    #[cfg(all(unix, feature = "service"))]
+    let daemon = if remote {
+        Some(Daemon::serve(&instance).await)
+    } else {
+        None
+    };
+    #[cfg(all(unix, feature = "service"))]
+    let mut wire = match &daemon {
+        Some(daemon) => Some(daemon.wire_login(&receiver).await),
+        None => None,
+    };
+    #[cfg(all(unix, feature = "service"))]
+    let client = match &daemon {
+        Some(daemon) => daemon.client().await,
+        None => instance.clone(),
+    };
+    #[cfg(not(all(unix, feature = "service")))]
+    let client = {
+        assert!(!remote);
+        instance.clone()
+    };
+    let mut account = client.login_account("receiver", "").await?;
+
+    let held = client
+        .put_blob(b"retained across loss of Read".to_vec())
+        .await?;
+    let missing = ID::from_bytes(b"wanted but absent from the provider");
+    account
+        .set_wanted_blobs(root, [held.clone(), missing.clone()])
+        .await?;
+    let mut wanted = vec![held.clone(), missing.clone()];
+    wanted.sort();
+    assert_eq!(account.wanted_blobs(root).await?, wanted);
+    let database = account.open_database(root).await?;
+
+    // Start sync after declaring the set, so the explicit round can start
+    // without competing with the declaration's automatic round.
+    instance.enable_sync().await?;
+    let sync = instance.sync().unwrap();
+    sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+        .await?;
+    let provider = fake_peer(StatusCode::NOT_FOUND, Vec::new()).await;
+    link(
+        &sync,
+        &eidetica::auth::crypto::generate_keypair().1,
+        provider.address.clone(),
+        Some(root),
+    )
+    .await;
+    fetched_outcome(&database, &missing, |attempt| {
+        attempt.absent_from_all_queried()
+    })
+    .await;
+
+    #[cfg(all(unix, feature = "service"))]
+    let fetch_request = ServiceRequest::FetchWantedBlobs {
+        login_id: account.login_id().to_owned(),
+        database: root.clone(),
+    };
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(wire) = &mut wire {
+        // A valid login and tracked mapping alone are not proof that this
+        // connection has the extra key, even after another client used it.
+        assert!(matches!(
+            wanted_request(wire, fetch_request.clone()).await,
+            ServiceResponse::Error(_)
+        ));
+        assert!(matches!(
+            wanted_request(
+                wire,
+                ServiceRequest::SetWantedBlobs {
+                    login_id: account.login_id().to_owned(),
+                    database: root.clone(),
+                    cids: wanted.clone()
+                }
+            )
+            .await,
+            ServiceResponse::Error(_)
+        ));
+        let ServiceResponse::SessionKeyChallenge { challenge } = wanted_request(
+            wire,
+            ServiceRequest::SessionKeyChallenge {
+                pubkey: reader.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("expected session key challenge")
+        };
+        let signature = receiver.get_signing_key(&reader)?.try_sign(&challenge)?;
+        assert!(matches!(
+            wanted_request(
+                wire,
+                ServiceRequest::SessionKeyRegister {
+                    pubkey: reader.clone(),
+                    signature
+                }
+            )
+            .await,
+            ServiceResponse::Ok
+        ));
+        assert!(matches!(
+            wanted_request(wire, fetch_request.clone()).await,
+            ServiceResponse::Ok
+        ));
+    }
+    let warm_hits = provider.hits.load(Ordering::SeqCst);
+    assert!(
+        warm_hits > 0,
+        "Read must allow the wanted fetch to reach its provider"
+    );
+
+    let tx = target.new_transaction().await?;
+    let settings = tx.get_settings()?;
+    if let Some(identity) = &identity {
+        // Remove the only path to Read without revoking the identity's member key.
+        settings
+            .as_doc_store()
+            .delete(format!("auth.delegations.{}", identity.root_id()))
+            .await?;
+    } else {
+        settings.revoke_auth_key(&reader).await?;
+    }
+    tx.commit().await?;
+    assert!(!Database::can_access(&instance, root, &reader, &Permission::Read).await?);
+    assert!(account.database(root).await?.sync_settings.sync_enabled);
+
+    let fetch = tokio::time::timeout(WAIT, database.fetch_wanted_blobs())
+        .await
+        .unwrap();
+    #[cfg(all(unix, feature = "service"))]
+    let daemon_fetch = match &mut wire {
+        Some(wire) => Some(wanted_request(wire, fetch_request).await),
+        None => None,
+    };
+    let explicit_hits = provider.hits.load(Ordering::SeqCst);
+    drive_automatic_retry(&instance, &mut owner).await?;
+    let retry_hits = provider.hits.load(Ordering::SeqCst);
+
+    let replacement = ID::from_bytes(b"replacement after loss of Read");
+    let replace = account.set_wanted_blobs(root, [replacement]).await;
+    assert!(
+        fetch.is_err(),
+        "the retained handle must refuse an explicit fetch"
+    );
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(response) = daemon_fetch {
+        assert!(
+            matches!(response, ServiceResponse::Error(_)),
+            "daemon accepted the fetch: {response:?}"
+        );
+    }
+    assert!(
+        replace.is_err(),
+        "tracking alone must not allow a nonempty wanted set"
+    );
+    assert_eq!(explicit_hits, warm_hits, "explicit retry hit the provider");
+    assert_eq!(retry_hits, warm_hits, "automatic retry hit the provider");
+    assert_eq!(account.wanted_blobs(root).await?, wanted);
+    client.gc_blobs(COLLECT_ALL).await?;
+    assert!(client.get_blob(&held).await?.is_some());
+
+    // Exercise both cleanup routes with a live pin and without target Read.
+    match grant {
+        ReadGrant::Direct => account.untrack_database(root).await?,
+        ReadGrant::Delegated => account.set_wanted_blobs(root, []).await?,
+    }
+    assert_eq!(
+        account.tracked_database(root).await?.is_some(),
+        matches!(grant, ReadGrant::Delegated)
+    );
+    assert!(account.wanted_blobs(root).await?.is_empty());
+    client.gc_blobs(COLLECT_ALL).await?;
+    assert!(client.get_blob(&held).await?.is_none());
+
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(daemon) = daemon {
+        drop((wire, database, account, client));
+        daemon.stop().await;
+    }
+    Ok(())
+}
+
+async fn drive_automatic_retry(
+    instance: &Instance,
+    owner: &mut AccountSession,
+) -> eidetica::Result<()> {
+    let key = owner.get_default_key()?;
+    let marker = owner.create_database(Doc::new(), &key).await?;
+    marker.share().await?;
+    let provider = fake_peer(StatusCode::NOT_FOUND, Vec::new()).await;
+    link(
+        &instance.sync().unwrap(),
+        &eidetica::auth::crypto::generate_keypair().1,
+        provider.address.clone(),
+        Some(marker.root_id()),
+    )
+    .await;
+
+    // A marker outcome proves the worker ran, but other CIDs in that round
+    // may still be in flight. A fresh outcome from the next round proves the
+    // first round finished, without sleeping through the periodic retry timer.
+    for label in [b"first retry marker", b"final retry marker"] {
+        let cid = ID::from_bytes(label);
+        owner
+            .set_wanted_blobs(marker.root_id(), [cid.clone()])
+            .await?;
+        let (marker, cid) = (&marker, &cid);
+        eventually("the automatic retry marker", || async move {
+            matches!(status(marker, cid).await.state,
+                WantedBlobState::Pending { last_fetch: Some(attempt) }
+                    if attempt.absent_from_all_queried())
+        })
+        .await;
+    }
+    Ok(())
 }
 
 /// The wanted set and missing-byte intent survive an Instance restart, and
@@ -688,20 +1046,22 @@ async fn blob_wanted_wait_does_not_hold_the_daemon_connection() {
     let daemon = Daemon::serve(&instance).await;
     let caller = daemon_caller(&daemon, database.root_id()).await;
     let (provider, _gate) = start_gated_sync(&instance, &database).await;
+    // Re-declare after the provider is linked to start an automatic round now.
+    caller
+        .database
+        .set_wanted_blobs([cid.clone()])
+        .await
+        .unwrap();
+    let conn = caller.instance.remote_connection().unwrap();
+    let sent_before_wait = conn.requests_sent();
     let cids = [cid.clone()];
     let wait = caller.database.wait_for_blobs(&cids);
     tokio::pin!(wait);
     tokio::select! {
         result = &mut wait => panic!("missing blob ended wait: {result:?}"),
-        () = async {
-            // Let the wait issue requests, but don't let the stalled peer answer.
-            for _ in 0..20 {
-                if provider.hits.load(Ordering::SeqCst) > 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        } => {}
+        () = eventually("the provider hit and the wait's first request", || async {
+            provider.hits.load(Ordering::SeqCst) > 0 && conn.requests_sent() > sent_before_wait
+        }) => {}
     }
     let probe = tokio::time::timeout(Duration::from_secs(1), caller.database.snapshot());
     tokio::select! {

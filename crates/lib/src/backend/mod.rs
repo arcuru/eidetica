@@ -1259,7 +1259,8 @@ pub trait BackendImpl: Send + Sync + Any {
 
     /// Pin a blob for `(user_id, database_id)`. Idempotent. `database_id` is the
     /// empty string for a pin not tied to a specific database. A pinned blob is
-    /// never GC'd.
+    /// never GC'd. The `eidetica:wanted:v1/` user prefix is reserved for
+    /// Instance-managed registration roots, not general engine pins.
     async fn pin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<()>;
 
     /// Remove a `(user_id, database_id, blob)` pin. Returns whether it existed.

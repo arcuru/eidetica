@@ -209,7 +209,9 @@ If the round expires, it counts the provider cut short as stalled, keeps earlier
 ## Wanted blob reconciliation
 
 Registration-owned wanted sets are engine retention records keyed by the registration owner (Account root and local login record) and Database.
-On the 30-second retry tick the background engine spawns at most one reconciliation round off its command loop.
+The Instance coalesces declarations, sync preference refreshes and 30-second retry ticks into one automatic runner with at most one pending wakeup.
+A shared CID rotates its starting Database across retries so that the 16-provider round limit cannot permanently exclude a later Database.
+After getting a slot, the runner checks membership, sharing, current Read authority and local provider eligibility before releasing the blob lock for network I/O. Revocation prevents new admissions, not completion of work already admitted.
 A round releases records whose registration no longer exists, such as after an interrupted untrack, and fetches missing blobs for registrations that are sharing; paused or unreadable registrations keep their records.
 Explicit GC also prunes absent registrations even with sync disabled, and creating a registration drops abandoned pins from its previous lifetime before publishing the new registration.
 Each missing CID is fetched at most once per round from the deduplicated peers of sharing Databases that wanted it when the round was planned, with at most four wanted fetches in flight across rounds and a CID already in flight skipped.
