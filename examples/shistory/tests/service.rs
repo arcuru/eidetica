@@ -1007,7 +1007,7 @@ async fn v1_history_cli_requires_submission_for_start_and_finish()
 async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     use eidetica::service::read_v1::{ReadClient, ReadServer};
-    use shistory::{finish_in, query_in, start_in};
+    use shistory::{finish_in, query_in, rename_in, start_in, summarize_in};
 
     let serve_v1 = async |daemon: &Daemon| {
         let path = daemon._dir.path().join("v1.sock");
@@ -1045,8 +1045,9 @@ async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
     .await?
     .unwrap();
 
-    // Capture before the append, but do not load history until after it commits.
+    // Delay the first host and history reads until both Stores have changed.
     let pinned = db.new_transaction_v1(&client).await?;
+    rename_in(db.new_transaction_v1(&client), local.id, "renamed").await?;
     let appended = start_in(
         db.new_transaction_v1(&client).await?,
         local.id,
@@ -1060,6 +1061,17 @@ async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
     let rows = query_in(&pinned, Some(local.id), None, 10, true).await?;
     assert_eq!(rows.len(), 1, "the captured cut excludes the later append");
     assert_eq!(rows[0].entry_id, seed);
+    assert_eq!(rows[0].host_name, "fixture-host");
+    assert!(
+        query_in(&pinned, None, Some("appended"), 10, true)
+            .await?
+            .is_empty()
+    );
+    let summary = summarize_in(&pinned, None).await?;
+    assert_eq!(
+        summary.machine_counts,
+        [(local.id, "fixture-host".into(), 1)]
+    );
     finish_in(
         db.new_transaction_v1(&client).await?,
         local.id,
@@ -1090,6 +1102,11 @@ async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
     assert_eq!(rows[0].duration_ms, Some(17));
     assert_eq!(rows[0].exit_status, Some(3));
     assert_eq!(rows[1].entry_id, seed);
+    let matches = query_in(&readback, None, Some("appended"), 10, true).await?;
+    assert_eq!(matches, rows[..1]);
+    let summary = summarize_in(&readback, None).await?;
+    assert_eq!(summary.machine_counts, [(local.id, "renamed".into(), 2)]);
+    assert_eq!((summary.failures, summary.incomplete), (1, 1));
 
     drop((readback, db, alice, instance, client, stop));
     tokio::time::timeout(Duration::from_secs(5), service).await???;

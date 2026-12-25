@@ -445,7 +445,15 @@ pub async fn query_in(
 }
 
 pub async fn summarize(database: &Database, host_id: Option<Uuid>) -> Result<HistorySummary> {
-    let entries = matching_entries(&database.new_transaction().await?, host_id, None).await?;
+    summarize_in(&database.new_transaction().await?, host_id).await
+}
+
+/// Count all matching records at the same boundary as a list or search.
+pub async fn summarize_in(
+    transaction: &Transaction,
+    host_id: Option<Uuid>,
+) -> Result<HistorySummary> {
+    let entries = matching_entries(transaction, host_id, None).await?;
     Ok(HistorySummary::from_entries(entries))
 }
 
