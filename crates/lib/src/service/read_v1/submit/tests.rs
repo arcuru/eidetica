@@ -18,12 +18,17 @@ use tonic::{
 };
 
 use crate::{
-    Database, DatabaseKey, NewAccount,
+    Database, DatabaseKey, Error, NewAccount,
+    auth::crypto::verify_entry_signature,
     backend::{BackendImpl, VerificationStatus, database::InMemory},
     crdt::Doc,
     instance::WriteSource,
-    service::read_v1::{ReadClient, ReadServer, server::ReadService},
+    service::{
+        ServiceServer,
+        read_v1::{ReadClient, ReadServer, server::ReadService},
+    },
     store::DocStore,
+    transaction::TransactionError,
 };
 
 use super::{
@@ -37,13 +42,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Rpc = writes_client::WritesClient<Channel>;
 
-async fn fixture() -> (Instance, Database, PrivateKey, Entry) {
-    fixture_with_backend(Box::new(InMemory::new())).await
-}
-
-async fn fixture_with_backend(
-    backend: Box<dyn BackendImpl>,
-) -> (Instance, Database, PrivateKey, Entry) {
+async fn database_fixture(backend: Box<dyn BackendImpl>) -> (Instance, Database, PrivateKey) {
     let (instance, _) = Instance::create_backend(backend, NewAccount::passwordless("test-admin"))
         .await
         .unwrap();
@@ -51,6 +50,17 @@ async fn fixture_with_backend(
     let db = Database::create(&instance, DatabaseKey::new(key.clone()), Doc::new())
         .await
         .unwrap();
+    (instance, db, key)
+}
+
+async fn fixture() -> (Instance, Database, PrivateKey, Entry) {
+    fixture_with_backend(Box::new(InMemory::new())).await
+}
+
+async fn fixture_with_backend(
+    backend: Box<dyn BackendImpl>,
+) -> (Instance, Database, PrivateKey, Entry) {
+    let (instance, db, key) = database_fixture(backend).await;
     let tx = db.new_transaction().await.unwrap();
     tx.get_store::<DocStore>("notes")
         .await
@@ -85,10 +95,36 @@ impl reads_server::Reads for Capability {
     }
 }
 
+struct CountedWrites<W> {
+    service: W,
+    attempts: Arc<AtomicUsize>,
+}
+
+#[tonic::async_trait]
+impl<W: Writes> Writes for CountedWrites<W> {
+    type SubmitStream = W::SubmitStream;
+
+    async fn submit(
+        &self,
+        req: Request<Streaming<SubmitInput>>,
+    ) -> Result<Response<Self::SubmitStream>, Status> {
+        self.attempts.fetch_add(1, Relaxed);
+        self.service.submit(req).await
+    }
+}
+
 struct Fault {
     service: SubmitService,
-    attempts: Arc<AtomicUsize>,
     delay_receipt: Option<Arc<(Notify, Notify)>>,
+}
+
+impl Fault {
+    fn lost_ack(service: SubmitService) -> Self {
+        Self {
+            service,
+            delay_receipt: None,
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -99,7 +135,6 @@ impl Writes for Fault {
         &self,
         req: Request<Streaming<SubmitInput>>,
     ) -> Result<Response<Frames>, Status> {
-        self.attempts.fetch_add(1, Relaxed);
         let mut body = self.service.submit(req).await?.into_inner();
         let delay = self.delay_receipt.clone();
         Ok(Response::new(Box::pin(async_stream::try_stream! {
@@ -149,6 +184,45 @@ pub(super) fn gate_finish(stream: ReceiverStream<SubmitInput>) -> impl Stream<It
             message
         }
     })
+}
+
+struct CompletedNotVerified(mpsc::UnboundedSender<Entry>);
+
+#[tonic::async_trait]
+impl Writes for CompletedNotVerified {
+    type SubmitStream = Frames;
+
+    async fn submit(
+        &self,
+        req: Request<Streaming<SubmitInput>>,
+    ) -> Result<Response<Frames>, Status> {
+        let mut input = req.into_inner();
+        let Some(Input::Header(header)) = input.message().await?.and_then(|m| m.frame) else {
+            return Err(Status::invalid_argument("expected header"));
+        };
+        let (database, id, key) = parse(&header).expect("valid Submit header");
+        let uploaded = self.0.clone();
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            let challenge = Challenge {
+                producer: PRODUCER.to_vec(),
+                nonce: generate_challenge(),
+            };
+            yield frame(Output::Challenge(challenge.clone()));
+            let proof = match input.message().await?.and_then(|m| m.frame) {
+                Some(Input::Signature(proof)) => Ok(proof),
+                _ => Err(Status::invalid_argument("expected signed proof")),
+            }?;
+            key.verify(&transcript(&header, &challenge), &proof).unwrap();
+            // The real decoder requires Finish and EOF before it returns the Entry.
+            let entry = receive_entry(&mut input, header.entry_bytes as usize, &database, &id, None)
+                .await?
+                .expect("complete valid upload");
+            verify_entry_signature(&entry, &key).unwrap();
+            uploaded.send(entry).unwrap();
+            // Simulate the receipt only; this peer never enters storage admission.
+            yield rejected(SubmitOutcome::NotVerified);
+        })))
+    }
 }
 
 struct EarlyTerminal {
@@ -429,10 +503,9 @@ async fn test_v1_submit_requires_both_current_capabilities_before_writes() {
         let task = tokio::spawn(
             Server::builder()
                 .add_service(reads_server::ReadsServer::new(Capability(capabilities)))
-                .add_service(writes_server::WritesServer::new(Fault {
-                    service: SubmitService::new(instance.clone(), PRODUCER),
+                .add_service(writes_server::WritesServer::new(CountedWrites {
+                    service: Fault::lost_ack(SubmitService::new(instance.clone(), PRODUCER)),
                     attempts: attempts.clone(),
-                    delay_receipt: None,
                 }))
                 .serve_with_incoming_shutdown(listener, async {
                     let _ = shutdown.await;
@@ -465,10 +538,9 @@ async fn test_v1_submit_lost_ack_is_uncertain_and_not_replayed() {
     let task = tokio::spawn(
         Server::builder()
             .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
-            .add_service(writes_server::WritesServer::new(Fault {
-                service: SubmitService::new(instance.clone(), PRODUCER),
+            .add_service(writes_server::WritesServer::new(CountedWrites {
+                service: Fault::lost_ack(SubmitService::new(instance.clone(), PRODUCER)),
                 attempts: attempts.clone(),
-                delay_receipt: None,
             }))
             .serve_with_incoming_shutdown(listener, async {
                 let _ = shutdown.await;
@@ -514,10 +586,9 @@ async fn test_v1_submit_lookup_timeout_and_error_refuse_before_storage() {
     let task = tokio::spawn(
         Server::builder()
             .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
-            .add_service(writes_server::WritesServer::new(Fault {
-                service,
+            .add_service(writes_server::WritesServer::new(CountedWrites {
+                service: Fault::lost_ack(service),
                 attempts: attempts.clone(),
-                delay_receipt: None,
             }))
             .serve_with_incoming_shutdown(listener, async {
                 let _ = shutdown.await;
@@ -667,10 +738,12 @@ async fn test_v1_submit_sdk_waits_past_old_deadline_for_reply() {
     let task = tokio::spawn(
         Server::builder()
             .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
-            .add_service(writes_server::WritesServer::new(Fault {
-                service: SubmitService::new(instance, PRODUCER),
+            .add_service(writes_server::WritesServer::new(CountedWrites {
+                service: Fault {
+                    service: SubmitService::new(instance, PRODUCER),
+                    delay_receipt: Some(delay.clone()),
+                },
                 attempts: attempts.clone(),
-                delay_receipt: Some(delay.clone()),
             }))
             .serve_with_incoming_shutdown(listener, async {
                 let _ = shutdown.await;
@@ -884,6 +957,222 @@ async fn test_v1_submit_connection_age_drains_inflight_admission() {
     drop(client);
     drop(stop);
     timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+}
+
+async fn with_connected_submit<T>(
+    instance: &Instance,
+    db: &Database,
+    key: PrivateKey,
+    writes: impl Writes<SubmitStream = Frames>,
+    run: impl AsyncFnOnce(Database, ReadClient, Arc<AtomicUsize>) -> T,
+) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_path = dir.path().join("legacy.sock");
+    let legacy = ServiceServer::bind(instance.clone(), &legacy_path)
+        .await
+        .unwrap();
+    let (stop_legacy, legacy_shutdown) = watch::channel(());
+    let legacy_task = tokio::spawn(legacy.run(legacy_shutdown));
+    let connected = Instance::connect(format!("unix://{}", legacy_path.display()))
+        .await
+        .unwrap();
+    let conn = connected.remote_connection().unwrap();
+    conn.authenticate_signer(&key).await.unwrap();
+    let key = DatabaseKey::new(key);
+    let remote = Database::open_remote(&connected, conn, db.root_id(), key.identity().clone())
+        .await
+        .unwrap()
+        .with_key(key);
+
+    let path = dir.path().join("v1.sock");
+    let listener = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(ReadService::new(instance.clone(), PRODUCER, true).rpc())
+            .add_service(writes_server::WritesServer::new(CountedWrites {
+                service: writes,
+                attempts: attempts.clone(),
+            }))
+            .serve_with_incoming_shutdown(listener, async {
+                let _ = shutdown.await;
+            }),
+    );
+    let client = ReadClient::connect(&path).await.unwrap();
+    let result = run(remote, client, attempts).await;
+
+    drop(stop);
+    timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+    drop(stop_legacy);
+    timeout(TEST_TIMEOUT, legacy_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    result
+}
+
+async fn connected_submit_error(
+    instance: &Instance,
+    db: &Database,
+    key: PrivateKey,
+    writes: impl Writes<SubmitStream = Frames>,
+) -> CommitError {
+    with_connected_submit(
+        instance,
+        db,
+        key,
+        writes,
+        async |remote, client, attempts| {
+            let tx = remote.new_transaction_v1(&client).await.unwrap();
+            tx.get_store::<DocStore>("notes")
+                .await
+                .unwrap()
+                .set("key", "value")
+                .await
+                .unwrap();
+
+            let err = timeout(TEST_TIMEOUT, tx.clone().commit())
+                .await
+                .unwrap()
+                .unwrap_err();
+            let Error::Transaction(tx_err) = err else {
+                panic!("expected transaction error, got {err:?}")
+            };
+            let TransactionError::V1Submit(submit_err) = *tx_err else {
+                panic!("expected v1 submit error, got {tx_err:?}");
+            };
+            assert!(
+                timeout(TEST_TIMEOUT, tx.commit())
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is_already_committed()
+            );
+            assert_eq!(attempts.load(Relaxed), 1);
+            submit_err
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_connected_v1_transaction_rejects_entry_too_large_for_legacy_readback() {
+    use crate::service::protocol::MAX_FRAME_SIZE;
+
+    let (instance, db, key) = database_fixture(Box::new(InMemory::new())).await;
+    let before = db.snapshot().await.unwrap();
+    let writes = SubmitService::new(instance.clone(), PRODUCER);
+    with_connected_submit(
+        &instance,
+        &db,
+        key,
+        writes,
+        async |remote, client, attempts| {
+            let tx = remote.new_transaction_v1(&client).await.unwrap();
+            // Fits the canonical Submit limit, but each `x` is `120,` in the legacy
+            // JSON byte array, so the GetEntry response is over the frame cap.
+            tx.get_store::<DocStore>("notes")
+                .await
+                .unwrap()
+                .set("large", "x".repeat((MAX_FRAME_SIZE as usize / 4) + 1))
+                .await
+                .unwrap();
+            let result = timeout(Duration::from_secs(30), tx.clone().commit())
+                .await
+                .unwrap();
+            if let Ok(id) = &result {
+                let readback = timeout(Duration::from_secs(30), remote.get_entry(id))
+                    .await
+                    .unwrap();
+                assert!(readback.is_err(), "fixture must exceed legacy GetEntry");
+                panic!(
+                    "Submit admitted {id}, but legacy GetEntry failed: {}",
+                    readback.unwrap_err()
+                );
+            }
+            assert!(
+                matches!(result, Err(Error::Transaction(ref err))
+            if matches!(**err, TransactionError::ConnectedEntryTooLarge { limit: MAX_FRAME_SIZE })),
+                "expected local GetEntry limit, got {result:?}"
+            );
+            assert!(tx.commit().await.unwrap_err().is_already_committed());
+            assert_eq!(attempts.load(Relaxed), 0);
+            assert_eq!(db.snapshot().await.unwrap(), before);
+            assert_eq!(db.get_all_entries().await.unwrap().len(), 1);
+            assert_eq!(remote.snapshot().await.unwrap(), before);
+
+            // The same connected handle can still commit and read a Verified Entry.
+            let tx = remote.new_transaction_v1(&client).await.unwrap();
+            tx.get_store::<DocStore>("notes")
+                .await
+                .unwrap()
+                .set("small", "value")
+                .await
+                .unwrap();
+            let id = tx.commit().await.unwrap();
+            assert_eq!(attempts.load(Relaxed), 1);
+            assert_eq!(remote.get_entry(&id).await.unwrap().id(), id);
+            assert_eq!(remote.snapshot().await.unwrap().tips(), &[id]);
+            let tx = remote.new_transaction_v1(&client).await.unwrap();
+            let notes = tx.get_store::<DocStore>("notes").await.unwrap();
+            assert_eq!(notes.get_string("small").await.unwrap(), "value");
+            assert_eq!(notes.try_get("large").await.unwrap(), None);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_connected_v1_transaction_lost_ack_keeps_exact_stored_id() {
+    let (instance, db, key) = database_fixture(Box::new(InMemory::new())).await;
+    let writes = Fault::lost_ack(SubmitService::new(instance.clone(), PRODUCER));
+    let err = connected_submit_error(&instance, &db, key, writes).await;
+    let CommitError::Uncertain { entry } = err else {
+        panic!("expected uncertain receipt, got {err:?}");
+    };
+    assert_eq!(
+        db.snapshot().await.unwrap().tips(),
+        std::slice::from_ref(&entry)
+    );
+    let stored = db.get_entry(&entry).await.unwrap();
+    assert_eq!(stored.id(), entry);
+    assert_eq!(stored.parents().unwrap(), vec![db.root_id().clone()]);
+}
+
+#[tokio::test]
+async fn test_connected_v1_transaction_refused_at_submit_capacity() {
+    let (instance, db, key) = database_fixture(Box::new(InMemory::new())).await;
+    let before = db.snapshot().await.unwrap();
+    let writes = SubmitService::new(instance.clone(), PRODUCER);
+    let _permits = writes
+        .active
+        .clone()
+        .try_acquire_many_owned(ACTIVE_SUBMITS as u32)
+        .unwrap();
+
+    let err = connected_submit_error(&instance, &db, key, writes).await;
+    assert!(matches!(err, CommitError::Refused), "{err:?}");
+    // The authenticated legacy service remained live for the commit attempt.
+    assert_eq!(db.snapshot().await.unwrap(), before);
+    assert_eq!(db.get_all_entries().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_connected_v1_transaction_not_verified_after_complete_upload() {
+    let (instance, db, key) = database_fixture(Box::new(InMemory::new())).await;
+    let before = db.snapshot().await.unwrap();
+    let (send, mut uploaded) = mpsc::unbounded_channel();
+    let err = connected_submit_error(&instance, &db, key, CompletedNotVerified(send)).await;
+    let CommitError::NotVerified { entry } = err else {
+        panic!("expected completed NotVerified outcome, got {err:?}");
+    };
+    let uploaded = uploaded.try_recv().unwrap();
+    assert_eq!(entry, uploaded.id());
+    assert_eq!(uploaded.parents().unwrap(), before.tips());
+    assert_eq!(db.snapshot().await.unwrap(), before);
+    assert!(db.get_entry(&entry).await.unwrap_err().is_not_found());
 }
 
 #[tokio::test]

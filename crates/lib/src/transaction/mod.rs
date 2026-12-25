@@ -190,6 +190,9 @@ pub struct Transaction {
     db: Database,
     /// Provided signing key paired with its auth identity
     provided_signing_key: Option<(PrivateKey, SigKey)>,
+    /// Pin the Capture connection across Store and transaction clones.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) submit_v1: Option<Arc<crate::service::read_v1::ReadClient>>,
     /// Registered encryptors for transparent encryption/decryption of specific subtrees
     /// Maps subtree name -> encryptor implementation
     /// When an encryptor is registered, the transaction automatically encrypts writes
@@ -279,6 +282,8 @@ impl Transaction {
             entry_builder: Arc::new(Mutex::new(Some(builder))),
             db: database.clone(),
             provided_signing_key: None,
+            #[cfg(all(unix, feature = "service-read-v1"))]
+            submit_v1: None,
             encryptors: Arc::new(Mutex::new(HashMap::new())),
             system_subtrees_locked: Arc::new(AtomicBool::new(false)),
             record_mutations: Arc::new(Mutex::new(HashMap::new())),
@@ -1568,6 +1573,17 @@ impl Transaction {
         // Keep the nested signing and validation future off the stack of
         // callers that already hold a full account or membership operation.
         let (entry, instance) = Box::pin(self.build_entry()).await?;
+        #[cfg(all(unix, feature = "service-read-v1"))]
+        if let Some(client) = &self.submit_v1 {
+            let (key, _) = self
+                .provided_signing_key
+                .as_ref()
+                .ok_or(TransactionError::AuthenticationRequired)?;
+            let entry = Self::ensure_connected_readback(entry)?;
+            return Box::pin(client.submit_signed_entry(key, self.db.root_id(), &entry))
+                .await
+                .map_err(|err| TransactionError::V1Submit(err).into());
+        }
         let id = entry.id();
         let status = VerificationStatus::Verified;
         if let Some(guard) = guard {
@@ -1586,6 +1602,49 @@ impl Transaction {
                 .await?;
         }
         Ok(id)
+    }
+
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    fn ensure_connected_readback(entry: Entry) -> Result<Entry> {
+        use std::io;
+
+        use crate::service::protocol::{MAX_FRAME_SIZE, ServerFrame, ServiceResponse};
+
+        struct FrameBudget(Option<usize>);
+
+        impl io::Write for FrameBudget {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self
+                    .0
+                    .and_then(|remaining| remaining.checked_sub(bytes.len()));
+                self.0.ok_or(io::ErrorKind::FileTooLarge)?;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // GetEntry still uses legacy JSON. Count the actual response payload,
+        // including its envelope, without allocating the expanded byte array.
+        let frame = ServerFrame::Response(Box::new(ServiceResponse::Entry(entry)));
+        let mut budget = FrameBudget(Some(MAX_FRAME_SIZE as usize));
+        let encoded = serde_json::to_writer(&mut budget, &frame);
+        if budget.0.is_none() {
+            return Err(TransactionError::ConnectedEntryTooLarge {
+                limit: MAX_FRAME_SIZE,
+            }
+            .into());
+        }
+        encoded?;
+        if let ServerFrame::Response(response) = frame
+            && let ServiceResponse::Entry(entry) = *response
+        {
+            Ok(entry)
+        } else {
+            unreachable!("constructed a single Entry response")
+        }
     }
 
     /// Build and sign the Entry from this transaction's fixed parents and

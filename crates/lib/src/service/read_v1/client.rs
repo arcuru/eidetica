@@ -90,6 +90,10 @@ impl ReadClient {
         })
     }
 
+    pub(crate) fn supports_submission(&self) -> bool {
+        self.submit_chunk_bytes != 0 && self.submit_entry_bytes != 0
+    }
+
     /// Submit one signed Entry without rebasing or retrying. The supplied key
     /// proves transport only. Resolve an uncertain outcome by exact ID before retrying.
     pub async fn submit_signed_entry(

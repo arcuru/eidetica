@@ -637,6 +637,186 @@ async fn snapshot_first_service_signer_state_without_credentials() -> eidetica::
     Ok(())
 }
 
+#[cfg(feature = "service-read-v1")]
+#[tokio::test]
+async fn test_connected_v1_transaction_keeps_its_cut_across_a_native_write()
+-> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::{
+        Database, DatabaseKey, Error, Snapshot,
+        auth::crypto::verify_entry_signature,
+        service::read_v1::{CommitError, ReadClient, ReadServer},
+        transaction::TransactionError,
+    };
+
+    let (socket_path, _legacy_shutdown, server, dir) = start_test_server().await;
+    let (instance, root, identity) = setup_db(&server, &socket_path, "alice").await;
+    let alice = instance.login_account("alice", "").await?;
+    let pubkey = alice.get_default_key()?;
+    let key = DatabaseKey::with_identity(alice.get_signing_key(&pubkey)?, identity.clone());
+    let remote = Database::open_remote(&instance, remote_conn(&instance), &root, identity.clone())
+        .await?
+        .with_key(key.clone());
+    let native = Database::open(&server, &root).await?.with_key(key.clone());
+
+    let seed = native.new_transaction().await?;
+    seed.get_store::<DocStore>("notes")
+        .await?
+        .set("base", "seeded")
+        .await?;
+    let base = seed.commit().await?;
+
+    let path = dir.path().join("v1.sock");
+    let daemon = ReadServer::bind(server.clone(), &path)
+        .await?
+        .with_signed_submission();
+    let capture_path = dir.path().join("capture.sock");
+    let capture_daemon = ReadServer::bind(server.clone(), &capture_path).await?;
+    let (stop, shutdown) = watch::channel(());
+    let service = tokio::spawn(daemon.run(shutdown.clone()));
+    let capture_service = tokio::spawn(capture_daemon.run(shutdown));
+    let client = ReadClient::connect(&path).await?;
+
+    // A local replica cannot stand in for missing connected metadata reads.
+    assert!(matches!(native.new_transaction_v1(&client).await,
+        Err(Error::Transaction(e)) if matches!(e.as_ref(), TransactionError::InvalidConnectedHandle)));
+    let tx = remote.new_transaction_v1(&client).await?;
+    // Advance the same Store before the connected transaction first loads it.
+    let later = native.new_transaction().await?;
+    later
+        .get_store::<DocStore>("notes")
+        .await?
+        .set("native", "concurrent")
+        .await?;
+    let advanced = later.commit().await?;
+
+    {
+        let notes = tx.get_store::<DocStore>("notes").await?;
+        assert_eq!(notes.get_string("base").await?, "seeded");
+        notes.set("remote", "staged").await?;
+        assert_eq!(notes.get_string("remote").await?, "staged");
+        assert_eq!(notes.try_get("native").await?, None);
+    }
+    assert_eq!(remote.snapshot().await?, Snapshot::from([advanced.clone()]));
+    let id = tx.commit().await?;
+
+    let entry = remote.get_entry(&id).await?;
+    assert_eq!(entry.id(), id);
+    assert_eq!(entry.parents()?, vec![base.clone()]);
+    assert_eq!(entry.subtree_parents("notes")?, vec![base]);
+    assert_eq!(entry.auth().key, identity);
+    verify_entry_signature(&entry, &pubkey)?;
+    let merged = Snapshot::from([advanced, id]);
+    assert_eq!(remote.snapshot().await?, merged);
+    {
+        let readback = remote.new_transaction_v1(&client).await?;
+        let notes = readback.get_store::<DocStore>("notes").await?;
+        assert_eq!(notes.get_string("base").await?, "seeded");
+        assert_eq!(notes.get_string("native").await?, "concurrent");
+        assert_eq!(notes.get_string("remote").await?, "staged");
+    }
+
+    let capture_only = ReadClient::connect(&capture_path).await?;
+    assert_eq!(
+        capture_only.capture(&key, &root).await?.at.snapshot(),
+        &merged
+    );
+    let err = remote
+        .new_transaction_v1(&capture_only)
+        .await
+        .err()
+        .expect("capture-only endpoint must reject transaction start before staging");
+    assert!(
+        matches!(&err, Error::Transaction(e)
+            if matches!(e.as_ref(), TransactionError::V1Submit(CommitError::Unsupported))),
+        "expected unsupported v1 submission, got {err:?}"
+    );
+
+    // Keep the metadata connection live but remove the selected write path.
+    // A legacy commit here would succeed and change the frontier.
+    let stranded = remote.new_transaction_v1(&client).await?;
+    stranded
+        .get_store::<DocStore>("notes")
+        .await?
+        .set("offline", "no")
+        .await?;
+    drop(capture_only);
+    drop(client);
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(5), service).await???;
+    tokio::time::timeout(Duration::from_secs(5), capture_service).await???;
+    assert!(
+        matches!(stranded.clone().commit().await, Err(Error::Transaction(e))
+        if matches!(e.as_ref(), TransactionError::V1Submit(CommitError::Incomplete)))
+    );
+    assert!(stranded.commit().await.unwrap_err().is_already_committed());
+    assert_eq!(remote.snapshot().await?, merged);
+    Ok(())
+}
+
+#[cfg(feature = "service-read-v1")]
+#[tokio::test]
+async fn test_connected_v1_transaction_commits_structured_staging()
+-> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::{
+        Database, DatabaseKey,
+        crdt::Lww,
+        service::read_v1::{ReadClient, ReadServer},
+        store::{StructuredStore, schema::StructuredType},
+    };
+
+    struct Message;
+    impl StructuredType for Message {
+        const TYPE_ID: &'static str = "test/message:v0.1";
+        type Data = Lww<String>;
+
+        fn grammar(_: &[Doc]) -> eidetica::Result<Doc> {
+            Ok(Doc::new())
+        }
+    }
+
+    let (socket_path, _legacy_shutdown, server, dir) = start_test_server().await;
+    let (instance, root, identity) = setup_db(&server, &socket_path, "alice").await;
+    let alice = instance.login_account("alice", "").await?;
+    let pubkey = alice.get_default_key()?;
+    let key = DatabaseKey::with_identity(alice.get_signing_key(&pubkey)?, identity.clone());
+    let remote = Database::open_remote(&instance, remote_conn(&instance), &root, identity)
+        .await?
+        .with_key(key);
+
+    let path = dir.path().join("v1.sock");
+    let daemon = ReadServer::bind(server.clone(), &path)
+        .await?
+        .with_signed_submission();
+    let (stop, shutdown) = watch::channel(());
+    let service = tokio::spawn(daemon.run(shutdown));
+    let client = ReadClient::connect(&path).await?;
+
+    let tx = remote.new_transaction_v1(&client).await?;
+    let retained = tx.clone();
+    let store = StructuredStore::<Message>::declare(&tx, "message", Doc::new()).await?;
+    let message = Lww::Set("staged over v1".to_owned());
+    store.apply(message.clone()).await?;
+    assert_eq!(store.read().await?.into_value(), message);
+    let id = tx.commit().await?;
+    assert!(retained.commit().await.unwrap_err().is_already_committed());
+    assert_eq!(
+        server.backend().get_verification_status(&id).await?,
+        VerificationStatus::Verified
+    );
+    assert_eq!(remote.snapshot().await?.tips(), &[id]);
+
+    let readback = remote.new_transaction_v1(&client).await?;
+    let store = readback
+        .get_store::<StructuredStore<Message>>("message")
+        .await?;
+    assert_eq!(store.read().await?.into_value(), message);
+
+    drop(client);
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(5), service).await???;
+    Ok(())
+}
+
 /// Exercise `DatabaseOp::BeginTransaction` end-to-end over the wire.
 #[tokio::test]
 async fn test_database_begin_transaction() {

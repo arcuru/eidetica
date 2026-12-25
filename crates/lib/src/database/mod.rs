@@ -1121,6 +1121,47 @@ impl Database {
         self.new_transaction_at(&snapshot).await
     }
 
+    /// Use v1 Capture and signed submission on an existing connected database.
+    ///
+    /// Supply the **same trusted daemon's** v1 socket. The two connections do
+    /// not authenticate each other. This is a transitional path: parent and
+    /// Store reads still require the handle's authenticated service connection.
+    /// Neither Capture nor commit falls back to that connection on error.
+    /// The signed Entry must also fit in one legacy GetEntry response (64 MiB
+    /// of JSON, including the response envelope). A larger response consumes
+    /// the transaction and returns
+    /// [`TransactionError::ConnectedEntryTooLarge`](crate::transaction::TransactionError::ConnectedEntryTooLarge)
+    /// before attempting Submit, even if the canonical Entry fits the v1 limit.
+    /// Resolve uncertain submissions by exact Entry ID before retrying.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub async fn new_transaction_v1(
+        &self,
+        client: &crate::service::read_v1::ReadClient,
+    ) -> Result<Transaction> {
+        use crate::{service::read_v1::CommitError, transaction::TransactionError};
+
+        let key = self
+            .key
+            .as_ref()
+            .ok_or(TransactionError::AuthenticationRequired)?;
+        if self.allow_unverified
+            || self.ops().remote_connection().is_none()
+            || key.identity() != &self.ops().remote_identity()
+        {
+            return Err(TransactionError::InvalidConnectedHandle.into());
+        }
+        if !client.supports_submission() {
+            return Err(TransactionError::V1Submit(CommitError::Unsupported).into());
+        }
+        let source = client
+            .capture(key, self.root_id())
+            .await
+            .map_err(TransactionError::V1Capture)?;
+        let mut tx = self.new_transaction_at(source.at.snapshot()).await?;
+        tx.submit_v1 = Some(Arc::new(client.clone()));
+        Ok(tx)
+    }
+
     /// Create a new atomic transaction on this database anchored at a specific snapshot.
     ///
     /// The transaction's parents are taken from the provided snapshot's tips instead of
