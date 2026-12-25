@@ -1,7 +1,7 @@
 //! Bounded Database receive over the local socket. Bao verification and peer
 //! selection belong to the existing Database path, not to the UDS framing.
 
-use std::{ops::Range, pin::Pin};
+use std::{ops::Range, pin::Pin, time::Duration};
 
 use futures_util::Stream;
 use tokio::{
@@ -22,8 +22,9 @@ use crate::{
 
 use super::{
     ReadError,
-    client::{CALL_TIMEOUT, framing::CheckedChannel},
-    server::{InputLease, WORK_TIMEOUT},
+    client::framing::CheckedChannel,
+    delivery::Delivery,
+    server::InputLease,
     wire::{
         self, fetch_blob_range_frame::Frame as Output, fetch_blob_range_input::Frame as Input,
         fetch_blob_range_result::Value, *,
@@ -32,6 +33,11 @@ use super::{
 
 // Reserve framing overhead for the two nested protobuf length-delimited fields.
 const MAX_RANGE_BYTES: usize = MESSAGE_BYTES - 16;
+// The Database path may spend 120 seconds in the peer round, in addition to
+// local authorization, lookup and provider preparation.
+const WORK_TIMEOUT: Duration = Duration::from_secs(130);
+// Leave room for both proof leases, encoding/delivery, and clean trailers.
+const CALL_TIMEOUT: Duration = Duration::from_secs(150);
 
 pub(super) struct FetchPlan {
     signer: Plan,
@@ -75,6 +81,7 @@ pub(super) fn serve(
     producer: [u8; 16],
     query_lease: InputLease,
     mut input: Streaming<FetchBlobRangeInput>,
+    delivery: Delivery,
 ) -> BlobFrames {
     Box::pin(async_stream::try_stream! {
         let Some(Input::Request(request)) = query_lease.message(&mut input).await?.and_then(|m| m.frame) else {
@@ -103,9 +110,10 @@ pub(super) fn serve(
             Err(Status::invalid_argument("request must end after proof"))?;
         }
         drop(input);
-        let _permit = proof_lease.take()?;
+        let permit = proof_lease.take()?;
         let value = timeout(WORK_TIMEOUT, fetch(&instance, plan)).await
             .map_err(|_| Status::deadline_exceeded("blob fetch exceeded work deadline"))??;
+        delivery.arm(permit);
         yield FetchBlobRangeFrame { frame: Some(Output::Result(FetchBlobRangeResult { value: Some(value) })) };
     })
 }

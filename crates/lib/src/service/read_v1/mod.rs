@@ -7,6 +7,7 @@
 
 mod blob;
 mod client;
+mod delivery;
 mod server;
 mod wire;
 

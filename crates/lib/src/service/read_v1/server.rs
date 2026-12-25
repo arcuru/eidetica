@@ -12,7 +12,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout_at},
 };
 use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, transport::Server};
-use tower::util::MapRequestLayer;
+use tower::util::{MapRequestLayer, MapResponseLayer};
 
 use crate::{
     Instance,
@@ -21,13 +21,18 @@ use crate::{
     state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
 };
 
-use super::{ReadError, client::framing::CheckedBody, wire::*};
+use super::{
+    ReadError,
+    client::framing::CheckedBody,
+    delivery::{BlobWriter, Delivery, ReadSocket},
+    wire::*,
+};
 
 #[cfg(test)]
 mod tests;
 
 pub(super) const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
-pub(super) const WORK_TIMEOUT: Duration = Duration::from_secs(30);
+const WORK_TIMEOUT: Duration = Duration::from_secs(30);
 const CAPTURE_ENTRIES: usize = 2048;
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const CAPTURE_DISCOVERED: usize = 8192;
@@ -69,7 +74,7 @@ impl ReadServer {
     ) -> Result<(), tonic::transport::Error> {
         let incoming = async_stream::stream! {
             loop {
-                yield self.socket.listener.accept().await.map(|(socket, _)| socket);
+                yield self.socket.listener.accept().await.map(|(socket, _)| ReadSocket(socket));
             }
         };
         Server::builder()
@@ -79,6 +84,7 @@ impl ReadServer {
             .layer(MapRequestLayer::new(|request: http::Request<Body>| {
                 request.map(checked_request_body)
             }))
+            .layer(MapResponseLayer::new(Delivery::wrap))
             .add_service(
                 reads_server::ReadsServer::new(self.service)
                     .max_decoding_message_size(MESSAGE_BYTES)
@@ -131,12 +137,19 @@ impl reads_server::Reads for ReadService {
             ))]);
             return Ok(Response::new(Box::pin(frames)));
         };
-        Ok(Response::new(super::blob::serve(
+        let Some(BlobWriter(Some(socket))) = request.extensions().get::<BlobWriter>() else {
+            return Err(Status::unavailable("blob delivery deadline unavailable"));
+        };
+        let delivery = Delivery::new(socket.clone());
+        let mut response = Response::new(super::blob::serve(
             self.instance.clone(),
             self.producer,
             InputLease::new(permit),
             request.into_inner(),
-        )))
+            delivery.clone(),
+        ));
+        response.extensions_mut().insert(delivery);
+        Ok(response)
     }
 
     async fn read(

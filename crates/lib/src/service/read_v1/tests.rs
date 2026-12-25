@@ -650,6 +650,117 @@ async fn v1_blob_proof_binds_cid_range_root_and_rpc() {
 }
 
 #[tokio::test]
+async fn v1_blob_backpressure_holds_admission_only_until_delivery_deadline() {
+    use fetch_blob_range_frame::Frame as Output;
+    use fetch_blob_range_input::Frame as Input;
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let key = key();
+    let database = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    let root = database.root_id();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance.clone(), &path).await.unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let client = ReadClient::connect(&path).await.unwrap();
+    // A challenge fits, but each result exceeds the peer's stream window.
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .initial_stream_window_size(Some(1024))
+        .connect()
+        .await
+        .unwrap();
+    let mut rpc = reads_client::ReadsClient::new(channel);
+    let signer = query(&key, root);
+    let engine = instance.backend().local_engine().unwrap();
+    let mut pending = Vec::new();
+    let bytes = MESSAGE_BYTES - 32;
+    for i in 0..ACTIVE_READS {
+        let cid = instance.put_blob(vec![i as u8; bytes]).await.unwrap();
+        engine.touch_blob_accessed(&cid, 1).await.unwrap();
+        let request = FetchBlobRangeRequest {
+            revision: REVISION,
+            database: signer.database.clone(),
+            public_key: signer.public_key.clone(),
+            identity: signer.identity.clone(),
+            cid: cid.to_string(),
+            start: 0,
+            end: bytes as u64,
+        };
+        let plan = blob::FetchPlan::parse(request.clone()).unwrap();
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(FetchBlobRangeInput {
+            frame: Some(Input::Request(request)),
+        })
+        .unwrap();
+        let mut body = rpc
+            .fetch_blob_range(ReceiverStream::new(recv))
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(Output::Challenge(challenge)) = body.message().await.unwrap().unwrap().frame
+        else {
+            panic!("expected blob challenge");
+        };
+        send.send(FetchBlobRangeInput {
+            frame: Some(Input::Signature(
+                key.signing_key().sign(&plan.transcript(&challenge)),
+            )),
+        })
+        .await
+        .unwrap();
+        drop(send);
+        pending.push(body);
+    }
+
+    let wait = Duration::from_secs(5);
+    timeout(wait, async {
+        // Wait for all local results to be prepared without polling any result body.
+        loop {
+            let meta = engine.all_blob_meta().await.unwrap();
+            if meta.iter().filter(|m| m.last_accessed > 1).count() == ACTIVE_READS {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all four reads must pass proof and reach the local blob engine");
+    assert!(matches!(
+        client.capture(&key, root).await,
+        Err(ReadError::Limit)
+    ));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    timeout(wait, async {
+        loop {
+            match client.capture(&key, root).await {
+                Ok(_) => break,
+                Err(ReadError::Limit) => tokio::task::yield_now().await,
+                other => panic!("unexpected Capture result: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("Capture must be admitted without the stalled reader draining its payloads");
+    for mut body in pending {
+        assert!(timeout(wait, body.message()).await.unwrap().is_err());
+    }
+    drop((client, rpc, stop));
+    timeout(wait, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn local_query_limit_is_not_a_server_limit() {
     let signing_key = key().signing_key().clone();
     let identity = SigKey::Delegation {
