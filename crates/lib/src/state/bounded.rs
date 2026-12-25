@@ -321,7 +321,7 @@ impl CaptureBudget {
         backend: &dyn BackendImpl,
         tree: &ID,
         floor: &Snapshot,
-    ) -> Result<AuthSettings> {
+    ) -> Result<(AuthSettings, Snapshot)> {
         if floor.is_empty() {
             return Err(StateError::Denied.into());
         }
@@ -347,7 +347,7 @@ impl CaptureBudget {
             return Err(StateError::Denied.into());
         }
         sort_entries_by_height(&mut entries);
-        self.fold_auth(&entries).await
+        Ok((self.fold_auth(&entries).await?, current))
     }
 
     pub(crate) async fn delegated_settings(

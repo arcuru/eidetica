@@ -146,14 +146,18 @@ impl StateReader<'_> {
                 request,
                 ProjectionRequest::StoreParents | ProjectionRequest::StoreDoc
             );
+            let mut delegated = Vec::new();
             let authority = if live {
-                BoundedDelegation::Current(&mut *read.budget)
+                BoundedDelegation::Current(&mut *read.budget, &mut delegated)
             } else {
                 BoundedDelegation::Committed(&mut *read.budget)
             };
             let current = self.allowed(&settings, authority).await?;
-            if live && !current {
-                return Err(StateError::Denied.into());
+            if live {
+                if !current {
+                    return Err(StateError::Denied.into());
+                }
+                read.recheck_authority(self.instance, &delegated).await?;
             }
             if !current {
                 set_cut_mask(true);
@@ -312,6 +316,45 @@ struct Read<'a> {
 }
 
 impl Read<'_> {
+    // Only after collecting the whole path can we establish a common point
+    // of authority. Hold each checked tree through the last comparison, not
+    // through the historical projection. Never wait on a second tree lock:
+    // concurrent paths may visit the same trees in opposite orders.
+    async fn recheck_authority(
+        &mut self,
+        instance: &crate::Instance,
+        delegated: &[(ID, Snapshot)],
+    ) -> Result<()> {
+        let mut guards = HashMap::new();
+        let target = std::iter::once((self.tree, self.anchor, usize::MAX));
+        let hops = delegated
+            .iter()
+            .map(|(tree, cut)| (tree, cut, MAX_DELEGATION_TIPS));
+        for (tree, expected, cap) in target.chain(hops) {
+            self.budget.checkpoint()?;
+            if !delegated.is_empty()
+                && let std::collections::hash_map::Entry::Vacant(slot) = guards.entry(tree)
+            {
+                let guard = instance
+                    .tree_lock(tree)
+                    .try_lock_owned()
+                    .map_err(|_| StateError::Denied)?;
+                slot.insert(guard);
+            }
+            let remaining = self.budget.tips();
+            let current = self
+                .backend
+                .verified_snapshot_bounded(tree, cap.min(*remaining))
+                .await
+                .map_err(backend_failure)?;
+            charge(remaining, current.len())?;
+            if &current != expected {
+                return Err(StateError::Denied.into());
+            }
+        }
+        Ok(())
+    }
+
     async fn load_in_tree(&mut self, id: &ID) -> Result<Entry> {
         self.budget.cooperate().await?;
         charge(&mut self.budget.0.max_entries, 1)?;

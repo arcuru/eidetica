@@ -272,9 +272,20 @@ async fn store_doc_rejects_child_revocation_during_authority_read() -> Result<()
         db.snapshot().await?,
         ReadScope::Verified,
     );
+    // Target and child twice each, plus delegation floor and requested cut.
+    let bounded = |max_tips| ReadLimits {
+        max_tips,
+        ..limits()
+    };
     reader
-        .read_store_doc_bounded(&cut, SETTINGS, limits())
+        .read_store_doc_bounded(&cut, SETTINGS, bounded(6))
         .await?;
+    assert!(matches!(
+        reader
+            .read_store_doc_bounded(&cut, SETTINGS, bounded(5))
+            .await,
+        Err(Error::State(StateError::Limit))
+    ));
     let backend = instance.require_local_engine()?;
     let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
     let (entered, release) = memory.pause_bounded_read(grant.tips()[0].clone());
@@ -1190,8 +1201,8 @@ async fn bounded_store_parents_match_native_at_pinned_and_forked_cuts() -> Resul
         assert_eq!(bounded, native, "{store}");
     }
 
-    // The current anchor and requested cut count separately even when equal.
-    let exact_tips = latest.snapshot().len() + latest.snapshot().len() + latest_payload.len();
+    // The current anchor, its recheck and the requested cut count separately.
+    let exact_tips = 3 * latest.snapshot().len() + latest_payload.len();
     let tip_limits = |max_tips| ReadLimits {
         max_tips,
         ..limits()
