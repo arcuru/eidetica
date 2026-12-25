@@ -1,7 +1,7 @@
 //! Password-encrypted store wrapper for transparent encryption of any Store type.
 //!
 //! This module provides [`PasswordStore<S>`], a generic decorator that wraps any
-//! [`Store`] type `S` with AES-256-GCM encryption using Argon2id-derived keys.
+//! [`Store`] type `S` with AES-256-GCM encryption protected by Argon2id-derived keys.
 //! The wrapped store's type and configuration are stored encrypted in the `_index`
 //! subtree.
 //!
@@ -27,7 +27,7 @@
 //! It is unnecessary to decrypt the data before forwarding it to other nodes.
 
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
@@ -35,6 +35,7 @@ use aes_gcm::{
 };
 use argon2::{Argon2, Params, password_hash::SaltString};
 use async_trait::async_trait;
+use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -42,6 +43,7 @@ use base64ct::{Base64, Encoding};
 
 use crate::{
     Result, Transaction,
+    constants::INDEX,
     crdt::{CRDTError, Doc, doc::Value},
     entry::ID,
     store::{
@@ -51,7 +53,11 @@ use crate::{
     transaction::Encryptor,
 };
 
-pub(crate) const PASSWORD_TYPE: &str = "encrypted:password:v0";
+pub(crate) const PASSWORD_TYPE: &str = "encrypted:password:v1";
+
+pub(crate) fn is_password_type(id: &str) -> bool {
+    matches!(id, "encrypted:password:v0" | PASSWORD_TYPE)
+}
 
 /// Reserve a fixed budget for the JSON-escaped Type, independently of
 /// config padding. Never spill a longer identifier into another block.
@@ -73,6 +79,8 @@ pub struct EncryptedFragment {
 
 /// AES-256-GCM nonce size (96 bits / 12 bytes).
 const AES_GCM_NONCE_SIZE: usize = 12;
+const AES_GCM_TAG_SIZE: usize = 16;
+const DATA_KEY_SIZE: usize = 32;
 
 /// Default Argon2 memory cost in KiB (19 MiB)
 pub const DEFAULT_ARGON2_M_COST: u32 = 19 * 1024;
@@ -81,17 +89,30 @@ pub const DEFAULT_ARGON2_T_COST: u32 = 2;
 /// Default Argon2 parallelism
 pub const DEFAULT_ARGON2_P_COST: u32 = 1;
 
-/// Encryption metadata stored in _index config (plaintext)
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Maximum accepted Argon2 memory cost in KiB (256 MiB), checked before derivation.
+pub const MAX_ARGON2_M_COST: u32 = 256 * 1024;
+/// Maximum accepted Argon2 iteration count, checked before derivation.
+pub const MAX_ARGON2_T_COST: u32 = 10;
+/// Maximum accepted Argon2 parallelism, checked before derivation.
+pub const MAX_ARGON2_P_COST: u32 = 16;
+
+/// Encryption metadata stored in `_index` (plaintext).
+///
+/// Rust struct literals for legacy v0 metadata must specify `salt_encoding: None`
+/// to retain the original text-salt behavior. Persisted v0 records may omit the field.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EncryptionInfo {
-    /// Encryption algorithm (always "aes-256-gcm" for v1)
+    /// Encryption algorithm ("aes-256-gcm").
     pub algorithm: String,
-    /// Key derivation function (always "argon2id" for v1)
+    /// Key derivation function ("argon2id", Argon2 version 0x13).
     pub kdf: String,
     /// Base64-encoded salt for Argon2 (16 bytes)
     pub salt: String,
-    /// Version for future compatibility
+    /// Envelope version: "v0" derives the data key directly; "v1" wraps it.
     pub version: String,
+    /// Argon2 salt input: absent or "base64-text" for v0; "raw" for v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salt_encoding: Option<String>,
     /// Argon2 memory cost in KiB (defaults to 19 MiB if not specified)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argon2_m_cost: Option<u32>,
@@ -103,14 +124,213 @@ pub struct EncryptionInfo {
     pub argon2_p_cost: Option<u32>,
 }
 
-/// Configuration stored in _index for PasswordStore.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Configuration stored in `_index` for [`PasswordStore`].
+///
+/// Rust struct literals for legacy v0 configurations must specify `wrapped_key: None`.
+/// Persisted v0 records may omit the field.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PasswordStoreConfig {
     /// Encryption parameters (stored in plaintext in _index).
     pub encryption: EncryptionInfo,
     /// Encrypted wrapped store metadata.
     /// Contains the wrapped store's configuration, e.g: {"type": "docstore:v0", "config": "{}"}
     pub wrapped_config: EncryptedFragment,
+    /// v1 data key encrypted under the password-derived key; absent in v0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_key: Option<EncryptedFragment>,
+}
+
+impl EncryptionInfo {
+    fn current(m: u32, t: u32, p: u32) -> Self {
+        Self {
+            algorithm: "aes-256-gcm".to_string(),
+            kdf: "argon2id".to_string(),
+            salt: SaltString::generate(&mut OsRng).as_str().to_string(),
+            version: "v1".to_string(),
+            salt_encoding: Some("raw".to_string()),
+            argon2_m_cost: Some(m),
+            argon2_t_cost: Some(t),
+            argon2_p_cost: Some(p),
+        }
+    }
+
+    fn costs(&self) -> (u32, u32, u32) {
+        // These are wire-format defaults, not upgrade policy: keep them fixed
+        // when raising DEFAULT_ARGON2_* so old omitted costs stay readable.
+        (
+            self.argon2_m_cost.unwrap_or(19 * 1024),
+            self.argon2_t_cost.unwrap_or(2),
+            self.argon2_p_cost.unwrap_or(1),
+        )
+    }
+
+    /// Validate persisted KDF inputs without running Argon2.
+    fn kdf_inputs<'a>(
+        &'a self,
+        decoded: &'a mut [u8; 64],
+    ) -> std::result::Result<(Params, &'a [u8]), String> {
+        if self.algorithm != "aes-256-gcm" || self.kdf != "argon2id" {
+            return Err("Unsupported encryption algorithm or KDF".to_string());
+        }
+        let raw_salt = match (self.version.as_str(), self.salt_encoding.as_deref()) {
+            ("v0", None | Some("base64-text")) => false,
+            ("v1", Some("raw"))
+                if self.argon2_m_cost.is_some()
+                    && self.argon2_t_cost.is_some()
+                    && self.argon2_p_cost.is_some() =>
+            {
+                true
+            }
+            _ => return Err("Unsupported KDF envelope version or salt encoding".to_string()),
+        };
+        let (m, t, p) = self.costs();
+        if m > MAX_ARGON2_M_COST || t > MAX_ARGON2_T_COST || p > MAX_ARGON2_P_COST {
+            return Err("Argon2 parameters exceed the decrypt-side work ceiling".to_string());
+        }
+        let params = Params::new(m, t, p, Some(DATA_KEY_SIZE))
+            .map_err(|error| format!("Invalid Argon2 parameters: {error}"))?;
+        let salt =
+            SaltString::from_b64(&self.salt).map_err(|error| format!("Invalid salt: {error}"))?;
+        let salt_bytes = if raw_salt {
+            salt.decode_b64(decoded)
+                .map_err(|error| format!("Invalid salt: {error}"))?
+        } else {
+            self.salt.as_bytes()
+        };
+        if !(argon2::MIN_SALT_LEN..=argon2::MAX_SALT_LEN).contains(&salt_bytes.len()) {
+            return Err("Invalid salt length".to_string());
+        }
+        Ok((params, salt_bytes))
+    }
+
+    fn derive_key(&self, password: &str, store: &str) -> Result<SecretBytes> {
+        let invalid = |reason| StoreError::InvalidConfiguration {
+            store: store.to_string(),
+            reason,
+        };
+        let mut decoded = [0; 64];
+        let (params, salt_bytes) = self.kdf_inputs(&mut decoded).map_err(invalid)?;
+        let mut key = SecretBytes::zeroed(DATA_KEY_SIZE);
+        Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+            .hash_password_into(password.as_bytes(), salt_bytes, key.as_mut_bytes())
+            .map_err(|error| invalid(format!("Key derivation failed: {error}")))?;
+        Ok(key)
+    }
+}
+
+impl EncryptedFragment {
+    fn encrypt(key: &[u8], plaintext: &[u8], store: &str) -> Result<Self> {
+        let cipher =
+            Aes256Gcm::new_from_slice(key).map_err(|_| StoreError::InvalidConfiguration {
+                store: store.to_string(),
+                reason: "Invalid encryption key length".to_string(),
+            })?;
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let ciphertext =
+            cipher
+                .encrypt(&nonce, plaintext)
+                .map_err(|_| StoreError::ImplementationError {
+                    store: store.to_string(),
+                    reason: "Failed to encrypt configuration".to_string(),
+                })?;
+        Ok(Self {
+            ciphertext,
+            nonce: nonce.to_vec(),
+        })
+    }
+
+    fn decrypt(&self, key: &[u8], store: &str) -> Result<SecretBytes> {
+        if self.nonce.len() != AES_GCM_NONCE_SIZE {
+            return Err(StoreError::InvalidConfiguration {
+                store: store.to_string(),
+                reason: "Invalid configuration nonce length".to_string(),
+            }
+            .into());
+        }
+        let cipher =
+            Aes256Gcm::new_from_slice(key).map_err(|_| StoreError::InvalidConfiguration {
+                store: store.to_string(),
+                reason: "Invalid encryption key length".to_string(),
+            })?;
+        cipher
+            .decrypt(Nonce::from_slice(&self.nonce), self.ciphertext.as_slice())
+            .map(SecretBytes::from_vec)
+            .map_err(|_| {
+                StoreError::ImplementationError {
+                    store: store.to_string(),
+                    reason: "Failed to decrypt configuration - incorrect password?".to_string(),
+                }
+                .into()
+            })
+    }
+}
+
+impl PasswordStoreConfig {
+    /// Check v1 envelope shape only; authentication requires opening the Store.
+    fn is_v1_envelope(&self) -> bool {
+        self.encryption.version == "v1"
+            && self.wrapped_key.as_ref().is_some_and(|key| {
+                key.nonce.len() == AES_GCM_NONCE_SIZE
+                    && key.ciphertext.len() == DATA_KEY_SIZE + AES_GCM_TAG_SIZE
+            })
+            && self.wrapped_config.nonce.len() == AES_GCM_NONCE_SIZE
+            && self.wrapped_config.ciphertext.len() > AES_GCM_TAG_SIZE
+            && self.encryption.kdf_inputs(&mut [0; 64]).is_ok()
+    }
+
+    fn data_key(&self, password: &str, store: &str) -> Result<SecretBytes> {
+        if !matches!(
+            (self.encryption.version.as_str(), &self.wrapped_key),
+            ("v0", None) | ("v1", Some(_))
+        ) {
+            return Err(StoreError::InvalidConfiguration {
+                store: store.to_string(),
+                reason: "Invalid key wrapping for KDF envelope version".to_string(),
+            }
+            .into());
+        }
+        let key = self.encryption.derive_key(password, store)?;
+        let Some(wrapped_key) = &self.wrapped_key else {
+            return Ok(key);
+        };
+        let data_key = wrapped_key.decrypt(key.as_bytes(), store)?;
+        if data_key.as_bytes().len() != DATA_KEY_SIZE {
+            return Err(StoreError::InvalidConfiguration {
+                store: store.to_string(),
+                reason: "Invalid unwrapped data key length".to_string(),
+            }
+            .into());
+        }
+        Ok(data_key)
+    }
+}
+
+/// The complete config without the envelope members an upgrade replaces.
+fn protected_config_only(config: &Doc) -> Doc {
+    let mut rest = config.clone();
+    rest.remove_literal("encryption");
+    rest.remove_literal("wrapped_key");
+    rest
+}
+
+/// Whether distinct registration configs of one v1 Store are competing envelopes
+/// of a single protected declaration, which is all an explicit KDF upgrade can
+/// produce: every config is a well-formed v1 wrapper
+/// (see [`PasswordStoreConfig::is_v1_envelope`]), all carry byte-identical
+/// `wrapped_config`, and the complete configs differ at most in `encryption`
+/// and `wrapped_key`. Malformed, v0 or otherwise different declarations are not.
+pub(crate) fn equivalent_kdf_envelopes(configs: &[&Doc]) -> bool {
+    let Some((first, rest)) = configs.split_first() else {
+        return true;
+    };
+    let is_v1 =
+        |doc: &Doc| PasswordStoreConfig::try_from(doc).is_ok_and(|config| config.is_v1_envelope());
+    if !is_v1(first) {
+        return false;
+    }
+    let protected = protected_config_only(first);
+    rest.iter()
+        .all(|doc| is_v1(doc) && protected_config_only(doc) == protected)
 }
 
 impl From<EncryptedFragment> for Doc {
@@ -156,6 +376,9 @@ impl From<EncryptionInfo> for Doc {
         doc.set("kdf", info.kdf);
         doc.set("salt", info.salt);
         doc.set("version", info.version);
+        if let Some(encoding) = info.salt_encoding {
+            doc.set("salt_encoding", encoding);
+        }
         if let Some(m) = info.argon2_m_cost {
             doc.set("argon2_m_cost", m);
         }
@@ -183,15 +406,19 @@ impl TryFrom<&Doc> for EncryptionInfo {
         };
 
         let cost = |key: &str| -> crate::Result<Option<u32>> {
-            doc.get_as::<i64>(key)
-                .map(|v| {
-                    u32::try_from(v).map_err(|_| {
-                        crate::Error::from(CRDTError::DeserializationFailed {
-                            reason: format!("{key}: value {v} out of u32 range"),
-                        })
-                    })
-                })
-                .transpose()
+            match doc.get(key) {
+                None => Ok(None),
+                Some(Value::Int(v)) => u32::try_from(*v).map(Some).map_err(|_| {
+                    CRDTError::DeserializationFailed {
+                        reason: format!("{key}: value out of u32 range"),
+                    }
+                    .into()
+                }),
+                _ => Err(CRDTError::DeserializationFailed {
+                    reason: format!("{key}: expected an integer"),
+                }
+                .into()),
+            }
         };
 
         Ok(EncryptionInfo {
@@ -199,6 +426,10 @@ impl TryFrom<&Doc> for EncryptionInfo {
             kdf: text("kdf")?,
             salt: text("salt")?,
             version: text("version")?,
+            salt_encoding: doc
+                .get("salt_encoding")
+                .map(|_| text("salt_encoding"))
+                .transpose()?,
             argon2_m_cost: cost("argon2_m_cost")?,
             argon2_t_cost: cost("argon2_t_cost")?,
             argon2_p_cost: cost("argon2_p_cost")?,
@@ -229,6 +460,9 @@ impl From<PasswordStoreConfig> for Doc {
         let mut doc = Doc::atomic();
         doc.set("encryption", Value::Doc(config.encryption.into()));
         doc.set("wrapped_config", Value::Doc(config.wrapped_config.into()));
+        if let Some(key) = config.wrapped_key {
+            doc.set("wrapped_key", Value::Doc(key.into()));
+        }
         doc
     }
 }
@@ -250,6 +484,10 @@ impl TryFrom<&Doc> for PasswordStoreConfig {
         Ok(PasswordStoreConfig {
             encryption: sub("encryption")?.try_into()?,
             wrapped_config: sub("wrapped_config")?.try_into()?,
+            wrapped_key: doc
+                .get("wrapped_key")
+                .map(|_| sub("wrapped_key")?.try_into())
+                .transpose()?,
         })
     }
 }
@@ -410,49 +648,18 @@ enum PasswordStoreState {
     Unlocked,
 }
 
-/// Securely stored password with automatic zeroization
+/// Securely stored password with automatic zeroization.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct Password {
-    salt: String,
     password: String,
-    /// Argon2 memory cost in KiB
-    argon2_m_cost: u32,
-    /// Argon2 time cost
-    argon2_t_cost: u32,
-    /// Argon2 parallelism
-    argon2_p_cost: u32,
 }
 
-/// Cached derived master key, zeroized when its last owner drops.
-struct DerivedKey {
-    key: Option<SecretBytes>,
-}
-
-impl DerivedKey {
-    fn new() -> Self {
-        Self { key: None }
-    }
-
-    /// Take ownership of a guarded key buffer without copying it.
-    fn set(&mut self, key: SecretBytes) {
-        self.key = Some(key);
-    }
-
-    fn get(&self) -> Option<&[u8]> {
-        self.key.as_ref().map(SecretBytes::as_bytes)
-    }
-}
-
-/// Password-based encryptor implementing the Encryptor trait
-///
-/// Provides AES-256-GCM encryption with Argon2id key derivation.
-/// Caches the derived key to avoid expensive re-derivation on every operation.
+/// Password-based encryptor implementing the Encryptor trait.
+/// Shares the authenticated data key with the opened wrapper, not the KDF key.
 struct PasswordEncryptor {
-    password: Password,
+    key: Arc<SecretBytes>,
     subtree_name: String,
     store_identity: Vec<u8>,
-    /// Cached derived key (zeroized on drop, thread-safe)
-    derived_key: Arc<Mutex<DerivedKey>>,
 }
 
 #[derive(Serialize)]
@@ -472,92 +679,29 @@ struct DecryptedRecordEnvelope {
 
 impl PasswordEncryptor {
     /// Create a new PasswordEncryptor
-    fn new(password: Password, subtree_name: String, database_id: &[u8]) -> Self {
+    fn new(key: Arc<SecretBytes>, subtree_name: String, database_id: &[u8]) -> Self {
         let mut store_identity = database_id.to_vec();
         store_identity.push(0);
         store_identity.extend_from_slice(subtree_name.as_bytes());
         Self {
-            password,
+            key,
             subtree_name,
             store_identity,
-            derived_key: Arc::new(Mutex::new(DerivedKey::new())),
         }
     }
 
-    /// Execute a function with access to the encryption key (with caching)
-    ///
-    /// Provides a reference to the key without cloning it. This avoids
-    /// leaving unzeroized copies of the key in memory. The lock is held
-    /// during key derivation to prevent concurrent derivation races.
-    fn with_key<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce(&[u8]) -> Result<R>,
-    {
-        let mut guard = self.derived_key.lock().unwrap();
-
-        // Check if key is already cached
-        if let Some(key) = guard.get() {
-            return f(key);
-        }
-
-        // Derive the key (expensive Argon2 operation, but only done once). The output buffer is
-        // guarded before any fallible step and then moved into the cache without copying.
-        let mut key = SecretBytes::zeroed(32);
-        let salt = SaltString::from_b64(&self.password.salt).map_err(|e| {
-            StoreError::ImplementationError {
-                store: self.subtree_name.clone(),
-                reason: format!("Invalid salt: {e}"),
-            }
-        })?;
-
-        // Build Argon2 with configured parameters
-        let params = Params::new(
-            self.password.argon2_m_cost,
-            self.password.argon2_t_cost,
-            self.password.argon2_p_cost,
-            Some(32), // output length
-        )
-        .map_err(|e| StoreError::ImplementationError {
-            store: self.subtree_name.clone(),
-            reason: format!("Invalid Argon2 parameters: {e}"),
-        })?;
-
-        let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-
-        argon2
-            .hash_password_into(
-                self.password.password.as_bytes(),
-                salt.as_str().as_bytes(),
-                key.as_mut_bytes(),
-            )
-            .map_err(|e| StoreError::ImplementationError {
-                store: self.subtree_name.clone(),
-                reason: format!("Key derivation failed: {e}"),
-            })?;
-
-        // Cache the key for future use
-        guard.set(key);
-
-        // Execute function with the derived key (guard still held)
-        f(guard.get().unwrap())
+    fn record_key_material(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(blake3::derive_key(
+            "eidetica/password-store/record-key/v1",
+            self.key.as_bytes(),
+        ))
     }
 
-    fn record_key_material(&self) -> Result<Zeroizing<[u8; 32]>> {
-        self.with_key(|master| {
-            Ok(Zeroizing::new(blake3::derive_key(
-                "eidetica/password-store/record-key/v1",
-                master,
-            )))
-        })
-    }
-
-    fn record_value_material(&self) -> Result<Zeroizing<[u8; 32]>> {
-        self.with_key(|master| {
-            Ok(Zeroizing::new(blake3::derive_key(
-                "eidetica/password-store/record-value/v1",
-                master,
-            )))
-        })
+    fn record_value_material(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(blake3::derive_key(
+            "eidetica/password-store/record-value/v1",
+            self.key.as_bytes(),
+        ))
     }
 
     /// Encrypt one row envelope with a caller-supplied 12-byte nonce.
@@ -567,7 +711,7 @@ impl PasswordEncryptor {
         plaintext: &[u8],
         nonce: &[u8],
     ) -> Result<Vec<u8>> {
-        let key = self.record_value_material()?;
+        let key = self.record_value_material();
         let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|error| {
             StoreError::ImplementationError {
                 store: self.subtree_name.clone(),
@@ -605,37 +749,19 @@ impl Encryptor for PasswordEncryptor {
             store: self.subtree_name.clone(),
             reason: "historical wrapped registration is locked or unavailable".to_string(),
         };
-        if outer_type != PASSWORD_TYPE {
+        if !is_password_type(outer_type) {
             return Err(unavailable().into());
         }
         let config = PasswordStoreConfig::try_from(outer_config).map_err(|_| unavailable())?;
-        let params = &config.encryption;
-        // Reuse the unlocked key only for identical effective parameters. Old Entries
-        // cannot choose a derivation to run.
-        if params.version != "v0"
-            || params.algorithm != "aes-256-gcm"
-            || params.kdf != "argon2id"
-            || params.salt != self.password.salt
-            || params.argon2_m_cost.unwrap_or(DEFAULT_ARGON2_M_COST) != self.password.argon2_m_cost
-            || params.argon2_t_cost.unwrap_or(DEFAULT_ARGON2_T_COST) != self.password.argon2_t_cost
-            || params.argon2_p_cost.unwrap_or(DEFAULT_ARGON2_P_COST) != self.password.argon2_p_cost
-            || config.wrapped_config.nonce.len() != AES_GCM_NONCE_SIZE
-        {
-            return Err(unavailable().into());
-        }
-        self.with_key(|key| {
-            let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| unavailable())?;
-            let plaintext = cipher
-                .decrypt(
-                    Nonce::from_slice(&config.wrapped_config.nonce),
-                    config.wrapped_config.ciphertext.as_slice(),
-                )
-                .map(SecretBytes::from_vec)
-                .map_err(|_| unavailable())?;
-            let info: WrappedStoreInfo =
-                serde_json::from_slice(plaintext.as_bytes()).map_err(|_| unavailable())?;
-            Ok((info.type_id, info.config))
-        })
+        // A rewrap changes the KDF but not the data key. Authenticate historical
+        // metadata with that key; never run a derivation chosen by an old Entry.
+        let plaintext = config
+            .wrapped_config
+            .decrypt(self.key.as_bytes(), &self.subtree_name)
+            .map_err(|_| unavailable())?;
+        let info: WrappedStoreInfo =
+            serde_json::from_slice(plaintext.as_bytes()).map_err(|_| unavailable())?;
+        Ok((info.type_id, info.config))
     }
 
     fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
@@ -654,60 +780,48 @@ impl Encryptor for PasswordEncryptor {
 
         let (nonce_bytes, encrypted_data) = ciphertext.split_at(AES_GCM_NONCE_SIZE);
 
-        // Use the encryption key without cloning
-        self.with_key(|encryption_key| {
-            // Create cipher
-            let cipher = Aes256Gcm::new_from_slice(encryption_key).map_err(|e| {
-                StoreError::ImplementationError {
-                    store: self.subtree_name.clone(),
-                    reason: format!("Failed to create cipher: {e}"),
-                }
-            })?;
+        let cipher = Aes256Gcm::new_from_slice(self.key.as_bytes()).map_err(|e| {
+            StoreError::ImplementationError {
+                store: self.subtree_name.clone(),
+                reason: format!("Failed to create cipher: {e}"),
+            }
+        })?;
 
-            // Decrypt
-            let nonce = Nonce::from_slice(nonce_bytes);
-            cipher.decrypt(nonce, encrypted_data).map_err(|_| {
-                StoreError::ImplementationError {
-                    store: self.subtree_name.clone(),
-                    reason: "Decryption failed".to_string(),
-                }
-                .into()
-            })
+        let nonce = Nonce::from_slice(nonce_bytes);
+        cipher.decrypt(nonce, encrypted_data).map_err(|_| {
+            StoreError::ImplementationError {
+                store: self.subtree_name.clone(),
+                reason: "Decryption failed".to_string(),
+            }
+            .into()
         })
     }
 
     fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        // Use the encryption key without cloning
-        self.with_key(|encryption_key| {
-            // Create cipher
-            let cipher = Aes256Gcm::new_from_slice(encryption_key).map_err(|e| {
-                StoreError::ImplementationError {
+        let cipher = Aes256Gcm::new_from_slice(self.key.as_bytes()).map_err(|e| {
+            StoreError::ImplementationError {
+                store: self.subtree_name.clone(),
+                reason: format!("Failed to create cipher: {e}"),
+            }
+        })?;
+
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let ciphertext =
+            cipher
+                .encrypt(&nonce, plaintext)
+                .map_err(|e| StoreError::ImplementationError {
                     store: self.subtree_name.clone(),
-                    reason: format!("Failed to create cipher: {e}"),
-                }
-            })?;
+                    reason: format!("Encryption failed: {e}"),
+                })?;
 
-            // Generate random nonce
-            let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-
-            // Encrypt
-            let ciphertext =
-                cipher
-                    .encrypt(&nonce, plaintext)
-                    .map_err(|e| StoreError::ImplementationError {
-                        store: self.subtree_name.clone(),
-                        reason: format!("Encryption failed: {e}"),
-                    })?;
-
-            // Wire format: nonce (12 bytes) || ciphertext
-            let mut result = nonce.to_vec();
-            result.extend(ciphertext);
-            Ok(result)
-        })
+        // Wire format: nonce (12 bytes) || ciphertext
+        let mut result = nonce.to_vec();
+        result.extend(ciphertext);
+        Ok(result)
     }
 
     fn physical_record_key(&self, logical_key: &[u8]) -> Result<Vec<u8>> {
-        let key = self.record_key_material()?;
+        let key = self.record_key_material();
         Ok(blake3::keyed_hash(&key, logical_key).as_bytes().to_vec())
     }
 
@@ -725,7 +839,7 @@ impl Encryptor for PasswordEncryptor {
             .into());
         }
         let (nonce, ciphertext) = ciphertext.split_at(AES_GCM_NONCE_SIZE);
-        let key = self.record_value_material()?;
+        let key = self.record_value_material();
         let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|error| {
             StoreError::ImplementationError {
                 store: self.subtree_name.clone(),
@@ -823,8 +937,8 @@ fn physical_record_aad(store_identity: &[u8], physical_key: &[u8]) -> Vec<u8> {
 /// - **Metadata**: Backends can observe record counts, ciphertext sizes, and access patterns
 /// - **Memory**: Cleanup is best-effort for the owners above. Caller copies, plaintext
 ///   returned to the application, parsed `Doc`/CRDT values, parser, KDF, cipher and
-///   allocator copies are not erased, and the registered encryptor (with its password and
-///   key) lives until the last clone of the transaction drops
+///   allocator copies are not erased. The wrapper retains its password for explicit upgrades;
+///   the registered encryptor retains the data key until the last transaction clone drops
 ///
 /// # Examples
 ///
@@ -879,6 +993,8 @@ pub struct PasswordStore<S: Store> {
     config: Option<PasswordStoreConfig>,
     /// Cached password (zeroized on drop)
     cached_password: Option<Password>,
+    /// Stable data key shared with the transaction encryptor.
+    data_key: Option<Arc<SecretBytes>>,
     /// Phantom type for the wrapped store
     _phantom: PhantomData<S>,
 }
@@ -896,8 +1012,11 @@ impl<S: Store> PasswordStore<S> {
 
 impl<S: Store> Registered for PasswordStore<S> {
     fn type_id() -> &'static str {
-        // Explicitly use v0 to indicate instability
         PASSWORD_TYPE
+    }
+
+    fn supports_type_id(type_id: &str) -> bool {
+        is_password_type(type_id)
     }
 }
 
@@ -977,6 +1096,7 @@ impl<S: Store> Store for PasswordStore<S> {
             transaction: txn.clone(),
             config,
             cached_password: None,
+            data_key: None,
             _phantom: PhantomData,
         })
     }
@@ -1006,6 +1126,7 @@ impl<S: Store> Store for PasswordStore<S> {
             transaction: txn.clone(),
             config: None,
             cached_password: None,
+            data_key: None,
             _phantom: PhantomData,
         })
     }
@@ -1078,87 +1199,35 @@ impl<S: Store> PasswordStore<S> {
             .into());
         }
 
-        // Generate encryption parameters
-        let salt = SaltString::generate(&mut OsRng);
-
-        // Move the converted password into its zeroizing owner before any fallible work or
-        // await, using default Argon2 parameters.
         let password = Password {
-            salt: salt.as_str().to_string(),
             password: password.into(),
-            argon2_m_cost: DEFAULT_ARGON2_M_COST,
-            argon2_t_cost: DEFAULT_ARGON2_T_COST,
-            argon2_p_cost: DEFAULT_ARGON2_P_COST,
         };
-
-        // Build Argon2 with configured parameters
-        let params = Params::new(
-            password.argon2_m_cost,
-            password.argon2_t_cost,
-            password.argon2_p_cost,
-            Some(32),
-        )
-        .map_err(|e| StoreError::ImplementationError {
-            store: self.name.clone(),
-            reason: format!("Invalid Argon2 parameters: {e}"),
-        })?;
-        let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-
-        // Derive encryption key from password
-        let mut encryption_key = SecretBytes::zeroed(32);
-        argon2
-            .hash_password_into(
-                password.password.as_bytes(),
-                salt.as_str().as_bytes(),
-                encryption_key.as_mut_bytes(),
-            )
-            .map_err(|e| StoreError::ImplementationError {
-                store: self.name.clone(),
-                reason: format!("Failed to derive encryption key: {e}"),
-            })?;
-
-        // Create cipher
-        let cipher = Aes256Gcm::new_from_slice(encryption_key.as_bytes()).map_err(|e| {
-            StoreError::ImplementationError {
-                store: self.name.clone(),
-                reason: format!("Failed to create cipher: {e}"),
-            }
-        })?;
-
-        // Encrypt wrapped store metadata. The JSON plaintext is guarded and dropped before
-        // the persistence await below.
-        let config_nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let wrapped_config_ciphertext = {
-            let wrapped_json = wrapped_info::<S>(&wrapped_config)?;
-            cipher
-                .encrypt(&config_nonce, wrapped_json.as_bytes())
-                .map_err(|e| StoreError::ImplementationError {
-                    store: self.name.clone(),
-                    reason: format!("Failed to encrypt wrapped config: {e}"),
-                })?
-        };
-        drop(wrapped_config);
-
-        // Wipe the temporary encryption key as soon as it is no longer needed
-        drop(cipher);
-        drop(encryption_key);
-
-        // Create configuration
+        let encryption = EncryptionInfo::current(
+            DEFAULT_ARGON2_M_COST,
+            DEFAULT_ARGON2_T_COST,
+            DEFAULT_ARGON2_P_COST,
+        );
+        let wrapping_key = encryption.derive_key(&password.password, &self.name)?;
+        let mut data_key = SecretBytes::zeroed(32);
+        OsRng.fill_bytes(data_key.as_mut_bytes());
+        let wrapped_json = wrapped_info::<S>(&wrapped_config)?;
         let config = PasswordStoreConfig {
-            encryption: EncryptionInfo {
-                algorithm: "aes-256-gcm".to_string(),
-                kdf: "argon2id".to_string(),
-                salt: password.salt.clone(),
-                version: "v0".to_string(),
-                argon2_m_cost: Some(password.argon2_m_cost),
-                argon2_t_cost: Some(password.argon2_t_cost),
-                argon2_p_cost: Some(password.argon2_p_cost),
-            },
-            wrapped_config: EncryptedFragment {
-                ciphertext: wrapped_config_ciphertext,
-                nonce: config_nonce.to_vec(),
-            },
+            encryption,
+            wrapped_config: EncryptedFragment::encrypt(
+                data_key.as_bytes(),
+                wrapped_json.as_bytes(),
+                &self.name,
+            )?,
+            wrapped_key: Some(EncryptedFragment::encrypt(
+                wrapping_key.as_bytes(),
+                data_key.as_bytes(),
+                &self.name,
+            )?),
         };
+        drop(wrapped_json);
+        drop(wrapped_config);
+        drop(wrapping_key);
+        let data_key = Arc::new(data_key);
 
         let index = self.transaction.get_index().await?;
         let literal = Self::uses_literal_registration();
@@ -1166,7 +1235,7 @@ impl<S: Store> PasswordStore<S> {
             index.entry(&self.name, true).await?;
         }
         let encryptor = Box::new(PasswordEncryptor::new(
-            password.clone(),
+            Arc::clone(&data_key),
             self.name.clone(),
             self.transaction.database_id().to_string().as_bytes(),
         ));
@@ -1180,25 +1249,31 @@ impl<S: Store> PasswordStore<S> {
         // Update internal state
         self.config = Some(config);
         self.cached_password = Some(password);
+        self.data_key = Some(data_key);
 
         Ok(())
     }
 
     /// Open (unlock) the encrypted store with a password
     ///
-    /// This decrypts the wrapped store configuration and caches the password
-    /// for subsequent encrypt/decrypt operations.
+    /// This derives from the stored KDF parameters, unlocks the data key and
+    /// authenticates the wrapped Store configuration. Legacy v0 envelopes retain
+    /// their original text-salt derivation, subject to the same work ceilings as v1.
+    /// Opening never changes the envelope; use `needs_rehash()` and explicitly
+    /// call `upgrade_kdf()`.
+    /// The password is retained only for an explicit KDF upgrade.
     ///
     /// # Arguments
     /// * `password` - Password to decrypt the store
     ///
     /// # Returns
-    /// Ok(()) if password is correct, Err otherwise
+    /// `Ok(())` if the envelope is valid and authenticates with the password.
     ///
     /// # Errors
     /// - Returns error if store is Uninitialized (use `initialize()` first)
     /// - Returns error if store is already Unlocked
     /// - Returns error if password is incorrect
+    /// - Returns error if the envelope is invalid or exceeds the KDF work ceilings
     ///
     /// # Security
     /// The password is cached in memory (with zeroization on drop) for
@@ -1229,95 +1304,15 @@ impl<S: Store> PasswordStore<S> {
         }
 
         let config = self.config.as_ref().expect("Locked state requires config");
-
-        // Move the converted password into its zeroizing owner before any fallible work,
-        // with Argon2 parameters from config (with defaults).
         let password = Password {
-            salt: config.encryption.salt.clone(),
             password: password.into(),
-            argon2_m_cost: config
-                .encryption
-                .argon2_m_cost
-                .unwrap_or(DEFAULT_ARGON2_M_COST),
-            argon2_t_cost: config
-                .encryption
-                .argon2_t_cost
-                .unwrap_or(DEFAULT_ARGON2_T_COST),
-            argon2_p_cost: config
-                .encryption
-                .argon2_p_cost
-                .unwrap_or(DEFAULT_ARGON2_P_COST),
         };
+        let data_key = config.data_key(&password.password, &self.name)?;
+        let decrypted_config = config
+            .wrapped_config
+            .decrypt(data_key.as_bytes(), &self.name)?;
 
-        // Derive encryption key
-        let mut encryption_key = SecretBytes::zeroed(32);
-        let salt = SaltString::from_b64(&config.encryption.salt).map_err(|e| {
-            StoreError::ImplementationError {
-                store: self.name.clone(),
-                reason: format!("Invalid salt in config: {e}"),
-            }
-        })?;
-
-        // Build Argon2 with configured parameters
-        let params = Params::new(
-            password.argon2_m_cost,
-            password.argon2_t_cost,
-            password.argon2_p_cost,
-            Some(32),
-        )
-        .map_err(|e| StoreError::ImplementationError {
-            store: self.name.clone(),
-            reason: format!("Invalid Argon2 parameters: {e}"),
-        })?;
-        let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-
-        argon2
-            .hash_password_into(
-                password.password.as_bytes(),
-                salt.as_str().as_bytes(),
-                encryption_key.as_mut_bytes(),
-            )
-            .map_err(|e| StoreError::ImplementationError {
-                store: self.name.clone(),
-                reason: format!("Failed to derive encryption key: {e}"),
-            })?;
-
-        // Decrypt wrapped config
-        let cipher = Aes256Gcm::new_from_slice(encryption_key.as_bytes()).map_err(|e| {
-            StoreError::ImplementationError {
-                store: self.name.clone(),
-                reason: format!("Failed to create cipher: {e}"),
-            }
-        })?;
-
-        // Validate nonce length (must be 12 bytes for AES-GCM)
-        if config.wrapped_config.nonce.len() != 12 {
-            return Err(StoreError::InvalidConfiguration {
-                store: self.name.clone(),
-                reason: format!(
-                    "Invalid nonce length: expected 12 bytes, got {}",
-                    config.wrapped_config.nonce.len()
-                ),
-            }
-            .into());
-        }
-        let config_nonce = Nonce::from_slice(&config.wrapped_config.nonce);
-
-        let decrypted_config = SecretBytes::from_vec(
-            cipher
-                .decrypt(config_nonce, config.wrapped_config.ciphertext.as_slice())
-                .map_err(|_| StoreError::ImplementationError {
-                    store: self.name.clone(),
-                    reason: "Failed to decrypt wrapped config - incorrect password?".to_string(),
-                })?,
-        );
-
-        // Wipe the temporary encryption key as soon as it is no longer needed
-        drop(cipher);
-        drop(encryption_key);
-
-        // Parse wrapped store info, then wipe the decrypted JSON. The parser error is not
-        // carried: its message can quote decrypted content.
+        // Parser errors can quote decrypted content; retain only fixed diagnostic text.
         let wrapped_info: WrappedStoreInfo = serde_json::from_slice(decrypted_config.as_bytes())
             .map_err(|_| StoreError::DeserializationFailed {
                 store: self.name.clone(),
@@ -1325,8 +1320,6 @@ impl<S: Store> PasswordStore<S> {
             })?;
         drop(decrypted_config);
 
-        // Verify the stored wrapped type matches the static type parameter S. The parsed
-        // metadata is not retained, and the decrypted type is not echoed in the error.
         let supported = S::supports_type_id(&wrapped_info.type_id);
         drop(wrapped_info);
         if !supported {
@@ -1338,26 +1331,51 @@ impl<S: Store> PasswordStore<S> {
             .into());
         }
 
-        // Registration can fail after commit freezes a transaction clone.
-        let encryptor = Box::new(PasswordEncryptor::new(
-            password.clone(),
-            self.name.clone(),
-            self.transaction.database_id().to_string().as_bytes(),
-        ));
-        self.transaction.register_encryptor(&self.name, encryptor)?;
+        let data_key = Arc::new(data_key);
+        self.transaction.register_encryptor(
+            &self.name,
+            Box::new(PasswordEncryptor::new(
+                Arc::clone(&data_key),
+                self.name.clone(),
+                self.transaction.database_id().to_string().as_bytes(),
+            )),
+        )?;
         self.cached_password = Some(password);
+        self.data_key = Some(data_key);
 
         Ok(())
+    }
+
+    /// Whether the transaction's effective registration still carries `config`.
+    ///
+    /// A staged upgrade or declaration by another handle of this transaction, or
+    /// a removed row, makes this handle's authenticated snapshot stale.
+    async fn registration_matches(&self, config: &PasswordStoreConfig) -> Result<bool> {
+        let index = self.transaction.get_index().await?;
+        let entry = index
+            .entry(&self.name, Self::uses_literal_registration())
+            .await;
+        match entry {
+            Ok(entry) => Ok(Self::supports_type_id(&entry.type_id)
+                && PasswordStoreConfig::try_from(&entry.config).as_ref().ok() == Some(config)),
+            Err(e) if index.is_entry_not_found(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Change the Type and complete config of an unlocked structured Store from the
     /// current Entry on, keeping its password and key parameters.
     ///
     /// Only freshly encrypted metadata is staged. It adds no value and does not
-    /// rewrite or reinterpret earlier ones.
+    /// rewrite or reinterpret earlier ones. The declaration is serialized with
+    /// [`Self::upgrade_kdf`] and refused when another handle has already changed
+    /// the Store's configuration in this transaction, so it cannot write an older
+    /// envelope back over a staged upgrade.
     ///
     /// # Errors
     /// Returns an error if the Store is locked, or if either Type is not structured.
+    /// A concurrent KDF upgrade of the same Store fails until it finishes; a
+    /// changed configuration needs a fresh handle, loaded and opened again.
     pub async fn declare_inner<T: Store>(self, wrapped_config: Doc) -> Result<PasswordStore<T>> {
         let invalid = |reason: &str| StoreError::InvalidOperation {
             store: self.name.clone(),
@@ -1367,37 +1385,41 @@ impl<S: Store> PasswordStore<S> {
         if !S::uses_structured_history() || !T::uses_structured_history() {
             return Err(invalid("not a structured Store").into());
         }
-        let (Some(config), Some(password)) = (&self.config, &self.cached_password) else {
+        let (Some(snapshot), Some(key)) = (&self.config, &self.data_key) else {
             return Err(invalid("Store not opened - call open() first").into());
         };
-        let encryptor = PasswordEncryptor::new(
-            password.clone(),
-            self.name.clone(),
-            self.transaction.database_id().to_string().as_bytes(),
-        );
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         let plaintext =
             wrapped_info::<T>(&wrapped_config).map_err(|_| invalid("invalid wrapped config"))?;
-        let ciphertext = encryptor.with_key(|key| {
-            Aes256Gcm::new_from_slice(key)
-                .ok()
-                .and_then(|cipher| cipher.encrypt(&nonce, plaintext.as_bytes()).ok())
-                .ok_or_else(|| invalid("failed to encrypt wrapped config").into())
-        })?;
-        drop(plaintext);
         let config = PasswordStoreConfig {
-            encryption: config.encryption.clone(),
-            wrapped_config: EncryptedFragment {
-                ciphertext,
-                nonce: nonce.to_vec(),
-            },
+            wrapped_config: EncryptedFragment::encrypt(
+                key.as_bytes(),
+                plaintext.as_bytes(),
+                &self.name,
+            )?,
+            ..snapshot.clone()
         };
-        self.set_config(config.clone().into()).await?;
+        drop(plaintext);
+        {
+            let _reservation = self
+                .transaction
+                .try_reserve_kdf_upgrade(&self.name)
+                .ok_or_else(|| {
+                    invalid("A KDF upgrade is already in progress - retry after it finishes")
+                })?;
+            if !self.registration_matches(snapshot).await? {
+                return Err(invalid(
+                    "Store configuration changed - reload and reopen the Store before retrying",
+                )
+                .into());
+            }
+            self.set_config(config.clone().into()).await?;
+        }
         Ok(PasswordStore {
             name: self.name,
             transaction: self.transaction,
             config: Some(config),
             cached_password: self.cached_password,
+            data_key: self.data_key,
             _phantom: PhantomData,
         })
     }
@@ -1419,6 +1441,128 @@ impl<S: Store> PasswordStore<S> {
         self.transaction
             .inspect_wrapped(&self.name, entry, declares_inner)
             .await
+    }
+
+    /// Whether an authenticated Store needs the current KDF envelope or higher costs.
+    ///
+    /// This reports the handle's authenticated configuration snapshot, including
+    /// upgrades staged by this handle. It does not read changes from other handles
+    /// or change metadata. Call after `open()` and explicitly opt into
+    /// [`Self::upgrade_kdf`] to stage an upgrade. Costs above current defaults
+    /// are preserved, not downgraded.
+    pub fn needs_rehash(&self) -> Result<bool> {
+        if !self.is_open() {
+            return Err(StoreError::InvalidOperation {
+                store: self.name.clone(),
+                operation: "needs_rehash".to_string(),
+                reason: "Store not opened - call open() first".to_string(),
+            }
+            .into());
+        }
+        let encryption = &self
+            .config
+            .as_ref()
+            .expect("Unlocked state requires config")
+            .encryption;
+        let (m, t, p) = encryption.costs();
+        Ok(encryption.version != "v1"
+            || m < DEFAULT_ARGON2_M_COST
+            || t < DEFAULT_ARGON2_T_COST
+            || p < DEFAULT_ARGON2_P_COST)
+    }
+
+    /// Explicitly stage a KDF upgrade using the password authenticated by `open()`.
+    ///
+    /// Returns `true` if an upgrade was staged, `false` if already current.
+    /// Only one upgrade call per Store name can run at a time within a transaction,
+    /// including its clones. If another call is in progress, retry after it finishes.
+    /// If the transaction's configuration no longer matches this handle, load a
+    /// fresh handle and call `open()` before retrying. This does not coordinate
+    /// with other transactions or other operations that modify the registry.
+    ///
+    /// Await staging before starting the commit, including on transaction clones.
+    /// Argon2 runs synchronously while this async method is being polled; plan
+    /// caller scheduling and bound concurrency across Stores and transactions.
+    /// KDF work ceilings apply per derivation, not across concurrent calls.
+    ///
+    /// Commit the transaction to persist the upgrade. The data key, encrypted
+    /// history, and existing cache bytes are unchanged, but a read at new tips may
+    /// rebuild derived state rather than reuse a warm cache generation.
+    /// This is not password rotation: old history retains old KDF metadata.
+    pub async fn upgrade_kdf(&mut self) -> Result<bool> {
+        let needs_rehash = self.needs_rehash()?;
+        let _reservation = self
+            .transaction
+            .try_reserve_kdf_upgrade(&self.name)
+            .ok_or_else(|| StoreError::InvalidOperation {
+                store: self.name.clone(),
+                operation: "upgrade_kdf".to_string(),
+                reason: "A KDF upgrade is already in progress - retry after it finishes"
+                    .to_string(),
+            })?;
+        let snapshot = self
+            .config
+            .as_ref()
+            .expect("Unlocked state requires config");
+        if !self.registration_matches(snapshot).await? {
+            return Err(StoreError::InvalidOperation {
+                store: self.name.clone(),
+                operation: "upgrade_kdf".to_string(),
+                reason: "Store configuration changed - reload and reopen the Store before retrying"
+                    .to_string(),
+            }
+            .into());
+        }
+        if !needs_rehash {
+            return Ok(false);
+        }
+        let mut config = snapshot.clone();
+        let (m, t, p) = config.encryption.costs();
+        config.encryption = EncryptionInfo::current(
+            m.max(DEFAULT_ARGON2_M_COST),
+            t.max(DEFAULT_ARGON2_T_COST),
+            p.max(DEFAULT_ARGON2_P_COST),
+        );
+        let wrapping_key = config.encryption.derive_key(
+            &self
+                .cached_password
+                .as_ref()
+                .expect("Unlocked state requires password")
+                .password,
+            &self.name,
+        )?;
+        let wrapped_key = EncryptedFragment::encrypt(
+            wrapping_key.as_bytes(),
+            self.data_key
+                .as_ref()
+                .expect("Unlocked state requires data key")
+                .as_bytes(),
+            &self.name,
+        )?;
+        config.wrapped_key = Some(wrapped_key.clone());
+        drop(wrapping_key);
+        if Self::uses_literal_registration() {
+            // Declare the new outer Type without redeclaring the protected Type.
+            let index = self.transaction.get_index().await?;
+            let mut patch = Doc::new();
+            patch.set("encryption", Value::Doc(config.encryption.clone().into()));
+            patch.set("wrapped_key", Value::Doc(wrapped_key.into()));
+            index
+                .set_literal_entry(&self.name, Self::type_id(), patch)
+                .await?;
+        } else {
+            // Patch the legacy path row without replacing staged settings.
+            let mut row = Doc::new();
+            row.set("type", Self::type_id());
+            row.set("config", Doc::from(config.clone()));
+            let mut patch = Doc::new();
+            patch.set(&self.name, row);
+            self.transaction
+                .stage_registry_patch(INDEX, patch, None, None)
+                .await?;
+        }
+        self.config = Some(config);
+        Ok(true)
     }
 
     /// Check if the store is currently unlocked (password cached)
@@ -1492,13 +1636,7 @@ mod tests {
 
     fn encryptor(store: &str) -> PasswordEncryptor {
         PasswordEncryptor::new(
-            Password {
-                salt: "MDEyMzQ1Njc4OUFCQ0RFRg".to_string(),
-                password: "record-authentication".to_string(),
-                argon2_m_cost: 8,
-                argon2_t_cost: 1,
-                argon2_p_cost: 1,
-            },
+            Arc::new(SecretBytes::from_vec(vec![42; 32])),
             store.to_string(),
             b"database",
         )
@@ -1508,22 +1646,14 @@ mod tests {
     fn record_keys_and_values_use_separate_domain_material() {
         let first = encryptor("first");
         let second = encryptor("second");
-        let master = first
-            .with_key(|key| Ok(<[u8; 32]>::try_from(key).unwrap()))
-            .unwrap();
-        assert_ne!(*first.record_key_material().unwrap(), master);
-        assert_ne!(*first.record_value_material().unwrap(), master);
-        assert_ne!(
-            first.record_key_material().unwrap(),
-            first.record_value_material().unwrap()
-        );
+        let master = <[u8; 32]>::try_from(first.key.as_bytes()).unwrap();
+        assert_ne!(*first.record_key_material(), master);
+        assert_ne!(*first.record_value_material(), master);
+        assert_ne!(first.record_key_material(), first.record_value_material());
+        assert_eq!(*first.record_key_material(), *second.record_key_material());
         assert_eq!(
-            *first.record_key_material().unwrap(),
-            *second.record_key_material().unwrap()
-        );
-        assert_eq!(
-            *first.record_value_material().unwrap(),
-            *second.record_value_material().unwrap()
+            *first.record_value_material(),
+            *second.record_value_material()
         );
     }
 
@@ -1759,5 +1889,318 @@ mod tests {
         // Non-structured PasswordStore metadata remains unpadded for compatibility.
         let legacy = wrapped_info::<DocStore>(&Doc::new()).unwrap();
         assert!(legacy.as_bytes().len() < WRAPPED_INFO_BLOCK);
+    }
+    #[test]
+    fn kdf_work_ceilings_precede_salt_parsing_and_derivation() {
+        for (m, t, p) in [
+            (MAX_ARGON2_M_COST + 1, 1, 1),
+            (8, MAX_ARGON2_T_COST + 1, 1),
+            (128, 1, MAX_ARGON2_P_COST + 1),
+        ] {
+            let mut info = EncryptionInfo::current(m, t, p);
+            info.salt = "invalid!".into();
+            assert!(
+                info.derive_key("password", "test")
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("work ceiling")
+            );
+        }
+        // At the inclusive ceiling validation reaches salt parsing, without
+        // actually allocating a maximum-size Argon2 workspace in this test.
+        let mut info =
+            EncryptionInfo::current(MAX_ARGON2_M_COST, MAX_ARGON2_T_COST, MAX_ARGON2_P_COST);
+        info.salt = "invalid!".into();
+        assert!(
+            info.derive_key("password", "test")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Invalid salt")
+        );
+        for (m, t, p) in [(0, 1, 1), (8, 0, 1), (8, 1, 0), (8, 1, 2)] {
+            let info = EncryptionInfo::current(m, t, p);
+            assert!(
+                info.derive_key("password", "test")
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("Invalid Argon2 parameters")
+            );
+        }
+    }
+
+    #[test]
+    fn kdf_envelope_rejects_unknown_versions_encodings_and_missing_costs() {
+        let good = EncryptionInfo::current(8, 1, 1);
+        for (version, encoding) in [
+            ("v2", Some("raw")),
+            ("v1", None),
+            ("v1", Some("base64-text")),
+            ("v0", Some("raw")),
+            ("v1", Some("unknown")),
+        ] {
+            let mut info = good.clone();
+            info.version = version.into();
+            info.salt_encoding = encoding.map(String::from);
+            assert!(info.derive_key("password", "test").is_err());
+        }
+        for name in ["argon2_m_cost", "argon2_t_cost", "argon2_p_cost"] {
+            let mut json = serde_json::to_value(&good).unwrap();
+            json.as_object_mut().unwrap().remove(name);
+            let missing: EncryptionInfo = serde_json::from_value(json).unwrap();
+            assert!(missing.derive_key("password", "test").is_err());
+        }
+    }
+
+    #[test]
+    fn kdf_cost_doc_fields_reject_wrong_types_and_ranges() {
+        let good = EncryptionInfo::current(8, 1, 1);
+        for name in ["argon2_m_cost", "argon2_t_cost", "argon2_p_cost"] {
+            for value in [
+                Value::Text("8".into()),
+                Value::Int(-1),
+                Value::Int(u32::MAX as i64 + 1),
+            ] {
+                let mut doc: Doc = good.clone().into();
+                doc.set(name, value);
+                assert!(EncryptionInfo::try_from(&doc).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn kdf_key_wrap_rejects_missing_corrupt_and_wrong_size_keys() {
+        let encryption = EncryptionInfo::current(8, 1, 1);
+        let wrapping_key = encryption.derive_key("password", "test").unwrap();
+        let key = [42; 32];
+        let good = PasswordStoreConfig {
+            encryption,
+            wrapped_key: Some(
+                EncryptedFragment::encrypt(wrapping_key.as_bytes(), &key, "test").unwrap(),
+            ),
+            wrapped_config: EncryptedFragment::encrypt(&key, b"metadata", "test").unwrap(),
+        };
+        assert_eq!(good.data_key("password", "test").unwrap().as_bytes(), key);
+        assert!(good.data_key("wrong password", "test").is_err());
+        let mut bad = good.clone();
+        bad.wrapped_key = None;
+        assert!(bad.data_key("password", "test").is_err());
+        let mut bad = good.clone();
+        bad.encryption.version = "v0".into();
+        assert!(bad.data_key("password", "test").is_err());
+        let mut bad = good.clone();
+        bad.wrapped_key.as_mut().unwrap().nonce.pop();
+        assert!(bad.data_key("password", "test").is_err());
+        let mut bad = good.clone();
+        bad.wrapped_key.as_mut().unwrap().ciphertext[0] ^= 1;
+        assert!(bad.data_key("password", "test").is_err());
+        let mut bad = good;
+        bad.wrapped_key =
+            Some(EncryptedFragment::encrypt(wrapping_key.as_bytes(), &[42; 31], "test").unwrap());
+        assert!(bad.data_key("password", "test").is_err());
+    }
+
+    #[tokio::test]
+    async fn declare_inner_shares_the_kdf_upgrade_reservation() {
+        use crate::{
+            Instance, NewAccount,
+            backend::database::InMemory,
+            crdt::Lww,
+            store::{StructuredStore, schema::StructuredType},
+        };
+
+        struct Inner;
+        impl StructuredType for Inner {
+            const TYPE_ID: &'static str = "test/inner:v0";
+            type Data = Lww<u64>;
+            fn grammar(_: &[Doc]) -> Result<Doc> {
+                Ok(Doc::new())
+            }
+        }
+        struct Other;
+        impl StructuredType for Other {
+            const TYPE_ID: &'static str = "test/other:v0";
+            type Data = Lww<u64>;
+            fn grammar(_: &[Doc]) -> Result<Doc> {
+                Ok(Doc::new())
+            }
+        }
+
+        let (_instance, mut owner) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+                .await
+                .unwrap();
+        let key = owner.get_default_key().unwrap();
+        let db = owner.create_database(Doc::new(), &key).await.unwrap();
+        let tx = db.new_transaction().await.unwrap();
+        let mut store = tx
+            .get_store::<PasswordStore<StructuredStore<Inner>>>("secrets")
+            .await
+            .unwrap();
+        store.initialize("password", Doc::new()).await.unwrap();
+        let before = store.get_config().await.unwrap();
+
+        // Stand in for an upgrade paused after reservation, before reading _index.
+        let competing_tx = tx.clone();
+        let reservation = competing_tx.try_reserve_kdf_upgrade("secrets").unwrap();
+        let error = store
+            .declare_inner::<StructuredStore<Other>>(Doc::new())
+            .await
+            .err()
+            .expect("an overlapping declaration must be refused");
+        assert!(
+            error.to_string().contains("retry after it finishes"),
+            "{error}"
+        );
+        let config = tx
+            .get_index()
+            .await
+            .unwrap()
+            .entry("secrets", true)
+            .await
+            .unwrap()
+            .config;
+        assert_eq!(config, before);
+
+        drop(reservation);
+        let mut store = tx
+            .get_store::<PasswordStore<StructuredStore<Inner>>>("secrets")
+            .await
+            .unwrap();
+        store.open("password").unwrap();
+        let declared = store
+            .declare_inner::<StructuredStore<Other>>(Doc::new())
+            .await
+            .unwrap();
+        assert!(declared.is_open());
+    }
+
+    #[test]
+    fn competing_envelopes_are_equivalent_only_for_one_protected_declaration() {
+        let key = [42; 32];
+        let base = PasswordStoreConfig {
+            encryption: EncryptionInfo::current(8, 1, 1),
+            wrapped_config: EncryptedFragment::encrypt(&key, b"metadata", "test").unwrap(),
+            wrapped_key: None,
+        };
+        let wrap = |salt: &str| {
+            let mut config = base.clone();
+            config.encryption.salt = salt.into();
+            let wrapping_key = config.encryption.derive_key("password", "test").unwrap();
+            config.wrapped_key =
+                Some(EncryptedFragment::encrypt(wrapping_key.as_bytes(), &key, "test").unwrap());
+            Doc::from(config)
+        };
+        let a = wrap("MDEyMzQ1Njc4OUFCQ0RFRg");
+        let b = wrap("YWJjZGVmZ2hpamtsbW5vcA");
+        assert_eq!(
+            a.get_literal("wrapped_config"),
+            b.get_literal("wrapped_config")
+        );
+        assert_ne!(a.get_literal("wrapped_key"), b.get_literal("wrapped_key"));
+        assert_ne!(a.get_literal("encryption"), b.get_literal("encryption"));
+        assert!(equivalent_kdf_envelopes(&[]));
+        assert!(equivalent_kdf_envelopes(&[&a]));
+        assert!(equivalent_kdf_envelopes(&[&a, &b]));
+        assert!(equivalent_kdf_envelopes(&[&b, &a, &b]));
+
+        let mut doc = a.clone();
+        doc.set("note", "outer-only");
+        assert!(!equivalent_kdf_envelopes(&[&a, &doc]), "extra member");
+        let mut doc = a.clone();
+        doc.remove_literal("wrapped_key");
+        assert!(!equivalent_kdf_envelopes(&[&a, &doc]), "v0 shape");
+        assert!(!equivalent_kdf_envelopes(&[&doc, &a]), "v0 shape first");
+        let mut encryption = a
+            .get_literal("encryption")
+            .unwrap()
+            .as_doc()
+            .unwrap()
+            .clone();
+        encryption.remove_literal("salt_encoding");
+        let mut doc = a.clone();
+        doc.set("encryption", Value::Doc(encryption));
+        assert!(!equivalent_kdf_envelopes(&[&a, &doc]), "text-salt v1");
+        let mut encryption = a
+            .get_literal("encryption")
+            .unwrap()
+            .as_doc()
+            .unwrap()
+            .clone();
+        encryption.set("version", "v0");
+        let mut doc = a.clone();
+        doc.set("encryption", Value::Doc(encryption));
+        assert!(!equivalent_kdf_envelopes(&[&a, &doc]), "v0 version");
+        let mut encryption = a
+            .get_literal("encryption")
+            .unwrap()
+            .as_doc()
+            .unwrap()
+            .clone();
+        encryption.remove_literal("argon2_m_cost");
+        let mut doc = a.clone();
+        doc.set("encryption", Value::Doc(encryption));
+        assert!(!equivalent_kdf_envelopes(&[&a, &doc]), "omitted cost");
+        let mut doc = a.clone();
+        doc.set(
+            "wrapped_config",
+            Value::Doc(
+                EncryptedFragment::encrypt(&key, b"other metadata", "test")
+                    .unwrap()
+                    .into(),
+            ),
+        );
+        assert!(
+            !equivalent_kdf_envelopes(&[&a, &doc]),
+            "different protected declaration"
+        );
+        let mut doc = a.clone();
+        doc.remove_literal("wrapped_config");
+        assert!(!equivalent_kdf_envelopes(&[&a, &doc]), "malformed");
+        let mut plain = Doc::new();
+        for (name, value) in a.iter_all() {
+            plain.set_literal(name.clone(), value.clone());
+        }
+        assert!(
+            !equivalent_kdf_envelopes(&[&a, &plain]),
+            "non-atomic complete config"
+        );
+
+        let replace = |section: &str, field: &str, value: Value| {
+            let mut doc = a.clone();
+            let mut section_doc = a.get_literal(section).unwrap().as_doc().unwrap().clone();
+            section_doc.set_literal(field, value);
+            doc.set_literal(section, Value::Doc(section_doc));
+            doc
+        };
+        let extra = replace("wrapped_config", "note", "extra fragment member".into());
+        assert!(!equivalent_kdf_envelopes(&[&a, &extra]));
+
+        for (field, value) in [
+            ("argon2_m_cost", (MAX_ARGON2_M_COST + 1).into()),
+            ("argon2_t_cost", (MAX_ARGON2_T_COST + 1).into()),
+            ("argon2_p_cost", (MAX_ARGON2_P_COST + 1).into()),
+            ("argon2_m_cost", 7_u32.into()),
+            ("salt", "invalid salt".into()),
+            ("salt", "YWJjZA".into()), // Decodes to four bytes.
+        ] {
+            let invalid = replace("encryption", field, value);
+            assert!(!equivalent_kdf_envelopes(&[&a, &invalid]), "{field}");
+        }
+
+        let short_nonce = Base64::encode_string(&[0; AES_GCM_NONCE_SIZE - 1]);
+        let short_ciphertext = Base64::encode_string(&[0; AES_GCM_TAG_SIZE]);
+        for (section, field, value) in [
+            ("wrapped_key", "nonce", &short_nonce),
+            ("wrapped_key", "ciphertext", &short_ciphertext),
+            ("wrapped_config", "nonce", &short_nonce),
+            ("wrapped_config", "ciphertext", &short_ciphertext),
+        ] {
+            let invalid = replace(section, field, value.as_str().into());
+            // Check the shape even when every candidate has the same protected metadata.
+            assert!(!equivalent_kdf_envelopes(&[&invalid]), "{section}.{field}");
+        }
     }
 }
