@@ -1203,7 +1203,7 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
     expected.sort();
     for _ in 0..2 {
         let backend = db.open().await.unwrap();
-        assert_eq!(db.versions().await, [(9,)]);
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
         assert_eq!(db.verified_store_tip_rows().await, expected);
         assert_eq!(db.content().await, before);
         assert_eq!(db.verified_index_rows().await, index_before);
@@ -1213,7 +1213,7 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
         );
         db.close_backend(backend).await;
     }
-    // At v9, ordinary reopen must not scan/rebuild the retained frontier.
+    // At the current version, ordinary reopen must not scan/rebuild the retained frontier.
     db.pool
         .execute("DELETE FROM verified_store_tips")
         .await
@@ -1280,7 +1280,7 @@ async fn v7_inconsistent_verified_prefix_rolls_back_v9_migration() {
         .await
         .unwrap();
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(9,)]);
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
     assert_eq!(db.verified_store_tip_rows().await.len(), 2); // _root and data
     db.close_backend(backend).await;
     db.cleanup().await;
@@ -1962,7 +1962,7 @@ async fn sql_current_schema_rejects_missing_scoped_generation() {
 }
 
 #[tokio::test]
-async fn sql_v7_adds_empty_scoped_storage_without_rebuilding_tips_or_index_ancestry() {
+async fn sql_v7_adds_empty_scoped_storage_without_rebuilding_raw_tips_or_index_ancestry() {
     use crate::{backend::VerificationStatus, constants::INDEX};
 
     let Some(db) = TestDatabase::new().await else {
@@ -2006,7 +2006,7 @@ async fn sql_v7_adds_empty_scoped_storage_without_rebuilding_tips_or_index_ances
     for _ in 0..2 {
         let backend = db.open().await.unwrap();
         assert_eq!(backend.scoped_generation().await.unwrap(), 0);
-        assert_eq!(db.versions().await, [(8,)]);
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
         assert_eq!(db.content().await, before);
         assert_eq!(db.verified_index_rows().await, index_before);
         assert_eq!(

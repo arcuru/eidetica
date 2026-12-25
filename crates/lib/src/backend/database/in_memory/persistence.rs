@@ -706,7 +706,7 @@ mod non_failed_tests {
                 .unwrap()
         );
         let original = serde_json::to_value(&backend).unwrap();
-        for version in [2, 3, PERSISTENCE_VERSION] {
+        for version in [2, 3, 4, PERSISTENCE_VERSION] {
             let mut value = original.clone();
             value["_v"] = version.into();
             if version == 3 {
@@ -715,7 +715,10 @@ mod non_failed_tests {
                     "the divergent experimental v3 layout is not a mainline fixture"
                 );
             }
-            if version < PERSISTENCE_VERSION {
+            if version < 5 {
+                value.as_object_mut().unwrap().remove("scoped");
+            }
+            if version < 4 {
                 value.as_object_mut().unwrap().remove("non_failed");
             }
             if version == 2 {
