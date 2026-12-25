@@ -163,12 +163,24 @@ the client drops its write half, marks the connection dead, and clears pending
 waiters. A subsequent request cannot append bytes to an incomplete JSON frame.
 Callers must reconnect rather than reuse that stream.
 
+When the writer is busy, a connection-runtime task waits for it and writes
+the frame so a suspended caller cannot reserve the next turn indefinitely.
+Cancellation while queued withdraws the request before submission.
+Ordinary authenticated database calls hold login admission through the frame
+write, not through the response wait. The daemon processes frames in order, so
+a later login cannot change the session used for an earlier frame.
 Once the frame is completely written, dropping only the response wait leaves its
 FIFO slot in place. The reader consumes that response even when its caller is gone,
 so the next response cannot be delivered to the wrong request. Other requests can
-continue using the connection. Neither case rolls back already-dispatched server
-work or proves that a remote operation did not commit; retry must reconcile
-persisted state rather than assume cancellation undid it.
+normally continue using the connection. Login proof is an exception: cancellation
+during proof or before the client finishes installing the session retires the
+connection. The daemon may already have
+accepted the proof, so disconnect is the fallback for abandoned grants and watches.
+A definitive proof rejection leaves the connection available for retry.
+
+Neither cancellation case rolls back already-dispatched server work or proves
+that a remote operation did not commit; retry must reconcile persisted state
+rather than assume cancellation undid it.
 
 ## Security Model
 
@@ -267,7 +279,7 @@ Operations deliberately **not** exposed over the wire — `update_verification_s
 
 `update_verification_status` is off-wire **by design, not just for tidiness**: verification is a local trust decision. If a client could set it over the socket, a client (or anything that reached the socket) could assert "this entry is `Verified`" without the server having validated it — exactly the caller-asserted-status hole the storage API was hardened to close. So the daemon's Instance owns verification: it stores everything `Unverified` and runs `Database::verify()` itself. The frontier/`allow_unverified` distinction is applied by the daemon-side `Database`, and each handle explicitly selects its read scope without changing the daemon's verification decisions.
 
-`DatabaseOp::required_permission()` reports roles: Write for `SubmitSignedEntry` (advisory; the server verifies the signed Entry instead), Admin for `SetInstanceMetadata` (gated against `_databases` instead of `root_id`), and Read for every other variant (advisory for `UnsubscribeWrites`, which checks subscription ownership instead). The tree gate checks capability classes, not permission priority. The match is exhaustive, so a new operation cannot inherit Read by falling through.
+`DatabaseOp::required_permission()` reports roles: Write for `TryAcquireLease` and `SubmitSignedEntry` (advisory for signed submits; the server verifies the signed Entry instead), Admin for `SetInstanceMetadata` (gated against `_databases` instead of `root_id`), and Read for every other variant (advisory for unsubscribe and lease cleanup operations, which check ownership instead). The tree gate checks capability classes, not permission priority. The match is exhaustive, so a new operation cannot inherit Read by falling through.
 
 Published views and private builds use opaque random tokens stored only in the connection context. Every use rechecks the authenticated user, the database, and the connection. Disconnect, explicit abort, and bounded idle expiry delete unpublished private builds. The unchanged 64 MiB frame cap is enforced per request and response, so multi-record state is paged or chunked and a single record that cannot fit is refused with `RecordTooLarge`.
 
@@ -632,3 +644,75 @@ This is a **fully trusted local-client** v1. Filesystem access to the socket gra
 - **PAKE for network transport**: `TrustedLogin` is safe only because the socket is filesystem-gated. A network transport must replace it with a password-authenticated key exchange.
 - **Sync delegation**: as above.
 - **Derived-key caching**: cache the Argon2id-derived encryption key in an OS secret store with a TTL, evolving the daemon into an ssh-agent-like key agent to eliminate repeated password prompts for CLI tools.
+
+## Lease coordination
+
+Leases extend service v0.1 without changing its handshake. A v0.1 daemon without leases returns `Unsupported` for the lease operation; other calls on that connection remain usable.
+
+`Database::local_lease` uses one live Instance's in-memory registry, keyed by
+`(database root, opaque name)`. Connections to the same daemon share its
+registry; separate Instances and daemons do not share or replicate lease state.
+A synchronous registry mutex serializes acquire, release, status and watch
+registration; it is never held across an await.
+This registry is separate from CRDT storage and per-tree write locks. A key's
+state is discarded once it has neither a grant nor a watch, so its generation
+can reset between watches.
+The trusted-local service has no quota on active grants or watches. Memory
+grows with both, even though each watch's pending frames are bounded. Lease
+changes fan out synchronously under the registry mutex; disconnect cleanup
+also holds it while reclaiming that connection's watches and grants and
+notifying surviving watchers. These costs are not bounded against untrusted
+clients.
+
+`DatabaseOp::{LeaseStatus, WatchLease, TryAcquireLease}` use the authenticated
+wrapper and session-keyset identity resolution.
+Unlike creation flows, their permission gate requires an existing root.
+Status/watch require Read; acquisition requires Write.
+Read is checked when the watch is registered, not when each change is delivered.
+Existing watches continue to receive lease changes after permission revocation
+or failed re-login until they are removed or the connection closes. Fresh status
+and watch requests still require a valid session with Read permission.
+`ReleaseLease` checks the same connection's active random grant ID instead of
+current database permission.
+`UnwatchLease` likewise checks a connection-owned watch, so revocation cannot
+strand cleanup.
+Cleanup sends no identity hint. The daemon uses the authenticated session at
+dispatch, so cleanup need not wait for a caller to resume a login or key
+registration. Logging in again does not change the connection's ownership.
+`ConnectionGuard` removes that connection's watches and releases its grants on every exit.
+Connection owners are random IDs, not usernames or counters shared by separate servers.
+The reader can retire grants while an earlier request is still being dispatched.
+If unread requests fill the read-ahead queue, early retirement relies on the
+Unix readiness backend reporting read-close separately from readability. This
+case is tested on Linux; if a backend delays that indication, cleanup can wait
+until the reader drains queued input and observes EOF. The readiness recheck
+interval is not a disconnect deadline or a lease timeout.
+
+Watch registration queues its initial `Notification::LeaseChanged` and returns
+status under the same registry lock.
+The bounded notification lane pins the initial notification and coalesces pending
+updates per watch. The response and notification can arrive in either order.
+The client registers its keyed watch before sending the request, then reconciles
+initial response and notifications by generation, keeping the newer observation.
+Lease notifications update coalescing watch channels directly in the reader;
+user callbacks do not block that reader.
+Dropped watches remove local routing synchronously. Background release and
+unwatch run on the connection runtime. They reserve the next frame and wait for
+all earlier replies (including abandoned calls) before starting the cleanup timeout.
+A silent peer can stall this drain and all later writes indefinitely because
+cleanup holds the writer while draining. The timeout covers only the
+cleanup exchange, not the wait for earlier replies.
+A cancelled watch sends an unwatch only if the daemon confirms registration.
+If a login failed or a challenge is awaiting proof, the reader records rejected
+cleanup before delivering the authentication error. It retries the exact ID
+on the next successful proof on that socket, even if neither the explicit
+release nor the login caller has resumed. A timeout or unexpected reply
+retires the socket so the daemon can run disconnect cleanup.
+Cancelled acquisitions retain a cleanup token until their response is consumed,
+so an abandoned grant is released even if its response had already been delivered.
+
+There is no server-side blocking acquisition.
+`Lease::wait_acquire` subscribes, tries and retries after changes on the client.
+Guard loss follows connection death without automatic reconnect or reacquisition.
+Embedded use runs the same registry with one implicit owner and weak Instance handles.
+No lease entries, TTLs, renewal, durable fencing or write rejection are implemented.

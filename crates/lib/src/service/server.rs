@@ -8,11 +8,12 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixListener;
+use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
@@ -29,6 +30,7 @@ use crate::backend::{
 use crate::database::{Database, store_tips::StoreTipObservation};
 use crate::entry::ID;
 use crate::instance::{WriteCallback, WriteSource};
+use crate::lease::{LeaseKey, LeaseOwner, invalid_grant, is_database_root, validate_name};
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
     AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MAX_FRAME_SIZE, MergeState,
@@ -38,6 +40,7 @@ use crate::service::protocol::{
 };
 use crate::state::{StateAdmission, StateError, StateReader};
 use crate::sync::{SyncError, protocol::SyncTreeRequest};
+use uuid::Uuid;
 
 mod notifications;
 use notifications::{NotificationLane, Registration};
@@ -80,6 +83,8 @@ struct Subscription {
 /// Per-connection notification lane and session capabilities.
 struct ConnectionContext {
     conn_id: ConnectionId,
+    lease_owner: LeaseOwner,
+    retired: AtomicBool,
     notifications: Arc<NotificationLane>,
     instance: Instance,
     subscribed: std::sync::Mutex<HashMap<u64, Subscription>>,
@@ -159,8 +164,13 @@ struct ConnectionGuard {
     ctx: Arc<ConnectionContext>,
 }
 
-impl Drop for ConnectionGuard {
-    fn drop(&mut self) {
+impl ConnectionGuard {
+    // The reader and dispatch are polled by the same task. No await separates
+    // the final retirement check from publishing a grant or subscription.
+    fn retire(&self) {
+        if self.ctx.retired.swap(true, Ordering::Relaxed) {
+            return;
+        }
         let subs = std::mem::take(&mut *self.ctx.subscribed_lock());
         if !subs.is_empty() {
             tracing::debug!(
@@ -170,6 +180,17 @@ impl Drop for ConnectionGuard {
             );
         }
         drop(subs);
+        self.ctx
+            .instance
+            .lease_registry()
+            .disconnect(self.ctx.lease_owner);
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.retire();
+        // Started operations can still consume or create staging tokens after EOF.
         let staging = std::mem::take(&mut *self.ctx.staging.lock().unwrap())
             .into_values()
             .filter(|value| !value.published)
@@ -378,7 +399,7 @@ impl ServiceServer {
                             let capabilities = self.capabilities.clone();
                             let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                             handlers.spawn(async move {
-                                if let Err(e) = handle_connection(stream, instance, conn_id, staging_idle_ttl, published_view_idle_ttl, capabilities).await {
+                                if let Err(e) = handle_connection(stream.into_split(), instance, conn_id, staging_idle_ttl, published_view_idle_ttl, capabilities).await {
                                     tracing::debug!(conn_id, "Connection handler error: {e}");
                                 }
                             });
@@ -649,6 +670,17 @@ impl Drop for BoundSocket {
     }
 }
 
+/// Observe peer shutdown without consuming the next frame. While unread data
+/// keeps READABLE latched, recheck for a separate read-close event (epoll
+/// RDHUP / kqueue EOF) without spinning. Only queue pressure needs this path;
+/// elapsed time alone never retires a connection.
+async fn wait_for_read_close(reader: &OwnedReadHalf) -> std::io::Result<()> {
+    while !reader.ready(Interest::READABLE).await?.is_read_closed() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 /// Handle a single client connection.
 ///
 /// The request loop and writer run concurrently within this handler. The
@@ -658,15 +690,13 @@ impl Drop for BoundSocket {
 /// Handshake I/O runs inline before either loop starts, including when the
 /// peer's version does not match.
 async fn handle_connection(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    (mut reader, mut writer): (OwnedReadHalf, impl AsyncWrite + Unpin + Send + 'static),
     instance: Instance,
     conn_id: ConnectionId,
     staging_idle_ttl: Duration,
     published_view_idle_ttl: Duration,
     capabilities: Capabilities,
 ) -> crate::Result<()> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-
     // 1. Read and validate handshake (inline writer, no channel yet).
     let handshake: crate::service::protocol::Handshake = match read_frame(&mut reader).await? {
         Some(h) => h,
@@ -705,6 +735,8 @@ async fn handle_connection(
     let notifications = Arc::new(NotificationLane::default());
     let ctx = Arc::new(ConnectionContext {
         conn_id,
+        lease_owner: LeaseOwner::Connection(Uuid::new_v4()),
+        retired: AtomicBool::new(false),
         notifications: notifications.clone(),
         instance: instance.clone(),
         subscribed: std::sync::Mutex::new(HashMap::new()),
@@ -716,24 +748,42 @@ async fn handle_connection(
     let guard = ConnectionGuard { ctx: ctx.clone() };
 
     let requests = async move {
-        let mut state = ConnectionState::PreAuth;
-        let result: crate::Result<()> = async {
-            loop {
-                // A writer failure may end an idle read, but not cancel a
-                // dispatched request or interrupt an expiry cleanup.
-                let frame = ctx
-                    .with_staging_expiry(async {
-                        tokio::select! {
+        // Reserve before reading: at most one frame ahead of serial dispatch.
+        // A half-close retires ownership but must still drain buffered requests
+        // and their replies. Only writer failure interrupts the read loop.
+        let (tx, mut rx) = mpsc::channel::<IncomingRequest>(1);
+        let read = async {
+            let result: crate::Result<()> = tokio::select! {
+                biased;
+                _ = response_tx.closed() => Ok(()),
+                result = async {
+                    loop {
+                        let slot = tokio::select! {
                             biased;
-                            _ = response_tx.closed() => Ok(None),
-                            frame = read_frame(&mut reader) => frame,
-                        }
-                    })
-                    .await?;
-                let request: IncomingRequest = match frame {
-                    Some(req) => req,
-                    None => break, // Clean EOF or writer exited.
-                };
+                            slot = tx.reserve() => slot,
+                            closed = wait_for_read_close(&reader), if !ctx.retired.load(Ordering::Relaxed) => {
+                                closed?;
+                                guard.retire();
+                                continue;
+                            }
+                        };
+                        let Ok(slot) = slot else { break };
+                        let Some(request) = read_frame(&mut reader).await? else { break };
+                        slot.send(request);
+                    }
+                    Ok(())
+                } => result,
+            };
+            guard.retire();
+            drop(tx);
+            result
+        };
+        let serve = async {
+            let mut state = ConnectionState::PreAuth;
+            while let Some(request) = ctx.with_staging_expiry(rx.recv()).await {
+                if response_tx.is_closed() {
+                    break;
+                }
                 let response = match request {
                     IncomingRequest::Known(request) => {
                         dispatch(&instance, &mut state, &ctx, *request).await
@@ -744,10 +794,8 @@ async fn handle_connection(
                     break; // Writer exited.
                 }
             }
-            Ok(())
-        }
-        .await;
-        // Release every watch before draining responses on a peer half-close.
+        };
+        let (result, ()) = tokio::join!(read, serve);
         drop(guard);
         drop(response_tx);
         result
@@ -1053,6 +1101,14 @@ async fn dispatch_inner(
                 identity,
                 op,
             } = *inner;
+            if let Some(name) = op.lease_name() {
+                validate_name(name)?;
+            }
+            let is_lease = op.lease_name().is_some();
+            let lease_cleanup = matches!(
+                op,
+                DatabaseOp::ReleaseLease { .. } | DatabaseOp::UnwatchLease { .. }
+            );
 
             // Submit is verification-gated, not session-gated.
             //
@@ -1120,23 +1176,31 @@ async fn dispatch_inner(
                 .await?;
             } else if !is_submit
                 && !has_own_read_gate
+                && !lease_cleanup
                 && !matches!(op, DatabaseOp::UnsubscribeWrites { .. })
             {
-                let require_existing = matches!(
-                    &op,
-                    DatabaseOp::BeginStoreStateStaging { .. }
-                        | DatabaseOp::StageStoreStateRecords { .. }
-                        | DatabaseOp::PublishStoreState { .. }
-                        | DatabaseOp::AbortStoreState { .. }
-                        | DatabaseOp::TryVerifiedStoreSnapshot { .. }
-                        | DatabaseOp::VerifiedIndexParents { .. }
-                );
+                // Check the root before the permission gate's snapshot lookup:
+                // even an absent tree can populate the tip cache.
+                let required = op.required_permission();
+                if is_lease && !is_database_root(instance, &root_id).await {
+                    return Err(tree_permission_denied(&root_id, &acting_pubkey, required));
+                }
+                let require_existing = is_lease
+                    || matches!(
+                        &op,
+                        DatabaseOp::BeginStoreStateStaging { .. }
+                            | DatabaseOp::StageStoreStateRecords { .. }
+                            | DatabaseOp::PublishStoreState { .. }
+                            | DatabaseOp::AbortStoreState { .. }
+                            | DatabaseOp::TryVerifiedStoreSnapshot { .. }
+                            | DatabaseOp::VerifiedIndexParents { .. }
+                    );
                 gate_tree_permission(
                     instance,
                     &acting_pubkey,
                     &identity,
                     &root_id,
-                    op.required_permission(),
+                    required,
                     require_existing,
                 )
                 .await?;
@@ -1212,7 +1276,84 @@ async fn dispatch_database_op(
     root_id: ID,
     op: DatabaseOp,
 ) -> crate::Result<ServiceResponse> {
+    if matches!(
+        op,
+        DatabaseOp::TryAcquireLease { .. } | DatabaseOp::WatchLease { .. }
+    ) && ctx.retired.load(Ordering::Relaxed)
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+    }
     match op {
+        DatabaseOp::LeaseStatus { name } => Ok(ServiceResponse::LeaseStatus(
+            instance.lease_registry().status(&LeaseKey {
+                root: root_id,
+                name,
+            }),
+        )),
+        DatabaseOp::TryAcquireLease { name } => {
+            let (response, _) = instance.lease_registry().acquire(
+                &LeaseKey {
+                    root: root_id,
+                    name,
+                },
+                ctx.lease_owner,
+            );
+            Ok(ServiceResponse::LeaseAcquired(response))
+        }
+        DatabaseOp::ReleaseLease { name, grant_id } => {
+            if !instance.lease_registry().release(
+                &LeaseKey {
+                    root: root_id,
+                    name,
+                },
+                ctx.lease_owner,
+                grant_id,
+            ) {
+                return Err(invalid_grant());
+            }
+            Ok(ServiceResponse::Ok)
+        }
+        DatabaseOp::WatchLease { name, watch_id } => {
+            let key = LeaseKey {
+                root: root_id,
+                name,
+            };
+            let event_key = key.clone();
+            let lane = ctx.notifications.clone();
+            let registration = lane.register();
+            let status = instance.lease_registry().watch(
+                &key,
+                ctx.lease_owner,
+                watch_id,
+                Arc::new(move |status| {
+                    // Keep the full registration alive until the registry removes the watch.
+                    let registration = &registration;
+                    lane.offer(
+                        registration.key,
+                        Notification::LeaseChanged {
+                            root_id: event_key.root.clone(),
+                            name: event_key.name.clone(),
+                            watch_id,
+                            status,
+                        },
+                    );
+                }),
+            );
+            Ok(ServiceResponse::LeaseStatus(status))
+        }
+        DatabaseOp::UnwatchLease { name, watch_id } => {
+            if !instance.lease_registry().unwatch(
+                &LeaseKey {
+                    root: root_id,
+                    name,
+                },
+                ctx.lease_owner,
+                watch_id,
+            ) {
+                return Err(invalid_grant());
+            }
+            Ok(ServiceResponse::Ok)
+        }
         DatabaseOp::ResolveStoreState { request } => {
             let request = session_store_state_request(request, login_id, &root_id)?;
             let view = match instance.backend().resolve_store_state(&request).await? {
@@ -1624,6 +1765,9 @@ async fn dispatch_database_op(
                     async { Ok(()) }
                 })
                 .await?;
+            if ctx.retired.load(Ordering::Relaxed) {
+                return Err(std::io::Error::from(std::io::ErrorKind::NotConnected).into());
+            }
             // The per-connection request loop is serial. The watch's worker
             // orders initial delivery and later frames outside the tree lock.
             ctx.subscribed_lock().insert(
@@ -2036,6 +2180,18 @@ async fn handle_ticket_bootstrap(
     Ok(ServiceResponse::TicketBootstrapOutcome(outcome))
 }
 
+fn tree_permission_denied(tree_id: &ID, pubkey: &PublicKey, required: Permission) -> crate::Error {
+    let role = match required {
+        Permission::Read => "Read",
+        Permission::Write(_) => "Write",
+        Permission::Admin(_) => "Admin",
+    };
+    AuthError::PermissionDenied {
+        reason: format!("tree {tree_id}: pubkey {pubkey} not permitted for {role}"),
+    }
+    .into()
+}
+
 /// Resolve `pubkey`'s permission against `tree_id`'s `auth_settings` and reject
 /// the request if the resolved level doesn't cover `required`.
 ///
@@ -2075,16 +2231,7 @@ async fn gate_tree_permission(
     required: Permission,
     require_existing: bool,
 ) -> crate::Result<()> {
-    let role = match required {
-        Permission::Read => "Read",
-        Permission::Write(_) => "Write",
-        Permission::Admin(_) => "Admin",
-    };
-    let denied = || {
-        crate::Error::Auth(Box::new(AuthError::PermissionDenied {
-            reason: format!("tree {tree_id}: pubkey {pubkey} not permitted for {role}"),
-        }))
-    };
+    let denied = || tree_permission_denied(tree_id, pubkey, required);
 
     if !instance.has_database(tree_id).await {
         return if require_existing {
@@ -2157,8 +2304,7 @@ mod tests {
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tokio::io::ReadBuf;
-    use tokio::net::UnixStream;
+    use tokio::net::unix::OwnedWriteHalf;
     use tokio::sync::oneshot;
 
     use crate::backend::database::InMemory;
@@ -2167,20 +2313,10 @@ mod tests {
 
     // Fail the first ordinary reply write, without closing the underlying socket.
     struct ReplyIo {
-        stream: UnixStream,
+        stream: OwnedWriteHalf,
         handshake_flushed: bool,
         shutdown_after_fault: Option<oneshot::Sender<()>>,
         failed_reply: bool,
-    }
-
-    impl AsyncRead for ReplyIo {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.stream).poll_read(cx, buf)
-        }
     }
 
     impl AsyncWrite for ReplyIo {
@@ -2222,30 +2358,41 @@ mod tests {
     async fn sdk_reply_connection(
         shutdown_after_fault: Option<oneshot::Sender<()>>,
     ) -> (RemoteConnection, tokio::task::JoinHandle<crate::Result<()>>) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("reply.sock");
-        let listener = UnixListener::bind(&path).unwrap();
         let (instance, _admin) = Instance::create_backend(
             Box::new(InMemory::new()),
             crate::NewAccount::passwordless("admin"),
         )
         .await
         .unwrap();
+        sdk_connection(instance, shutdown_after_fault).await
+    }
+
+    async fn sdk_connection(
+        instance: Instance,
+        shutdown_after_fault: Option<oneshot::Sender<()>>,
+    ) -> (RemoteConnection, tokio::task::JoinHandle<crate::Result<()>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reply.sock");
+        let listener = UnixListener::bind(&path).unwrap();
         let handler = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
+            let (reader, stream) = stream.into_split();
             handle_connection(
-                ReplyIo {
-                    stream,
-                    handshake_flushed: false,
-                    shutdown_after_fault,
-                    failed_reply: false,
-                },
+                (
+                    reader,
+                    ReplyIo {
+                        stream,
+                        handshake_flushed: false,
+                        shutdown_after_fault,
+                        failed_reply: false,
+                    },
+                ),
                 instance,
                 1,
                 TOKEN_IDLE_TTL,
                 TOKEN_IDLE_TTL,
                 Capabilities {
-                    credentials: false,
+                    credentials: true,
                     state_admission: None,
                 },
             )
@@ -2253,6 +2400,138 @@ mod tests {
         });
         let client = RemoteConnection::connect(path).await.unwrap();
         (client, handler)
+    }
+
+    #[tokio::test]
+    async fn test_invalid_lease_roots_do_not_populate_tip_cache() {
+        use crate::{crdt::Doc, store::DocStore};
+
+        let (instance, mut admin) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            crate::NewAccount::passwordless("admin"),
+        )
+        .await
+        .unwrap();
+        let signer = admin.get_default_key().unwrap();
+        let db = admin.create_database(Doc::new(), &signer).await.unwrap();
+        let tx = db.new_transaction().await.unwrap();
+        tx.get_store::<DocStore>("content")
+            .await
+            .unwrap()
+            .set("value", 1_i64)
+            .await
+            .unwrap();
+        let child = tx.commit().await.unwrap();
+        let engine = instance.require_local_engine().unwrap();
+        let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        let is_cached = |root: &ID| memory.inner.read().unwrap().tips.contains_key(root);
+        let (client, handler) = sdk_connection(instance, None).await;
+        client.trusted_login("admin", "").await.unwrap();
+
+        for root in [ID::from_bytes("missing lease root"), child] {
+            assert!(!is_cached(&root), "fixture must start uncached: {root}");
+            let key = LeaseKey {
+                root,
+                name: "runtime".into(),
+            };
+            let result = client.lease_status(&key, None).await;
+            assert!(
+                !is_cached(&key.root),
+                "cached invalid lease root: {}",
+                key.root
+            );
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("[auth::PermissionDenied]"),
+                "{err}"
+            );
+        }
+        drop(client);
+        handler.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_lease_disconnect_during_blocked_dispatch() {
+        use crate::crdt::Doc;
+        use crate::lease::LeaseAcquireResponse::{Granted, Held};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (path, _stop, _server, instance) = start_test_server().await;
+            let mut admin = instance.login_account("admin", "").await.unwrap();
+            let signer = admin.get_default_key().unwrap();
+            let db = admin.create_database(Doc::new(), &signer).await.unwrap();
+            let other = admin.create_database(Doc::new(), &signer).await.unwrap();
+            let key = LeaseKey {
+                root: db.root_id().clone(),
+                name: "runtime".into(),
+            };
+            let (owner, handler) = sdk_connection(instance.clone(), None).await;
+            let standby = RemoteConnection::connect(path).await.unwrap();
+            owner.trusted_login("admin", "").await.unwrap();
+            standby.trusted_login("admin", "").await.unwrap();
+            assert!(matches!(
+                owner.lease_acquire(&key, None).await.unwrap(),
+                Granted { .. }
+            ));
+
+            // Watch installation takes this tree's mutation lock. Wait for the
+            // server to take its own reference, not just for a client send.
+            let lock = instance.tree_lock(other.root_id());
+            let blocked = lock.lock().await;
+            let before = Arc::strong_count(&lock);
+            let client = owner.clone();
+            let subscribe = tokio::spawn(async move {
+                client
+                    .request_ok(ServiceRequest::AuthenticatedDb(Box::new(
+                        AuthenticatedDbRequest {
+                            root_id: other.root_id().clone(),
+                            identity: client.session_identity().unwrap(),
+                            op: DatabaseOp::SubscribeWrites {
+                                subscription_id: 1,
+                                scope: ReadScope::Verified,
+                            },
+                        },
+                    )))
+                    .await
+            });
+            while Arc::strong_count(&lock) == before {
+                tokio::task::yield_now().await;
+            }
+            // Fill the single lookahead slot and leave another complete frame
+            // unread in the socket. Neither request can get a response yet.
+            let queued = [owner.clone(), owner.clone()]
+                .map(|client| tokio::spawn(async move { client.get_instance_metadata().await }));
+            owner.wait_for_written_requests(3).await;
+            // Leave the full queue and unread frame in place across several
+            // readiness rechecks. No further traffic comes from the holder.
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(125)).await;
+                assert!(matches!(
+                    standby.lease_acquire(&key, None).await.unwrap(),
+                    Held(_)
+                ));
+            }
+            owner.retire();
+            for request in queued {
+                assert!(request.await.unwrap().is_err());
+            }
+            let grant_id = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Granted { grant_id } = standby.lease_acquire(&key, None).await.unwrap() {
+                        break grant_id;
+                    }
+                }
+            })
+            .await
+            .expect("disconnect did not release the lease while dispatch was blocked");
+            assert!(!handler.is_finished());
+            drop(blocked);
+            assert!(subscribe.await.unwrap().is_err());
+            let _ = handler.await.unwrap(); // The retired socket may reject the reply.
+            standby.lease_release(&key, grant_id).await.unwrap();
+        })
+        .await
+        .expect("blocked dispatch did not finish");
     }
 
     #[tokio::test]
@@ -2377,6 +2656,8 @@ mod tests {
 
         let ctx = ConnectionContext {
             conn_id: 0,
+            lease_owner: LeaseOwner::Connection(Uuid::new_v4()),
+            retired: AtomicBool::new(false),
             notifications: Arc::default(),
             instance: instance.clone(),
             subscribed: Default::default(),

@@ -186,6 +186,7 @@ pub(crate) struct InstanceInternal {
     /// Serialize tree mutation, selected-frontier publication and registration.
     /// No guard is held while invoking or awaiting application callbacks.
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
+    leases: crate::lease::LeaseRegistry,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -742,6 +743,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            leases: crate::lease::LeaseRegistry::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -938,6 +940,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            leases: crate::lease::LeaseRegistry::default(),
         });
         Ok(Self { inner })
     }
@@ -994,6 +997,7 @@ impl Instance {
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
+                leases: crate::lease::LeaseRegistry::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1027,6 +1031,7 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            leases: crate::lease::LeaseRegistry::default(),
         });
 
         let instance = Self { inner };
@@ -1057,6 +1062,10 @@ impl Instance {
         .await?;
 
         Ok((instance, user))
+    }
+
+    pub(crate) fn lease_registry(&self) -> &crate::lease::LeaseRegistry {
+        &self.inner.leases
     }
 
     /// Get a reference to the backend seam.
