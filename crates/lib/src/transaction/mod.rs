@@ -838,10 +838,9 @@ impl Transaction {
         Ok(crate::backend::RecordPage { records, next })
     }
 
-    /// The corrective fallback deliberately folds captured history directly.
-    /// It must not re-enter opaque caching after a row-cache refusal. This is
-    /// not the bounded-history/streaming implementation.
-    async fn record_history_doc(&self, store: &str) -> Result<Doc> {
+    /// Fold captured Doc history directly, without reading or publishing a
+    /// derived cache. Does not include staged writes.
+    pub(crate) async fn historical_doc_uncached(&self, store: &str) -> Result<Doc> {
         self.init_subtree_parents(store).await?;
         let parents = self
             .entry_builder
@@ -860,7 +859,7 @@ impl Transaction {
     }
 
     async fn record_get_from_history(&self, store: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let state = self.record_history_doc(store).await?;
+        let state = self.historical_doc_uncached(store).await?;
         Ok(state
             .get(std::str::from_utf8(key).map_err(|error| {
                 TransactionError::StoreDeserializationFailed {
@@ -879,7 +878,7 @@ impl Transaction {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<crate::backend::RecordPage> {
-        let state = self.record_history_doc(store).await?;
+        let state = self.historical_doc_uncached(store).await?;
         let mut projected = RecordMutations::new();
         projection.project_delta(&state, &mut projected)?;
         let mutations = self

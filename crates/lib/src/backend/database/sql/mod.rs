@@ -41,6 +41,7 @@ pub mod schema;
 pub use maintenance::SqliteCheckpoint;
 
 use std::any::Any;
+use std::collections::BTreeMap;
 #[cfg(feature = "sqlite")]
 use std::fs::{File, OpenOptions, TryLockError};
 #[cfg(feature = "sqlite")]
@@ -1457,6 +1458,10 @@ impl BackendImpl for SqlxBackend {
 
     async fn all_roots(&self) -> Result<Vec<ID>> {
         storage::all_roots(self).await
+    }
+
+    async fn entry_storage_bytes(&self) -> Result<BTreeMap<ID, u64>> {
+        storage::entry_storage_bytes(self).await
     }
 
     async fn find_merge_base(

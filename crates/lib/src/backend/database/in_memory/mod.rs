@@ -1121,6 +1121,10 @@ impl BackendImpl for InMemory {
         Ok(roots)
     }
 
+    async fn entry_storage_bytes(&self) -> Result<BTreeMap<ID, u64>> {
+        storage::entry_storage_bytes(&self.inner.read().unwrap())
+    }
+
     async fn find_merge_base(
         &self,
         tree: &ID,

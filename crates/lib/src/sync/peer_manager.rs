@@ -3,6 +3,8 @@
 //! This module handles all peer registration, status tracking, and tree-peer
 //! sync relationships. It operates on the sync tree but doesn't own it.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use tracing::{debug, info};
 
 use super::{
@@ -11,8 +13,13 @@ use super::{
     route::is_http,
 };
 use crate::{
-    Error, Result, Transaction, auth::crypto::PublicKey, crdt::doc::path, entry::ID,
-    instance::settings_merge::merge_sync_settings, store::DocStore, sync::PeerId,
+    Database, Error, Instance, Result, Transaction,
+    auth::crypto::PublicKey,
+    crdt::doc::{Value, path},
+    entry::ID,
+    instance::settings_merge::merge_sync_settings,
+    store::DocStore,
+    sync::PeerId,
 };
 
 /// Private constants for peer management subtree names
@@ -20,6 +27,52 @@ pub(super) const PEERS_SUBTREE: &str = "peers"; // Maps peer pubkey -> PeerInfo
 pub(super) const TREES_SUBTREE: &str = "trees"; // Maps tree ID -> list of peer pubkeys
 pub(super) const DEPENDENCIES_SUBTREE: &str = "dependencies"; // Maps parent tree -> delegated database roots
 const CONFIGURED_HTTP: &str = "configured_http";
+
+/// Read one durable graph cut without loading Sync, running verification, or
+/// publishing a derived cache. Unlike the best-effort sync settings lookups,
+/// malformed records must fail the caller's attribution report.
+pub(crate) async fn recorded_dependency_graph(
+    instance: &Instance,
+    sync_id: &ID,
+) -> Result<BTreeMap<ID, BTreeSet<ID>>> {
+    let backend = instance.require_local_engine()?;
+    let db = Database::open(instance, sync_id).await?;
+    let snapshot = backend.verified_snapshot(sync_id).await?;
+    if snapshot.is_empty() || backend.non_failed_snapshot(sync_id).await? != snapshot {
+        return Err(
+            SyncError::InvalidData("no complete verified dependency graph cut".into()).into(),
+        );
+    }
+    let tx = db.new_transaction_at(&snapshot).await?;
+    let doc = tx.historical_doc_uncached(DEPENDENCIES_SUBTREE).await?;
+    doc.iter()
+        .map(|(parent, value)| {
+            let malformed =
+                || SyncError::InvalidData(format!("invalid dependency record for {parent}"));
+            let Value::Doc(record) = value else {
+                return Err(malformed().into());
+            };
+            let Some(Value::Text(json)) = record.get_literal("database_ids") else {
+                return Err(malformed().into());
+            };
+            let parse_root = |s: &str| -> Result<ID> {
+                let id = ID::parse(s)?;
+                if id.is_empty() || id.to_string() != s {
+                    return Err(malformed().into());
+                }
+                Ok(id)
+            };
+            let children: Vec<String> = serde_json::from_str(json).map_err(|_| malformed())?;
+            Ok((
+                parse_root(parent)?,
+                children
+                    .iter()
+                    .map(|id| parse_root(id))
+                    .collect::<Result<_>>()?,
+            ))
+        })
+        .collect()
+}
 
 /// Internal peer manager for the sync module.
 ///
@@ -863,6 +916,176 @@ mod tests {
         Database, Instance, NewAccount, auth::crypto::PrivateKey, backend::database::InMemory,
         crdt::Doc,
     };
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn storage_report_reads_durable_graph_without_starting_sync() -> Result<()> {
+        use crate::{
+            account::{
+                AccountStatus, StorageReasonKind, StorageRetainer, SyncSettings, local_logins,
+            },
+            backend::database::Sqlite,
+            sync::Sync,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("storage.sqlite");
+        let (before, ids) = {
+            let (instance, mut steve) = Instance::create_backend(
+                Box::new(Sqlite::open(&db_path).await?),
+                NewAccount::passwordless("steve"),
+            )
+            .await?;
+            let key = steve.get_default_key()?;
+            let signing_key = steve.get_signing_key(&key)?;
+            let named = |name: &str| {
+                let mut settings = Doc::new();
+                settings.set("name", name);
+                settings
+            };
+            let identity = steve.create_identity("identity", &key).await?;
+            let start = steve.create_database(named("start"), &key).await?;
+            let leaf = Database::create(&instance, signing_key.clone(), named("leaf")).await?;
+            steve
+                .track_database(leaf.root_id(), &key, SyncSettings::disabled())
+                .await?;
+
+            // Treat the disabled alias as a second registration of the same
+            // Account, with an independent native tracking record.
+            let mut disabled = steve.account_info().unwrap().clone();
+            disabled.username = "steve-disabled".into();
+            disabled.status = AccountStatus::Disabled;
+            let alias_login = uuid::Uuid::new_v4().to_string();
+            local_logins::register(&instance, &alias_login, &disabled).await?;
+            let alias_only = Database::create(&instance, signing_key, named("alias only")).await?;
+            crate::account::local_state::update(&instance, &alias_login, |state| {
+                state.databases.insert(
+                    alias_only.root_id().to_string(),
+                    crate::account::TrackedDatabase {
+                        database_id: alias_only.root_id().clone(),
+                        key_id: key.clone(),
+                        sync_settings: SyncSettings::disabled(),
+                    },
+                );
+                Ok(())
+            })
+            .await?;
+
+            // One intermediate root has no Entries locally. Traversal must
+            // still go through that root, retaining both incoming diamond edges.
+            let missing = ID::from_bytes("not held on this instance");
+            let sync = Sync::new(instance.clone()).await?;
+            let tx = sync.sync_tree.new_transaction().await?;
+            let peers = PeerManager::new(&tx);
+            for (from, to) in [
+                (start.root_id(), identity.root_id()),
+                (start.root_id(), &missing),
+                (identity.root_id(), leaf.root_id()),
+                (&missing, leaf.root_id()),
+                (leaf.root_id(), start.root_id()),
+                (instance.users_db_id(), leaf.root_id()),
+            ] {
+                peers.add_dependency(from, to).await?;
+            }
+            tx.commit().await?;
+            let backend = instance.require_local_engine()?;
+            let mut metadata = backend.get_instance_metadata().await?.unwrap();
+            metadata.sync_db = Some(sync.sync_tree_root_id().clone());
+            backend.set_instance_metadata(&metadata).await?;
+            let report = steve.admin().await?.storage_report().await?;
+            let ids = (
+                steve.account().id().clone(),
+                start.root_id().clone(),
+                identity.root_id().clone(),
+                leaf.root_id().clone(),
+                missing,
+                alias_only.root_id().clone(),
+            );
+            (report, ids)
+        };
+
+        let instance = Instance::open_backend(Box::new(Sqlite::open(&db_path).await?)).await?;
+        let steve = instance.login_account("steve", "").await?;
+        let admin = steve.admin().await?;
+        let report = admin.storage_report().await?;
+        assert!(instance.sync().is_none());
+        assert_eq!(report, before);
+        let (account, start, identity, leaf, missing, alias_only) = ids;
+        assert_eq!(
+            report.account_names[&account],
+            ["steve".into(), "steve-disabled".into()].into()
+        );
+        assert!(
+            report.databases[&alias_only]
+                .reasons
+                .iter()
+                .any(|r| r.retainer == StorageRetainer::Account(account.clone())
+                    && r.via_parent.is_none())
+        );
+        assert!(!report.databases.contains_key(&missing));
+        let row = &report.databases[&leaf];
+        let parents: BTreeSet<_> = row
+            .reasons
+            .iter()
+            .filter(|r| r.origin_database == start)
+            .filter_map(|r| r.via_parent.clone())
+            .collect();
+        assert_eq!(parents, [identity.clone(), missing].into());
+        assert!(
+            row.reasons
+                .iter()
+                .any(|r| r.kind == StorageReasonKind::TrackedIdentity
+                    && r.origin_database == identity)
+        );
+        assert!(
+            row.reasons
+                .iter()
+                .any(|r| r.kind == StorageReasonKind::TrackedDatabase && r.via_parent.is_none())
+        );
+        assert!(
+            row.reasons
+                .iter()
+                .any(|r| r.retainer == StorageRetainer::Instance)
+        );
+        assert_eq!(
+            report.shared_entry_bytes,
+            row.entry_bytes
+                + report.databases[&start].entry_bytes
+                + report.databases[&identity].entry_bytes
+        );
+        assert_eq!(
+            report.total_entry_bytes,
+            report.shared_entry_bytes
+                + report.non_account_entry_bytes
+                + report.exclusive_account_bytes.values().sum::<u64>()
+        );
+
+        // No metadata pointer is a legitimate empty graph; an unreadable
+        // pointer must not silently erase inherited reasons.
+        let backend = instance.require_local_engine()?;
+        let mut metadata = backend.get_instance_metadata().await?.unwrap();
+        let sync_id = metadata
+            .sync_db
+            .replace(ID::from_bytes("not a database"))
+            .unwrap();
+        backend.set_instance_metadata(&metadata).await?;
+        assert!(admin.storage_report().await.is_err());
+        metadata.sync_db = Some(sync_id.clone());
+        backend.set_instance_metadata(&metadata).await?;
+        let sync_db = Database::open(&instance, &sync_id)
+            .await?
+            .with_key(instance.signing_key()?.clone());
+        let tx = sync_db.new_transaction().await?;
+        tx.get_store::<DocStore>(DEPENDENCIES_SUBTREE)
+            .await?
+            .set_path(path!(&start.to_string(), "database_ids"), "not JSON")
+            .await?;
+        tx.commit().await?;
+        assert!(
+            matches!(admin.storage_report().await, Err(Error::Sync(err)) if matches!(*err, SyncError::InvalidData(_)))
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn inherited_settings_merge_shared_parents_and_prefer_direct_tracking() {

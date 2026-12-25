@@ -7,6 +7,57 @@ use eidetica::{
 use super::helpers::{create_test_backend_with_root, test_backend};
 
 #[tokio::test]
+async fn test_backend_entry_storage_bytes() -> eidetica::Result<()> {
+    use eidetica::backend::VerificationStatus;
+
+    let backend = SplitBackend::new(test_backend().await, Box::new(InMemory::new()));
+    assert!(backend.entry_storage_bytes().await?.is_empty());
+
+    let root = Entry::root_builder()
+        .set_subtree_data("data", b"root")
+        .build()?;
+    let tree = root.id();
+    let partial_tree = Entry::root_builder()
+        .set_subtree_data("data", b"missing root")
+        .build()?
+        .id();
+    let pending = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .build()?;
+    let failed = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .set_subtree_data("data", vec![42; 4096])
+        .build()?;
+    let partial = Entry::builder(partial_tree.clone())
+        .add_parent(partial_tree.clone())
+        .build()?;
+    let size = |entry: &Entry| u64::try_from(entry.canonical_bytes().unwrap().len()).unwrap();
+
+    backend.primary().put_verified(root.clone()).await?;
+    assert_eq!(
+        backend.entry_storage_bytes().await?,
+        [(tree.clone(), size(&root))].into()
+    );
+    backend.put(pending.clone()).await?;
+    backend.put(failed.clone()).await?;
+    backend
+        .update_verification_status(&failed.id(), VerificationStatus::Failed)
+        .await?;
+    backend.put(partial.clone()).await?;
+    let expected = [
+        (tree, size(&root) + size(&pending) + size(&failed)),
+        (partial_tree, size(&partial)),
+    ]
+    .into();
+    for engine in [&backend as &dyn BackendImpl, backend.primary()] {
+        assert_eq!(engine.entry_storage_bytes().await?, expected);
+        engine.put(failed.clone()).await?;
+        assert_eq!(engine.entry_storage_bytes().await?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_backend_basic_operations() {
     let (backend, root_id) = create_test_backend_with_root().await;
 
