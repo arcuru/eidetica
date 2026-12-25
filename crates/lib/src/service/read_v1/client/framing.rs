@@ -15,7 +15,15 @@ use tower::util::MapResponse;
 pub(super) type CheckedChannel = MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
 
 pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
-    // Tonic accepts OK trailers even on HTTP errors. Both RPCs require a
+    checked_response(response, Cardinality::Streaming)
+}
+
+pub(super) fn checked_unary(response: Response<Body>) -> Response<CheckedBody> {
+    checked_response(response, Cardinality::Unary { seen: false })
+}
+
+fn checked_response(response: Response<Body>, cardinality: Cardinality) -> Response<CheckedBody> {
+    // Tonic accepts OK trailers even on HTTP errors. All RPCs require a
     // successful HTTP response. An initial status makes Tonic skip trailer
     // validation, and 0.14.9 can panic decoding status details before polling
     // the body. Deliver a local error instead of forwarding those headers.
@@ -27,7 +35,7 @@ pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
     } else {
         response
     };
-    response.map(|inner| CheckedBody::new(inner, Direction::Response))
+    response.map(|inner| CheckedBody::new(inner, Direction::Response, cardinality))
 }
 
 #[derive(Clone, Copy)]
@@ -36,11 +44,17 @@ enum Direction {
     Response,
 }
 
+enum Cardinality {
+    Streaming,
+    Unary { seen: bool },
+}
+
 // Check gRPC message boundaries in both directions and status in response
 // trailers only. Tonic still checks compression, limits and missing trailers.
 pub(in crate::service::read_v1) struct CheckedBody {
     inner: Body,
     direction: Direction,
+    cardinality: Cardinality,
     header: [u8; 5],
     filled: usize,
     remaining: usize,
@@ -48,26 +62,38 @@ pub(in crate::service::read_v1) struct CheckedBody {
 
 impl CheckedBody {
     pub(in crate::service::read_v1) fn request(inner: Body) -> Self {
-        Self::new(inner, Direction::Request)
+        Self::new(inner, Direction::Request, Cardinality::Streaming)
     }
 
-    fn new(inner: Body, direction: Direction) -> Self {
+    pub(in crate::service::read_v1) fn unary_request(inner: Body) -> Self {
+        Self::new(
+            inner,
+            Direction::Request,
+            Cardinality::Unary { seen: false },
+        )
+    }
+
+    fn new(inner: Body, direction: Direction, cardinality: Cardinality) -> Self {
         Self {
             inner,
             direction,
+            cardinality,
             header: [0; 5],
             filled: 0,
             remaining: 0,
         }
     }
 
-    fn observe(&mut self, mut data: &[u8]) {
+    fn observe(&mut self, mut data: &[u8]) -> Result<(), Status> {
         while !data.is_empty() {
             if self.remaining != 0 {
                 let n = self.remaining.min(data.len());
                 self.remaining -= n;
                 data = &data[n..];
                 continue;
+            }
+            if matches!(self.cardinality, Cardinality::Unary { seen: true }) {
+                return Err(Status::invalid_argument("extra unary gRPC message"));
             }
             let n = (self.header.len() - self.filled).min(data.len());
             self.header[self.filled..self.filled + n].copy_from_slice(&data[..n]);
@@ -77,8 +103,12 @@ impl CheckedBody {
                 let [_, a, b, c, d] = self.header;
                 self.remaining = u32::from_be_bytes([a, b, c, d]) as usize;
                 self.filled = 0;
+                if let Cardinality::Unary { seen } = &mut self.cardinality {
+                    *seen = true;
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -102,9 +132,13 @@ impl HttpBody for CheckedBody {
             frame => frame.transpose()?,
         };
         if let Some(data) = frame.as_ref().and_then(Frame::data_ref) {
-            self.observe(data);
+            self.observe(data)?;
         } else if self.filled != 0 || self.remaining != 0 {
             return Poll::Ready(Some(Err(Status::internal("truncated gRPC message"))));
+        } else if matches!(self.cardinality, Cardinality::Unary { seen: false }) {
+            return Poll::Ready(Some(Err(Status::invalid_argument(
+                "missing unary gRPC message",
+            ))));
         } else if matches!(self.direction, Direction::Response)
             && let Some(trailers) = frame.as_ref().and_then(Frame::trailers_ref)
         {
