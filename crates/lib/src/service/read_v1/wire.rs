@@ -25,6 +25,9 @@ pub(super) const MAX_TIPS: usize = 64;
 pub(super) const ACTIVE_READS: usize = 4;
 // A short metadata-only batch; the SDK chunks larger fixed lists sequentially.
 pub(super) const BLOB_STATUS_BATCH: usize = MAX_BLOB_AVAILABILITY_BATCH;
+// Base32lower multibase prefix plus 58 unpadded characters for the four
+// single-byte CIDv1/raw/BLAKE3-256/length fields and the 32-byte digest.
+const BLOB_CID_TEXT_BYTES: usize = 59;
 
 fn field(dst: &mut Vec<u8>, data: &[u8]) {
     dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -222,6 +225,14 @@ impl BlobStatusQuery {
             .cids
             .iter()
             .map(|text| {
+                // Bound generic multibase decoding before handing it untrusted text.
+                if text.len() != BLOB_CID_TEXT_BYTES
+                    || !text.strip_prefix('b').is_some_and(|body| {
+                        body.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+                    })
+                {
+                    return Err(ReadError::InvalidData("expected canonical raw blob CID"));
+                }
                 let cid =
                     ID::parse(text).map_err(|_| ReadError::InvalidData("invalid blob CID"))?;
                 if cid.to_string() != *text {
