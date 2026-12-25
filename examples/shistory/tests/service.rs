@@ -805,6 +805,87 @@ async fn cli_status_reports_unavailable_and_unresponsive_daemons_within_deadline
 
 #[cfg(feature = "service-read-v1")]
 #[tokio::test]
+async fn v1_history_cli_rename_requires_submission_without_remembering_legacy_root()
+-> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::service::read_v1::ReadServer;
+
+    let daemon = Daemon::start("alice").await;
+    let (_client, mut user) = connect_to(&daemon.socket_url, "alice").await?;
+    let (db, local) = legacy_history(&mut user, "fixture-host").await?;
+    let host_id = local.id.to_string();
+    let account_before = user.account().database().snapshot().await?;
+    assert_eq!(remembered(&user).await?, None);
+
+    let read_only = daemon._dir.path().join("read.sock");
+    let writable = daemon._dir.path().join("submit.sock");
+    let reader = ReadServer::bind(daemon.instance.clone(), &read_only).await?;
+    let writer = ReadServer::bind(daemon.instance.clone(), &writable)
+        .await?
+        .with_signed_submission();
+    let (stop, shutdown) = watch::channel(());
+    let reader = tokio::spawn(reader.run(shutdown.clone()));
+    let writer = tokio::spawn(writer.run(shutdown));
+
+    // The regular socket can write the same host; opting into v1 must not fall back.
+    let regular = run_cli(
+        &daemon,
+        &capture_args("alice", &host_id, &["rename", "regular-host"]),
+    )
+    .await;
+    assert!(
+        regular.status.success(),
+        "{}",
+        String::from_utf8_lossy(&regular.stderr)
+    );
+    assert_eq!(host(&db, local.id).await?.name, "regular-host");
+    assert_eq!(remembered(&user).await?, None);
+
+    let rename_v1 = async |path: &Path, id: &str, name: &str| {
+        let operation = ["rename", "--v1-socket", path.to_str().unwrap(), name];
+        run_cli(&daemon, &capture_args("alice", id, &operation)).await
+    };
+    let before = db.snapshot().await?;
+    assert_write_refused(
+        rename_v1(&read_only, &host_id, "refused-host").await,
+        "signed submission is not supported by this service revision",
+    );
+    assert_eq!(db.snapshot().await?, before);
+    assert_write_refused(
+        rename_v1(&read_only, &host_id, " ").await,
+        "host display name must not be empty",
+    );
+    assert_eq!(db.snapshot().await?, before);
+
+    let unknown = Uuid::new_v4().to_string();
+    assert_write_refused(
+        rename_v1(&writable, &unknown, "missing-host").await,
+        &format!("Key not found in store 'hosts': {unknown}"),
+    );
+    assert_eq!(db.snapshot().await?, before);
+    assert_eq!(user.account().database().snapshot().await?, account_before);
+
+    let renamed = rename_v1(&writable, &host_id, "renamed-host").await;
+    assert!(
+        renamed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&renamed.stderr)
+    );
+    assert!(renamed.stdout.is_empty());
+    let updated = host(&db, local.id).await?;
+    assert_eq!(updated.id, local.id);
+    assert_eq!(updated.name, "renamed-host");
+    assert_eq!(remembered(&user).await?, None);
+    assert_eq!(user.account().database().snapshot().await?, account_before);
+
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(5), reader).await???;
+    tokio::time::timeout(Duration::from_secs(5), writer).await???;
+    daemon.stop().await;
+    Ok(())
+}
+
+#[cfg(feature = "service-read-v1")]
+#[tokio::test]
 async fn v1_history_refusal_does_not_fall_back() -> Result<(), Box<dyn std::error::Error>> {
     use eidetica::service::read_v1::ReadServer;
 
@@ -926,7 +1007,7 @@ async fn v1_history_cli_requires_submission_for_start_and_finish()
 async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
 -> Result<(), Box<dyn std::error::Error>> {
     use eidetica::service::read_v1::{ReadClient, ReadServer};
-    use shistory::{finish_in, query_in, start_in};
+    use shistory::{finish_in, query_in, rename_in, start_in, summarize_in};
 
     let serve_v1 = async |daemon: &Daemon| {
         let path = daemon._dir.path().join("v1.sock");
@@ -964,8 +1045,9 @@ async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
     .await?
     .unwrap();
 
-    // Capture before the append, but do not load history until after it commits.
+    // Delay the first host and history reads until both Stores have changed.
     let pinned = db.new_transaction_v1(&client).await?;
+    rename_in(db.new_transaction_v1(&client), local.id, "renamed").await?;
     let appended = start_in(
         db.new_transaction_v1(&client).await?,
         local.id,
@@ -979,6 +1061,17 @@ async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
     let rows = query_in(&pinned, Some(local.id), None, 10, true).await?;
     assert_eq!(rows.len(), 1, "the captured cut excludes the later append");
     assert_eq!(rows[0].entry_id, seed);
+    assert_eq!(rows[0].host_name, "fixture-host");
+    assert!(
+        query_in(&pinned, None, Some("appended"), 10, true)
+            .await?
+            .is_empty()
+    );
+    let summary = summarize_in(&pinned, None).await?;
+    assert_eq!(
+        summary.machine_counts,
+        [(local.id, "fixture-host".into(), 1)]
+    );
     finish_in(
         db.new_transaction_v1(&client).await?,
         local.id,
@@ -1009,6 +1102,11 @@ async fn v1_history_keeps_its_cut_and_survives_sqlite_restart()
     assert_eq!(rows[0].duration_ms, Some(17));
     assert_eq!(rows[0].exit_status, Some(3));
     assert_eq!(rows[1].entry_id, seed);
+    let matches = query_in(&readback, None, Some("appended"), 10, true).await?;
+    assert_eq!(matches, rows[..1]);
+    let summary = summarize_in(&readback, None).await?;
+    assert_eq!(summary.machine_counts, [(local.id, "renamed".into(), 2)]);
+    assert_eq!((summary.failures, summary.incomplete), (1, 1));
 
     drop((readback, db, alice, instance, client, stop));
     tokio::time::timeout(Duration::from_secs(5), service).await???;

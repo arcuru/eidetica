@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
+    future::Future,
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
@@ -273,8 +274,17 @@ pub async fn ticket(session: &AccountSession) -> Result<DatabaseTicket> {
 }
 
 pub async fn rename(database: &Database, host_id: Uuid, name: &str) -> Result<()> {
+    rename_in(database.new_transaction(), host_id, name).await
+}
+
+/// Change the display name and commit, opening the selected transaction only after validation.
+pub async fn rename_in(
+    transaction: impl Future<Output = Result<Transaction>>,
+    host_id: Uuid,
+    name: &str,
+) -> Result<()> {
     validate_name(name)?;
-    let transaction = database.new_transaction().await?;
+    let transaction = transaction.await?;
     let hosts = transaction.get_store::<Table<Host>>(HOSTS_STORE).await?;
     let mut host = hosts.get(&host_id.to_string()).await?;
     host.name = name.to_owned();
@@ -435,7 +445,15 @@ pub async fn query_in(
 }
 
 pub async fn summarize(database: &Database, host_id: Option<Uuid>) -> Result<HistorySummary> {
-    let entries = matching_entries(&database.new_transaction().await?, host_id, None).await?;
+    summarize_in(&database.new_transaction().await?, host_id).await
+}
+
+/// Count all matching records at the same boundary as a list or search.
+pub async fn summarize_in(
+    transaction: &Transaction,
+    host_id: Option<Uuid>,
+) -> Result<HistorySummary> {
+    let entries = matching_entries(transaction, host_id, None).await?;
     Ok(HistorySummary::from_entries(entries))
 }
 
