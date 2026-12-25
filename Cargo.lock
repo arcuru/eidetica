@@ -1327,6 +1327,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures-util",
  "getrandom 0.4.3",
+ "h2",
  "handle_trait",
  "hex",
  "http-body",

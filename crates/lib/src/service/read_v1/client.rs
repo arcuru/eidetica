@@ -17,6 +17,7 @@ use crate::{
 
 use super::{
     ReadError, Source,
+    server::READ_CALL_TIMEOUT as CALL_TIMEOUT,
     wire::{
         self, Challenge, End, Outcome, Plan, ReadFrame, ReadInput, read_frame, read_input,
         reads_client::ReadsClient,
@@ -25,14 +26,16 @@ use super::{
 
 pub(super) mod framing;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 
-/// Client of a read-only v1 Unix endpoint. No login, credential bundle or
+/// Client of a v1 Unix endpoint. No login, credential bundle or
 /// signer is stored in the connection. Each RPC proves its supplied key.
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
+    writes: framing::CheckedChannel,
+    submit_chunk_bytes: usize,
+    submit_entry_bytes: usize,
     producer: [u8; 16],
 }
 
@@ -58,7 +61,7 @@ impl ReadClient {
             }))
             .await?;
         let channel = framing::CheckedChannel::new(channel, framing::checked);
-        let mut rpc = ReadsClient::new(channel)
+        let mut rpc = ReadsClient::new(channel.clone())
             .max_decoding_message_size(wire::MESSAGE_BYTES)
             .max_encoding_message_size(wire::MESSAGE_BYTES);
         let capabilities = timeout_at(
@@ -76,7 +79,35 @@ impl ReadClient {
             .producer
             .try_into()
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
-        Ok(Self { rpc, producer })
+        Ok(Self {
+            rpc,
+            producer,
+            writes: channel,
+            submit_chunk_bytes: wire::SUBMIT_CHUNK_BYTES
+                .min(capabilities.submit_chunk_bytes as usize),
+            submit_entry_bytes: wire::SUBMIT_ENTRY_BYTES
+                .min(capabilities.submit_entry_bytes as usize),
+        })
+    }
+
+    /// Submit one signed Entry without rebasing or retrying. The supplied key
+    /// proves transport only. Resolve an uncertain outcome by exact ID before retrying.
+    pub async fn submit_signed_entry(
+        &self,
+        key: &crate::auth::PrivateKey,
+        database: &ID,
+        entry: &crate::Entry,
+    ) -> Result<ID, super::CommitError> {
+        super::submit::send(
+            self.writes.clone(),
+            self.producer,
+            self.submit_chunk_bytes,
+            self.submit_entry_bytes,
+            key,
+            database,
+            entry,
+        )
+        .await
     }
 
     /// Acquire one Verified database-root cut. Current Read is required.

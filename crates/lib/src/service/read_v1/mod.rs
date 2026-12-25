@@ -1,18 +1,27 @@
-//! Opt-in read-only service v1 over a Unix domain socket.
+//! Service v1 over a Unix domain socket, read-only unless the server
+//! explicitly enables signed submission with [`ReadServer::with_signed_submission`].
 //!
-//! This adapter does not replace `Instance::connect` or expose login, writes,
+//! This adapter does not replace `Instance::connect` or expose login,
 //! watches or peer operations. Every read proves a caller-held signer. Results
 //! identify the serving incarnation within the locally trusted socket, not an
 //! independently authenticated remote or an independently verified replica.
 
 mod client;
 mod server;
+mod submit;
+pub use submit::CommitError;
 mod wire;
 
 pub use client::ReadClient;
 pub use server::ReadServer;
 
+use std::time::Duration;
+
 use crate::{ID, state::ReadContext};
+
+const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
+// Allow transport scheduling and response trailers after the last server phase.
+const CALL_SLACK: Duration = Duration::from_secs(5);
 
 /// Source and exact root cut of a read. Producer identity is local to this
 /// socket peer and server incarnation; it is not a portable trust credential.

@@ -1,44 +1,20 @@
-use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    task::{Context as TaskContext, Poll},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::{FutureExt, StreamExt};
-use http_body::{Body, Frame};
-use prost::Message;
+use http_body::Frame;
 use tokio::sync::mpsc;
 use tonic::{Code, codec::Codec, codegen::Bytes};
 use tonic_prost::ProstCodec;
 
 use super::{
-    super::tests::{key, query},
+    super::tests::{InputFrame, RequestBody, grpc_data, key, query},
     reads_server::Reads,
     *,
 };
 use crate::{Database, NewAccount, backend::database::InMemory, crdt::Doc};
 
-// Closing the sender supplies request EOF independently of response polling.
-type InputFrame = Result<Frame<Bytes>, Status>;
-struct Input(mpsc::Receiver<InputFrame>);
-
-impl Body for Input {
-    type Data = Bytes;
-    type Error = Status;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        self.0.poll_recv(cx)
-    }
-}
-
 fn message(frame: read_input::Frame) -> Bytes {
-    let input = ReadInput { frame: Some(frame) };
-    let mut data = vec![0];
-    data.extend(u32::try_from(input.encoded_len()).unwrap().to_be_bytes());
-    input.encode(&mut data).unwrap();
-    data.into()
+    grpc_data(ReadInput { frame: Some(frame) })
 }
 
 struct Call {
@@ -71,6 +47,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
     let service = ReadService {
         instance,
         producer: [1; 16],
+        submissions: false,
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
@@ -82,7 +59,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         .unwrap();
     let input = Streaming::new_request(
         ProstCodec::<ReadFrame, ReadInput>::default().decoder(),
-        checked_request_body(tonic::body::Body::new(Input(recv))),
+        checked_request_body(tonic::body::Body::new(RequestBody(recv))),
         None,
         Some(MESSAGE_BYTES),
     );

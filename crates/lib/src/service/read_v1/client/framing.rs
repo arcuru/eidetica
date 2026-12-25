@@ -12,7 +12,8 @@ use tonic::{
 };
 use tower::util::MapResponse;
 
-pub(super) type CheckedChannel = MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
+pub(in crate::service::read_v1) type CheckedChannel =
+    MapResponse<Channel, fn(Response<Body>) -> Response<CheckedBody>>;
 
 pub(super) fn checked(response: Response<Body>) -> Response<CheckedBody> {
     // Tonic accepts OK trailers even on HTTP errors. Both RPCs require a
@@ -105,9 +106,14 @@ impl HttpBody for CheckedBody {
             self.observe(data);
         } else if self.filled != 0 || self.remaining != 0 {
             return Poll::Ready(Some(Err(Status::internal("truncated gRPC message"))));
-        } else if matches!(self.direction, Direction::Response)
-            && let Some(trailers) = frame.as_ref().and_then(Frame::trailers_ref)
-        {
+        } else if matches!(self.direction, Direction::Request) {
+            // Hyper can report NO_ERROR as None without an HTTP/2 END_STREAM.
+            // Check the transport flag before Tonic turns EOF (or trailers)
+            // into a successful request half-close.
+            if !self.inner.is_end_stream() {
+                return Poll::Ready(Some(Err(Status::internal("interrupted gRPC request"))));
+            }
+        } else if let Some(trailers) = frame.as_ref().and_then(Frame::trailers_ref) {
             // Tonic reads only the first status. Details are only valid for
             // non-OK status; never let Tonic decode them on this path either.
             if !trailers.get_all(Status::GRPC_STATUS).iter().eq(["0"])
@@ -137,12 +143,12 @@ mod tests {
     use tonic_prost::ProstCodec;
 
     use super::super::{CALL_TIMEOUT, ReadError, ReadFrame, clean_end, read_frame};
-    use super::{Body, checked};
+    use super::{Body, CheckedBody, checked};
 
     const START: &[u8] = &[0, 0, 0, 0, 2, 0x12, 0]; // Start with empty Context
     const END: &[u8] = &[0, 0, 0, 0, 4, 0x22, 2, 8, 2]; // End with REFUSED
 
-    struct Frames(std::vec::IntoIter<Frame<Bytes>>);
+    struct Frames(std::vec::IntoIter<Frame<Bytes>>, bool);
 
     impl HttpBody for Frames {
         type Data = Bytes;
@@ -153,6 +159,29 @@ mod tests {
             _: &mut Context<'_>,
         ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
             Poll::Ready(self.0.next().map(Ok))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.1 && self.0.len() == 0
+        }
+    }
+
+    #[tokio::test]
+    async fn request_eof_requires_transport_end() {
+        for ended in [true, false] {
+            let frames = vec![Frame::data(Bytes::from_static(END))];
+            let request = CheckedBody::request(Body::new(Frames(frames.into_iter(), ended)));
+            let decoder = ProstCodec::<ReadFrame, ReadFrame>::default().decoder();
+            let mut body = Streaming::new_request(decoder, request, None, None);
+            assert!(body.message().await.unwrap().is_some());
+            if ended {
+                assert!(body.message().await.unwrap().is_none());
+            } else {
+                assert_eq!(
+                    body.message().await.unwrap_err().code(),
+                    tonic::Code::Internal
+                );
+            }
         }
     }
 
@@ -166,7 +195,7 @@ mod tests {
             trailers.insert("grpc-status", http::HeaderValue::from_static(status));
             frames.push(Frame::trailers(trailers));
         }
-        let response = http::Response::new(Body::new(Frames(frames.into_iter())));
+        let response = http::Response::new(Body::new(Frames(frames.into_iter(), true)));
         let (parts, body) = checked(response).into_parts();
         let decoder = ProstCodec::<ReadFrame, ReadFrame>::default().decoder();
         Streaming::new_response(decoder, body, parts.status, None, None)
@@ -201,7 +230,7 @@ mod tests {
             if !initial {
                 frames.push(Frame::trailers(metadata.clone()));
             }
-            let mut response = http::Response::new(Body::new(Frames(frames.into_iter())));
+            let mut response = http::Response::new(Body::new(Frames(frames.into_iter(), true)));
             if initial {
                 *response.headers_mut() = metadata.clone();
             }
