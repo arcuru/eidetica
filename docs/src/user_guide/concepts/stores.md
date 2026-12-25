@@ -47,10 +47,13 @@ Eidetica provides several store types, each optimized for different data pattern
 | Type                  | Purpose               | Key Features                               | Best For                                     |
 | --------------------- | --------------------- | ------------------------------------------ | -------------------------------------------- |
 | **DocStore**          | Document storage      | Path-based operations, nested structures   | Configuration, metadata, structured docs     |
+| **ListStore**         | One native list       | Whole-list replacement and position edits  | Ordered settings and shared lists            |
 | **Table\<T>**         | Record collections    | Auto-generated UUIDs, type safety, search  | User lists, products, any structured records |
 | **SettingsStore**     | Database settings     | Type-safe settings API, auth management    | Database configuration, authentication       |
 | **YDoc**              | Collaborative editing | Y-CRDT integration, real-time sync         | Shared documents, collaborative text editing |
 | **PasswordStore\<S>** | Encrypted wrapper     | Password-based encryption, wraps any store | Sensitive data, secrets, credentials         |
+
+See [Replacing and editing a list](../structured_stores.md#replacing-and-editing-a-list) for the difference between a `ListStore` and a list inside a `DocStore`.
 
 ### DocStore (Document-Oriented Storage)
 
