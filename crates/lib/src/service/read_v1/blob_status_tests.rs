@@ -75,6 +75,34 @@ fn query(key: &PrivateKey, cids: &[ID]) -> BlobStatusQuery {
     }
 }
 
+#[test]
+fn blob_status_rejects_bad_spelling_before_cid_decoding() {
+    let key = PrivateKey::generate();
+    let cid = ID::from_bytes(b"named");
+    let mut request = query(&key, std::slice::from_ref(&cid));
+    let canonical = request.cids[0].clone();
+    assert_eq!(request.parse().unwrap(), (key.public_key(), vec![cid]));
+
+    for malformed in [
+        format!("{canonical}a"),
+        String::new(),
+        canonical[..canonical.len() - 1].to_owned(),
+        canonical.to_ascii_uppercase(),
+        format!("b0{}", &canonical[2..]),
+    ] {
+        request.cids[0] = malformed;
+        let result = request.parse();
+        assert!(
+            matches!(
+                result,
+                Err(ReadError::InvalidData("expected canonical raw blob CID"))
+            ),
+            "unexpected result for {:?}: {result:?}",
+            request.cids[0]
+        );
+    }
+}
+
 fn frame(frame: Frame) -> BlobStatusFrame {
     BlobStatusFrame { frame: Some(frame) }
 }
@@ -160,13 +188,19 @@ async fn blob_status_server_requires_capability_valid_names_and_proof() {
             drop(send);
             raw_end(body, BlobStatusFailure::BlobStatusLimit).await;
 
-            let invalid = query(&key, &[ID::from_dagcbor_bytes(b"not a blob")]);
-            let (send, mut body) = raw_stream(&mut rpc, invalid).await;
-            drop(send);
-            assert_eq!(
-                body.message().await.unwrap_err().code(),
-                tonic::Code::InvalidArgument
-            );
+            let mut overlong = request.clone();
+            overlong.cids[0].push('a');
+            for invalid in [
+                overlong,
+                query(&key, &[ID::from_dagcbor_bytes(b"not a blob")]),
+            ] {
+                let (send, mut body) = raw_stream(&mut rpc, invalid).await;
+                drop(send);
+                assert_eq!(
+                    body.message().await.unwrap_err().code(),
+                    tonic::Code::InvalidArgument
+                );
+            }
 
             for has_proof in [false, true] {
                 let (send, mut body) = raw_stream(&mut rpc, request.clone()).await;

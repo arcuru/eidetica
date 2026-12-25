@@ -120,7 +120,9 @@ impl ReadClient {
     /// whole blob. Start at 200ms between polls, backing off to at most 5s.
     /// This does not follow a registration's changing wanted set and does not
     /// run fetches. Cancelling this wait releases no durable wants. The wait
-    /// has no overall deadline; use a timeout if needed.
+    /// has no overall deadline; use a timeout if needed. A status query error
+    /// ends the wait without retrying. If the connection is lost, reconnect
+    /// and call again with the same key and list to resume observing it.
     pub async fn wait_for_blobs(&self, key: &PrivateKey, cids: &[ID]) -> Result<(), ReadError> {
         let mut delay = Duration::from_millis(200);
         loop {
