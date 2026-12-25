@@ -25,3 +25,4 @@ zeroize = { workspace = true }
 [dev-dependencies]
 eidetica = { path = "../../crates/lib", features = ["service", "sqlite", "testing"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["process"] }

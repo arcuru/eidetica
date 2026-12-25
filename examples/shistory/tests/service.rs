@@ -130,26 +130,20 @@ async fn run_cli_at_socket(socket: &Path, args: &[&str], stdin: &[u8]) -> std::p
     run_cli_command(shistory_command(&shistory_bin(), socket), args, stdin).await
 }
 
-async fn run_cli_command(
-    mut command: Command,
-    args: &[&str],
-    stdin: &[u8],
-) -> std::process::Output {
-    let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
-    let stdin = stdin.to_vec();
-    tokio::task::spawn_blocking(move || {
-        let mut child = command
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(&stdin).unwrap();
-        child.wait_with_output().unwrap()
-    })
-    .await
-    .unwrap()
+async fn run_cli_command(command: Command, args: &[&str], stdin: &[u8]) -> std::process::Output {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = tokio::process::Command::from(command)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).await.unwrap();
+    child.wait_with_output().await.unwrap()
 }
 
 fn shistory_command(bin: &str, socket: &Path) -> Command {
@@ -918,6 +912,102 @@ async fn v1_history_cli_requires_submission_for_start_and_finish()
     tokio::time::timeout(Duration::from_secs(5), reader).await???;
     tokio::time::timeout(Duration::from_secs(5), writer).await???;
     daemon.stop().await;
+    Ok(())
+}
+
+#[cfg(feature = "service-read-v1")]
+#[tokio::test]
+async fn v1_history_cli_submit_refusal_does_not_write() -> Result<(), Box<dyn std::error::Error>> {
+    exercise_cli_submit_fault(eidetica::testing::SubmitFault::Refuse).await
+}
+
+#[cfg(feature = "service-read-v1")]
+#[tokio::test]
+async fn v1_history_cli_submit_lost_acknowledgement_reports_persisted_entry()
+-> Result<(), Box<dyn std::error::Error>> {
+    exercise_cli_submit_fault(eidetica::testing::SubmitFault::LoseAcknowledgement).await
+}
+
+#[cfg(feature = "service-read-v1")]
+async fn exercise_cli_submit_fault(
+    fault: eidetica::testing::SubmitFault,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use eidetica::testing::{SubmitFault, SubmitFaultServer};
+
+    let daemon = Daemon::start("alice").await;
+    let mut user = daemon.instance.login_account("alice", "").await?;
+    let local = setup(&mut user, None, "fixture-host").await?;
+    let db = open_database(&user).await?;
+    let before = db.snapshot().await?;
+    let count_before = db.get_all_entries().await?.len();
+    let path = daemon._dir.path().join("submit-fault.sock");
+    let fixture = SubmitFaultServer::start(daemon.instance.clone(), &path, fault).await?;
+
+    let host_id = local.id.to_string();
+    let mut args = capture_args("alice", &host_id, START);
+    args.extend(["--v1-socket", path.to_str().unwrap()]);
+    #[cfg(feature = "testing")]
+    args.splice(0..0, ["--test-capture-deadline-ms", TEST_DEADLINE_MS]);
+    #[cfg(not(feature = "testing"))]
+    args.push("--extended-capture-deadline");
+    let command = b"echo submit fault\n";
+    // Forward legacy traffic to the same live daemon, but count writes even
+    // if a retry of an already stored Entry would be idempotent.
+    let trace = tokio::time::timeout(
+        Duration::from_secs(40),
+        traced_cli(&daemon, &shistory_bin(), &args, command, db.root_id()),
+    )
+    .await?;
+    let report = fixture.shutdown().await?;
+    let stderr = String::from_utf8(trace.output.stderr)?;
+    assert_eq!(trace.legacy_submits, 0, "legacy Submit: {stderr}");
+    assert_eq!(
+        report.attempts, 1,
+        "expected exactly one v1 Submit: {stderr}"
+    );
+    assert_eq!(trace.output.status.code(), Some(1), "{stderr}");
+    assert!(
+        trace.output.stdout.is_empty(),
+        "failed start printed a record ID"
+    );
+
+    let rows = query(&db, Some(local.id), None, 10, true).await?;
+    let after = db.snapshot().await?;
+    let count_after = db.get_all_entries().await?.len();
+    match fault {
+        SubmitFault::Refuse => {
+            assert!(
+                stderr.contains(
+                    "transaction submission: daemon refused signed submission before admission"
+                ),
+                "{stderr}"
+            );
+            assert!(report.admitted.is_empty());
+            assert_eq!(after, before);
+            assert_eq!(count_after, count_before);
+            assert!(rows.is_empty());
+        }
+        SubmitFault::LoseAcknowledgement => {
+            let reported = stderr
+                .split_once("transaction submission: admission of submitted Entry ")
+                .and_then(|(_, diagnostic)| {
+                    diagnostic.strip_suffix(" is uncertain; resolve it before retrying\n")
+                })
+                .unwrap_or_else(|| panic!("expected uncertain Submit diagnostic, got {stderr}"));
+            let reported = ID::parse(reported)?;
+            assert_eq!(report.admitted.as_slice(), std::slice::from_ref(&reported));
+            let stored = db.get_entry(&reported).await?;
+            assert_eq!(stored.id(), reported);
+            assert_eq!(stored.parents()?.as_slice(), before.tips());
+            assert_eq!(after.tips(), std::slice::from_ref(&reported));
+            assert_eq!(count_after, count_before + 1);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].command.as_bytes(), command);
+            assert_eq!(rows[0].exit_status, None);
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), daemon.stop()).await?;
     Ok(())
 }
 
@@ -2280,6 +2370,7 @@ struct CaptureTrace {
     output: std::process::Output,
     roots: Vec<ID>,
     history_snapshots: usize,
+    legacy_submits: usize,
     pre_submit: Option<Duration>,
     total: Duration,
 }
@@ -2311,52 +2402,79 @@ async fn traced_cli(
         .path()
         .join(format!("trace-{}.sock", Uuid::new_v4().simple()));
     let listener = UnixListener::bind(&path).unwrap();
+    let cli = async {
+        let began = Instant::now();
+        let output = run_cli_command(shistory_command(bin, &path), args, stdin).await;
+        (output, began.elapsed())
+    };
+    tokio::pin!(cli);
+    let (client, _) = tokio::select! {
+        accepted = listener.accept() => accepted.unwrap(),
+        (output, _) = &mut cli => panic!("CLI exited before connecting to legacy: {output:?}"),
+    };
+
     let target = daemon.socket.clone();
     let history = history.clone();
-    let proxy = tokio::spawn(async move {
-        let (client, _) = listener.accept().await.unwrap();
+    let proxy = async move {
         let began = Instant::now();
         let server = UnixStream::connect(target).await.unwrap();
         let (mut client_read, mut client_write) = client.into_split();
         let (mut server_read, mut server_write) = server.into_split();
         let mut roots = Vec::new();
         let mut history_snapshots = 0;
+        let mut legacy_submits = 0;
         let mut pre_submit = None;
         let requests = async {
             let handshake: Handshake = read_frame(&mut client_read).await.unwrap().unwrap();
             write_frame(&mut server_write, &handshake).await.unwrap();
             while let Ok(Some(request)) = read_frame::<_, ServiceRequest>(&mut client_read).await {
-                if let ServiceRequest::AuthenticatedDb(db) = &request
-                    && pre_submit.is_none()
-                {
-                    if db.root_id == history && matches!(db.op, DatabaseOp::GetSnapshot { .. }) {
-                        history_snapshots += 1;
-                    }
-                    if db.root_id == history
-                        && matches!(db.op, DatabaseOp::SubmitSignedEntry { .. })
-                    {
-                        pre_submit = Some(began.elapsed());
-                    } else {
-                        roots.push(db.root_id.clone());
+                if let ServiceRequest::AuthenticatedDb(db) = &request {
+                    let submit = matches!(db.op, DatabaseOp::SubmitSignedEntry { .. });
+                    legacy_submits += usize::from(submit);
+                    if pre_submit.is_none() {
+                        if db.root_id == history && matches!(db.op, DatabaseOp::GetSnapshot { .. })
+                        {
+                            history_snapshots += 1;
+                        }
+                        if db.root_id == history && submit {
+                            pre_submit = Some(began.elapsed());
+                        } else {
+                            roots.push(db.root_id.clone());
+                        }
                     }
                 }
                 write_frame(&mut server_write, &request).await.unwrap();
             }
             let _ = server_write.shutdown().await;
         };
-        let responses = tokio::io::copy(&mut server_read, &mut client_write);
-        tokio::select! { () = requests => {}, _ = responses => {} }
-        (roots, history_snapshots, pre_submit)
-    });
-    let began = Instant::now();
-    let output = run_cli_command(shistory_command(bin, &path), args, stdin).await;
-    let total = began.elapsed();
-    let (roots, history_snapshots, pre_submit) = proxy.await.unwrap();
-    std::fs::remove_file(path).unwrap();
+        let responses = async move {
+            let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+        };
+        // A closed response half must not discard requests already sent by the CLI.
+        tokio::join!(requests, responses);
+        (roots, history_snapshots, legacy_submits, pre_submit)
+    };
+    let ((output, total), (roots, history_snapshots, legacy_submits, pre_submit)) = tokio::select! {
+        biased;
+        extra = listener.accept() => {
+            extra.unwrap();
+            panic!("unexpected extra legacy connection");
+        }
+        trace = async { tokio::join!(cli, proxy) } => trace,
+    };
+    // The CLI can connect and exit in the same poll. Check the kernel backlog
+    // directly after exit rather than relying on Tokio to deliver readiness first.
+    match listener.into_std().unwrap().accept() {
+        Ok(_) => panic!("unexpected extra legacy connection"),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(err) => panic!("legacy listener accept: {err}"),
+    }
+    std::fs::remove_file(&path).unwrap();
     CaptureTrace {
         output,
         roots,
         history_snapshots,
+        legacy_submits,
         pre_submit,
         total,
     }
@@ -2390,10 +2508,7 @@ async fn cli_queries_pin_host_and_history_reads_once() -> Result<()> {
             trace.history_snapshots, 1,
             "{args:?}: pin one history boundary"
         );
-        assert!(
-            trace.pre_submit.is_none(),
-            "queries must not submit history writes"
-        );
+        assert_eq!(trace.legacy_submits, 0, "queries must not submit writes");
         assert!(String::from_utf8_lossy(&trace.output.stdout).contains("probe"));
     }
     assert_eq!(database.snapshot().await?, before);
