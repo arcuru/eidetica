@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Entry, Error, Result, Snapshot,
+    Database, Entry, Error, Result, Snapshot,
     auth::{
         errors::AuthError,
         settings::AuthSettings,
@@ -17,7 +17,8 @@ use crate::{
         StoreStateLifecycle, StoreStateRequest, VerificationStatus,
     },
     constants::SETTINGS,
-    crdt::doc::Value,
+    crdt::{Doc, doc::Value},
+    database::{auth_from_settings, fold_settings_doc},
     entry::ID,
 };
 
@@ -27,6 +28,33 @@ struct State {
     // through deeper paths survive even when the same root is also direct.
     direct: HashMap<ID, Snapshot>,
     nested: HashMap<ID, Snapshot>,
+}
+
+impl State {
+    fn observations(&self, root: &ID, removed: Option<&Snapshot>) -> Snapshot {
+        Snapshot::from(
+            self.direct
+                .get(root)
+                .into_iter()
+                .chain(removed)
+                .chain(self.nested.get(root))
+                .flat_map(|snapshot| snapshot.iter())
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn apply_settings(&mut self, active: HashMap<ID, DelegatedTreeRef>, records_pointers: bool) {
+        // Effective absence resets only direct observations of a root.
+        self.direct.retain(|root, _| active.contains_key(root));
+        if records_pointers {
+            for (root, reference) in active {
+                let mut tips = self.direct.remove(&root).unwrap_or_default().into_tips();
+                tips.extend(reference.tree.tips);
+                self.direct.insert(root, Snapshot::from(tips));
+            }
+        }
+    }
 }
 
 pub(crate) struct DerivedFloors {
@@ -42,6 +70,10 @@ pub(crate) struct DerivedFloors {
 /// `entries` must be a complete, root-first main ancestry for those tips.
 /// A signed settings write must consume exactly its main parents' frontier.
 pub(crate) fn causal_settings_frontier(entries: &[Entry], tips: &[ID]) -> Result<Snapshot> {
+    Ok(settings_frontiers(entries, tips)?.0)
+}
+
+fn settings_frontiers(entries: &[Entry], tips: &[ID]) -> Result<(Snapshot, HashMap<ID, Snapshot>)> {
     fn prune(candidates: Vec<ID>, nodes: &HashMap<ID, &Entry>) -> Result<Snapshot> {
         let candidates = Snapshot::from(candidates);
         if candidates.len() <= 1 {
@@ -109,7 +141,7 @@ pub(crate) fn causal_settings_frontier(entries: &[Entry], tips: &[ID]) -> Result
             })?;
         candidates.extend(frontier.iter().cloned());
     }
-    prune(candidates, &settings_nodes)
+    Ok((prune(candidates, &settings_nodes)?, frontiers))
 }
 
 impl DerivedFloors {
@@ -135,12 +167,22 @@ impl DerivedFloors {
             state: State::default(),
             removed_direct: HashMap::new(),
         };
-        let mut tips = Vec::with_capacity(cut.len());
-        for tip in cut {
-            tips.push(floors.parent_state(tip).await?);
-        }
-        floors.state = floors.join(tips.iter());
+        floors.state = floors.parent_states(cut).await?;
         Ok(floors)
+    }
+
+    /// Floor for an ordinary data write through a direct declaration read at `cut`.
+    /// Include both the effective pointer and observations on every parent.
+    pub(crate) async fn at_verified_frontier(
+        db: &Database,
+        cut: &Snapshot,
+        declaration: &DelegatedTreeRef,
+    ) -> Result<Snapshot> {
+        let root = &declaration.tree.root;
+        let inherited = db.ops().delegation_floor(db.root_id(), cut, root).await?;
+        let mut tips = inherited.into_tips();
+        tips.extend_from_slice(&declaration.tree.tips);
+        Ok(Snapshot::from(tips))
     }
 
     fn request(&self, id: &ID) -> StoreStateRequest {
@@ -429,104 +471,111 @@ impl DerivedFloors {
         }
     }
 
-    async fn transition(
-        &self,
-        entry: &Entry,
-        mut state: State,
-        check_pointer: bool,
-    ) -> Result<State> {
+    async fn transition(&self, entry: &Entry, mut state: State) -> Result<State> {
         let settings = self.settings_at(entry).await?;
         let active = Self::active(&settings)?;
-        // Only the direct component is reset by effective absence. A nested
-        // observation of that same root is independent of the direct grant.
-        state.direct.retain(|root, _| active.contains_key(root));
-        if entry.in_subtree(SETTINGS) || entry.parents()?.is_empty() {
+        let records_pointers = entry.in_subtree(SETTINGS) || entry.parents()?.is_empty();
+        if records_pointers {
             for (root, reference) in &active {
                 let pointer = Snapshot::from(reference.tree.tips.clone());
-                if check_pointer {
-                    if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
-                        return Err(AuthError::DelegationTipsTooMany {
-                            tree_id: root.clone(),
-                            len: pointer.len(),
-                            max: super::delegation::MAX_DELEGATION_TIPS,
-                        }
-                        .into());
+                if pointer.len() > super::delegation::MAX_DELEGATION_TIPS {
+                    return Err(AuthError::DelegationTipsTooMany {
+                        tree_id: root.clone(),
+                        len: pointer.len(),
+                        max: super::delegation::MAX_DELEGATION_TIPS,
                     }
-                    Self::proof_on(self.backend.as_ref(), root, &pointer).await?;
+                    .into());
                 }
-                let old = state.direct.remove(root).unwrap_or_default();
-                state.direct.insert(
-                    root.clone(),
-                    Snapshot::from(
-                        old.iter()
-                            .chain(pointer.iter())
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                    ),
-                );
+                Self::proof_on(self.backend.as_ref(), root, &pointer).await?;
             }
         }
-        // Cold Verified parents already passed their signature gate. For the
-        // entry being validated, keep inherited tips until its claim is checked.
-        if !check_pointer {
-            Self::apply_claims(entry, &mut state);
-        }
+        state.apply_settings(active, records_pointers);
         Ok(state)
     }
 
-    /// Rebuild a cold Verified parent's state from its own Verified parents,
-    /// never from an empty default at a non-root. No partial state is published.
-    async fn parent_state(&self, id: &ID) -> Result<State> {
-        let mut built: HashMap<ID, State> = HashMap::new();
-        let mut stack = vec![(id.clone(), false)];
-        let mut seen = HashSet::new();
-        while let Some((current, ready)) = stack.pop() {
-            if built.contains_key(&current) {
-                continue;
-            }
-            self.verified(&current).await?;
-            if let Some(state) = self.cached(&current).await? {
-                built.insert(current, state);
-                continue;
-            }
-            let entry = match self.backend.get(&current).await {
-                Ok(entry) => entry,
-                Err(e) if e.is_not_found() => return Err(self.unsynced(vec![current])),
-                Err(e) => return Err(e),
+    /// Read-only even on cache misses: cancelling a preflight cannot strand
+    /// staging. Only finish() publishes, after successful validation.
+    async fn parent_states(&self, cut: &Snapshot) -> Result<State> {
+        let mut states = Vec::with_capacity(cut.len());
+        for tip in cut {
+            self.verified(tip).await?;
+            let Some(state) = self.cached(tip).await? else {
+                // One shared walk, including common ancestors of concurrent tips.
+                let entries =
+                    Self::verified_history(self.backend.as_ref(), &self.tree, cut).await?;
+                return self.rebuild(&entries, cut);
             };
-            if !entry.in_tree(&self.tree) {
+            // A status alone is not a membership check. Cache keys are scoped
+            // by tree, but the caller may supply arbitrary IDs.
+            if !self.backend.get(tip).await?.in_tree(&self.tree) {
                 return Err(BackendError::EntryNotInTree {
-                    entry_id: current,
+                    entry_id: tip.clone(),
                     tree_id: self.tree.clone(),
                 }
                 .into());
             }
-            let parents = entry.parents()?;
-            if !ready {
-                if !seen.insert(current.clone()) {
-                    continue;
-                }
-                stack.push((current, true));
-                for parent in parents {
-                    stack.push((parent, false));
-                }
-                continue;
-            }
-            let state = self.join(
-                parents
-                    .iter()
-                    .map(|p| built.get(p).expect("verified parent was built")),
-            );
-            let state = self.transition(&entry, state, false).await?;
-            self.publish(&current, &state).await?;
-            built.insert(current, state);
+            states.push(state);
         }
-        built
-            .remove(id)
-            .ok_or_else(|| self.unsynced(vec![id.clone()]))
+        Ok(Self::join(states.iter()))
     }
 
-    fn join<'b>(&self, parents: impl Iterator<Item = &'b State>) -> State {
+    fn rebuild(&self, entries: &[Entry], cut: &Snapshot) -> Result<State> {
+        let (_, frontiers) = settings_frontiers(entries, cut)?;
+        let mut states = HashMap::new();
+        let mut docs = HashMap::<ID, Doc>::new();
+        let mut nodes = HashMap::<ID, &Entry>::new();
+        let mut ordered = Vec::<&Entry>::new();
+        for entry in entries {
+            let parents = entry.parents()?;
+            // settings_frontiers already checked complete, parent-first order.
+            let mut state = Self::join(parents.iter().map(|id| &states[id]));
+            let writes = entry.in_subtree(SETTINGS);
+            if writes || parents.len() != 1 {
+                let tips = if writes {
+                    entry.subtree_parents(SETTINGS)?
+                } else {
+                    frontiers[entry.id_ref()].tips().to_vec()
+                };
+                // Extend a linear Settings history incrementally. Only forks
+                // require replay in canonical order, counting shared nodes once.
+                let mut doc = match tips.as_slice() {
+                    [] => Doc::default(),
+                    [one] => docs[one].clone(),
+                    _ => {
+                        let mut reachable = HashSet::new();
+                        let mut stack = tips;
+                        while let Some(id) = stack.pop() {
+                            if reachable.insert(id.clone()) {
+                                stack.extend(nodes[&id].subtree_parents(SETTINGS)?);
+                            }
+                        }
+                        fold_settings_doc(
+                            Doc::default(),
+                            ordered
+                                .iter()
+                                .copied()
+                                .filter(|node| reachable.contains(node.id_ref())),
+                        )?
+                    }
+                };
+                if writes {
+                    doc = fold_settings_doc(doc, std::iter::once(entry))?;
+                    docs.insert(entry.id(), doc.clone());
+                    nodes.insert(entry.id(), entry);
+                    ordered.push(entry);
+                }
+                state.apply_settings(
+                    Self::active(&auth_from_settings(&doc))?,
+                    writes || parents.is_empty(),
+                );
+            }
+            Self::apply_claims(entry, &mut state);
+            states.insert(entry.id(), state);
+        }
+        Ok(Self::join(cut.iter().map(|tip| &states[tip])))
+    }
+
+    fn join<'b>(parents: impl Iterator<Item = &'b State>) -> State {
         let mut state = State::default();
         for parent in parents {
             for (ours, theirs) in [
@@ -548,13 +597,11 @@ impl DerivedFloors {
     /// Load all immediate-parent states, then account for this entry's
     /// resulting settings before checking its signed claims.
     pub(crate) async fn prepare(&mut self, entry: &Entry) -> Result<()> {
-        let mut parents = Vec::new();
-        for parent in entry.parents()? {
-            parents.push(self.parent_state(&parent).await?);
-        }
-        let inherited = self.join(parents.iter());
+        let inherited = self
+            .parent_states(&Snapshot::from(entry.parents()?))
+            .await?;
         let inherited_direct = inherited.direct.clone();
-        self.state = self.transition(entry, inherited, true).await?;
+        self.state = self.transition(entry, inherited).await?;
         self.removed_direct = inherited_direct
             .into_iter()
             .filter(|(root, _)| !self.state.direct.contains_key(root))
@@ -563,17 +610,7 @@ impl DerivedFloors {
     }
 
     pub(crate) fn floor_for(&self, root: &ID) -> Snapshot {
-        Snapshot::from(
-            self.state
-                .direct
-                .get(root)
-                .into_iter()
-                .chain(self.removed_direct.get(root))
-                .chain(self.state.nested.get(root))
-                .flat_map(|snapshot| snapshot.iter())
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
+        self.state.observations(root, self.removed_direct.get(root))
     }
 
     /// Called only after the entry passed signature and permission checks.
@@ -587,6 +624,48 @@ impl DerivedFloors {
 mod cache_bypass_tests {
     use super::*;
     use crate::backend::{DerivedCachePolicy, database::InMemory};
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn cold_floor_shares_one_walk_across_tips() -> Result<()> {
+        let backend = std::sync::Arc::new(InMemory::new());
+        let root = Entry::root_builder().build()?;
+        let tree = root.id();
+        let mut tip = tree.clone();
+        let mut chain = vec![root];
+        for height in 1..=128 {
+            let entry = Entry::builder(tree.clone())
+                .set_height(height)
+                .set_parents(vec![tip])
+                .build()?;
+            tip = entry.id();
+            chain.push(entry);
+        }
+        let fork = Entry::builder(tree.clone())
+            .set_height(65)
+            .set_parents(vec![chain[64].id()])
+            .set_subtree_data("fork", b"data")
+            .build()?;
+        let cuts = [
+            Snapshot::from([chain[16].id()]),
+            Snapshot::from([tip, fork.id()]),
+        ];
+        chain.push(fork);
+        for entry in chain {
+            let id = entry.id();
+            backend.put(entry).await?;
+            backend
+                .update_verification_status(&id, VerificationStatus::Verified)
+                .await?;
+        }
+        for cut in cuts {
+            let (loads, walks) = backend.main_history_read_counts();
+            DerivedFloors::at_verified_cut(backend.clone(), &tree, &cut).await?;
+            assert_eq!(backend.main_history_read_counts(), (loads, walks + 1));
+            assert!(backend.store_state_records(&tree, "_auth_floors").is_none());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn disabled_floor_cache_preserves_proof_requirements() {

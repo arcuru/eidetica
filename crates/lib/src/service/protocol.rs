@@ -207,6 +207,11 @@ pub enum DatabaseOp {
     /// ingest and disagree.
     ComputeMergeState { store: String, entry_ids: Vec<ID> },
 
+    /// Inherited floor for a delegated root at this database's current Verified cut.
+    DelegationFloor { cut: Snapshot, root: ID },
+    /// Ancestry coverage between snapshots with Verified tips in this database.
+    CoversSnapshot { from: Snapshot, targets: Snapshot },
+
     /// Fetch a single entry by id (gated post-fetch by its owning tree). Gate
     /// Read.
     GetEntry { id: ID },
@@ -265,6 +270,8 @@ impl DatabaseOp {
             | DatabaseOp::TryVerifiedStoreSnapshot { .. }
             | DatabaseOp::TryVerifiedStoreTips { .. }
             | DatabaseOp::ComputeMergeState { .. }
+            | DatabaseOp::DelegationFloor { .. }
+            | DatabaseOp::CoversSnapshot { .. }
             | DatabaseOp::GetEntry { .. }
             | DatabaseOp::VerifiedIndexParents { .. }
             | DatabaseOp::VerifyEntrySignature { .. }
@@ -530,6 +537,8 @@ pub enum ServiceResponse {
     /// Merge state: lowest common ancestor + path to tips (response to
     /// `DatabaseOp::ComputeMergeState`).
     MergeState(MergeState),
+    /// Ancestry coverage verdict (response to `DatabaseOp::CoversSnapshot`).
+    SnapshotCovered(bool),
     /// Optional instance metadata
     InstanceMetadata(Option<InstanceMetadata>),
     /// Error response
@@ -632,6 +641,8 @@ const DATABASE_OP_VARIANTS: &[&str] = &[
     "TryVerifiedStoreSnapshot",
     "TryVerifiedStoreTips",
     "ComputeMergeState",
+    "DelegationFloor",
+    "CoversSnapshot",
     "GetEntry",
     "VerifiedIndexParents",
     "VerifyEntrySignature",
@@ -660,6 +671,7 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "TransactionContext",
     "CrdtValue",
     "MergeState",
+    "SnapshotCovered",
     "InstanceMetadata",
     "Error",
     "DatabaseTicket",
@@ -957,6 +969,8 @@ mod tests {
             r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"BeginTransaction":{"stores":["data"],"scope":"Verified"}}}}"#,
             r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"GetSnapshot":{"scope":"Verified"}}}}"#,
             r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"VerifyEntrySignature":{"id":""}}}}"#,
+            r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"DelegationFloor":{"cut":[],"root":""}}}}"#,
+            r#"{"AuthenticatedDb":{"root_id":"","identity":{"Direct":{"hint":{}}},"op":{"CoversSnapshot":{"from":[],"targets":[]}}}}"#,
         ] {
             let IncomingRequest::Known(request) = serde_json::from_str(fixture).unwrap() else {
                 panic!("known fixture was classified Unsupported: {fixture}");
@@ -968,6 +982,8 @@ mod tests {
             r#"{"Response":{"Ids":[]}}"#,
             r#"{"Response":{"EntrySignatureValid":true}}"#,
             r#"{"Response":{"EntrySignatureValid":false}}"#,
+            r#"{"Response":{"SnapshotCovered":true}}"#,
+            r#"{"Response":{"SnapshotCovered":false}}"#,
             r#"{"Response":{"InstanceMetadata":null}}"#,
             r#"{"Response":{"SessionKeyChallenge":{"challenge":[1,2,3]}}}"#,
             r#"{"Response":{"Error":{"module":"instance","kind":"AuthenticationRequired","message":"authentication required"}}}"#,

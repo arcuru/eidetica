@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use super::entry::AuthValidator;
+use super::{entry::AuthValidator, floors::DerivedFloors};
 use crate::{
     Database, Entry, Error, Instance, Result,
     auth::{
@@ -146,6 +146,35 @@ async fn fixture() -> Fixture {
 impl Fixture {
     fn engine(&self) -> std::sync::Arc<dyn BackendImpl> {
         self.instance.require_local_engine().unwrap()
+    }
+
+    /// Compare published warm state with a read-only rebuild on a replica
+    /// containing the same Verified entries but no derived cache.
+    async fn assert_floor_parity(&self, cut: &[ID], expected: &[ID]) {
+        let tree = self.target.root_id();
+        let root = self.identity.root_id();
+        let cut = crate::Snapshot::from(cut);
+        let expected = crate::Snapshot::from(expected);
+        let warm = self.engine();
+        let cold = std::sync::Arc::new(crate::backend::database::InMemory::new());
+        for entry in DerivedFloors::verified_history(warm.as_ref(), tree, &cut)
+            .await
+            .unwrap()
+        {
+            let id = entry.id();
+            cold.put(entry).await.unwrap();
+            cold.update_verification_status(&id, VerificationStatus::Verified)
+                .await
+                .unwrap();
+        }
+        for engine in [warm, cold.clone()] {
+            let floors = DerivedFloors::at_verified_cut(engine, tree, &cut)
+                .await
+                .unwrap();
+            assert_eq!(floors.floor_for(root), expected, "floor at {cut:?}");
+        }
+        #[cfg(feature = "testing")]
+        assert!(cold.store_state_records(tree, "_auth_floors").is_none());
     }
 
     /// Verified tips of `T`.

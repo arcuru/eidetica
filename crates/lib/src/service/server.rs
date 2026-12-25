@@ -1124,7 +1124,9 @@ async fn dispatch_inner(
             {
                 let require_existing = matches!(
                     &op,
-                    DatabaseOp::BeginStoreStateStaging { .. }
+                    DatabaseOp::DelegationFloor { .. }
+                        | DatabaseOp::CoversSnapshot { .. }
+                        | DatabaseOp::BeginStoreStateStaging { .. }
                         | DatabaseOp::StageStoreStateRecords { .. }
                         | DatabaseOp::PublishStoreState { .. }
                         | DatabaseOp::AbortStoreState { .. }
@@ -1579,6 +1581,69 @@ async fn dispatch_database_op(
                 merge_base: slice.merge_base,
                 path: slice.path,
             }))
+        }
+
+        DatabaseOp::DelegationFloor { cut, root } => {
+            let engine = instance.require_local_engine()?;
+            if cut != engine.verified_snapshot(&root_id).await? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "delegation floor requires the current Verified cut",
+                )
+                .into());
+            }
+            let floor = instance
+                .backend()
+                .delegation_floor(&root_id, &cut, &root)
+                .await?;
+            Ok(ServiceResponse::Ids(floor))
+        }
+
+        DatabaseOp::CoversSnapshot { from, targets } => {
+            let engine = instance.require_local_engine()?;
+            let mut pending = Vec::new();
+            for tip in from.iter().chain(targets.iter()) {
+                let entry = match engine.get(tip).await {
+                    Ok(entry) => entry,
+                    Err(e) if e.is_not_found() => {
+                        pending.push(tip.clone());
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if !entry.in_tree(&root_id) {
+                    return Err(BackendError::EntryNotInTree {
+                        entry_id: tip.clone(),
+                        tree_id: root_id,
+                    }
+                    .into());
+                }
+                match engine.get_verification_status(tip).await? {
+                    VerificationStatus::Verified => {}
+                    VerificationStatus::Unverified => pending.push(tip.clone()),
+                    VerificationStatus::Failed => {
+                        return Err(AuthError::InvalidDelegationTips {
+                            tree_id: root_id,
+                            claimed_tips: vec![tip.clone()],
+                        }
+                        .into());
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                pending.sort_unstable();
+                pending.dedup();
+                return Err(AuthError::DelegatedTreeUnsynced {
+                    tree_id: root_id,
+                    missing: pending,
+                }
+                .into());
+            }
+            let covered = instance
+                .backend()
+                .covers_snapshot(&root_id, &from, &targets)
+                .await?;
+            Ok(ServiceResponse::SnapshotCovered(covered))
         }
 
         DatabaseOp::SetInstanceMetadata { metadata } => {
@@ -2156,6 +2221,7 @@ mod tests {
     use super::*;
     use std::io;
     use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
     use std::task::{Context, Poll};
     use tokio::io::ReadBuf;
     use tokio::net::UnixStream;
@@ -2165,12 +2231,18 @@ mod tests {
     use crate::service::client::RemoteConnection;
     use crate::service::protocol::{Handshake, write_frame};
 
-    // Fail the first ordinary reply write, without closing the underlying socket.
+    // Fault injection at the reply write, without closing the underlying socket.
     struct ReplyIo {
         stream: UnixStream,
         handshake_flushed: bool,
         shutdown_after_fault: Option<oneshot::Sender<()>>,
         failed_reply: bool,
+        stalled_reply: Option<StalledReply>,
+    }
+
+    struct StalledReply {
+        armed: Arc<AtomicBool>,
+        reached: Option<oneshot::Sender<()>>,
     }
 
     impl AsyncRead for ReplyIo {
@@ -2189,6 +2261,14 @@ mod tests {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
+            if let Some(stall) = &mut self.stalled_reply
+                && stall.armed.load(Ordering::Relaxed)
+            {
+                if let Some(reached) = stall.reached.take() {
+                    reached.send(()).unwrap();
+                }
+                return Poll::Pending;
+            }
             if self.handshake_flushed && self.shutdown_after_fault.is_some() && !self.failed_reply {
                 self.failed_reply = true;
                 return Poll::Ready(Err(io::Error::other("mock reply write failure")));
@@ -2222,6 +2302,19 @@ mod tests {
     async fn sdk_reply_connection(
         shutdown_after_fault: Option<oneshot::Sender<()>>,
     ) -> (RemoteConnection, tokio::task::JoinHandle<crate::Result<()>>) {
+        let (client, handler, _) =
+            sdk_reply_connection_with_stall(shutdown_after_fault, None).await;
+        (client, handler)
+    }
+
+    async fn sdk_reply_connection_with_stall(
+        shutdown_after_fault: Option<oneshot::Sender<()>>,
+        stalled_reply: Option<StalledReply>,
+    ) -> (
+        RemoteConnection,
+        tokio::task::JoinHandle<crate::Result<()>>,
+        Instance,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reply.sock");
         let listener = UnixListener::bind(&path).unwrap();
@@ -2231,6 +2324,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let server_instance = instance.clone();
         let handler = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             handle_connection(
@@ -2239,20 +2333,21 @@ mod tests {
                     handshake_flushed: false,
                     shutdown_after_fault,
                     failed_reply: false,
+                    stalled_reply,
                 },
-                instance,
+                server_instance,
                 1,
                 TOKEN_IDLE_TTL,
                 TOKEN_IDLE_TTL,
                 Capabilities {
-                    credentials: false,
+                    credentials: true,
                     state_admission: None,
                 },
             )
             .await
         });
         let client = RemoteConnection::connect(path).await.unwrap();
-        (client, handler)
+        (client, handler, instance)
     }
 
     #[tokio::test]
@@ -2302,6 +2397,86 @@ mod tests {
         })
         .await
         .expect("SDK control did not finish normally");
+    }
+
+    #[tokio::test]
+    async fn test_cancel_in_flight_staging_reclaims_private_build() {
+        use crate::backend::ProjectionDescriptor;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let armed = Arc::new(AtomicBool::new(false));
+            let (reached, reply_pending) = oneshot::channel();
+            let (client, handler, instance) = sdk_reply_connection_with_stall(
+                None,
+                Some(StalledReply {
+                    armed: armed.clone(),
+                    reached: Some(reached),
+                }),
+            )
+            .await;
+            let (login_id, admin, _) = client.trusted_login("admin", "").await.unwrap();
+            let identity = SigKey::from_pubkey(&admin.credentials.root_key_id);
+            let request = StoreStateRequest {
+                database: instance.databases_db_id().clone(),
+                store: "cancelled build".into(),
+                lifecycle: StoreStateLifecycle::Derived,
+                scope: CacheScope::Shared,
+                projection: ProjectionDescriptor {
+                    name: "test".into(),
+                    version: 1,
+                },
+                source_key: vec![42],
+            };
+            let backend = instance.backend();
+            let scoped = StoreStateRequest {
+                scope: CacheScope::Login(login_id),
+                ..request.clone()
+            };
+            let mut held = Vec::new();
+            for _ in 0..7 {
+                held.push(
+                    backend
+                        .begin_store_state_staging(scoped.clone())
+                        .await
+                        .unwrap(),
+                );
+            }
+
+            armed.store(true, Ordering::Relaxed);
+            let begin =
+                tokio::spawn(
+                    async move { client.begin_store_state_staging(identity, request).await },
+                );
+            reply_pending.await.unwrap();
+            assert!(
+                backend
+                    .begin_store_state_staging(scoped.clone())
+                    .await
+                    .unwrap_err()
+                    .is_store_state_not_retained(),
+                "the pending Begin reply must own the last admission slot"
+            );
+
+            // Server shutdown aborts connection handlers, even while a reply is pending.
+            handler.abort();
+            assert!(handler.await.unwrap_err().is_cancelled());
+            assert!(begin.await.unwrap().is_err());
+            let reclaimed = loop {
+                match backend.begin_store_state_staging(scoped.clone()).await {
+                    Ok(token) => break token,
+                    Err(error) if error.is_store_state_not_retained() => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => panic!("unexpected admission error: {error}"),
+                }
+            };
+            held.push(reclaimed);
+            for token in held {
+                backend.abort_store_state(token).await.unwrap();
+            }
+        })
+        .await
+        .expect("cancelled in-flight staging did not release admission");
     }
 
     fn private_tempdir() -> tempfile::TempDir {
@@ -2898,6 +3073,77 @@ mod tests {
             }
             other => panic!("Expected InstanceMetadata(Some), got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_delegation_reads_require_current_read_and_verified_boundaries() {
+        use crate::Snapshot;
+        use crate::auth::crypto::generate_keypair;
+        use crate::instance::backend::{Backend, RemoteBackend};
+
+        let (socket_path, tx, task, instance) = start_test_server().await;
+        let conn = RemoteConnection::connect(&socket_path).await.unwrap();
+        let (_, admin, _) = conn.trusted_login("admin", "").await.unwrap();
+        let ops = RemoteBackend::new(
+            conn.clone(),
+            Some(SigKey::from_pubkey(&admin.credentials.root_key_id)),
+        );
+        let tree = instance.databases_db_id();
+        let other_tree = instance.users_db_id();
+        let cut = ops.snapshot(tree).await.unwrap();
+        assert!(!cut.is_empty());
+
+        assert_eq!(
+            ops.delegation_floor(tree, &cut, other_tree).await.unwrap(),
+            Snapshot::EMPTY
+        );
+        assert!(ops.covers_snapshot(tree, &cut, &cut).await.unwrap());
+        assert!(
+            !ops.covers_snapshot(tree, &Snapshot::EMPTY, &cut)
+                .await
+                .unwrap()
+        );
+        let stale = ops
+            .delegation_floor(tree, &Snapshot::EMPTY, other_tree)
+            .await
+            .unwrap_err();
+        assert!(
+            stale
+                .to_string()
+                .contains("requires the current Verified cut")
+        );
+
+        let foreign = Snapshot::from([other_tree.clone()]);
+        for (from, targets) in [(&foreign, &cut), (&cut, &foreign)] {
+            let error = ops.covers_snapshot(tree, from, targets).await.unwrap_err();
+            assert!(
+                matches!(error, crate::Error::Backend(e) if matches!(*e, BackendError::EntryNotInTree { .. }))
+            );
+        }
+        let absent = ID::from_bytes("absent tree");
+        let missing = Snapshot::from([absent.clone()]);
+        let error = ops.covers_snapshot(tree, &cut, &missing).await.unwrap_err();
+        assert!(error.to_string().contains("DelegatedTreeUnsynced"));
+
+        // Even a proven session key cannot borrow the login's tree permission.
+        let (key, pubkey) = generate_keypair();
+        conn.register_session_key(&key).await.unwrap();
+        let ungranted = RemoteBackend::new(conn, Some(SigKey::from_pubkey(&pubkey)));
+        for (backend, db) in [(&ops, &absent), (&ungranted, tree)] {
+            let floor = backend
+                .delegation_floor(db, &Snapshot::EMPTY, other_tree)
+                .await;
+            let covers = backend
+                .covers_snapshot(db, &Snapshot::EMPTY, &Snapshot::EMPTY)
+                .await;
+            assert!(floor.unwrap_err().to_string().contains("PermissionDenied"));
+            assert!(covers.unwrap_err().to_string().contains("PermissionDenied"));
+        }
+
+        drop(ungranted);
+        drop(ops);
+        drop(tx);
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

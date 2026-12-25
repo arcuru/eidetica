@@ -193,6 +193,8 @@ async fn floor_joins_all_parents_over_incomparable_frontiers() {
     let q = fx.via_identity(&root_tips, &it).await;
     let q = fx.accept(&q, "parent q at it").await;
     let parents = [p, q];
+    let both: Vec<ID> = ix.iter().chain(it.iter()).cloned().collect();
+    fx.assert_floor_parity(&parents, &both).await;
 
     let only_x = fx.via_identity(&parents, &ix).await;
     fx.reject(&only_x, "merge covering only ix").await;
@@ -200,7 +202,6 @@ async fn floor_joins_all_parents_over_incomparable_frontiers() {
     fx.reject(&only_y, "merge covering only it").await;
 
     // Both frontiers named explicitly.
-    let both: Vec<ID> = ix.iter().chain(it.iter()).cloned().collect();
     let both_entry = fx.via_identity(&parents, &both).await;
     fx.accept(&both_entry, "merge naming both frontiers").await;
 

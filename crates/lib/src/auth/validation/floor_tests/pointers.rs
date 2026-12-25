@@ -246,16 +246,21 @@ async fn pointer_merge_joins_both_parent_floors() {
 async fn pointer_effective_removal_resets_floor() {
     let fx = fixture().await;
     let forward = settings_entry(&fx, pointer_write(fx.identity.root_id(), fx.i1.clone())).await;
-    fx.accept(&forward, "advance to i1").await;
+    let forward = fx.accept(&forward, "advance to i1").await;
+    let both: Vec<_> = fx.i0.iter().chain(&fx.i1).cloned().collect();
+    fx.assert_floor_parity(&[forward], &both).await;
 
     let mut removal = Doc::new();
     removal.remove(format!("auth.delegations.{}", fx.identity.root_id()));
     let removal = settings_entry(&fx, removal).await;
-    fx.accept(&removal, "remove delegation").await;
+    let removal = fx.accept(&removal, "remove delegation").await;
+    fx.assert_floor_parity(&[removal], &[]).await;
 
     let readd = settings_entry(&fx, pointer_write(fx.identity.root_id(), fx.i0.clone())).await;
-    fx.accept(&readd, "re-add after an effective removal starts fresh")
+    let readd = fx
+        .accept(&readd, "re-add after an effective removal starts fresh")
         .await;
+    fx.assert_floor_parity(&[readd], &fx.i0).await;
 }
 
 /// A stale delta that loses to an active sibling does not remove the
@@ -291,6 +296,9 @@ async fn losing_removal_does_not_clear_active_branch_floor() {
     let removed = fx.accept(&removal, "concurrent removal").await;
     let merged = fx.direct(&[active, removed]).await;
     let merged = fx.accept(&merged, "merged direct entry").await;
+    let both: Vec<_> = fx.i0.iter().chain(&fx.i1).cloned().collect();
+    fx.assert_floor_parity(std::slice::from_ref(&merged), &both)
+        .await;
     let ancestry = fx
         .engine()
         .get_tree_from_tips(
