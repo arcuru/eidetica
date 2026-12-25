@@ -937,11 +937,9 @@ impl WantedLogin {
         })
     }
 
-    /// Consume the challenge using the native proof and login gate. The
-    /// second active lookup is after proof and EOF, immediately before use.
-    pub(super) async fn prove(
-        self,
-        instance: &Instance,
+    /// Verify the challenge with the native proof and exact-login gate.
+    pub(super) fn prove(
+        &self,
         requested: &str,
         transcript: Vec<u8>,
         signature: &[u8],
@@ -958,14 +956,18 @@ impl WantedLogin {
         let ConnectionState::Authenticated { session_keyset, .. } = state else {
             return Err(crate::account::AccountError::InsufficientPermissions.into());
         };
-        let current = Self::lookup(instance, &self.username).await?;
-        if current != self {
-            return Err(crate::account::AccountError::InsufficientPermissions.into());
-        }
         Ok((
-            BlobOwner::new(&current.login_id, &current.account)?,
+            BlobOwner::new(&self.login_id, &self.account)?,
             session_keyset,
         ))
+    }
+
+    /// Recheck the proved principal before using its registration under the blob lock.
+    pub(super) async fn revalidate(&self, instance: &Instance) -> crate::Result<()> {
+        if Self::lookup(instance, &self.username).await? != *self {
+            return Err(crate::account::AccountError::InsufficientPermissions.into());
+        }
+        Ok(())
     }
 }
 
