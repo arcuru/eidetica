@@ -1414,6 +1414,10 @@ impl BackendImpl for SqlxBackend {
         verified::verified_snapshot_bounded(self, tree, max_tips).await
     }
 
+    async fn verified_single_tip_contains(&self, tree: &ID, tip: &ID, member: &ID) -> Result<bool> {
+        verified::verified_single_tip_contains(self, tree, tip, member).await
+    }
+
     async fn verified_index_parents(&self, tree: &ID, id: &ID) -> Result<Option<Vec<ID>>> {
         index_parents::get(self, tree, id).await
     }

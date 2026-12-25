@@ -633,6 +633,19 @@ pub trait BackendImpl: Send + Sync + Any {
         Err(BackendError::BoundedVerifiedFrontierUnsupported.into())
     }
 
+    /// In one coherent read, check that the retained verified frontier of
+    /// `tree` is exactly `[tip]` and that both `tip` and `member` exist in
+    /// `tree` with Verified status. The raw frontier is irrelevant.
+    /// Backends without this proof return `false`.
+    async fn verified_single_tip_contains(
+        &self,
+        _tree: &ID,
+        _tip: &ID,
+        _member: &ID,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Nearest strict main ancestors with `_index` payloads, stopping each
     /// path at its first payload. Store-parent links do not establish causality.
     /// `Some` certifies that `id` belongs to this exact tree and has complete,

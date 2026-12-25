@@ -1837,14 +1837,9 @@ impl Database {
             if !e.in_tree(self.root_id()) {
                 return Ok(PinnedSettings::Invalid);
             }
-            // Walk both the `_settings` subtree DAG and the main parents that
-            // carry it, so the closure can't be short-circuited.
-            for p in e.subtree_parents(SETTINGS).unwrap_or_default() {
-                stack.push(p);
-            }
-            for p in e.parents().unwrap_or_default() {
-                stack.push(p);
-            }
+            // Parent validation already established complete main ancestry
+            // and exact settings consumption. Only the settings DAG remains.
+            stack.extend(e.subtree_parents(SETTINGS)?);
         }
 
         // Reconstruct the merged `_settings` Doc as of the pinned tips.

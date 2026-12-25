@@ -1819,6 +1819,22 @@ async fn test_submit_missing_delegated_history_stays_retryable_and_invisible() {
 
 #[tokio::test]
 async fn test_submit_delegated_snapshot_regression_is_failed() {
+    check_submit_delegated_snapshot_regression(Box::new(InMemory::new())).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn test_submit_delegated_snapshot_regression_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = eidetica::backend::database::Sqlite::open(dir.path().join("receiver.db"))
+        .await
+        .unwrap();
+    check_submit_delegated_snapshot_regression(Box::new(backend)).await;
+}
+
+async fn check_submit_delegated_snapshot_regression(
+    backend: Box<dyn eidetica::backend::BackendImpl>,
+) {
     let (_socket_path, _tx, server, _dir) = start_test_server().await;
     let fixture = service_delegated_entry_fixture(&server).await;
     let parent_id = fixture.delegated_entry.id();
@@ -1855,12 +1871,10 @@ async fn test_submit_delegated_snapshot_regression_is_failed() {
     let receiver_dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(receiver_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let receiver_socket = receiver_dir.path().join("receiver-regression.sock");
-    let (receiver, _admin) = Instance::create_backend(
-        Box::new(InMemory::new()),
-        eidetica::NewAccount::passwordless("admin"),
-    )
-    .await
-    .unwrap();
+    let (receiver, _admin) =
+        Instance::create_backend(backend, eidetica::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
     for entry in fixture.delegated_entries {
         receiver.backend().put(entry).await.unwrap();
     }
