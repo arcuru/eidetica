@@ -175,7 +175,10 @@ Each call replaces the registration's whole set; duplicates are ignored and a se
 Naming bytes that no Instance holds yet is valid: success records durable intent, not that the bytes have arrived.
 The Instance holding the registration (the daemon, for a connected Account) stores the set locally.
 It survives reconnects and, on persistent backends, restarts. An in-memory backend must be saved and restored to keep the set across restarts.
-A nonempty declaration requires current Read access through the registration's key and identity. Losing Read does not release existing pins: the Account can still inspect or clear its set and untrack the Database.
+A nonempty declaration or explicit fetch requires current Read access through the registration's key and identity.
+`open_database` uses the tracked key. A handle opened with a different key cannot declare a nonempty set or request a fetch; reopen it after changing the tracked key.
+Changing the tracked key preserves the wanted set and automatic retries use the new key without another declaration.
+Losing Read does not release existing pins: the Account can still inspect or clear its set and untrack the Database.
 It is local operational state and does not replicate with the Account.
 Caller-held sessions keep no registration on the Instance and cannot declare wanted blobs.
 Use `AccountSession::track_database_with_wanted_blobs` to track and declare together; the registration is recorded before the wanted set, so inspect both if the call fails.

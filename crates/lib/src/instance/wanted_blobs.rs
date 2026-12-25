@@ -19,10 +19,7 @@ use super::{Instance, WeakInstance};
 use crate::{
     Result,
     account::{AccountError, AccountInfo, local_logins, local_state},
-    auth::{
-        types::{Permission, SigKey},
-        validation::permissions::resolve_identity_permission,
-    },
+    auth::{types::Permission, validation::permissions::resolve_identity_permission},
     blob::{BlobFetchAttempt, MAX_WANTED_BLOBS, WantedBlobState, WantedBlobStatus},
     entry::ID,
     sync::{Sync, peer_manager::BlobProvider},
@@ -141,6 +138,10 @@ impl BlobOwner {
     /// text form never contains `/`, so the first one separates the parts.
     fn key(&self) -> String {
         format!("{}/{}", self.account_id, self.login_id)
+    }
+
+    fn key_proof(&self, key: &crate::auth::crypto::PublicKey) -> String {
+        format!("wanted-key:{key}/{}", self.key())
     }
 
     /// Parse an owner key. Records that do not name a registration owner are
@@ -264,6 +265,24 @@ impl Instance {
         Ok(found)
     }
 
+    /// Persist possession, never authority. Recording this before a tracking
+    /// CAS is safe on a miss: the proof names only the login and actual key,
+    /// not a registration, mapping or permission from the proposed state.
+    pub(crate) async fn remember_blob_key(
+        &self,
+        owner: &BlobOwner,
+        key: &crate::auth::crypto::PublicKey,
+    ) -> Result<()> {
+        let proof = owner.key_proof(key);
+        let engine = self.require_local_engine()?;
+        if engine.local_account_record(&proof).await?.is_none() {
+            engine
+                .compare_exchange_local_account_record(&proof, None, b"1")
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Read whether a registration still exists and whether it is syncing.
     ///
     /// `None` means the login record no longer belongs to the Account root or
@@ -314,27 +333,26 @@ impl Instance {
                 database_id: database.clone(),
             })?;
         let key = &tracked.key_id;
-        let identity = state
-            .keys
-            .get(&key.to_string())
-            .filter(|metadata| &metadata.key_id == key)
-            .and_then(|metadata| metadata.database_sigkeys.get(database))
-            .ok_or_else(denied)?
-            .clone()
-            .unwrap_or_else(|| SigKey::from_pubkey(key));
+        let identity = state.tracked_identity_for_database(tracked, database)?;
 
         // Only the login key has an immutable binding in the login record.
         // Remember proof for additional keys outside client-writable state so
         // unattended retries can check possession even after daemon restart.
         // This stores no credentials, pin set or target permission.
         let extra = *key != info.credentials.root_key_id;
-        let proof = format!("wanted-key:{key}/{}", owner.key());
-        let engine = self.require_local_engine()?;
+
         let proven = match access {
             BlobAccess::Key(actual) => actual.is_some_and(|signer| signer.public_key() == *key),
             #[cfg(all(unix, feature = "service"))]
             BlobAccess::Session(keys) => keys.contains(key),
-            BlobAccess::Retry => !extra || engine.local_account_record(&proof).await?.is_some(),
+            BlobAccess::Retry => {
+                !extra
+                    || self
+                        .require_local_engine()?
+                        .local_account_record(&owner.key_proof(key))
+                        .await?
+                        .is_some()
+            }
         };
         if !proven {
             return Err(denied().into());
@@ -351,9 +369,7 @@ impl Instance {
             return Err(denied().into());
         }
         if extra && !matches!(access, BlobAccess::Retry) {
-            engine
-                .compare_exchange_local_account_record(&proof, None, b"1")
-                .await?;
+            self.remember_blob_key(owner, key).await?;
         }
         Ok(tracked.sync_settings.sync_enabled)
     }
@@ -1261,6 +1277,68 @@ mod blob_ownership_tests {
         assert!(matches!(database.set_wanted_blobs(over_limit).await,
             Err(Error::Account(e)) if matches!(*e, AccountError::TooManyWantedBlobs { .. })
         ));
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "service"))]
+    #[tokio::test]
+    async fn blob_retry_requires_proof_not_a_remote_mapping() -> Result<()> {
+        use crate::{
+            account::SyncSettings,
+            auth::{AuthKey, SigKey},
+            service::ServiceServer,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let (instance, mut account) = instance_with_account().await?;
+        let db = account
+            .create_database(Doc::new(), &account.get_default_key()?)
+            .await?;
+        let root = db.root_id();
+        let reader = account.add_private_key(Some("reader")).await?;
+        let tx = db.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(&reader, AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+        account
+            .map_key(&reader, root, SigKey::from_pubkey(&reader))
+            .await?;
+        let cid = ID::from_bytes(b"missing across key change");
+        db.set_wanted_blobs([cid.clone()]).await?;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let socket = dir.path().join("retry.sock");
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let server = tokio::spawn(
+            ServiceServer::bind(instance.clone(), &socket)
+                .await?
+                .run(rx),
+        );
+        let client = Instance::connect(format!("unix://{}", socket.display())).await?;
+        let mut login = client.login_account("owner", "").await?;
+        local_state::update(&client, login.login_id(), |state| {
+            state.databases.get_mut(&root.to_string()).unwrap().key_id = reader.clone();
+            Ok(())
+        })
+        .await?;
+        let owner = owner_of(&account);
+        assert!(
+            instance
+                .readable_registration(&owner, root, BlobAccess::Retry)
+                .await
+                .is_err()
+        );
+        login
+            .track_database(root, &reader, SyncSettings::enabled())
+            .await?;
+        drop((login, client, shutdown));
+        server.await.unwrap()?;
+        assert!(
+            instance
+                .readable_registration(&owner, root, BlobAccess::Retry)
+                .await?
+        );
+        assert_eq!(db.wanted_blobs().await?, [cid]);
         Ok(())
     }
 

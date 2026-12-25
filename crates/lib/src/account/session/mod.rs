@@ -553,7 +553,7 @@ impl AccountSession {
     /// Open an existing database by its root ID using this account's keys.
     ///
     /// This method automatically:
-    /// 1. Finds an appropriate key that has access to the database
+    /// 1. Selects the tracked key, or the first mapped key for an untracked database
     /// 2. Retrieves the decrypted SigningKey from the AccountKeyManager
     /// 3. Gets the SigKey mapping for this database
     /// 4. Creates a Database instance configured with the account's key
@@ -572,8 +572,11 @@ impl AccountSession {
     /// - Returns an error if no SigKey mapping exists
     /// - Returns an error if the key is not in the AccountKeyManager
     pub async fn open_database(&self, root_id: &ID) -> Result<Database> {
-        let key_id = self.select_database_key(root_id)?;
-        self.open_database_with_key(root_id, &key_id).await
+        let key = match self.tracked_database_key(root_id).await? {
+            Some(key) => key,
+            None => self.resolve_database_key(root_id, &self.select_database_key(root_id)?)?,
+        };
+        self.open_resolved_database(root_id, key).await
     }
 
     /// Observe one named Store's current verified tips in a tracked database.
@@ -588,14 +591,11 @@ impl AccountSession {
         root_id: &ID,
         store: &str,
     ) -> Result<Option<Vec<VerifiedStoreTip>>> {
-        if self.tracked_database(root_id).await?.is_none() {
-            return Err(AccountError::DatabaseNotTracked {
+        let key = self.tracked_database_key(root_id).await?.ok_or_else(|| {
+            AccountError::DatabaseNotTracked {
                 database_id: root_id.clone(),
             }
-            .into());
-        }
-        let key_id = self.select_database_key(root_id)?;
-        let key = self.resolve_database_key(root_id, &key_id)?;
+        })?;
         super::AccountSigner::new(self.account.id().clone(), key)
             .try_verified_store_tips(&self.instance, root_id, store)
             .await
@@ -604,7 +604,7 @@ impl AccountSession {
     /// Open an existing database with an explicitly chosen key.
     ///
     /// Equivalent to `open_database`, but selects the account's signing key by
-    /// public key instead of relying on `find_key`'s iteration order. Use this
+    /// public key instead of using the registration's selection. Use this
     /// when the account holds multiple authorized keys for a database and you
     /// need writes signed by a specific one (e.g. agent-as-signer scenarios
     /// where cryptographic provenance matters, not just authorization).
@@ -629,6 +629,22 @@ impl AccountSession {
         key_id: &PublicKey,
     ) -> Result<Database> {
         let key = self.resolve_database_key(root_id, key_id)?;
+        self.open_resolved_database(root_id, key).await
+    }
+
+    // Another session can change both the tracked key and its SigKey in one
+    // exchange. Use the same snapshot for both; only the signer comes from us.
+    async fn tracked_database_key(&self, root_id: &ID) -> Result<Option<DatabaseKey>> {
+        let state = self.read_local_state().await?;
+        let Some(tracked) = state.databases.get(&root_id.to_string()) else {
+            return Ok(None);
+        };
+        let signer = self.get_signing_key(&tracked.key_id)?;
+        let identity = state.tracked_identity_for_database(tracked, root_id)?;
+        Ok(Some(DatabaseKey::with_identity(signer, identity)))
+    }
+
+    async fn open_resolved_database(&self, root_id: &ID, key: DatabaseKey) -> Result<Database> {
         // Create Database with account-provided key using resolved SigKey identity.
         //
         // On a connected (remote) instance, the read path must travel as the
@@ -1649,12 +1665,12 @@ impl AccountSession {
             key_id: key_id.clone(),
             sync_settings,
         };
-        if self.key_manager.get_signing_key(key_id).is_none() {
-            return Err(AccountError::KeyNotFound {
-                key_id: key_id.to_string(),
-            }
-            .into());
-        }
+        let signer =
+            self.key_manager
+                .get_signing_key(key_id)
+                .ok_or_else(|| AccountError::KeyNotFound {
+                    key_id: key_id.to_string(),
+                })?;
         // Discovery can read delegated databases, so do it before holding the
         // AccountSession write lock. Even an unchanged tracked key needs a valid identity.
         let available = Database::find_sigkeys(&self.instance, &tracked.database_id, key_id).await;
@@ -1686,6 +1702,13 @@ impl AccountSession {
                 key_id: key_id.to_string(),
                 database_id: tracked.database_id.clone(),
             })?;
+        // A key switch preserves the wanted set. Establish possession before
+        // publishing the new mapping, even when discovery used the login key.
+        if let Some(info) = &self.account_info
+            && info.credentials.root_key_id != *key_id
+        {
+            self.prove_tracked_key(&tracked.database_id, signer).await?;
+        }
         let result = self
             .update_local_state(|state| {
                 Self::map_key_in_state(state, key_id, &tracked.database_id, sigkey.clone())?;
@@ -1704,6 +1727,20 @@ impl AccountSession {
         result?;
         self.refresh_local_sync().await?;
         Ok(())
+    }
+
+    async fn prove_tracked_key(
+        &self,
+        database: &ID,
+        signer: &crate::auth::crypto::PrivateKey,
+    ) -> Result<()> {
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.instance.remote_connection() {
+            return conn.register_session_key(signer).await;
+        }
+        self.instance
+            .remember_blob_key(&self.blob_owner(database)?, &signer.public_key())
+            .await
     }
 
     /// List all tracked databases.

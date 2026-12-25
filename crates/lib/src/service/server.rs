@@ -1051,11 +1051,24 @@ async fn dispatch_inner(
             value,
         } => {
             let account_id = local_login_account_id(instance, state, &login_id).await?;
+            let ConnectionState::Authenticated {
+                login_pubkey,
+                session_keyset,
+                ..
+            } = state
+            else {
+                unreachable!("validated local login");
+            };
             let removed = crate::account::local_state::exchange_raw(
                 instance,
                 &login_id,
                 expected.as_deref(),
                 &value,
+                Some(crate::account::local_state::SessionProofs {
+                    owner: BlobOwner::new(&login_id, &account_id)?,
+                    login_key: login_pubkey,
+                    proven: session_keyset,
+                }),
             )
             .await?;
             let Some(removed) = removed else {
@@ -2775,7 +2788,10 @@ mod tests {
             .local_accounts
             .insert("login:admin".into(), record);
         assert!(instance.login_account("admin", "").await.is_err());
-        assert_eq!(login.wanted_blobs(clear.root_id()).await?, [cid.clone()]);
+        assert_eq!(
+            login.wanted_blobs(clear.root_id()).await?,
+            std::slice::from_ref(&cid)
+        );
         assert!(
             login
                 .set_wanted_blobs(clear.root_id(), [cid.clone()])
@@ -2789,7 +2805,7 @@ mod tests {
         assert!(engine.pinned_cids().await?.is_empty());
         let current = links().await?;
         assert!(!current.contains_key(&remove_id));
-        assert!(current.contains_key(&clear.root_id().to_string()));
+        assert!(current.contains_key(clear.root_id().to_string()));
         drop((login, connected, shutdown));
         server.await.unwrap()?;
         Ok(())
