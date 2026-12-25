@@ -10,10 +10,10 @@ use std::{
 };
 
 use eidetica::{
-    Database, ID, Instance, NewAccount,
+    Database, ID, Instance, NewAccount, Store,
     auth::{AuthKey, AuthSettings, Permission, types::PermissionBounds},
-    crdt::Doc,
-    store::Table,
+    crdt::{Doc, Lww},
+    store::{CrdtTable, PasswordStore, Table},
 };
 use reqwest::{Client, Response, StatusCode};
 use tokio::{
@@ -385,6 +385,30 @@ async fn standalone_packaged_login_browsing_and_restarts() {
                     .await
                     .unwrap();
             }
+            CrdtTable::<Lww<String>>::open(&tx, "team.notes")
+                .await
+                .unwrap()
+                .apply("row", Lww::Set("STRUCTURED_MARKER".into()))
+                .await
+                .unwrap();
+            let mut sealed = tx
+                .get_store::<PasswordStore<Table<String>>>("sealed")
+                .await
+                .unwrap();
+            sealed
+                .initialize(
+                    "disposable store password",
+                    Table::<String>::default_config(),
+                )
+                .await
+                .unwrap();
+            sealed
+                .inner()
+                .await
+                .unwrap()
+                .set("row", "ENCRYPTED_MARKER".to_owned())
+                .await
+                .unwrap();
             tx.get_store::<Table<String>>("_internal")
                 .await
                 .unwrap()
@@ -619,6 +643,17 @@ async fn standalone_packaged_login_browsing_and_restarts() {
     assert!(shared.contains("Value too large to preview"));
     for hidden in ["ROW_10", "OVERSIZE_MARKER", "INTERNAL_MARKER", "_internal"] {
         assert!(!shared.contains(hidden), "leaked {hidden}");
+    }
+    for (name, payload) in [
+        ("sealed", "ENCRYPTED_MARKER"),
+        ("team.notes", "STRUCTURED_MARKER"),
+    ] {
+        let response = browser.get(&href(&shared, name), &a).await;
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let unsupported = response.text().await.unwrap();
+        assert!(unsupported.contains(&format!("<h3>{name}</h3>")));
+        assert!(unsupported.contains("This store type does not have a preview."));
+        assert!(!unsupported.contains("<table>") && !unsupported.contains(payload));
     }
 
     let missing = browser.get(&href(&page, "Missing"), &a).await;
