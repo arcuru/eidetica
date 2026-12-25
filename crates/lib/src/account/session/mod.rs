@@ -1818,6 +1818,8 @@ impl AccountSession {
     /// [`Database::set_wanted_blobs`](crate::Database::set_wanted_blobs), for
     /// declaring wanted blobs without opening the database. To track and
     /// declare in one call, use [`Self::track_database_with_wanted_blobs`].
+    /// A nonempty set requires current Read through the tracked key and
+    /// mapping. Clearing your own set remains possible after revocation.
     /// Success records durable intent, not that the bytes are local.
     ///
     /// # Errors
@@ -1840,8 +1842,17 @@ impl AccountSession {
         database_id: &ID,
         wanted: BTreeSet<ID>,
     ) -> Result<()> {
+        let key = if wanted.is_empty() {
+            None
+        } else {
+            let tracked = self.database(database_id).await?;
+            Some(self.get_signing_key(&tracked.key_id)?)
+        };
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = self.instance.remote_connection() {
+            if let Some(key) = &key {
+                conn.register_session_key(key).await?;
+            }
             return conn
                 .set_wanted_blobs_remote(
                     &self.login_id,
@@ -1851,7 +1862,12 @@ impl AccountSession {
                 .await;
         }
         self.instance
-            .set_wanted_blobs_local(owner, database_id, wanted)
+            .set_wanted_blobs_local(
+                owner,
+                database_id,
+                wanted,
+                crate::instance::wanted_blobs::BlobAccess::Key(key.as_ref()),
+            )
             .await
     }
 

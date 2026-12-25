@@ -664,7 +664,7 @@ impl Sync {
     }
 
     /// Most providers asked for one blob in one fetch round.
-    const MAX_BLOB_PROVIDERS: usize = 16;
+    pub(crate) const MAX_BLOB_PROVIDERS: usize = 16;
 
     /// Most usable addresses attempted for one provider in a blob read.
     const MAX_BLOB_ADDRESSES: usize = 16;

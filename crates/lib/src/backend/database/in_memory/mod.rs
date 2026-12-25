@@ -1212,6 +1212,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn local_account_names(&self) -> Result<Vec<String>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("local_account_names"));
         Ok(self
             .inner
             .read()

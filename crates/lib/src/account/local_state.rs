@@ -69,21 +69,21 @@ pub(crate) async fn exchange_raw(
             .collect(),
         None => BTreeSet::new(),
     };
-    let _blob_guard = if added.is_empty() {
-        None
-    } else {
+    // Even a preference-only exchange can pause sharing or replace the
+    // mapping that authorizes a wanted fetch. Serialize the local CAS with
+    // admission, never with the network round or the subsequent refresh.
+    let _blob_guard = instance.blob_lock().lock().await;
+    if !added.is_empty() {
         // Creating a registration, setting its pins, and releasing stale
         // pins must serialize. Before pruning, prove it is an addition to
         // the persisted state and not to a stale CAS attempt.
-        let guard = instance.blob_lock().lock().await;
         if read_raw(instance, login_id).await?.as_deref() != expected {
             return Ok(None);
         }
         instance
             .clear_retracked_blob_pins_locked(login_id, &added)
             .await?;
-        Some(guard)
-    };
+    }
     let exchanged = instance
         .require_local_engine()?
         .compare_exchange_local_account_record(&record_name(login_id), expected, value)
