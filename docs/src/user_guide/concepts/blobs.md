@@ -88,4 +88,57 @@ For puts and replies, the compact JSON byte array may occupy up to 63 MiB, leavi
 The array size depends on the bytes: values with more decimal digits take more space, so a blob below the raw 64 MiB cap can still exceed the service budget.
 Puts and reads refused by the blob array budget return an error without closing the connection or refreshing the blob's GC grace window.
 Read smaller ranges when a whole response does not fit.
-Network blob transfer is not provided by this local API.
+These Instance methods never fetch from peers.
+Use the Database read interface below for an explicit network read.
+
+## Verified peer reads
+
+`Database::get_blob_range(cid, range)` checks the caller's Database Read permission, reads local storage first, then asks only that Database's active sync peers with eligible outbound routes.
+An HTTP(S) address learned from a peer is not used automatically unless it was also configured locally.
+It tries at most 16 providers and 16 usable addresses per provider, using the registered transports and falling back after address failures.
+To prepare those attempts in stored order, it inspects at most 256 peer entries and at most 256 raw address entries per inspected peer, stopping when 16 eligible providers are ready.
+Addresses without a registered transport consume the scan budget but not the usable-address budget.
+These limits bound candidate selection, not reading the stored Doc and JSON lists or decoding the configured HTTP provenance list.
+The provider receives only the CID and byte range, not the requesting Database or Account.
+HTTP and Iroh both return Bao-verified ranges; `0..u64::MAX` requests the whole blob up to the 64 MiB limit.
+A 64 MiB response needs about 18 Mbit/s just for the payload to fit within the 30-second HTTP response or Iroh exchange deadline.
+Request smaller ranges on slower connections or if preparation and network overhead leave too little time.
+Empty and past-EOF ranges follow the local range semantics.
+Neither partial nor whole network reads publish bytes to local storage or establish retention.
+Serving a peer does not refresh the provider's GC grace window or change its eviction order.
+An application can explicitly store received whole bytes with `Instance::put_blob`.
+
+```rust,no_run
+# async fn example(database: &eidetica::Database, cid: &eidetica::entry::ID) -> eidetica::Result<()> {
+let bytes = database.get_blob_range(cid, 4096..8192).await?;
+# let _ = bytes;
+# Ok(())
+# }
+```
+
+`Ok(None)` means every queried provider answered absent and the bounded round did not leave eligible candidates unaccounted for because of a preparation cutoff.
+With sync enabled, no eligible providers, unreachable or stalled peers, unsupported transports and invalid streams are not absence: an unsuccessful read returns `SyncError::BlobUnavailable` with per-provider `BlobFetchAttempt` counters.
+If preparation hits a cutoff before it can establish a negative result, the read also returns `SyncError::BlobUnavailable`.
+The counters include only providers the round attempted to query, not necessarily peers it reached.
+For example, a command can expire before transmission and count as stalled.
+Without sync, a local miss returns `SyncError::SyncNotEnabled`.
+Providers outside the bounded round are not covered by that observation.
+A provider round that runs out of time (120 seconds for network attempts) returns `SyncError::BlobUnavailable`, never absence.
+A connected Database performs the same read on its daemon and preserves those counters over the socket.
+The daemon processes requests in connection order, so later requests on that connection wait for the provider round even if the caller stops waiting.
+To keep unrelated requests off that queue, open a separate connection and authenticate it independently. Cloning the handle shares the same connection.
+Oversized service responses still fail within the existing 64 MiB frame cap; request smaller ranges when JSON encoding does not fit.
+
+For an explicit peer address, `Sync::fetch_blob_range_from_peer` receives bytes without a Database relationship, and `Sync::query_blob_availability` checks up to `MAX_BLOB_AVAILABILITY_BATCH` (64) named CIDs.
+Availability returns one boolean per requested CID in the same order, including duplicates; no other CID is returned.
+The answer is advisory, not a lease or a promise that a later read will succeed.
+Malformed or oversized requests and responses are errors, never fabricated absence.
+A custom sync handler that does not implement the blob methods returns a request failure rather than an absence answer, without disabling normal sync requests.
+Peer serving reads only local bytes: it cannot recurse to another provider, reserve storage, or enumerate hosted content.
+Naming a CID needs no peer-side blob or Database authorization; Database and Entry authorization is unchanged.
+
+Blob commands run outside the Database sync command loop, with at most four active outbound blob commands per Instance.
+Capacity exhaustion is an error, not absence; a stalled transfer does not hold the sync engine.
+Transport connect and read deadlines and bounded response buffers remain in force.
+Each blob command has a 60-second deadline covering queue wait and reply; expiration returns `SyncError::BlobCommandTimeout` for direct peer calls and cancels any running transfer.
+There is no automatic fetching, wanted-set declaration, application retention, provider advertisement or inventory discovery API.

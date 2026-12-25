@@ -204,15 +204,20 @@ async fn serve_until_shutdown(
     let (web_shutdown_tx, web_shutdown) = tokio::sync::watch::channel(());
     let mut web_server = tokio::spawn(async move {
         if let Some((listener, app)) = web {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
+            let shutdown = async move {
                 let mut rx = web_shutdown;
                 let _ = rx.changed().await;
-            })
-            .await
+            };
+            if shared_http_sync {
+                HttpTransport::serve(listener, app, shutdown).await
+            } else {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(shutdown)
+                .await
+            }
             .map_err(|e| e.to_string())
         } else {
             let mut rx = web_shutdown;
@@ -879,11 +884,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (shutdown, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async {
+            HttpTransport::serve(listener, app, async {
                 let _ = rx.await;
             })
             .await

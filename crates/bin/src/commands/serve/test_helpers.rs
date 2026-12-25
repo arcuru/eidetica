@@ -30,12 +30,9 @@ impl Web {
         let app = dashboard_router(state.clone())
             .merge(HttpTransport::create_router(sync_handler.clone()));
         let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
+            HttpTransport::serve(listener, app, std::future::pending())
+                .await
+                .unwrap();
         });
         Self {
             url,
