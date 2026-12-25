@@ -59,6 +59,7 @@
   - [Settings Storage](design/settings_storage.md)
   - [Subtree Index](design/subtree_index.md)
   - [How a Table reads a snapshot](design/historical_table_reads.md)
+  - [Doc v1: record-backed documents (proposal)](design/doc_v1.md)
   - [A Frozen Origin for a Named Store](design/store_inheritance.md)
   - [Height Strategy](design/height_strategy.md)
   - [Database Ticket](design/database_ticket.md)
