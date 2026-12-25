@@ -986,6 +986,23 @@ impl Transaction {
         MainHistory::walk(self, store, &parents, indexed, None).await
     }
 
+    // Each summary certifies complete Verified main ancestry at this root.
+    // Cascading demotion removes it even when no Store or INDEX data changed.
+    async fn verified_cut(&self, cut: &Snapshot) -> Result<bool> {
+        for tip in cut.tips() {
+            if self
+                .db
+                .ops()
+                .verified_index_parents(self.db.root_id(), tip)
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(!cut.is_empty())
+    }
+
     pub(crate) async fn read_structured<T: StructuredType>(
         &self,
         store: &str,
@@ -1016,38 +1033,53 @@ impl Transaction {
             CacheScope::Shared,
         );
         let boundary = Snapshot::from(parents.clone());
-        // Store links can point outside a historical main cut. At the current
-        // verified frontier every verified contribution belongs to the cut;
-        // otherwise prove membership by walking the exact captured ancestry.
+        // Store links alone never prove membership. Only the live frontier
+        // includes every Verified cut; historical reads need witnesses derived
+        // at this exact main boundary or must walk its entire ancestry.
         let current = async || match backend.local_engine() {
             Some(engine) => engine.verified_snapshot(root).await,
             None => backend.snapshot(root).await,
         };
-        let mut indexed = !parents.is_empty() && current().await? == boundary;
-        let cached = if indexed && !captured.tips().is_empty() {
+        let live = !parents.is_empty() && current().await? == boundary;
+        let use_witnesses = live || !self.structured_is_encrypted(store);
+        let candidate = if use_witnesses {
+            cache.samples(&key, &boundary, &captured, live)
+        } else {
+            None
+        };
+        let probe = !captured.is_empty() && (live || candidate.is_some());
+        let cached = if probe {
             state::load_cached(backend, &request).await?
         } else {
             None
         };
-        let mut samples = cached.as_ref().and_then(|_| cache.samples(&key, &captured));
-        let mut history = if let Some(ids) = &samples {
+        let mut samples = candidate.filter(|_| cached.is_some());
+        let mut history = if let Some((_, ids)) = &samples {
             let mut seeds = parents.clone();
             seeds.extend_from_slice(ids);
             seeds.extend_from_slice(captured.tips());
             MainHistory::load(self, store, &seeds).await?
         } else {
-            MainHistory::walk(self, store, &parents, indexed, indexed.then_some(&captured)).await?
+            MainHistory::walk(self, store, &parents, live, live.then_some(&captured)).await?
         };
-        // A new branch may have become verified during the Store walk. Do
-        // not let it supply a dependency outside this transaction's cut.
-        if indexed && current().await? != boundary {
+        // Re-check the proof after loading the witnesses: a demotion can
+        // invalidate a previously covered branch, and a new branch cannot
+        // supply dependencies outside the transaction's original cut.
+        let covered = !(live || samples.is_some())
+            || backend.store_snapshot_at(root, store, &boundary).await? == captured;
+        #[cfg(test)]
+        if samples.is_some() {
+            self.pause_snapshot().await;
+        }
+        let verified = match &samples {
+            Some((cut, _)) => self.verified_cut(cut).await?,
+            None => true,
+        };
+        if !verified || (live && current().await? != boundary) {
             history = MainHistory::walk(self, store, &parents, false, None).await?;
             samples = None;
-            indexed = false;
         }
-        if (samples.is_none() && history.store_tips()? != captured)
-            || (indexed && backend.store_snapshot_at(root, store, &boundary).await? != captured)
-        {
+        if !covered || (samples.is_none() && history.store_tips()? != captured) {
             return Err(unavailable(
                 store,
                 "captured Store tips do not cover the verified main history",
@@ -1059,7 +1091,7 @@ impl Transaction {
         // Cache only the IDs witnessing these sets, never decrypted grammar,
         // acceptance decisions, or any state supplied by a cache client.
         let order = match &samples {
-            Some(ids) => history.positions(ids)?,
+            Some((_, ids)) => history.positions(ids)?,
             None => history.store_order(captured.tips())?,
         };
         let mut seen = HashSet::new();
@@ -1104,11 +1136,9 @@ impl Transaction {
         };
         let state = if contributions.is_empty() {
             StructuredState::default()
-        } else if let Some(bytes) = if indexed {
+        } else if let Some(bytes) = if probe {
             cached
         } else {
-            // Historical cuts cannot use witnesses, but can still reuse cached
-            // state after proving attribution against the exact main history.
             state::load_cached(backend, &request).await?
         } {
             StructuredState::decode_cached(&self.decrypt_if_needed(store, &bytes)?)?
@@ -1123,8 +1153,8 @@ impl Transaction {
             })
             .await?
         };
-        if indexed && samples.is_none() {
-            cache.remember(key, captured, witnesses);
+        if !captured.is_empty() && use_witnesses {
+            cache.remember(key, boundary, captured, witnesses);
         }
         Ok(StructuredHistory {
             state,

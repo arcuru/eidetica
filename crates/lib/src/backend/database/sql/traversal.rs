@@ -5,11 +5,13 @@
 
 use std::collections::HashSet;
 
-use crate::backend::{MAX_OBSERVED_MAIN_TIPS, MAX_OBSERVED_STORE_TIPS, errors::BackendError};
+use crate::backend::{
+    MAX_OBSERVED_MAIN_TIPS, MAX_OBSERVED_STORE_TIPS, VerificationStatus, errors::BackendError,
+};
 use crate::entry::{Entry, ID};
 use crate::{Result, Snapshot};
 
-use super::{SqlxBackend, SqlxResultExt};
+use super::{SqlxBackend, SqlxResultExt, StoreTipMemo};
 use crate::backend::database::sorting;
 
 /// Recursive step that follows Store parent edges from each row `a` of `cte`.
@@ -228,6 +230,33 @@ fn store_snapshot_at_sql(start_count: usize) -> String {
     )
 }
 
+const VERIFIED_STORE_TIPS_SQL: &str = "SELECT 0, entry_id FROM verified_tips WHERE tree_id = $1
+     UNION ALL
+     SELECT 1, entry_id FROM verified_store_tips WHERE tree_id = $1 AND store_name = $2";
+
+fn verified_store_tips_sql(proof_width: usize) -> String {
+    if proof_width == 0 {
+        return VERIFIED_STORE_TIPS_SQL.to_owned();
+    }
+    let binds = (4..4 + proof_width)
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Use the same tree/status/closure predicate as index_parents::get. Only
+    // row presence matters here, not the contents of the INDEX summaries.
+    // The sentinel proves the whole exact cut in the same statement snapshot
+    // as the retained Verified tips, without a second round trip on that path.
+    format!(
+        "{VERIFIED_STORE_TIPS_SQL}
+         UNION ALL
+         SELECT 2, '' WHERE (
+             SELECT COUNT(*) FROM verified_index_parents p CROSS JOIN entries e
+             WHERE p.tree_id = $1 AND e.verification_status = $3 AND p.entry_id IN ({binds})
+               AND e.id = p.entry_id AND e.tree_id = p.tree_id
+         ) = {proof_width}"
+    )
+}
+
 /// Get store tips that are reachable from the given main tree entries.
 pub async fn store_snapshot_at(
     backend: &SqlxBackend,
@@ -246,40 +275,50 @@ pub async fn store_snapshot_at(
     // Match the whole Verified cut, not the raw frontier: a pending child
     // can already have consumed a Verified Store parent in the raw index.
     // Even an absent Store is conclusive only in this same statement view.
-    let rows: Vec<(i32, String)> = sqlx::query_as(
-        "SELECT 0, entry_id FROM verified_tips WHERE tree_id = $1
-         UNION ALL
-         SELECT 1, entry_id FROM verified_store_tips WHERE tree_id = $1 AND store_name = $2",
-    )
-    .bind(tree.to_string())
-    .bind(store)
-    .fetch_all(pool)
-    .await
-    .sql_context("Failed to read verified main and Store tips")?;
-    let mut verified = HashSet::new();
-    let mut named = Vec::new();
-    for (kind, entry_id) in rows {
-        if kind == 0 {
-            verified.insert(ID::parse(&entry_id)?);
-        } else {
-            named.push(ID::parse(&entry_id)?);
+    let candidate =
+        StoreTipMemo::eligible(store, main_entries).then(|| Snapshot::from(main_entries));
+    // SAFETY: only numbered placeholders and a bounded count are generated.
+    // All tree, Store and tip values remain bound.
+    let sql = verified_store_tips_sql(candidate.as_ref().map_or(0, Snapshot::len));
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(tree.to_string())
+        .bind(store);
+    if let Some(main) = &candidate {
+        query = query.bind(VerificationStatus::Verified.as_db_int());
+        for tip in main.tips() {
+            query = query.bind(tip.to_string());
         }
     }
+    let rows: Vec<(i32, String)> = query
+        .fetch_all(pool)
+        .await
+        .sql_context("Failed to read verified main and Store tips")?;
+    let mut verified = HashSet::new();
+    let mut named = Vec::new();
+    let mut proven = false;
+    for (kind, entry_id) in rows {
+        match kind {
+            0 => {
+                verified.insert(ID::parse(&entry_id)?);
+            }
+            2 => proven = true,
+            _ => named.push(ID::parse(&entry_id)?),
+        }
+    }
+    let proven_cut = candidate.filter(|_| proven);
     let requested: HashSet<_> = main_entries.iter().cloned().collect();
     if verified == requested {
         #[cfg(test)]
         pause_after_tips_query(tree).await;
-        return Ok(if store.is_empty() {
-            main_entries.to_vec()
-        } else {
-            named
-        });
+        if store.is_empty() {
+            return Ok(main_entries.to_vec());
+        }
+        remember_store_tips(backend, tree, store, proven_cut, &named);
+        return Ok(named);
     }
 
     // Preserve diagnostic reads of the raw current cut, even when incomplete.
-    // The comparison and both tip sets must come from one statement snapshot.
-    // A separate store_snapshot after checking current tips can observe a newer
-    // grant than the main_entries boundary and break signed settings pins.
+    // Compare both tip sets in one statement, and never memoize raw results.
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT store_name, entry_id FROM tips
          WHERE tree_id = $1 AND store_name IN ('', $2)",
@@ -303,22 +342,58 @@ pub async fn store_snapshot_at(
     #[cfg(test)]
     pause_after_tips_query(tree).await;
     if current_tree_tips == requested {
-        // This is a raw frontier index, not a proof of complete/Verified
-        // ancestry. Auth validation independently walks main/delegated history
-        // before promotion; manual status injection or legacy labels without
-        // an offline trust reset violate that boundary.
         return Ok(current_store_tips);
     }
-
-    // The empty store name denotes the main tree. Complete ancestry must be
-    // present before deriving its historical frontier.
     if store.is_empty() {
+        // The empty store name denotes the main tree. Complete ancestry must
+        // be present before deriving its historical frontier.
         let entries = get_tree_from_tips(backend, tree, main_entries).await?;
         return sorting::tree_tips_from_entries(&entries);
     }
+    if let Some(main) = &proven_cut
+        && let Some(tips) = backend
+            .store_tip_memo
+            .lock()
+            .unwrap()
+            .get(tree, store, main)
+    {
+        return Ok(tips.clone().into_tips());
+    }
+    // Proven ancestry is immutable even if verification changes before this
+    // query. Unproven cuts still run the full completeness check.
+    let tips = historical_store_snapshot(backend, tree, store, main_entries).await?;
+    remember_store_tips(backend, tree, store, proven_cut, &tips);
+    Ok(tips)
+}
 
+fn remember_store_tips(
+    backend: &SqlxBackend,
+    tree: &ID,
+    store: &str,
+    proven_cut: Option<Snapshot>,
+    tips: &[ID],
+) {
+    if let Some(main) = proven_cut {
+        backend
+            .store_tip_memo
+            .lock()
+            .unwrap()
+            .remember(tree, store, main, tips);
+    }
+}
+
+async fn historical_store_snapshot(
+    backend: &SqlxBackend,
+    tree: &ID,
+    store: &str,
+    main_entries: &[ID],
+) -> Result<Vec<ID>> {
     // Historical boundaries traverse immutable ancestry. Report a missing or
     // foreign ancestor instead of silently materializing partial settings.
+    #[cfg(feature = "testing")]
+    backend
+        .main_ancestry_walks
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sql = store_snapshot_at_sql(main_entries.len());
 
     // SAFETY: the only generated fragment is a sequence of numbered bind
@@ -333,7 +408,7 @@ pub async fn store_snapshot_at(
     }
 
     let rows = query
-        .fetch_all(pool)
+        .fetch_all(backend.pool())
         .await
         .sql_context("Failed to get store tips up to entries")?;
 
@@ -761,6 +836,10 @@ pub async fn get_tree_from_tips(
 
     let pool = backend.pool();
 
+    #[cfg(feature = "testing")]
+    backend
+        .main_ancestry_walks
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Step 1: Validate all tips
     validate_tips_in_tree(backend, tree, tips).await?;
 
@@ -1209,6 +1288,20 @@ mod plan_tests {
     /// visit the matching rows of every tree.
     #[tokio::test]
     async fn sqlite_traversals_probe_by_entry_without_statistics() {
+        let proof = sqlite_plan(verified_store_tips_sql(2), 5).await;
+        assert!(
+            proof
+                .iter()
+                .any(|(_, _, d)| d.starts_with("SEARCH p ")
+                    && d.contains("tree_id=? AND entry_id=?")),
+            "{proof:#?}"
+        );
+        assert!(
+            proof
+                .iter()
+                .any(|(_, _, d)| d.starts_with("SEARCH e ") && d.contains("(id=?)")),
+            "{proof:#?}"
+        );
         let queries = [
             ("store_snapshot_at", store_snapshot_at_sql(2), 4),
             ("collect_ancestors", collect_ancestors_sql(2), 6),

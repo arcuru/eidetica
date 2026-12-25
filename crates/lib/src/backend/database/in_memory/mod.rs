@@ -33,7 +33,7 @@ use crate::{
     snapshot::Snapshot,
 };
 
-use super::{recency::RecencyState, verification::StoreTips};
+use super::{recency::RecencyState, store_tip_memo::StoreTipMemo, verification::StoreTips};
 use crate::backend::database::sorting;
 
 /// Grouped tree tips cache: (tree_tips, subtree_name -> subtree_tips)
@@ -93,6 +93,7 @@ pub(crate) struct InMemoryInner {
     pub(crate) verified: HashMap<ID, VerifiedState>,
     /// Nearest INDEX ancestors (excluding self). Presence proves verified main closure.
     verified_index_parents: HashMap<ID, Vec<ID>>,
+    store_tip_memo: StoreTipMemo,
     pub(crate) non_failed: HashMap<ID, NonFailedState>,
 }
 
@@ -303,6 +304,7 @@ impl InMemory {
                 tips: HashMap::new(),
                 verified: HashMap::new(),
                 verified_index_parents: HashMap::new(),
+                store_tip_memo: StoreTipMemo::default(),
                 non_failed: HashMap::new(),
             }),
             store_state_point_reads: AtomicUsize::new(0),

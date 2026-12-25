@@ -7,6 +7,7 @@ pub(crate) mod recency;
 pub(crate) mod sorting;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub mod sql;
+mod store_tip_memo;
 mod verification;
 
 pub use in_memory::InMemory;

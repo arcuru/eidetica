@@ -73,6 +73,7 @@ use crate::entry::{Entry, ID};
 use crate::snapshot::Snapshot;
 
 use super::recency::RecencyState;
+use super::store_tip_memo::StoreTipMemo;
 
 /// Extension trait for sqlx Result types to simplify error handling.
 ///
@@ -133,6 +134,7 @@ pub struct SqlxBackend {
     _cache_owner: Option<StorageOwner>,
     kind: DbKind,
     _owner: Option<StorageOwner>,
+    store_tip_memo: std::sync::Mutex<StoreTipMemo>,
     #[cfg(all(feature = "postgres", feature = "testing"))]
     postgres_token: Option<String>,
     /// Bounds for the derived Store-state materialization cache (one policy
@@ -146,6 +148,8 @@ pub struct SqlxBackend {
     /// no-write-per-hit gate).
     #[cfg(feature = "testing")]
     pub(crate) recency_flushes: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "testing")]
+    main_ancestry_walks: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) boundary_rows: std::sync::Mutex<Vec<[usize; 3]>>,
 }
@@ -473,6 +477,13 @@ impl SqlxBackend {
     #[cfg(feature = "testing")]
     pub fn testing_set_derived_cache_policy(&self, policy: DerivedCachePolicy) {
         *self.derived_cache_policy.write().unwrap() = policy;
+    }
+
+    /// Full main ancestry queries, including historical Store-tip traversals.
+    #[cfg(feature = "testing")]
+    pub fn main_ancestry_walks(&self) -> usize {
+        self.main_ancestry_walks
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Test-only count of durable recency flushes performed.
@@ -834,6 +845,7 @@ impl SqlxBackend {
             _cache_owner: cache_owner,
             kind: DbKind::Sqlite,
             _owner: storage,
+            store_tip_memo: Default::default(),
             #[cfg(all(feature = "postgres", feature = "testing"))]
             postgres_token: None,
             derived_cache_policy: std::sync::RwLock::new(policy.unwrap_or_else(|| {
@@ -849,6 +861,8 @@ impl SqlxBackend {
             recency_flushes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             boundary_rows: Default::default(),
+            #[cfg(feature = "testing")]
+            main_ancestry_walks: Default::default(),
         };
 
         let cache_url = if let Some(url) = fixed_cache_url {
@@ -1129,6 +1143,7 @@ impl SqlxBackend {
             _cache_owner: None,
             kind: DbKind::Postgres,
             _owner: None,
+            store_tip_memo: Default::default(),
             #[cfg(feature = "testing")]
             postgres_token: Some(token),
             derived_cache_policy: std::sync::RwLock::new(policy),
@@ -1138,6 +1153,8 @@ impl SqlxBackend {
             recency_flushes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             boundary_rows: Default::default(),
+            #[cfg(feature = "testing")]
+            main_ancestry_walks: Default::default(),
         };
 
         // Initialize schema (tables will be created in the current search_path)
