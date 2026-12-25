@@ -114,6 +114,7 @@ struct ReadService {
 impl reads_server::Reads for ReadService {
     type ReadStream = ReadFrames;
     type FetchBlobRangeStream = super::blob::BlobFrames;
+    type DatabaseBlobAvailabilityStream = super::availability::Frames;
 
     async fn get_capabilities(
         &self,
@@ -123,7 +124,35 @@ impl reads_server::Reads for ReadService {
             revision: REVISION,
             producer: self.producer.to_vec(),
             fetch_blob_range: true,
+            fetch_blob_range_hints: true,
+            database_blob_availability: true,
         }))
+    }
+
+    async fn database_blob_availability(
+        &self,
+        request: Request<Streaming<DatabaseBlobAvailabilityInput>>,
+    ) -> Result<Response<Self::DatabaseBlobAvailabilityStream>, Status> {
+        let Ok(permit) = self.reads.clone().try_acquire_owned() else {
+            // Use trailers, not an initial status that bypasses framing checks.
+            let frames = futures_util::stream::iter([Err(Status::resource_exhausted(
+                "read admission limit",
+            ))]);
+            return Ok(Response::new(Box::pin(frames)));
+        };
+        let Some(BlobWriter(Some(socket))) = request.extensions().get::<BlobWriter>() else {
+            return Err(Status::unavailable("blob delivery deadline unavailable"));
+        };
+        let delivery = Delivery::new(socket.clone());
+        let mut response = Response::new(super::availability::serve(
+            self.instance.clone(),
+            self.producer,
+            InputLease::new(permit),
+            request.into_inner(),
+            delivery.clone(),
+        ));
+        response.extensions_mut().insert(delivery);
+        Ok(response)
     }
 
     async fn fetch_blob_range(
