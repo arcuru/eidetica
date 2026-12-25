@@ -56,13 +56,19 @@ async fn missing_delegation_entries(
     Ok(missing)
 }
 
+#[cfg(all(unix, feature = "service-read-v1"))]
+pub(crate) enum BoundedDelegation<'a> {
+    Committed(&'a mut crate::state::bounded::CaptureBudget),
+    Current(&'a mut crate::state::bounded::CaptureBudget),
+}
+
 enum AuthorityState<'a, 'b> {
     ClaimedSnapshot(Option<&'a mut DerivedFloors>),
     CommittedPointers,
     CurrentAccepted,
     CurrentIndexed(&'a mut IndexedAuthority<'b>),
     #[cfg(all(unix, feature = "service-read-v1"))]
-    BoundedCommitted(&'a mut crate::state::bounded::CaptureBudget),
+    Bounded(BoundedDelegation<'a>),
 }
 
 /// Delegation resolver for handling complex delegation paths
@@ -155,20 +161,20 @@ impl DelegationResolver {
     }
 
     #[cfg(all(unix, feature = "service-read-v1"))]
-    pub(crate) async fn resolve_bounded_committed_path(
+    pub(crate) async fn resolve_bounded_path(
         &mut self,
         steps: &[DelegationStep],
         final_hint: &KeyHint,
         auth_settings: &AuthSettings,
         instance: &Instance,
-        budget: &mut crate::state::bounded::CaptureBudget,
+        authority: BoundedDelegation<'_>,
     ) -> Result<Vec<ResolvedAuth>> {
         self.resolve_delegation_path_inner(
             steps,
             final_hint,
             auth_settings,
             instance,
-            AuthorityState::BoundedCommitted(budget),
+            AuthorityState::Bounded(authority),
         )
         .await
     }
@@ -290,15 +296,22 @@ impl DelegationResolver {
             }
 
             #[cfg(all(unix, feature = "service-read-v1"))]
-            if let AuthorityState::BoundedCommitted(budget) = &mut authority {
-                // The selected cut equals the floor. Prove its entire Verified
-                // closure once, charging every hop to the same request.
+            if let AuthorityState::Bounded(mode) = &mut authority {
                 if floor.len() > MAX_DELEGATION_TIPS {
                     return Err(crate::state::StateError::Limit.into());
                 }
-                current_auth_settings = budget
-                    .delegated_settings(current_backend.as_ref(), &root_id, &floor)
-                    .await?;
+                current_auth_settings = match mode {
+                    BoundedDelegation::Committed(budget) => {
+                        budget
+                            .delegated_settings(current_backend.as_ref(), &root_id, &floor)
+                            .await?
+                    }
+                    BoundedDelegation::Current(budget) => {
+                        budget
+                            .current_delegated_settings(current_backend.as_ref(), &root_id, &floor)
+                            .await?
+                    }
+                };
                 continue;
             }
 
@@ -312,7 +325,7 @@ impl DelegationResolver {
                 }
                 AuthorityState::CurrentIndexed(_) => unreachable!(),
                 #[cfg(all(unix, feature = "service-read-v1"))]
-                AuthorityState::BoundedCommitted(_) => unreachable!(),
+                AuthorityState::Bounded(_) => unreachable!(),
             };
             if snapshot.len() > MAX_DELEGATION_TIPS {
                 return Err(AuthError::DelegationTipsTooMany {

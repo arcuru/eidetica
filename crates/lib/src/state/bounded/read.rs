@@ -13,18 +13,44 @@ pub(crate) use table::{Cursor, DeltaCursor, DeltaRequest, PageRequest};
 use table::{DeltaPage, Page};
 
 enum ProjectionRequest<'a> {
+    StoreParents,
     Doc,
     Table(PageRequest<'a>),
     Delta(&'a ReadContext, DeltaRequest<'a>),
 }
 
 enum Projection {
+    StoreParents(Snapshot),
     Doc(ComputedDoc),
     Table(Page),
     Delta(DeltaPage),
 }
 
 impl StateReader<'_> {
+    /// Store parents for a transaction pinned to this exact Verified main cut.
+    /// Unlike a State projection, this requires current Read at every hop and
+    /// does not require a registered Store. An absent Store has no parents.
+    pub async fn read_store_parents_bounded(
+        &self,
+        context: &ReadContext,
+        store: &str,
+        limits: ReadLimits,
+    ) -> Result<Snapshot> {
+        match self
+            .read_bounded_inner(
+                context,
+                store,
+                limits,
+                ProjectionRequest::StoreParents,
+                |_| {},
+            )
+            .await?
+        {
+            Projection::StoreParents(parents) => Ok(parents),
+            _ => unreachable!(),
+        }
+    }
+
     /// Plaintext [`Self::read_doc`] with one cumulative input budget. An index
     /// miss may require walking the pinned main history under the same limits.
     pub async fn read_doc_bounded(
@@ -95,7 +121,16 @@ impl StateReader<'_> {
             };
             let cold = !matches!(request, ProjectionRequest::Doc);
             let settings = read.settings(&anchor, true, cold).await.map_err(mask)?;
-            let current = self.allowed(&settings, read.budget).await?;
+            let live = matches!(request, ProjectionRequest::StoreParents);
+            let authority = if live {
+                BoundedDelegation::Current(&mut *read.budget)
+            } else {
+                BoundedDelegation::Committed(&mut *read.budget)
+            };
+            let current = self.allowed(&settings, authority).await?;
+            if live && !current {
+                return Err(StateError::Denied.into());
+            }
             if !current {
                 set_cut_mask(true);
             }
@@ -110,6 +145,15 @@ impl StateReader<'_> {
                 set_cut_mask(false);
             }
             match request {
+                ProjectionRequest::StoreParents => {
+                    if store.is_empty() {
+                        return Err(StateError::UnsupportedProjection.into());
+                    }
+                    return read
+                        .store_parents(context.snapshot(), store)
+                        .await
+                        .map(Projection::StoreParents);
+                }
                 ProjectionRequest::Table(request) => {
                     return read
                         .page(context, store, request)
@@ -186,7 +230,10 @@ impl StateReader<'_> {
                 return Err(StateError::Denied.into());
             }
             let settings = read.settings(cut, false, cold).await?;
-            if !self.allowed(&settings, read.budget).await? {
+            if !self
+                .allowed(&settings, BoundedDelegation::Committed(read.budget))
+                .await?
+            {
                 return Err(StateError::Denied.into());
             }
             Some(settings)
@@ -194,13 +241,13 @@ impl StateReader<'_> {
         Ok((changed, historical))
     }
 
-    async fn allowed(&self, settings: &Doc, budget: &mut CaptureBudget) -> Result<bool> {
+    async fn allowed(&self, settings: &Doc, authority: BoundedDelegation<'_>) -> Result<bool> {
         let auth = auth_settings(settings);
         match resolve_permission(
             &self.pubkey,
             self.identity,
             &auth,
-            Authority::Bounded(self.instance, budget),
+            Authority::Bounded(self.instance, authority),
         )
         .await
         {
@@ -212,9 +259,14 @@ impl StateReader<'_> {
 }
 
 impl CaptureBudget {
-    fn tips(&mut self) -> &mut usize {
+    pub(super) fn tips(&mut self) -> &mut usize {
         self.1.as_mut().expect("explicit reads budget frontier IDs")
     }
+}
+
+struct StoreHistory {
+    members: HashMap<ID, u64>,
+    parent_bounds: HashMap<ID, u64>,
 }
 
 struct Read<'a> {
@@ -256,7 +308,29 @@ impl Read<'_> {
 
     /// Cold Store order at a pinned cut, keeping only ID/height metadata.
     async fn ordered_ids(&mut self, cut: &Snapshot, store: &str) -> Result<Vec<ID>> {
-        self.walk_ids(cut, Some(store), None).await
+        let history = self.walk_ids(cut, Some(store), None).await?;
+        let mut rows: Vec<_> = history.members.into_iter().collect();
+        self.budget.checkpoint()?;
+        sort_ids_by_height(&mut rows);
+        let ids = rows.into_iter().map(|(id, _)| id).collect();
+        self.budget.checkpoint()?;
+        Ok(ids)
+    }
+
+    async fn store_parents(&mut self, cut: &Snapshot, store: &str) -> Result<Snapshot> {
+        let history = self.walk_ids(cut, Some(store), None).await?;
+        // Only explicit Store edges consume contributions, not main ancestry.
+        // Every distinct parent was proved to be a member by the walk.
+        let count = history.members.len() - history.parent_bounds.len();
+        charge(self.budget.tips(), count)?;
+        let mut tips = Vec::with_capacity(count);
+        for id in history.members.into_keys() {
+            self.budget.checkpoint()?;
+            if !history.parent_bounds.contains_key(&id) {
+                tips.push(id);
+            }
+        }
+        Ok(Snapshot::new(tips))
     }
 
     async fn walk_ids(
@@ -264,7 +338,7 @@ impl Read<'_> {
         cut: &Snapshot,
         store: Option<&str>,
         unresolved: Option<&mut Vec<&ID>>,
-    ) -> Result<Vec<ID>> {
+    ) -> Result<StoreHistory> {
         self.budget.checkpoint()?;
         if cut.is_empty() {
             return Err(StateError::InvalidBoundary.into());
@@ -328,10 +402,10 @@ impl Read<'_> {
         if !main.contains_key(self.tree) {
             return Err(StateError::UnavailableHistory.into());
         }
-        for (bounds, heights) in [(main_bounds, &main), (store_bounds, &members)] {
+        for (bounds, heights) in [(&main_bounds, &main), (&store_bounds, &members)] {
             for (parent, child) in bounds {
                 self.budget.checkpoint()?;
-                if !heights.get(&parent).is_some_and(|height| *height < child) {
+                if !heights.get(parent).is_some_and(|height| height < child) {
                     return Err(StateError::UnavailableHistory.into());
                 }
             }
@@ -339,12 +413,11 @@ impl Read<'_> {
         if let Some(unresolved) = unresolved {
             unresolved.retain(|id| !main.contains_key(*id));
         }
-        let mut rows: Vec<_> = members.into_iter().collect();
         self.budget.checkpoint()?;
-        sort_ids_by_height(&mut rows);
-        let ids = rows.into_iter().map(|(id, _)| id).collect();
-        self.budget.checkpoint()?;
-        Ok(ids)
+        Ok(StoreHistory {
+            members,
+            parent_bounds: store_bounds,
+        })
     }
 
     // Stop at the requested tips. A redundant ancestor may be hidden behind
