@@ -194,6 +194,105 @@ async fn point_at(db: &Database, root: &ID, snapshot: Snapshot) -> Result<()> {
 }
 
 #[tokio::test]
+async fn store_parents_rejects_disjoint_target_and_child_grants() -> Result<()> {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let (owner, _) = generate_keypair();
+    let (_, member) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let child = Database::create(&instance, owner, Doc::new()).await?;
+    let floor = child.snapshot().await?;
+    point_at(&db, child.root_id(), floor.clone()).await?;
+    let identity = delegated_identity(child.root_id(), floor, &member);
+    let reader = StateReader::from_proven_signer(&instance, member.clone(), &identity);
+    let cut = ReadContext::at(
+        db.root_id().clone(),
+        db.snapshot().await?,
+        ReadScope::Verified,
+    );
+    let backend = instance.require_local_engine()?;
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (entered, release) = memory.pause_bounded_read(cut.snapshot().tips()[0].clone());
+    let read = reader.read_store_parents_bounded(&cut, SETTINGS, limits());
+    tokio::pin!(read);
+    tokio::select! {
+        result = &mut read => panic!("missed target load: {result:?}"),
+        ready = entered => ready.unwrap(),
+    }
+    // The target was sampled. Remove its delegation *before* granting Read
+    // in the child, so no instant could authorize this signer.
+    let tx = db.new_transaction().await?;
+    assert!(
+        tx.get_settings()?
+            .as_doc_store()
+            .delete(format!("auth.delegations.{}", child.root_id()))
+            .await?
+    );
+    tx.commit().await?;
+    child
+        .with_transaction(|tx| async move {
+            tx.get_settings()?
+                .set_auth_key(&member, AuthKey::active(None, Permission::Read))
+                .await
+        })
+        .await?;
+    release.send(()).unwrap();
+    let result = read.await;
+    assert!(
+        matches!(result, Err(Error::State(StateError::Denied))),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_doc_rejects_child_revocation_during_authority_read() -> Result<()> {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let (owner, _) = generate_keypair();
+    let (_, member) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let child = Database::create(&instance, owner, Doc::new()).await?;
+    let grant_key = member.clone();
+    child
+        .with_transaction(|tx| async move {
+            tx.get_settings()?
+                .set_auth_key(&grant_key, AuthKey::active(None, Permission::Read))
+                .await
+        })
+        .await?;
+    let grant = child.snapshot().await?;
+    point_at(&db, child.root_id(), grant.clone()).await?;
+    let identity = delegated_identity(child.root_id(), grant.clone(), &member);
+    let reader = StateReader::from_proven_signer(&instance, member.clone(), &identity);
+    let cut = ReadContext::at(
+        db.root_id().clone(),
+        db.snapshot().await?,
+        ReadScope::Verified,
+    );
+    reader
+        .read_store_doc_bounded(&cut, SETTINGS, limits())
+        .await?;
+    let backend = instance.require_local_engine()?;
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (entered, release) = memory.pause_bounded_read(grant.tips()[0].clone());
+    let read = reader.read_store_doc_bounded(&cut, SETTINGS, limits());
+    tokio::pin!(read);
+    tokio::select! {
+        _ = &mut read => panic!("missed child load"),
+        ready = entered => ready.unwrap(),
+    }
+    child
+        .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&member).await })
+        .await?;
+    release.send(()).unwrap();
+    assert!(matches!(read.await, Err(Error::State(StateError::Denied))));
+    Ok(())
+}
+
+#[tokio::test]
 async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
     let instance = instance().await?;
     let (owner, _) = generate_keypair();
