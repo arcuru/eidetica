@@ -398,7 +398,7 @@ reclaims abandoned and retired derived generations, seeds recency and enforces
 the configured budget before exposing storage. Derived InMemory records and
 recency remain ephemeral.
 
-Older SQL constructors refuse the version-8 marker; older InMemory readers
+Older SQL constructors refuse the version-10 marker; older InMemory readers
 refuse version-5 files. Reverting the binary does not undo a migration.
 To roll back, restore a
 pre-upgrade backup that the older binary supports in a separate location. Do not
