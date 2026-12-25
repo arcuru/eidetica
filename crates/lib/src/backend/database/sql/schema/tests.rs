@@ -2916,7 +2916,7 @@ async fn blob_wanted_failed_full_replacement_survives_sqlite_reopen() -> Result<
     instance
         .require_local_engine()?
         .pin_blob(
-            &format!("{}/archive", account.account().id()),
+            &format!("eidetica:wanted:v1/{}/archive", account.account().id()),
             &root.to_string(),
             &legacy,
         )
