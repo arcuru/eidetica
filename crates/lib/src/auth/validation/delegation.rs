@@ -59,7 +59,10 @@ async fn missing_delegation_entries(
 #[cfg(all(unix, feature = "service-read-v1"))]
 pub(crate) enum BoundedDelegation<'a> {
     Committed(&'a mut crate::state::bounded::CaptureBudget),
-    Current(&'a mut crate::state::bounded::CaptureBudget),
+    Current(
+        &'a mut crate::state::bounded::CaptureBudget,
+        &'a mut Vec<(crate::ID, Snapshot)>,
+    ),
 }
 
 enum AuthorityState<'a, 'b> {
@@ -306,10 +309,12 @@ impl DelegationResolver {
                             .delegated_settings(current_backend.as_ref(), &root_id, &floor)
                             .await?
                     }
-                    BoundedDelegation::Current(budget) => {
-                        budget
+                    BoundedDelegation::Current(budget, frontiers) => {
+                        let (settings, current) = budget
                             .current_delegated_settings(current_backend.as_ref(), &root_id, &floor)
-                            .await?
+                            .await?;
+                        frontiers.push((root_id, current));
+                        settings
                     }
                 };
                 continue;
