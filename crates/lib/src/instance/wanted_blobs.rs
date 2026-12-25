@@ -107,7 +107,6 @@ pub(crate) struct BlobOwner {
 }
 
 impl BlobOwner {
-    const PREFIX: &'static str = "eidetica:wanted:v1/";
     pub(crate) fn new(login_id: &str, account_id: &ID) -> Result<Self> {
         // Explicit signer connections have no login record and own nothing.
         if login_id.is_empty() || login_id.starts_with("signer:") {
@@ -119,16 +118,16 @@ impl BlobOwner {
         })
     }
 
-    /// The owner key in the engine's retention records. An Account root's
+    /// The owner suffix within an installation namespace. An Account root's
     /// text form never contains `/`, so the first one separates the parts.
     fn key(&self) -> String {
-        format!("{}{}/{}", Self::PREFIX, self.account_id, self.login_id)
+        format!("{}/{}", self.account_id, self.login_id)
     }
 
     /// Parse an owner key. Records that do not name a registration owner are
     /// not this module's to manage and are left untouched.
     fn parse(key: &str) -> Option<Self> {
-        let (account, login) = key.strip_prefix(Self::PREFIX)?.split_once('/')?;
+        let (account, login) = key.split_once('/')?;
         let account_id = ID::parse(account).ok()?;
         let owner = Self::new(login, &account_id).ok()?;
         (owner.key() == key).then_some(owner)
@@ -303,6 +302,37 @@ impl Instance {
         Ok(tracked.sync_settings.sync_enabled)
     }
 
+    /// Engine owners were arbitrary strings before wanted sets existed. Only
+    /// manage pins in the random namespace bound to this installation. A
+    /// concurrent first writer must use the same durable winner, even on reopen.
+    async fn wanted_pin_prefix(&self) -> Result<String> {
+        const RECORD: &str = "wanted-pin-namespace:v1";
+        let engine = self.require_local_engine()?;
+        let namespace = match engine.local_account_record(RECORD).await? {
+            Some(bytes) => bytes,
+            None => {
+                let id = uuid::Uuid::new_v4();
+                if engine
+                    .compare_exchange_local_account_record(RECORD, None, id.as_bytes())
+                    .await?
+                {
+                    id.into_bytes().to_vec()
+                } else {
+                    engine
+                        .local_account_record(RECORD)
+                        .await?
+                        .ok_or(AccountError::InvalidLocalState)?
+                }
+            }
+        };
+        let id = uuid::Uuid::from_slice(&namespace).map_err(|_| AccountError::InvalidLocalState)?;
+        Ok(format!("eidetica:wanted:v1/{id}/"))
+    }
+
+    async fn wanted_pin_key(&self, owner: &BlobOwner) -> Result<String> {
+        Ok(self.wanted_pin_prefix().await? + &owner.key())
+    }
+
     /// Replace a registration's wanted set for a caller holding `blob_lock`.
     ///
     /// The lock serializes registration changes with GC and fetch admission;
@@ -314,7 +344,11 @@ impl Instance {
         wanted: &BTreeSet<ID>,
     ) -> Result<()> {
         self.local_blob_engine()?
-            .replace_blob_pins(&owner.key(), &database.to_string(), wanted)
+            .replace_blob_pins(
+                &self.wanted_pin_key(owner).await?,
+                &database.to_string(),
+                wanted,
+            )
             .await
     }
 
@@ -389,7 +423,9 @@ impl Instance {
             .blob_login(login_id)
             .await?
             .ok_or(AccountError::InvalidLocalState)?;
-        let key = BlobOwner::new(login_id, &info.account_id)?.key();
+        let key = self
+            .wanted_pin_key(&BlobOwner::new(login_id, &info.account_id)?)
+            .await?;
         let engine = self.local_blob_engine()?;
         for db in databases {
             engine.replace_blob_pins(&key, db, &BTreeSet::new()).await?;
@@ -440,7 +476,7 @@ impl Instance {
     /// One registration's recorded wanted set.
     async fn registration_wanted(&self, owner: &BlobOwner, database: &ID) -> Result<BTreeSet<ID>> {
         self.local_blob_engine()?
-            .blob_pins_for(&owner.key(), &database.to_string())
+            .blob_pins_for(&self.wanted_pin_key(owner).await?, &database.to_string())
             .await
     }
 
@@ -483,11 +519,18 @@ impl Instance {
     async fn wanted_registrations(&self) -> Result<BTreeMap<Registration, BTreeSet<ID>>> {
         let engine = self.local_blob_engine()?;
         let mut registrations: BTreeMap<Registration, BTreeSet<ID>> = BTreeMap::new();
-        for (owner, database, cid) in engine.all_blob_pins().await? {
+        let pins = engine.all_blob_pins().await?;
+        if pins.is_empty() {
+            return Ok(registrations);
+        }
+        let prefix = self.wanted_pin_prefix().await?;
+        for (owner, database, cid) in pins {
             // Engine records that do not name a registration are not wanted
             // sets; leave them untouched rather than guess an owner.
-            let (Some(owner), Ok(database)) = (BlobOwner::parse(&owner), ID::parse(&database))
-            else {
+            let (Some(owner), Ok(database)) = (
+                owner.strip_prefix(&prefix).and_then(BlobOwner::parse),
+                ID::parse(&database),
+            ) else {
                 continue;
             };
             registrations
@@ -577,6 +620,7 @@ impl Instance {
             return Ok(None);
         }
         let engine = self.local_blob_engine()?;
+        let prefix = self.wanted_pin_prefix().await?;
         let mut databases = BTreeSet::new();
         for (owner, database) in registrations {
             if databases.contains(database) {
@@ -585,7 +629,11 @@ impl Instance {
             let eligible = async {
                 Ok::<_, crate::Error>(
                     engine
-                        .has_blob_pin(&owner.key(), &database.to_string(), cid)
+                        .has_blob_pin(
+                            &format!("{prefix}{}", owner.key()),
+                            &database.to_string(),
+                            cid,
+                        )
                         .await?
                         && self
                             .readable_registration(owner, database, BlobAccess::Retry)
@@ -1063,14 +1111,18 @@ mod blob_ownership_tests {
 
         let engine = instance.local_blob_engine()?;
         for (user, database, cid) in [
-            (other_owner.key(), db.root_id().to_string(), shared),
             (
-                other_owner.key(),
+                instance.wanted_pin_key(&other_owner).await?,
+                db.root_id().to_string(),
+                shared,
+            ),
+            (
+                instance.wanted_pin_key(&other_owner).await?,
                 db.root_id().to_string(),
                 ID::from_bytes(b"other owner only"),
             ),
             (
-                owner.key(),
+                instance.wanted_pin_key(&owner).await?,
                 other_db.root_id().to_string(),
                 ID::from_bytes(b"other database only"),
             ),
@@ -1165,8 +1217,20 @@ mod blob_ownership_tests {
         database
             .set_wanted_blobs([ID::from_bytes(b"old set")])
             .await?;
-        remove_row_only(&instance, &account, database.root_id()).await;
         let engine = instance.local_blob_engine()?;
+        let historical = format!(
+            "eidetica:wanted:v1/{}/{}",
+            account.account().id(),
+            account.login_id()
+        );
+        let foreign = instance.put_blob(b"pre-existing pin".to_vec()).await?;
+        let root = database.root_id().to_string();
+        engine.pin_blob(&historical, &root, &foreign).await?;
+        assert_eq!(
+            database.wanted_blobs().await?,
+            vec![ID::from_bytes(b"old set")]
+        );
+        remove_row_only(&instance, &account, database.root_id()).await;
         let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
         memory.start_read_trace();
         account
@@ -1177,6 +1241,7 @@ mod blob_ownership_tests {
             )
             .await?;
         assert!(database.wanted_blobs().await?.is_empty());
+        assert!(engine.has_blob_pin(&historical, &root, &foreign).await?);
         assert!(
             !memory
                 .take_read_trace()
@@ -1214,7 +1279,11 @@ mod blob_ownership_tests {
         removed_db.set_wanted_blobs([orphaned.clone()]).await?;
         instance
             .local_blob_engine()?
-            .pin_blob("not-a-registration", "", &foreign)
+            .pin_blob(
+                &format!("eidetica:wanted:v1/{}/archive", account.account().id()),
+                &removed_db.root_id().to_string(),
+                &foreign,
+            )
             .await?;
         remove_row_only(&instance, &account, removed_db.root_id()).await;
         let owner = owner_of(&account);
