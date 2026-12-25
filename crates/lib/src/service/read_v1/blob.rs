@@ -17,12 +17,11 @@ use crate::{
     backend::{BackendError, validate_blob_cid},
     blob::BlobFetchAttempt as Attempt,
     service::server::gate_tree_permission,
-    sync::SyncError,
+    sync::{PeerId, SyncError},
 };
 
 use super::{
     ReadError,
-    client::framing::CheckedChannel,
     delivery::Delivery,
     server::InputLease,
     wire::{
@@ -35,14 +34,15 @@ use super::{
 const MAX_RANGE_BYTES: usize = MESSAGE_BYTES - 16;
 // The Database path may spend 120 seconds in the peer round, in addition to
 // local authorization, lookup and provider preparation.
-const WORK_TIMEOUT: Duration = Duration::from_secs(130);
+pub(super) const WORK_TIMEOUT: Duration = Duration::from_secs(130);
 // Leave room for both proof leases, encoding/delivery, and clean trailers.
-const CALL_TIMEOUT: Duration = Duration::from_secs(150);
+pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(150);
 
 pub(super) struct FetchPlan {
     signer: Plan,
     cid: ID,
     range: Range<u64>,
+    hints: Vec<PeerId>,
 }
 
 impl FetchPlan {
@@ -50,15 +50,12 @@ impl FetchPlan {
         if request.revision != REVISION {
             return Err(ReadError::Unsupported);
         }
-        let cid =
-            ID::parse(&request.cid).map_err(|_| ReadError::InvalidData("invalid blob CID"))?;
-        if validate_blob_cid(&cid).is_err() || cid.to_string() != request.cid {
-            return Err(ReadError::InvalidData("expected canonical raw BLAKE3 CID"));
-        }
+        let cid = blob_cid(&request.cid)?;
         Ok(Self {
             signer: Plan::parse_signer(&request.database, &request.public_key, request.identity)?,
             cid,
             range: request.start..request.end,
+            hints: parse_hints(&request.peer_hints)?,
         })
     }
 
@@ -69,6 +66,9 @@ impl FetchPlan {
         field(&mut out, self.cid.to_string().as_bytes());
         out.extend_from_slice(&self.range.start.to_be_bytes());
         out.extend_from_slice(&self.range.end.to_be_bytes());
+        if !self.hints.is_empty() {
+            hint_fields(&mut out, &self.hints);
+        }
         out
     }
 }
@@ -88,12 +88,7 @@ pub(super) fn serve(
             Err(Status::invalid_argument("expected blob request"))?;
             return;
         };
-        let plan = FetchPlan::parse(request).map_err(|e| match e {
-            ReadError::Unsupported => Status::unimplemented("unsupported service revision"),
-            ReadError::Denied => Status::permission_denied("invalid signer"),
-            ReadError::Limit => Status::resource_exhausted("signer path limit"),
-            _ => Status::invalid_argument("invalid blob request"),
-        })?;
+        let plan = FetchPlan::parse(request).map_err(plan_status)?;
         let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
         let proof_lease = InputLease::new(query_lease.take()?);
         yield FetchBlobRangeFrame { frame: Some(Output::Challenge(challenge.clone())) };
@@ -101,14 +96,7 @@ pub(super) fn serve(
             Err(Status::invalid_argument("expected blob proof"))?;
             return;
         };
-        let verified = plan.signer.key.verify(&plan.transcript(&challenge), &signature).is_ok();
-        proof_lease.check_deadline()?;
-        if !verified {
-            Err(Status::permission_denied("invalid signer proof"))?;
-        }
-        if proof_lease.message(&mut input).await?.is_some() {
-            Err(Status::invalid_argument("request must end after proof"))?;
-        }
+        finish_proof(&proof_lease, &mut input, &plan.signer, &plan.transcript(&challenge), &signature).await?;
         drop(input);
         let permit = proof_lease.take()?;
         let value = timeout(WORK_TIMEOUT, fetch(&instance, plan)).await
@@ -118,47 +106,69 @@ pub(super) fn serve(
     })
 }
 
-async fn fetch(instance: &Instance, plan: FetchPlan) -> Result<Value, Status> {
-    let Plan {
-        database,
-        key,
-        identity,
-    } = plan.signer;
-    if &database == instance.users_db_id() {
+pub(super) async fn finish_proof<T>(
+    proof_lease: &InputLease,
+    input: &mut Streaming<T>,
+    signer: &Plan,
+    transcript: &[u8],
+    signature: &[u8],
+) -> Result<(), Status> {
+    let verified = signer.key.verify(transcript, signature).is_ok();
+    proof_lease.check_deadline()?;
+    if !verified {
+        return Err(Status::permission_denied("invalid signer proof"));
+    }
+    if proof_lease.message(input).await?.is_some() {
+        return Err(Status::invalid_argument("request must end after proof"));
+    }
+    Ok(())
+}
+
+pub(super) async fn gate(instance: &Instance, signer: &Plan) -> Result<(), Status> {
+    if &signer.database == instance.users_db_id() {
         return Err(Status::permission_denied("database Read required"));
     }
-    gate_tree_permission(instance, &key, &identity, &database, Permission::Read, true)
-        .await
-        .map_err(|_| Status::permission_denied("database Read required"))?;
+    gate_tree_permission(
+        instance,
+        &signer.key,
+        &signer.identity,
+        &signer.database,
+        Permission::Read,
+        true,
+    )
+    .await
+    .map_err(|_| Status::permission_denied("database Read required"))
+}
+
+async fn fetch(instance: &Instance, plan: FetchPlan) -> Result<Value, Status> {
+    gate(instance, &plan.signer).await?;
     match instance
-        .fetch_blob_range_for_database(&database, &plan.cid, plan.range, |bytes| {
-            if bytes.len() > MAX_RANGE_BYTES {
-                let blob = bytes.len();
-                let result = 1 + prost::length_delimiter_len(blob) + blob;
-                let encoded_bytes = 1 + prost::length_delimiter_len(result) + result;
-                return Err(BackendError::BlobResponseTooLarge {
-                    size: blob,
-                    encoded_bytes,
+        .fetch_blob_range_for_database_with_hints(
+            &plan.signer.database,
+            &plan.cid,
+            plan.range,
+            &plan.hints,
+            |bytes| {
+                if bytes.len() > MAX_RANGE_BYTES {
+                    let blob = bytes.len();
+                    let result = 1 + prost::length_delimiter_len(blob) + blob;
+                    let encoded_bytes = 1 + prost::length_delimiter_len(result) + result;
+                    return Err(BackendError::BlobResponseTooLarge {
+                        size: blob,
+                        encoded_bytes,
+                    }
+                    .into());
                 }
-                .into());
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .await
     {
         Ok(Some(data)) => Ok(Value::Data(data)),
         Ok(None) => Ok(Value::Absent(BlobAbsent {})),
         Err(Error::Sync(error)) => match *error {
             SyncError::BlobUnavailable { attempt, .. } => {
-                Ok(Value::Unavailable(BlobFetchAttempt {
-                    providers: attempt.providers,
-                    absent: attempt.absent,
-                    unreachable: attempt.unreachable,
-                    stalled: attempt.stalled,
-                    invalid: attempt.invalid,
-                    unsupported: attempt.unsupported,
-                    failed: attempt.failed,
-                }))
+                Ok(Value::Unavailable(encode_attempt(attempt)))
             }
             SyncError::SyncNotEnabled => Err(Status::failed_precondition("sync not enabled")),
             _ => Err(Status::internal("blob fetch failed")),
@@ -177,12 +187,12 @@ async fn fetch(instance: &Instance, plan: FetchPlan) -> Result<Value, Status> {
 }
 
 pub(super) async fn call(
-    mut rpc: reads_client::ReadsClient<CheckedChannel>,
-    producer: [u8; 16],
+    client: &super::ReadClient,
     key: &DatabaseKey,
     database: &ID,
     cid: &ID,
     range: Range<u64>,
+    hints: &[PeerId],
 ) -> Result<Option<Vec<u8>>, ReadError> {
     let public = key.public_key();
     let query = FetchBlobRangeRequest {
@@ -193,11 +203,10 @@ pub(super) async fn call(
         cid: cid.to_string(),
         start: range.start,
         end: range.end,
+        peer_hints: encode_hints(hints)?,
     };
-    let plan = FetchPlan::parse(query.clone()).map_err(|e| match e {
-        ReadError::Limit => ReadError::LocalLimit,
-        e => e,
-    })?;
+    let plan = FetchPlan::parse(query.clone()).map_err(local_error)?;
+    let mut rpc = client.rpc.clone();
     let deadline = Instant::now() + CALL_TIMEOUT;
     let (send, recv) = mpsc::channel(1);
     send.try_send(FetchBlobRangeInput {
@@ -214,9 +223,7 @@ pub(super) async fn call(
     let Some(Output::Challenge(challenge)) = receive(&mut body, deadline).await? else {
         return Err(ReadError::InvalidData("missing blob challenge"));
     };
-    if challenge.producer.as_slice() != producer || challenge.nonce.len() != 32 {
-        return Err(ReadError::InvalidData("unrecognized producer or challenge"));
-    }
+    check_challenge(&challenge, client.producer)?;
     let proof = key.signing_key().sign(&plan.transcript(&challenge));
     timeout_at(
         deadline,
@@ -252,7 +259,7 @@ async fn receive(
         .transpose()
 }
 
-fn status_error(status: Status) -> ReadError {
+pub(super) fn status_error(status: Status) -> ReadError {
     match status.code() {
         Code::PermissionDenied => ReadError::Denied,
         Code::InvalidArgument => ReadError::InvalidData("invalid blob request"),
@@ -277,31 +284,9 @@ fn result_bytes(
         }
         Some(Value::Absent(_)) => Ok(None),
         Some(Value::Unavailable(a)) => {
-            let attempt = Attempt {
-                providers: a.providers,
-                absent: a.absent,
-                unreachable: a.unreachable,
-                stalled: a.stalled,
-                invalid: a.invalid,
-                unsupported: a.unsupported,
-                failed: a.failed,
-            };
-            let classified: u64 = [
-                a.absent,
-                a.unreachable,
-                a.stalled,
-                a.invalid,
-                a.unsupported,
-                a.failed,
-            ]
-            .into_iter()
-            .map(u64::from)
-            .sum();
-            // A bounded provider scan can be incomplete even when every
-            // provider actually queried answered absent. Only Absent is None.
-            if u64::from(a.providers) != classified {
-                return Err(ReadError::InvalidData("inconsistent blob attempt"));
-            }
+            // An incomplete scan may leave only absent answers even though
+            // the round wasn't conclusive. Only an explicit Absent is None.
+            let attempt = decode_attempt(a)?;
             Err(ReadError::BlobUnavailable {
                 cid: plan.cid,
                 attempt,
@@ -309,4 +294,107 @@ fn result_bytes(
         }
         _ => Err(ReadError::InvalidData("missing or invalid blob result")),
     }
+}
+
+pub(super) fn plan_status(error: ReadError) -> Status {
+    match error {
+        ReadError::Unsupported => Status::unimplemented("unsupported service revision"),
+        ReadError::Denied => Status::permission_denied("invalid signer"),
+        ReadError::Limit => Status::resource_exhausted("blob request limit"),
+        _ => Status::invalid_argument("invalid blob request"),
+    }
+}
+
+pub(super) fn local_error(error: ReadError) -> ReadError {
+    match error {
+        ReadError::Limit => ReadError::LocalLimit,
+        e => e,
+    }
+}
+
+pub(super) fn blob_cid(s: &str) -> Result<ID, ReadError> {
+    let cid = ID::parse(s).map_err(|_| ReadError::InvalidData("invalid blob CID"))?;
+    if validate_blob_cid(&cid).is_err() || cid.to_string() != s {
+        return Err(ReadError::InvalidData("expected canonical raw BLAKE3 CID"));
+    }
+    Ok(cid)
+}
+
+pub(super) fn encode_hints(hints: &[PeerId]) -> Result<Vec<String>, ReadError> {
+    if hints.len() > super::MAX_BLOB_PEER_HINTS {
+        return Err(ReadError::LocalLimit);
+    }
+    Ok(hints
+        .iter()
+        .map(|p| p.public_key().to_prefixed_string())
+        .collect())
+}
+
+pub(super) fn parse_hints(hints: &[String]) -> Result<Vec<PeerId>, ReadError> {
+    if hints.len() > super::MAX_BLOB_PEER_HINTS {
+        return Err(ReadError::Limit);
+    }
+    hints
+        .iter()
+        .map(|s| {
+            let key = crate::auth::PublicKey::from_prefixed_string(s)
+                .map_err(|_| ReadError::InvalidData("invalid peer hint"))?;
+            if key.to_prefixed_string() != *s {
+                return Err(ReadError::InvalidData("noncanonical peer hint"));
+            }
+            Ok(PeerId::new(key))
+        })
+        .collect()
+}
+
+pub(super) fn hint_fields(out: &mut Vec<u8>, hints: &[PeerId]) {
+    out.extend_from_slice(&(hints.len() as u32).to_be_bytes());
+    for hint in hints {
+        field(out, hint.public_key().to_prefixed_string().as_bytes());
+    }
+}
+
+pub(super) fn check_challenge(challenge: &Challenge, producer: [u8; 16]) -> Result<(), ReadError> {
+    if challenge.producer.as_slice() != producer || challenge.nonce.len() != 32 {
+        return Err(ReadError::InvalidData("unrecognized producer or challenge"));
+    }
+    Ok(())
+}
+
+pub(super) fn encode_attempt(a: Attempt) -> BlobFetchAttempt {
+    BlobFetchAttempt {
+        providers: a.providers,
+        absent: a.absent,
+        unreachable: a.unreachable,
+        stalled: a.stalled,
+        invalid: a.invalid,
+        unsupported: a.unsupported,
+        failed: a.failed,
+    }
+}
+
+pub(super) fn decode_attempt(a: BlobFetchAttempt) -> Result<Attempt, ReadError> {
+    let classified: u64 = [
+        a.absent,
+        a.unreachable,
+        a.stalled,
+        a.invalid,
+        a.unsupported,
+        a.failed,
+    ]
+    .into_iter()
+    .map(u64::from)
+    .sum();
+    if u64::from(a.providers) != classified {
+        return Err(ReadError::InvalidData("inconsistent blob attempt"));
+    }
+    Ok(Attempt {
+        providers: a.providers,
+        absent: a.absent,
+        unreachable: a.unreachable,
+        stalled: a.stalled,
+        invalid: a.invalid,
+        unsupported: a.unsupported,
+        failed: a.failed,
+    })
 }

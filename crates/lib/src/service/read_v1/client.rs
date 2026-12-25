@@ -13,6 +13,7 @@ use crate::{
     ID,
     database::DatabaseKey,
     state::{ReadContext, ReadScope},
+    sync::PeerId,
 };
 
 use super::{
@@ -32,9 +33,11 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 /// signer is stored in the connection. Each RPC proves its supplied key.
 #[derive(Clone)]
 pub struct ReadClient {
-    rpc: ReadsClient<framing::CheckedChannel>,
-    producer: [u8; 16],
+    pub(super) rpc: ReadsClient<framing::CheckedChannel>,
+    pub(super) producer: [u8; 16],
     fetch_blob_range: bool,
+    fetch_blob_range_hints: bool,
+    database_blob_availability: bool,
 }
 
 impl ReadClient {
@@ -81,6 +84,8 @@ impl ReadClient {
             rpc,
             producer,
             fetch_blob_range: capabilities.fetch_blob_range,
+            fetch_blob_range_hints: capabilities.fetch_blob_range_hints,
+            database_blob_availability: capabilities.database_blob_availability,
         })
     }
 
@@ -98,10 +103,46 @@ impl ReadClient {
         cid: &ID,
         range: Range<u64>,
     ) -> Result<Option<Vec<u8>>, ReadError> {
-        if !self.fetch_blob_range {
+        self.fetch_blob_range_with_hints(key, database, cid, range, &[])
+            .await
+    }
+
+    /// Like [`Self::fetch_blob_range`], with advisory preferences among the
+    /// daemon's eligible peers in its normal bounded provider window.
+    /// Unknown/ineligible hints are ignored; unhinted peers remain fallback.
+    /// A nonempty list requires explicit server support and never downgrades.
+    pub async fn fetch_blob_range_with_hints(
+        &self,
+        key: &DatabaseKey,
+        database: &ID,
+        cid: &ID,
+        range: Range<u64>,
+        hints: &[PeerId],
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        if !self.fetch_blob_range || (!hints.is_empty() && !self.fetch_blob_range_hints) {
             return Err(ReadError::Unsupported);
         }
-        super::blob::call(self.rpc.clone(), self.producer, key, database, cid, range).await
+        super::blob::call(self, key, database, cid, range, hints).await
+    }
+
+    /// Query the daemon's eligible Database peers (not local storage) for 1–64
+    /// named blob CIDs. The advisory answer preserves order and duplicates.
+    /// `true` means at least one provider answered yes. `false` requires complete
+    /// provider preparation and a nonempty queried set that all answered no at
+    /// that position. An unresolved position fails the batch. No result implies
+    /// global absence or verified bytes.
+    /// Current Database Read is required. Hints have the same scope as on range fetch.
+    pub async fn database_blob_availability(
+        &self,
+        key: &DatabaseKey,
+        database: &ID,
+        cids: &[ID],
+        hints: &[PeerId],
+    ) -> Result<Vec<bool>, ReadError> {
+        if !self.database_blob_availability {
+            return Err(ReadError::Unsupported);
+        }
+        super::availability::call(self, key, database, cids, hints).await
     }
 
     /// Acquire one Verified database-root cut. Current Read is required.

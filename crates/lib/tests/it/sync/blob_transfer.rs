@@ -154,6 +154,11 @@ async fn v1_blob_range_preserves_stall_fallback_and_round_outcome() {
             std::future::pending().await
         }
 
+        async fn query_blobs(&self, address: &Address, _: &[ID]) -> Result<Vec<bool>> {
+            self.0.send(address.address.clone()).unwrap();
+            std::future::pending().await
+        }
+
         async fn start_server(&self, _: Arc<dyn SyncHandler>) -> Result<()> {
             unreachable!()
         }
@@ -264,6 +269,45 @@ async fn v1_blob_range_preserves_stall_fallback_and_round_outcome() {
                 if failed == cid && attempt.providers == 1 && attempt.stalled == 1)
             );
             assert!(starts.try_recv().is_err(), "no route after round expiry");
+        }
+    }
+    // The range cases advanced this connection's clock by 183 seconds.
+    // Use a fresh one so the query cases don't also test its 300s age limit.
+    drop(client);
+    let client = ReadClient::connect(&path).await.unwrap();
+    for (db, routes) in [
+        (&database, &["before-holder"][..]),
+        (&stalled, &["first", "second"][..]),
+    ] {
+        let (sdk, key, root, requested) = (
+            client.clone(),
+            signer.clone(),
+            db.root_id().clone(),
+            cid.clone(),
+        );
+        let query = tokio::spawn(async move {
+            sdk.database_blob_availability(&key, &root, &[requested], &[])
+                .await
+        });
+        for &route in routes {
+            assert_eq!(
+                timeout(WAIT, starts.recv()).await.unwrap().as_deref(),
+                Some(route)
+            );
+            pause();
+            advance(Duration::from_secs(61)).await;
+            resume();
+        }
+        let result = timeout(WAIT, query).await.unwrap().unwrap();
+        if routes.len() == 1 {
+            assert_eq!(result.unwrap(), [true]);
+        } else {
+            assert!(
+                matches!(result, Err(ReadError::BlobAvailabilityUnavailable { answered: 0, failures })
+                if failures.providers == 1 && failures.stalled == 1),
+                "{result:?}"
+            );
+            assert!(starts.try_recv().is_err(), "no query after round expiry");
         }
     }
     drop((client, stop));
@@ -403,6 +447,337 @@ async fn v1_blob_range_uses_associated_peers_and_never_publishes() {
         Err(ReadError::BlobUnavailable { cid, attempt })
             if cid == missing && attempt.absent_from_all_queried()
     ));
+
+    drop((client, stop));
+    timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+    receiver.sync.stop_server().await.unwrap();
+    holder.sync.stop_server().await.unwrap();
+}
+
+#[cfg(all(unix, feature = "service-read-v1"))]
+#[tokio::test]
+async fn v1_blob_hints_prefer_eligible_peers_and_keep_unhinted_fallback() {
+    use eidetica::{
+        DatabaseKey, PrivateKey,
+        service::read_v1::{MAX_BLOB_PEER_HINTS, ReadClient, ReadError, ReadServer},
+        sync::{PeerId, PeerStatus},
+    };
+    use tokio::{sync::watch, time::timeout};
+
+    let receiver = Node::new("receiver", Transport::Http).await;
+    let holder = Node::new("holder", Transport::Http).await;
+    let owner = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&receiver.instance, owner.clone(), Doc::new())
+        .await
+        .unwrap();
+    let mut settings = Doc::new();
+    settings.set("name", "another database");
+    let other = Database::create(&receiver.instance, owner.clone(), settings)
+        .await
+        .unwrap();
+    let root = db.root_id();
+    let cid = holder
+        .instance
+        .put_blob(b"peer bytes".to_vec())
+        .await
+        .unwrap();
+    let local = receiver
+        .instance
+        .put_blob(b"local bytes".to_vec())
+        .await
+        .unwrap();
+    let absent = fake_peer(StatusCode::NOT_FOUND, Vec::new()).await;
+    let absent_pk = generate_keypair().1;
+    // This candidate would be tried first in an ordinary round.
+    link(
+        &receiver.sync,
+        &absent_pk,
+        absent.address.clone(),
+        Some(root),
+    )
+    .await;
+    link(
+        &receiver.sync,
+        &holder.pubkey(),
+        holder.address.clone(),
+        Some(root),
+    )
+    .await;
+
+    let denied = fake_peer(StatusCode::OK, Vec::new()).await;
+    let blocked = generate_keypair().1;
+    let other_peer = generate_keypair().1;
+    let no_route = generate_keypair().1;
+    link(&receiver.sync, &blocked, denied.address.clone(), Some(root)).await;
+    receiver
+        .sync
+        .update_peer_status(&blocked, PeerStatus::Blocked)
+        .await
+        .unwrap();
+    link(
+        &receiver.sync,
+        &other_peer,
+        denied.address.clone(),
+        Some(other.root_id()),
+    )
+    .await;
+    link(
+        &receiver.sync,
+        &no_route,
+        denied.address.clone(),
+        Some(root),
+    )
+    .await;
+    receiver
+        .sync
+        .remove_peer_address(&no_route, &denied.address)
+        .await
+        .unwrap();
+    let holder_hint = PeerId::new(holder.pubkey());
+    let hints = [
+        blocked.into(),
+        other_peer.into(),
+        no_route.into(),
+        generate_keypair().1.into(),
+        holder_hint.clone(),
+    ];
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(receiver.instance.clone(), &path)
+        .await
+        .unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let client = ReadClient::connect(&path).await.unwrap();
+
+    let check = async {
+        assert_eq!(
+            client
+                .fetch_blob_range(&owner, root, &cid, 0..4)
+                .await
+                .unwrap(),
+            Some(b"peer".to_vec())
+        );
+        assert_eq!(absent.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client
+                .fetch_blob_range_with_hints(&owner, root, &cid, 0..4, &hints)
+                .await
+                .unwrap(),
+            Some(b"peer".to_vec())
+        );
+        assert_eq!(
+            client
+                .fetch_blob_range_with_hints(&owner, root, &cid, 200..201, &hints)
+                .await
+                .unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(
+            client
+                .fetch_blob_range_with_hints(
+                    &owner,
+                    root,
+                    &local,
+                    0..5,
+                    &[absent_pk.clone().into()]
+                )
+                .await
+                .unwrap(),
+            Some(b"local".to_vec())
+        );
+        assert_eq!(
+            absent.hits.load(Ordering::SeqCst),
+            1,
+            "preferred peer and local hit bypass first peer"
+        );
+        assert_eq!(
+            client
+                .fetch_blob_range_with_hints(&owner, root, &cid, 0..4, &[absent_pk.into()])
+                .await
+                .unwrap(),
+            Some(b"peer".to_vec())
+        );
+        assert_eq!(
+            absent.hits.load(Ordering::SeqCst),
+            2,
+            "an unhinted peer still provides verified bytes"
+        );
+        assert_eq!(
+            client
+                .database_blob_availability(&owner, root, std::slice::from_ref(&cid), &hints)
+                .await
+                .unwrap(),
+            [true]
+        );
+        assert_eq!(
+            absent.hits.load(Ordering::SeqCst),
+            2,
+            "preferred affirmative resolves the whole batch"
+        );
+
+        let cids = [cid.clone()];
+        let stranger = DatabaseKey::new(PrivateKey::generate());
+        for (key, root) in [
+            (&stranger, root),
+            (&owner, &ID::from_dagcbor_bytes(b"no such database")),
+        ] {
+            assert!(matches!(
+                client
+                    .database_blob_availability(key, root, &cids, &[])
+                    .await,
+                Err(ReadError::Denied)
+            ));
+            assert!(matches!(
+                client
+                    .fetch_blob_range_with_hints(key, root, &cid, 0..1, &hints)
+                    .await,
+                Err(ReadError::Denied)
+            ));
+        }
+        assert!(matches!(
+            client
+                .database_blob_availability(
+                    &owner,
+                    root,
+                    &cids,
+                    &vec![holder_hint; MAX_BLOB_PEER_HINTS + 1]
+                )
+                .await,
+            Err(ReadError::LocalLimit)
+        ));
+        assert_eq!(
+            absent.hits.load(Ordering::SeqCst),
+            2,
+            "authorization precedes provider work"
+        );
+        assert_eq!(
+            denied.hits.load(Ordering::SeqCst),
+            0,
+            "other-Database, no-route and blocked peers receive no traffic"
+        );
+        assert!(receiver.instance.get_blob(&cid).await.unwrap().is_none());
+    };
+    timeout(WAIT, check).await.unwrap();
+
+    drop((client, stop));
+    timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+    receiver.sync.stop_server().await.unwrap();
+    holder.sync.stop_server().await.unwrap();
+}
+
+#[cfg(all(unix, feature = "service-read-v1"))]
+#[tokio::test]
+async fn v1_blob_availability_preserves_positions_and_never_invents_negatives() {
+    use eidetica::{
+        DatabaseKey, PrivateKey,
+        blob::MAX_BLOB_AVAILABILITY_BATCH,
+        service::read_v1::{ReadClient, ReadError, ReadServer},
+    };
+    use tokio::{sync::watch, time::timeout};
+
+    let receiver = Node::new("receiver", Transport::Http).await;
+    let holder = Node::new("holder", Transport::Http).await;
+    let owner = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&receiver.instance, owner.clone(), Doc::new())
+        .await
+        .unwrap();
+    let root = db.root_id();
+    let held = holder
+        .instance
+        .put_blob(b"only peer has this".to_vec())
+        .await
+        .unwrap();
+    let local = receiver
+        .instance
+        .put_blob(b"only daemon has this".to_vec())
+        .await
+        .unwrap();
+    let cids = [local.clone(), held.clone(), local, held.clone()];
+    let hint = [holder.pubkey().into()];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(receiver.instance.clone(), &path)
+        .await
+        .unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let availability = async |cids: &[ID]| {
+        timeout(
+            WAIT,
+            client.database_blob_availability(&owner, root, cids, &hint),
+        )
+        .await
+        .unwrap()
+    };
+    assert!(
+        matches!(availability(&cids).await, Err(ReadError::BlobAvailabilityUnavailable { answered: 0, failures }) if failures.had_no_providers())
+    );
+    link(
+        &receiver.sync,
+        &holder.pubkey(),
+        holder.address.clone(),
+        Some(root),
+    )
+    .await;
+    assert_eq!(
+        availability(&cids).await.unwrap(),
+        [false, true, false, true]
+    );
+    assert_eq!(
+        availability(&vec![held.clone(); MAX_BLOB_AVAILABILITY_BATCH])
+            .await
+            .unwrap(),
+        vec![true; MAX_BLOB_AVAILABILITY_BATCH]
+    );
+    assert!(matches!(
+        availability(&vec![held.clone(); MAX_BLOB_AVAILABILITY_BATCH + 1]).await,
+        Err(ReadError::LocalLimit)
+    ));
+    assert!(matches!(
+        availability(&[]).await,
+        Err(ReadError::InvalidData(_))
+    ));
+
+    let wrong_count = fake_peer(StatusCode::OK, br#"{"available":[false]}"#.to_vec()).await;
+    link(
+        &receiver.sync,
+        &generate_keypair().1,
+        wrong_count.address.clone(),
+        Some(root),
+    )
+    .await;
+    link(
+        &receiver.sync,
+        &generate_keypair().1,
+        unreachable().await,
+        Some(root),
+    )
+    .await;
+    let Err(ReadError::BlobAvailabilityUnavailable { answered, failures }) =
+        availability(&cids).await
+    else {
+        panic!("unresolved positions must not become negative answers");
+    };
+    assert_eq!(
+        (
+            answered,
+            failures.providers,
+            failures.invalid,
+            failures.unreachable,
+            failures.absent
+        ),
+        (1, 2, 1, 1, 0)
+    );
+    assert_eq!(
+        wrong_count.hits.load(Ordering::SeqCst),
+        1,
+        "one batch, not one RPC per CID"
+    );
+    assert_eq!(availability(&[held]).await.unwrap(), [true]);
+    assert_eq!(wrong_count.hits.load(Ordering::SeqCst), 1);
 
     drop((client, stop));
     timeout(WAIT, task).await.unwrap().unwrap().unwrap();
