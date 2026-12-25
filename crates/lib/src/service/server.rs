@@ -207,6 +207,7 @@ enum ConnectionState {
     PreAuth,
     /// `TrustedLoginAccount` succeeded; waiting for the client's `TrustedLoginProve`.
     AwaitingProof {
+        account_id: Option<ID>,
         username: String,
         login_id: String,
         challenge: Vec<u8>,
@@ -227,8 +228,8 @@ enum ConnectionState {
     /// keyed by the pubkey the challenge was issued for. Each challenge is
     /// single-use: the matching `SessionKeyRegister` consumes it whether
     /// verification succeeds or fails.
-    #[allow(dead_code)] // username surfaces in audit/logging follow-ups
     Authenticated {
+        account_id: Option<ID>,
         username: String,
         login_id: String,
         login_pubkey: PublicKey,
@@ -865,11 +866,26 @@ async fn local_login_account_id(
     login_id: &str,
 ) -> crate::Result<ID> {
     require_local_login(state, login_id)?;
-    let ConnectionState::Authenticated { username, .. } = state else {
-        unreachable!("require_local_login accepts only authenticated logins");
+    let ConnectionState::Authenticated {
+        username,
+        account_id: Some(account_id),
+        login_pubkey,
+        ..
+    } = state
+    else {
+        return Err(crate::account::AccountError::InsufficientPermissions.into());
     };
-    let (recorded, info) = lookup_account_record(&instance.users_db().await?, username).await?;
-    if recorded != login_id {
+    // Directory ownership survives deactivation. Authentication and target
+    // Read still require an active login; inspecting or releasing pins does not.
+    let (recorded, info) = crate::account::local_logins::lookup_record(instance, username)
+        .await?
+        .ok_or_else(|| crate::account::AccountError::AccountNotFound {
+            username: username.clone(),
+        })?;
+    if recorded != login_id
+        || info.account_id != *account_id
+        || info.credentials.root_key_id != *login_pubkey
+    {
         return Err(crate::account::AccountError::InsufficientPermissions.into());
     }
     Ok(info.account_id)
@@ -928,6 +944,7 @@ async fn dispatch_inner(
         ServiceRequest::SignerChallenge { pubkey } => {
             let challenge = generate_challenge();
             *state = ConnectionState::AwaitingProof {
+                account_id: None,
                 username: String::new(),
                 // Cache scope only, never a daemon login record. UUID login
                 // records and this prefix occupy distinct namespaces.
@@ -1033,7 +1050,7 @@ async fn dispatch_inner(
             expected,
             value,
         } => {
-            require_local_login(state, &login_id)?;
+            let account_id = local_login_account_id(instance, state, &login_id).await?;
             let removed = crate::account::local_state::exchange_raw(
                 instance,
                 &login_id,
@@ -1045,7 +1062,6 @@ async fn dispatch_inner(
                 return Ok(ServiceResponse::LocalAccountStateExchanged(false));
             };
             if !removed.is_empty() || instance.sync().is_some() {
-                let account_id = local_login_account_id(instance, state, &login_id).await?;
                 crate::account::local_state::finish_exchange(
                     instance,
                     &login_id,
@@ -1992,6 +2008,7 @@ async fn handle_trusted_login_account(
     let expected_pubkey = account_info.credentials.root_key_id.clone();
     let challenge = generate_challenge();
     *state = ConnectionState::AwaitingProof {
+        account_id: Some(account_info.account_id.clone()),
         username,
         login_id: login_id.clone(),
         challenge: challenge.clone(),
@@ -2011,14 +2028,15 @@ fn handle_trusted_login_prove(
     state: &mut ConnectionState,
     signature: &[u8],
 ) -> crate::Result<ServiceResponse> {
-    let (username, login_id, challenge, expected_pubkey) =
+    let (username, account_id, login_id, challenge, expected_pubkey) =
         match std::mem::replace(state, ConnectionState::PreAuth) {
             ConnectionState::AwaitingProof {
                 username,
                 login_id,
                 challenge,
                 expected_pubkey,
-            } => (username, login_id, challenge, expected_pubkey),
+                account_id,
+            } => (username, account_id, login_id, challenge, expected_pubkey),
             other => {
                 // Restore the (unexpected) state we just took out so subsequent
                 // requests see consistent state.
@@ -2035,6 +2053,7 @@ fn handle_trusted_login_prove(
             let mut session_keyset = HashSet::new();
             session_keyset.insert(expected_pubkey.clone());
             *state = ConnectionState::Authenticated {
+                account_id,
                 username,
                 login_id,
                 login_pubkey: expected_pubkey,
@@ -2692,6 +2711,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connected_login_exchange_checks_owner_before_commit() -> crate::Result<()> {
+        use crate::{
+            account::{AccountStatus, local_logins, local_state},
+            crdt::Doc,
+            store::DocStore,
+        };
+        let (socket, shutdown, server, instance) = start_test_server().await;
+        let mut admin = instance.login_account("admin", "").await?;
+        let key = admin.get_default_key()?;
+        let clear = admin.create_database(Doc::new(), &key).await?;
+        let remove = admin.create_database(Doc::new(), &key).await?;
+        let cid = ID::from_bytes(b"inactive owner");
+        for db in [&clear, &remove] {
+            db.share().await?;
+            db.set_wanted_blobs([cid.clone()]).await?;
+        }
+        instance.enable_sync().await?;
+        let connected = Instance::connect(format!("unix://{}", socket.display())).await?;
+        let mut login = connected.login_account("admin", "").await?;
+        let engine = instance.require_local_engine()?;
+        let memory = engine.as_any().downcast_ref::<InMemory>().unwrap();
+        let sync = instance.sync().unwrap();
+        let links = || async {
+            let tx = sync.sync_tree().new_transaction().await?;
+            tx.get_store::<DocStore>("database_users")
+                .await?
+                .get_all()
+                .await
+        };
+        let remove_id = remove.root_id().to_string();
+        assert!(links().await?.contains_key(&remove_id));
+        let (id, mut info) = local_logins::lookup(&instance, "admin").await?;
+        let before = local_state::read_raw(&instance, &id).await?;
+        memory
+            .inner
+            .write()
+            .unwrap()
+            .local_accounts
+            .remove("login:admin");
+        assert!(login.untrack_database(remove.root_id()).await.is_err());
+        assert!(local_state::read_raw(&instance, &id).await? == before);
+        let mut changed = info.clone();
+        changed.account_id = clear.root_id().clone();
+        let record =
+            serde_json::to_vec(&serde_json::json!({"login_id": id, "info": changed})).unwrap();
+        memory
+            .inner
+            .write()
+            .unwrap()
+            .local_accounts
+            .insert("login:admin".into(), record);
+        assert!(login.untrack_database(remove.root_id()).await.is_err());
+        assert!(local_state::read_raw(&instance, &id).await? == before);
+
+        info.status = AccountStatus::Disabled;
+        let record =
+            serde_json::to_vec(&serde_json::json!({"login_id": id, "info": info})).unwrap();
+        memory
+            .inner
+            .write()
+            .unwrap()
+            .local_accounts
+            .insert("login:admin".into(), record);
+        assert!(instance.login_account("admin", "").await.is_err());
+        assert_eq!(login.wanted_blobs(clear.root_id()).await?, [cid.clone()]);
+        assert!(
+            login
+                .set_wanted_blobs(clear.root_id(), [cid.clone()])
+                .await
+                .is_err()
+        );
+        login.set_wanted_blobs(clear.root_id(), []).await?;
+        assert!(login.wanted_blobs(clear.root_id()).await?.is_empty());
+        assert_eq!(engine.pinned_cids().await?, [cid].into_iter().collect());
+        login.untrack_database(remove.root_id()).await?;
+        assert!(engine.pinned_cids().await?.is_empty());
+        let current = links().await?;
+        assert!(!current.contains_key(&remove_id));
+        assert!(current.contains_key(&clear.root_id().to_string()));
+        drop((login, connected, shutdown));
+        server.await.unwrap()?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn state_exchange_releases_only_the_removed_registration() -> crate::Result<()> {
         use crate::{
             NewAccount,
@@ -3069,12 +3173,14 @@ mod tests {
         let states = [
             ConnectionState::PreAuth,
             ConnectionState::AwaitingProof {
+                account_id: None,
                 username: "u".to_string(),
                 login_id: "uu".to_string(),
                 challenge: vec![1, 2, 3],
                 expected_pubkey: pubkey.clone(),
             },
             ConnectionState::Authenticated {
+                account_id: None,
                 username: "u".to_string(),
                 login_id: "uu".to_string(),
                 login_pubkey: pubkey.clone(),
@@ -3091,23 +3197,27 @@ mod tests {
             match state {
                 ConnectionState::PreAuth => {}
                 ConnectionState::AwaitingProof {
+                    account_id,
                     username,
                     login_id,
                     challenge,
                     expected_pubkey,
                 } => {
+                    assert_not_private_key(account_id, "AwaitingProof::account_id");
                     assert_not_private_key(username, "AwaitingProof::username");
                     assert_not_private_key(login_id, "AwaitingProof::login_id");
                     assert_not_private_key(challenge, "AwaitingProof::challenge");
                     assert_not_private_key(expected_pubkey, "AwaitingProof::expected_pubkey");
                 }
                 ConnectionState::Authenticated {
+                    account_id,
                     username,
                     login_id,
                     login_pubkey,
                     session_keyset,
                     pending_key_challenges,
                 } => {
+                    assert_not_private_key(account_id, "Authenticated::account_id");
                     assert_not_private_key(username, "Authenticated::username");
                     assert_not_private_key(login_id, "Authenticated::login_id");
                     assert_not_private_key(login_pubkey, "Authenticated::login_pubkey");
