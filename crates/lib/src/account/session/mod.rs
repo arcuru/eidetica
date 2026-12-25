@@ -1644,7 +1644,7 @@ impl AccountSession {
     /// already tracked (upsert behavior).
     ///
     /// When tracking:
-    /// 1. Uses Database::find_sigkeys() to discover which SigKey the account can use
+    /// 1. Discovers which SigKeys the selected account key can use
     /// 2. Automatically selects the SigKey with highest permission
     /// 3. Stores the key mapping and sync settings
     ///
@@ -1685,37 +1685,11 @@ impl AccountSession {
             key_id: key_id.clone(),
             sync_settings,
         };
-        if self.key_manager.get_signing_key(key_id).is_none() {
-            return Err(AccountError::KeyNotFound {
-                key_id: key_id.to_string(),
-            }
-            .into());
-        }
         // Discovery can read delegated databases, so do it before holding the
         // AccountSession write lock. Even an unchanged tracked key needs a valid identity.
-        let available = Database::find_sigkeys(&self.instance, &tracked.database_id, key_id).await;
-        #[cfg(all(unix, feature = "service"))]
-        let available = match available {
-            Err(original) if self.instance.remote_connection().is_some() => {
-                // The default socket login may not be able to read a database
-                // whose Auth admits the selected key. Prove that key and apply
-                // the normal per-tree read gate, without changing the login.
-                // Keep the additional wire futures out of the embedded
-                // bootstrap/registration state machine's inline storage.
-                Box::pin(async {
-                    let signer = self.acting_as(key_id, None)?;
-                    let database = signer
-                        .open_database(&self.instance, &tracked.database_id)
-                        .await?;
-                    let auth = database.live_auth_settings().await?;
-                    Ok::<_, Error>(auth.find_all_sigkeys_for_pubkey(key_id))
-                })
-                .await
-                .or(Err(original))
-            }
-            result => result,
-        };
-        let available = available?;
+        let available = self
+            .discover_tracking_sigkeys(&tracked.database_id, key_id)
+            .await?;
         let (sigkey, _) = available
             .first()
             .ok_or_else(|| AccountError::NoSigKeyFound {
@@ -1735,6 +1709,72 @@ impl AccountSession {
         .await?;
         self.refresh_local_sync().await?;
         Ok(())
+    }
+
+    async fn discover_tracking_sigkeys(
+        &self,
+        database_id: &ID,
+        key_id: &PublicKey,
+    ) -> Result<Vec<(SigKey, Permission)>> {
+        let signing_key =
+            self.key_manager
+                .get_signing_key(key_id)
+                .ok_or_else(|| AccountError::KeyNotFound {
+                    key_id: key_id.to_string(),
+                })?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.instance.remote_connection() {
+            // Keep the wire futures out of the embedded tracking state machine.
+            return Box::pin(async {
+                conn.register_session_key(signing_key).await?;
+                let conn = conn.with_signer(signing_key.clone());
+                let original =
+                    match Database::find_sigkeys(&self.instance, database_id, key_id).await {
+                        Ok(available) => return Ok(available),
+                        Err(error) => error,
+                    };
+                let auth = Box::pin(async {
+                    let db = Database::open_remote(
+                        &self.instance,
+                        conn.clone(),
+                        database_id,
+                        SigKey::from_pubkey(key_id),
+                    )
+                    .await?;
+                    db.live_auth_settings().await
+                })
+                .await
+                .ok();
+                let unreadable = auth.is_none();
+                // With no readable target declaration, only roots already
+                // mapped for this key are candidates, never evidence of access.
+                let roots = if auth.is_none() {
+                    self.key_manager
+                        .get_key_metadata(key_id)
+                        .map(|metadata| metadata.database_sigkeys.keys().cloned().collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let candidates = Database::discover_remote_sigkeys(
+                    &self.instance,
+                    &conn,
+                    database_id,
+                    key_id,
+                    auth,
+                    roots,
+                )
+                .await;
+                if unreadable && candidates.is_empty() {
+                    return Err(original);
+                }
+                Ok(candidates)
+            })
+            .await;
+        }
+        #[cfg(not(all(unix, feature = "service")))]
+        let _ = signing_key;
+        Database::find_sigkeys(&self.instance, database_id, key_id).await
     }
 
     /// List all tracked databases.

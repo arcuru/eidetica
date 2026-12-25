@@ -14,7 +14,11 @@ use eidetica::{
     account::{AccountError, Identity, IdentityRegistration, IdentityStatus, types::SyncSettings},
     auth::{
         AuthKey, DelegatedTreeRef, Permission, PermissionBounds, SigKey, TreeReference,
-        crypto::{PrivateKey, PublicKey, create_challenge_response, generate_keypair},
+        crypto::{
+            PrivateKey, PublicKey, create_challenge_response, generate_keypair,
+            verify_entry_signature,
+        },
+        types::{DelegationStep, KeyHint},
     },
     backend::{BackendImpl, VerificationStatus, database::InMemory},
     crdt::Doc,
@@ -1196,6 +1200,175 @@ async fn read_string(db: &eidetica::Database, key: &str) -> eidetica::Result<Str
         .await?
         .get_string(key)
         .await
+}
+
+#[tokio::test]
+async fn connected_join_uses_and_rechecks_delegated_write() -> eidetica::Result<()> {
+    let daemon = Daemon::start().await;
+    let admin_client = daemon.connect().await;
+    let admin = admin_client.login_account("alice", "").await?;
+    admin
+        .admin()
+        .await?
+        .create_account(NewAccount::passwordless("app"))
+        .await?;
+    let client = daemon.connect().await;
+    assert!(client.sync().is_none());
+    let mut app = client.login_account("app", "").await?;
+    let app_key = app.add_private_key(Some("executor")).await?;
+    let device = daemon.instance.id();
+    assert_ne!(app_key, device);
+
+    let mut peer = Peer::start(false).await;
+    let permission = Permission::Write(5);
+    // Establish direct membership on the authority tree before sharing the target.
+    let authority = peer
+        .user
+        .create_database(Doc::new(), &peer.admin_key)
+        .await?;
+    let tx = authority.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&peer.instance.id(), AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.get_settings()?
+        .set_auth_key(&app_key, AuthKey::active(None, Permission::Write(0)))
+        .await?;
+    tx.get_settings()?
+        .set_auth_key(&device, AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    let authority_ticket = authority.share_ticket().await?;
+    let member = Box::pin(app.join(
+        &authority_ticket,
+        &app_key,
+        permission,
+        SyncSettings::disabled(),
+        None,
+    ))
+    .await?;
+    assert_eq!(member.auth_identity(), Some(&SigKey::from_pubkey(&app_key)));
+    assert_eq!(member.current_permission().await?, Permission::Write(0));
+
+    let authority_root = authority.root_id().clone();
+    let tips = authority.snapshot().await?.into_tips();
+    let target = &peer.db;
+    let tx = target.new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&device, AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.get_settings()?
+        .add_delegated_tree(DelegatedTreeRef {
+            tree: TreeReference {
+                root: authority_root.clone(),
+                tips: tips.clone(),
+            },
+            permission_bounds: PermissionBounds {
+                max: permission,
+                min: None,
+            },
+        })
+        .await?;
+    tx.commit().await?;
+    let ticket = peer.ticket;
+    let root = target.root_id();
+    assert!(app.tracked_database(root).await?.is_none());
+
+    let joined = Box::pin(app.join(
+        &ticket,
+        &app_key,
+        permission,
+        SyncSettings::disabled(),
+        None,
+    ))
+    .await
+    .expect("the existing delegation should authorize a Write join without approval");
+    assert_eq!(joined.root_id(), root);
+    assert_eq!(joined.current_permission().await?, permission);
+    let auth = joined.get_settings().await?.auth_snapshot().await?;
+    assert!(auth.get_key_by_pubkey(&app_key).is_err());
+    assert!(auth.get_global_permission().is_none());
+    let expected = SigKey::Delegation {
+        path: vec![DelegationStep {
+            tree: authority_root,
+            tips,
+        }],
+        hint: KeyHint::from_pubkey(&app_key),
+    };
+    let entry = joined
+        .get_entry(write_message(&joined, "joined").await?)
+        .await?;
+    assert_eq!(entry.auth().key, expected);
+    verify_entry_signature(&entry, &app_key)?;
+
+    app.logout()?;
+    let returning = daemon.connect().await;
+    let app = returning.login_account("app", "").await?;
+    assert_eq!(app.database(root).await?.key_id, app_key);
+    let reopened = app.open_database(root).await?;
+    let entry = reopened
+        .get_entry(write_message(&reopened, "reopened").await?)
+        .await?;
+    assert_eq!(entry.auth().key, expected);
+    verify_entry_signature(&entry, &app_key)?;
+    assert_eq!(read_string(&reopened, "signed").await?, "reopened");
+    assert_eq!(read_string(&joined, "signed").await?, "reopened");
+
+    let tx = authority.new_transaction().await?;
+    tx.get_settings()?.revoke_auth_key(&app_key).await?;
+    let revocation = tx.commit().await?;
+    assert!(!daemon.instance.has_entry(&revocation).await);
+    // Pull only the authority tree over HTTP, using the daemon's still-active Read grant.
+    Box::pin(
+        daemon
+            .instance
+            .sync()
+            .unwrap()
+            .sync_with_ticket(&authority_ticket),
+    )
+    .await?;
+    let receiver = daemon.instance.backend().local_engine().unwrap();
+    assert_eq!(
+        receiver.get_verification_status(&revocation).await?,
+        VerificationStatus::Verified
+    );
+
+    for (label, db) in [("joined", &joined), ("reopened", &reopened)] {
+        let error = write_message(db, "revoked")
+            .await
+            .expect_err("a retained handle must lose Write after revocation");
+        assert_revoked_denial(label, &error, root, &app_key);
+    }
+    let error = match app.open_database(root).await {
+        Ok(db) => write_message(&db, "revoked mapping")
+            .await
+            .expect_err("a fresh handle must not restore Write after revocation"),
+        Err(error) => error,
+    };
+    assert_revoked_denial("fresh open or write", &error, root, &app_key);
+    peer.sync.stop_server().await?;
+    Ok(())
+}
+
+fn assert_revoked_denial(label: &str, error: &Error, root: &eidetica::ID, key: &PublicKey) {
+    // The service currently decodes this wire error as Io. Require the daemon's
+    // authorization code for this tree and signer, not an arbitrary I/O failure.
+    let denial = format!(
+        "[auth::PermissionDenied] Permission denied: tree {root}: pubkey {key} not permitted for "
+    );
+    assert!(
+        matches!(error, Error::Io(error)
+            if matches!(error.to_string().strip_prefix(denial.as_str()), Some("Read" | "Write"))),
+        "{label}: expected authorization denial after revocation, got {error:?}"
+    );
+}
+
+async fn write_message(db: &eidetica::Database, value: &str) -> eidetica::Result<eidetica::ID> {
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("messages")
+        .await?
+        .set_string("signed", value)
+        .await?;
+    tx.commit().await
 }
 
 /// Global Write authorizes both the joining user and the daemon device; this
