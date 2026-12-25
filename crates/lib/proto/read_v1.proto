@@ -5,7 +5,7 @@ package eidetica.service.v1;
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
-  // Server: Challenge, then Start and provisional Data (State or Table), then End and clean OK trailers.
+  // Server: Challenge, then Start and provisional Data (except Capture), then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
 }
@@ -19,6 +19,8 @@ message Capabilities {
   reserved 5, 6, 7, 8, 12;
   bool state_v1 = 14; // Supports state-v1 including authorized STORE_NOT_FOUND.
   bool table_v1 = 22; // Not advertised until both Table modes are available.
+  bool store_parents_v1 = 38;
+  bool store_doc_v1 = 39;
 }
 
 message ReadInput {
@@ -36,6 +38,10 @@ message State {
   Snapshot at = 1;
   string store = 2;
   string projection = 3; // eidetica/doc:v0 (native Doc JSON).
+}
+message StoreAt {
+  Snapshot at = 1;
+  string store = 2;
 }
 enum TableMode {
   TABLE_MODE_UNSPECIFIED = 0;
@@ -70,11 +76,15 @@ message Query {
   string database = 2;
   string public_key = 3; // <algorithm>:<standard padded base64 of raw public key bytes>.
   SignerIdentity identity = 4;
-  repeated string require = 5; // Empty for Capture; exactly ["state-v1"] or ["table-v1"] otherwise.
+  // Empty for Capture; exactly the selected operation's extension otherwise.
+  // Extensions: state-v1, table-v1, store-parents-v1, store-doc-v1.
+  repeated string require = 5;
   oneof operation {
     Capture capture = 6;
     State state = 7;
     TableQuery table = 22;
+    StoreAt store_parents = 38;
+    StoreAt store_doc = 39;
   }
   reserved 8;
 }
@@ -116,6 +126,8 @@ enum Format {
   DOC = 2;
   reserved 3;
   TABLE = 22;
+  STORE_PARENTS = 38; // JSON array of sorted, unique canonical CIDs (possibly empty).
+  STORE_DOC = 39; // Ordinary plaintext native Doc JSON, independent of State registration.
 }
 message ReadFrame {
   oneof frame {

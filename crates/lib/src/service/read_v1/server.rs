@@ -63,13 +63,13 @@ impl ReadServer {
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
                 work_timeout: WORK_TIMEOUT,
-                table_delivery: false,
+                delivery: Delivery::default(),
             },
         })
     }
 
     /// Supply the engine's independent, nonblocking admission decision.
-    /// State also checks it before each Data frame and successful completion.
+    /// Store reads also check it before each Data frame and successful completion.
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
         self.service.admission = Some(admission);
         self
@@ -86,7 +86,19 @@ impl ReadServer {
     /// Disabled by default. Enabling Table delivery does not change Capture,
     /// State, or the signer and admission checks required for reads.
     pub fn with_table_delivery(mut self) -> Self {
-        self.service.table_delivery = true;
+        self.service.delivery.table = true;
+        self
+    }
+
+    /// Advertise and serve exact-cut Store parent IDs. Disabled by default.
+    pub fn with_store_parents_delivery(mut self) -> Self {
+        self.service.delivery.store_parents = true;
+        self
+    }
+
+    /// Advertise and serve exact-cut ordinary Store Docs. Disabled by default.
+    pub fn with_store_doc_delivery(mut self) -> Self {
+        self.service.delivery.store_doc = true;
         self
     }
 
@@ -193,7 +205,14 @@ struct ReadService {
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
     work_timeout: Duration,
-    table_delivery: bool,
+    delivery: Delivery,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Delivery {
+    table: bool,
+    store_parents: bool,
+    store_doc: bool,
 }
 
 #[tonic::async_trait]
@@ -210,7 +229,9 @@ impl reads_server::Reads for ReadService {
             chunk_bytes: CHUNK_BYTES as u32,
             object_bytes: OBJECT_BYTES as u32,
             state_v1: true,
-            table_v1: self.table_delivery,
+            table_v1: self.delivery.table,
+            store_parents_v1: self.delivery.store_parents,
+            store_doc_v1: self.delivery.store_doc,
         }))
     }
 
@@ -232,7 +253,7 @@ impl reads_server::Reads for ReadService {
         let producer = self.producer;
         let work_timeout = self.work_timeout;
         let (budget, timer) = watch::channel(Budget::proof());
-        let table_delivery = self.table_delivery;
+        let delivery = self.delivery;
         let response = async_stream::try_stream! {
             let _permit = permit;
             let query = match next_input(&mut input).await? {
@@ -265,7 +286,7 @@ impl reads_server::Reads for ReadService {
             drop(input);
             let deadline = Instant::now() + work_timeout;
             budget.send_replace(Budget { deadline, phase: Phase::Work });
-            let mut body = std::pin::pin!(produce(&instance, admission.as_deref(), producer, plan, &budget, table_delivery));
+            let mut body = std::pin::pin!(produce(&instance, admission.as_deref(), producer, plan, &budget, delivery));
             while let Some(item) = body.next().await {
                 match item {
                     Ok(frame) => yield frame,
@@ -509,7 +530,7 @@ fn produce<'a>(
     producer: [u8; 16],
     plan: Plan,
     budget: &'a watch::Sender<Budget>,
-    table_delivery: bool,
+    delivery: Delivery,
 ) -> impl Stream<Item = Result<ReadFrame, ReadError>> + 'a {
     async_stream::try_stream! {
         let deadline = budget.borrow().deadline;
@@ -526,13 +547,13 @@ fn produce<'a>(
                     execution.set_cut_mask(hide);
                 })
                     .await.map_err(engine_error)?;
-                let body = encode_doc(&projection.value);
+                let body = encode_json(&projection.value);
                 drop(projection);
                 check_deadline(limits.deadline)?;
                 let context = plan.wire_context(producer, at);
                 (context, body?, Some(store.as_str()), None)
             }
-            Operation::Table(table) if table_delivery => {
+            Operation::Table(table) if delivery.table => {
                 let TableCut { store, target, base } = &table.selection;
                 let position = table.after.as_deref();
                 let output = if let Some(base) = base {
@@ -552,27 +573,44 @@ fn produce<'a>(
                 let context = plan.wire_context(producer, target);
                 (context, output.body, Some(store.as_str()), Some(completion))
             }
+            Operation::Store { kind, at, store } => {
+                let cut = plan.context(at);
+                let body = match kind {
+                    StoreKind::Parents if delivery.store_parents => {
+                        let parents = execution.reader.read_store_parents_bounded(&cut, store, limits)
+                            .await.map_err(engine_error)?;
+                        encode_json(&snapshot(&parents).tips)?
+                    }
+                    StoreKind::Doc if delivery.store_doc => {
+                        let doc = execution.reader.read_store_doc_bounded(&cut, store, limits)
+                            .await.map_err(engine_error)?;
+                        encode_json(&doc.value)?
+                    }
+                    _ => Err(ReadError::Unsupported)?,
+                };
+                (plan.wire_context(producer, at), body, Some(store.as_str()), None)
+            }
             Operation::Table(_) => Err(ReadError::Unsupported)?,
         };
-        let is_table = table.is_some();
+        let checked_store_frames = matches!(&plan.operation, Operation::Table(_) | Operation::Store { .. });
         let start = frame(read_frame::Frame::Start(context.clone()));
         let end = frame(read_frame::Frame::End(End {
             outcome: Outcome::Complete.into(),
             context: Some(context),
             table,
         }));
-        if is_table {
+        if checked_store_frames {
             // Check the real echoed controls, including the completion key,
             // before sending any provisional output.
             check_message(&start)?;
             check_message(&end)?;
-            execution.recheck_store(store.expect("Table always has a Store"))?;
+            execution.recheck_store(store.expect("operation has a Store"))?;
         }
         yield start;
         if let Some(store) = store {
             for chunk in body.chunks(CHUNK_BYTES) {
                 let data = frame(read_frame::Frame::Data(chunk.to_vec()));
-                if is_table {
+                if checked_store_frames {
                     check_message(&data)?;
                 }
                 execution.recheck_store(store)?;
@@ -599,7 +637,7 @@ fn check_deadline(deadline: Instant) -> Result<(), ReadError> {
     Ok(())
 }
 
-fn encode_doc(doc: &crate::crdt::Doc) -> Result<Vec<u8>, ReadError> {
+fn encode_json(value: &impl serde::Serialize) -> Result<Vec<u8>, ReadError> {
     // Bound encoded output independently of the engine's input budget.
     #[derive(Default)]
     struct Output {
@@ -621,7 +659,7 @@ fn encode_doc(doc: &crate::crdt::Doc) -> Result<Vec<u8>, ReadError> {
         }
     }
     let mut writer = Output::default();
-    serde_json::to_writer(&mut writer, doc).map_err(|_| {
+    serde_json::to_writer(&mut writer, value).map_err(|_| {
         if writer.overflow {
             ReadError::Limit
         } else {

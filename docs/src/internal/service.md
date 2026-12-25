@@ -60,6 +60,42 @@ The 64 IDs are cumulative, not a maximum width per frontier. Repeated probes of 
 
 Only matching Start and Complete contexts followed by clean gRPC termination yield a `DeliveredDoc`. Use `value` for DocStore or `table_rows::<T>()` for ordered plaintext Table rows. An authorized missing registration yields `StoreNotFound`, not an empty Doc. `LocalLimit` stops local collection; `Limit` is a server outcome. Loss, refusal or denial never publishes provisional data or retries at another cut.
 
+#### Exact-cut Store parents and Docs
+
+`ReadServer::with_store_parents_delivery` and `ReadServer::with_store_doc_delivery`
+enable separate, default-off extensions. `ReadClient::read_store_parents`
+returns the native transaction parent IDs of the named Store, including internal
+Stores; these are not necessarily the main tips. No Store history means no parents.
+`ReadClient::read_store_doc` folds ordinary plaintext Doc history without consulting
+the Store registry. No history yields an empty Doc; present, unregistered history
+is read normally. Malformed plaintext Doc history can surface as `Incomplete`;
+this need not be transient, so do not retry blindly. Both operations use
+`StateOperation::ReadDoc` for admission. Neither changes State's registration
+or authorization rules.
+
+Both calls take a `DatabaseKey` and an explicit Verified `ReadContext`. Each proof
+binds the operation, database, signer, Store name (1–256 UTF-8 bytes), and exact
+main cut. Both require current Read on the target and at each delegation hop.
+Each hop uses the current Verified frontier and must reach its committed
+delegation floor. The server rechecks the target and all delegated frontiers
+together before using the grant. Earlier access or a previously captured cut
+does not grant Read. Authority checks and rechecks, the pinned cut, Store
+traversal and any Doc fold share the cumulative engine budget above. Even a
+small result can hit `Limit` on a cold walk. Encoded Doc output is capped at 32 MiB; the SDK caps the
+encoded parent array at one 64 KiB chunk and applies the caller's `max_bytes` to
+either result. The SDK returns data only after matching Start and Complete and
+clean gRPC termination; it does not retry at latest, use History or fall back to
+the legacy socket.
+
+To roll out, upgrade the read server and enable the desired extension, then
+reconnect with a supporting SDK. Wire revision 1 is unchanged. The client checks
+the peer's `store_parents_v1` or `store_doc_v1` bit and sends exactly the matching
+`store-parents-v1` or `store-doc-v1` requirement. Older and disabled peers do not
+advertise the extension; the SDK returns `Unsupported`. An older server receiving
+a new operation directly sees an unknown operation, not Capture or State, and
+rejects it. Older clients can keep using previously supported operations against
+the upgraded server. No persisted data migration is required.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.

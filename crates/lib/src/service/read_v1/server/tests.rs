@@ -11,19 +11,19 @@ use tonic::{Code, codec::Codec, codegen::Bytes};
 use tonic_prost::ProstCodec;
 
 use super::{
-    super::tests::{key, query},
+    super::tests::{key, query, store_query},
     reads_server::Reads,
     *,
 };
 use crate::{
-    Database, NewAccount, Snapshot,
+    Database, DatabaseKey, ID, NewAccount, PrivateKey, Snapshot,
     auth::{
         AuthKey, DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey,
         TreeReference, crypto::generate_keypair,
     },
     backend::database::InMemory,
     constants::SETTINGS,
-    crdt::Doc,
+    crdt::{Doc, traits::Codec as _},
     service::read_v1::table_body::Budget as TableBudget,
     store::Table,
 };
@@ -50,6 +50,15 @@ fn message(frame: read_input::Frame) -> Bytes {
     data.extend(u32::try_from(input.encoded_len()).unwrap().to_be_bytes());
     input.encode(&mut data).unwrap();
     data.into()
+}
+
+fn request_stream(recv: mpsc::Receiver<InputFrame>) -> Request<Streaming<ReadInput>> {
+    Request::new(Streaming::new_request(
+        ProstCodec::<ReadFrame, ReadInput>::default().decoder(),
+        checked_request_body(tonic::body::Body::new(Input(recv))),
+        None,
+        Some(MESSAGE_BYTES),
+    ))
 }
 
 struct Call {
@@ -83,7 +92,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         instance,
         producer: [1; 16],
         work_timeout: WORK_TIMEOUT,
-        table_delivery: false,
+        delivery: Delivery::default(),
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
@@ -93,14 +102,8 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
     let (send, recv) = mpsc::channel(3);
     send.try_send(Ok(Frame::data(message(read_input::Frame::Query(query)))))
         .unwrap();
-    let input = Streaming::new_request(
-        ProstCodec::<ReadFrame, ReadInput>::default().decoder(),
-        checked_request_body(tonic::body::Body::new(Input(recv))),
-        None,
-        Some(MESSAGE_BYTES),
-    );
     let mut response = service
-        .read(Request::new(input))
+        .read(request_stream(recv))
         .await
         .unwrap()
         .into_inner();
@@ -407,7 +410,8 @@ async fn check_watchdog(table_delta: Option<bool>) -> crate::Result<()> {
             phase: Phase::Work,
         });
         let response = async_stream::try_stream! {
-            let mut frames = std::pin::pin!(produce(&response_instance, None, [0; 16], plan, &budget, table_delta.is_some()));
+            let delivery = Delivery { table: table_delta.is_some(), ..Delivery::default() };
+            let mut frames = std::pin::pin!(produce(&response_instance, None, [0; 16], plan, &budget, delivery));
             while let Some(frame) = frames.next().await {
                 yield match frame { Ok(frame) => frame, Err(error) => failure(error)? };
             }
@@ -450,6 +454,278 @@ async fn check_watchdog(table_delta: Option<bool>) -> crate::Result<()> {
                 })
                 .await?;
         }
+    }
+    Ok(())
+}
+
+// Use the real request decoder, challenge/half-close boundary and guarded
+// response stream, without requiring an SDK operation for these new arms.
+async fn signed_store_call(
+    service: &ReadService,
+    signer: &DatabaseKey,
+    request: Query,
+    proof_for: Option<Query>,
+) -> ReadFrames {
+    let plan = Plan::parse(proof_for.unwrap_or_else(|| request.clone())).unwrap();
+    let (send, recv) = mpsc::channel(1);
+    send.try_send(Ok(Frame::data(message(read_input::Frame::Query(request)))))
+        .unwrap();
+    let mut frames = service
+        .read(request_stream(recv))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(read_frame::Frame::Challenge(challenge)) = frames.next().await.unwrap().unwrap().frame
+    else {
+        panic!("expected Challenge");
+    };
+    let proof = signer.signing_key().sign(&plan.transcript(&challenge));
+    send.try_send(Ok(Frame::data(message(read_input::Frame::Signature(
+        proof,
+    )))))
+    .unwrap();
+    drop(send);
+    frames
+}
+
+async fn assert_store_outcome(mut frames: ReadFrames, expected: Outcome) {
+    let end = frames.next().await.unwrap().unwrap();
+    assert!(
+        matches!(
+            end.frame,
+            Some(read_frame::Frame::End(End { outcome, context: None, table: None }))
+                if outcome == i32::from(expected)
+        ),
+        "expected {expected:?} without Start or Data, got {end:?}"
+    );
+    assert!(frames.next().await.is_none());
+}
+
+async fn collect_store(mut frames: ReadFrames) -> (Context, Vec<u8>) {
+    let Some(read_frame::Frame::Start(start)) = frames.next().await.unwrap().unwrap().frame else {
+        panic!("expected Start");
+    };
+    let mut body = Vec::new();
+    loop {
+        match frames.next().await.unwrap().unwrap().frame {
+            Some(read_frame::Frame::Data(chunk)) => {
+                assert!(!chunk.is_empty() && chunk.len() <= CHUNK_BYTES);
+                body.extend(chunk);
+            }
+            Some(read_frame::Frame::End(end)) => {
+                assert_eq!(end.outcome, i32::from(Outcome::Complete));
+                assert_eq!(end.context.as_ref(), Some(&start));
+                assert!(end.table.is_none());
+                assert!(frames.next().await.is_none());
+                return (start, body);
+            }
+            other => panic!("expected Data or End, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn store_reads_are_opt_in_and_dispatch_at_the_proven_cut() -> crate::Result<()> {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await?;
+    let owner = key();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let root = db.root_id();
+    let base = db.snapshot().await?;
+    let mut original = Doc::new();
+    original.set("reference", "x".repeat(CHUNK_BYTES));
+    let tx = db.new_transaction_at(&base).await?;
+    tx.update_subtree("raw", original.encode()?).await?;
+    tx.update_subtree("malformed", b"not a Doc").await?;
+    let wrote = tx.commit().await?;
+    let tx = db.new_transaction().await?;
+    tx.update_subtree("other", Doc::new().encode()?).await?;
+    let pinned = Snapshot::from([tx.commit().await?]);
+    let tx = db.new_transaction_at(&base).await?;
+    let mut later = Doc::new();
+    later.set("later", true);
+    tx.update_subtree("raw", later.encode()?).await?;
+    tx.commit().await?;
+    let latest = db.snapshot().await?;
+    assert_eq!(latest.len(), 2);
+    let foreign = Database::create(&instance, PrivateKey::generate(), Doc::new())
+        .await?
+        .snapshot()
+        .await?;
+
+    let dir = tempfile::tempdir().unwrap();
+    let admitted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let allowed = admitted.clone();
+    let mut server = ReadServer::bind(instance, dir.path().join("read.sock"))
+        .await?
+        .with_state_admission(Arc::new(move |_, _| allowed.load(Ordering::Relaxed)));
+    let at = |kind, cut: &Snapshot, store: &str| store_query(query(&owner, root), kind, cut, store);
+    let parents = at(StoreKind::Parents, &pinned, "raw");
+    let doc = at(StoreKind::Doc, &pinned, "raw");
+    for (parents_on, doc_on) in [(false, false), (true, false), (true, true)] {
+        if doc_on {
+            server = server.with_store_doc_delivery();
+        } else if parents_on {
+            server = server.with_store_parents_delivery();
+        }
+        let service = &server.service;
+        let caps = service
+            .get_capabilities(Request::new(CapabilityRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(caps.state_v1);
+        assert!(!caps.table_v1);
+        assert_eq!(
+            (caps.store_parents_v1, caps.store_doc_v1),
+            (parents_on, doc_on)
+        );
+
+        if !parents_on {
+            assert_store_outcome(
+                signed_store_call(service, &owner, parents.clone(), None).await,
+                Outcome::Unsupported,
+            )
+            .await;
+        }
+        if !doc_on {
+            assert_store_outcome(
+                signed_store_call(service, &owner, doc.clone(), None).await,
+                Outcome::Unsupported,
+            )
+            .await;
+        }
+    }
+    let service = &server.service;
+    let cases = [
+        (StoreKind::Parents, parents.clone(), doc.clone()),
+        (StoreKind::Doc, doc.clone(), parents.clone()),
+    ];
+    for (kind, request, other_proof) in cases {
+        for proof in [
+            other_proof,
+            at(kind, &latest, "raw"),
+            at(kind, &pinned, "other"),
+        ] {
+            assert_store_outcome(
+                signed_store_call(service, &owner, request.clone(), Some(proof)).await,
+                Outcome::Denied,
+            )
+            .await;
+        }
+        for (cut, outcome) in [
+            (foreign.clone(), Outcome::InvalidBoundary),
+            (
+                Snapshot::from([ID::from_dagcbor_bytes(b"missing fixture tip")]),
+                Outcome::UnavailableHistory,
+            ),
+        ] {
+            assert_store_outcome(
+                signed_store_call(service, &owner, at(kind, &cut, "raw"), None).await,
+                outcome,
+            )
+            .await;
+        }
+    }
+
+    let (start, body) =
+        collect_store(signed_store_call(service, &owner, parents, None).await).await;
+    assert_eq!(
+        (start.format, start.at, start.store.as_str()),
+        (38, Some(snapshot(&pinned)), "raw")
+    );
+    let native = db.ops().store_snapshot_at(root, "raw", &pinned).await?;
+    assert_eq!(native, Snapshot::from([wrote]));
+    assert_eq!(
+        serde_json::from_slice::<Vec<String>>(&body).unwrap(),
+        snapshot(&native).tips
+    );
+
+    for (cut, expected) in [(&pinned, original), (&base, Doc::new())] {
+        let (start, body) = collect_store(
+            signed_store_call(service, &owner, at(StoreKind::Doc, cut, "raw"), None).await,
+        )
+        .await;
+        assert_eq!(
+            (start.format, start.at, start.store.as_str()),
+            (39, Some(snapshot(cut)), "raw")
+        );
+        let native = db
+            .new_transaction_at(cut)
+            .await?
+            .get_full_state::<Doc>("raw")
+            .await?;
+        assert_eq!(native, expected);
+        assert_eq!(serde_json::from_slice::<Doc>(&body).unwrap(), native);
+    }
+    let mut bad = signed_store_call(
+        service,
+        &owner,
+        at(StoreKind::Doc, &pinned, "malformed"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        bad.next().await.unwrap().unwrap_err().code(),
+        Code::Internal
+    );
+    assert!(bad.next().await.is_none());
+
+    let mut interrupted = signed_store_call(service, &owner, doc, None).await;
+    assert!(matches!(
+        interrupted.next().await.unwrap().unwrap().frame,
+        Some(read_frame::Frame::Start(_))
+    ));
+    let Some(read_frame::Frame::Data(first_chunk)) =
+        interrupted.next().await.unwrap().unwrap().frame
+    else {
+        panic!("expected the first provisional chunk");
+    };
+    assert_eq!(first_chunk.len(), CHUNK_BYTES);
+    admitted.store(false, Ordering::Relaxed);
+    assert_store_outcome(interrupted, Outcome::Refused).await;
+    assert_eq!(service.reads.available_permits(), ACTIVE_READS);
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_reads_charge_anchor_and_requested_cut_before_start() -> crate::Result<()> {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await?;
+    let owner = key();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let base = db.snapshot().await?;
+    // Two anchor observations leave room for the single base tip but not
+    // for a third copy of the entire frontier as the requested cut.
+    let width = MAX_TIPS / 3 + 1;
+    for n in 0..width {
+        let tx = db.new_transaction_at(&base).await?;
+        let mut doc = Doc::new();
+        doc.set("id", n.to_string());
+        tx.update_subtree("raw", doc.encode()?).await?;
+        tx.commit().await?;
+    }
+    let cut = db.snapshot().await?;
+    assert_eq!(cut.len(), width);
+    let dir = tempfile::tempdir().unwrap();
+    let server = ReadServer::bind(instance, dir.path().join("read.sock"))
+        .await?
+        .with_store_parents_delivery()
+        .with_store_doc_delivery();
+    for kind in [StoreKind::Parents, StoreKind::Doc] {
+        let request = store_query(query(&owner, db.root_id()), kind, &base, "raw");
+        let (start, _) =
+            collect_store(signed_store_call(&server.service, &owner, request, None).await).await;
+        assert_eq!(start.at, Some(snapshot(&base)));
+        let request = store_query(query(&owner, db.root_id()), kind, &cut, "raw");
+        let frames = signed_store_call(&server.service, &owner, request, None).await;
+        assert_store_outcome(frames, Outcome::Limit).await;
     }
     Ok(())
 }
