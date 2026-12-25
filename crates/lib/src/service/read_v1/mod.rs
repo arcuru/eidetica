@@ -1,14 +1,17 @@
-//! Opt-in read-only service v1 over a Unix domain socket.
+//! Opt-in service v1 over a Unix domain socket.
 //!
-//! This adapter does not replace `Instance::connect` or expose login, writes,
+//! This adapter does not replace `Instance::connect` or expose login, Entry writes,
 //! watches or peer operations. Every read proves a caller-held signer. Results
 //! identify the serving incarnation within the locally trusted socket, not an
 //! independently authenticated remote or an independently verified replica.
 //! Explicitly enabled blob status observes local named CIDs only; it does not
 //! expose registration ownership or imply database readiness.
+//! Separately enabled wanted-set controls prove the registered login's root
+//! anew for each call. No login credentials are transmitted.
 
 mod client;
 mod server;
+mod wanted;
 mod wire;
 
 pub use client::ReadClient;
@@ -29,6 +32,8 @@ pub struct Source {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReadError {
+    #[error("database not tracked by this login")]
+    NotTracked,
     #[error("daemon refused bounded Capture")]
     Refused,
     #[error("read permission or signer proof denied")]
@@ -61,3 +66,7 @@ impl Source {
 mod blob_status_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wanted_sdk_tests;
+#[cfg(test)]
+mod wanted_tests;

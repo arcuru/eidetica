@@ -29,7 +29,7 @@ pub(super) const BLOB_STATUS_BATCH: usize = MAX_BLOB_AVAILABILITY_BATCH;
 // single-byte CIDv1/raw/BLAKE3-256/length fields and the 32-byte digest.
 const BLOB_CID_TEXT_BYTES: usize = 59;
 
-fn field(dst: &mut Vec<u8>, data: &[u8]) {
+pub(super) fn field(dst: &mut Vec<u8>, data: &[u8]) {
     dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
     dst.extend_from_slice(data);
 }
@@ -221,28 +221,7 @@ impl BlobStatusQuery {
             return Err(ReadError::Limit);
         }
         let key = public_key(&self.public_key)?;
-        let cids = self
-            .cids
-            .iter()
-            .map(|text| {
-                // Bound generic multibase decoding before handing it untrusted text.
-                if text.len() != BLOB_CID_TEXT_BYTES
-                    || !text.strip_prefix('b').is_some_and(|body| {
-                        body.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
-                    })
-                {
-                    return Err(ReadError::InvalidData("expected canonical raw blob CID"));
-                }
-                let cid =
-                    ID::parse(text).map_err(|_| ReadError::InvalidData("invalid blob CID"))?;
-                if cid.to_string() != *text {
-                    return Err(ReadError::InvalidData("noncanonical blob CID"));
-                }
-                Ok(cid)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        validate_status_cids(&cids).map_err(|_| ReadError::InvalidData("invalid blob CID"))?;
-        Ok((key, cids))
+        Ok((key, blob_ids(&self.cids)?))
     }
 
     // Bind proof to this operation, the serving incarnation, and the ordered
@@ -259,6 +238,29 @@ impl BlobStatusQuery {
         }
         dst
     }
+}
+
+pub(super) fn blob_ids(names: &[String]) -> Result<Vec<ID>, ReadError> {
+    let cids = names
+        .iter()
+        .map(|text| {
+            // Bound generic multibase decoding before handing it untrusted text.
+            if text.len() != BLOB_CID_TEXT_BYTES
+                || !text.strip_prefix('b').is_some_and(|body| {
+                    body.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+                })
+            {
+                return Err(ReadError::InvalidData("expected canonical raw blob CID"));
+            }
+            let cid = ID::parse(text).map_err(|_| ReadError::InvalidData("invalid blob CID"))?;
+            if cid.to_string() != *text {
+                return Err(ReadError::InvalidData("noncanonical blob CID"));
+            }
+            Ok(cid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_status_cids(&cids).map_err(|_| ReadError::InvalidData("invalid blob CID"))?;
+    Ok(cids)
 }
 
 impl From<WantedBlobStatus> for BlobStatusRow {

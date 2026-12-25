@@ -272,6 +272,22 @@ struct StatusReply;
 
 #[tonic::async_trait]
 impl reads_server::Reads for Reply {
+    type SetWantedBlobsStream = futures_util::stream::Empty<Result<WantedFrame, Status>>;
+    type WantedBlobsStream = Self::SetWantedBlobsStream;
+
+    async fn set_wanted_blobs(
+        &self,
+        _: Request<Streaming<WantedInput>>,
+    ) -> Result<Response<Self::SetWantedBlobsStream>, Status> {
+        panic!("unadvertised wanted replacement")
+    }
+
+    async fn wanted_blobs(
+        &self,
+        _: Request<Streaming<WantedInput>>,
+    ) -> Result<Response<Self::WantedBlobsStream>, Status> {
+        panic!("unadvertised wanted read")
+    }
     type ReadStream = futures_util::stream::Empty<Result<ReadFrame, Status>>;
     type BlobStatusStream = Pin<Box<dyn Stream<Item = Result<BlobStatusFrame, Status>> + Send>>;
 
@@ -283,6 +299,7 @@ impl reads_server::Reads for Reply {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
             blob_status: true,
+            wanted_blobs: false,
         }))
     }
 

@@ -21,10 +21,12 @@ use crate::{
     state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
 };
 
-use super::{ReadError, client::framing::CheckedBody, wire::*};
+use super::{ReadError, client::framing::CheckedBody, wanted::Method, wire::*};
 
 #[cfg(test)]
 mod tests;
+mod wanted;
+use wanted::WantedFrames;
 
 const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,7 +36,7 @@ const CAPTURE_DISCOVERED: usize = 8192;
 // Counts main and Settings edges, including across committed delegation hops.
 const CAPTURE_EDGES: usize = 8192;
 
-/// Owner of a distinct, read-only Unix socket. Uses the same path, locking and
+/// Owner of a distinct Unix socket. Uses the same path, locking and
 /// permission rules as the existing local service; does not open another backend.
 pub struct ReadServer {
     socket: BoundSocket,
@@ -53,6 +55,7 @@ impl ReadServer {
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
                 blob_status: false,
+                wanted_blobs: false,
             },
         })
     }
@@ -67,6 +70,13 @@ impl ReadServer {
     /// Does not enable blob transfer, registration access or credential release.
     pub fn with_blob_status(mut self) -> Self {
         self.service.blob_status = true;
+        self
+    }
+
+    /// Enable both login-scoped wanted-set operations. This permits durable
+    /// registration changes, independently of named blob observation.
+    pub fn with_wanted_blobs(mut self) -> Self {
+        self.service.wanted_blobs = true;
         self
     }
 
@@ -112,12 +122,29 @@ struct ReadService {
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
     blob_status: bool,
+    wanted_blobs: bool,
 }
 
 #[tonic::async_trait]
 impl reads_server::Reads for ReadService {
     type ReadStream = ReadFrames;
     type BlobStatusStream = BlobStatusFrames;
+    type WantedBlobsStream = WantedFrames;
+    type SetWantedBlobsStream = WantedFrames;
+
+    async fn wanted_blobs(
+        &self,
+        request: Request<Streaming<WantedInput>>,
+    ) -> Result<Response<WantedFrames>, Status> {
+        Ok(self.wanted_call(Method::Read, request.into_inner()))
+    }
+
+    async fn set_wanted_blobs(
+        &self,
+        request: Request<Streaming<WantedInput>>,
+    ) -> Result<Response<WantedFrames>, Status> {
+        Ok(self.wanted_call(Method::Replace, request.into_inner()))
+    }
 
     async fn get_capabilities(
         &self,
@@ -127,6 +154,7 @@ impl reads_server::Reads for ReadService {
             revision: REVISION,
             producer: self.producer.to_vec(),
             blob_status: self.blob_status,
+            wanted_blobs: self.wanted_blobs,
         }))
     }
 
