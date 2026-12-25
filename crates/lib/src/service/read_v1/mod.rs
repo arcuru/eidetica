@@ -12,6 +12,9 @@ mod submit;
 pub use submit::CommitError;
 mod wire;
 
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use server::submit_fault;
+
 pub use client::ReadClient;
 pub use server::ReadServer;
 

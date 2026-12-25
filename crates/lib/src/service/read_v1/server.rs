@@ -38,6 +38,8 @@ use super::{
     wire::*,
 };
 
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod submit_fault;
 #[cfg(test)]
 mod tests;
 
@@ -92,18 +94,32 @@ impl ReadServer {
     /// transport shutdown, wait for any started Submit admissions and their hooks.
     pub async fn run(
         mut self,
-        mut shutdown: watch::Receiver<()>,
+        shutdown: watch::Receiver<()>,
     ) -> Result<(), tonic::transport::Error> {
         let slots = self.submissions.as_ref().map(SubmitService::slots);
-        self.service.submissions = slots.is_some();
-        let drain = if self.service.submissions {
+        let writes = self.submissions.take().map(SubmitService::rpc);
+        Self::serve(&self.socket, self.service, writes, shutdown).await?;
+        if let Some(slots) = slots {
+            SubmitService::drain(slots).await;
+        }
+        Ok(())
+    }
+
+    async fn serve<W: writes_server::Writes>(
+        socket: &BoundSocket,
+        mut service: ReadService,
+        writes: Option<writes_server::WritesServer<W>>,
+        mut shutdown: watch::Receiver<()>,
+    ) -> Result<(), tonic::transport::Error> {
+        service.submissions = writes.is_some();
+        let drain = if service.submissions {
             submit::CALL_TIMEOUT
         } else {
             READ_CALL_TIMEOUT
         };
         let incoming = async_stream::stream! {
             loop {
-                yield self.socket.listener.accept().await.map(|(socket, _)| Connection {
+                yield socket.listener.accept().await.map(|(socket, _)| Connection {
                     socket,
                     hard_stop: Box::pin(sleep(CONNECTION_LIFETIME)),
                 });
@@ -117,16 +133,12 @@ impl ReadServer {
             .layer(MapRequestLayer::new(|request: http::Request<Body>| {
                 request.map(checked_request_body)
             }))
-            .add_optional_service(self.submissions.map(SubmitService::rpc))
-            .add_service(self.service.rpc())
+            .add_optional_service(writes)
+            .add_service(service.rpc())
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown.changed().await;
             })
-            .await?;
-        if let Some(slots) = slots {
-            SubmitService::drain(slots).await;
-        }
-        Ok(())
+            .await
     }
 }
 
