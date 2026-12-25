@@ -138,12 +138,12 @@ mod tests {
     use tonic_prost::ProstCodec;
 
     use super::super::{CALL_TIMEOUT, ReadError, ReadFrame, clean_end, read_frame};
-    use super::{Body, checked};
+    use super::{Body, CheckedBody, checked};
 
     const START: &[u8] = &[0, 0, 0, 0, 2, 0x12, 0]; // Start with empty Context
     const END: &[u8] = &[0, 0, 0, 0, 4, 0x22, 2, 8, 2]; // End with REFUSED
 
-    struct Frames(std::vec::IntoIter<Frame<Bytes>>);
+    struct Frames(std::vec::IntoIter<Frame<Bytes>>, bool);
 
     impl HttpBody for Frames {
         type Data = Bytes;
@@ -154,6 +154,29 @@ mod tests {
             _: &mut Context<'_>,
         ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
             Poll::Ready(self.0.next().map(Ok))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.1 && self.0.len() == 0
+        }
+    }
+
+    #[tokio::test]
+    async fn request_eof_requires_transport_end() {
+        for ended in [true, false] {
+            let frames = vec![Frame::data(Bytes::from_static(END))];
+            let request = CheckedBody::request(Body::new(Frames(frames.into_iter(), ended)));
+            let decoder = ProstCodec::<ReadFrame, ReadFrame>::default().decoder();
+            let mut body = Streaming::new_request(decoder, request, None, None);
+            assert!(body.message().await.unwrap().is_some());
+            if ended {
+                assert!(body.message().await.unwrap().is_none());
+            } else {
+                assert_eq!(
+                    body.message().await.unwrap_err().code(),
+                    tonic::Code::Internal
+                );
+            }
         }
     }
 
@@ -167,7 +190,7 @@ mod tests {
             trailers.insert("grpc-status", http::HeaderValue::from_static(status));
             frames.push(Frame::trailers(trailers));
         }
-        let response = http::Response::new(Body::new(Frames(frames.into_iter())));
+        let response = http::Response::new(Body::new(Frames(frames.into_iter(), true)));
         let (parts, body) = checked(response).into_parts();
         let decoder = ProstCodec::<ReadFrame, ReadFrame>::default().decoder();
         Streaming::new_response(decoder, body, parts.status, None, None)
@@ -202,7 +225,7 @@ mod tests {
             if !initial {
                 frames.push(Frame::trailers(metadata.clone()));
             }
-            let mut response = http::Response::new(Body::new(Frames(frames.into_iter())));
+            let mut response = http::Response::new(Body::new(Frames(frames.into_iter(), true)));
             if initial {
                 *response.headers_mut() = metadata.clone();
             }

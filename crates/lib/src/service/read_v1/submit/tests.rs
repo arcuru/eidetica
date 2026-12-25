@@ -11,6 +11,8 @@ use tokio::{
 };
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{
+    Code,
+    codec::Codec,
     codegen::http,
     transport::{Channel, Endpoint, Server},
 };
@@ -24,7 +26,11 @@ use crate::{
     store::DocStore,
 };
 
-use super::{writes_server::Writes, *};
+use super::{
+    super::tests::{RequestBody, grpc_data},
+    writes_server::Writes,
+    *,
+};
 
 const PRODUCER: [u8; 16] = [7; 16];
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -859,6 +865,66 @@ async fn test_v1_submit_shutdown_drains_timed_out_admission_and_hooks() {
     assert_eq!(db.get_entry(&id).await.unwrap(), entry);
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_v1_submit_proof_lease_expires_without_response_polling() {
+    let (instance, db, key, entry) = fixture().await;
+    let bytes = entry.canonical_bytes().unwrap();
+    let header = header(&db, &key, &entry, &bytes);
+    let before = db.verified_frontier().await.unwrap();
+    let service = SubmitService::new(instance, PRODUCER);
+    let start = || async {
+        let (send, recv) = mpsc::channel(4);
+        send.try_send(Ok(http_body::Frame::data(grpc_data(input(Input::Header(
+            header.clone(),
+        ))))))
+        .unwrap();
+        let decoder = tonic_prost::ProstCodec::<SubmitFrame, SubmitInput>::default().decoder();
+        let request = Streaming::new_request(decoder, RequestBody(recv), None, Some(MESSAGE_BYTES));
+        let response = service
+            .submit(Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        (send, response)
+    };
+    let (_unpolled_send, mut unpolled) = start().await;
+    let (send, mut held) = start().await;
+    assert_eq!(service.active.available_permits(), ACTIVE_SUBMITS - 2);
+    tokio::time::sleep(PROOF_TIMEOUT / 2).await;
+    let Some(Output::Challenge(nonce)) = held.next().await.unwrap().unwrap().frame else {
+        panic!("expected challenge within the proof budget");
+    };
+    for frame in [
+        Input::Signature(key.sign(&transcript(&header, &nonce))),
+        Input::Data(bytes.into()),
+        Input::Finish(SubmitFinish {}),
+    ] {
+        send.try_send(Ok(http_body::Frame::data(grpc_data(input(frame)))))
+            .unwrap();
+    }
+    drop(send);
+
+    // Hold both producers, one before its first poll and one at Challenge.
+    tokio::time::sleep(PROOF_TIMEOUT / 2 + Duration::from_millis(1)).await;
+    assert_eq!(service.active.available_permits(), ACTIVE_SUBMITS);
+    let resumed = Instant::now();
+    for response in [&mut unpolled, &mut held] {
+        assert_eq!(
+            response.next().await.unwrap().unwrap_err().code(),
+            Code::DeadlineExceeded
+        );
+        assert!(response.next().await.is_none());
+    }
+    assert_eq!(resumed.elapsed(), Duration::ZERO);
+    assert!(
+        db.get_entry(entry.id_ref())
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert_eq!(db.verified_frontier().await.unwrap(), before);
+}
+
 fn header(db: &Database, key: &PrivateKey, entry: &Entry, bytes: &[u8]) -> SubmitHeader {
     SubmitHeader {
         revision: REVISION,
@@ -902,15 +968,6 @@ async fn expect_rejected(mut body: Streaming<SubmitFrame>, expected: SubmitOutco
 
 // Use h2 directly: dropping tonic handles is not evidence of RST_STREAM, and
 // yielding a tonic Status still emits trailers.
-fn grpc_data(message: impl Message) -> Bytes {
-    let len = message.encoded_len();
-    let mut bytes = Vec::with_capacity(5 + len);
-    bytes.push(0);
-    bytes.extend_from_slice(&(len as u32).to_be_bytes());
-    message.encode(&mut bytes).unwrap();
-    bytes.into()
-}
-
 fn send_split(send: &mut h2::SendStream<Bytes>, message: impl Message) {
     let frame = grpc_data(message);
     // Split inside both the five-byte envelope and the payload.
