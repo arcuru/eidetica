@@ -15,9 +15,9 @@ The module structure in `tests/it/` mirrors `src/`. Each module has:
 ## Running Tests
 
 ```bash
-just test                                             # Run the SQLite suite with nextest
-just test sqlite test_table_basic_crud_operations     # Filter to a test on SQLite
-just test service test_table_basic_crud_operations    # Filter to a test over service RPC
+just test                                                        # Run the suite with SQLite selected
+just test sqlite private_cache_admission_is_shared_by_all_builds # Filter to a raw-backend test on SQLite
+just test service test_table_basic_crud_operations               # Filter to a test over service RPC (Unix)
 ```
 
 Pass the backend before the filter. `just test <filter>` without a backend does not set `TEST_BACKEND`. Use the smallest test that exercises the changed path on the affected backend. An in-process service test exercises RPC, but not daemon startup or packaging; use `just nix integration service` when the change needs that smoke test.
@@ -35,17 +35,21 @@ build if `eidetica-bin`'s feature graph ever enables it.
 
 ## Backend Matrix Testing
 
-The test suite runs against multiple storage backends via the `TEST_BACKEND` environment variable. The `test_backend()` factory in `helpers.rs` creates the appropriate backend for each test:
+`TEST_BACKEND` selects a test lane, not the backend for every test. Check which fixture the test calls:
 
-| Value      | Backend               | Notes                            |
-| ---------- | --------------------- | -------------------------------- |
-| (unset)    | InMemory              | Default, fastest                 |
-| `inmemory` | InMemory              | Explicit default                 |
-| `sqlite`   | SQLite (in-memory)    | Requires `sqlite` feature        |
-| `postgres` | PostgreSQL            | Requires `postgres` feature      |
-| `service`  | RemoteBackend via RPC | Requires `service` feature, unix |
+| `TEST_BACKEND` | Raw `test_backend()`                       | Service-aware `test_instance*` helpers    |
+| -------------- | ------------------------------------------ | ----------------------------------------- |
+| Unset or empty | Local InMemory                             | Local InMemory                            |
+| `inmemory`     | Local InMemory                             | Local InMemory                            |
+| `sqlite`       | Local SQLite (in-memory; `sqlite` feature) | Local InMemory                            |
+| `postgres`     | PostgreSQL (`postgres` feature)            | Local InMemory                            |
+| `service`      | Local InMemory                             | Private Unix RPC if supported (see below) |
 
-The `service` backend starts a fresh in-process daemon with an InMemory backend for each `test_backend()` call, routing all operations through the Unix socket RPC layer. This maintains the same isolation semantics as other backends. The full integration suite passes 1:1 against `TEST_BACKEND=service`; see the [Service Architecture § Testing](./service.md#testing) chapter for the local/wire test-helper split and the rationale for routing subsystem tests (sync internals, raw-backend listings, low-level delegation resolution) through always-local helpers regardless of `TEST_BACKEND`.
+Raw PostgreSQL fixtures connect to `TEST_POSTGRES_URL` (default `postgres://localhost/eidetica_test`) and isolate each backend. The service-aware helpers use RPC only on Unix with the `service` feature and `TEST_BACKEND=service`; otherwise they use local InMemory. RPC fixtures start a fresh in-process daemon backed by InMemory and pass its private `test.sock` path explicitly, without reading `EIDETICA_SOCKET`. For example, `test_table_basic_crud_operations` calls `TestContext::with_database()`, which uses `test_instance_with_user()`: it exercises RPC in the supported service lane, but not SQLite in the SQLite lane.
+
+The `test_local_instance*` helpers, `setup_tree_with_user_key_local()` and `TestContext::with_local_database()` always use local InMemory. Tests that construct their own backends or connect to explicit sockets have their own routing. See [Service Architecture § Testing](./service.md#testing) for the local/wire split.
+
+`just nix integration service` starts the packaged SQLite daemon. Its `test_complete_lifecycle_passwordless` invocation still uses a private in-process daemon and checks account relogin and database reopen, not the packaged socket. The separate `socket_write_visible_to_dashboard` test explicitly connects to `EIDETICA_EXTERNAL_SOCKET`, creates a database and writes its ID to `EIDETICA_EXTERNAL_DB_ID_FILE`. An unreachable socket fails the connection; an unset variable lets the Rust test return early, but the integration requires a nonempty ID file and checks for that ID in the packaged daemon's dashboard, including after restart.
 
 Backend conformance tests cover Store-state record-set separation, private
 build invisibility, atomic publication failure, concurrent publication of one

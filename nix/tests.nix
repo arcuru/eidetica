@@ -342,19 +342,10 @@ in {
     };
 
     # Service daemon integration test
-    # Starts the real eidetica daemon binary, then runs a smoke test against it.
-    #
-    # Why a smoke test instead of the full suite?
-    # The daemon hosts a single shared Instance/backend. Every test that calls
-    # test_backend() gets a RemoteBackend connected to that same Instance, so
-    # state (users, databases) leaks between tests. Most tests assume a clean
-    # backend (e.g. they all create_user("test_user")), so running them all
-    # against one daemon causes widespread collisions. The full test suite with
-    # per-test backend isolation is already covered by `nix build .#test.service`.
-    #
-    # This test validates what test.service cannot: that the actual compiled
-    # `eidetica daemon` binary starts, binds a socket, and serves requests
-    # correctly over the real Unix socket protocol.
+    # Starts the packaged SQLite daemon to check process startup, its Unix
+    # socket, HTTP behavior, and shutdown. Unlike this integration,
+    # `nix build .#test.service` does not route its fixtures to a packaged daemon:
+    # service-aware helpers start private in-process daemons and raw helpers stay local.
     service =
       pkgs.runCommand "integration-service" {
         nativeBuildInputs = [eidetica-bin pkgs.cargo-nextest pkgs.curl];
@@ -424,10 +415,8 @@ in {
         cp -r ${testPkgs.src} "$TMPDIR/src"
         chmod -R u+w "$TMPDIR/src"
 
-        # Run a focused smoke test against the external daemon.
-        # All tests share one daemon so we run a single representative test that
-        # exercises user creation, login, key generation, database creation, and
-        # store operations -- validating the full protocol stack end-to-end.
+        # Keep a standalone account relogin and database reopen check. Its helper
+        # binds a private in-process test.sock and does not read EIDETICA_SOCKET.
         export TEST_BACKEND=service
         export EIDETICA_SOCKET="$SOCKET"
         cargo-nextest nextest run \
@@ -436,7 +425,9 @@ in {
           --show-progress=none \
           -E 'test(=account::account_lifecycle_tests::test_complete_lifecycle_passwordless)'
 
-        # A separate process writes through the *external* daemon socket.
+        # This test explicitly connects to the packaged socket and records the
+        # new database ID. Requiring that ID in the dashboard ties the write to
+        # this daemon; the ID file is also required so a skipped write cannot pass.
         export EIDETICA_EXTERNAL_SOCKET="$SOCKET"
         export EIDETICA_EXTERNAL_DB_ID_FILE="$TMPDIR/external-db-id"
         cargo-nextest nextest run \
