@@ -14,15 +14,13 @@
 //! interleaves writes with link partition/heal toggles. A write whose owner has a
 //! cut link leaves entries stranded in the retry queue. After the chaos it heals
 //! every link and flushes every peer — retry-queue redelivery alone, no
-//! `exchange` — and asserts the cluster lands on one complete, signed state with
-//! every write readable everywhere.
+//! `exchange` — and asserts the cluster lands on a complete, signed and verified
+//! state before reading back every write.
 //!
-//! Why retry-only drain converges despite cross-peer orphans: a push carries just
-//! the committed entries, not their ancestors, so a peer can receive a child
-//! before its parent. The receiver stores it regardless (as `Failed`), and tip
-//! reconciliation completes once the parent arrives from its own peer's flush.
-//! Order-independence (proven in `sim_schedule_tests`) is what lets retry-driven,
-//! arbitrarily-late delivery still converge.
+//! Auto-sync first queues Verified ancestry and then queues changes since each
+//! peer's cursor. Across peers a child can still arrive before its parent. New
+//! remote entries start `Unverified`; a missing parent leaves verification
+//! pending, so the child can be verified when the parent arrives on a later flush.
 //!
 //! Partitions are kept short relative to flush frequency so no entry exhausts the
 //! engine's 10-attempt retry budget mid-chaos; the final heal-and-drain always
@@ -103,21 +101,25 @@ async fn test_retry_heal_preserves_overwritten_history() {
     fabric.heal_all();
     net.flush_all().await.unwrap();
 
-    for (peer, db) in dbs.iter().enumerate() {
+    let all = [0, 1, 2];
+    net.assert_all_present(&all, &room, &committed)
+        .await
+        .unwrap();
+    for &peer in &all {
         assert_eq!(
             net.snapshot(peer, &room).await.unwrap().tips(),
             std::slice::from_ref(&committed[1]),
             "peer {peer} has unexpected tips after heal"
         );
+        net.assert_all_verified(peer, &room).await.unwrap();
+    }
+    for (peer, db) in dbs.iter().enumerate() {
         assert_eq!(
             cluster_get(db, "x").await.unwrap(),
             "new",
             "peer {peer} has the wrong value after heal"
         );
     }
-    net.assert_all_present(&[0, 1, 2], &room, &committed)
-        .await
-        .unwrap();
 }
 
 /// Symmetric link-state matrix over `n` peers, all links initially up. Tracks
@@ -219,7 +221,7 @@ async fn run_fault_schedule(
 
 /// Across a spread of seeds: three full-mesh peers write while links partition
 /// and heal at random, and after a heal-and-drain the cluster must converge onto
-/// the same complete, signed state with every key readable everywhere — driven
+/// a complete, signed and verified state before every key is read — driven
 /// purely by retry-queue redelivery. Faults are tallied across seeds and asserted
 /// non-zero so the test can't pass on a network that never actually dropped.
 #[tokio::test]
@@ -259,8 +261,11 @@ async fn test_randomized_link_faults_recover_via_retry() {
         );
         net.assert_no_lost_entries(&all, &room).await.unwrap();
         net.assert_all_present(&all, &room, &written).await.unwrap();
-        for (peer, db) in dbs.iter().enumerate() {
+        for &peer in &all {
             net.assert_all_signed(peer, &room).await.unwrap();
+            net.assert_all_verified(peer, &room).await.unwrap();
+        }
+        for (peer, db) in dbs.iter().enumerate() {
             for (_, key, value) in &writes {
                 assert_eq!(
                     cluster_get(db, key).await.unwrap(),
