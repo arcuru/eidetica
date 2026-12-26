@@ -2,6 +2,7 @@
 {
   craneLib,
   debugArgs,
+  binCiArgs,
   minimalDebugArgs,
   baseArgs,
   pkgs,
@@ -190,6 +191,7 @@
   test-check-shistory-hooks = craneLib.mkCargoDerivation (debugArgs
     // {
       pname = "test-check-shistory-hooks";
+      inherit (binCiArgs) cargoArtifacts;
       nativeBuildInputs = baseArgs.nativeBuildInputs ++ [pkgs.python3 pkgs.zsh];
       cargoExtraArgs = "-p shistory";
       buildPhaseCargoCommand = "cargo build -p shistory";
