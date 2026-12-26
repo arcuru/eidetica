@@ -150,8 +150,8 @@ async fn run_duplicating_schedule(
 
 /// Across a spread of seeds: three peers each write two distinct keys in an
 /// interleaved order, the network delivers under a random per-seed schedule, and
-/// every run must converge onto the same complete, signed state — every key
-/// readable on every peer. This is the order-independence guarantee, fuzzed.
+/// every run must converge onto a complete, signed and verified state before
+/// reading every key on every peer. This is the order-independence guarantee, fuzzed.
 #[tokio::test]
 async fn test_randomized_delivery_schedules_all_converge() {
     let writes = [
@@ -184,8 +184,12 @@ async fn test_randomized_delivery_schedules_all_converge() {
         net.assert_no_lost_entries(&all, &room).await.unwrap();
         net.assert_all_present(&all, &room, &written).await.unwrap();
 
-        for (peer, db) in dbs.iter().enumerate() {
+        // Check all peers before a read can promote an Unverified entry.
+        for &peer in &all {
             net.assert_all_signed(peer, &room).await.unwrap();
+            net.assert_all_verified(peer, &room).await.unwrap();
+        }
+        for (peer, db) in dbs.iter().enumerate() {
             // Every write is readable everywhere, regardless of arrival order.
             for (_, key, value) in &writes {
                 assert_eq!(
@@ -201,7 +205,7 @@ async fn test_randomized_delivery_schedules_all_converge() {
 /// The same fan-out, but the random schedule also *duplicates* messages in
 /// flight — some entries arrive twice, in a seed-determined order. Sync must be
 /// idempotent: the redeliveries are no-ops and the cluster still converges onto
-/// the same complete, signed state with no repair. The duplicate count is
+/// a complete, signed and verified state before read-back. The duplicate count is
 /// tallied across seeds and asserted non-zero, so the test can't pass by never
 /// injecting one.
 #[tokio::test]
@@ -238,8 +242,11 @@ async fn test_randomized_duplicate_delivery_is_idempotent() {
         );
         net.assert_no_lost_entries(&all, &room).await.unwrap();
         net.assert_all_present(&all, &room, &written).await.unwrap();
-        for (peer, db) in dbs.iter().enumerate() {
+        for &peer in &all {
             net.assert_all_signed(peer, &room).await.unwrap();
+            net.assert_all_verified(peer, &room).await.unwrap();
+        }
+        for (peer, db) in dbs.iter().enumerate() {
             for (_, key, value) in &writes {
                 assert_eq!(
                     cluster_get(db, key).await.unwrap(),

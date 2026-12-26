@@ -484,7 +484,7 @@ impl Cluster {
     // Tip-set equality ([`converged`]) proves two peers *agree*, but it is a weak
     // invariant: it says nothing about *what* they agreed on. Two peers can share
     // a tip set yet differ below it, or converge onto a state that quietly dropped
-    // a signed entry, or store a received entry as `Failed`. These walk the full
+    // a signed entry, or leave a received entry unverified. These walk the full
     // entry set behind the tips and assert the properties tip equality misses.
     // They panic (not return `false`) with a diagnostic — invariant violation is a
     // test failure, and the message should name the offending peer and entry.
@@ -595,22 +595,13 @@ impl Cluster {
         Ok(())
     }
 
-    /// Assert no entry peer `peer` holds for `tree` is in the `Failed` verification
-    /// state — every entry, including those received over sync, verified against
-    /// the tree's auth. Stronger than tip equality: a peer can converge on the
-    /// right tips while having stored a received entry that does not verify.
+    /// Assert every entry peer `peer` holds for `tree` is locally `Verified`,
+    /// without triggering verification. New remote entries start `Unverified`;
+    /// ingest verifies them inline when their signing context is available.
     ///
-    /// This is only a meaningful convergence invariant once sync runs a per-entry
-    /// verification pass that promotes received entries after their signing
-    /// context arrives. On a build where sync ingestion records a placeholder
-    /// status instead of a real signature check (see the TODO on
-    /// [`VerificationStatus`] and `docs/src/design/verification.md`), the stored
-    /// status does not reflect verification and this assertion should not be used
-    /// — a bootstrapped peer legitimately holds entries marked `Failed` that no
-    /// pass has yet promoted. Provided for the harness's forward path: exercise it
-    /// once verification-on-ingest is in place.
-    ///
-    /// [`VerificationStatus`]: crate::backend::VerificationStatus
+    /// Use for complete, valid histories after sync settles and before ordinary
+    /// reads can verify pending entries. Pair with [`Self::assert_all_present`]
+    /// to check for missing entries; this only checks entries the peer holds.
     pub async fn assert_all_verified(&self, peer: usize, tree: &ID) -> Result<()> {
         let engine = self.local_engine(peer);
         for e in self.entries(peer, tree).await? {
