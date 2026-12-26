@@ -10,7 +10,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Endpoint};
 
 use crate::{
-    ID, PrivateKey,
+    AccountSession, ID, PrivateKey,
     blob::{MAX_WANTED_BLOBS, WantedBlobStatus},
     database::DatabaseKey,
     instance::wanted_blobs::validate_status_cids,
@@ -19,6 +19,7 @@ use crate::{
 
 use super::{
     ReadError, Source,
+    wanted::Method,
     wire::{
         self, Challenge, End, Outcome, Plan, ReadFrame, ReadInput, read_frame, read_input,
         reads_client::ReadsClient,
@@ -30,13 +31,14 @@ pub(super) mod framing;
 const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 
-/// Client of a read-only v1 Unix endpoint. No login, credential bundle or
+/// Client of a v1 Unix endpoint. No login, credential bundle or
 /// signer is stored in the connection. Each RPC proves its supplied key.
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
     blob_status: bool,
+    wanted_blobs: bool,
 }
 
 impl ReadClient {
@@ -83,7 +85,138 @@ impl ReadClient {
             rpc,
             producer,
             blob_status: capabilities.blob_status,
+            wanted_blobs: capabilities.wanted_blobs,
         })
+    }
+
+    /// Replace this login's entire durable wanted set. An empty set releases
+    /// its pins. Success does not mean bytes are present. If the result is
+    /// missing or invalid, read back before deciding whether to retry. A
+    /// nonempty set requires the recorded login root to also be the live
+    /// tracked signer with current Read. The request must fit one 128 KiB
+    /// message; replacement cannot be chunked.
+    pub async fn set_wanted_blobs(
+        &self,
+        login: &AccountSession,
+        database: &ID,
+        cids: &[ID],
+    ) -> Result<(), ReadError> {
+        self.wanted_call(Method::Replace, login, database, cids)
+            .await?;
+        Ok(())
+    }
+
+    /// Read this login's durable wanted set, empty if untracked. Requires a
+    /// fresh proof from an unlocked registered session, even for empty sets.
+    pub async fn wanted_blobs(
+        &self,
+        login: &AccountSession,
+        database: &ID,
+    ) -> Result<Vec<ID>, ReadError> {
+        self.wanted_call(Method::Read, login, database, &[]).await
+    }
+
+    async fn wanted_call(
+        &self,
+        method: Method,
+        login: &AccountSession,
+        database: &ID,
+        cids: &[ID],
+    ) -> Result<Vec<ID>, ReadError> {
+        use prost::Message;
+        use wire::{
+            WantedFailure as Failure, WantedInput, WantedQuery, wanted_frame::Frame,
+            wanted_input::Frame as Input,
+        };
+
+        if !self.wanted_blobs {
+            return Err(ReadError::Unsupported);
+        }
+        let info = login.account_info().ok_or(ReadError::Denied)?;
+        let root = &info.credentials.root_key_id;
+        let key = login.get_signing_key(root).map_err(|_| ReadError::Denied)?;
+        if cids.len() > MAX_WANTED_BLOBS {
+            return Err(ReadError::LocalLimit);
+        }
+        validate_status_cids(cids).map_err(|_| ReadError::InvalidData("invalid blob CID"))?;
+        let query = WantedQuery {
+            revision: wire::REVISION,
+            username: login.username().to_owned(),
+            login_id: login.login_id().to_owned(),
+            database: database.to_string(),
+            cids: cids.iter().map(ToString::to_string).collect(),
+        };
+        wire::id(&query.database)?;
+        let first = WantedInput {
+            frame: Some(Input::Query(query.clone())),
+        };
+        if first.encoded_len() > wire::MESSAGE_BYTES {
+            return Err(ReadError::LocalLimit);
+        }
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(first).map_err(|_| ReadError::Incomplete)?;
+        let mut request = tonic::Request::new(ReceiverStream::new(recv));
+        request.set_timeout(CALL_TIMEOUT);
+        let mut rpc = self.rpc.clone();
+        let mut body = timeout_at(deadline, async {
+            match method {
+                Method::Read => rpc.wanted_blobs(request).await,
+                Method::Replace => rpc.set_wanted_blobs(request).await,
+            }
+        })
+        .await
+        .map_err(|_| ReadError::Incomplete)?
+        .map_err(|_| ReadError::Incomplete)?
+        .into_inner();
+        let terminal = match receive_frame(&mut body, deadline, |m| m.frame).await? {
+            Some(Frame::Challenge(challenge)) => {
+                self.check_challenge(&challenge)?;
+                let signature =
+                    key.sign(&query.transcript(method, &challenge, login.account().id(), root));
+                timeout_at(
+                    deadline,
+                    send.send(WantedInput {
+                        frame: Some(Input::Signature(signature)),
+                    }),
+                )
+                .await
+                .map_err(|_| ReadError::Incomplete)?
+                .map_err(|_| ReadError::Incomplete)?;
+                drop(send);
+                receive_frame(&mut body, deadline, |m| m.frame).await?
+            }
+            Some(Frame::Failure(code)) => {
+                drop(send);
+                Some(Frame::Failure(code))
+            }
+            _ => return Err(ReadError::Incomplete),
+        };
+        if receive_frame(&mut body, deadline, |m| m.frame)
+            .await?
+            .is_some()
+        {
+            return Err(ReadError::InvalidData("frame after wanted terminal"));
+        }
+        match terminal {
+            Some(Frame::Complete(set)) => {
+                let ids = wire::blob_ids(&set.cids)?;
+                if (method == Method::Replace && !ids.is_empty())
+                    || ids.windows(2).any(|w| w[0] >= w[1])
+                {
+                    return Err(ReadError::InvalidData("invalid wanted result"));
+                }
+                Ok(ids)
+            }
+            Some(Frame::Failure(code)) => Err(match Failure::try_from(code) {
+                Ok(Failure::WantedUnsupported) => ReadError::Unsupported,
+                Ok(Failure::WantedLimit) => ReadError::Limit,
+                Ok(Failure::WantedDenied) => ReadError::Denied,
+                Ok(Failure::WantedNotTracked) => ReadError::NotTracked,
+                _ => ReadError::InvalidData("invalid wanted operation"),
+            }),
+            _ => Err(ReadError::Incomplete),
+        }
     }
 
     /// Observe the local status of explicitly named blobs, in request order

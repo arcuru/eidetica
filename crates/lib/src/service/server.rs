@@ -914,6 +914,63 @@ fn blob_access<'a>(
     }
 }
 
+/// A v1 challenge's server-selected principal. Never send the credential
+/// record or carry authentication across RPCs.
+#[cfg(feature = "service-read-v1")]
+#[derive(PartialEq, Eq)]
+pub(super) struct WantedLogin {
+    username: String,
+    login_id: String,
+    pub(super) account: ID,
+    pub(super) root: PublicKey,
+}
+
+#[cfg(feature = "service-read-v1")]
+impl WantedLogin {
+    pub(super) async fn lookup(instance: &Instance, username: &str) -> crate::Result<Self> {
+        let (login_id, info) = crate::account::local_logins::lookup(instance, username).await?;
+        Ok(Self {
+            username: info.username,
+            login_id,
+            account: info.account_id,
+            root: info.credentials.root_key_id,
+        })
+    }
+
+    /// Verify the challenge with the native proof and exact-login gate.
+    pub(super) fn prove(
+        &self,
+        requested: &str,
+        transcript: Vec<u8>,
+        signature: &[u8],
+    ) -> crate::Result<(BlobOwner, HashSet<PublicKey>)> {
+        let mut state = ConnectionState::AwaitingProof {
+            username: self.username.clone(),
+            login_id: self.login_id.clone(),
+            expected_pubkey: self.root.clone(),
+            account_id: Some(self.account.clone()),
+            challenge: transcript,
+        };
+        handle_trusted_login_prove(&mut state, signature)?;
+        require_local_login(&state, requested)?;
+        let ConnectionState::Authenticated { session_keyset, .. } = state else {
+            return Err(crate::account::AccountError::InsufficientPermissions.into());
+        };
+        Ok((
+            BlobOwner::new(&self.login_id, &self.account)?,
+            session_keyset,
+        ))
+    }
+
+    /// Recheck the proved principal before using its registration under the blob lock.
+    pub(super) async fn revalidate(&self, instance: &Instance) -> crate::Result<()> {
+        if Self::lookup(instance, &self.username).await? != *self {
+            return Err(crate::account::AccountError::InsufficientPermissions.into());
+        }
+        Ok(())
+    }
+}
+
 /// Inner dispatch that returns Result for ergonomic error handling.
 async fn dispatch_inner(
     instance: &Instance,
