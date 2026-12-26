@@ -33,6 +33,8 @@ use crate::{
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
 
+mod store_reads;
+
 #[cfg(feature = "sqlite")]
 use crate as eidetica;
 #[cfg(feature = "sqlite")]
@@ -122,7 +124,7 @@ async fn prove(
 }
 
 #[tokio::test]
-async fn capture_only_rejects_raw_state_and_table_and_drains_capture() {
+async fn capture_only_rejects_raw_non_capture_reads_and_drains_capture() {
     let (instance, _) =
         Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
             .await
@@ -139,7 +141,8 @@ async fn capture_only_rejects_raw_state_and_table_and_drains_capture() {
     })
     .await
     .unwrap();
-    let at = snapshot(&db.snapshot().await.unwrap());
+    let cut = db.snapshot().await.unwrap();
+    let at = snapshot(&cut);
     let capture = query(&key, db.root_id());
     let mut state = capture.clone();
     state.require.push(STATE.into());
@@ -154,13 +157,17 @@ async fn capture_only_rejects_raw_state_and_table_and_drains_capture() {
     let selection = table(&mut delta).selection.as_mut().unwrap();
     selection.target = Some(at.clone());
     selection.base = Some(at.clone());
+    let parents = store_query(capture.clone(), StoreKind::Parents, &cut, "fixture");
+    let doc = store_query(capture.clone(), StoreKind::Doc, &cut, "fixture");
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let server = ReadServer::bind_capture_only(instance, &path)
         .await
         .unwrap()
-        .with_table_delivery();
+        .with_table_delivery()
+        .with_store_parents_delivery()
+        .with_store_doc_delivery();
     let (stop, shutdown) = watch::channel(());
     let mut task = tokio::spawn(server.run(shutdown));
     timeout(Duration::from_secs(5), async {
@@ -174,10 +181,13 @@ async fn capture_only_rejects_raw_state_and_table_and_drains_capture() {
             .into_inner();
         assert_eq!(caps.revision, REVISION);
         assert!(!caps.state_v1);
+        assert!(!caps.table_v1);
+        assert!(!caps.store_parents_v1);
+        assert!(!caps.store_doc_v1);
         assert_eq!((caps.chunk_bytes, caps.object_bytes), (0, 0));
 
         // Bypass capability negotiation. Valid queries must be refused before proof.
-        for query in [state, page, delta] {
+        for query in [state, page, delta, parents, doc] {
             assert!(Plan::parse(query.clone()).is_ok());
             let (send, recv) = mpsc::channel(1);
             send.try_send(ReadInput {
@@ -197,8 +207,6 @@ async fn capture_only_rejects_raw_state_and_table_and_drains_capture() {
             assert!(denied.message().await.unwrap().is_none());
             drop(send);
         }
-        assert!(!caps.table_v1);
-
         let plan = Plan::parse(capture.clone()).unwrap();
         let (send, recv) = mpsc::channel(1);
         send.try_send(ReadInput {
@@ -618,6 +626,135 @@ fn table_query(mut query: Query, mode: TableMode) -> Query {
     query
 }
 
+pub(super) fn store_query(mut query: Query, kind: StoreKind, at: &Cut, store: &str) -> Query {
+    let selection = StoreAt {
+        at: Some(snapshot(at)),
+        store: store.into(),
+    };
+    let (extension, operation) = match kind {
+        StoreKind::Parents => (
+            "store-parents-v1",
+            query::Operation::StoreParents(selection),
+        ),
+        StoreKind::Doc => ("store-doc-v1", query::Operation::StoreDoc(selection)),
+    };
+    query.require = vec![extension.into()];
+    query.operation = Some(operation);
+    query
+}
+
+#[test]
+fn store_reads_wire_tags_and_required_extensions() {
+    let tree = id(FIXTURE_DB).unwrap();
+    let tip = id(FIXTURE_TIP).unwrap();
+    let cut = Cut::from([tip]);
+    let capture = query(&key(), &tree);
+    let old_caps = [0x70, 1, 0xb0, 1, 1]; // State 14, Table 22, no Store extensions.
+    let caps = Capabilities::decode(old_caps.as_slice()).unwrap();
+    assert!(caps.state_v1 && caps.table_v1);
+    assert!(!caps.store_parents_v1 && !caps.store_doc_v1);
+
+    for (kind, other, cap_tag, op_tag, format) in [
+        (
+            StoreKind::Parents,
+            StoreKind::Doc,
+            [0xb0, 2, 1],
+            [0xb2, 2],
+            38,
+        ),
+        (
+            StoreKind::Doc,
+            StoreKind::Parents,
+            [0xb8, 2, 1],
+            [0xba, 2],
+            39,
+        ),
+    ] {
+        let cap_bytes = [old_caps.as_slice(), &cap_tag].concat();
+        let caps = Capabilities::decode(cap_bytes.as_slice()).unwrap();
+        assert!(caps.state_v1 && caps.table_v1);
+        assert_eq!(caps.store_parents_v1, format == 38);
+        assert_eq!(caps.store_doc_v1, format == 39);
+        assert_eq!(caps.encode_to_vec(), cap_bytes);
+
+        let request = store_query(capture.clone(), kind, &cut, "_settings");
+        let mut envelope = Query {
+            operation: None,
+            ..request.clone()
+        }
+        .encode_to_vec();
+        let nested = StoreAt {
+            at: Some(snapshot(&cut)),
+            store: "_settings".into(),
+        };
+        envelope.extend(op_tag);
+        nested.encode_length_delimited(&mut envelope).unwrap();
+        let decoded = Query::decode(envelope.as_slice()).unwrap();
+        assert_eq!(request, decoded);
+        assert_eq!(request.encode_to_vec(), envelope);
+        let plan = Plan::parse(decoded).unwrap();
+        let context = plan.wire_context(PRODUCER, &Cut::from([tree.clone()]));
+        assert_eq!(context.format, format);
+        assert_eq!(context.at, Some(snapshot(&cut)));
+        assert_eq!(context.store, "_settings");
+        assert!(context.projection.is_empty() && context.table.is_none());
+
+        let wrong = store_query(capture.clone(), other, &cut, "_settings");
+        for require in [
+            vec![],
+            vec![STATE.into()],
+            wrong.require.clone(),
+            [request.require.clone(), request.require.clone()].concat(),
+            [request.require.clone(), wrong.require].concat(),
+        ] {
+            assert!(matches!(
+                Plan::parse(Query {
+                    require,
+                    ..request.clone()
+                }),
+                Err(ReadError::Unsupported)
+            ));
+        }
+        assert!(matches!(
+            Plan::parse(Query {
+                revision: REVISION + 1,
+                ..request.clone()
+            }),
+            Err(ReadError::Unsupported)
+        ));
+        // An old peer drops the new operation; the exact required extension
+        // is still present. No absent-operation or Capture fallback is valid.
+        for operation in [None, capture.operation.clone()] {
+            assert!(matches!(
+                Plan::parse(Query {
+                    operation,
+                    ..request.clone()
+                }),
+                Err(ReadError::Unsupported)
+            ));
+        }
+
+        let oversized = Snapshot {
+            tips: vec![FIXTURE_TIP.into(); MAX_TIPS + 1],
+        };
+        for at in [None, Some(Snapshot { tips: Vec::new() }), Some(oversized)] {
+            let limited = at.as_ref().is_some_and(|cut| cut.tips.len() > MAX_TIPS);
+            let mut invalid = request.clone();
+            match invalid.operation.as_mut().unwrap() {
+                query::Operation::StoreParents(selection)
+                | query::Operation::StoreDoc(selection) => selection.at = at,
+                _ => unreachable!(),
+            }
+            let result = Plan::parse(invalid);
+            assert!(if limited {
+                matches!(result, Err(ReadError::Limit))
+            } else {
+                matches!(result, Err(ReadError::InvalidBoundary))
+            });
+        }
+    }
+}
+
 fn table(query: &mut Query) -> &mut TableQuery {
     match query.operation.as_mut().unwrap() {
         query::Operation::Table(table) => table,
@@ -975,6 +1112,17 @@ enum Script {
     StrayTableComplete,
     StrayTableFailure,
     Table(TableScript),
+    Store(StoreScript),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StoreScript {
+    Complete,
+    WrongStart(fn(&mut Context)),
+    WrongEnd,
+    MissingTerminal,
+    LostTrailers,
+    BadData(&'static [u8]),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1120,8 +1268,13 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
-            state_v1: !matches!(self, Script::CaptureOnly | Script::Table(_)),
+            state_v1: !matches!(
+                self,
+                Script::CaptureOnly | Script::Table(_) | Script::Store(_)
+            ),
             table_v1: matches!(self, Script::Table(_)),
+            store_parents_v1: matches!(self, Script::Store(_)),
+            store_doc_v1: matches!(self, Script::Store(_)),
             chunk_bytes: match self {
                 Script::Table(TableScript::InvalidCaps) => 0,
                 Script::Table(_) => 16,
@@ -1251,7 +1404,25 @@ impl reads_server::Reads for Script {
             if matches!(script, Script::StrayTableStart) {
                 context.table = Some(TableContext::default());
             }
+            if let Script::Store(StoreScript::WrongStart(mutate)) = script {
+                mutate(&mut context);
+            }
             yield frame(Frame::Start(context.clone()));
+            if let Script::Store(script) = script {
+                let data = match (&plan.operation, script) {
+                    (Operation::Store { .. }, StoreScript::BadData(bytes)) => bytes.to_vec(),
+                    (Operation::Store { kind: StoreKind::Parents, .. }, _) => b"[]".to_vec(),
+                    (Operation::Store { kind: StoreKind::Doc, .. }, _) => serde_json::to_vec(&Doc::new()).unwrap(),
+                    _ => panic!("expected Store query"),
+                };
+                yield frame(Frame::Data(data));
+                if matches!(script, StoreScript::MissingTerminal) {
+                    return;
+                }
+                if matches!(script, StoreScript::WrongEnd) {
+                    context.store.push('x');
+                }
+            }
             if matches!(plan.operation, Operation::State { .. }) {
                 // Even a complete, decodable body must remain provisional.
                 yield frame(Frame::Data(serde_json::to_vec(&Doc::new()).unwrap()));
@@ -1278,7 +1449,7 @@ impl reads_server::Reads for Script {
                 context: Some(context),
                 table: matches!(script, Script::StrayTableComplete).then(TableCompletion::default),
             }));
-            if matches!(script, Script::LostTrailers) {
+            if matches!(script, Script::LostTrailers | Script::Store(StoreScript::LostTrailers)) {
                 // Make the terminal available before injecting non-OK trailers.
                 tokio::task::yield_now().await;
                 Err(Status::unavailable("injected loss after Complete"))?;

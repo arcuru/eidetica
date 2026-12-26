@@ -16,10 +16,19 @@ pub use server::ReadServer;
 pub use table_body::Budget as TableBudget;
 
 use crate::{
-    ID,
+    ID, Snapshot,
     crdt::{Doc, doc::Value},
     state::ReadContext,
 };
+
+/// Complete Store parent set at the exact main cut identified by `source`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct DeliveredParents {
+    pub source: Source,
+    pub store: String,
+    pub parents: Snapshot,
+}
 
 /// Complete daemon-computed plaintext projection. For a DocStore, use
 /// `value` directly (including literal keys). No History is transferred.

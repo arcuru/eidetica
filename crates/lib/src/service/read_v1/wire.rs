@@ -114,8 +114,49 @@ pub(super) struct Plan {
 
 pub(super) enum Operation {
     Capture,
-    State { at: Cut, store: String },
+    State {
+        at: Cut,
+        store: String,
+    },
     Table(TablePlan),
+    Store {
+        kind: StoreKind,
+        at: Cut,
+        store: String,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StoreKind {
+    Parents = 38,
+    Doc = 39,
+}
+
+impl StoreKind {
+    pub(super) fn extension(self) -> &'static str {
+        match self {
+            Self::Parents => "store-parents-v1",
+            Self::Doc => "store-doc-v1",
+        }
+    }
+
+    fn format(self) -> Format {
+        match self {
+            Self::Parents => Format::StoreParents,
+            Self::Doc => Format::StoreDoc,
+        }
+    }
+
+    fn parse(self, require: &[String], request: StoreAt) -> Result<Operation, ReadError> {
+        if require != [self.extension()] || request.store.is_empty() || request.store.len() > 256 {
+            return Err(ReadError::Unsupported);
+        }
+        Ok(Operation::Store {
+            kind: self,
+            at: cut(request.at.as_ref())?,
+            store: request.store,
+        })
+    }
 }
 
 pub(super) struct TablePlan {
@@ -308,6 +349,12 @@ impl Plan {
                     object_cap,
                 )?)
             }
+            Some(query::Operation::StoreParents(requested)) => {
+                StoreKind::Parents.parse(&request.require, requested)?
+            }
+            Some(query::Operation::StoreDoc(requested)) => {
+                StoreKind::Doc.parse(&request.require, requested)?
+            }
             _ => return Err(ReadError::Unsupported),
         };
         let database = id(&request.database)?;
@@ -384,6 +431,11 @@ impl Plan {
                 append_cut(&mut dst, at);
             }
             Operation::Table(table) => table.append_transcript(&mut dst),
+            Operation::Store { kind, at, store } => {
+                dst.push(*kind as u8);
+                field(&mut dst, store.as_bytes());
+                append_cut(&mut dst, at);
+            }
         }
         dst
     }
@@ -416,6 +468,7 @@ impl Plan {
                     after_key: table.after.clone(),
                 }),
             ),
+            Operation::Store { kind, at, store } => (at, kind.format(), store.as_str(), "", None),
         };
         Context {
             producer: producer.to_vec(),

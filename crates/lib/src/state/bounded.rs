@@ -9,7 +9,10 @@ use crate::{
     Entry, Error, ID, Result, Snapshot,
     auth::{
         settings::AuthSettings,
-        validation::permissions::{Authority, resolve_permission},
+        validation::{
+            delegation::{BoundedDelegation, MAX_DELEGATION_TIPS},
+            permissions::{Authority, resolve_permission},
+        },
     },
     backend::{
         BackendError, BackendImpl, VerificationStatus,
@@ -76,7 +79,7 @@ impl StateReader<'_> {
                 &self.pubkey,
                 self.identity,
                 &auth,
-                Authority::Bounded(self.instance, &mut budget),
+                Authority::Bounded(self.instance, BoundedDelegation::Committed(&mut budget)),
             )
             .await
             .map_err(|err| match err {
@@ -311,6 +314,40 @@ impl CaptureBudget {
         // base (or one tip) already means a single full sort.
         sort_entries_by_store_height(store, ordered);
         Ok(ordered)
+    }
+
+    pub(crate) async fn current_delegated_settings(
+        &mut self,
+        backend: &dyn BackendImpl,
+        tree: &ID,
+        floor: &Snapshot,
+    ) -> Result<(AuthSettings, Snapshot)> {
+        if floor.is_empty() {
+            return Err(StateError::Denied.into());
+        }
+        charge(self.tips(), floor.len())?;
+        let available = (*self.tips()).min(MAX_DELEGATION_TIPS);
+        let current = backend
+            .verified_snapshot_bounded(tree, available)
+            .await
+            .map_err(backend_failure)?;
+        charge(self.tips(), current.len())?;
+        let mut entries = self
+            .verified_entries(backend, tree, &current)
+            .await
+            .map_err(mask)?;
+        // The walk proved the complete Verified closure. Membership therefore
+        // proves both reachability and the parent's floor without a second walk.
+        let mut missing: HashSet<_> = floor.iter().collect();
+        for entry in &entries {
+            self.checkpoint()?;
+            missing.remove(entry.id_ref());
+        }
+        if !missing.is_empty() {
+            return Err(StateError::Denied.into());
+        }
+        sort_entries_by_height(&mut entries);
+        Ok((self.fold_auth(&entries).await?, current))
     }
 
     pub(crate) async fn delegated_settings(

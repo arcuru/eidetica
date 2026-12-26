@@ -152,19 +152,6 @@ impl StateReader<'_> {
 }
 
 impl Read<'_> {
-    pub(super) async fn fold_metadata(&mut self, cut: &Snapshot, store: &str) -> Result<Doc> {
-        debug_assert!(matches!(store, SETTINGS | INDEX));
-        let mut doc = Doc::new();
-        for id in self.ordered_ids(cut, store).await? {
-            let entry = self.load(&id).await?;
-            self.budget.checkpoint()?;
-            if let Ok(data) = entry.data(store) {
-                doc = doc.merge(&Doc::decode(data)?)?;
-            }
-        }
-        Ok(doc)
-    }
-
     pub(super) async fn page(
         &mut self,
         context: &ReadContext,
@@ -335,7 +322,7 @@ impl Read<'_> {
     }
 
     async fn table_ids(&mut self, cut: &Snapshot, store: &str) -> Result<Vec<ID>> {
-        let index = self.fold_metadata(cut, INDEX).await?;
+        let index = self.fold_cold(cut, INDEX).await?;
         let metadata = index.get(store).ok_or(StateError::StoreNotFound)?;
         let entry = Registry::decode_entry(INDEX, store, metadata)
             .map_err(|_| StateError::UnsupportedProjection)?;

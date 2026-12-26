@@ -194,6 +194,116 @@ async fn point_at(db: &Database, root: &ID, snapshot: Snapshot) -> Result<()> {
 }
 
 #[tokio::test]
+async fn store_parents_rejects_disjoint_target_and_child_grants() -> Result<()> {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let (owner, _) = generate_keypair();
+    let (_, member) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let child = Database::create(&instance, owner, Doc::new()).await?;
+    let floor = child.snapshot().await?;
+    point_at(&db, child.root_id(), floor.clone()).await?;
+    let identity = delegated_identity(child.root_id(), floor, &member);
+    let reader = StateReader::from_proven_signer(&instance, member.clone(), &identity);
+    let cut = ReadContext::at(
+        db.root_id().clone(),
+        db.snapshot().await?,
+        ReadScope::Verified,
+    );
+    let backend = instance.require_local_engine()?;
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (entered, release) = memory.pause_bounded_read(cut.snapshot().tips()[0].clone());
+    let read = reader.read_store_parents_bounded(&cut, SETTINGS, limits());
+    tokio::pin!(read);
+    tokio::select! {
+        result = &mut read => panic!("missed target load: {result:?}"),
+        ready = entered => ready.unwrap(),
+    }
+    // The target was sampled. Remove its delegation *before* granting Read
+    // in the child, so no instant could authorize this signer.
+    let tx = db.new_transaction().await?;
+    assert!(
+        tx.get_settings()?
+            .as_doc_store()
+            .delete(format!("auth.delegations.{}", child.root_id()))
+            .await?
+    );
+    tx.commit().await?;
+    child
+        .with_transaction(|tx| async move {
+            tx.get_settings()?
+                .set_auth_key(&member, AuthKey::active(None, Permission::Read))
+                .await
+        })
+        .await?;
+    release.send(()).unwrap();
+    let result = read.await;
+    assert!(
+        matches!(result, Err(Error::State(StateError::Denied))),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn store_doc_rejects_child_revocation_during_authority_read() -> Result<()> {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await?;
+    let (owner, _) = generate_keypair();
+    let (_, member) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let child = Database::create(&instance, owner, Doc::new()).await?;
+    let grant_key = member.clone();
+    child
+        .with_transaction(|tx| async move {
+            tx.get_settings()?
+                .set_auth_key(&grant_key, AuthKey::active(None, Permission::Read))
+                .await
+        })
+        .await?;
+    let grant = child.snapshot().await?;
+    point_at(&db, child.root_id(), grant.clone()).await?;
+    let identity = delegated_identity(child.root_id(), grant.clone(), &member);
+    let reader = StateReader::from_proven_signer(&instance, member.clone(), &identity);
+    let cut = ReadContext::at(
+        db.root_id().clone(),
+        db.snapshot().await?,
+        ReadScope::Verified,
+    );
+    // Target and child twice each, plus delegation floor and requested cut.
+    let bounded = |max_tips| ReadLimits {
+        max_tips,
+        ..limits()
+    };
+    reader
+        .read_store_doc_bounded(&cut, SETTINGS, bounded(6))
+        .await?;
+    assert!(matches!(
+        reader
+            .read_store_doc_bounded(&cut, SETTINGS, bounded(5))
+            .await,
+        Err(Error::State(StateError::Limit))
+    ));
+    let backend = instance.require_local_engine()?;
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (entered, release) = memory.pause_bounded_read(grant.tips()[0].clone());
+    let read = reader.read_store_doc_bounded(&cut, SETTINGS, limits());
+    tokio::pin!(read);
+    tokio::select! {
+        _ = &mut read => panic!("missed child load"),
+        ready = entered => ready.unwrap(),
+    }
+    child
+        .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&member).await })
+        .await?;
+    release.send(()).unwrap();
+    assert!(matches!(read.await, Err(Error::State(StateError::Denied))));
+    Ok(())
+}
+
+#[tokio::test]
 async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
     let instance = instance().await?;
     let (owner, _) = generate_keypair();
@@ -216,6 +326,33 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
     );
     let reader = StateReader::new(&instance, &key);
     compare(&reader, &db, false).await?;
+    // Transaction preparation uses live delegation, not the State pointer.
+    let before = ReadContext::at(
+        db.root_id().clone(),
+        db.snapshot().await?,
+        ReadScope::Verified,
+    );
+    let native = db.clone().with_key(key.clone());
+    assert_eq!(native.current_permission().await?, Permission::Read);
+    assert_eq!(
+        reader
+            .read_store_parents_bounded(&before, SETTINGS, limits())
+            .await?,
+        db.ops()
+            .store_snapshot_at(db.root_id(), SETTINGS, before.snapshot())
+            .await?
+    );
+    assert_eq!(
+        reader
+            .read_store_doc_bounded(&before, SETTINGS, limits())
+            .await?
+            .value,
+        native
+            .new_transaction_at(before.snapshot())
+            .await?
+            .get_full_state::<Doc>(SETTINGS)
+            .await?
+    );
     point_at(&db, child.root_id(), grant.clone()).await?;
     compare(&reader, &db, true).await?;
     let granted = reader.capture(db.root_id(), ReadScope::Verified).await?;
@@ -245,6 +382,20 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
         .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&pubkey).await })
         .await?;
     compare(&reader, &db, true).await?;
+    // Neither the stale adopted pointer nor the pinned grant authorizes this.
+    assert!(native.current_permission().await.is_err());
+    assert!(matches!(
+        reader
+            .read_store_doc_bounded(&granted, SETTINGS, limits())
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
+    assert!(matches!(
+        reader
+            .read_store_parents_bounded(&granted, SETTINGS, limits())
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
     point_at(&db, child.root_id(), child.snapshot().await?).await?;
     compare(&reader, &db, false).await?;
 
@@ -255,6 +406,12 @@ async fn delegated_capture_requires_adopted_verified_history() -> Result<()> {
     );
     compare_doc_error(&reader, &latest, SETTINGS, StateError::Denied).await;
     // Current Read is gone, but the pinned target still adopts the grant.
+    assert!(matches!(
+        reader
+            .read_store_parents_bounded(&granted, SETTINGS, limits())
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
     let native = reader.read_doc(&granted, SETTINGS).await?;
     let bounded = reader
         .read_doc_bounded(&granted, SETTINGS, limits())
@@ -870,7 +1027,7 @@ async fn bounded_doc_read_distinguishes_empty_and_missing_only_after_authorizati
 }
 
 #[tokio::test]
-async fn bounded_doc_classifies_unreached_cut_tips_like_native() -> Result<()> {
+async fn bounded_reads_classify_unreached_cut_tips_like_native() -> Result<()> {
     let instance = instance().await?;
     let owner = DatabaseKey::new(generate_keypair().0);
     let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
@@ -906,6 +1063,16 @@ async fn bounded_doc_classifies_unreached_cut_tips_like_native() -> Result<()> {
             StateError::InvalidBoundary,
         ),
     ] {
+        assert!(matches!(
+            reader.read_store_parents_bounded(cut, SETTINGS, limits()).await,
+            Err(Error::State(error)) if error == expected
+        ));
+        assert!(matches!(
+            outsider
+                .read_store_parents_bounded(cut, SETTINGS, limits())
+                .await,
+            Err(Error::State(StateError::Denied))
+        ));
         compare_doc_error(&reader, cut, SETTINGS, expected).await;
         compare_doc_error(&outsider, cut, SETTINGS, StateError::Denied).await;
     }
@@ -959,6 +1126,211 @@ async fn bounded_doc_classifies_unreached_cut_tips_like_native() -> Result<()> {
         StateError::UnavailableHistory,
     )
     .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_parents_match_native_at_pinned_and_forked_cuts() -> Result<()> {
+    const PAYLOAD: &str = "payload";
+    const UNWRITTEN: &str = "unwritten";
+    let instance = instance().await?;
+    let owner = DatabaseKey::new(generate_keypair().0);
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let reader = StateReader::new(&instance, &owner);
+    let root = db.root_id();
+
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>(PAYLOAD)
+        .await?
+        .set("base", "base")
+        .await?;
+    let base = Snapshot::from([tx.commit().await?]);
+
+    let tx = db.new_transaction_at(&base).await?;
+    tx.get_store::<DocStore>(PAYLOAD)
+        .await?
+        .set("first", "first")
+        .await?;
+    let first = tx.commit().await?;
+    // Advance main without advancing payload, so its frontier is not the main cut.
+    let tx = db.new_transaction().await?;
+    tx.get_store::<DocStore>("other")
+        .await?
+        .set("value", "other")
+        .await?;
+    let other = tx.commit().await?;
+    let pinned = reader.capture(root, ReadScope::Verified).await?;
+    assert_eq!(pinned.snapshot(), &Snapshot::from([other.clone()]));
+
+    let tx = db.new_transaction_at(&base).await?;
+    tx.get_store::<DocStore>(PAYLOAD)
+        .await?
+        .set("sibling", "later")
+        .await?;
+    let sibling = tx.commit().await?;
+    let latest = reader.capture(root, ReadScope::Verified).await?;
+    assert_eq!(latest.snapshot(), &Snapshot::from([other, sibling.clone()]));
+
+    let pinned_payload = db
+        .ops()
+        .store_snapshot_at(root, PAYLOAD, pinned.snapshot())
+        .await?;
+    let latest_payload = db
+        .ops()
+        .store_snapshot_at(root, PAYLOAD, latest.snapshot())
+        .await?;
+    assert_eq!(pinned_payload, Snapshot::from([first.clone()]));
+    assert_eq!(latest_payload, Snapshot::from([first, sibling]));
+    assert_ne!(pinned_payload, latest_payload);
+    assert_eq!(
+        reader
+            .read_store_parents_bounded(&pinned, PAYLOAD, limits())
+            .await?,
+        pinned_payload
+    );
+
+    for store in [INDEX, SETTINGS, UNWRITTEN] {
+        let native = db
+            .ops()
+            .store_snapshot_at(root, store, pinned.snapshot())
+            .await?;
+        assert_eq!(native.is_empty(), store == UNWRITTEN, "{store}: {native:?}");
+        let bounded = reader
+            .read_store_parents_bounded(&pinned, store, limits())
+            .await?;
+        assert_eq!(bounded, native, "{store}");
+    }
+
+    // The current anchor, its recheck and the requested cut count separately.
+    let exact_tips = 3 * latest.snapshot().len() + latest_payload.len();
+    let tip_limits = |max_tips| ReadLimits {
+        max_tips,
+        ..limits()
+    };
+    assert_eq!(
+        reader
+            .read_store_parents_bounded(&latest, PAYLOAD, tip_limits(exact_tips))
+            .await?,
+        latest_payload
+    );
+    let one_short = reader
+        .read_store_parents_bounded(&latest, PAYLOAD, tip_limits(exact_tips - 1))
+        .await;
+    assert!(
+        matches!(one_short, Err(Error::State(StateError::Limit))),
+        "one tip short: {one_short:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_doc_matches_native_without_registry_at_exact_cut() -> Result<()> {
+    const RAW: &str = "raw";
+    const REGISTERED: &str = "registered";
+    const MALFORMED: &str = "malformed";
+    let instance = instance().await?;
+    let owner = DatabaseKey::new(generate_keypair().0);
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let reader = StateReader::new(&instance, &owner);
+    let base = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    // Like Account.reference, the ordinary path must see historical data
+    // even when no registration exists, and distinguish it from absence.
+    let mut original = Doc::new();
+    original.set("reference", "first");
+    let tx = db.new_transaction_at(base.snapshot()).await?;
+    tx.update_subtree(RAW, original.encode()?).await?;
+    tx.get_store::<DocStore>(REGISTERED)
+        .await?
+        .set("value", "registered")
+        .await?;
+    tx.update_subtree(MALFORMED, b"not a Doc").await?;
+    let written = tx.commit().await?;
+    let pinned = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    // The current auth fold and pinned Doc fold each walk both Entries, then
+    // reload one contributor. The Doc fold cannot reset the auth byte budget.
+    let backend = instance.require_local_engine()?;
+    let (_, root_bytes) = backend.get_bounded(db.root_id(), usize::MAX).await?;
+    let (_, written_bytes) = backend.get_bounded(&written, usize::MAX).await?;
+    let charged_bytes = 3 * (root_bytes + written_bytes);
+    let with_bytes = |max_bytes| ReadLimits {
+        max_bytes,
+        ..limits()
+    };
+    assert_eq!(
+        reader
+            .read_store_doc_bounded(&pinned, RAW, with_bytes(charged_bytes))
+            .await?
+            .value,
+        original
+    );
+    assert!(matches!(
+        reader
+            .read_store_doc_bounded(&pinned, RAW, with_bytes(charged_bytes - 1))
+            .await,
+        Err(Error::State(StateError::Limit))
+    ));
+
+    let mut later = Doc::new();
+    later.set("sibling", "later");
+    let tx = db.new_transaction_at(base.snapshot()).await?;
+    tx.update_subtree(RAW, later.encode()?).await?;
+    tx.commit().await?;
+    let latest = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    let native_base = db.new_transaction_at(base.snapshot()).await?;
+    let absent = reader.read_store_doc_bounded(&base, RAW, limits()).await?;
+    assert_eq!(absent.context, base);
+    assert_eq!(absent.value, native_base.get_full_state::<Doc>(RAW).await?);
+    assert!(absent.value.is_empty());
+
+    let native_pinned = db.new_transaction_at(pinned.snapshot()).await?;
+    for store in [RAW, REGISTERED, SETTINGS, INDEX] {
+        let bounded = reader
+            .read_store_doc_bounded(&pinned, store, limits())
+            .await?;
+        assert_eq!(bounded.context, pinned);
+        assert_eq!(bounded.store, store);
+        assert_eq!(
+            bounded.value,
+            native_pinned.get_full_state::<Doc>(store).await?
+        );
+        assert!(!bounded.value.is_empty(), "{store}");
+        if store == RAW {
+            assert_eq!(bounded.value, original);
+        }
+    }
+    assert_eq!(latest.snapshot().len(), 2);
+    let native_latest = db.new_transaction_at(latest.snapshot()).await?;
+    let bounded = reader
+        .read_store_doc_bounded(&latest, RAW, limits())
+        .await?;
+    assert_eq!(
+        bounded.value,
+        native_latest.get_full_state::<Doc>(RAW).await?
+    );
+    assert_eq!(bounded.value, original.merge(&later)?);
+
+    assert!(matches!(
+        native_pinned.get_full_state::<Doc>(MALFORMED).await,
+        Err(Error::Serialize(_))
+    ));
+    assert!(matches!(
+        reader
+            .read_store_doc_bounded(&pinned, MALFORMED, limits())
+            .await,
+        Err(Error::Serialize(_))
+    ));
+    compare_doc_error(&reader, &base, RAW, StateError::StoreNotFound).await;
+    compare_doc_error(&reader, &pinned, RAW, StateError::StoreNotFound).await;
+    assert_eq!(
+        reader
+            .read_doc_bounded(&pinned, REGISTERED, limits())
+            .await?
+            .value,
+        native_pinned.get_full_state::<Doc>(REGISTERED).await?
+    );
     Ok(())
 }
 
