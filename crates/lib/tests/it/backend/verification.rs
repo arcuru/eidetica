@@ -212,12 +212,13 @@ async fn test_verification_status_serialization() {
     backend.put(entry2).await.expect("Failed to put entry2");
 
     // Save and load
-    let temp_file = "/tmp/test_verification_status.json";
+    let temp_dir = tempfile::tempdir().expect("Failed to create temporary directory");
+    let temp_file = temp_dir.path().join("test_verification_status.json");
     backend
-        .save_to_file(temp_file)
+        .save_to_file(&temp_file)
         .expect("Failed to save backend");
 
-    let loaded_backend = InMemory::load_from_file(temp_file)
+    let loaded_backend = InMemory::load_from_file(&temp_file)
         .await
         .expect("Failed to load backend");
 
@@ -233,9 +234,6 @@ async fn test_verification_status_serialization() {
 
     assert_eq!(status1, VerificationStatus::Verified);
     assert_eq!(status2, VerificationStatus::Unverified);
-
-    // Clean up
-    std::fs::remove_file(temp_file).ok();
 }
 
 #[tokio::test]
