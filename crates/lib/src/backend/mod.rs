@@ -25,6 +25,25 @@ use crate::{
 pub(crate) const MAX_OBSERVED_MAIN_TIPS: usize = 256;
 pub(crate) const MAX_OBSERVED_STORE_TIPS: usize = 64;
 
+pub(crate) enum BoundaryLimit<'a> {
+    Unbounded,
+    Observation,
+    Budget(&'a mut usize),
+}
+
+impl BoundaryLimit<'_> {
+    fn debit(self, widths: impl IntoIterator<Item = usize>) -> Result<()> {
+        if let Self::Budget(remaining) = self {
+            let max_tips = *remaining;
+            *remaining = widths
+                .into_iter()
+                .try_fold(max_tips, usize::checked_sub)
+                .ok_or(BackendError::VerifiedFrontierTooLarge { max_tips })?;
+        }
+        Ok(())
+    }
+}
+
 /// Trust/visibility scope for a cached CRDT state entry.
 ///
 /// Cached state holds the same kind of data — opaque serialized
@@ -790,6 +809,20 @@ pub trait BackendImpl: Send + Sync + Any {
         &self,
         _tree: &ID,
         _store: &str,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        Ok(None)
+    }
+
+    /// Like [`Self::try_verified_store_boundary`], debiting raw main, verified
+    /// main and Store IDs from one remaining allowance even on a miss. Read
+    /// at most one extra sentinel row. Exceeding the allowance returns
+    /// [`BackendError::VerifiedFrontierTooLarge`]. The default returns `None`;
+    /// never fall back to the uncapped read or reconstruct history.
+    async fn try_verified_store_boundary_budgeted(
+        &self,
+        _tree: &ID,
+        _store: &str,
+        _remaining: &mut usize,
     ) -> Result<Option<(Snapshot, Snapshot)>> {
         Ok(None)
     }

@@ -1,4 +1,5 @@
 use std::{
+    path::Path,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -25,6 +26,8 @@ use crate::{
     auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
     backend::database::InMemory,
     crdt::Doc,
+    state::{ComputedDoc, ReadScope, StateReader},
+    store::DocStore,
 };
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
@@ -53,6 +56,549 @@ pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
     }
 }
 
+// Do not allow the raw Channel to silently reconnect after a failed RPC.
+async fn connect_raw_once(path: &Path) -> reads_client::ReadsClient<tonic::transport::Channel> {
+    let mut socket = Some(tokio::net::UnixStream::connect(path).await.unwrap());
+    let channel = Endpoint::from_static("http://[::]")
+        .connect_with_connector(tower::service_fn(move |_| {
+            std::future::ready(
+                socket
+                    .take()
+                    .map(hyper_util::rt::TokioIo::new)
+                    .ok_or_else(|| std::io::Error::other("test connection closed")),
+            )
+        }))
+        .await
+        .unwrap();
+    reads_client::ReadsClient::new(channel)
+}
+
+async fn prove(
+    client: &mut reads_client::ReadsClient<tonic::transport::Channel>,
+    key: &DatabaseKey,
+    query: Query,
+) -> Streaming<ReadFrame> {
+    let plan = Plan::parse(query.clone()).unwrap();
+    let (send, recv) = mpsc::channel(1);
+    send.try_send(ReadInput {
+        frame: Some(read_input::Frame::Query(query)),
+    })
+    .unwrap();
+    let mut response = client
+        .read(ReceiverStream::new(recv))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(read_frame::Frame::Challenge(challenge)) =
+        response.message().await.unwrap().unwrap().frame
+    else {
+        panic!("expected proof challenge");
+    };
+    send.send(ReadInput {
+        frame: Some(read_input::Frame::Signature(
+            key.signing_key().sign(&plan.transcript(&challenge)),
+        )),
+    })
+    .await
+    .unwrap();
+    drop(send);
+    assert!(matches!(
+        response.message().await.unwrap().unwrap().frame,
+        Some(read_frame::Frame::Start(_))
+    ));
+    response
+}
+
+#[tokio::test]
+async fn capture_only_rejects_raw_state_and_drains_capture() {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("fixture")
+            .await?
+            .set("value", "not available over Capture")
+            .await
+    })
+    .await
+    .unwrap();
+    let at = snapshot(&db.snapshot().await.unwrap());
+    let capture = query(&key, db.root_id());
+    let mut state = capture.clone();
+    state.require.push(STATE.into());
+    state.operation = Some(query::Operation::State(State {
+        at: Some(at.clone()),
+        store: "fixture".into(),
+        projection: ComputedDoc::PROJECTION.into(),
+    }));
+    assert!(Plan::parse(state.clone()).is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind_capture_only(instance, &path)
+        .await
+        .unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let mut task = tokio::spawn(server.run(shutdown));
+    timeout(Duration::from_secs(5), async {
+        // Keep the probe on the original connection: after GOAWAY a new
+        // channel must not silently reconnect and admit another stream.
+        let mut rpc = connect_raw_once(&path).await;
+        let caps = rpc
+            .get_capabilities(CapabilityRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(caps.revision, REVISION);
+        assert!(!caps.state_v1);
+        assert_eq!((caps.chunk_bytes, caps.object_bytes), (0, 0));
+
+        // Send a valid State query directly, ignoring the capability reply.
+        let mut denied = rpc
+            .read(tokio_stream::iter([ReadInput {
+                frame: Some(read_input::Frame::Query(state)),
+            }]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            denied.message().await.unwrap().unwrap().frame,
+            Some(read_frame::Frame::End(end))
+                if end.outcome == i32::from(Outcome::Unsupported) && end.context.is_none()
+        ));
+        assert!(denied.message().await.unwrap().is_none());
+
+        let plan = Plan::parse(capture.clone()).unwrap();
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(ReadInput {
+            frame: Some(read_input::Frame::Query(capture)),
+        })
+        .unwrap();
+        let mut response = rpc
+            .read(ReceiverStream::new(recv))
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(read_frame::Frame::Challenge(challenge)) =
+            response.message().await.unwrap().unwrap().frame
+        else {
+            panic!("Capture was not admitted to proof");
+        };
+        drop(stop);
+        // Do not release the proof until shutdown has actually stopped new
+        // streams. Withholding proof holds this admitted Capture across it.
+        timeout(Duration::from_secs(2), async {
+            while rpc.get_capabilities(CapabilityRequest {}).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown still admitted new RPCs");
+        assert!(
+            !task.is_finished(),
+            "shutdown did not drain admitted Capture"
+        );
+        send.send(ReadInput {
+            frame: Some(read_input::Frame::Signature(
+                key.signing_key().sign(&plan.transcript(&challenge)),
+            )),
+        })
+        .await
+        .unwrap();
+        drop(send);
+        let Some(read_frame::Frame::Start(start)) =
+            response.message().await.unwrap().unwrap().frame
+        else {
+            panic!("missing Capture Start during drain");
+        };
+        assert_eq!(start.at, Some(at));
+        assert_eq!(start.producer, caps.producer);
+        assert!(matches!(
+            response.message().await.unwrap().unwrap().frame,
+            Some(read_frame::Frame::End(end))
+                if end.outcome == i32::from(Outcome::Complete) && end.context == Some(start)
+        ));
+        assert!(response.message().await.unwrap().is_none());
+        (&mut task).await.unwrap().unwrap();
+    })
+    .await
+    .expect("Capture-only protocol or shutdown stalled");
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn state_selector_utf8_byte_boundary() {
+    use prost::Message;
+
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    let boundary = "é".repeat(128);
+    let overlong = "é".repeat(129);
+    for (name, value) in [(&boundary, "boundary"), (&overlong, "overlong")] {
+        db.with_transaction(|tx| async move {
+            tx.get_store::<DocStore>(name)
+                .await?
+                .set("value", value)
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    let reader = StateReader::new(&instance, &key);
+    let at = reader
+        .capture(db.root_id(), ReadScope::Verified)
+        .await
+        .unwrap();
+    let native = reader.read_doc(&at, &overlong).await.unwrap();
+    assert_eq!(native.value.get_as::<&str>("value"), Some("overlong"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path).await.unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    timeout(Duration::from_secs(10), async {
+        let mut rpc = connect_raw_once(&path).await;
+        let sdk = ReadClient::connect(&path).await.unwrap();
+        let capture = query(&key, db.root_id());
+        let cut = snapshot(at.snapshot());
+        for name in ["", overlong.as_str()] {
+            let mut state = capture.clone();
+            state.require.push(STATE.into());
+            state.operation = Some(query::Operation::State(State {
+                at: Some(cut.clone()),
+                store: name.into(),
+                projection: ComputedDoc::PROJECTION.into(),
+            }));
+            let input = ReadInput {
+                frame: Some(read_input::Frame::Query(state)),
+            };
+            assert!(input.encoded_len() <= MESSAGE_BYTES);
+            let result = sdk.read_state(&key, &at, name, 1024).await;
+            let mut denied = rpc
+                .read(tokio_stream::iter([input]))
+                .await
+                .unwrap()
+                .into_inner();
+            let first = denied.message().await.unwrap().unwrap().frame;
+            assert!(
+                matches!(&first, Some(read_frame::Frame::End(end))
+                    if end.outcome == i32::from(Outcome::Unsupported) && end.context.is_none())
+                    && matches!(result, Err(ReadError::Unsupported)),
+                "{}-byte selector: expected Unsupported, got raw {first:?}, SDK {result:?}",
+                name.len()
+            );
+            assert!(denied.message().await.unwrap().is_none());
+        }
+
+        let mut response = prove(&mut rpc, &key, capture).await;
+        assert!(matches!(
+            response.message().await.unwrap().unwrap().frame,
+            Some(read_frame::Frame::End(end))
+                if end.outcome == i32::from(Outcome::Complete)
+                    && end.context.as_ref().and_then(|ctx| ctx.at.as_ref()) == Some(&cut)
+        ));
+        assert!(response.message().await.unwrap().is_none());
+
+        let delivered = sdk.read_state(&key, &at, &boundary, 1024).await.unwrap();
+        assert_eq!(delivered.source.at, at);
+        assert_eq!(delivered.store, boundary);
+        assert_eq!(delivered.value.get_as::<&str>("value"), Some("boundary"));
+    })
+    .await
+    .expect("State selector boundary or channel progress stalled");
+    drop(stop);
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn same_channel_progress_during_state_fold() {
+    use crate::state::bounded::BULK_MERGES;
+
+    const COUNT: usize = 128;
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    for i in 0..COUNT {
+        db.with_transaction(|tx| async move {
+            tx.get_store::<DocStore>("bulk")
+                .await?
+                .set(&i.to_string(), "value")
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    let mut state = query(&key, db.root_id());
+    state.require.push(STATE.into());
+    state.operation = Some(query::Operation::State(State {
+        at: Some(snapshot(&db.snapshot().await.unwrap())),
+        store: "bulk".into(),
+        projection: ComputedDoc::PROJECTION.into(),
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path).await.unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = reads_client::ReadsClient::new(channel);
+    let mut probe = client.clone();
+    BULK_MERGES.set(0);
+    timeout(Duration::from_secs(10), async {
+        let (_, mut response) = tokio::join!(
+            async {
+                while BULK_MERGES.get() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                probe.get_capabilities(CapabilityRequest {}).await.unwrap();
+                assert!(
+                    BULK_MERGES.get() < COUNT,
+                    "probe starved until fold finished"
+                );
+            },
+            prove(&mut client, &key, state)
+        );
+        assert_eq!(BULK_MERGES.get(), COUNT);
+        while let Some(frame) = response.message().await.unwrap() {
+            if let Some(read_frame::Frame::End(end)) = frame.frame {
+                assert_eq!(end.outcome, i32::from(Outcome::Complete));
+                return;
+            }
+        }
+        panic!("missing Complete");
+    })
+    .await
+    .unwrap();
+    drop(stop);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
+    const WORK: Duration = Duration::from_secs(3);
+    const TEST_WAIT: Duration = Duration::from_secs(10);
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("large")
+            .await?
+            .set("value", "x".repeat(16 * CHUNK_BYTES))
+            .await
+    })
+    .await
+    .unwrap();
+    let mut state = query(&key, db.root_id());
+    state.require.push(STATE.into());
+    state.operation = Some(query::Operation::State(State {
+        at: Some(snapshot(&db.snapshot().await.unwrap())),
+        store: "large".into(),
+        projection: ComputedDoc::PROJECTION.into(),
+    }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let mut server = ReadServer::bind(instance, &path).await.unwrap();
+    let reads = server.test_read_budget(WORK);
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .initial_stream_window_size(Some(MESSAGE_BYTES as u32))
+        .initial_connection_window_size(Some(4 * MESSAGE_BYTES as u32))
+        .connect()
+        .await
+        .unwrap();
+    let mut client = reads_client::ReadsClient::new(channel);
+
+    let mut stalled = timeout(TEST_WAIT, prove(&mut client, &key, state.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(TEST_WAIT, stalled.message()).await.unwrap().unwrap().unwrap().frame,
+        Some(read_frame::Frame::Data(data)) if data.len() == CHUNK_BYTES
+    ));
+    // Leave a second read awaiting proof. Both phases must return their
+    // permits without the client closing either side of the pending proof.
+    let (unsigned, pending) = mpsc::channel(1);
+    unsigned
+        .try_send(ReadInput {
+            frame: Some(read_input::Frame::Query(query(&key, db.root_id()))),
+        })
+        .unwrap();
+    let mut proof = timeout(TEST_WAIT, client.read(ReceiverStream::new(pending)))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        timeout(TEST_WAIT, proof.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .frame,
+        Some(read_frame::Frame::Challenge(_))
+    ));
+    assert_eq!(reads.available_permits(), ACTIVE_READS - 2);
+    let all_slots = timeout(
+        WORK + Duration::from_secs(1),
+        reads.acquire_many(ACTIVE_READS as u32),
+    )
+    .await
+    .expect("stalled response retained the read permit past its deadline")
+    .unwrap();
+    drop(all_slots);
+    assert_eq!(
+        timeout(TEST_WAIT, proof.message())
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code(),
+        tonic::Code::DeadlineExceeded
+    );
+    drop(unsigned);
+
+    // The original HTTP/2 stream stays open, but the same channel can now
+    // complete another signed read without draining or resetting that stream.
+    let mut capture = timeout(
+        TEST_WAIT,
+        prove(&mut client, &key, query(&key, db.root_id())),
+    )
+    .await
+    .unwrap();
+    timeout(TEST_WAIT, async {
+        assert!(matches!(
+            capture.message().await.unwrap().unwrap().frame,
+            Some(read_frame::Frame::End(end)) if end.outcome == i32::from(Outcome::Complete)
+        ));
+        assert!(capture.message().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+
+    timeout(TEST_WAIT, async {
+        loop {
+            match stalled.message().await.unwrap().unwrap().frame.unwrap() {
+                read_frame::Frame::Data(_) => continue,
+                read_frame::Frame::End(end) => {
+                    assert_eq!(end.outcome, i32::from(Outcome::Limit));
+                    assert!(end.context.is_none());
+                    break;
+                }
+                frame => panic!("unexpected frame after Start: {frame:?}"),
+            }
+        }
+        assert!(stalled.message().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+
+    let dropped = timeout(TEST_WAIT, prove(&mut client, &key, state.clone()))
+        .await
+        .unwrap();
+    assert_eq!(reads.available_permits(), ACTIVE_READS - 1);
+    drop(dropped);
+    drop(
+        timeout(
+            Duration::from_secs(1),
+            reads.acquire_many(ACTIVE_READS as u32),
+        )
+        .await
+        .expect("peer reset did not promptly release the read permit")
+        .unwrap(),
+    );
+
+    let mut stalled = timeout(TEST_WAIT, prove(&mut client, &key, state))
+        .await
+        .unwrap();
+    assert_eq!(reads.available_permits(), ACTIVE_READS - 1);
+    drop(stop);
+    timeout(Duration::from_secs(1), task)
+        .await
+        .expect("shutdown waited on a backpressured connection")
+        .unwrap()
+        .unwrap();
+    assert!(!path.exists());
+    timeout(Duration::from_secs(1), async {
+        let _all = reads.acquire_many(ACTIVE_READS as u32).await.unwrap();
+        loop {
+            match stalled.message().await {
+                Err(_) => break,
+                Ok(Some(ReadFrame {
+                    frame: Some(read_frame::Frame::Data(_)),
+                })) => continue,
+                other => panic!("expected connection termination, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("shutdown left connection or read permit live");
+}
+
+#[test]
+fn state_proof_binds_store_and_normalized_cut() {
+    let challenge = Challenge {
+        producer: PRODUCER.to_vec(),
+        nonce: (16..48).collect(),
+    };
+    let proof = hex::decode(concat!(
+        "53323e0f09428c84f06767d1b825837f8a1928a85a834c80aefccac4ccf79bec0f",
+        "d475deb5867ddf5722431bb780b84edb26dea9224ef9b2fa28a39194193006",
+    ))
+    .unwrap();
+    let tip = "bafyr4ibjn2smxkt2elzmt77eyz7ghe2xularxakepduwve3rml5kgjc4nu";
+    let verify = |store: &str, tip: &str| {
+        let mut q = query(&key(), &ID::parse(FIXTURE_DB).unwrap());
+        q.require.push(STATE.into());
+        q.operation = Some(query::Operation::State(State {
+            at: Some(Snapshot {
+                tips: vec![tip.into(), tip.into()],
+            }),
+            store: store.into(),
+            projection: "eidetica/doc:v0".into(),
+        }));
+        let plan = Plan::parse(q).unwrap();
+        plan.key.verify(&plan.transcript(&challenge), &proof)
+    };
+    verify("data", tip).unwrap();
+    assert!(verify("other", tip).is_err());
+    assert!(verify("data", FIXTURE_DB).is_err());
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Script {
     Complete,
@@ -66,6 +612,12 @@ enum Script {
     LimitAfterStart,
     MissingTerminal,
     LostTrailers,
+    CaptureOnly,
+    WrongStore,
+    OversizedObject,
+    LateLimit,
+    LateRefusal,
+    LateAbsence,
 }
 
 #[derive(Clone, Copy)]
@@ -89,7 +641,10 @@ enum ResponseStatus {
     DuplicateOk,
     Conflicting,
     NonOk,
+    MalformedCode,
     Details,
+    MalformedDetails,
+    DuplicateDetails,
 }
 
 impl ResponseStatus {
@@ -115,9 +670,19 @@ impl ResponseStatus {
             Self::NonOk => {
                 headers.insert(Status::GRPC_STATUS, value("13"));
             }
-            Self::Details => {
+            Self::MalformedCode => {
+                headers.insert(Status::GRPC_STATUS, value("invalid"));
+            }
+            Self::Details | Self::DuplicateDetails => {
                 // Base64-encoded gRPC Status { code: 13, message: "test" }.
-                headers.insert(Status::GRPC_STATUS_DETAILS, value("CA0SBHRlc3Q"));
+                let details = value("CA0SBHRlc3Q");
+                headers.insert(Status::GRPC_STATUS_DETAILS, details.clone());
+                if matches!(self, Self::DuplicateDetails) {
+                    headers.append(Status::GRPC_STATUS_DETAILS, details);
+                }
+            }
+            Self::MalformedDetails => {
+                headers.insert(Status::GRPC_STATUS_DETAILS, value("!"));
             }
         }
     }
@@ -183,6 +748,13 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
+            state_v1: !matches!(self, Script::CaptureOnly),
+            chunk_bytes: CHUNK_BYTES as u32,
+            object_bytes: if matches!(self, Script::OversizedObject) {
+                1
+            } else {
+                OBJECT_BYTES as u32
+            },
         }))
     }
 
@@ -218,7 +790,11 @@ impl reads_server::Reads for Script {
                 Err(Status::invalid_argument("expected proof"))?;
                 return;
             };
-            assert_eq!(hex::encode(proof), CAPTURE_PROOF);
+            if matches!(plan.operation, Operation::Capture) {
+                assert_eq!(hex::encode(proof), CAPTURE_PROOF);
+            } else {
+                plan.key.verify(&plan.transcript(&challenge), &proof).unwrap();
+            }
             let tail = input.message().await?;
             assert!(tail.is_none());
             if matches!(script, Script::DeniedAfterProof) {
@@ -232,9 +808,24 @@ impl reads_server::Reads for Script {
                 }
                 Script::EmptyStart => context.at.as_mut().unwrap().tips.clear(),
                 Script::MissingStartCut => context.at = None,
+                Script::WrongStore => context.store.push('x'),
                 _ => {}
             }
             yield frame(Frame::Start(context.clone()));
+            if matches!(plan.operation, Operation::State { .. }) {
+                // Even a complete, decodable body must remain provisional.
+                yield frame(Frame::Data(serde_json::to_vec(&Doc::new()).unwrap()));
+                let failure = match script {
+                    Script::LateLimit => Some(Outcome::Limit),
+                    Script::LateRefusal => Some(Outcome::Refused),
+                    Script::LateAbsence => Some(Outcome::StoreNotFound),
+                    _ => None,
+                };
+                if let Some(outcome) = failure {
+                    yield frame(Frame::End(End { outcome: outcome.into(), context: None }));
+                    return;
+                }
+            }
             if matches!(script, Script::MissingTerminal) {
                 return;
             }
@@ -263,9 +854,10 @@ async fn scripted_capture_with(
     script: Script,
     key: DatabaseKey,
 ) -> Result<super::Source, ReadError> {
-    scripted_capture_response(
+    scripted_read_with(
         script,
         key,
+        None,
         ResponseStatus::Original,
         ResponseStatus::Original,
         ResponseFraming::Original,
@@ -273,9 +865,22 @@ async fn scripted_capture_with(
     .await
 }
 
-async fn scripted_capture_response(
+async fn scripted_read(script: Script, state: bool) -> Result<super::Source, ReadError> {
+    scripted_read_with(
+        script,
+        key(),
+        state.then_some(1024),
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+    )
+    .await
+}
+
+async fn scripted_read_with(
     script: Script,
     key: DatabaseKey,
+    state_max_bytes: Option<usize>,
     initial: ResponseStatus,
     completion: ResponseStatus,
     framing: ResponseFraming,
@@ -318,9 +923,23 @@ async fn scripted_capture_response(
     );
     let client = ReadClient::connect(path).await.unwrap();
     let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
-        .await
-        .unwrap();
+    let result = timeout(Duration::from_secs(5), async {
+        if let Some(max_bytes) = state_max_bytes {
+            let at = crate::state::ReadContext::at(
+                db.clone(),
+                Cut::from([db]),
+                crate::state::ReadScope::Verified,
+            );
+            client
+                .read_state(&key, &at, "table", max_bytes)
+                .await
+                .map(|doc| doc.source)
+        } else {
+            client.capture(&key, &db).await
+        }
+    })
+    .await
+    .unwrap();
     drop((client, stop));
     timeout(Duration::from_secs(5), task)
         .await
@@ -376,6 +995,35 @@ async fn missing_start_cut_is_invalid_data() {
 }
 
 #[tokio::test]
+async fn advertised_object_cap_is_distinct_from_local_byte_cap() {
+    let result = scripted_read_with(
+        Script::Complete,
+        key(),
+        Some(1),
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+    )
+    .await;
+    assert!(matches!(result, Err(ReadError::LocalLimit)), "{result:?}");
+    for max_bytes in [1, 1024] {
+        let result = scripted_read_with(
+            Script::OversizedObject,
+            key(),
+            Some(max_bytes),
+            ResponseStatus::Original,
+            ResponseStatus::Original,
+            ResponseFraming::Original,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ReadError::InvalidData(_))),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn capture_requires_terminal_and_clean_trailers() {
     let source = scripted_capture(Script::Complete).await.unwrap();
     assert_eq!(source.database().to_string(), FIXTURE_DB);
@@ -398,21 +1046,30 @@ async fn capture_requires_terminal_and_clean_trailers() {
     }
 }
 
-async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
+// (script, State rather than Capture). Late failures follow a decodable Data frame.
+const TERMINAL_SCRIPTS: [(Script, bool); 9] = [
+    (Script::Complete, false),
+    (Script::EarlyLimit, false),
+    (Script::DeniedAfterProof, false),
+    (Script::LimitAfterStart, false),
+    (Script::Complete, true),
+    (Script::EarlyLimit, true),
+    (Script::DeniedAfterProof, true),
+    (Script::LateLimit, true),
+    (Script::LateRefusal, true),
+];
+
+async fn read_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
     use crate::state::{ReadContext, ReadScope};
 
     let database = ID::parse(FIXTURE_DB).unwrap();
     let at = ReadContext::at(database.clone(), Cut::from([database]), ReadScope::Verified);
     let mut mismatches = Vec::new();
-    for script in [
-        Script::Complete,
-        Script::EarlyLimit,
-        Script::DeniedAfterProof,
-        Script::LimitAfterStart,
-    ] {
-        let result = scripted_capture_response(
+    for (script, state) in TERMINAL_SCRIPTS {
+        let result = scripted_read_with(
             script,
             key(),
+            state.then_some(1024),
             ResponseStatus::Original,
             ResponseStatus::Original,
             framing,
@@ -421,13 +1078,14 @@ async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
         let (expected, matches) = if matches!(framing, ResponseFraming::Chunked) {
             match script {
                 Script::Complete => (
-                    "the exact captured source",
+                    "the exact source",
                     matches!(&result, Ok(source) if source.at == at && source.producer == PRODUCER),
                 ),
-                Script::EarlyLimit | Script::LimitAfterStart => {
+                Script::EarlyLimit | Script::LimitAfterStart | Script::LateLimit => {
                     ("Limit", matches!(result, Err(ReadError::Limit)))
                 }
                 Script::DeniedAfterProof => ("Denied", matches!(result, Err(ReadError::Denied))),
+                Script::LateRefusal => ("Refused", matches!(result, Err(ReadError::Refused))),
                 _ => unreachable!(),
             }
         } else {
@@ -435,7 +1093,7 @@ async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
         };
         if !matches {
             mismatches.push(format!(
-                "{framing:?}, {script:?}: expected {expected}, got {result:?}"
+                "{framing:?}, {script:?}, state={state}: expected {expected}, got {result:?}"
             ));
         }
     }
@@ -443,20 +1101,20 @@ async fn capture_framing_mismatches(framing: ResponseFraming) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn capture_accepts_complete_chunked_responses() {
-    let mismatches = capture_framing_mismatches(ResponseFraming::Chunked).await;
+async fn read_accepts_complete_chunked_responses() {
+    let mismatches = read_framing_mismatches(ResponseFraming::Chunked).await;
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[tokio::test]
-async fn capture_rejects_incomplete_framing_with_ok_trailers() {
-    let mut mismatches = capture_framing_mismatches(ResponseFraming::PartialHeader).await;
-    mismatches.extend(capture_framing_mismatches(ResponseFraming::PartialPayload).await);
+async fn read_rejects_incomplete_framing_with_ok_trailers() {
+    let mut mismatches = read_framing_mismatches(ResponseFraming::PartialHeader).await;
+    mismatches.extend(read_framing_mismatches(ResponseFraming::PartialPayload).await);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[tokio::test]
-async fn capture_rejects_status_before_messages() {
+async fn read_rejects_status_before_messages() {
     use ResponseStatus::*;
 
     for (script, initial, completion) in [
@@ -469,43 +1127,48 @@ async fn capture_rejects_status_before_messages() {
         (Script::Complete, Conflicting, Original),
         (Script::DeniedAfterProof, NonOk, Original),
         (Script::LimitAfterStart, Details, Original),
+        (Script::Complete, MalformedCode, Original),
+        (Script::Complete, MalformedDetails, Original),
+        (Script::Complete, DuplicateDetails, Original),
     ] {
-        let result = scripted_capture_response(
-            script,
-            key(),
-            initial,
-            completion,
-            ResponseFraming::Original,
-        )
-        .await;
-        assert!(
-            matches!(result, Err(ReadError::Incomplete)),
-            "{script:?}, {initial:?}, {completion:?}: {result:?}"
-        );
+        for state in [false, true] {
+            let result = scripted_read_with(
+                script,
+                key(),
+                state.then_some(1024),
+                initial,
+                completion,
+                ResponseFraming::Original,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ReadError::Incomplete)),
+                "{script:?}, {initial:?}, {completion:?}, state={state}: {result:?}"
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
+async fn read_requires_one_clean_ok_trailer_for_terminal_outcomes() {
     use ResponseStatus::*;
 
-    for script in [
-        Script::Complete,
-        Script::EarlyLimit,
-        Script::DeniedAfterProof,
-        Script::LimitAfterStart,
-    ] {
+    for (script, state) in TERMINAL_SCRIPTS {
         for completion in [
             MissingTrailers,
             MissingCode,
             DuplicateOk,
             Conflicting,
             NonOk,
+            MalformedCode,
             Details,
+            MalformedDetails,
+            DuplicateDetails,
         ] {
-            let result = scripted_capture_response(
+            let result = scripted_read_with(
                 script,
                 key(),
+                state.then_some(1024),
                 Original,
                 completion,
                 ResponseFraming::Original,
@@ -513,9 +1176,40 @@ async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
             .await;
             assert!(
                 matches!(result, Err(ReadError::Incomplete)),
-                "{script:?}, {completion:?}: {result:?}"
+                "{script:?}, {completion:?}, state={state}: {result:?}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn state_requires_negotiation_matching_context_and_clean_completion() {
+    use Script::*;
+    scripted_capture(CaptureOnly).await.unwrap();
+    scripted_read(Complete, true).await.unwrap();
+    assert!(matches!(
+        scripted_read(CaptureOnly, true).await,
+        Err(ReadError::Unsupported)
+    ));
+    assert!(matches!(
+        scripted_read(LateLimit, true).await,
+        Err(ReadError::Limit)
+    ));
+    assert!(matches!(
+        scripted_read(LateRefusal, true).await,
+        Err(ReadError::Refused)
+    ));
+    for script in [LateAbsence, WrongStore] {
+        assert!(matches!(
+            scripted_read(script, true).await,
+            Err(ReadError::InvalidData(_))
+        ));
+    }
+    for script in [MissingTerminal, LostTrailers] {
+        assert!(matches!(
+            scripted_read(script, true).await,
+            Err(ReadError::Incomplete)
+        ));
     }
 }
 
@@ -556,8 +1250,7 @@ async fn capture_denies_replayed_proof_before_admission() {
         .connect()
         .await
         .unwrap();
-    // Send actual unshipped operation tags, not a missing operation synthesized
-    // by a client built from the Capture-only schema.
+    // Send State without negotiation, and actual unshipped operation tags.
     #[derive(Clone, prost::Message)]
     struct RawInput {
         #[prost(bytes, tag = "1")]

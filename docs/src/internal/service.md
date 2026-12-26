@@ -50,6 +50,20 @@ The engine folds only the requested supported plaintext Doc projection, looking 
 
 The legacy `GetStoreState` JSON operation still requires live Read, resolved at the current Verified frontier of each delegated database. It computes the projection at one captured Verified cut but omits context from the response. `BeginTransaction` remains a legacy write-preparation bundle. Neither defines a new State wire protocol.
 
+### Opt-in Unix read v1
+
+With `service-read-v1`, embedded `ReadServer::bind` serves Capture and State on the same protected Unix socket. `eidetica daemon --read-v1` serves only Capture: it does not advertise or accept State and drains admitted Capture calls on shutdown. `ReadClient::connect` pins that connection and producer. State requires `state_v1`, positive chunk and object limits, and exactly `state-v1` in the request's required extensions. Neither operation requires History.
+
+Call `client.read_state(&key, &source.at, store, max_bytes)` with a captured or otherwise known Verified root cut. The signer proof binds the Store, `eidetica/doc:v0` projection and normalized root tips.
+
+State v1 accepts Store selectors of 1–256 UTF-8 bytes, not characters. An otherwise valid, in-frame request outside that range returns `Unsupported` locally in the SDK or `End(UNSUPPORTED)` before Challenge on the socket. This is a wire restriction, not a native Store name limit: a registered Store can be readable through `StateReader::read_doc` but unavailable over State v1. This rejection says nothing about registration or Read authority.
+
+The engine charges one budget across authorization, boundary checks and folding: 64 frontier IDs, 2,048 Entry loads, 32 MiB of Entry bytes, 8,192 discoveries and 8,192 edges. Its 30-second deadline includes delivery. The server caps encoded output separately at 32 MiB, in chunks of at most 64 KiB.
+
+The 64 IDs are cumulative, not a maximum width per frontier. Repeated probes of the same main and Store tips count again, so even width five can exhaust the budget. A changed Store or Index, or pending verification that prevents use of the index, can require walking the full pinned history. That walk and earlier attempts together can exceed 2,048 loads even for a small result. The server never recaptures a newer cut to fit the budget.
+
+Only matching Start and Complete contexts followed by clean gRPC termination yield a `DeliveredDoc`. Use `value` for DocStore or `table_rows::<T>()` for ordered plaintext Table rows. An authorized missing registration yields `StoreNotFound`, not an empty Doc. `LocalLimit` stops local collection; `Limit` is a server outcome. Loss, refusal or denial never publishes provisional data or retries at another cut.
+
 ## Wire Protocol
 
 The protocol uses **length-prefixed JSON frames** over a Unix domain socket.
