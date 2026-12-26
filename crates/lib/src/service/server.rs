@@ -2161,7 +2161,7 @@ async fn handle_ticket_bootstrap(
 /// the previous hardcoded read exemption is gone. The daemon's device-keyed
 /// local path still handles internal system-database maintenance writes that
 /// originate inside the server.
-async fn gate_tree_permission(
+pub(super) async fn gate_tree_permission(
     instance: &Instance,
     pubkey: &PublicKey,
     identity: &SigKey,
