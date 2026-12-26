@@ -596,18 +596,20 @@ The `service` feature is in the default `full` set; the `unix` gate restricts it
 
 ## Testing
 
-Two complementary layers:
+Three complementary layers:
 
 - **`tests/it/service.rs`** — dedicated integration tests for the service layer: handshake, the TrustedLogin challenge-response, the three gates (unauthenticated rejection, per-tree allow/deny, cross-tree denial), per-user cache isolation, concurrent clients, and the user lifecycle.
-- **`TEST_BACKEND=service`** — runs the full integration suite through the socket, exercising the RPC layer, serialization, and error reconstruction:
+- **`TEST_BACKEND=service`** — runs the suite with service-aware Instance helpers exercising RPC, serialization, and error reconstruction through private in-process Unix sockets on Unix with the `service` feature. Raw `test_backend()` callers still use local InMemory; see the [backend matrix](testing.md#backend-matrix-testing).
 
-```bash
-TEST_BACKEND=service cargo nextest run --workspace --all-features
-just test service
-nix build .#test.service
-```
+  ```bash
+  TEST_BACKEND=service cargo nextest run --workspace --all-features
+  just test service
+  nix build .#test.service
+  ```
 
-The full suite passes 1:1 against the service backend. Tests that exercise _process-local_ subsystems — `Sync::new` (needs the local device key), `backend.all_roots` / `backend.get_verification_status` (raw-backend listings that have no wire equivalent), low-level delegation resolution that needs local verification evidence, the CRDT merge cache, and multi-`AccountSession`-on-one-`Instance` patterns that would all wedge against a single wire-mode session pubkey — go through always-local helpers regardless of `TEST_BACKEND`:
+- **`just nix integration service`** — starts the packaged daemon and checks it through an explicitly supplied external socket, separately from the private lifecycle fixture.
+
+Tests that exercise _process-local_ subsystems — `Sync::new` (needs the local device key), `backend.all_roots` / `backend.get_verification_status` (raw-backend listings that have no wire equivalent), low-level delegation resolution that needs local verification evidence, the CRDT merge cache, and multi-`AccountSession`-on-one-`Instance` patterns that would all wedge against a single wire-mode session pubkey — go through always-local helpers regardless of `TEST_BACKEND`:
 
 - `test_local_instance()` — like `test_instance()` but always builds an in-memory local `Instance`.
 - `test_local_instance_with_user(username)` and `test_local_instance_with_user_and_key(username, key_name)` — counterparts to the wire-aware versions.
