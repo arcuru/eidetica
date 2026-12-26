@@ -72,7 +72,7 @@ enum Script {
 struct ScriptedRead;
 
 #[derive(Clone, Copy, Debug)]
-enum ResponseFraming {
+pub(super) enum ResponseFraming {
     Original,
     Chunked,
     PartialHeader,
@@ -80,7 +80,7 @@ enum ResponseFraming {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ResponseStatus {
+pub(super) enum ResponseStatus {
     Original,
     HttpError,
     MissingTrailers,
@@ -130,6 +130,19 @@ struct FramedBody {
     completion: ResponseStatus,
 }
 
+pub(super) fn framed_body(
+    inner: Body,
+    framing: ResponseFraming,
+    completion: ResponseStatus,
+) -> Body {
+    Body::new(FramedBody {
+        inner,
+        queued: None,
+        framing,
+        completion,
+    })
+}
+
 impl HttpBody for FramedBody {
     type Data = Bytes;
     type Error = Status;
@@ -175,6 +188,7 @@ impl HttpBody for FramedBody {
 #[tonic::async_trait]
 impl reads_server::Reads for Script {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
+    type BlobStatusStream = futures_util::stream::Empty<Result<BlobStatusFrame, Status>>;
 
     async fn get_capabilities(
         &self,
@@ -183,7 +197,15 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
+            blob_status: false,
         }))
+    }
+
+    async fn blob_status(
+        &self,
+        _: Request<Streaming<BlobStatusInput>>,
+    ) -> Result<Response<Self::BlobStatusStream>, Status> {
+        panic!("Capture-only capability must not start blob status")
     }
 
     async fn read(
@@ -259,6 +281,36 @@ async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
     scripted_capture_with(script, key()).await
 }
 
+#[tokio::test]
+async fn capture_only_endpoint_does_not_start_blob_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
+    let (stop, shutdown) = oneshot::channel::<()>();
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(reads_server::ReadsServer::new(Script::Complete))
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = shutdown.await;
+            }),
+    );
+    let client = ReadClient::connect(path).await.unwrap();
+    assert!(matches!(
+        client.blob_status(key().signing_key(), &[]).await,
+        Err(ReadError::Unsupported)
+    ));
+    assert!(matches!(
+        client.wait_for_blobs(key().signing_key(), &[]).await,
+        Err(ReadError::Unsupported)
+    ));
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 async fn scripted_capture_with(
     script: Script,
     key: DatabaseKey,
@@ -298,14 +350,8 @@ async fn scripted_capture_response(
                         if !matches!(framing, ResponseFraming::Original)
                             || !matches!(completion, ResponseStatus::Original)
                         {
-                            response = response.map(|inner| {
-                                Body::new(FramedBody {
-                                    inner,
-                                    queued: None,
-                                    framing,
-                                    completion,
-                                })
-                            });
+                            response =
+                                response.map(|inner| framed_body(inner, framing, completion));
                         }
                     }
                     response

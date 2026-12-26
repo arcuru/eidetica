@@ -52,6 +52,7 @@ impl ReadServer {
                 producer: *uuid::Uuid::new_v4().as_bytes(),
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
+                blob_status: false,
             },
         })
     }
@@ -59,6 +60,13 @@ impl ReadServer {
     /// Supply the engine's independent, nonblocking Capture admission decision.
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
         self.service.admission = Some(admission);
+        self
+    }
+
+    /// Enable authenticated observation of explicitly named local blobs.
+    /// Does not enable blob transfer, registration access or credential release.
+    pub fn with_blob_status(mut self) -> Self {
+        self.service.blob_status = true;
         self
     }
 
@@ -96,17 +104,20 @@ fn checked_request_body(body: Body) -> Body {
 }
 
 type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
+type BlobStatusFrames = Pin<Box<dyn Stream<Item = Result<BlobStatusFrame, Status>> + Send>>;
 
 struct ReadService {
     instance: Instance,
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
+    blob_status: bool,
 }
 
 #[tonic::async_trait]
 impl reads_server::Reads for ReadService {
     type ReadStream = ReadFrames;
+    type BlobStatusStream = BlobStatusFrames;
 
     async fn get_capabilities(
         &self,
@@ -115,7 +126,84 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
+            blob_status: self.blob_status,
         }))
+    }
+
+    async fn blob_status(
+        &self,
+        request: Request<Streaming<BlobStatusInput>>,
+    ) -> Result<Response<BlobStatusFrames>, Status> {
+        use blob_status_end::Result as Terminal;
+        use blob_status_input::Frame as Input;
+        if !self.blob_status {
+            return Ok(Response::new(Box::pin(futures_util::stream::iter([Ok(
+                blob_status_failure(BlobStatusFailure::BlobStatusUnsupported),
+            )]))));
+        }
+        let Ok(permit) = self.reads.clone().try_acquire_owned() else {
+            return Ok(Response::new(Box::pin(futures_util::stream::iter([Ok(
+                blob_status_failure(BlobStatusFailure::BlobStatusLimit),
+            )]))));
+        };
+        let mut input = request.into_inner();
+        let instance = self.instance.clone();
+        let producer = self.producer;
+        let query_lease = InputLease::new(permit);
+        let response = async_stream::try_stream! {
+            let query = match query_lease.next_input(&mut input, |m| m.frame).await? {
+                Some(Input::Query(query)) => query,
+                _ => Err(Status::invalid_argument("expected named blob status query"))?,
+            };
+            let (key, cids) = match query.parse() {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let failure = match error {
+                        ReadError::Unsupported => Ok(BlobStatusFailure::BlobStatusUnsupported),
+                        ReadError::Limit => Ok(BlobStatusFailure::BlobStatusLimit),
+                        ReadError::Denied => Ok(BlobStatusFailure::BlobStatusDenied),
+                        _ => Err(Status::invalid_argument("invalid blob status query")),
+                    }?;
+                    yield blob_status_failure(failure);
+                    return;
+                }
+            };
+            let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
+            let proof_lease = InputLease::new(query_lease.take()?);
+            yield BlobStatusFrame { frame: Some(blob_status_frame::Frame::Challenge(challenge.clone())) };
+            let proof = match proof_lease.next_input(&mut input, |m| m.frame).await? {
+                Some(Input::Signature(signature)) => signature,
+                _ => Err(Status::invalid_argument("expected blob status proof"))?,
+            };
+            let verified = key.verify(&query.transcript(&challenge), &proof).is_ok();
+            proof_lease.check_deadline()?;
+            if !verified {
+                yield blob_status_failure(BlobStatusFailure::BlobStatusDenied);
+                return;
+            }
+            if proof_lease.next_input(&mut input, |m| m.frame).await?.is_some() {
+                Err(Status::invalid_argument("request must end after proof"))?;
+            }
+            drop(input);
+            // Nothing runs independently of the response body. Dropping it
+            // abandons this read and returns the shared read slot.
+            let _permit = proof_lease.take()?;
+            let deadline = Instant::now() + WORK_TIMEOUT;
+            let statuses = match timeout_at(deadline, instance.blob_status_local(&cids)).await {
+                Ok(result) => result.map_err(|error| {
+                    tracing::debug!(error = %error.module(), "v1 blob status observation failed");
+                    Status::internal("blob status observation failed")
+                })?,
+                Err(_) => {
+                    yield blob_status_failure(BlobStatusFailure::BlobStatusLimit);
+                    return;
+                }
+            };
+            yield blob_status_terminal(Terminal::Complete(BlobStatusRows {
+                rows: statuses.into_iter().map(BlobStatusRow::from).collect(),
+            }));
+        };
+        Ok(Response::new(Box::pin(response)))
     }
 
     async fn read(
@@ -136,7 +224,7 @@ impl reads_server::Reads for ReadService {
         let producer = self.producer;
         let query_lease = InputLease::new(permit);
         let response = async_stream::try_stream! {
-            let query = match query_lease.next_input(&mut input).await? {
+            let query = match query_lease.next_input(&mut input, |m| m.frame).await? {
                 Some(read_input::Frame::Query(q)) => q,
                 _ => Err(Status::invalid_argument("expected read query"))?,
             };
@@ -147,7 +235,7 @@ impl reads_server::Reads for ReadService {
             let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
             let proof_lease = InputLease::new(query_lease.take()?);
             yield frame(read_frame::Frame::Challenge(challenge.clone()));
-            let signature = match proof_lease.next_input(&mut input).await? {
+            let signature = match proof_lease.next_input(&mut input, |m| m.frame).await? {
                 Some(read_input::Frame::Signature(signature)) => signature,
                 _ => Err(Status::invalid_argument("expected proof"))?,
             };
@@ -157,7 +245,7 @@ impl reads_server::Reads for ReadService {
                 yield failure(ReadError::Denied)?;
                 return;
             }
-            if proof_lease.next_input(&mut input).await?.is_some() {
+            if proof_lease.next_input(&mut input, |m| m.frame).await?.is_some() {
                 Err(Status::invalid_argument("request must end after proof"))?;
             }
             drop(input);
@@ -213,19 +301,17 @@ impl InputLease {
         Ok(())
     }
 
-    async fn next_input(
+    async fn next_input<T: Send + 'static, F>(
         &self,
-        input: &mut Streaming<ReadInput>,
-    ) -> Result<Option<read_input::Frame>, Status> {
+        input: &mut Streaming<T>,
+        frame: impl FnOnce(T) -> Option<F>,
+    ) -> Result<Option<F>, Status> {
         self.check_deadline()?;
         let message = timeout_at(self.deadline, input.message()).await;
         self.check_deadline()?;
         message
             .map_err(|_| proof_timed_out())??
-            .map(|m| {
-                m.frame
-                    .ok_or_else(|| Status::invalid_argument("unknown input frame"))
-            })
+            .map(|m| frame(m).ok_or_else(|| Status::invalid_argument("unknown input frame")))
             .transpose()
     }
 
@@ -245,6 +331,18 @@ impl Drop for InputLease {
 
 fn proof_timed_out() -> Status {
     Status::deadline_exceeded("read proof timed out")
+}
+
+fn blob_status_terminal(result: blob_status_end::Result) -> BlobStatusFrame {
+    BlobStatusFrame {
+        frame: Some(blob_status_frame::Frame::End(BlobStatusEnd {
+            result: Some(result),
+        })),
+    }
+}
+
+fn blob_status_failure(failure: BlobStatusFailure) -> BlobStatusFrame {
+    blob_status_terminal(blob_status_end::Result::Failure(failure.into()))
 }
 
 fn frame(frame: read_frame::Frame) -> ReadFrame {

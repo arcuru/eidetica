@@ -34,11 +34,80 @@ impl Body for Input {
 }
 
 fn message(frame: read_input::Frame) -> Bytes {
-    let input = ReadInput { frame: Some(frame) };
+    grpc_message(ReadInput { frame: Some(frame) })
+}
+
+fn grpc_message(input: impl Message) -> Bytes {
     let mut data = vec![0];
     data.extend(u32::try_from(input.encoded_len()).unwrap().to_be_bytes());
     input.encode(&mut data).unwrap();
     data.into()
+}
+
+#[tokio::test(start_paused = true)]
+async fn blob_status_reclaims_shared_read_slot_without_response_polling() {
+    use blob_status_input::Frame as BlobInput;
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let service = ReadService {
+        instance,
+        producer: [1; 16],
+        reads: Arc::new(Semaphore::new(1)),
+        admission: None,
+        blob_status: true,
+    };
+    let key = key();
+    let query = BlobStatusQuery {
+        revision: REVISION,
+        public_key: key.public_key().to_prefixed_string(),
+        cids: vec![],
+    };
+    for stalled_after_challenge in [false, true] {
+        let (send, recv) = mpsc::channel(2);
+        send.try_send(Ok(Frame::data(grpc_message(BlobStatusInput {
+            frame: Some(BlobInput::Query(query.clone())),
+        }))))
+        .unwrap();
+        let input = Streaming::new_request(
+            ProstCodec::<BlobStatusFrame, BlobStatusInput>::default().decoder(),
+            checked_request_body(tonic::body::Body::new(Input(recv))),
+            None,
+            Some(MESSAGE_BYTES),
+        );
+        let mut response = service
+            .blob_status(Request::new(input))
+            .await
+            .unwrap()
+            .into_inner();
+        if stalled_after_challenge {
+            let Some(blob_status_frame::Frame::Challenge(challenge)) =
+                response.next().await.unwrap().unwrap().frame
+            else {
+                panic!("expected status challenge");
+            };
+            let proof = key.signing_key().sign(&query.transcript(&challenge));
+            send.try_send(Ok(Frame::data(grpc_message(BlobStatusInput {
+                frame: Some(BlobInput::Signature(proof)),
+            }))))
+            .unwrap();
+        }
+        assert_eq!(service.reads.available_permits(), 0);
+        // Do not poll status again. Capture shares this same admission pool.
+        tokio::time::sleep(PROOF_TIMEOUT + Duration::from_millis(1)).await;
+        let _reclaimed = service.reads.try_acquire().expect("read slot was pinned");
+        drop(send);
+        let resumed = Instant::now();
+        assert_eq!(
+            response.next().await.unwrap().unwrap_err().code(),
+            Code::DeadlineExceeded
+        );
+        assert_eq!(resumed.elapsed(), Duration::ZERO);
+    }
 }
 
 struct Call {
@@ -76,6 +145,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
             count.fetch_add(1, Ordering::Relaxed);
             accept
         })),
+        blob_status: false,
     };
     let (send, recv) = mpsc::channel(3);
     send.try_send(Ok(Frame::data(message(read_input::Frame::Query(query)))))
