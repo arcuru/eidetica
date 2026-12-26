@@ -27,7 +27,7 @@ use tower::util::MapResponseLayer;
 use crate::{
     Database, DatabaseKey, Entry, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
     auth::{
-        DelegationStep, KeyHint, SigKey,
+        AuthError, DelegationStep, KeyHint, SigKey,
         validation::delegation::{MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
     },
     backend::database::InMemory,
@@ -86,6 +86,7 @@ enum EntryReply {
     MissingTerminal,
     EarlyVerdict,
     EarlyFailure,
+    CountProofs(Arc<AtomicUsize>),
     Terminal(Option<entry_result::Outcome>, EntryTail),
 }
 
@@ -349,11 +350,22 @@ impl Script {
                     Err(Status::invalid_argument("expected entry proof"))?;
                     return;
                 };
+                if let EntryReply::CountProofs(calls) = &reply {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                }
                 plan.key.verify(&plan.entry_transcript(&challenge, op, &id), &proof).unwrap();
                 let tail = input.message().await?;
                 assert!(tail.is_none());
-                let EntryReply::Terminal(outcome, tail) = reply else {
-                    return;
+                let (outcome, tail) = match reply {
+                    EntryReply::Terminal(outcome, tail) => (outcome, tail),
+                    EntryReply::CountProofs(_) => {
+                        let outcome = match op {
+                            EntryOp::GetEntry => entry_result::Outcome::Miss(EntryMiss {}),
+                            EntryOp::VerifyEntrySignature => entry_result::Outcome::SignatureValid(false),
+                        };
+                        (Some(outcome), EntryTail::Clean)
+                    }
+                    _ => return,
                 };
                 yield frame(Frame::Result(EntryResult { outcome }));
                 match tail {
@@ -569,6 +581,47 @@ async fn point_operations_negotiate_independently_without_fallback() {
         .await;
     }
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn point_signing_failure_is_incomplete_and_sends_no_proof() {
+    let id = ID::parse(FIXTURE_DB).unwrap();
+    let key = key();
+    for op in [EntryOp::GetEntry, EntryOp::VerifyEntrySignature] {
+        let proofs = Arc::new(AtomicUsize::new(0));
+        let reply = EntryReply::CountProofs(proofs.clone());
+        let script = match op {
+            EntryOp::GetEntry => Script::Entry(reply),
+            EntryOp::VerifyEntrySignature => Script::Verify(reply),
+        };
+        scripted(script, async |client| {
+            let mut attempted = false;
+            let result = client
+                .point_with_signer(op, &key, &id, &id, |_| {
+                    attempted = true;
+                    Err(AuthError::SigningFailed)
+                })
+                .await;
+            assert!(attempted, "the queried endpoint must supply a challenge");
+            assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+
+            // Validate recording, and confirm the next normal RPC still works.
+            match op {
+                EntryOp::GetEntry => {
+                    assert!(client.get_entry(&key, &id, &id).await.unwrap().is_none())
+                }
+                EntryOp::VerifyEntrySignature => {
+                    assert!(!client.verify_entry_signature(&key, &id, &id).await.unwrap())
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            proofs.load(Ordering::Relaxed),
+            1,
+            "only the successful call sends a proof"
+        );
+    }
 }
 
 #[tokio::test]

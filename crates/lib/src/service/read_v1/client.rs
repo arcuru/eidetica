@@ -12,7 +12,7 @@ use tonic::{Response, Streaming, transport::Endpoint};
 use crate::{
     Entry, ID,
     auth::{
-        SigKey,
+        AuthError, SigKey,
         validation::delegation::{MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
     },
     database::DatabaseKey,
@@ -131,6 +131,20 @@ impl ReadClient {
         database: &ID,
         id: &ID,
     ) -> Result<entry_result::Outcome, ReadError> {
+        self.point_with_signer(op, key, database, id, |transcript| {
+            key.signing_key().try_sign(transcript)
+        })
+        .await
+    }
+
+    pub(super) async fn point_with_signer(
+        &self,
+        op: EntryOp,
+        key: &DatabaseKey,
+        database: &ID,
+        id: &ID,
+        sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, AuthError>,
+    ) -> Result<entry_result::Outcome, ReadError> {
         use entry_frame::Frame;
         let supported = match op {
             EntryOp::GetEntry => self.get_entry,
@@ -189,9 +203,8 @@ impl ReadClient {
             }
         };
         self.check_challenge(&challenge)?;
-        let proof = key
-            .signing_key()
-            .sign(&plan.entry_transcript(&challenge, op, &id));
+        let proof =
+            sign(&plan.entry_transcript(&challenge, op, &id)).map_err(|_| ReadError::Incomplete)?;
         timeout_at(
             deadline,
             send.send(EntryInput {
