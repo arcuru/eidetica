@@ -570,6 +570,39 @@ async fn stalled_state_releases_read_budget_and_does_not_block_shutdown() {
 }
 
 #[test]
+fn store_difference_has_no_v1_wire_binding() {
+    // Adding an operation to Query must revisit this fixture.
+    fn known_operation(operation: &query::Operation) {
+        match operation {
+            query::Operation::Capture(_) | query::Operation::State(_) => (),
+        }
+    }
+    let mut q = query(&key(), &ID::parse(FIXTURE_DB).unwrap());
+    known_operation(q.operation.as_ref().unwrap());
+    assert!(matches!(
+        Plan::parse(q.clone()).unwrap().operation,
+        Operation::Capture
+    ));
+    q.require.push(STATE.into());
+    q.operation = Some(query::Operation::State(State {
+        at: Some(Snapshot {
+            tips: vec![FIXTURE_DB.into()],
+        }),
+        store: "x".into(),
+        projection: crate::state::ComputedDoc::PROJECTION.into(),
+    }));
+    known_operation(q.operation.as_ref().unwrap());
+    assert!(matches!(
+        Plan::parse(q.clone()).unwrap().operation,
+        Operation::State { .. }
+    ));
+    // An additional required operation cannot be silently treated as State.
+    // There is no StoreDifference variant in Query to select instead.
+    q.require.push(STATE.into());
+    assert!(matches!(Plan::parse(q), Err(ReadError::Unsupported)));
+}
+
+#[test]
 fn state_proof_binds_store_and_normalized_cut() {
     let challenge = Challenge {
         producer: PRODUCER.to_vec(),

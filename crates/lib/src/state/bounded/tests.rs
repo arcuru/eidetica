@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::{
-    Database, Instance, NewAccount,
+    Database, Instance, NewAccount, Registered,
     auth::{
         AuthKey, DelegatedTreeRef, DelegationStep, KeyHint, Permission, PermissionBounds, SigKey,
         TreeReference, crypto::generate_keypair,
@@ -11,7 +11,7 @@ use crate::{
     constants::INDEX,
     crdt::{Codec, Doc, doc::List},
     database::DatabaseKey,
-    store::{DocStore, Registered},
+    store::{DocStore, PasswordStore},
 };
 
 pub(super) fn limits() -> CaptureLimits {
@@ -407,6 +407,386 @@ async fn capture_caps_and_admission() -> Result<()> {
 }
 
 #[tokio::test]
+async fn bounded_store_difference_refuses_before_read_work() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let context = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let root = db.root_id().clone();
+    let admit = move |database: &ID, operation: StateOperation<'_>| {
+        database != &root || !matches!(operation, StateOperation::StoreDifference { store: "x" })
+    };
+    let reader = reader.with_admission(Some(&admit));
+
+    // The first budget checkpoint would return Limit before touching history.
+    let expired = CaptureLimits {
+        deadline: Instant::now(),
+        ..limits()
+    };
+    for (store, expected) in [("x", StateError::Refused), ("other", StateError::Limit)] {
+        let result = reader
+            .read_store_difference(&context, store, &Snapshot::EMPTY, expired)
+            .await;
+        assert!(
+            matches!(&result, Err(Error::State(error)) if *error == expected),
+            "{store}: expected {expected:?}, got {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_store_difference_limits_the_live_prefix_frontier() -> Result<()> {
+    const WIDTH: usize = 8;
+    let root = Entry::root_builder()
+        .set_subtree_data("x", b"base")
+        .build()?;
+    let siblings = (0..WIDTH)
+        .map(|i| {
+            Entry::builder(root.id())
+                .set_parents(vec![root.id()])
+                .set_height(1)
+                .set_subtree_parents("x", vec![root.id()])
+                .set_subtree_data("x", i.to_le_bytes())
+                .build()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let parents: Vec<_> = siblings.iter().map(Entry::id).collect();
+    let merge = Entry::builder(root.id())
+        .set_parents(parents.clone())
+        .set_height(2)
+        .set_subtree_parents("x", parents)
+        .build()?;
+    let frontier = Snapshot::from([merge.id()]);
+    let mut entries = siblings;
+    entries.extend([merge, root]);
+
+    let limits = CaptureLimits {
+        max_tips: WIDTH,
+        max_edges: 4 * WIDTH,
+        ..limits()
+    };
+    // Both runs can pay for all parent edges and the singleton final frontier.
+    // A prior tip charge leaves too little room to hold all siblings at once.
+    for remaining_tips in [WIDTH, WIDTH - 1] {
+        let mut budget = CaptureBudget(limits, Some(remaining_tips));
+        let ordered = budget.store_order(&mut entries, "x")?;
+        let result = budget.prefix(ordered, "x", &Snapshot::EMPTY);
+        if remaining_tips == WIDTH {
+            assert_eq!(result?, (0, frontier.clone()));
+            assert_eq!(budget.0.max_edges, 0);
+            assert_eq!(budget.1, Some(WIDTH - 1));
+        } else {
+            assert!(
+                matches!(result, Err(Error::State(StateError::Limit))),
+                "{result:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn dotted_store_registration(db: &Database, literal: bool) -> Result<Doc> {
+    let mut row = Doc::new();
+    row.set("type", DocStore::type_id());
+    row.set("config", Doc::new());
+    let mut index = Doc::new();
+    if literal {
+        index.set_literal("plugin.name", row.clone());
+    } else {
+        index.set("plugin.name", row.clone());
+    }
+    // Stage raw Index deltas to model both persisted forms, including a
+    // historical conflict that normal Store registration refuses to create.
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.update_subtree("plugin.name", Doc::new().encode()?)
+        .await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+#[tokio::test]
+async fn bounded_store_difference_accepts_a_literal_dotted_registration() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let registration = dotted_store_registration(&db, true).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("plugin.name.child").await?;
+        Ok(())
+    })
+    .await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let selected = reader
+        .read_store_difference(&cut, "plugin.name", &Snapshot::EMPTY, limits())
+        .await?;
+    assert_eq!(selected.registration, registration);
+    assert!(selected.registration_is_literal);
+    assert_eq!(selected.entries.len(), 1);
+    assert_eq!(
+        selected.frontier,
+        Snapshot::from([selected.entries[0].id()])
+    );
+
+    // A namespace alone is not a competing declaration, but a malformed
+    // type marker still must not make the selector choose a winner.
+    let mut index = Doc::new();
+    index.set("plugin.name.type", Doc::new());
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.commit().await?;
+    let malformed = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert!(matches!(
+        reader
+            .read_store_difference(&malformed, "plugin.name", &Snapshot::EMPTY, limits())
+            .await,
+        Err(Error::State(StateError::UnsupportedProjection))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_difference_refuses_conflicting_dotted_registrations() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let registration = dotted_store_registration(&db, false).await?;
+    let legacy_cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    dotted_store_registration(&db, true).await?;
+    let conflict_cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+
+    // The pinned Index still has only the legacy registration.
+    let selected = reader
+        .read_store_difference(&legacy_cut, "plugin.name", &Snapshot::EMPTY, limits())
+        .await?;
+    assert_eq!(selected.registration, registration);
+    assert!(!selected.registration_is_literal);
+    assert_eq!(&selected.frontier, legacy_cut.snapshot());
+    assert_eq!(selected.entries.len(), 1);
+
+    let conflict = reader
+        .read_store_difference(&conflict_cut, "plugin.name", &Snapshot::EMPTY, limits())
+        .await;
+    assert!(
+        matches!(
+            conflict,
+            Err(Error::State(StateError::UnsupportedProjection))
+        ),
+        "{conflict:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_difference_validates_native_registration_metadata() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let mut index = Doc::new();
+    for (name, field, text) in [
+        ("config-text", "config", "not a Doc"),
+        ("settings-text", "settings", "not a Doc"),
+        ("bad-height", "settings.height_strategy", "not a strategy"),
+        ("legacy-empty", "config", "{}"),
+    ] {
+        let mut row = Doc::new();
+        row.set("type", DocStore::type_id());
+        row.set(field, text);
+        index.set(name, row);
+    }
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.commit().await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let native = db
+        .new_transaction_at(cut.snapshot())
+        .await?
+        .get_index()
+        .await?;
+    for name in ["config-text", "settings-text", "bad-height"] {
+        assert!(native.get_entry(name).await.is_err());
+        let result = reader
+            .read_store_difference(&cut, name, &Snapshot::EMPTY, limits())
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(result, Err(Error::State(StateError::UnsupportedProjection))),
+            "{name}: {result:?}"
+        );
+    }
+    assert_eq!(native.get_entry("legacy-empty").await?.config, Doc::new());
+    let difference = reader
+        .read_store_difference(&cut, "legacy-empty", &Snapshot::EMPTY, limits())
+        .await?;
+    assert_eq!(
+        difference
+            .registration
+            .get("config")
+            .and_then(|v| v.as_text()),
+        Some("{}")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_difference_excludes_rows_inside_store_config() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let name = "plugin.config.child";
+    let mut row = Doc::new();
+    row.set("type", DocStore::type_id());
+    let mut index = Doc::new();
+    index.set("plugin.type", DocStore::type_id());
+    index.set(name, row.clone());
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.commit().await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let config_only = reader
+        .read_store_difference(&cut, name, &Snapshot::EMPTY, limits())
+        .await;
+
+    let mut index = Doc::new();
+    index.set_literal(name, row.clone());
+    let tx = db.new_transaction().await?;
+    tx.update_subtree(INDEX, index.encode()?).await?;
+    tx.update_subtree(name, Doc::new().encode()?).await?;
+    tx.commit().await?;
+    let cut = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    let literal = reader
+        .read_store_difference(&cut, name, &Snapshot::EMPTY, limits())
+        .await;
+    assert!(matches!(
+        config_only,
+        Err(Error::State(StateError::StoreNotFound))
+    ));
+    let literal = literal?;
+    assert_eq!(literal.registration, row);
+    assert_eq!(literal.entries.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn bounded_store_difference_requires_a_closed_replay_prefix() -> Result<()> {
+    let root = Entry::root_builder()
+        .set_subtree_data("x", b"base")
+        .build()?;
+    let sibling = |value: &[u8]| {
+        Entry::builder(root.id())
+            .set_parents(vec![root.id()])
+            .set_height(1)
+            .set_subtree_parents("x", vec![root.id()])
+            .set_subtree_data("x", value.to_vec())
+            .build()
+    };
+    let mut entries = [sibling(b"p")?, sibling(b"q")?, root.clone()];
+    let mut budget = CaptureBudget(limits(), Some(64));
+    let ordered = budget.store_order(&mut entries, "x")?;
+    let both = Snapshot::from([ordered[1].id(), ordered[2].id()]);
+    // The later sibling alone cannot be extended by appending the earlier one.
+    let late = Snapshot::from([ordered[2].id()]);
+    assert_eq!(budget.prefix(ordered, "x", &late)?, (0, both.clone()));
+    let common = Snapshot::from([root.id()]);
+    assert_eq!(budget.prefix(ordered, "x", &common)?, (1, both));
+    assert!(matches!(
+        budget.store_order(&mut entries[1..], "x"),
+        Err(Error::State(StateError::UnavailableHistory))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_store_difference_transfers_only_canonical_encrypted_entries() -> Result<()> {
+    let instance = instance().await?;
+    let (owner, _) = generate_keypair();
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let key = DatabaseKey::new(owner);
+    let reader = StateReader::new(&instance, &key);
+    let password = "test password";
+    let write_noise = |value| {
+        db.with_transaction(move |tx| async move {
+            tx.get_store::<DocStore>("noise")
+                .await?
+                .set("value", value)
+                .await
+        })
+    };
+
+    let tx = db.new_transaction().await?;
+    let mut encrypted = tx.get_store::<PasswordStore<DocStore>>("x").await?;
+    encrypted.initialize(password, Doc::new()).await?;
+    encrypted.inner().await?.set("value", "first").await?;
+    let first = tx.commit().await?;
+    let base = Snapshot::from([first.clone()]);
+    write_noise("between").await?;
+
+    let tx = db.new_transaction().await?;
+    let mut encrypted = tx.get_store::<PasswordStore<DocStore>>("x").await?;
+    encrypted.open(password)?;
+    encrypted.inner().await?.set("value", "later").await?;
+    let later = tx.commit().await?;
+    let frontier = Snapshot::from([later.clone()]);
+    write_noise("after").await?;
+    let context = reader.capture(db.root_id(), ReadScope::Verified).await?;
+    assert_ne!(context.snapshot(), &frontier);
+
+    // Use the committed X entries as the oracle, not another difference read.
+    let backend = instance.require_local_engine()?;
+    let first_entry = backend.get(&first).await?;
+    let later_entry = backend.get(&later).await?;
+    let delta = reader
+        .read_store_difference(&context, "x", &base, limits())
+        .await?;
+    assert_eq!(delta.base, base);
+    assert_eq!(delta.frontier, frontier);
+    assert_eq!(delta.entries.as_slice(), std::slice::from_ref(&later_entry));
+
+    let unchanged = reader
+        .read_store_difference(&context, "x", &frontier, limits())
+        .await?;
+    assert_eq!(unchanged.base, frontier);
+    assert_eq!(unchanged.frontier, frontier);
+    assert!(unchanged.entries.is_empty());
+
+    let empty = Snapshot::default();
+    let cold = reader
+        .read_store_difference(&context, "x", &empty, limits())
+        .await?;
+    assert_eq!(cold.base, empty);
+    assert_eq!(cold.frontier, frontier);
+    assert_eq!(cold.entries, vec![first_entry, later_entry]);
+
+    let mut small = limits();
+    small.max_entries = 1;
+    assert!(matches!(
+        reader
+            .read_store_difference(&context, "x", &frontier, small)
+            .await,
+        Err(Error::State(StateError::Limit))
+    ));
+    let stranger = DatabaseKey::new(generate_keypair().0);
+    assert!(matches!(
+        StateReader::new(&instance, &stranger)
+            .read_store_difference(&context, "x", &frontier, limits())
+            .await,
+        Err(Error::State(StateError::Denied))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn bounded_doc_reads_a_b_a_at_a_pinned_cut_without_walking_the_prefix() -> Result<()> {
     const PREFIX: usize = 64;
     const MAX_ENTRIES: usize = 24;
@@ -781,8 +1161,23 @@ async fn projection_paths_reject_aliases_and_registry_config() -> Result<()> {
                 compare_doc_error(reader, cut, name, StateError::UnsupportedProjection).await;
                 compare_doc_error(outsider, cut, name, StateError::Denied).await;
             }
+            for (name, expected) in [
+                ("a..0", StateError::StoreNotFound),
+                ("list.0", StateError::UnsupportedProjection),
+            ] {
+                let difference = reader
+                    .read_store_difference(cut, name, &Snapshot::EMPTY, limits())
+                    .await;
+                assert!(
+                    matches!(difference, Err(Error::State(err)) if err == expected),
+                    "{name}: {difference:?}"
+                );
+            }
             compare_doc_error(reader, cut, "a.missing", StateError::StoreNotFound).await;
             for name in ["a", "a.0", "config.notes"] {
+                reader
+                    .read_store_difference(cut, name, &Snapshot::EMPTY, limits())
+                    .await?;
                 let native = reader.read_doc(cut, name).await?;
                 let bounded = reader.read_doc_bounded(cut, name, limits()).await?;
                 assert_eq!(bounded.value, native.value);

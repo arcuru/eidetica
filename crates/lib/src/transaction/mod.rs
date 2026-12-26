@@ -146,6 +146,20 @@ pub(crate) trait Encryptor: Send + Sync {
     }
 }
 
+/// Apply one contribution in a replay path, including data-less Store nodes.
+pub(crate) fn merge_store_entry<T: CRDT + Default>(
+    state: &T,
+    entry: &Entry,
+    store: &str,
+    decode: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    let local = match entry.data(store) {
+        Ok(data) => decode(data)?,
+        Err(_) => T::default(),
+    };
+    state.merge(&local)
+}
+
 /// Metadata structure for entries
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EntryMetadata {
@@ -1481,14 +1495,9 @@ impl Transaction {
     {
         let mut result = T::default();
         for entry in entries {
-            let local_data = if let Ok(data) = entry.data(subtree_name) {
-                // Decrypt before deserializing
-                let plaintext = self.decrypt_if_needed(subtree_name, data)?;
-                T::decode(&plaintext)?
-            } else {
-                T::default()
-            };
-            result = result.merge(&local_data)?;
+            result = merge_store_entry(&result, entry, subtree_name, |data| {
+                T::decode(&self.decrypt_if_needed(subtree_name, data)?)
+            })?;
         }
         Ok(result)
     }
@@ -1514,16 +1523,9 @@ impl Transaction {
         for entry_id in entry_ids {
             let entry = self.db.ops().get(entry_id).await?;
 
-            // Get local data for this entry in the subtree
-            let local_data = if let Ok(data) = entry.data(subtree_name) {
-                // Decrypt before deserializing
-                let plaintext = self.decrypt_if_needed(subtree_name, data)?;
-                T::decode(&plaintext)?
-            } else {
-                T::default()
-            };
-
-            state = state.merge(&local_data)?;
+            state = merge_store_entry(&state, &entry, subtree_name, |data| {
+                T::decode(&self.decrypt_if_needed(subtree_name, data)?)
+            })?;
         }
 
         Ok(state)

@@ -450,7 +450,7 @@ fn failure(error: ReadError) -> Result<ReadFrame, Status> {
     Ok(terminal(outcome, None))
 }
 
-fn engine_error(error: crate::Error) -> ReadError {
+pub(super) fn engine_error(error: crate::Error) -> ReadError {
     match error {
         crate::Error::State(StateError::Refused) => ReadError::Refused,
         crate::Error::State(StateError::Denied) => ReadError::Denied,

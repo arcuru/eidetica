@@ -4,8 +4,28 @@
 use super::*;
 use crate::{
     constants::INDEX,
-    state::{ComputedDoc, check_projection},
+    state::{ComputedDoc, check_projection, legacy_store_row},
+    store::Registry,
 };
+
+/// Embedded-engine result, not available as a service v1 operation or a proof
+/// of completeness for an independent replica. Entries are in native Store
+/// replay order and remain intact, including any other Stores they touch.
+#[derive(Debug)]
+pub struct StoreDifference {
+    pub context: ReadContext,
+    pub store: String,
+    /// Registration at the requested cut. Consumers must check compatibility
+    /// with their private reducer and encryption context before extending.
+    pub registration: Doc,
+    /// Whether the row was selected by its literal key. For an undotted name,
+    /// literal and path lookup address the same row.
+    pub registration_is_literal: bool,
+    /// Agreed prefix. Empty means replay from scratch, not an empty root cut.
+    pub base: Snapshot,
+    pub frontier: Snapshot,
+    pub entries: Vec<Entry>,
+}
 
 impl StateReader<'_> {
     /// Plaintext [`Self::read_doc`] with one cumulative input budget. An index
@@ -27,9 +47,135 @@ impl StateReader<'_> {
         context: &ReadContext,
         store: &str,
         limits: ReadLimits,
-        mut on_cut_mask: impl FnMut(bool),
+        on_cut_mask: impl FnMut(bool),
     ) -> Result<ComputedDoc> {
-        self.admit(context.database(), StateOperation::ReadDoc { store })?;
+        self.authorized(
+            context,
+            StateOperation::ReadDoc { store },
+            limits,
+            on_cut_mask,
+            async |read, changed, settings| {
+                let cut = context.snapshot();
+                let unchanged =
+                    |name: &str| changed.as_ref().is_some_and(|names| !names.contains(name));
+                let value = match (store, settings) {
+                    (SETTINGS, Some(doc)) => doc,
+                    (INDEX | SETTINGS, _) => read.fold(cut, store, unchanged(store)).await?,
+                    ("", _) => return Err(StateError::UnsupportedProjection.into()),
+                    _ => {
+                        read.project(cut, store, unchanged(INDEX), unchanged(store))
+                            .await?
+                    }
+                };
+                Ok(ComputedDoc {
+                    context: context.clone(),
+                    store: store.to_owned(),
+                    value,
+                })
+            },
+        )
+        .await
+    }
+
+    /// Select the suffix only if `base` is exactly the frontier of a complete
+    /// replay prefix. Otherwise select the whole Store under the same limits.
+    /// The offered frontier never grants access or attests to consumer state.
+    /// This is an embedded-engine read; service v1 does not expose it.
+    pub async fn read_store_difference(
+        &self,
+        context: &ReadContext,
+        store: &str,
+        base: &Snapshot,
+        limits: ReadLimits,
+    ) -> Result<StoreDifference> {
+        self.authorized(
+            context,
+            StateOperation::StoreDifference { store },
+            limits,
+            |_| {},
+            async |read, changed, _| {
+                if matches!(store, "" | SETTINGS | INDEX) {
+                    return Err(StateError::UnsupportedProjection.into());
+                }
+                charge(read.budget.tips(), base.len())?;
+                let unchanged =
+                    |name: &str| changed.as_ref().is_some_and(|names| !names.contains(name));
+                let (index, mut entries) = read
+                    .selected(
+                        context.snapshot(),
+                        store,
+                        unchanged(INDEX),
+                        unchanged(store),
+                    )
+                    .await?;
+                // Only real legacy registrations can conflict with an exact
+                // literal name. Aliases, config fields and List data do not.
+                let literal = index.get_literal(store);
+                let mut path = store.split('.');
+                let first = path.next().unwrap_or_default();
+                let legacy = if store.contains('.')
+                    && !first.is_empty()
+                    && !path.clone().any(|segment| matches!(segment, "" | "config"))
+                {
+                    match legacy_store_row(&index, first, path) {
+                        // A Doc without a type may just hold descendant Stores.
+                        // A present but malformed type still conflicts.
+                        Ok(Value::Doc(row))
+                            if literal.is_some() && row.get_literal("type").is_none() =>
+                        {
+                            None
+                        }
+                        Ok(row) => Some(row),
+                        Err(StateError::StoreNotFound) => None,
+                        Err(StateError::UnsupportedProjection) if literal.is_some() => None,
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    None
+                };
+                let registration = match (literal, legacy) {
+                    (Some(_), Some(_)) => return Err(StateError::UnsupportedProjection.into()),
+                    (Some(row), None) | (None, Some(row)) => row,
+                    (None, None) => return Err(StateError::StoreNotFound.into()),
+                }
+                .as_doc()
+                .ok_or(StateError::UnsupportedProjection)?;
+                if Registry::decode_row(INDEX, store, registration)
+                    .map_err(|_| StateError::UnsupportedProjection)?
+                    .type_id
+                    .is_empty()
+                {
+                    return Err(StateError::UnsupportedProjection.into());
+                }
+                let (prefix, frontier) = read.budget.prefix(&entries, store, base)?;
+                entries.drain(..prefix);
+                Ok(StoreDifference {
+                    context: context.clone(),
+                    store: store.to_owned(),
+                    registration: registration.clone(),
+                    registration_is_literal: literal.is_some(),
+                    base: if prefix == 0 {
+                        Snapshot::EMPTY
+                    } else {
+                        base.clone()
+                    },
+                    frontier,
+                    entries,
+                })
+            },
+        )
+        .await
+    }
+
+    async fn authorized<T>(
+        &self,
+        context: &ReadContext,
+        operation: StateOperation<'_>,
+        limits: ReadLimits,
+        mut on_cut_mask: impl FnMut(bool),
+        compute: impl AsyncFnOnce(&mut Read<'_>, Option<HashSet<String>>, Option<Doc>) -> Result<T>,
+    ) -> Result<T> {
+        self.admit(context.database(), operation)?;
         let mut budget = CaptureBudget(limits, Some(limits.max_tips));
         budget.checkpoint()?;
         let backend = self
@@ -93,20 +239,7 @@ impl StateReader<'_> {
             } else {
                 None
             };
-            let value = match (store, settings) {
-                (SETTINGS, Some(doc)) => doc,
-                (INDEX | SETTINGS, _) => read.fold(cut, store, unchanged(store)).await?,
-                ("", _) => return Err(StateError::UnsupportedProjection.into()),
-                _ => {
-                    read.project(cut, store, unchanged(INDEX), unchanged(store))
-                        .await?
-                }
-            };
-            Ok(ComputedDoc {
-                context: context.clone(),
-                store: store.to_owned(),
-                value,
-            })
+            compute(&mut read, changed, settings).await
         })
         .await;
         budget
@@ -139,6 +272,45 @@ impl StateReader<'_> {
 }
 
 impl CaptureBudget {
+    // store_order already proved strict heights and complete Store closure.
+    // A prefix ending at C must end with a member of C. Check equality once,
+    // when the last offered tip appears, never just membership or max height.
+    pub(super) fn prefix(
+        &mut self,
+        entries: &[Entry],
+        store: &str,
+        base: &Snapshot,
+    ) -> Result<(usize, Snapshot)> {
+        let tip_allowance = *self.tips();
+        let mut tips = HashSet::new();
+        let mut remaining = base.len();
+        let mut prefix = 0;
+        for (i, entry) in entries.iter().enumerate() {
+            self.checkpoint()?;
+            let parents = entry.subtree_parents(store)?;
+            charge(&mut self.0.max_edges, parents.len())?;
+            for parent in parents {
+                tips.remove(&parent);
+            }
+            // A wide intermediate prefix can collapse to a small final cut.
+            if tips.len() >= tip_allowance {
+                return Err(StateError::Limit.into());
+            }
+            tips.insert(entry.id());
+            if base.binary_search(entry.id_ref()).is_ok() {
+                remaining -= 1;
+                if remaining == 0
+                    && tips.len() == base.len()
+                    && base.iter().all(|id| tips.contains(id))
+                {
+                    prefix = i + 1;
+                }
+            }
+        }
+        charge(self.tips(), tips.len())?;
+        Ok((prefix, Snapshot::new(tips.into_iter().collect())))
+    }
+
     fn tips(&mut self) -> &mut usize {
         self.1.as_mut().expect("explicit reads budget frontier IDs")
     }
@@ -292,6 +464,29 @@ impl Read<'_> {
         }
         self.budget.store_order(&mut entries, store)?;
         Ok(Some(entries))
+    }
+
+    async fn selected(
+        &mut self,
+        cut: &Snapshot,
+        store: &str,
+        index_unchanged: bool,
+        unchanged: bool,
+    ) -> Result<(Doc, Vec<Entry>)> {
+        if let Some(index) = self.indexed(INDEX, index_unchanged).await?
+            && let Some(entries) = self.indexed(store, unchanged).await?
+        {
+            return Ok((self.budget.fold_ordered(&index, INDEX).await?, entries));
+        }
+        let mut entries = self
+            .budget
+            .verified_entries(self.backend, self.tree, cut)
+            .await?;
+        let index = self.budget.store_order(&mut entries, INDEX)?;
+        let registration = self.budget.fold_ordered(index, INDEX).await?;
+        let count = self.budget.store_order(&mut entries, store)?.len();
+        entries.truncate(count);
+        Ok((registration, entries))
     }
 
     async fn project(

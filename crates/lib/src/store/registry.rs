@@ -245,12 +245,16 @@ impl Registry {
                 store: self.inner.name().to_string(),
                 reason: format!("Entry '{name}' metadata is not a Doc"),
             })?;
+        Self::decode_row(self.inner.name(), name, doc)
+    }
 
+    /// Decode a raw row from either a native lookup or a folded Index.
+    pub(crate) fn decode_row(store: &str, name: &str, doc: &Doc) -> Result<RegistryEntry> {
         let type_id = doc
             .get("type")
             .and_then(|v: &doc::Value| v.as_text())
             .ok_or_else(|| StoreError::DeserializationFailed {
-                store: self.inner.name().to_string(),
+                store: store.to_string(),
                 reason: format!("Entry '{name}' missing 'type' field"),
             })?
             .to_string();
@@ -260,7 +264,7 @@ impl Registry {
             Some(doc::Value::Text(s)) if s == "{}" => Doc::new(),
             Some(doc::Value::Text(_)) => {
                 return Err(StoreError::DeserializationFailed {
-                    store: self.inner.name().to_string(),
+                    store: store.to_string(),
                     reason: format!("Entry '{name}' config is a non-empty Text, expected Doc"),
                 }
                 .into());
@@ -275,7 +279,7 @@ impl Registry {
                     settings_value
                         .as_doc()
                         .ok_or_else(|| StoreError::DeserializationFailed {
-                            store: self.inner.name().to_string(),
+                            store: store.to_string(),
                             reason: format!("Entry '{name}' settings is not a Doc"),
                         })?;
 
@@ -284,7 +288,7 @@ impl Registry {
                     Some(strategy_value) => {
                         let json = strategy_value.as_text().ok_or_else(|| {
                             StoreError::DeserializationFailed {
-                                store: self.inner.name().to_string(),
+                                store: store.to_string(),
                                 reason: format!(
                                     "Entry '{name}' height_strategy is not a text value"
                                 ),
@@ -292,7 +296,7 @@ impl Registry {
                         })?;
                         Some(serde_json::from_str(json).map_err(|e| {
                             StoreError::DeserializationFailed {
-                                store: self.inner.name().to_string(),
+                                store: store.to_string(),
                                 reason: format!(
                                     "Failed to parse height_strategy for '{name}': {e}"
                                 ),
