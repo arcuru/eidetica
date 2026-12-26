@@ -39,36 +39,38 @@ pub use crate::context::TestContext;
 // These are the foundation for all test setup. They provide a single point of change
 // for backend matrix testing via TEST_BACKEND env var.
 
-/// Creates a test backend based on TEST_BACKEND env var.
+/// Creates a local, raw backend based on `TEST_BACKEND`.
 ///
 /// Supported values:
-/// - "inmemory" or unset: InMemory backend (default)
-/// - "sqlite": SQLite in-memory backend (requires `sqlite` feature)
-/// - "postgres": PostgreSQL backend (requires `postgres` feature and TEST_POSTGRES_URL)
-/// - "service": RemoteBackend over Unix socket to an in-process daemon
-///   (requires `service` feature and unix)
+/// - `inmemory`, empty, or unset: InMemory backend (default)
+/// - `sqlite`: SQLite in-memory backend (requires the `sqlite` feature)
+/// - `postgres`: isolated PostgreSQL backend (requires the `postgres` feature;
+///   `TEST_POSTGRES_URL` defaults to `postgres://localhost/eidetica_test`)
+/// - `service`: local InMemory, not RPC; use [`test_instance`] and its variants
+///   for service-aware fixtures.
 ///
 /// # Panics
-/// Panics if TEST_BACKEND=sqlite but the `sqlite` feature is not enabled.
-/// Panics if TEST_BACKEND=postgres but the `postgres` feature is not enabled.
-/// Panics if TEST_BACKEND=service but the `service` feature is not enabled or not on unix.
+/// Panics for an unknown selector or if the requested SQL backend is unavailable
+/// or fails to initialize.
 ///
 /// # Example
 /// ```bash
-/// # Run tests with InMemory (default)
-/// cargo test
+/// # Run the integration target with the default selector
+/// cargo test -p eidetica --features testing --test it
 ///
-/// # Run tests with SQLite
-/// TEST_BACKEND=sqlite cargo test --features sqlite
+/// # Run a raw-backend test on SQLite
+/// TEST_BACKEND=sqlite cargo test -p eidetica --features testing,sqlite --test it \
+///   private_cache_admission_is_shared_by_all_builds
 ///
-/// # Run tests with PostgreSQL
+/// # Run the same raw-backend test on PostgreSQL
 /// TEST_BACKEND=postgres TEST_POSTGRES_URL="host=localhost dbname=eidetica_test" \
-///   cargo test --features postgres
+///   cargo test -p eidetica --features testing,postgres --test it \
+///   private_cache_admission_is_shared_by_all_builds
 ///
-/// # Run tests through the service (daemon) RPC layer
-/// TEST_BACKEND=service cargo test --features service
+/// # Run a service-aware test through private Unix RPC (on Unix)
+/// TEST_BACKEND=service cargo test -p eidetica --features testing,service --test it \
+///   test_table_basic_crud_operations
 /// ```
-/// Creates a test backend based on TEST_BACKEND env var
 pub async fn test_backend() -> Box<dyn BackendImpl> {
     match std::env::var("TEST_BACKEND").as_deref() {
         Ok("sqlite") => {
@@ -124,12 +126,11 @@ pub async fn test_backend() -> Box<dyn BackendImpl> {
     }
 }
 
-/// Creates a basic Instance with no users or keys.
+/// Creates a test Instance with a passwordless bootstrap admin.
 ///
-/// Uses a [`FixedClock`] for controllable timestamps in tests.
-/// In service mode (TEST_BACKEND=service), spawns an in-process daemon
-/// over an InMemory backend and returns a connected remote Instance,
-/// authenticated as a bootstrap test user.
+/// On Unix with the `service` feature and `TEST_BACKEND=service`, connects to
+/// a private in-process daemon over its Unix socket. Otherwise it uses local
+/// InMemory with a [`FixedClock`], even in the SQLite and PostgreSQL lanes.
 pub async fn test_instance() -> Instance {
     #[cfg(all(unix, feature = "service"))]
     {
@@ -230,7 +231,7 @@ pub async fn list_accounts(instance: &Instance) -> eidetica::Result<Vec<String>>
 }
 
 /// Spawn an in-process daemon over an InMemory backend, then connect and
-/// authenticate as the auto-bootstrapped `admin`/`admin` user.
+/// authenticate as the passwordless bootstrap user `admin`.
 ///
 /// Each test gets its own daemon + socket directory for isolation.
 /// Cleanup is handled by `Box::leak` — the server, socket dir, and
@@ -271,7 +272,8 @@ async fn test_remote_instance() -> Instance {
 
 /// Creates an Instance with a passwordless user (most common test pattern)
 ///
-/// Returns (Instance, AccountSession) for immediate use with AccountSession API
+/// Uses the same routing as [`test_instance`], then returns the Instance and
+/// AccountSession for the named user.
 pub async fn test_instance_with_user(username: &str) -> (Instance, AccountSession) {
     #[cfg(all(unix, feature = "service"))]
     {
@@ -325,6 +327,8 @@ async fn test_remote_instance_with_user(username: &str) -> (Instance, AccountSes
 }
 
 /// Creates an Instance with a user and key, returning user and key_id for AccountSession API tests.
+///
+/// Uses the same routing as [`test_instance`].
 ///
 /// The key_id is the public key (e.g., "ed25519:abc123...") which is used
 /// as the SigKey when creating databases via AccountSession API.
