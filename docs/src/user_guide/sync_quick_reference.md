@@ -261,7 +261,7 @@ Traced in `crates/lib/src/sync/background/mod.rs`; these schedule attempts and g
 | Retry queue        | Checked every 30 seconds; backoff 2–64 seconds; dropped after 10 attempts |
 | Connection health  | Not implemented                                                           |
 
-Queues are in memory. After a restart, periodic tip comparison recovers unsent entries.
+Queues are in memory. See [Recovering unsent writes after a restart](synchronization_guide.md#recovering-unsent-writes-after-a-restart).
 `instance.flush_sync()` (or `sync.flush()`) processes the queues immediately.
 
 ## Verifying Synced Entries

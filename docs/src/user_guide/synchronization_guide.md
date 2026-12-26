@@ -262,14 +262,30 @@ Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
 - Committed entries are queued for each related peer and sent in batches about every 5 seconds.
   Queued means not acknowledged; the queue is held in memory.
 - Periodic sync runs every 300 seconds by default, or at the smallest `interval_seconds`
-  among tracked databases (checked once a minute). Each round syncs every `Active` peer's
-  related databases in both directions.
+  among tracked databases (checked once a minute). Each round pulls from every `Active` peer
+  for the databases related to that peer.
 - Failed sends enter an in-memory retry queue checked every 30 seconds, with exponential backoff
-  from 2 to 64 seconds. A batch is dropped after 10 attempts. After a restart, periodic DAG
-  comparison, not the queue, recovers unsent entries.
+  from 2 to 64 seconds. A batch is dropped after 10 attempts.
 - There is no connection health check or automatic reconnection beyond these rounds.
 
 These timers schedule attempts; they do not guarantee delivery, ordering or latency.
+
+### Recovering unsent writes after a restart
+
+If a writer restarts before sending a persisted write, its in-memory queues are lost.
+The writer's own periodic pulls only bring entries into the writer. If no new writes occur
+and only the writer pulls, the receiving peer can stay stale indefinitely.
+
+The receiving peer can recover the write by pulling from the writer over a reachable route
+while the writer is serving the database. For a protected database, a periodic pull needs
+read access for the receiver's device key; a grant to its user key alone is not enough.
+If the user key is already authorized, the receiver can use `sync_tree_with_peer_as` with that
+key. The writer can also initiate an authorized ordinary incremental sync, which can send
+missing entries back to the receiver. A bounded historical pull does not send local entries back.
+
+Check the expected value with an ordinary Store read on the receiving peer, as in the
+example above. Waiting for a periodic round or calling `flush_sync()` does not prove
+that the peer received and verified the write.
 
 ### Sync Settings
 

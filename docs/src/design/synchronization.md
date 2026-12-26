@@ -452,7 +452,7 @@ committed entries reach the engine through the shared `SyncQueue`.
 
 - 2^attempts seconds delay (2s to 64s; the first retry waits 2s)
 - Dropped after 10 attempts
-- In memory; periodic tip comparison recovers unsent entries after a restart
+- In memory; see [Recovering unsent writes after a restart](../user_guide/synchronization_guide.md#recovering-unsent-writes-after-a-restart)
 
 #### Error Handling Strategy
 
