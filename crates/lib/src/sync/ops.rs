@@ -588,9 +588,12 @@ impl Sync {
         // Read after taking the cursor lock so concurrent hook tasks cannot
         // regress a checkpoint by processing an older event after a newer one.
         let tree_id = database.root_id();
+        let instance = self.instance()?;
+        if super::utils::require_network_genesis(&instance.get(tree_id).await?).is_err() {
+            return Ok(());
+        }
         let mut cursors = self.write_cursors.lock().await;
-        let latest = self
-            .instance()?
+        let latest = instance
             .require_local_engine()?
             .verified_snapshot(tree_id)
             .await?;
@@ -870,7 +873,10 @@ impl Sync {
             .await
             .map_err(|e| SyncError::BackendError(format!("Failed to get local tips: {e}")))?;
         match backend.get(tree_id).await {
-            Ok(_) => Ok(tips),
+            Ok(genesis) => {
+                super::utils::require_network_genesis(&genesis)?;
+                Ok(tips)
+            }
             Err(error) if error.is_not_found() => {
                 if !tips.is_empty() {
                     warn!(tree_id = %tree_id, "Ignoring orphan tips until the root is bootstrapped");

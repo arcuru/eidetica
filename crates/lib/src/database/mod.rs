@@ -1007,6 +1007,9 @@ impl Database {
     /// [`Self::sync_settings`] again.
     pub async fn set_shared(&self, shared: bool) -> Result<()> {
         self.authorize_sharing().await?;
+        if shared {
+            crate::sync::utils::require_network_genesis(&self.get_entry(self.root_id()).await?)?;
+        }
         let (login_id, account_id) = self.account()?;
         let instance = self.instance()?;
         crate::account::local_state::update(&instance, login_id, |state| {

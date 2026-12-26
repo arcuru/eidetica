@@ -62,7 +62,10 @@ where
                     snapshot,
                     path_snapshots: path_snapshots.clone(),
                 });
-            fetch(scope.tree.clone(), path.clone(), bounds).await
+            match super::utils::require_network_path(instance, &scope.tree, &path).await {
+                Ok(()) => fetch(scope.tree.clone(), path.clone(), bounds).await,
+                Err(error) => Err(error),
+            }
         } else {
             Database::open(instance, &scope.tree).await?.verify().await
         };
@@ -113,6 +116,12 @@ where
             let txn = sync_tree.new_transaction().await?;
             let peers = PeerManager::new(&txn);
             for dependency in &discovered.direct {
+                // Do not install routing or fetch on refusal or read failure.
+                if let Err(error) = super::utils::require_network_root(instance, dependency).await {
+                    required.remove(dependency);
+                    failures.push((dependency.clone(), error));
+                    continue;
+                }
                 peers.add_dependency(&scope.tree, dependency).await?;
             }
             for dependency in required.keys() {
@@ -350,11 +359,16 @@ mod tests {
     #[tokio::test]
     async fn denied_dependency_does_not_stop_independent_fetches() -> Result<()> {
         let (instance, sync, roots) = graph(3).await?;
+        let local = crate::sync::verified_tests::marked_database(&instance).await?;
         let mut fetched = Vec::new();
         let result = acquire(&instance, &sync.sync_tree, &roots[0], None, |tree, _, _| {
             fetched.push(tree.clone());
             std::future::ready(if tree == roots[0] {
-                Ok(blocked(vec![roots[1].clone(), roots[2].clone()]))
+                Ok(blocked(vec![
+                    roots[1].clone(),
+                    roots[2].clone(),
+                    local.root_id().clone(),
+                ]))
             } else if tree == roots[1] {
                 Err(SyncError::PermissionDenied("child denied".into()).into())
             } else {
@@ -365,6 +379,10 @@ mod tests {
         assert!(
             result.is_err(),
             "an unresolved denial must not be reported as complete"
+        );
+        assert!(
+            !fetched.contains(local.root_id()),
+            "local proof must never be requested"
         );
         assert!(
             fetched.contains(&roots[2]),

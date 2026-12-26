@@ -516,15 +516,11 @@ impl BackgroundSync {
                             async move {
                                 debug!(address = ?address, "Sending sync request");
                                 let result = async {
-                                    if let SyncRequest::SendEntries(entries) = request.as_ref() {
-                                        let instance =
-                                            instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-                                        super::utils::require_verified_entries(
-                                            instance.require_local_engine()?.as_ref(),
-                                            entries,
-                                        )
-                                        .await?;
-                                    }
+                                    super::utils::check_outgoing_request(
+                                        &instance.upgrade().ok_or(SyncError::InstanceDropped)?,
+                                        &request,
+                                    )
+                                    .await?;
                                     transport.send_request(&address, &request).await
                                 }
                                 .await;
