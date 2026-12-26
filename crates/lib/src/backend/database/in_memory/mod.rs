@@ -11,6 +11,7 @@ mod traversal;
 use std::{
     any::Any,
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Bound::{Excluded, Included, Unbounded},
     path::Path,
     sync::{
         Mutex, RwLock,
@@ -818,20 +819,24 @@ impl BackendImpl for InMemory {
                 self.cache_touch(&view.namespace_id);
             }
             self.store_state_scan_reads.fetch_add(1, Ordering::Relaxed);
+            let start = range.start.as_deref();
+            let end = range.end.as_deref();
+            let lower = match (start, after) {
+                (start, Some(after)) if start.is_none_or(|start| after >= start) => Excluded(after),
+                (Some(start), _) => Included(start),
+                (None, _) => Unbounded,
+            };
+            // An empty interval can have bounds that BTreeMap::range rejects.
+            if let (Included(key) | Excluded(key), Some(end)) = (lower, end)
+                && key >= end
+            {
+                return Ok(RecordPage::default());
+            }
             let mut records = namespace
                 .records
-                .iter()
-                .filter(|(key, value)| {
-                    value.is_some()
-                        && range
-                            .start
-                            .as_deref()
-                            .is_none_or(|start| key.as_slice() >= start)
-                        && range.end.as_deref().is_none_or(|end| key.as_slice() < end)
-                        && after.is_none_or(|after| key.as_slice() > after)
-                })
-                .take(limit.saturating_add(1))
+                .range::<[u8], _>((lower, end.map_or(Unbounded, Excluded)))
                 .filter_map(|(key, value)| value.clone().map(|value| (key.clone(), value)))
+                .take(limit.saturating_add(1))
                 .collect::<Vec<_>>();
             let has_more = records.len() > limit;
             records.truncate(limit);
