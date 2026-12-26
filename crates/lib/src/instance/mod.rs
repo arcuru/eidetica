@@ -1145,13 +1145,6 @@ impl Instance {
         self.inner.clock.clone()
     }
 
-    // === Backend pass-through methods (pub(crate) for internal use) ===
-
-    /// Get an entry from the backend
-    pub(crate) async fn get(&self, id: &crate::entry::ID) -> Result<crate::entry::Entry> {
-        self.inner.backend.get(id).await
-    }
-
     // === System database accessors ===
 
     /// Get the _users database

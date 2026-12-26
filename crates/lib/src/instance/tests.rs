@@ -131,7 +131,7 @@ async fn test_service_commit_uses_signing_client_clock() -> Result<(), Error> {
     let entry = db.get_entry(&id).await?;
     assert_eq!(entry.committed_at_ms(), Some(2_000));
     assert_eq!(
-        server.get(&id).await?.canonical_bytes()?,
+        server.backend().get(&id).await?.canonical_bytes()?,
         entry.canonical_bytes()?
     );
     assert_eq!(

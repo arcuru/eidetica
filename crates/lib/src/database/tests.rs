@@ -987,8 +987,8 @@ async fn setup_height_test() -> (Instance, Database, PrivateKey, Entry, Entry) {
         store.set("k", format!("v{i}")).await.unwrap();
         ids.push(txn.commit().await.unwrap());
     }
-    let tip = instance.get(&ids[2]).await.unwrap();
-    let parent = instance.get(&ids[1]).await.unwrap();
+    let tip = instance.backend().get(&ids[2]).await.unwrap();
+    let parent = instance.backend().get(&ids[1]).await.unwrap();
     assert_eq!(tip.parents().unwrap(), vec![parent.id()]);
     assert!(
         parent.height() > 0,

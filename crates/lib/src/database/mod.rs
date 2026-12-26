@@ -946,8 +946,8 @@ impl Database {
 
     /// Retrieve the root entry from the backend
     pub async fn get_root(&self) -> Result<Entry> {
-        let instance = self.instance()?;
-        instance.get(&self.root).await
+        let _instance = self.instance()?;
+        self.get_entry(&self.root).await
     }
 
     /// Get a read-only settings store for the database.
@@ -1587,7 +1587,7 @@ impl Database {
         let id = entry_id.into();
         // Route through `self.ops()` so handles built via `Database::create`
         // or `Database::open_remote` read with the per-DB identity from
-        // their `RemoteBackend`. Going through `instance.get(id)` would
+        // their `RemoteBackend`. Going through `instance.backend()` would
         // use the connection's login pubkey, which on a remote instance is
         // denied by the per-tree gate when the login key isn't a member of
         // this tree (e.g. user-tree key created via `AccountSession::add_private_key`
@@ -1606,10 +1606,9 @@ impl Database {
         Ok(entry)
     }
 
-    /// Get multiple entries by ID efficiently.
+    /// Get multiple entries by ID in input order, including duplicates.
     ///
-    /// This method retrieves multiple entries more efficiently than multiple `get_entry()` calls
-    /// by minimizing conversion overhead and pre-allocating the result vector.
+    /// Reads use this handle's identity, just like [`Self::get_entry`], and stop at the first error.
     ///
     /// The method verifies that all entries belong to this database by checking their root IDs.
     /// If any entry exists but belongs to a different database, an error is returned.
@@ -1645,22 +1644,11 @@ impl Database {
         T: std::borrow::Borrow<ID>,
     {
         let ids: Vec<ID> = entry_ids.into_iter().map(|t| t.borrow().clone()).collect();
-        let instance = self.instance()?;
+        let _instance = self.instance()?;
         let mut entries = Vec::with_capacity(ids.len());
 
         for id in ids {
-            let entry = instance.get(&id).await?;
-
-            // Check if the entry belongs to this database
-            if !entry.in_tree(&self.root) {
-                return Err(InstanceError::EntryNotInDatabase {
-                    entry_id: id,
-                    database_id: self.root.clone(),
-                }
-                .into());
-            }
-
-            entries.push(entry);
+            entries.push(self.get_entry(id).await?);
         }
 
         Ok(entries)

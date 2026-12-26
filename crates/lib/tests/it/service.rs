@@ -2842,6 +2842,22 @@ async fn test_open_database_with_non_login_per_database_key() {
         expected.push(embedded.get_entry(id).await.unwrap());
     }
     assert_eq!(embedded.get_tip_entries().await.unwrap(), expected);
+    let expected_root = embedded.get_entry(&root_id).await.unwrap();
+    assert_eq!(embedded.get_root().await.unwrap(), expected_root);
+    let [tip1, tip2] = snapshot.tips() else {
+        panic!("expected two tips");
+    };
+    let batch_ids = [tip2, &root_id, tip1, tip2];
+    let expected_batch = [
+        expected[1].clone(),
+        expected_root.clone(),
+        expected[0].clone(),
+        expected[1].clone(),
+    ];
+    assert_eq!(
+        embedded.get_entries(batch_ids).await.unwrap(),
+        expected_batch
+    );
 
     // Client: log in over the socket (session identity = the login key) and
     // open the database under the per-database key.
@@ -2881,14 +2897,14 @@ async fn test_open_database_with_non_login_per_database_key() {
     let name = database.get_name().await.unwrap();
     assert_eq!(name, "per_db_key_database");
     assert_eq!(database.snapshot().await.unwrap(), snapshot);
-    for entry in &expected {
+    for entry in expected.iter().chain(std::iter::once(&expected_root)) {
         let id = entry.id();
         assert_eq!(database.get_entry(&id).await.unwrap(), *entry);
         let result = instance.backend().get(&id).await;
         assert!(
             matches!(&result, Err(eidetica::Error::Io(e))
                 if e.to_string().contains("[auth::PermissionDenied]")),
-            "login identity must not read the tip: {result:?}"
+            "login identity must not read entry {id}: {result:?}"
         );
     }
     assert_eq!(
@@ -2898,7 +2914,17 @@ async fn test_open_database_with_non_login_per_database_key() {
             .expect("tip hydration must use the per-database key"),
         expected
     );
-    assert_eq!(database.get_entry(&root_id).await.unwrap().id(), root_id);
+    let no_ids: [eidetica::entry::ID; 0] = [];
+    assert!(database.get_entries(no_ids).await.unwrap().is_empty());
+    let root = database.get_root().await;
+    let batch = database.get_entries(batch_ids).await;
+    match (root, batch) {
+        (Ok(root), Ok(batch)) => {
+            assert_eq!(root, expected_root);
+            assert_eq!(batch, expected_batch);
+        }
+        (root, batch) => panic!("per-database reads failed: root={root:?}, batch={batch:?}"),
+    }
     assert!(!database.snapshot().await.unwrap().is_empty());
 
     // Replacing the transaction key does not replace the bound read identity.
