@@ -44,7 +44,7 @@ pub struct ReadServer {
 }
 
 impl ReadServer {
-    /// Bind the protected Unix socket on a locally owned engine.
+    /// Bind the protected Unix socket on a locally owned engine for Capture only.
     pub async fn bind(instance: Instance, path: impl Into<PathBuf>) -> crate::Result<Self> {
         instance.require_local_engine()?;
         Ok(Self {
@@ -54,8 +54,16 @@ impl ReadServer {
                 producer: *uuid::Uuid::new_v4().as_bytes(),
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
+                point_reads: false,
             },
         })
+    }
+
+    /// Enable the bounded GetEntry and VerifyEntrySignature RPCs on this socket.
+    /// Both operations still require current Read and a caller-held signer.
+    pub fn with_point_reads(mut self) -> Self {
+        self.service.point_reads = true;
+        self
     }
 
     /// Supply the engine's independent, nonblocking read admission decision.
@@ -105,6 +113,7 @@ struct ReadService {
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
+    point_reads: bool,
 }
 
 #[tonic::async_trait]
@@ -120,8 +129,8 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
-            get_entry: true,
-            verify_entry_signature: true,
+            get_entry: self.point_reads,
+            verify_entry_signature: self.point_reads,
         }))
     }
 
@@ -129,19 +138,16 @@ impl reads_server::Reads for ReadService {
         &self,
         request: Request<Streaming<EntryInput>>,
     ) -> Result<Response<Self::GetEntryStream>, Status> {
-        Ok(Response::new(
-            self.point(EntryOp::GetEntry, request.into_inner()),
-        ))
+        self.point(EntryOp::GetEntry, request.into_inner())
+            .map(Response::new)
     }
 
     async fn verify_entry_signature(
         &self,
         request: Request<Streaming<EntryInput>>,
     ) -> Result<Response<Self::VerifyEntrySignatureStream>, Status> {
-        Ok(Response::new(self.point(
-            EntryOp::VerifyEntrySignature,
-            request.into_inner(),
-        )))
+        self.point(EntryOp::VerifyEntrySignature, request.into_inner())
+            .map(Response::new)
     }
 
     async fn read(
@@ -272,18 +278,21 @@ fn proof_timed_out() -> Status {
 }
 
 impl ReadService {
-    fn point(&self, op: EntryOp, mut input: Streaming<EntryInput>) -> EntryFrames {
+    fn point(&self, op: EntryOp, mut input: Streaming<EntryInput>) -> Result<EntryFrames, Status> {
         use entry_input::Frame as Input;
+        if !self.point_reads {
+            return Err(Status::unimplemented("Entry point reads are disabled"));
+        }
         let Ok(permit) = self.reads.clone().try_acquire_owned() else {
-            return Box::pin(futures_util::stream::iter([entry_failure(
+            return Ok(Box::pin(futures_util::stream::iter([entry_failure(
                 ReadError::Limit,
-            )]));
+            )])));
         };
         let instance = self.instance.clone();
         let admission = self.admission.clone();
         let producer = self.producer;
         let query_lease = InputLease::new(permit);
-        Box::pin(async_stream::try_stream! {
+        Ok(Box::pin(async_stream::try_stream! {
             let query = match query_lease.next_input(&mut input, |m| m.frame).await? {
                 Some(Input::Query(q)) => q,
                 _ => Err(Status::invalid_argument("expected Entry query"))?,
@@ -321,7 +330,7 @@ impl ReadService {
             }
             let deadline = Instant::now() + WORK_TIMEOUT;
             yield point_result(permit, deadline, evaluate_point(&instance, op, &plan, &id, deadline)).await?;
-        })
+        }))
     }
 }
 

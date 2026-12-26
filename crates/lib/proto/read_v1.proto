@@ -8,6 +8,7 @@ service Reads {
   // Server: Challenge, then Start, then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
+  // Both point RPCs return UNIMPLEMENTED when disabled on this server.
   // Query, RPC-local Challenge, signature and half-close. Exactly one
   // terminal result and OK trailers. Early failure needs no proof.
   rpc GetEntry(stream EntryInput) returns (stream EntryFrame);
