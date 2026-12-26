@@ -145,7 +145,20 @@
 
   # Keep the developer-facing bin-debug package unchanged.
   binDebugArgs = mkBinDebugArgs devArgs;
-  binCiArgs = mkBinDebugArgs ciDevArgs;
+  binCiArgs = let
+    args = mkBinDebugArgs ciDevArgs;
+    itDir = toString ../. + "/crates/lib/tests/it/";
+  in
+    args
+    // {
+      # This leaf builds eidetica-bin without running tests. Keep the Cargo
+      # target entry point, but don't key the binary on its test-only modules.
+      src = lib.cleanSourceWith {
+        inherit (args) src;
+        filter = path: type:
+          !(type == "regular" && lib.hasPrefix itDir path && lib.hasSuffix ".rs" path && path != itDir + "main.rs");
+      };
+    };
 
   docApiArgs = let
     args =
