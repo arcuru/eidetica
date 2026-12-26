@@ -8,6 +8,7 @@ use std::{
 };
 
 use futures_util::{Stream, StreamExt, task::AtomicWaker};
+use prost::bytes::Bytes;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::UnixStream,
@@ -29,7 +30,7 @@ use crate::{
     state::{ReadLimits, StateAdmission, StateError, StateOperation, StateReader},
 };
 
-use super::{ReadError, client::framing::CheckedBody, wire::*};
+use super::{ReadError, car, client::framing::CheckedBody, wire::*};
 
 #[cfg(test)]
 mod tests;
@@ -52,13 +53,13 @@ pub struct ReadServer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
     CaptureOnly,
-    CaptureAndState,
+    CaptureStateAndHistory,
 }
 
 impl ReadServer {
-    /// Bind the protected Unix socket for both Capture and State on a local engine.
+    /// Bind the protected Unix socket for Capture, State and History on a local engine.
     pub async fn bind(instance: Instance, path: impl Into<PathBuf>) -> crate::Result<Self> {
-        Self::bind_mode(instance, path.into(), ReadMode::CaptureAndState).await
+        Self::bind_mode(instance, path.into(), ReadMode::CaptureStateAndHistory).await
     }
 
     /// Bind a Capture-only socket that drains admitted RPCs on shutdown.
@@ -85,7 +86,7 @@ impl ReadServer {
     }
 
     /// Supply the engine's independent, nonblocking admission decision.
-    /// State also checks it before each Data frame and successful completion.
+    /// State and History also check it before each Data frame and successful completion.
     pub fn with_state_admission(mut self, admission: Arc<StateAdmission>) -> Self {
         self.service.admission = Some(admission);
         self
@@ -126,8 +127,8 @@ impl ReadServer {
             );
         match mode {
             ReadMode::CaptureOnly => server.serve_with_incoming_shutdown(incoming, stop).await,
-            ReadMode::CaptureAndState => {
-                // A State stream can be backpressured beyond the work deadline.
+            ReadMode::CaptureStateAndHistory => {
+                // State and History streams can be backpressured beyond the work deadline.
                 let incoming = incoming.map(|socket| {
                     socket.map(|socket| {
                         let mut stop = connections.clone();
@@ -226,13 +227,20 @@ impl reads_server::Reads for ReadService {
         &self,
         _: Request<CapabilityRequest>,
     ) -> Result<Response<Capabilities>, Status> {
-        let state_v1 = self.mode == ReadMode::CaptureAndState;
+        let bulk_reads = self.mode == ReadMode::CaptureStateAndHistory;
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
-            chunk_bytes: if state_v1 { CHUNK_BYTES as u32 } else { 0 },
-            object_bytes: if state_v1 { OBJECT_BYTES as u32 } else { 0 },
-            state_v1,
+            chunk_bytes: if bulk_reads { CHUNK_BYTES as u32 } else { 0 },
+            object_bytes: if bulk_reads { OBJECT_BYTES as u32 } else { 0 },
+            state_v1: bulk_reads,
+            history_v1: bulk_reads,
+            history_bytes: if bulk_reads { HISTORY_BYTES as u64 } else { 0 },
+            history_entries: if bulk_reads {
+                HISTORY_ENTRIES as u32
+            } else {
+                0
+            },
         }))
     }
 
@@ -265,7 +273,7 @@ impl reads_server::Reads for ReadService {
                 Ok(plan) => plan,
                 Err(error) => { yield failure(error)?; return; }
             };
-            if mode == ReadMode::CaptureOnly && matches!(plan.operation, Operation::State { .. }) {
+            if mode == ReadMode::CaptureOnly && !matches!(plan.operation, Operation::Capture) {
                 yield failure(ReadError::Unsupported)?;
                 return;
             }
@@ -335,7 +343,7 @@ impl Budget {
 
 // Keep production demand-driven: no queued Data or Complete can outlive an
 // admission check. Hyper may stop polling entirely, so an independent timer
-// can take and drop the generator (including permit, backend future and Doc).
+// can drop the generator, permit, backend future and any pending Doc or block.
 // Only the response owns it strongly: reset cancels even an unpolled proof.
 fn guard_delivery(body: ReadFrames, mut timer: watch::Receiver<Budget>) -> ReadFrames {
     let shared = Arc::new((Mutex::new(Some(body)), AtomicWaker::new()));
@@ -488,6 +496,17 @@ fn produce<'a>(
         };
         let reader = StateReader::from_proven_signer(instance, plan.key.clone(), &plan.identity)
             .with_admission(admission);
+        // Retain the last phase even if the watchdog drops the engine future.
+        let on_cut_mask = |hide| {
+            budget.send_modify(|budget| budget.phase = if hide { Phase::MaskedCut } else { Phase::Work });
+        };
+        let recheck = |operation| {
+            if admission.is_some_and(|admit| !admit(&plan.database, operation)) {
+                return Err(ReadError::Refused);
+            }
+            check_deadline(limits.deadline)
+        };
+        let data = |bytes: &[u8]| frame(read_frame::Frame::Data(Bytes::copy_from_slice(bytes)));
         let context = match &plan.operation {
             Operation::Capture => {
                 let cut = reader.capture_bounded(&plan.database, limits).await.map_err(engine_error)?;
@@ -496,10 +515,7 @@ fn produce<'a>(
                 context
             }
             Operation::State { at, store } => {
-                let projection = reader.read_doc_bounded_with_cut_mask(&plan.context(at), store, limits, |hide| {
-                    // Retain the last phase even if the watchdog drops the engine future.
-                    budget.send_modify(|budget| budget.phase = if hide { Phase::MaskedCut } else { Phase::Work });
-                })
+                let projection = reader.read_doc_bounded_with_cut_mask(&plan.context(at), store, limits, on_cut_mask)
                     .await.map_err(engine_error)?;
                 let body = encode_doc(&projection.value);
                 drop(projection);
@@ -508,17 +524,49 @@ fn produce<'a>(
                 let context = plan.wire_context(producer, at);
                 yield frame(read_frame::Frame::Start(context.clone()));
                 // The independent admission policy can stop delivery after Start.
-                let recheck = || {
-                    if admission.is_some_and(|admit| !admit(&plan.database, StateOperation::ReadDoc { store })) {
-                        return Err(ReadError::Refused);
-                    }
-                    check_deadline(limits.deadline)
-                };
                 for chunk in body.chunks(CHUNK_BYTES) {
-                    recheck()?;
-                    yield frame(read_frame::Frame::Data(chunk.to_vec()));
+                    recheck(StateOperation::ReadDoc { store })?;
+                    yield data(chunk);
                 }
-                recheck()?;
+                recheck(StateOperation::ReadDoc { store })?;
+                context
+            }
+            Operation::History { at } => {
+                let limits = ReadLimits { max_entries: HISTORY_ENTRIES, max_bytes: HISTORY_BYTES, ..limits };
+                let ids = reader.history_bounded(&plan.database, at, limits, OBJECT_BYTES, on_cut_mask)
+                    .await.map_err(engine_error)?;
+                let backend = instance.require_local_engine().map_err(engine_error)?;
+                let admit = || recheck(StateOperation::History);
+                admit()?;
+                let context = plan.wire_context(producer, at);
+                yield frame(read_frame::Frame::Start(context.clone()));
+                let mut prefix = unsigned_varint::encode::usize_buffer();
+                let header = car::header(at)?;
+                admit()?;
+                yield data(unsigned_varint::encode::usize(header.len(), &mut prefix));
+                admit()?;
+                yield data(&header);
+                // Re-read only authorized IDs, one bounded object at a time.
+                let mut remaining = HISTORY_BYTES;
+                for id in ids {
+                    admit()?;
+                    let (entry, _) = backend.get_bounded(&id, OBJECT_BYTES).await
+                        .map_err(|_| ReadError::UnavailableHistory)?;
+                    if entry.id_ref() != &id { Err(ReadError::UnavailableHistory)?; }
+                    let (cid, bytes) = car::entry_body(&entry)?;
+                    drop(entry);
+                    let length = cid.len() + bytes.len();
+                    remaining = remaining.checked_sub(length).ok_or(ReadError::Limit)?;
+                    admit()?;
+                    yield data(unsigned_varint::encode::usize(length, &mut prefix));
+                    admit()?;
+                    yield data(&cid);
+                    for chunk in bytes.chunks(CHUNK_BYTES) {
+                        admit()?;
+                        yield data(chunk);
+                    }
+                }
+                admit()?;
                 context
             }
         };

@@ -1,30 +1,60 @@
 //! Exercise the opt-in socket even when the integration backend is local.
 
-use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 
 use eidetica::{
-    Database, DatabaseKey, Error, ID, Instance, NewAccount, Snapshot,
-    auth::{AuthKey, KeyHint, Permission, PrivateKey, SigKey},
-    backend::database::InMemory,
+    Database, DatabaseKey, Entry, Error, ID, Instance, NewAccount, Snapshot,
+    auth::{AuthInfo, AuthKey, KeyHint, Permission, PrivateKey, SigKey, verify_entry_signature},
+    backend::{BackendImpl, VerificationStatus, database::InMemory},
     constants::INDEX,
     crdt::{Codec, Doc, doc::List},
     service::read_v1::{ReadClient, ReadError, ReadServer},
     state::{ReadContext, ReadScope, StateError, StateOperation, StateReader},
     store::{DocStore, PasswordStore, Registered, StructuredStore, Table, schema::StructuredType},
 };
-use tokio::{sync::watch, time::timeout};
+use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
-#[tokio::test]
-async fn capture_pins_one_verified_cut_without_granting_a_session()
--> Result<(), Box<dyn std::error::Error>> {
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+const MIB: usize = 1024 * 1024;
+
+fn socket_dir() -> std::io::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-    let path = dir.path().join("read.sock");
+    Ok(dir)
+}
+
+async fn read_instance() -> eidetica::Result<(Instance, DatabaseKey)> {
     let (instance, session) = Instance::create_backend(
         crate::helpers::test_backend().await,
         NewAccount::passwordless("admin"),
     )
     .await?;
+    let admin = DatabaseKey::new(session.get_signing_key(&session.get_default_key()?)?);
+    Ok((instance, admin))
+}
+
+fn run(
+    server: ReadServer,
+) -> (
+    watch::Sender<()>,
+    JoinHandle<Result<(), tonic::transport::Error>>,
+) {
+    let (stop, rx) = watch::channel(());
+    (stop, tokio::spawn(server.run(rx)))
+}
+
+#[tokio::test]
+async fn capture_pins_one_verified_cut_without_granting_a_session() -> TestResult {
+    let dir = socket_dir()?;
+    let path = dir.path().join("read.sock");
+    let (instance, admin) = read_instance().await?;
     let owner = DatabaseKey::new(PrivateKey::generate());
     let member = DatabaseKey::new(PrivateKey::generate());
     let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
@@ -34,8 +64,7 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
     let server = ReadServer::bind(instance.clone(), &path)
         .await?
         .with_state_admission(Arc::new(move |tree, _| tree != &blocked_root));
-    let (stop, rx) = watch::channel(());
-    let task = tokio::spawn(server.run(rx));
+    let (stop, task) = run(server);
     let client = ReadClient::connect(&path).await?;
     assert!(matches!(
         client.capture(&owner, blocked.root_id()).await,
@@ -45,7 +74,6 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
         client.capture(&member, root).await,
         Err(ReadError::Denied)
     ));
-    let admin = DatabaseKey::new(session.get_signing_key(&session.get_default_key()?)?);
     let users = instance
         .backend()
         .get_instance_metadata()
@@ -291,13 +319,12 @@ async fn read_state_classifies_unreached_cut_tips() -> Result<(), Box<dyn std::e
 }
 
 #[tokio::test]
-async fn read_state_delivers_pinned_table_rows() -> Result<(), Box<dyn std::error::Error>> {
+async fn read_state_delivers_pinned_table_rows() -> TestResult {
     const NOISE: usize = 64;
     const CHUNK_BYTES: usize = 64 * 1024;
     const MAX_BYTES: usize = 8 * CHUNK_BYTES;
 
-    let dir = tempfile::tempdir()?;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let dir = socket_dir()?;
     let path = dir.path().join("read.sock");
     let (instance, _) = Instance::create_backend(
         crate::helpers::test_backend().await,
@@ -351,8 +378,7 @@ async fn read_state_delivers_pinned_table_rows() -> Result<(), Box<dyn std::erro
         .with_state_admission(Arc::new(|_, op| {
             !matches!(op, StateOperation::ReadDoc { store: "noise" })
         }));
-    let (stop, rx) = watch::channel(());
-    let task = tokio::spawn(server.run(rx));
+    let (stop, task) = run(server);
     let client = ReadClient::connect(&path).await?;
     let first = client.read_state(&owner, &a, "catalog", MAX_BYTES).await?;
     assert_eq!(
@@ -455,5 +481,280 @@ async fn read_state_delivers_pinned_table_rows() -> Result<(), Box<dyn std::erro
 
     drop((client, stop));
     timeout(Duration::from_secs(5), task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_v1_history_keeps_exact_fork_cut_after_advance() -> TestResult {
+    let dir = socket_dir()?;
+    let path = dir.path().join("read.sock");
+    let (instance, admin) = read_instance().await?;
+    let owner = DatabaseKey::new(PrivateKey::generate());
+    let historical = DatabaseKey::new(PrivateKey::generate());
+    let current = DatabaseKey::new(PrivateKey::generate());
+    let outsider = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let root = db.root_id();
+    let trunk = db.new_transaction().await?;
+    trunk
+        .get_settings()?
+        .set_auth_key(
+            &historical.public_key(),
+            AuthKey::active(None, Permission::Read),
+        )
+        .await?;
+    trunk
+        .get_store::<DocStore>("notes")
+        .await?
+        .set("trunk", "common parent")
+        .await?;
+    let trunk = trunk.commit().await?;
+    let base = Snapshot::from([trunk.clone()]);
+    let a = db.new_transaction_at(&base).await?;
+    let b = db.new_transaction_at(&base).await?;
+    a.get_store::<DocStore>("notes")
+        .await?
+        .set("a", "x".repeat(300_000))
+        .await?;
+    b.get_store::<DocStore>("notes")
+        .await?
+        .set("b", "independent")
+        .await?;
+    let a = a.commit().await?;
+    let b = b.commit().await?;
+
+    let (stop, server) = run(ReadServer::bind(instance.clone(), &path).await?);
+    let client = ReadClient::connect(&path).await?;
+    let cut = client.capture(&owner, root).await?;
+    assert_eq!(cut.at.snapshot(), &Snapshot::from([a.clone(), b.clone()]));
+    assert!(matches!(
+        client.history(&current, &cut.at).await,
+        Err(ReadError::Denied)
+    ));
+    let mut history = client.history(&owner, &cut.at).await?;
+    let first = history.next_entry().await?.unwrap();
+    assert!(first.id_ref() == &a || first.id_ref() == &b);
+
+    let historical_key = historical.public_key();
+    let current_key = current.public_key();
+    db.with_transaction(|tx| async move {
+        let settings = tx.get_settings()?;
+        settings.revoke_auth_key(&historical_key).await?;
+        settings
+            .set_auth_key(&current_key, AuthKey::active(None, Permission::Read))
+            .await
+    })
+    .await?;
+    let latest = client.capture(&current, root).await?;
+    assert_ne!(latest.at.snapshot(), cut.at.snapshot());
+    assert!(matches!(
+        client.history(&historical, &latest.at).await,
+        Err(ReadError::Denied)
+    ));
+    assert!(matches!(
+        client.history(&outsider, &cut.at).await,
+        Err(ReadError::Denied)
+    ));
+
+    let mut entries = vec![first];
+    while let Some(entry) = history.next_entry().await? {
+        entries.push(entry);
+    }
+    assert_eq!(history.finish()?, cut);
+    assert_eq!(entries.len(), 4);
+    for id in [root, &trunk, &a, &b] {
+        let streamed = entries.iter().find(|entry| entry.id_ref() == id).unwrap();
+        let local = db.get_entry(id).await?;
+        assert_eq!(streamed.canonical_bytes()?, local.canonical_bytes()?);
+        verify_entry_signature(streamed, &owner.public_key())?;
+    }
+    // Both current-only and historical-only Read must open the same old cut
+    // after the authority change, never substitute the new frontier.
+    for key in [&historical, &current] {
+        let delivered = client
+            .history(key, &cut.at)
+            .await?
+            .collect_complete()
+            .await?;
+        assert_eq!(delivered.context, cut);
+        assert_eq!(delivered.value.len(), entries.len());
+        assert!(entries.iter().all(|entry| delivered.value.contains(entry)));
+    }
+
+    let users = instance
+        .backend()
+        .get_instance_metadata()
+        .await?
+        .unwrap()
+        .users_db;
+    let users = StateReader::new(&instance, &admin)
+        .capture(&users, ReadScope::Verified)
+        .await?;
+    assert!(matches!(
+        client.history(&admin, &users).await,
+        Err(ReadError::Denied)
+    ));
+    drop((client, stop));
+    timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_v1_history_refusal_and_cancellation_leave_client_reusable() -> TestResult {
+    let dir = socket_dir()?;
+    let path = dir.path().join("read.sock");
+    let instance = crate::helpers::test_local_instance().await;
+    let owner = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("notes")
+            .await?
+            .set("payload", "x".repeat(4 * MIB))
+            .await
+    })
+    .await?;
+    let tip = db.new_transaction().await?;
+    tip.get_store::<DocStore>("notes")
+        .await?
+        .set("tip", "small")
+        .await?;
+    let tip = tip.commit().await?;
+    let cut = StateReader::new(&instance, &owner)
+        .capture(db.root_id(), ReadScope::Verified)
+        .await?;
+
+    let enabled = Arc::new(AtomicBool::new(false));
+    let policy = enabled.clone();
+    let (stop, server) = run(ReadServer::bind(instance, &path)
+        .await?
+        .with_state_admission(Arc::new(move |_, op| {
+            !matches!(op, StateOperation::History) || policy.load(Relaxed)
+        })));
+    let client = ReadClient::connect(&path).await?;
+    let history = || client.history(&owner, &cut);
+    assert!(matches!(history().await, Err(ReadError::Refused)));
+
+    enabled.store(true, Relaxed);
+    let mut stream = history().await?;
+    assert_eq!(stream.next_entry().await?.unwrap().id(), tip);
+    // The small tip arrives while the large parent is still subject to h2 flow
+    // control, so the server cannot complete before it sees the policy change.
+    enabled.store(false, Relaxed);
+    let terminal = loop {
+        match stream.next_entry().await {
+            Ok(Some(_)) => continue,
+            terminal => break terminal,
+        }
+    };
+    assert!(matches!(terminal, Err(ReadError::Refused)));
+    assert!(matches!(stream.finish(), Err(ReadError::Incomplete)));
+
+    enabled.store(true, Relaxed);
+    // Occupy every producer slot so a successful retry proves that dropping
+    // a live body actually freed a slot, not just that a spare slot existed.
+    let mut stalled = Vec::new();
+    for _ in 0..4 {
+        let mut stream = history().await?;
+        assert_eq!(stream.next_entry().await?.unwrap().id(), tip);
+        stalled.push(stream);
+    }
+    assert!(matches!(
+        timeout(Duration::from_secs(5), history()).await?,
+        Err(ReadError::Limit)
+    ));
+    drop(stalled);
+    // A cancelled body must release its producer slot on this same connection.
+    let resumed = timeout(Duration::from_secs(5), async {
+        loop {
+            match history().await {
+                Err(ReadError::Limit) => tokio::task::yield_now().await,
+                result => break result,
+            }
+        }
+    })
+    .await??;
+    let delivered = resumed.collect_complete().await?;
+    assert_eq!(delivered.context.at, cut);
+    assert_eq!(delivered.value.len(), 3);
+    assert_eq!(delivered.value[0].id(), tip);
+    drop((client, stop));
+    timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_v1_history_limits_each_entry_not_the_aggregate_at_64_mib() -> TestResult {
+    async fn append(
+        engine: &dyn BackendImpl,
+        owner: &DatabaseKey,
+        root: &ID,
+        parent: ID,
+        height: u64,
+        size: usize,
+    ) -> eidetica::Result<ID> {
+        let mut delta = Doc::new();
+        delta.set("payload", "x".repeat(size));
+        let mut builder = Entry::builder(root.clone())
+            .add_parent(parent.clone())
+            .set_height(height)
+            .set_subtree_data("notes", delta.encode()?)
+            .set_auth(AuthInfo::from_pubkey(&owner.public_key()));
+        if height > 1 {
+            builder = builder.add_subtree_parent("notes", parent);
+        }
+        let entry = builder.build()?.sign(owner.signing_key())?;
+        let id = entry.id();
+        engine.put(entry).await?;
+        engine
+            .update_verification_status(&id, VerificationStatus::Verified)
+            .await?;
+        Ok(id)
+    }
+
+    let dir = socket_dir()?;
+    let path = dir.path().join("read.sock");
+    let instance = crate::helpers::test_local_instance().await;
+    let owner = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&instance, owner.clone(), Doc::new()).await?;
+    let root = db.root_id();
+    let engine = instance.backend().local_engine().unwrap();
+    // Seed a signed, retained prefix directly so this exercises History's
+    // byte boundaries without repeatedly validating the large fixture on commit.
+    const SMALL_ENTRIES: u64 = 33;
+    let mut tip = root.clone();
+    for height in 1..=SMALL_ENTRIES {
+        tip = append(&*engine, &owner, root, tip, height, 2 * MIB).await?;
+    }
+    let cut = ReadContext::at(root.clone(), db.snapshot().await?, ReadScope::Verified);
+    assert_eq!(cut.snapshot(), &Snapshot::from([tip.clone()]));
+    let (stop, server) = run(ReadServer::bind(instance.clone(), &path).await?);
+    let client = ReadClient::connect(&path).await?;
+    let mut stream = client.history(&owner, &cut).await?;
+    let mut count = 0;
+    let mut bytes = 0;
+    while let Some(entry) = stream.next_entry().await? {
+        let size = entry.canonical_bytes()?.len();
+        assert!(size < 3 * MIB);
+        bytes += size;
+        count += 1;
+    }
+    assert_eq!(stream.finish()?.at, cut);
+    assert_eq!(count, SMALL_ENTRIES + 1);
+    assert!(bytes > 64 * MIB);
+
+    let oversized = append(&*engine, &owner, root, tip, SMALL_ENTRIES + 1, 32 * MIB + 1).await?;
+    let latest = ReadContext::at(root.clone(), db.snapshot().await?, ReadScope::Verified);
+    assert_eq!(latest.snapshot(), &Snapshot::from([oversized]));
+    let result = match client.history(&owner, &latest).await {
+        Ok(mut stream) => {
+            let result = stream.next_entry().await;
+            assert!(matches!(stream.finish(), Err(ReadError::Incomplete)));
+            result
+        }
+        Err(error) => Err(error),
+    };
+    assert!(matches!(result, Err(ReadError::Limit)));
+    drop((client, stop));
+    timeout(Duration::from_secs(5), server).await???;
     Ok(())
 }
