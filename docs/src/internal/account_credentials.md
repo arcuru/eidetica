@@ -239,6 +239,18 @@ The resolver checks the proof against target Auth, including the declared snapsh
 
 The socket remains a filesystem-trusted local API. The combined dashboard unlocks signing keys in daemon memory; the standalone dashboard unlocks them in its own process as a socket client. Neither mode supplies hostile-client isolation, background-device enrollment, or private-key recovery. See the [service security model](service.md#security-model).
 
+## Reserved working database
+
+Native logins still use their own local records. Neither an embedded open nor a service submission can enable working storage by supplying a marker or locator. Only a private test fixture provisions it; there is no image upgrade, migration or new wire operation.
+
+The fixture signs an empty genesis with `_local_account_state` identifying the Instance key and exact Account root. Its only grant delegates to that Account. Two logins for the same Account compete for one private `account-db:<Account ID>` record, not two login slots or one slot shared with a sibling. Publication checks the genesis signer's current Admin again and inserts only if absent. A loser or interrupted attempt leaves an empty, unsyncable root that cannot be edited. A present but unreadable, missing or foreign target is an error, not an invitation to provision a replacement.
+
+Each read selects the Verified working frontier, then checks live Read along the signer's complete Account path. A commit must consume that same frontier with fresh proof. The Instance holds the root and proof locks through publication. A busy proof or a changed cut is a conflict: start a fresh transaction. Ordinary databases still accept causal branches. Historical signatures remain checkable after revocation, but neither raw import nor generic verification can promote a pending working write.
+
+For admitted working writes, InMemory and SQL publish the Entry, Verified status and frontiers together. An error before commit leaves the previous rows readable. If the caller stops waiting during commit, reopen and read the current state before retrying: the entire write may have committed. A pre-existing pending branch still blocks access. Engines without atomic publication cannot accept working writes.
+
+The only data Stores are Tables: key descriptions by public key, signer hints by `(target, public key)`, tracking by target and Identity enrollment by local name. A mapping is not target authority. Defaults, passwords, bundles, private keys and arbitrary preference maps are not row fields. Consumers that need strict deletion must propagate point-read errors before staging a tombstone. The fixture exercises that sequence; row validation alone cannot prove a read took place. Deletion does not erase history.
+
 ## Regression map
 
 - `credential_bundle_tests`: explicit scope, wrong/missing signer, cross-Account locator mismatch, password/tamper/format refusal, rewrap and retained signers.

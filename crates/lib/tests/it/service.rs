@@ -998,6 +998,44 @@ async fn test_get_store_entries_retries_late_parent() -> eidetica::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn native_service_rejects_working_genesis_before_staging() -> eidetica::Result<()> {
+    let (socket, _stop, server, _dir) = start_test_server().await;
+    let (instance, root, identity) = setup_db(&server, &socket, "alice").await;
+    let login = instance.login_account("alice", "").await?;
+    let key = login.get_signing_key(&login.get_default_key()?)?;
+    let settings = server
+        .backend()
+        .get(&root)
+        .await?
+        .data("_settings")?
+        .clone();
+    for marked in [false, true] {
+        let mut builder = Entry::root_builder()
+            .set_subtree_data("_settings", settings.clone())
+            .set_metadata(br#"{"settings_tips":[]}"#);
+        if marked {
+            builder.set_subtree_data_mut("_local_account_state", b"{}");
+        }
+        let entry = builder
+            .build()?
+            .with_auth(|auth| auth.key = identity.clone())
+            .sign(&key)?;
+        let id = entry.id();
+        let submission = remote_conn(&instance)
+            .submit_signed_entry(id.clone(), identity.clone(), entry)
+            .await;
+        if marked {
+            assert!(submission.is_err());
+            assert!(server.backend().get(&id).await.unwrap_err().is_not_found());
+        } else {
+            submission?;
+            server.backend().get(&id).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Exercise `DatabaseOp::SubmitSignedEntry`.
 #[tokio::test]
 async fn test_database_submit_signed_entry() {

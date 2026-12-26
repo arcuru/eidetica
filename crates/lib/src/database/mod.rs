@@ -2078,6 +2078,15 @@ impl Database {
         // handler, release their own lock before calling verify.)
         let guard = instance.tree_lock(self.root_id()).lock_owned().await;
 
+        // Historical validity cannot admit an interrupted working-state write:
+        // it lacks the binding, parent comparison and live authority checks.
+        if crate::account::local_db::genesis(&instance, self.root_id())
+            .await?
+            .is_some()
+        {
+            return Err(AccountError::InvalidLocalState.into());
+        }
+
         // Suppress the access-time auto-verify hook for the whole pass:
         // validation reads the database (delegation → settings → tips) and
         // must not recurse back into verification.
