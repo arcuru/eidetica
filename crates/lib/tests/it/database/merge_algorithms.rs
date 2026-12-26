@@ -44,25 +44,15 @@ async fn test_simple_linear_chain() {
     // - age: "25" (from B, never overridden)
     // - city: "nyc" (from C)
 
-    match final_state.get("counter").unwrap() {
-        Value::Text(v) => assert_eq!(v, "3"),
-        _ => panic!("Expected string for counter"),
-    }
-
-    match final_state.get("name").unwrap() {
-        Value::Text(v) => assert_eq!(v, "alice"),
-        _ => panic!("Expected string for name"),
-    }
-
-    match final_state.get("age").unwrap() {
-        Value::Text(v) => assert_eq!(v, "25"),
-        _ => panic!("Expected string for age"),
-    }
-
-    match final_state.get("city").unwrap() {
-        Value::Text(v) => assert_eq!(v, "nyc"),
-        _ => panic!("Expected string for city"),
-    }
+    assert_map_contains(
+        &final_state,
+        &[
+            ("counter", "3"),
+            ("name", "alice"),
+            ("age", "25"),
+            ("city", "nyc"),
+        ],
+    );
 }
 
 #[tokio::test]
@@ -245,20 +235,14 @@ async fn test_parent_merge_semantics() {
     let final_state = viewer.get_all().await.unwrap();
 
     // Should have both base and child data, with child overriding shared field
-    match final_state.get("base_field").unwrap() {
-        Value::Text(v) => assert_eq!(v, "base_value"),
-        _ => panic!("Expected string for base_field"),
-    }
-
-    match final_state.get("child_field").unwrap() {
-        Value::Text(v) => assert_eq!(v, "child_value"),
-        _ => panic!("Expected string for child_field"),
-    }
-
-    match final_state.get("shared_field").unwrap() {
-        Value::Text(v) => assert_eq!(v, "updated"),
-        _ => panic!("Expected string for shared_field"),
-    }
+    assert_map_contains(
+        &final_state,
+        &[
+            ("base_field", "base_value"),
+            ("child_field", "child_value"),
+            ("shared_field", "updated"),
+        ],
+    );
 }
 
 #[tokio::test]
@@ -334,20 +318,10 @@ async fn test_multiple_reads_consistency() {
 
     // Check that the expected final state is correct
     let final_state = &results[0];
-    match final_state.get("key1").unwrap() {
-        Value::Text(v) => assert_eq!(v, "updated1"),
-        _ => panic!("Expected string for key1"),
-    }
-
-    match final_state.get("key2").unwrap() {
-        Value::Text(v) => assert_eq!(v, "value2"),
-        _ => panic!("Expected string for key2"),
-    }
-
-    match final_state.get("key3").unwrap() {
-        Value::Text(v) => assert_eq!(v, "value3"),
-        _ => panic!("Expected string for key3"),
-    }
+    assert_map_contains(
+        final_state,
+        &[("key1", "updated1"), ("key2", "value2"), ("key3", "value3")],
+    );
 }
 
 #[tokio::test]
@@ -412,50 +386,17 @@ async fn test_incorrect_parent_merging_would_fail() {
     // - Latest values should win for updated fields
     // - No data should be lost
 
-    // Verify all expected fields are present
-    assert!(final_state.get("count").is_some(), "count field missing");
-    assert!(final_state.get("name").is_some(), "name field missing");
-    assert!(final_state.get("status").is_some(), "status field missing");
-    assert!(
-        final_state.get("category").is_some(),
-        "category field missing"
+    assert_map_contains(
+        &final_state,
+        &[
+            ("count", "4"),
+            ("name", "updated"),
+            ("status", "completed"),
+            ("category", "type_a"),
+            ("priority", "high"),
+            ("result", "success"),
+        ],
     );
-    assert!(
-        final_state.get("priority").is_some(),
-        "priority field missing"
-    );
-    assert!(final_state.get("result").is_some(), "result field missing");
-
-    // Verify final values are correct (latest values should win)
-    match final_state.get("count").unwrap() {
-        Value::Text(v) => assert_eq!(v, "4", "count should be final value"),
-        _ => panic!("Expected string for count"),
-    }
-
-    match final_state.get("name").unwrap() {
-        Value::Text(v) => assert_eq!(v, "updated", "name should be updated value"),
-        _ => panic!("Expected string for name"),
-    }
-
-    match final_state.get("status").unwrap() {
-        Value::Text(v) => assert_eq!(v, "completed", "status should be final value"),
-        _ => panic!("Expected string for status"),
-    }
-
-    match final_state.get("category").unwrap() {
-        Value::Text(v) => assert_eq!(v, "type_a", "category should be preserved"),
-        _ => panic!("Expected string for category"),
-    }
-
-    match final_state.get("priority").unwrap() {
-        Value::Text(v) => assert_eq!(v, "high", "priority should be preserved"),
-        _ => panic!("Expected string for priority"),
-    }
-
-    match final_state.get("result").unwrap() {
-        Value::Text(v) => assert_eq!(v, "success", "result should be preserved"),
-        _ => panic!("Expected string for result"),
-    }
 
     // The key insight: with the INCORRECT parent-state merging approach:
     // 1. Each parent state would be computed independently with different ancestry
