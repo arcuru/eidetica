@@ -320,7 +320,9 @@ pub async fn initialize(backend: &SqlxBackend) -> Result<()> {
         let query = if backend.is_sqlite() {
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('blobs', 'blob_pins')"
         } else {
-            "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE oid IN (to_regclass('blobs'), to_regclass('blob_pins'))"
+            "SELECT COUNT(*) FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = current_schema() AND c.relname IN ('blobs', 'blob_pins')"
         };
         let (blob_tables,): (i64,) = sqlx::query_as(query)
             .fetch_one(pool)

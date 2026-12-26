@@ -3847,6 +3847,118 @@ type BlobRow = (
     i64,
 );
 
+#[cfg(feature = "postgres")]
+async fn check_blob_upgrade_with_later_schema(relation: &'static str) {
+    if std::env::var("TEST_BACKEND").as_deref() != Ok("postgres") {
+        return;
+    }
+    let db = TestDatabase::new().await.unwrap();
+    let later = TestDatabase::new().await.unwrap();
+    let schema = db.schema.as_deref().unwrap();
+    let later_schema = later.schema.as_deref().unwrap();
+    let mut url = url::Url::parse(&db.url).unwrap();
+    url.query_pairs_mut()
+        .append_pair("options[search_path]", &format!("{schema},{later_schema}"));
+
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    db.close_backend(backend).await;
+    // v10 is additive: removing its tables and index restores the v9 layout.
+    for statement in [
+        "DROP TABLE blob_pins",
+        "DROP TABLE blobs",
+        "UPDATE schema_version SET version = 9",
+    ] {
+        db.pool.execute(statement).await.unwrap();
+    }
+    let content = db.content().await;
+
+    // SAFETY: relation is one of the two constant names passed by the tests;
+    // both schema identifiers are generated solely from UUIDs.
+    db.pool
+        .execute(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE {relation} (sentinel INTEGER PRIMARY KEY)"
+        )))
+        .await
+        .unwrap();
+    let catalog = db.catalog().await;
+    match SqlxBackend::connect_postgres(url.as_str()).await {
+        Ok(backend) => {
+            db.close_backend(backend).await;
+            panic!("v9 opened with an empty experimental relation in its own schema");
+        }
+        Err(error) => assert!(
+            error
+                .to_string()
+                .contains("unsupported experimental blob layout"),
+            "{error}"
+        ),
+    }
+    assert_eq!(db.versions().await, [(9,)]);
+    assert_eq!(db.catalog().await, catalog);
+    assert_eq!(db.content().await, content);
+
+    db.pool
+        .execute(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {relation} SET SCHEMA {later_schema}"
+        )))
+        .await
+        .unwrap();
+    later
+        .pool
+        .execute(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {relation} VALUES (42)"
+        )))
+        .await
+        .unwrap();
+    let later_catalog = later.catalog().await;
+
+    // The ordinary constructor must use the URL's path, not the isolated test
+    // constructor's single-schema override.
+    let backend = SqlxBackend::connect_postgres(url.as_str())
+        .await
+        .unwrap_or_else(|error| panic!("v9 upgrade blocked by later-schema {relation}: {error}"));
+    let (path,): (String,) = sqlx::query_as("SELECT current_schemas(false)::text")
+        .fetch_one(backend.pool())
+        .await
+        .unwrap();
+    assert_eq!(path, format!("{{{schema},{later_schema}}}"));
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    let data = b"blob in the upgraded schema".to_vec();
+    let cid = crate::ID::from_bytes(&data);
+    backend.put_blob(&cid, data.clone()).await.unwrap();
+    backend.pin_blob("local-owner", "db", &cid).await.unwrap();
+    db.close_backend(backend).await;
+
+    let backend = SqlxBackend::connect_postgres(url.as_str()).await.unwrap();
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(data));
+    assert!(backend.pinned_cids().await.unwrap().contains(&cid));
+    assert_eq!(db.content().await, content);
+    assert_eq!(later.catalog().await, later_catalog);
+    let rows: Vec<(i32,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT sentinel FROM {relation}"
+    )))
+    .fetch_all(&later.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, [(42,)]);
+    db.close_backend(backend).await;
+    db.cleanup().await;
+    later.cleanup().await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn blob_upgrade_with_later_schema_blobs() {
+    check_blob_upgrade_with_later_schema("blobs").await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn blob_upgrade_with_later_schema_blob_pins() {
+    check_blob_upgrade_with_later_schema("blob_pins").await;
+}
+
 #[tokio::test]
 async fn blob_experimental_sql5_refused_without_mutation() {
     let Some(db) = TestDatabase::new().await else {
