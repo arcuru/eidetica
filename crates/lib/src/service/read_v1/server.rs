@@ -100,12 +100,12 @@ impl ReadServer {
         self.service.reads.clone()
     }
 
-    /// Advertise and serve bounded Table pages and deltas on this socket.
+    /// Advertise and serve bounded Table pages and deltas on a Capture-and-State socket.
     ///
-    /// Disabled by default. Enabling Table delivery does not change Capture,
-    /// State, or the signer and admission checks required for reads.
+    /// Disabled by default and has no effect on a Capture-only socket. Enabling
+    /// Table delivery does not change the signer or admission checks for reads.
     pub fn with_table_delivery(mut self) -> Self {
-        self.service.table_delivery = true;
+        self.service.table_delivery = self.service.mode == ReadMode::CaptureAndState;
         self
     }
 
@@ -280,7 +280,7 @@ impl reads_server::Reads for ReadService {
                 Ok(plan) => plan,
                 Err(error) => { yield failure(error)?; return; }
             };
-            if mode == ReadMode::CaptureOnly && matches!(plan.operation, Operation::State { .. }) {
+            if mode == ReadMode::CaptureOnly && !matches!(plan.operation, Operation::Capture) {
                 yield failure(ReadError::Unsupported)?;
                 return;
             }

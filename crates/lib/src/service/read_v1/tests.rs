@@ -122,7 +122,7 @@ async fn prove(
 }
 
 #[tokio::test]
-async fn capture_only_rejects_raw_state_and_drains_capture() {
+async fn capture_only_rejects_raw_state_and_table_and_drains_capture() {
     let (instance, _) =
         Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
             .await
@@ -148,13 +148,19 @@ async fn capture_only_rejects_raw_state_and_drains_capture() {
         store: "fixture".into(),
         projection: ComputedDoc::PROJECTION.into(),
     }));
-    assert!(Plan::parse(state.clone()).is_ok());
+    let mut page = table_query(capture.clone(), TableMode::Page);
+    table(&mut page).selection.as_mut().unwrap().target = Some(at.clone());
+    let mut delta = table_query(capture.clone(), TableMode::Delta);
+    let selection = table(&mut delta).selection.as_mut().unwrap();
+    selection.target = Some(at.clone());
+    selection.base = Some(at.clone());
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let server = ReadServer::bind_capture_only(instance, &path)
         .await
-        .unwrap();
+        .unwrap()
+        .with_table_delivery();
     let (stop, shutdown) = watch::channel(());
     let mut task = tokio::spawn(server.run(shutdown));
     timeout(Duration::from_secs(5), async {
@@ -170,20 +176,28 @@ async fn capture_only_rejects_raw_state_and_drains_capture() {
         assert!(!caps.state_v1);
         assert_eq!((caps.chunk_bytes, caps.object_bytes), (0, 0));
 
-        // Send a valid State query directly, ignoring the capability reply.
-        let mut denied = rpc
-            .read(tokio_stream::iter([ReadInput {
-                frame: Some(read_input::Frame::Query(state)),
-            }]))
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(matches!(
-            denied.message().await.unwrap().unwrap().frame,
-            Some(read_frame::Frame::End(end))
-                if end.outcome == i32::from(Outcome::Unsupported) && end.context.is_none()
-        ));
-        assert!(denied.message().await.unwrap().is_none());
+        // Bypass capability negotiation. Valid queries must be refused before proof.
+        for query in [state, page, delta] {
+            assert!(Plan::parse(query.clone()).is_ok());
+            let (send, recv) = mpsc::channel(1);
+            send.try_send(ReadInput {
+                frame: Some(read_input::Frame::Query(query)),
+            })
+            .unwrap();
+            let mut denied = rpc
+                .read(ReceiverStream::new(recv))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                denied.message().await.unwrap().unwrap().frame,
+                Some(read_frame::Frame::End(end))
+                    if end.outcome == i32::from(Outcome::Unsupported) && end.context.is_none()
+            ));
+            assert!(denied.message().await.unwrap().is_none());
+            drop(send);
+        }
+        assert!(!caps.table_v1);
 
         let plan = Plan::parse(capture.clone()).unwrap();
         let (send, recv) = mpsc::channel(1);
