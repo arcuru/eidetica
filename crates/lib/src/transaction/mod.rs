@@ -166,6 +166,14 @@ pub(crate) struct EntryMetadata {
     ts: Option<u64>,
 }
 
+/// One Store's commit delta and derived scan index. A page or frozen
+/// transaction pins both through the same Arc while a writer uses copy-on-write.
+#[derive(Clone, Default)]
+struct StagedRecords {
+    logical: RecordMutations,
+    physical: RecordMutations,
+}
+
 /// Represents a single, atomic transaction for modifying a `Database`.
 ///
 /// An `Transaction` encapsulates a mutable `EntryBuilder` being constructed. Users interact with
@@ -202,8 +210,7 @@ pub struct Transaction {
     /// `Registry::new` → `DocStore::load`) and `Store::register`'s own
     /// `_index` updates — bypass `get_store` and remain unaffected.
     system_subtrees_locked: Arc<AtomicBool>,
-    record_mutations: Arc<Mutex<HashMap<String, RecordMutations>>>,
-    logical_record_mutations: Arc<Mutex<HashMap<String, RecordMutations>>>,
+    staged_records: Arc<Mutex<HashMap<String, Arc<StagedRecords>>>>,
     record_views: Arc<Mutex<HashMap<String, RecordView>>>,
     /// Captured Store boundaries which declined optional retention.
     record_bypass: Arc<Mutex<HashSet<String>>>,
@@ -281,8 +288,7 @@ impl Transaction {
             provided_signing_key: None,
             encryptors: Arc::new(Mutex::new(HashMap::new())),
             system_subtrees_locked: Arc::new(AtomicBool::new(false)),
-            record_mutations: Arc::new(Mutex::new(HashMap::new())),
-            logical_record_mutations: Arc::new(Mutex::new(HashMap::new())),
+            staged_records: Arc::default(),
             record_views: Arc::new(Mutex::new(HashMap::new())),
             record_bypass: Arc::new(Mutex::new(HashSet::new())),
             native_writers: Arc::default(),
@@ -611,6 +617,10 @@ impl Transaction {
         }
     }
 
+    fn staged_records_snapshot(&self, store: &str) -> Option<Arc<StagedRecords>> {
+        self.staged_records.lock().unwrap().get(store).cloned()
+    }
+
     pub(crate) fn stage_record(
         &self,
         store: &str,
@@ -626,32 +636,32 @@ impl Transaction {
         let Some(key) = projection.normalize_record_key(&key)? else {
             return Ok(());
         };
+        // The builder lock keeps the Store stable while preparing the write.
+        // Release our snapshot before publishing so it doesn't force a copy.
+        let physical_key = self.physical_record_key(store, &key)?;
+        let mut conflicts = Vec::new();
+        if let Some(staged) = self.staged_records_snapshot(store) {
+            for existing in staged.logical.keys() {
+                if projection.staged_keys_conflict(existing, &key) {
+                    conflicts.push((existing.clone(), self.physical_record_key(store, existing)?));
+                }
+            }
+        }
+        let physical_value = value
+            .as_deref()
+            .map(|value| self.encrypt_record(store, &key, value))
+            .transpose()?;
+
         // The delta is encoded after freeze, but its writer must freeze now.
         self.track_native_writer(store, writer);
-        let conflicting_keys = {
-            let mut staged = self.logical_record_mutations.lock().unwrap();
-            let mutations = staged.entry(store.to_string()).or_default();
-            let conflicting_keys = mutations
-                .keys()
-                .filter(|staged_key| projection.staged_keys_conflict(staged_key, &key))
-                .cloned()
-                .collect::<Vec<_>>();
-            mutations.retain(|staged_key, _| !conflicting_keys.contains(staged_key));
-            mutations.insert(key.clone(), value.clone());
-            conflicting_keys
-        };
-        let physical_key = self.physical_record_key(store, &key)?;
-        let conflicting_physical_keys = conflicting_keys
-            .iter()
-            .map(|key| self.physical_record_key(store, key))
-            .collect::<Result<Vec<_>>>()?;
-        let value = value
-            .map(|value| self.encrypt_record(store, &key, &value))
-            .transpose()?;
-        let mut record_mutations = self.record_mutations.lock().unwrap();
-        let mutations = record_mutations.entry(store.to_string()).or_default();
-        mutations.retain(|staged_key, _| !conflicting_physical_keys.contains(staged_key));
-        mutations.insert(physical_key, value);
+        let mut staged = self.staged_records.lock().unwrap();
+        let mutations = Arc::make_mut(staged.entry(store.to_string()).or_default());
+        for (logical, physical) in conflicts {
+            mutations.logical.remove(&logical);
+            mutations.physical.remove(&physical);
+        }
+        mutations.logical.insert(key, value);
+        mutations.physical.insert(physical_key, physical_value);
         Ok(())
     }
 
@@ -664,11 +674,12 @@ impl Transaction {
         let Some(key) = projection.normalize_record_key(key)? else {
             return Ok(None);
         };
-        if let Some(mutations) = self.logical_record_mutations.lock().unwrap().get(store) {
-            if let Some(value) = mutations.get(&key) {
+        if let Some(staged) = self.staged_records_snapshot(store) {
+            if let Some(value) = staged.logical.get(&key) {
                 return Ok(value.clone());
             }
-            if mutations
+            if staged
+                .logical
                 .keys()
                 .any(|staged_key| projection.staged_key_shadows_cached(staged_key, &key))
             {
@@ -711,16 +722,11 @@ impl Transaction {
         let Some(key) = projection.normalize_record_key(key)? else {
             return Ok(false);
         };
-        Ok(self
-            .logical_record_mutations
-            .lock()
-            .unwrap()
-            .get(store)
-            .is_some_and(|mutations| {
-                mutations.iter().any(|(staged_key, value)| {
-                    value.is_some() && projection.staged_key_descends_from(staged_key, &key)
-                })
-            }))
+        Ok(self.staged_records_snapshot(store).is_some_and(|staged| {
+            staged.logical.iter().any(|(staged_key, value)| {
+                value.is_some() && projection.staged_key_descends_from(staged_key, &key)
+            })
+        }))
     }
 
     pub(crate) async fn record_scan(
@@ -763,21 +769,9 @@ impl Transaction {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<crate::backend::RecordPage> {
-        let logical_mutations = self
-            .logical_record_mutations
-            .lock()
-            .unwrap()
-            .get(store)
-            .cloned()
-            .unwrap_or_default();
-        let mutations = self
-            .record_mutations
-            .lock()
-            .unwrap()
-            .get(store)
-            .cloned()
-            .unwrap_or_default();
-        let mut merged = mutations
+        let staged = self.staged_records_snapshot(store).unwrap_or_default();
+        let mut merged = staged
+            .physical
             .iter()
             .filter(|(key, value)| {
                 value.is_some() && after.is_none_or(|after| key.as_slice() > after)
@@ -808,7 +802,7 @@ impl Transaction {
             };
             for (physical_key, value) in page.records {
                 let (logical_key, _) = self.decrypt_record(store, &physical_key, &value)?;
-                if !logical_mutations.keys().any(|staged_key| {
+                if !staged.logical.keys().any(|staged_key| {
                     projection.staged_key_shadows_cached(staged_key, &logical_key)
                 }) {
                     merged.insert(physical_key, value);
@@ -879,16 +873,11 @@ impl Transaction {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<crate::backend::RecordPage> {
+        let staged = self.staged_records_snapshot(store).unwrap_or_default();
         let state = self.record_history_doc(store).await?;
         let mut projected = RecordMutations::new();
         projection.project_delta(&state, &mut projected)?;
-        let mutations = self
-            .logical_record_mutations
-            .lock()
-            .unwrap()
-            .get(store)
-            .cloned()
-            .unwrap_or_default();
+        let mutations = &staged.logical;
         let mut records = projected
             .into_iter()
             .filter_map(|(key, value)| value.map(|value| (key, value)))
@@ -901,10 +890,10 @@ impl Transaction {
         for (key, value) in mutations {
             match value {
                 Some(value) => {
-                    records.insert(key, value);
+                    records.insert(key.clone(), value.clone());
                 }
                 None => {
-                    records.remove(&key);
+                    records.remove(key);
                 }
             }
         }
@@ -1567,9 +1556,9 @@ impl Transaction {
     async fn commit_inner(mut self, guard: Option<tokio::sync::OwnedMutexGuard<()>>) -> Result<ID> {
         let structured = self.freeze_staging()?;
         {
-            let staged = self.logical_record_mutations.lock().unwrap().clone();
+            let staged = self.staged_records.lock().unwrap().clone();
             for (store, mutations) in staged {
-                let delta = crate::store::table::encode_entry_delta(&mutations)?;
+                let delta = crate::store::table::encode_entry_delta(&mutations.logical)?;
                 self.update_subtree(store, delta.encode()?).await?;
             }
         }
