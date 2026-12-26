@@ -773,6 +773,7 @@ async fn capture_denies_replayed_proof_before_admission() {
     let server = ReadServer::bind(instance, &path)
         .await
         .unwrap()
+        .with_snapshot_watches()
         .with_state_admission(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
             true
@@ -893,6 +894,53 @@ async fn capture_denies_replayed_proof_before_admission() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn default_bind_rejects_raw_watch_without_reading_input() {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path).await.unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+
+    timeout(Duration::from_secs(5), async {
+        let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = reads_client::ReadsClient::new(channel);
+        let capabilities = client
+            .get_capabilities(CapabilityRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        // Bypass SDK capability negotiation and keep input open without a query.
+        let (send, recv) = mpsc::channel(1);
+        let error = client
+            .watch_snapshot(ReceiverStream::new(recv))
+            .await
+            .expect_err("disabled RPC must return status before opening a response stream");
+        drop(send);
+        assert_eq!(error.code(), tonic::Code::Unimplemented);
+        assert!(!capabilities.snapshot_watches);
+    })
+    .await
+    .unwrap();
+
+    drop(stop);
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 struct GatedCapture {
     instance: Instance,
     owner: DatabaseKey,
@@ -925,6 +973,7 @@ async fn gated_capture(path: &std::path::Path) -> GatedCapture {
     let server = ReadServer::bind(instance.clone(), path)
         .await
         .unwrap()
+        .with_snapshot_watches()
         .with_capture_gate(Arc::new(move |root| {
             let pause = if root == &target {
                 gate.lock().unwrap().take()

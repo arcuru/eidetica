@@ -49,7 +49,12 @@ async fn watch_wakes_capture_without_advancing_the_callers_checkpoint() -> TestR
     }
     let db = Database::open(&instance, root).await?.with_key(owner);
     let (stop, rx) = watch::channel(());
-    let server = tokio::spawn(ReadServer::bind(instance.clone(), &path).await?.run(rx));
+    let server = tokio::spawn(
+        ReadServer::bind(instance.clone(), &path)
+            .await?
+            .with_snapshot_watches()
+            .run(rx),
+    );
     let client = ReadClient::connect(&path).await?;
     let mut verified = client
         .watch_snapshot(&reader, root, ReadScope::Verified)
@@ -127,6 +132,7 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
     let blocked_root = blocked.root_id().clone();
     let server = ReadServer::bind(instance.clone(), &path)
         .await?
+        .with_snapshot_watches()
         .with_state_admission(Arc::new(move |tree, _| tree != &blocked_root));
     let (stop, rx) = watch::channel(());
     let task = tokio::spawn(server.run(rx));

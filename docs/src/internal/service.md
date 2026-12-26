@@ -58,10 +58,14 @@ SDK pins the socket generation and the advertised producer; this identifies a
 serving incarnation, not a portable credential. Capture proves the caller's
 signer and returns one bounded, Verified database-root cut.
 
-If the socket advertises `snapshot_watches`, `WatchSnapshot` uses its own call
-and proof, binding the watch scope in the signature. Each `ReadServer` has four
-watch slots shared across all connections, separate from Capture slots. A call
-reserves a slot before reading the query or verifying proof. After proof,
+`ReadServer::bind` serves Capture only, including when used by `daemon --read-v1`.
+A library host can call `ReadServer::with_snapshot_watches` to advertise
+`snapshot_watches` and serve `WatchSnapshot`. Otherwise the SDK returns
+`Unsupported`, and the RPC returns gRPC `UNIMPLEMENTED` without reading input.
+`WatchSnapshot` uses its own call and proof, binding the watch scope in the
+signature. An opted-in server has four watch slots shared across all connections,
+separate from Capture slots. A call reserves a slot before reading the query or
+verifying proof. After proof,
 registration runs bounded Capture, including the optional `StateAdmission`
 check for `StateOperation::Capture` (`Refused` if rejected) and current Verified
 Read. Under the tree lock, the server rechecks the Verified cut before installing

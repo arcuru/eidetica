@@ -82,7 +82,7 @@ async fn challenge(instance: Instance, accept: bool, is_watch: bool) -> Call {
     let watches = WatchOwner::new();
     let (stop, shutdown) = watch::channel(());
     let service = ReadService {
-        watches: watches.0.clone(),
+        watches: Some(watches.0.clone()),
         shutdown,
         capture_gate: None,
         instance,

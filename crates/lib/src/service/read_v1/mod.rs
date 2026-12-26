@@ -1,9 +1,10 @@
 //! Opt-in read-only service v1 over a Unix domain socket.
 //!
 //! This adapter does not replace `Instance::connect` or expose login, writes
-//! or peer operations. Capture and WatchSnapshot each prove a caller-held signer. Results
-//! identify the serving incarnation within the locally trusted socket, not an
-//! independently authenticated remote or an independently verified replica.
+//! or peer operations. Capture and opt-in snapshot watches each prove a
+//! caller-held signer. Results identify the serving incarnation within the
+//! locally trusted socket, not an independently authenticated remote or an
+//! independently verified replica.
 
 mod client;
 mod server;

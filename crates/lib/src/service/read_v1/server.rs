@@ -43,22 +43,30 @@ const CAPTURE_EDGES: usize = 8192;
 pub struct ReadServer {
     socket: BoundSocket,
     instance: Instance,
+    snapshot_watches: bool,
     admission: Option<Arc<StateAdmission>>,
     #[cfg(test)]
     capture_gate: Option<CaptureGate>,
 }
 
 impl ReadServer {
-    /// Bind the protected Unix socket on a locally owned engine.
+    /// Bind a Capture-only Unix socket on a locally owned engine.
     pub async fn bind(instance: Instance, path: impl Into<PathBuf>) -> crate::Result<Self> {
         instance.require_local_engine()?;
         Ok(Self {
             socket: BoundSocket::bind(path.into()).await?,
             instance,
+            snapshot_watches: false,
             admission: None,
             #[cfg(test)]
             capture_gate: None,
         })
+    }
+
+    /// Advertise and serve snapshot watches on this socket in addition to Capture.
+    pub fn with_snapshot_watches(mut self) -> Self {
+        self.snapshot_watches = true;
+        self
     }
 
     /// Supply the engine's independent, nonblocking Capture admission decision.
@@ -80,7 +88,7 @@ impl ReadServer {
             instance: self.instance,
             producer: *uuid::Uuid::new_v4().as_bytes(),
             reads: Arc::new(Semaphore::new(ACTIVE_READS)),
-            watches: watches.0.clone(),
+            watches: self.snapshot_watches.then(|| watches.0.clone()),
             shutdown: shutdown.clone(),
             admission: self.admission,
             #[cfg(test)]
@@ -251,7 +259,7 @@ struct ReadService {
     instance: Instance,
     producer: [u8; 16],
     reads: Arc<Semaphore>,
-    watches: Arc<WatchSlots>,
+    watches: Option<Arc<WatchSlots>>,
     shutdown: watch::Receiver<()>,
     admission: Option<Arc<StateAdmission>>,
     #[cfg(test)]
@@ -270,7 +278,7 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
-            snapshot_watches: true,
+            snapshot_watches: self.watches.is_some(),
         }))
     }
 
@@ -298,7 +306,11 @@ impl ReadService {
         // Reserve before waiting on untrusted input, without letting quiet
         // watches occupy slots for finite reads (or vice versa).
         let reservation = if watch {
-            self.watches.reserve()?.map(|lease| (None, Some(lease)))
+            let watches = self
+                .watches
+                .as_ref()
+                .ok_or_else(|| Status::unimplemented("snapshot watches are disabled"))?;
+            watches.reserve()?.map(|lease| (None, Some(lease)))
         } else {
             self.reads
                 .clone()
