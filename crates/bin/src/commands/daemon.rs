@@ -81,7 +81,13 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let socket_path = args.socket.clone().unwrap_or_else(default_socket_path);
     #[cfg(feature = "service-read-v1")]
     if args.read_v1 {
-        return run_read_v1(instance, &socket_path, &args.backend_config).await;
+        return run_read_v1(
+            instance,
+            &socket_path,
+            &args.backend_config,
+            args.read_v1_state,
+        )
+        .await;
     }
     let server = ServiceServer::bind(instance.clone(), &socket_path).await?;
 
@@ -297,12 +303,17 @@ async fn run_read_v1(
     instance: Instance,
     socket_path: &std::path::Path,
     backend_config: &BackendConfig,
+    state: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use eidetica::service::read_v1::ReadServer;
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
-    let server = ReadServer::bind_capture_only(instance.clone(), socket_path).await?;
+    let server = if state {
+        ReadServer::bind(instance.clone(), socket_path).await?
+    } else {
+        ReadServer::bind_capture_only(instance.clone(), socket_path).await?
+    };
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
     let mut listener =
         tokio::spawn(async move { server.run(shutdown_rx).await.map_err(|e| e.to_string()) });
@@ -474,6 +485,8 @@ mod tests {
             command: None,
             #[cfg(feature = "service-read-v1")]
             read_v1: false,
+            #[cfg(feature = "service-read-v1")]
+            read_v1_state: false,
             sync_tickets: Vec::new(),
             http_sync_bind: None,
             socket: Some(socket.to_path_buf()),

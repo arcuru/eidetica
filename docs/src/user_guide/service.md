@@ -62,16 +62,27 @@ The daemon prints its socket path on startup and runs until interrupted (SIGINT/
 ### Opt-in read-only v1 endpoint
 
 Build the CLI with `cargo build -p eidetica-bin --features service-read-v1` and
-start it with `eidetica daemon --read-v1` against an initialized backend. This
-serves only authenticated Capture through `eidetica::service::read_v1::ReadClient`
-on the protected Unix socket selected by `--socket` or the usual default.
-Capture requires a caller-held database key with Read permission and returns a
-Verified cut, not Store contents. There is no login, write API, dashboard, peer
-sync, or network listener in this mode. `--read-v1` cannot be combined with
-`--dashboard`, `--http-sync-bind`, or `--sync-ticket`.
+start it against an initialized backend. The flags choose what is exposed on
+the protected Unix socket selected by `--socket` or the usual default:
 
-Omit `--read-v1` to keep the regular service used by `Instance::connect`. The
-two protocols do not share a listener or fall back to one another.
+- `eidetica daemon --read-v1` serves authenticated Capture only. Capture returns
+  a Verified cut, not Store contents. State is not advertised or accepted.
+- `eidetica daemon --read-v1 --read-v1-state` also serves State, which returns
+  supported plaintext Store contents at a caller-selected Verified cut.
+  `--read-v1-state` requires `--read-v1`.
+
+Both operations use `eidetica::service::read_v1::ReadClient` and require a
+caller-held database key with Read permission. Neither mode exposes login,
+writes, the dashboard, peer sync, or a network listener. `--read-v1` cannot be
+combined with `--dashboard`, `--http-sync-bind`, or `--sync-ticket`; neither
+read flag is for `daemon init`.
+
+Capture-only shutdown drains admitted calls. With State enabled, shutdown
+can interrupt an in-flight read; the SDK does not return partial Store
+contents. Connect a new `ReadClient` after a daemon restart.
+
+Omit both flags to keep the regular service used by `Instance::connect`. The two
+protocols do not share a listener or fall back to one another.
 
 ### Standalone web dashboard
 
