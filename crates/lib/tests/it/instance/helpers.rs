@@ -134,29 +134,6 @@ pub async fn create_and_reload_database(user: &mut AccountSession) -> (ID, Datab
     (root_id, loaded_tree)
 }
 
-/// Create trees for find testing (with various naming scenarios) using AccountSession API
-pub async fn setup_trees_for_find_testing(user: &mut AccountSession) -> Vec<Database> {
-    let mut trees = Vec::new();
-
-    // Tree 1: No name
-    let tree1 = create_database_with_default_key(user).await;
-    trees.push(tree1);
-
-    // Tree 2: Unique name
-    let tree2 = create_database_with_settings(user, "UniqueTree", "1.0").await;
-    trees.push(tree2);
-
-    // Tree 3: First instance of duplicate name
-    let tree3 = create_database_with_settings(user, "DuplicateName", "1.0").await;
-    trees.push(tree3);
-
-    // Tree 4: Second instance of duplicate name
-    let tree4 = create_database_with_settings(user, "DuplicateName", "2.0").await;
-    trees.push(tree4);
-
-    trees
-}
-
 // ===== SETTINGS OPERATION HELPERS =====
 
 /// Set multiple settings in a tree
@@ -281,12 +258,13 @@ pub async fn assert_tree_name(tree: &Database, expected_name: &str) {
     assert_eq!(actual_name, expected_name, "Tree name mismatch");
 }
 
-/// Verify trees collection has expected count
-pub fn assert_databases_count(trees: &[Database], expected_count: usize) {
-    // Legacy assertion removed - Instance now auto-creates system databases (_users, _databases)
-    // plus user private databases, making count assertions unreliable.
-    // Tests should verify specific databases exist rather than counting total databases.
-    let _ = (trees, expected_count);
+/// Verify the exact database roots, ignoring order but preserving multiplicity.
+pub fn assert_database_roots(found: &[Database], expected: &[&Database]) {
+    let mut found_roots: Vec<_> = found.iter().map(Database::root_id).collect();
+    let mut expected_roots: Vec<_> = expected.iter().map(|db| db.root_id()).collect();
+    found_roots.sort_unstable();
+    expected_roots.sort_unstable();
+    assert_eq!(found_roots, expected_roots, "Database roots mismatch");
 }
 
 /// Verify tree names in a collection

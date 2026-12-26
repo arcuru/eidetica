@@ -106,7 +106,7 @@ async fn test_database_operations_using_helpers() {
     let (_instance, _user, trees) = create_databases_with_data("workflow_user").await;
 
     // Verify we created the expected trees
-    assert_databases_count(&trees, 2);
+    assert_eq!(trees.len(), 2);
 
     // Verify the first tree
     assert_tree_name(&trees[0], "MainTree").await;

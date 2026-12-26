@@ -23,23 +23,23 @@ async fn test_create_and_find_databases() {
         .find_database("Database1")
         .await
         .expect("Should find Database1");
-    assert_eq!(found1.len(), 1);
-    assert_eq!(found1[0].root_id(), database1.root_id());
+    assert_database_roots(&found1, &[&database1]);
 
     let found2 = user
         .find_database("Database2")
         .await
         .expect("Should find Database2");
-    assert_eq!(found2.len(), 1);
-    assert_eq!(found2[0].root_id(), database2.root_id());
+    assert_database_roots(&found2, &[&database2]);
 }
 
 #[tokio::test]
 async fn test_find_database() {
     let (_db, mut user) = test_instance_with_user("find_user").await;
 
-    // Use helper to set up trees for find testing
-    setup_trees_for_find_testing(&mut user).await;
+    create_database_with_default_key(&mut user).await;
+    let unique = create_database_with_settings(&mut user, "UniqueTree", "1.0").await;
+    let duplicate1 = create_database_with_settings(&mut user, "DuplicateName", "1.0").await;
+    let duplicate2 = create_database_with_settings(&mut user, "DuplicateName", "2.0").await;
 
     // Test: Find non-existent name
     assert_database_not_found(&user, "NonExistent").await;
@@ -49,7 +49,7 @@ async fn test_find_database() {
         .find_database("UniqueTree")
         .await
         .expect("find_database failed");
-    assert_databases_count(&found_unique, 1);
+    assert_database_roots(&found_unique, &[&unique]);
     assert_tree_name(&found_unique[0], "UniqueTree").await;
 
     // Test: Find duplicate name
@@ -57,7 +57,7 @@ async fn test_find_database() {
         .find_database("DuplicateName")
         .await
         .expect("find_database failed");
-    assert_databases_count(&found_duplicate, 2);
+    assert_database_roots(&found_duplicate, &[&duplicate1, &duplicate2]);
 
     // Check if both found trees have the name "DuplicateName"
     assert_tree_names_in_collection(&found_duplicate, &["DuplicateName"]).await;
@@ -79,13 +79,13 @@ async fn test_multiple_named_trees() {
     let names = &["Alpha", "Beta", "Gamma", "Delta"];
     let trees = create_multiple_named_trees(&mut user, names).await;
 
-    assert_databases_count(&trees, 4);
+    assert_eq!(trees.len(), names.len());
     assert_tree_names_in_collection(&trees, names).await;
 
     // Verify each tree can be found individually
-    for name in names {
+    for (name, tree) in names.iter().zip(&trees) {
         let found = user.find_database(name).await.expect("Failed to find tree");
-        assert_databases_count(&found, 1);
+        assert_database_roots(&found, &[tree]);
         assert_tree_name(&found[0], name).await;
     }
 }
@@ -105,13 +105,13 @@ async fn test_tree_management_with_complex_scenarios() {
         .find_database("MyApp")
         .await
         .expect("Failed to find MyApp trees");
-    assert_databases_count(&myapp_trees, 3);
+    assert_database_roots(&myapp_trees, &[&tree1, &tree2, &tree3]);
 
     let otherapp_trees = user
         .find_database("OtherApp")
         .await
         .expect("Failed to find OtherApp trees");
-    assert_databases_count(&otherapp_trees, 1);
+    assert_database_roots(&otherapp_trees, &[&tree4]);
 
     // Verify each tree has correct settings
     assert_tree_settings(&tree1, &[("name", "MyApp"), ("version", "1.0")]).await;
@@ -127,7 +127,7 @@ async fn test_concurrent_tree_creation() {
     // Use helper to test concurrent operations
     let concurrent_trees = create_databases_with_profiles(&mut user).await;
 
-    assert_databases_count(&concurrent_trees, 5);
+    assert_eq!(concurrent_trees.len(), 5);
 
     // Verify all trees were created with expected naming pattern
     let expected_names = &[
@@ -210,9 +210,10 @@ async fn test_tree_listing_and_searching() {
     let (_db, mut user) = test_instance_with_user("listing_user").await;
 
     // Create diverse set of trees
-    let _tree1 = create_database_with_settings(&mut user, "ProductionApp", "3.0").await;
-    let _tree2 = create_database_with_settings(&mut user, "StagingApp", "3.0-beta").await;
-    let _tree3 = create_database_with_settings(&mut user, "DevelopmentApp", "3.1-alpha").await;
+    let production_tree = create_database_with_settings(&mut user, "ProductionApp", "3.0").await;
+    let staging_tree = create_database_with_settings(&mut user, "StagingApp", "3.0-beta").await;
+    let development_tree =
+        create_database_with_settings(&mut user, "DevelopmentApp", "3.1-alpha").await;
 
     let key_id = user
         .get_default_key()
@@ -227,7 +228,7 @@ async fn test_tree_listing_and_searching() {
         .find_database("ProductionApp")
         .await
         .expect("Failed to find production");
-    assert_databases_count(&production, 1);
+    assert_database_roots(&production, &[&production_tree]);
     assert_tree_settings(
         &production[0],
         &[("name", "ProductionApp"), ("version", "3.0")],
@@ -238,7 +239,7 @@ async fn test_tree_listing_and_searching() {
         .find_database("StagingApp")
         .await
         .expect("Failed to find staging");
-    assert_databases_count(&staging, 1);
+    assert_database_roots(&staging, &[&staging_tree]);
     assert_tree_settings(
         &staging[0],
         &[("name", "StagingApp"), ("version", "3.0-beta")],
@@ -249,7 +250,7 @@ async fn test_tree_listing_and_searching() {
         .find_database("DevelopmentApp")
         .await
         .expect("Failed to find development");
-    assert_databases_count(&development, 1);
+    assert_database_roots(&development, &[&development_tree]);
     assert_tree_settings(
         &development[0],
         &[("name", "DevelopmentApp"), ("version", "3.1-alpha")],
