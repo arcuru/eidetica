@@ -52,7 +52,7 @@ The legacy `GetStoreState` JSON operation still requires live Read, resolved at 
 
 ### Opt-in Unix read v1
 
-With `service-read-v1`, embedded `ReadServer::bind` serves Capture and State on the same protected Unix socket. `eidetica daemon --read-v1` serves only Capture: it does not advertise or accept State and drains admitted Capture calls on shutdown. `ReadClient::connect` pins that connection and producer. State requires `state_v1`, positive chunk and object limits, and exactly `state-v1` in the request's required extensions. Neither operation requires History.
+With `service-read-v1`, embedded `ReadServer::bind` serves Capture and State on the same protected Unix socket. `eidetica daemon --read-v1` serves only Capture: it does not advertise or accept State and drains admitted Capture calls on shutdown. Adding `--read-v1-state` selects the Capture and State listener instead; the listener mode controls both capability advertisement and request dispatch. `ReadClient::connect` pins that connection and producer. State requires `state_v1`, positive chunk and object limits, and exactly `state-v1` in the request's required extensions. Neither operation requires History.
 
 Call `client.read_state(&key, &source.at, store, max_bytes)` with a captured or otherwise known Verified root cut. The signer proof binds the Store, `eidetica/doc:v0` projection and normalized root tips.
 

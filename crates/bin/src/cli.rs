@@ -157,10 +157,15 @@ pub struct DaemonArgs {
     #[command(subcommand)]
     pub command: Option<DaemonCommand>,
 
-    /// Serve only the read-only v1 SDK on the Unix socket, without peer sync.
+    /// Serve read-only v1 Capture on the Unix socket, without peer sync.
     #[cfg(feature = "service-read-v1")]
     #[arg(long, conflicts_with_all = ["dashboard", "http_sync_bind", "sync_tickets"])]
     pub read_v1: bool,
+
+    /// Also serve read-only v1 State on the same Unix socket.
+    #[cfg(feature = "service-read-v1")]
+    #[arg(long, requires = "read_v1")]
+    pub read_v1_state: bool,
 
     /// Bootstrap or reconcile a database from a native Eidetica ticket.
     /// May be repeated.
