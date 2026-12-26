@@ -72,12 +72,19 @@ lose changes since the last snapshot.
 
 Build the CLI with `cargo build -p eidetica-bin --features service-read-v1` and
 start it with `eidetica daemon --read-v1` against an initialized backend. This
-serves only authenticated Capture through `eidetica::service::read_v1::ReadClient`
-on the protected Unix socket selected by `--socket` or the usual default.
-Capture requires a caller-held database key with Read permission and returns a
-Verified cut, not Store contents. There is no login, write API, dashboard, peer
-sync, or network listener in this mode. `--read-v1` cannot be combined with
-`--dashboard`, `--http-sync-bind`, or `--sync-ticket`.
+serves authenticated Capture and `FetchBlobRange` through
+`eidetica::service::read_v1::ReadClient` on the protected Unix socket selected by
+`--socket` or the usual default. Both require a caller-held database key with
+Read permission. Capture returns a Verified cut, not Store contents.
+`FetchBlobRange` verifies the requested range from local blob storage. This mode
+leaves peer sync disabled: a local miss returns `ReadError::BlobSyncDisabled`,
+not a claim that the blob is absent. There is no login, write API, dashboard, or
+network listener in this mode. `--read-v1` cannot be combined with `--dashboard`,
+`--http-sync-bind`, or `--sync-ticket`.
+
+The daemon stops accepting connections on shutdown and allows up to 45 seconds
+for the listener to drain. This can cut short an in-flight blob call; an
+interrupted call returns `ReadError::Incomplete`, not data or absence.
 
 Omit `--read-v1` to keep the regular service used by `Instance::connect`. The
 two protocols do not share a listener or fall back to one another.

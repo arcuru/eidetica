@@ -11,7 +11,7 @@ use std::{
 };
 
 use eidetica::{
-    Database, DatabaseKey, Instance, NewAccount, PrivateKey,
+    Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey,
     backend::database::SqlxBackend,
     crdt::Doc,
     service::read_v1::{ReadClient, ReadError},
@@ -103,12 +103,12 @@ impl Daemon {
 }
 
 #[tokio::test]
-async fn daemon_read_v1_capture_and_restart() {
+async fn daemon_read_v1_capture_blob_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
     let socket = data.join("run/service.sock");
     let key = DatabaseKey::new(PrivateKey::generate());
-    let (id, database, expected) = {
+    let (id, database, expected, cid) = {
         let backend = SqlxBackend::open_sqlite_with_memory_cache(
             &data.join("eidetica.db"),
             Default::default(),
@@ -135,7 +135,8 @@ async fn daemon_read_v1_capture_and_restart() {
             .capture(&database, ReadScope::Verified)
             .await
             .unwrap();
-        (instance.id(), database, expected)
+        let cid = instance.put_blob(b"fixture blob").await.unwrap();
+        (instance.id(), database, expected, cid)
     };
     let daemon = Daemon::start(data, &socket, true).await;
     assert_eq!(
@@ -162,6 +163,36 @@ async fn daemon_read_v1_capture_and_restart() {
         Err(ReadError::Denied)
     ));
 
+    assert!(matches!(
+        timeout(
+            RPC_TIMEOUT,
+            client.fetch_blob_range(&wrong_key, &database, &cid, 0..0),
+        )
+        .await
+        .unwrap(),
+        Err(ReadError::Denied)
+    ));
+    assert_eq!(
+        timeout(
+            RPC_TIMEOUT,
+            client.fetch_blob_range(&key, &database, &cid, 8..12),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        Some(b"blob".to_vec())
+    );
+    let missing = ID::from_bytes(b"missing blob");
+    assert!(matches!(
+        timeout(
+            RPC_TIMEOUT,
+            client.fetch_blob_range(&key, &database, &missing, 0..1),
+        )
+        .await
+        .unwrap(),
+        Err(ReadError::BlobSyncDisabled)
+    ));
+
     // Drop an SDK call after it first yields, then reuse the same connection.
     {
         let mut pending = std::pin::pin!(client.capture(&key, &database));
@@ -179,6 +210,15 @@ async fn daemon_read_v1_capture_and_restart() {
     daemon.terminate(&socket).await;
 
     let daemon = Daemon::start(data, &socket, true).await;
+    assert!(matches!(
+        timeout(
+            RPC_TIMEOUT,
+            client.fetch_blob_range(&key, &database, &cid, 8..12),
+        )
+        .await
+        .unwrap(),
+        Err(ReadError::Incomplete)
+    ));
     assert!(matches!(
         timeout(RPC_TIMEOUT, client.capture(&key, &database))
             .await
