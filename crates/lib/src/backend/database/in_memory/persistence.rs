@@ -401,6 +401,107 @@ mod persistence_tests {
         );
     }
 
+    #[tokio::test]
+    async fn bounded_frontiers_follow_live_width_after_merge_and_reload() {
+        use std::collections::BTreeSet;
+
+        use crate::{backend::BackendImpl, snapshot::Snapshot};
+
+        const STORE: &str = "test";
+        const WIDTH: usize = 32;
+        let backend = InMemory::new();
+        let put_verified = async |entry: Entry| {
+            let id = entry.id();
+            backend.put(entry).await.unwrap();
+            backend
+                .update_verification_status(&id, VerificationStatus::Verified)
+                .await
+                .unwrap();
+            id
+        };
+        let tree = put_verified(
+            Entry::root_builder()
+                .set_subtree_data(STORE, b"root")
+                .build()
+                .unwrap(),
+        )
+        .await;
+
+        let mut tips = Vec::new();
+        for i in 0..WIDTH {
+            let fork = Entry::builder(tree.clone())
+                .add_parent(tree.clone())
+                .add_subtree_parent(STORE, tree.clone())
+                .set_subtree_data(STORE, i.to_string())
+                .build()
+                .unwrap();
+            tips.push(put_verified(fork).await);
+        }
+        let wide_cut = Snapshot::new(tips.clone());
+        // Existing snapshots encode these sets as arrays in arbitrary order.
+        let mut saved = serde_json::to_value(&backend).unwrap();
+        let tree_key = tree.to_string();
+        saved["tips"][&tree_key]["tree_tips"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        saved["tips"][&tree_key]["subtree_tips"][STORE]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        saved["verified"][&tree_key]["frontier"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        let reordered: InMemory = serde_json::from_value(saved).unwrap();
+        assert_eq!(
+            reordered
+                .try_verified_store_boundary_with_limits(&tree, STORE, WIDTH, WIDTH)
+                .await
+                .unwrap(),
+            Some((wide_cut.clone(), wide_cut))
+        );
+        let mut merge = Entry::builder(tree.clone()).set_subtree_data(STORE, b"merge");
+        for tip in tips {
+            merge = merge.add_parent(tip.clone()).add_subtree_parent(STORE, tip);
+        }
+        let head = put_verified(merge.build().unwrap()).await;
+
+        {
+            let inner = backend.inner.read().unwrap();
+            let raw = &inner.tips[&tree];
+            // BTreeSet equality and iteration visit live IDs, not a high-water
+            // capacity. Check the representations the bounded path consumes.
+            let frontiers: [&BTreeSet<ID>; 3] = [
+                &raw.tree_tips,
+                &inner.verified[&tree].frontier,
+                &raw.subtree_tips[STORE],
+            ];
+            assert!(
+                frontiers
+                    .iter()
+                    .all(|tips| tips.len() == 1 && tips.contains(&head))
+            );
+        }
+
+        let loaded: InMemory =
+            serde_json::from_value(serde_json::to_value(&backend).unwrap()).unwrap();
+        let expected = Snapshot::from([head]);
+        for backend in [&backend, &loaded] {
+            assert_eq!(
+                backend.verified_snapshot_bounded(&tree, 1).await.unwrap(),
+                expected
+            );
+            assert_eq!(
+                backend
+                    .try_verified_store_boundary_with_limits(&tree, STORE, 1, 1)
+                    .await
+                    .unwrap(),
+                Some((expected.clone(), expected.clone()))
+            );
+        }
+    }
+
     /// v0 files predate the retained state: loading rebuilds the frontier
     /// from entries and statuses instead of failing or serving empty.
     #[test]

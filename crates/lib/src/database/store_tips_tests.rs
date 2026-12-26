@@ -521,7 +521,6 @@ async fn verified_store_tips_sqlite_service_branches_and_revocation() -> Result<
 
 #[tokio::test]
 async fn verified_store_tips_ignore_incomplete_or_mismatched_index_evidence() -> Result<()> {
-    use std::collections::HashSet;
     let (instance, db, signer) = fixture(Box::new(InMemory::new())).await?;
     let tip = append(&db, 1).await?;
     let foreign = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
@@ -550,7 +549,7 @@ async fn verified_store_tips_ignore_incomplete_or_mismatched_index_evidence() ->
             .get_mut(db.root_id())
             .unwrap()
             .subtree_tips
-            .insert("content".into(), HashSet::from([tip.clone(), wrong]));
+            .insert("content".into(), [tip.clone(), wrong].into_iter().collect());
         assert_eq!(
             signer
                 .try_verified_store_tips(&instance, db.root_id(), "content")

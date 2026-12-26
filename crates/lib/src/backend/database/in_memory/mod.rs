@@ -10,7 +10,7 @@ mod traversal;
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{
         Mutex, RwLock,
@@ -36,17 +36,19 @@ use super::{recency::RecencyState, verification::StoreTips};
 use crate::backend::database::sorting;
 
 /// Grouped tree tips cache: (tree_tips, subtree_name -> subtree_tips)
+/// Ordered sets keep bounded reads proportional to live tips after merges.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct TreeTipsCache {
-    pub(crate) tree_tips: HashSet<ID>,
-    pub(crate) subtree_tips: HashMap<String, HashSet<ID>>,
+    pub(crate) tree_tips: BTreeSet<ID>,
+    pub(crate) subtree_tips: HashMap<String, BTreeSet<ID>>,
 }
 
 /// Retained verified frontier. Authoritative per-entry statuses prove ancestry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VerifiedState {
-    pub(crate) frontier: HashSet<ID>,
+    // A bounded snapshot must not scan capacity retained from a wider cut.
+    pub(crate) frontier: BTreeSet<ID>,
     /// None when a persisted frontier could not be certified on load.
     #[serde(skip)]
     store_state: Option<StoreTips>,
