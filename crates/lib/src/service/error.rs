@@ -245,6 +245,10 @@ mod tests {
     #[test]
     fn test_all_mapped_pairs_roundtrip_module_and_kind() {
         let cases: Vec<crate::Error> = vec![
+            crate::Error::Backend(Box::new(BackendError::StoreStateNotRetained {
+                reason: "rt-not-retained".to_string(),
+            })),
+            crate::Error::Backend(Box::new(BackendError::StoreStateStorageUnsupported)),
             crate::Error::Backend(Box::new(BackendError::InvalidStoreStateStagingToken)),
             crate::Error::Backend(Box::new(BackendError::InvalidStoreStateView)),
             crate::Error::Backend(Box::new(BackendError::RecordTooLarge { encoded_bytes: 42 })),
@@ -296,6 +300,18 @@ mod tests {
                 se.module,
                 se.kind,
             );
+
+            if matches!(
+                original,
+                crate::Error::Backend(error)
+                    if error.is_store_state_not_retained()
+                        || error.is_unsupported_store_state()
+            ) {
+                assert!(
+                    reconstructed.is_optional_store_state_unavailable(),
+                    "optional Store cache refusal lost its classifier: {reconstructed:?}"
+                );
+            }
         }
     }
 
