@@ -265,50 +265,44 @@ impl BackgroundSync {
             .with_key(signing_key))
     }
 
-    /// Get the minimum sync interval from all tracked databases
-    /// Returns None if no databases are tracked or no intervals are set
-    async fn get_min_sync_interval(&self) -> Option<u64> {
-        let sync_tree = match self.get_sync_tree().await {
-            Ok(tree) => tree,
-            Err(_) => return None,
-        };
-
-        let txn = match sync_tree.new_transaction().await {
-            Ok(txn) => txn,
-            Err(_) => return None,
-        };
-
+    /// Get the shortest observed positive cadence. `Ok(None)` means a complete
+    /// scan found none; a failed read must not trigger fallback by itself.
+    async fn get_min_sync_interval(&self) -> Result<Option<u64>> {
+        let sync_tree = self.get_sync_tree().await?;
+        let txn = sync_tree.new_transaction().await?;
         let user_mgr = super::account_sync_manager::AccountSyncManager::new(&txn);
 
         // Get all tracked database IDs from the DATABASE_USERS_SUBTREE
-        let database_users = match txn
+        let database_users = txn
             .get_store::<DocStore>(super::account_sync_manager::DATABASE_USERS_SUBTREE)
-            .await
-        {
-            Ok(store) => store,
-            Err(_) => return None,
-        };
-
-        let all_dbs = match database_users.get_all().await {
-            Ok(doc) => doc,
-            Err(_) => return None,
-        };
+            .await?;
+        let all_dbs = database_users.get_all().await?;
 
         // Find the minimum interval across all databases
         let mut min_interval: Option<u64> = None;
+        let mut read_error = None;
         for db_id_str in all_dbs.keys() {
-            if let Ok(db_id) = ID::parse(db_id_str)
-                && let Ok(Some(settings)) = user_mgr.get_combined_settings(&db_id).await
-                && let Some(interval) = settings.interval_seconds
-            {
-                min_interval = Some(match min_interval {
-                    Some(current_min) => current_min.min(interval),
-                    None => interval,
-                });
+            let Ok(db_id) = ID::parse(db_id_str) else {
+                continue;
+            };
+            match user_mgr.get_combined_settings(&db_id).await {
+                Ok(settings) => {
+                    if let Some(interval) =
+                        settings.and_then(|s| s.interval_seconds).filter(|&s| s > 0)
+                    {
+                        min_interval = Some(min_interval.map_or(interval, |min| min.min(interval)));
+                    }
+                }
+                Err(error) => {
+                    read_error.get_or_insert(error);
+                }
             }
         }
 
-        min_interval
+        match (min_interval, read_error) {
+            (None, Some(error)) => Err(error),
+            _ => Ok(min_interval),
+        }
     }
 
     /// Main event loop that handles all sync operations
@@ -316,8 +310,13 @@ impl BackgroundSync {
         async move {
             info!("Starting background sync engine");
 
-            // Get initial sync interval from settings (default to 300 seconds if none set)
-            let mut current_interval_secs = self.get_min_sync_interval().await.unwrap_or(300);
+            const DEFAULT_PERIODIC_SECS: u64 = 300;
+            let mut current_interval_secs = self
+                .get_min_sync_interval()
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_PERIODIC_SECS);
             info!("Initial periodic sync interval: {} seconds", current_interval_secs);
 
             // Set up timers
@@ -366,14 +365,16 @@ impl BackgroundSync {
 
                     // Check if sync interval settings have changed
                     _ = settings_check.tick() => {
-                        if let Some(new_interval) = self.get_min_sync_interval().await
-                            && new_interval != current_interval_secs {
+                        if let Ok(cadence) = self.get_min_sync_interval().await {
+                            let new_interval = cadence.unwrap_or(DEFAULT_PERIODIC_SECS);
+                            if new_interval != current_interval_secs {
                                 info!("Sync interval changed from {} to {} seconds", current_interval_secs, new_interval);
                                 current_interval_secs = new_interval;
                                 // Recreate the periodic sync timer with new interval
                                 periodic_sync = interval(Duration::from_secs(new_interval));
                                 periodic_sync.tick().await; // Skip initial tick
                             }
+                        }
                     }
 
                     // Channel closed, shutdown

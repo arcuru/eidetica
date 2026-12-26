@@ -66,9 +66,9 @@ impl Sync {
         let local = crate::account::local_state::read(&instance, user_uuid_str).await?;
         let mut all_tracked: Vec<_> = local.databases.into_values().collect();
         all_tracked.sort_by_key(|tracked| tracked.database_id.to_string());
-        // Version the observer-local token: old projections omitted disabled
-        // direct policies even when preferences have not changed.
-        let bytes = serde_json::to_vec(&("direct-serving-policy-v1", &all_tracked))
+        // Recompute older observer-local projections, where zero could mask a
+        // positive cadence. The underlying login records do not change.
+        let bytes = serde_json::to_vec(&("direct-serving-policy-v2", &all_tracked))
             .map_err(|_| crate::account::AccountError::InvalidLocalState)?;
         let current_snapshot = Snapshot::from(vec![ID::from_bytes(bytes)]);
         if current_snapshot == Snapshot::from(old_tips) {
@@ -178,18 +178,122 @@ async fn refresh_combined_settings(
     if settings.is_empty() {
         return Ok(()); // Unlinking the last user already removed the record.
     }
+    // Cadence is independent of serving policy: disabled rows still count,
+    // and legacy zeros must not mask a positive interval on the same target.
+    let interval = settings
+        .iter()
+        .filter_map(|policy| policy.interval_seconds.filter(|&s| s > 0))
+        .min();
     if settings.iter().any(|policy| policy.sync_enabled) {
         settings.retain(|policy| policy.sync_enabled);
     }
-    manager
-        .set_combined_settings(database, &merge_sync_settings(settings))
-        .await
+    let mut combined = merge_sync_settings(settings);
+    combined.interval_seconds = interval;
+    manager.set_combined_settings(database, &combined).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{NewAccount, account::SyncSettings, backend::database::InMemory, crdt::Doc};
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn legacy_zero_cadence_restart_reprojects_without_rewriting_logins() -> Result<()> {
+        use crate::{
+            account::local_state,
+            auth::{AuthKey, Permission},
+            backend::database::Sqlite,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.sqlite");
+        let (instance, mut first) = Instance::create_backend(
+            Box::new(Sqlite::open(&path).await?),
+            NewAccount::passwordless("first"),
+        )
+        .await?;
+        first
+            .admin()
+            .await?
+            .create_account(NewAccount::passwordless("second"))
+            .await?;
+        let mut second = instance.login_account("second", "").await?;
+        let first_key = first.get_default_key()?;
+        let second_key = second.get_default_key()?;
+        let target = first.create_database(Doc::new(), &first_key).await?;
+        let tx = target.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(&second_key, AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+        let root = target.root_id().clone();
+        first
+            .track_database(&root, &first_key, SyncSettings::enabled())
+            .await?;
+        second
+            .track_database(
+                &root,
+                &second_key,
+                SyncSettings::disabled().with_interval(90),
+            )
+            .await?;
+        let first_login = first.login_id().to_owned();
+        let second_login = second.login_id().to_owned();
+        // Recreate a valid v1 projection/token with a legacy zero masking the
+        // disabled login's cadence on the same database.
+        let sync = Sync::new(instance.clone()).await?;
+        local_state::update(&instance, &first_login, |state| {
+            state
+                .databases
+                .get_mut(&root.to_string())
+                .unwrap()
+                .sync_settings
+                .interval_seconds = Some(0);
+            Ok(())
+        })
+        .await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        let manager = AccountSyncManager::new(&tx);
+        manager
+            .set_combined_settings(&root, &SyncSettings::enabled().with_interval(0))
+            .await?;
+        let before = [
+            local_state::read_raw(&instance, &first_login).await?,
+            local_state::read_raw(&instance, &second_login).await?,
+        ];
+        for login in [&first_login, &second_login] {
+            let rows: Vec<_> = local_state::read(&instance, login)
+                .await?
+                .databases
+                .into_values()
+                .collect();
+            let old =
+                ID::from_bytes(serde_json::to_vec(&("direct-serving-policy-v1", rows)).unwrap());
+            manager.update_tracked_tips(login, &[old]).await?;
+        }
+        tx.commit().await?;
+        let sync_root = sync.sync_tree_root_id().clone();
+        drop((target, first, second, sync, instance));
+
+        let restarted = Instance::open_backend(Box::new(Sqlite::open(&path).await?)).await?;
+        let sync = Sync::load(restarted.clone(), &sync_root).await?;
+        let tx = sync.sync_tree.new_transaction().await?;
+        assert_eq!(
+            AccountSyncManager::new(&tx)
+                .get_combined_settings(&root)
+                .await?,
+            Some(SyncSettings::enabled().with_interval(90)),
+        );
+        assert_eq!(
+            [
+                local_state::read_raw(&restarted, &first_login).await?,
+                local_state::read_raw(&restarted, &second_login).await?,
+            ],
+            before,
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn direct_preference_refresh_serializes_shared_account_links() -> Result<()> {
