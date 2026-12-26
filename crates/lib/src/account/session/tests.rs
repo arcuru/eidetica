@@ -1,5 +1,7 @@
 //! Tests for the user_session module.
 
+mod working;
+
 use super::*;
 use crate::{NewAccount, backend::database::InMemory};
 

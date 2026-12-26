@@ -280,13 +280,48 @@ pub(crate) async fn build_account_session(
         return Err(AccountError::InvalidLocalState.into());
     }
     let root_signing_key = unlocked.signer(&account_info.credentials.root_key_id)?;
-    let account_database =
-        super::AccountSigner::new(account_info.account_id.clone(), root_signing_key)
-            .open_account(instance)
-            .await?
-            .database()
-            .clone();
+    let signer = super::AccountSigner::new(account_info.account_id.clone(), root_signing_key);
+    let account_database = signer.open_account(instance).await?.database().clone();
+    let session = if instance.uses_working_storage() {
+        Box::pin(AccountSession::working_login(
+            instance,
+            login_id,
+            account_info,
+            unlocked,
+            account_database.clone(),
+            signer,
+        ))
+        .await?
+    } else {
+        let keys = native_keys(instance, login_id, account_info, unlocked).await?;
+        AccountSession::new(
+            login_id.to_string(),
+            account_info.clone(),
+            account_database.clone(),
+            instance.handle(),
+            keys,
+        )
+    };
 
+    // Device Read remains best effort, not a prerequisite for a read-only
+    // login. Never use the device as a fallback Account signer.
+    if let Err(error) = bootstrap_account_tree_if_needed(instance, &account_database).await {
+        tracing::debug!(%error, "Account device bootstrap skipped");
+    }
+    if instance.uses_working_storage() {
+        // Retry the derived projection even when the previous edit committed
+        // and only its sync refresh failed.
+        super::local_state::refresh_sync(instance, login_id, &account_info.account_id).await?;
+    }
+    Ok(session)
+}
+
+async fn native_keys(
+    instance: &Instance,
+    login_id: &str,
+    account_info: &AccountInfo,
+    unlocked: super::UnlockedCredentials,
+) -> Result<AccountKeyManager> {
     // The installation's native record is the only key/mapping store. Never
     // import historical Account keys: old histories remain untouched, not safe.
     let mut key_manager = None;
@@ -320,28 +355,7 @@ pub(crate) async fn build_account_session(
         Ok(())
     })
     .await?;
-    let key_manager = key_manager.ok_or(AccountError::InvalidLocalState)?;
-
-    // 3. First-login (and recovery) bootstrap on the account's own tree.
-    // Idempotent: each check short-circuits on subsequent logins. Best
-    // effort — failure here is logged and the login proceeds, because the
-    // in-memory `key_manager` already has the root key and the next login
-    // will retry on the same conditions.
-    if let Err(e) = bootstrap_account_tree_if_needed(instance, &account_database).await {
-        tracing::debug!(
-            user = %account_info.username,
-            error = %e,
-            "user-tree first-login bootstrap skipped"
-        );
-    }
-
-    Ok(AccountSession::new(
-        login_id.to_string(),
-        account_info.clone(),
-        account_database,
-        instance.handle(),
-        key_manager,
-    ))
+    key_manager.ok_or_else(|| AccountError::InvalidLocalState.into())
 }
 
 /// Preserve the existing device-Read grant for daemon replication. This is

@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use tokio::sync::OwnedMutexGuard;
-
 use super::{BackendError, BackendImpl};
 use crate::{Entry, Result};
 
@@ -16,36 +14,34 @@ pub(crate) mod sorting;
 pub mod sql;
 mod verification;
 
+type PendingCommit = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
 /// Only for a newly admitted working Entry. Never fall back to two engine
 /// transactions: pending working history cannot be promoted by a later read.
-pub(crate) async fn commit_working(
+pub(crate) async fn prepare_working(
     engine: Arc<dyn BackendImpl>,
     entry: Entry,
-    root: OwnedMutexGuard<()>,
     proof: crate::account::local_db::WorkingProof,
-) -> Result<OwnedMutexGuard<()>> {
+) -> Result<Option<PendingCommit>> {
     if let Some(memory) = engine.as_any().downcast_ref::<InMemory>() {
         memory.commit_working(entry)?;
         drop(proof);
-        return Ok(root);
+        return Ok(None);
     }
     #[cfg(any(feature = "sqlite", feature = "postgres"))]
     if let Some(sql) = engine.as_any().downcast_ref::<SqlxBackend>() {
         use sql::SqlxResultExt;
 
         let tx = sql.prepare_working(&entry).await?;
-        // Dropping a SQLx future cannot recall a dispatched COMMIT. Transfer
-        // engine ownership and both locks to the task awaiting its outcome,
-        // even if the caller stops waiting. Earlier cancellation rolls back.
-        return tokio::spawn(async move {
+        // Return the unpolled COMMIT with the proof locks. The Instance
+        // transfers it and publication together to one cancellation owner.
+        return Ok(Some(Box::pin(async move {
             tx.commit()
                 .await
                 .sql_context("Failed to commit working entry")?;
             drop((engine, proof));
-            Ok(root)
-        })
-        .await
-        .map_err(std::io::Error::other)?;
+            Ok(())
+        })));
     }
     Err(BackendError::LocalAccountStorageUnsupported.into())
 }

@@ -25,6 +25,12 @@ pub enum AccountError {
     #[error("Key not found: {key_id}")]
     KeyNotFound { key_id: String },
 
+    #[error("Key {key_id} saved locally, but its description could not be published: {source}")]
+    KeyMetadataIncomplete {
+        key_id: String,
+        source: Box<crate::Error>,
+    },
+
     #[error("Key already exists: {key_id}")]
     KeyAlreadyExists { key_id: String },
 

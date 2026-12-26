@@ -251,6 +251,18 @@ For admitted working writes, InMemory and SQL publish the Entry, Verified status
 
 The only data Stores are Tables: key descriptions by public key, signer hints by `(target, public key)`, tracking by target and Identity enrollment by local name. A mapping is not target authority. Defaults, passwords, bundles, private keys and arbitrary preference maps are not row fields. Consumers that need strict deletion must propagate point-read errors before staging a tombstone. The fixture exercises that sequence; row validation alone cannot prove a read took place. Deletion does not erase history.
 
+### Two logins on the embedded fixture
+
+Suppose two logins for the same Account already hold an app key. The first creates a target with that key and adds a reference. With native per-login records the second login can discover the target but still needs its own mapping. In the fixture it can open the reference immediately. The target still checks its own Auth. A sibling Account holding the same key sees neither the reference nor the mapping.
+
+The directory still wraps the login anchor. The private `account-credentials:<UUID>` record holds only the encrypted bundle and login time. The default comes from that login's root key, not the oldest shared description. Import compares and exchanges the complete observed bundle before inserting a missing description. A conflict retries only the description against fresh parents. `KeyMetadataIncomplete` identifies a saved key whose description write failed. Do not generate a replacement: a writable login repairs missing descriptions without replacing another login's name or mapping. A read-only login retains custody. Descriptions and mappings do not unlock keys.
+
+A new open probes mappings for held keys at one Verified cut. It does not wait for a watch. Inventory reads, including `tracked_database`, publish the entire mapping view before successful return. Store-tip observation selects tracking and the signer together; the Account lookup is not a bounded read. Existing handles keep their original target signer. Their separate sharing capability borrows the originating login and ends on logout.
+
+Embedded sessions register on both the working root and Account through the Instance's existing callback registry. Publication fences earlier reads under the tree lock. An Account change immediately retires the old view; a working edit can retain the previous view until refresh. After unlocking, the writer waits for each login to refresh, not for application callbacks. Inventory reads (including publication) and mapping probes retry conflicts up to three times from fresh Verified cuts. This covers a busy proof or a write that supersedes an inventory sample. Exhausted reads return a conflict. A failed inventory retires the view rather than acknowledging a write with stale mappings. Transient publication failures schedule bounded retries with weak references; an inventory read can retry after that. Dropping the session unregisters both callbacks even if an earlier sharing operation is still pending. That operation can finish but cannot authorize another one.
+
+Once a working SQL commit is dispatched or an observed authority write or verification pass takes ownership, cancelling the waiter does not cancel publication. A sync refresh can still fail after a preference commits. Read back the direct preference; the next login retries the derived sync projection. These semantics are exercised only on fresh private fixtures. No service client can opt in.
+
 ## Regression map
 
 - `credential_bundle_tests`: explicit scope, wrong/missing signer, cross-Account locator mismatch, password/tamper/format refusal, rewrap and retained signers.
