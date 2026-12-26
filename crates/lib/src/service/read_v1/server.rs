@@ -49,14 +49,33 @@ pub struct ReadServer {
     service: ReadService,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    CaptureOnly,
+    CaptureAndState,
+}
+
 impl ReadServer {
-    /// Bind the protected Unix socket on a locally owned engine.
+    /// Bind the protected Unix socket for both Capture and State on a local engine.
     pub async fn bind(instance: Instance, path: impl Into<PathBuf>) -> crate::Result<Self> {
+        Self::bind_mode(instance, path.into(), ReadMode::CaptureAndState).await
+    }
+
+    /// Bind a Capture-only socket that drains admitted RPCs on shutdown.
+    pub async fn bind_capture_only(
+        instance: Instance,
+        path: impl Into<PathBuf>,
+    ) -> crate::Result<Self> {
+        Self::bind_mode(instance, path.into(), ReadMode::CaptureOnly).await
+    }
+
+    async fn bind_mode(instance: Instance, path: PathBuf, mode: ReadMode) -> crate::Result<Self> {
         instance.require_local_engine()?;
         Ok(Self {
-            socket: BoundSocket::bind(path.into()).await?,
+            socket: BoundSocket::bind(path).await?,
             service: ReadService {
                 instance,
+                mode,
                 producer: *uuid::Uuid::new_v4().as_bytes(),
                 reads: Arc::new(Semaphore::new(ACTIVE_READS)),
                 admission: None,
@@ -83,16 +102,17 @@ impl ReadServer {
         self,
         mut shutdown: watch::Receiver<()>,
     ) -> Result<(), tonic::transport::Error> {
-        let connections = shutdown.clone();
+        let mode = self.service.mode;
         let incoming = async_stream::stream! {
             loop {
-                yield self.socket.listener.accept().await.map(|(socket, _)| {
-                    let mut stop = connections.clone();
-                    Connection { socket, stop: Some(Box::pin(async move { let _ = stop.changed().await; })) }
-                });
+                yield self.socket.listener.accept().await.map(|(socket, _)| socket);
             }
         };
-        Server::builder()
+        let connections = shutdown.clone();
+        let stop = async move {
+            let _ = shutdown.changed().await;
+        };
+        let server = Server::builder()
             .max_concurrent_streams(16)
             .max_connection_age(Duration::from_secs(300))
             .max_connection_age_grace(PROOF_TIMEOUT)
@@ -103,11 +123,25 @@ impl ReadServer {
                 reads_server::ReadsServer::new(self.service)
                     .max_decoding_message_size(MESSAGE_BYTES)
                     .max_encoding_message_size(MESSAGE_BYTES),
-            )
-            .serve_with_incoming_shutdown(incoming, async move {
-                let _ = shutdown.changed().await;
-            })
-            .await
+            );
+        match mode {
+            ReadMode::CaptureOnly => server.serve_with_incoming_shutdown(incoming, stop).await,
+            ReadMode::CaptureAndState => {
+                // A State stream can be backpressured beyond the work deadline.
+                let incoming = incoming.map(|socket| {
+                    socket.map(|socket| {
+                        let mut stop = connections.clone();
+                        Connection {
+                            socket,
+                            stop: Some(Box::pin(async move {
+                                let _ = stop.changed().await;
+                            })),
+                        }
+                    })
+                });
+                server.serve_with_incoming_shutdown(incoming, stop).await
+            }
+        }
     }
 }
 
@@ -177,6 +211,7 @@ type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
 
 struct ReadService {
     instance: Instance,
+    mode: ReadMode,
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
@@ -191,12 +226,13 @@ impl reads_server::Reads for ReadService {
         &self,
         _: Request<CapabilityRequest>,
     ) -> Result<Response<Capabilities>, Status> {
+        let state_v1 = self.mode == ReadMode::CaptureAndState;
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
-            chunk_bytes: CHUNK_BYTES as u32,
-            object_bytes: OBJECT_BYTES as u32,
-            state_v1: true,
+            chunk_bytes: if state_v1 { CHUNK_BYTES as u32 } else { 0 },
+            object_bytes: if state_v1 { OBJECT_BYTES as u32 } else { 0 },
+            state_v1,
         }))
     }
 
@@ -216,6 +252,7 @@ impl reads_server::Reads for ReadService {
         let instance = self.instance.clone();
         let admission = self.admission.clone();
         let producer = self.producer;
+        let mode = self.mode;
         let work_timeout = self.work_timeout;
         let (budget, timer) = watch::channel(Budget::proof());
         let response = async_stream::try_stream! {
@@ -228,6 +265,10 @@ impl reads_server::Reads for ReadService {
                 Ok(plan) => plan,
                 Err(error) => { yield failure(error)?; return; }
             };
+            if mode == ReadMode::CaptureOnly && matches!(plan.operation, Operation::State { .. }) {
+                yield failure(ReadError::Unsupported)?;
+                return;
+            }
             let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
             check_proof_deadline(&budget)?;
             budget.send_replace(Budget::proof());

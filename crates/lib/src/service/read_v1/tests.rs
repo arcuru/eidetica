@@ -91,6 +91,140 @@ async fn prove(
     response
 }
 
+#[tokio::test]
+async fn capture_only_rejects_raw_state_and_drains_capture() {
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    db.with_transaction(|tx| async move {
+        tx.get_store::<DocStore>("fixture")
+            .await?
+            .set("value", "not available over Capture")
+            .await
+    })
+    .await
+    .unwrap();
+    let at = snapshot(&db.snapshot().await.unwrap());
+    let capture = query(&key, db.root_id());
+    let mut state = capture.clone();
+    state.require.push(STATE.into());
+    state.operation = Some(query::Operation::State(State {
+        at: Some(at.clone()),
+        store: "fixture".into(),
+        projection: ComputedDoc::PROJECTION.into(),
+    }));
+    assert!(Plan::parse(state.clone()).is_ok());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind_capture_only(instance, &path)
+        .await
+        .unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let mut task = tokio::spawn(server.run(shutdown));
+    timeout(Duration::from_secs(5), async {
+        // Keep the probe on the original connection: after GOAWAY a new
+        // channel must not silently reconnect and admit another stream.
+        let mut socket = Some(tokio::net::UnixStream::connect(&path).await.unwrap());
+        let channel = Endpoint::from_static("http://[::]")
+            .connect_with_connector(tower::service_fn(move |_| {
+                std::future::ready(
+                    socket
+                        .take()
+                        .map(hyper_util::rt::TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("test connection closed")),
+                )
+            }))
+            .await
+            .unwrap();
+        let mut rpc = reads_client::ReadsClient::new(channel);
+        let caps = rpc
+            .get_capabilities(CapabilityRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(caps.revision, REVISION);
+        assert!(!caps.state_v1);
+        assert_eq!((caps.chunk_bytes, caps.object_bytes), (0, 0));
+
+        // Send a valid State query directly, ignoring the capability reply.
+        let mut denied = rpc
+            .read(tokio_stream::iter([ReadInput {
+                frame: Some(read_input::Frame::Query(state)),
+            }]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            denied.message().await.unwrap().unwrap().frame,
+            Some(read_frame::Frame::End(end))
+                if end.outcome == i32::from(Outcome::Unsupported) && end.context.is_none()
+        ));
+        assert!(denied.message().await.unwrap().is_none());
+
+        let plan = Plan::parse(capture.clone()).unwrap();
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(ReadInput {
+            frame: Some(read_input::Frame::Query(capture)),
+        })
+        .unwrap();
+        let mut response = rpc
+            .read(ReceiverStream::new(recv))
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(read_frame::Frame::Challenge(challenge)) =
+            response.message().await.unwrap().unwrap().frame
+        else {
+            panic!("Capture was not admitted to proof");
+        };
+        drop(stop);
+        // Do not release the proof until shutdown has actually stopped new
+        // streams. Withholding proof holds this admitted Capture across it.
+        timeout(Duration::from_secs(2), async {
+            while rpc.get_capabilities(CapabilityRequest {}).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown still admitted new RPCs");
+        assert!(
+            !task.is_finished(),
+            "shutdown did not drain admitted Capture"
+        );
+        send.send(ReadInput {
+            frame: Some(read_input::Frame::Signature(
+                key.signing_key().sign(&plan.transcript(&challenge)),
+            )),
+        })
+        .await
+        .unwrap();
+        drop(send);
+        let Some(read_frame::Frame::Start(start)) =
+            response.message().await.unwrap().unwrap().frame
+        else {
+            panic!("missing Capture Start during drain");
+        };
+        assert_eq!(start.at, Some(at));
+        assert_eq!(start.producer, caps.producer);
+        assert!(matches!(
+            response.message().await.unwrap().unwrap().frame,
+            Some(read_frame::Frame::End(end))
+                if end.outcome == i32::from(Outcome::Complete) && end.context == Some(start)
+        ));
+        assert!(response.message().await.unwrap().is_none());
+        (&mut task).await.unwrap().unwrap();
+    })
+    .await
+    .expect("Capture-only protocol or shutdown stalled");
+    assert!(!path.exists());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn same_channel_progress_during_state_fold() {
     use crate::state::bounded::BULK_MERGES;

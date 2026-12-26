@@ -176,6 +176,15 @@ async fn daemon_read_v1_capture_and_restart() {
         .unwrap()
         .unwrap();
     assert_eq!(source.at, expected);
+    assert!(matches!(
+        timeout(
+            RPC_TIMEOUT,
+            client.read_state(&key, &source.at, "fixture", 4096),
+        )
+        .await
+        .unwrap(),
+        Err(ReadError::Unsupported)
+    ));
     daemon.terminate(&socket).await;
 
     let daemon = Daemon::start(data, &socket, true).await;

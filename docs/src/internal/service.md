@@ -52,7 +52,7 @@ The legacy `GetStoreState` JSON operation still requires live Read, resolved at 
 
 ### Opt-in Unix read v1
 
-With `service-read-v1`, `ReadServer` serves Capture and State on the same protected Unix socket. `ReadClient::connect` pins that connection and producer. Capture works with a Capture-only peer. State requires `state_v1`, positive chunk and object limits, and exactly `state-v1` in the request's required extensions. Neither operation requires History.
+With `service-read-v1`, embedded `ReadServer::bind` serves Capture and State on the same protected Unix socket. `eidetica daemon --read-v1` serves only Capture: it does not advertise or accept State and drains admitted Capture calls on shutdown. `ReadClient::connect` pins that connection and producer. State requires `state_v1`, positive chunk and object limits, and exactly `state-v1` in the request's required extensions. Neither operation requires History.
 
 Call `client.read_state(&key, &source.at, store, max_bytes)` with a captured or otherwise known Verified root cut. The signer proof binds the Store, `eidetica/doc:v0` projection and normalized root tips. The engine charges one budget across authorization, boundary checks and folding: 64 frontier IDs, 2,048 Entry loads, 32 MiB of Entry bytes, 8,192 discoveries and 8,192 edges. Its 30-second deadline includes delivery. The server caps encoded output separately at 32 MiB, in chunks of at most 64 KiB.
 

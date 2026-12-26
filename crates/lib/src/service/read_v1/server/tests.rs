@@ -65,10 +65,10 @@ async fn challenged() -> Call {
     )
     .await
     .unwrap();
-    challenge(instance, false).await
+    challenge(instance, false, Duration::ZERO).await
 }
 
-async fn challenge(instance: Instance, accept: bool) -> Call {
+async fn challenge(instance: Instance, accept: bool, query_delay: Duration) -> Call {
     let key = key();
     let db = Database::create(&instance, key.clone(), Doc::new())
         .await
@@ -79,6 +79,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
     let count = admitted.clone();
     let service = ReadService {
         instance,
+        mode: ReadMode::CaptureOnly,
         producer: [1; 16],
         work_timeout: WORK_TIMEOUT,
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
@@ -88,8 +89,6 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         })),
     };
     let (send, recv) = mpsc::channel(3);
-    send.try_send(Ok(Frame::data(message(read_input::Frame::Query(query)))))
-        .unwrap();
     let input = Streaming::new_request(
         ProstCodec::<ReadFrame, ReadInput>::default().decoder(),
         checked_request_body(tonic::body::Body::new(Input(recv))),
@@ -101,6 +100,12 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         .await
         .unwrap()
         .into_inner();
+    if !query_delay.is_zero() {
+        assert!(response.next().now_or_never().is_none());
+        tokio::time::advance(query_delay).await;
+    }
+    send.try_send(Ok(Frame::data(message(read_input::Frame::Query(query)))))
+        .unwrap();
     let Some(read_frame::Frame::Challenge(challenge)) =
         response.next().await.unwrap().unwrap().frame
     else {
@@ -226,6 +231,30 @@ async fn proof_deadline_reclaims_permit_without_response_polling() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn capture_query_and_proof_have_separate_deadlines() {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let delay = PROOF_TIMEOUT * 3 / 4;
+    let mut call = challenge(instance, true, delay).await;
+    tokio::time::advance(delay).await;
+    call.send.try_send(Ok(Frame::data(call.proof))).unwrap();
+    drop(call.send);
+    assert!(matches!(
+        call.response.next().await.unwrap().unwrap().frame,
+        Some(read_frame::Frame::Start(_))
+    ));
+    assert!(matches!(
+        call.response.next().await.unwrap().unwrap().frame,
+        Some(read_frame::Frame::End(end)) if end.outcome == i32::from(Outcome::Complete)
+    ));
+    assert!(call.response.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn proof_and_half_close_share_deadline() {
     let mut call = challenged().await;
     tokio::time::sleep(PROOF_TIMEOUT / 2).await;
@@ -254,7 +283,7 @@ async fn dropping_response_cancels_pending_capture() {
             .await
             .unwrap();
     let engine = instance.require_local_engine().unwrap();
-    let mut call = challenge(instance.clone(), true).await;
+    let mut call = challenge(instance.clone(), true, Duration::ZERO).await;
     // Hold in-memory SQLite's only connection to suspend Capture's frontier read.
     let _connection = pool.acquire().await.unwrap();
     tokio::time::pause();
