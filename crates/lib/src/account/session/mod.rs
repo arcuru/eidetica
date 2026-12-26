@@ -608,12 +608,14 @@ impl AccountSession {
     /// - Returns an error if no SigKey mapping exists
     /// - Returns an error if the key is not in the AccountKeyManager
     pub async fn open_database(&self, root_id: &ID) -> Result<Database> {
-        // A session with one key may predate a second key's import. Fold
-        // the live selection check into the usual root probe for direct opens.
+        // For an already observed direct mapping, fold the live selection
+        // check into the root probe. Newly observed mappings must refresh the
+        // local key view, and a cached mapping never overrides a live switch.
         #[cfg(all(unix, feature = "service"))]
         if self.account_info.is_some()
             && let Some(conn) = self.instance.remote_connection()
             && let [only] = self.key_manager.list_key_ids().as_slice()
+            && self.key_mapping(only, root_id)? == Some(SigKey::from_pubkey(only))
         {
             let signer = self.get_signing_key(only)?;
             conn.register_session_key(&signer).await?;
