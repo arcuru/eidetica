@@ -6,9 +6,7 @@ use tracing::info;
 
 use super::{
     DatabaseTicket, Sync, SyncError, TRANSPORT_STATE_STORE,
-    background::BackgroundSync,
-    background::SyncCommand,
-    peer_types::Address,
+    background::{BackgroundSync, EngineCommand, SyncCommand},
     transports::{SyncTransport, TransportBuilder},
 };
 use crate::{
@@ -265,7 +263,7 @@ impl Sync {
         let instance = self.instance()?;
 
         // Create the background sync and get command sender
-        let background_tx = BackgroundSync::start(
+        let background_tx = BackgroundSync::start_internal(
             instance,
             sync_tree_id,
             Arc::clone(&self.queue),
@@ -287,7 +285,8 @@ impl Sync {
     /// Returns the first available raw server address string (e.g.,
     /// `127.0.0.1:8080`). To produce a shareable link, use
     /// [`create_ticket`](Self::create_ticket) to generate a full ticket URL,
-    /// or construct an [`Address`] with [`Address::new`] for programmatic use.
+    /// or construct an [`Address`](super::Address) with
+    /// [`Address::new`](super::Address::new) for programmatic use.
     ///
     /// Use `get_server_address_for` for a specific transport.
     ///
@@ -329,7 +328,7 @@ impl Sync {
     /// Get all server addresses for running transports.
     ///
     /// # Returns
-    /// A vector of (transport_type, address) pairs for all running servers.
+    /// A vector of (local transport name, address) pairs for all running servers.
     pub async fn get_all_server_addresses(&self) -> Result<Vec<(String, String)>> {
         let (tx, rx) = oneshot::channel();
 
@@ -359,11 +358,20 @@ impl Sync {
     /// # Returns
     /// A `DatabaseTicket` containing the database ID and transport address hints.
     pub async fn create_ticket(&self, database_id: &ID) -> Result<DatabaseTicket> {
-        let mut ticket = DatabaseTicket::new(database_id.clone());
-        let addresses = self.get_all_server_addresses().await?;
-        for (transport_type, address) in addresses {
-            ticket.add_address(Address::new(transport_type, address));
-        }
-        Ok(ticket)
+        let (tx, rx) = oneshot::channel();
+        self.background_tx
+            .get()
+            .ok_or(SyncError::NoTransportEnabled)?
+            .send(EngineCommand::AdvertisedAddresses(tx))
+            .await
+            .map_err(|e| SyncError::CommandSendError(e.to_string()))?;
+
+        let addresses = rx
+            .await
+            .map_err(|e| SyncError::Network(format!("Response channel error: {e}")))?;
+        Ok(DatabaseTicket::with_addresses(
+            database_id.clone(),
+            addresses,
+        ))
     }
 }
