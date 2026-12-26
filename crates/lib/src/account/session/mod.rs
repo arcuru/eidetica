@@ -71,7 +71,9 @@ mod access_requests;
 mod builder;
 mod identity;
 mod working;
-pub(crate) use working::{Binding, Working};
+#[cfg(all(unix, feature = "service"))]
+pub(crate) use working::LoginProof;
+pub(crate) use working::{Binding, Custody, Working};
 
 #[derive(Default)]
 struct KeyView {
@@ -305,10 +307,15 @@ impl AccountSession {
         result
     }
 
-    async fn refresh_local_sync(&self) -> Result<()> {
+    pub(crate) async fn refresh_local_sync(&self) -> Result<()> {
         if self.account_info.is_some() {
-            super::local_state::refresh_sync(&self.instance, &self.login_id, self.account.id())
-                .await?;
+            super::local_state::refresh_sync(
+                &self.instance,
+                &self.login_id,
+                self.account.id(),
+                self.working.as_ref().map(|binding| binding.state.as_ref()),
+            )
+            .await?;
         }
         Ok(())
     }

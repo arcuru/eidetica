@@ -883,7 +883,7 @@ impl Database {
             let id = instance.register_write_callback(database, callback);
             let cb = WriteCallback::new_per_database(instance.downgrade(), self.root.clone(), id);
             let identity = self.ops().remote_identity();
-            conn.subscribe_writes(id, self.root.clone(), identity, self.read_scope())
+            conn.subscribe_writes(id, self.root.clone(), identity, Some(self.read_scope()))
                 .await?;
             return Ok(cb);
         }
@@ -1045,12 +1045,18 @@ impl Database {
             tracked.sync_settings.sync_enabled = shared;
             Ok(())
         };
-        if let Some(working) = working {
+        if let Some(ref working) = working {
             Box::pin(working.update(&instance, edit)).await?;
         } else {
             crate::account::local_state::update(&instance, &login.id, edit).await?;
         }
-        crate::account::local_state::refresh_sync(&instance, &login.id, &login.account).await?;
+        crate::account::local_state::refresh_sync(
+            &instance,
+            &login.id,
+            &login.account,
+            working.as_deref(),
+        )
+        .await?;
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! Registered embedded logins only. The directory identifies the login and
+//! Registered logins only. The directory identifies the login and
 //! wraps its first key. Later custody changes must never touch the shared DAG.
 
 use super::*;
@@ -13,21 +13,28 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Custody {
+pub(crate) struct Custody {
     credentials: KeyStorage,
     last_login: i64,
 }
 
 async fn custody(
+    _working: &Working,
     instance: &Instance,
     login: &str,
     initial: Option<&KeyStorage>,
     mut edit: impl FnMut(&mut KeyStorage) -> Result<UnlockedCredentials>,
 ) -> Result<UnlockedCredentials> {
-    let engine = instance.require_local_engine()?;
-    let name = format!("account-credentials:{login}");
+    #[cfg(all(unix, feature = "service"))]
+    let connection = instance.remote_connection();
+    #[cfg(all(unix, feature = "service"))]
+    let _guard = if let Some(conn) = &connection {
+        Some(conn.admit_login(_working.proof()?).await?)
+    } else {
+        None
+    };
     loop {
-        let before = engine.local_account_record(&name).await?;
+        let before = local_state::read_raw(instance, login).await?;
         let mut record: Custody = match &before {
             Some(bytes) => {
                 serde_json::from_slice(bytes).map_err(|_| AccountError::InvalidLocalState)?
@@ -41,13 +48,13 @@ async fn custody(
             record.last_login = instance.clock().now_secs();
         }
         let unlocked = edit(&mut record.credentials)?;
-        if engine
-            .compare_exchange_local_account_record(
-                &name,
-                before.as_deref(),
-                &serde_json::to_vec(&record)?,
-            )
-            .await?
+        if local_state::exchange_raw(
+            instance,
+            login,
+            before.as_deref(),
+            &serde_json::to_vec(&record)?,
+        )
+        .await?
         {
             return Ok(unlocked);
         }
@@ -59,6 +66,8 @@ async fn custody(
 /// publication calls back into the writer as well as other logins.
 pub(crate) struct Working {
     signer: AccountSigner,
+    #[cfg(all(unix, feature = "service"))]
+    remote: Option<RemoteView>,
     view: Arc<RwLock<KeyView>>,
     // Serialize readers, never writers. A late failing read cannot wipe out
     // a newer successful fill, and cancellation releases the reader slot.
@@ -70,7 +79,30 @@ pub(crate) struct Working {
 /// A refresh in flight may keep Working alive, but cannot extend the login.
 pub(crate) struct Binding {
     pub(crate) state: Arc<Working>,
-    _callbacks: [WriteCallback; 2],
+    _callbacks: std::sync::Mutex<Option<[WriteCallback; 2]>>,
+}
+
+#[cfg(all(unix, feature = "service"))]
+struct RemoteView {
+    proof: std::sync::Weak<LoginProof>,
+    root: ID,
+    dirty: tokio::sync::mpsc::Sender<()>,
+}
+
+/// Exactly one socket authentication owns the proof. A replacement (even
+/// with the same key) ends the binding, not independently keyed databases.
+#[cfg(all(unix, feature = "service"))]
+#[derive(Debug, Default)]
+pub(crate) struct LoginProof(std::sync::Mutex<std::sync::Weak<Binding>>);
+
+#[cfg(all(unix, feature = "service"))]
+impl Drop for LoginProof {
+    fn drop(&mut self) {
+        if let Some(binding) = self.0.get_mut().unwrap().upgrade() {
+            binding._callbacks.lock().unwrap().take();
+            binding.state.invalidate(binding.state.signer.account_id());
+        }
+    }
 }
 
 fn retryable(error: &Error) -> bool {
@@ -95,6 +127,58 @@ where
 }
 
 impl Working {
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) fn notify(&self) {
+        if let Some(remote) = &self.remote {
+            // Fence even consecutive hints before scheduling any socket I/O.
+            self.invalidate(self.signer.account_id());
+            let _ = remote.dirty.try_send(());
+        }
+    }
+
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) fn proof(&self) -> Result<&std::sync::Weak<LoginProof>> {
+        self.remote
+            .as_ref()
+            .map(|view| &view.proof)
+            .ok_or_else(|| AccountError::InvalidLocalState.into())
+    }
+
+    async fn login_database(&self, instance: &Instance) -> Result<(Database, Permission)> {
+        #[cfg(all(unix, feature = "service"))]
+        if self.remote.is_some() {
+            let (db, _, permission) = self.open(instance).await?;
+            return Ok((db, permission));
+        }
+        let db = fixture::provision(instance, &self.signer).await?;
+        let permission = db.current_permission().await?;
+        Ok((db, permission))
+    }
+
+    fn check_login(&self) -> Result<()> {
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(remote) = &self.remote
+            && remote.proof.strong_count() == 0
+        {
+            return Err(AccountError::InvalidLocalState.into());
+        }
+        Ok(())
+    }
+
+    async fn open(&self, instance: &Instance) -> Result<(Database, crate::Snapshot, Permission)> {
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(remote) = &self.remote {
+            self.check_login()?;
+            return fixture::connected(instance, &self.signer, &remote.root).await;
+        }
+        fixture::open(instance, &self.signer).await
+    }
+
+    async fn transaction(&self, instance: &Instance) -> Result<Transaction> {
+        let (db, cut, _) = self.open(instance).await?;
+        db.new_transaction_at(&cut).await
+    }
+
     pub(crate) fn invalidate(&self, tree: &ID) {
         let mut view = self.view.write().expect("key view lock poisoned");
         view.revision += 1;
@@ -103,7 +187,16 @@ impl Working {
         }
     }
 
-    pub(crate) async fn refresh(self: &Arc<Self>, instance: &Instance) {
+    // A refresh may itself read a Database snapshot and trigger verification.
+    // Erase this edge of the publication -> verification future cycle.
+    pub(crate) fn refresh<'a>(
+        self: &'a Arc<Self>,
+        instance: &'a Instance,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.refresh_view(instance))
+    }
+
+    async fn refresh_view(self: &Arc<Self>, instance: &Instance) {
         let Err(error) = self.inventory(instance).await else {
             return;
         };
@@ -157,7 +250,7 @@ impl Working {
     }
 
     async fn sample(&self, instance: &Instance, revision: u64) -> Result<LocalAccountState> {
-        let tx = fixture::transaction(instance, &self.signer).await?;
+        let tx = self.transaction(instance).await?;
         let sample = rows::inventory(&tx).await?;
         #[cfg(test)]
         if let Some(pause) = self.after_sample.lock().await.take() {
@@ -175,6 +268,7 @@ impl Working {
         let mut view = self.view.write().expect("key view lock poisoned");
         // A failed or slow sample must not undo an intervening invalidation or
         // newer inventory. Neither a mapping nor its absence proves target Auth.
+        self.check_login()?;
         if revision != view.revision {
             return Err(crate::transaction::TransactionError::LocalAccountStateConflict.into());
         }
@@ -187,7 +281,7 @@ impl Working {
         instance: &Instance,
         edit: impl FnOnce(&mut LocalAccountState) -> Result<()>,
     ) -> Result<LocalAccountState> {
-        let (db, cut, permission) = fixture::open(instance, &self.signer).await?;
+        let (db, cut, permission) = self.open(instance).await?;
         if !permission.can_write() {
             return Err(AccountError::InsufficientPermissions.into());
         }
@@ -196,7 +290,12 @@ impl Working {
         let mut after = before.clone();
         edit(&mut after)?;
         if rows::stage(&tx, &before, &after).await? {
+            self.check_login()?;
             tx.commit().await?;
+            #[cfg(all(unix, feature = "service"))]
+            if self.remote.is_some() {
+                self.inventory(instance).await?;
+            }
         }
         Ok(after)
     }
@@ -274,27 +373,38 @@ impl AccountSession {
         unlocked: UnlockedCredentials,
         account: Database,
         signer: AccountSigner,
+        #[cfg(all(unix, feature = "service"))] remote: Option<(std::sync::Weak<LoginProof>, ID)>,
     ) -> Result<Self> {
-        let db = fixture::provision(instance, &signer).await?;
-        let current = custody(instance, login, Some(&info.credentials.bundle), |storage| {
-            let current = unlocked.unlock_storage(storage)?;
-            current.signer(&info.credentials.root_key_id)?;
-            Ok(current)
-        })
-        .await?;
+        #[cfg(all(unix, feature = "service"))]
+        let (dirty, mut changes) = tokio::sync::mpsc::channel(1);
         let working = Arc::new(Working {
             signer,
+            #[cfg(all(unix, feature = "service"))]
+            remote: remote.map(|(proof, root)| RemoteView { proof, root, dirty }),
             view: Default::default(),
             sampling: Default::default(),
             #[cfg(test)]
             after_sample: Default::default(),
         });
+        let (db, permission) = working.login_database(instance).await?;
+        let current = custody(
+            &working,
+            instance,
+            login,
+            Some(&info.credentials.bundle),
+            |storage| {
+                let current = unlocked.unlock_storage(storage)?;
+                current.signer(&info.credentials.root_key_id)?;
+                Ok(current)
+            },
+        )
+        .await?;
         let callbacks = [
-            instance.observe_account(account.root_id(), &working).await,
-            instance.observe_account(db.root_id(), &working).await,
+            instance.observe_account(&account, &working).await?,
+            instance.observe_account(&db, &working).await?,
         ];
         let held = descriptions(&current, info);
-        if db.current_permission().await?.can_write() {
+        if permission.can_write() {
             working.describe(instance, &held).await?;
         }
         let state = working.inventory(instance).await?;
@@ -307,10 +417,44 @@ impl AccountSession {
             keys,
         );
         session.key_view = working.view.clone();
-        session.working = Some(Arc::new(Binding {
+        let binding = Arc::new(Binding {
             state: working,
-            _callbacks: callbacks,
-        }));
+            _callbacks: std::sync::Mutex::new(Some(callbacks)),
+        });
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(remote) = &binding.state.remote {
+            let proof = remote
+                .proof
+                .upgrade()
+                .ok_or(AccountError::InvalidLocalState)?;
+            let weak = Arc::downgrade(&binding);
+            *proof.0.lock().unwrap() = weak.clone();
+            let instance = instance.downgrade();
+            // Dropping a watch prevents the next sample but does not abort an
+            // admitted frame (which would retire unrelated FIFO callers).
+            tokio::spawn(async move {
+                while changes.recv().await.is_some() {
+                    let Some(state) = weak.upgrade().map(|b| b.state.clone()) else {
+                        break;
+                    };
+                    let Some(instance) = instance.upgrade() else {
+                        break;
+                    };
+                    if tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        state.refresh(&instance),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!(
+                            "Connected mapping refresh timed out; retry with an inventory read"
+                        );
+                    }
+                }
+            });
+        }
+        session.working = Some(binding);
         Ok(session)
     }
 
@@ -323,7 +467,12 @@ impl AccountSession {
             .account_info
             .as_ref()
             .ok_or(AccountError::InvalidLocalState)?;
-        let current = custody(&self.instance, &self.login_id, None, |storage| {
+        let working = &self
+            .working
+            .as_ref()
+            .ok_or(AccountError::InvalidLocalState)?
+            .state;
+        let current = custody(working, &self.instance, &self.login_id, None, |storage| {
             let mut current = self.key_manager.unlock_storage(storage)?;
             current.add_key(private.clone())?;
             *storage = current.storage()?;
@@ -392,8 +541,10 @@ impl AccountSession {
             return self.read_local_state().await;
         };
         retry_read(|| async {
-            let tx = fixture::transaction(&self.instance, &working.state.signer).await?;
-            rows::probe(&tx, target, held).await
+            let tx = working.state.transaction(&self.instance).await?;
+            let rows = rows::probe(&tx, target, held).await?;
+            working.state.check_login()?;
+            Ok(rows)
         })
         .await
     }
