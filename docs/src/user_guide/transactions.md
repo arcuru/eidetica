@@ -527,6 +527,7 @@ A historical Snapshot still names the same immutable ancestry after verification
 ### Opt-in connected callbacks
 
 On Unix with `service-read-v1`, pass a keyed Database and a `ReadClient` connected to the trusted read socket for that database.
+The library host must call `ReadServer::with_snapshot_watches()` before running the server. The stock daemon and plain `ReadServer::bind` serve only Capture; they do not offer callbacks.
 For a connected handle, use `open_database_with_key` rather than attaching a different write key with `with_key`.
 A keyless session handle cannot prove its signer to this endpoint.
 

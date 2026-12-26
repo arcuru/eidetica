@@ -300,7 +300,12 @@ async fn snapshot_watch_service_v1_rechecks_the_connected_member()
         .allow_unverified();
     let path = dir.path().join("read.sock");
     let (stop, rx) = tokio::sync::watch::channel(());
-    let task = tokio::spawn(ReadServer::bind(server.clone(), &path).await?.run(rx));
+    let task = tokio::spawn(
+        ReadServer::bind(server.clone(), &path)
+            .await?
+            .with_snapshot_watches()
+            .run(rx),
+    );
     let reads = ReadClient::connect(&path).await?;
     for unsupported in [keyless, db.clone().with_key(owner_key.clone())] {
         assert!(matches!(
