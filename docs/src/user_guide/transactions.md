@@ -524,6 +524,40 @@ The payload is a Snapshot only, not a previous/latest bracket or entry stream.
 For an opt-in frontier that moves backward after rejection, rebuild your selected view at the delivered Snapshot rather than treating an added-ID list as a removal stream.
 A historical Snapshot still names the same immutable ancestry after verification status changes.
 
+### Opt-in connected callbacks
+
+On Unix with `service-read-v1`, pass a keyed Database and a `ReadClient` connected to the trusted read socket for that database.
+The library host must call `ReadServer::with_snapshot_watches()` before running the server. The stock daemon and plain `ReadServer::bind` serve only Capture; they do not offer callbacks.
+For a connected handle, use `open_database_with_key` rather than attaching a different write key with `with_key`.
+A keyless session handle cannot prove its signer to this endpoint.
+
+```rust,ignore
+use eidetica::{Database, service::read_v1::{ReadClient, ReadError, Source}};
+
+// This display replaces its entire view. Keep the checkpoint outside the
+// driver so that a failed connection does not erase the last applied cut.
+async fn display(db: &Database, reads: &ReadClient, applied: &mut Option<Source>)
+    -> Result<(), ReadError>
+{
+    db.on_write_v1(reads, |wake| {
+        let current = wake.current();
+        println!("wake: {:?}, Verified tips: {:?}", wake.source(), current.at.snapshot());
+        *applied = Some(current.clone());
+        async { Ok(()) }
+    }).await
+}
+```
+
+The driver subscribes before its first fresh Verified capture and repeats that capture for each delivered wake.
+`source()` describes the selected notification, not who wrote an Entry. It can include unverified tips and can lag `current()`.
+Do not skip a wake because two boundaries look equal. Neither boundary proves an advancing archive range.
+For asynchronous processing, advance the checkpoint only after applying the complete result, not when scheduling work.
+
+Poll the driver until it fails or drop the future to cancel. A slow callback runs alone while the driver retains one latest pending wake.
+Stream failure cancels unfinished work. A denied capture, callback error or disconnect stops the driver; there is no automatic retry.
+On reconnect, subscribe again and reconcile from the last applied checkpoint. Rebuild rather than append across incompatible cuts or a changed producer unless continuity is independently established.
+This endpoint provides no History backfill operation.
+
 ### Timing and coalescing
 
 Both local and service-backed watches run asynchronously to `commit().await`.

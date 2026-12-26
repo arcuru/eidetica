@@ -952,6 +952,10 @@ struct GatedCapture {
 }
 
 async fn gated_capture(path: &std::path::Path) -> GatedCapture {
+    gated_capture_after(path, 0).await
+}
+
+async fn gated_capture_after(path: &std::path::Path, skip: usize) -> GatedCapture {
     let (instance, _) = Instance::create_backend(
         Box::new(InMemory::new()),
         NewAccount::passwordless("v1-watch"),
@@ -969,14 +973,20 @@ async fn gated_capture(path: &std::path::Path) -> GatedCapture {
     let target = slow.root_id().clone();
     let (signal, entered) = oneshot::channel();
     let (release, wait) = oneshot::channel();
-    let gate = Mutex::new(Some((signal, wait)));
+    let gate = Mutex::new((skip, Some((signal, wait))));
     let server = ReadServer::bind(instance.clone(), path)
         .await
         .unwrap()
         .with_snapshot_watches()
         .with_capture_gate(Arc::new(move |root| {
             let pause = if root == &target {
-                gate.lock().unwrap().take()
+                let (remaining, gate) = &mut *gate.lock().unwrap();
+                if *remaining == 0 {
+                    gate.take()
+                } else {
+                    *remaining -= 1;
+                    None
+                }
             } else {
                 None
             };
@@ -1066,6 +1076,67 @@ async fn drop_watch_releases_registration_and_slot_while_same_channel_capture_is
     drop((client, stop));
     timeout(budget, task).await.unwrap().unwrap().unwrap();
     assert_eq!(instance.write_callback_count(root), 0);
+}
+
+#[tokio::test]
+async fn drop_on_write_v1_releases_registration_during_gated_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    // Skip the watch authorization's root capture; park the separate fresh Capture.
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        slow,
+        server,
+        entered,
+        release,
+    } = gated_capture_after(&path, 1).await;
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let budget = Duration::from_secs(5);
+    let mut adapter = Box::pin(slow.on_write_v1(
+        &client,
+        |_| -> std::future::Ready<Result<(), ReadError>> {
+            panic!("callback ran before the fresh Capture completed")
+        },
+    ));
+    tokio::select! {
+        result = &mut adapter => panic!("adapter finished before gate: {result:?}"),
+        signal = timeout(budget, entered) => signal.unwrap().unwrap(),
+    }
+    assert_eq!(instance.write_callback_count(slow.root_id()), 1);
+
+    let root = watched.root_id();
+    let healthy = async {
+        let watch = client
+            .watch_snapshot(&owner, root, ReadScope::Verified)
+            .await
+            .unwrap();
+        assert_eq!(
+            &client.capture(&owner, root).await.unwrap(),
+            watch.initial()
+        );
+        watch
+    };
+    let healthy = tokio::select! {
+        result = &mut adapter => panic!("adapter finished while Capture was gated: {result:?}"),
+        result = timeout(budget, healthy) => result.unwrap(),
+    };
+    drop(adapter);
+    // The gate must not be opened to tear down the slow watch.
+    timeout(budget, async {
+        while instance.write_callback_count(slow.root_id()) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping the adapter did not release the slow watch");
+    assert_eq!(instance.write_callback_count(root), 1);
+
+    drop((release, healthy, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1608,8 +1679,34 @@ async fn silent_uds_fails_pending_calls_and_requires_explicit_recovery() {
         .unwrap();
     let checkpoint = client.capture(&owner, root).await.unwrap();
     assert_eq!(stream.initial(), &checkpoint);
-    let mut pending = Box::pin(client.capture(&owner, slow.root_id()));
     let budget = Duration::from_secs(5);
+    let diagnostic = watched.clone().allow_unverified();
+    let (started, callback_started) = oneshot::channel();
+    let (finish, processing) = oneshot::channel::<()>();
+    let mut callback = Some((started, processing));
+    let app_checkpoint = Mutex::new(None);
+    let checkpoint_for_callback = &app_checkpoint;
+    let mut adapter = Box::pin(diagnostic.on_write_v1(&client, move |wake| {
+        let (started, processing) = callback.take().expect("unexpected second callback");
+        async move {
+            started
+                .send((wake.source().clone(), wake.current().clone()))
+                .unwrap();
+            processing.await.unwrap();
+            *checkpoint_for_callback.lock().unwrap() = Some(wake.current().clone());
+            Ok(())
+        }
+    }));
+    let (selected, current) = tokio::select! {
+        result = &mut adapter => panic!("adapter finished before callback parked: {result:?}"),
+        result = timeout(budget, callback_started) => result.unwrap().unwrap(),
+    };
+    assert_eq!(selected.at.scope(), ReadScope::AllowUnverified);
+    assert_eq!(selected.at.snapshot(), checkpoint.at.snapshot());
+    assert_eq!(current, checkpoint);
+    assert!(!finish.is_closed());
+
+    let mut pending = Box::pin(client.capture(&owner, slow.root_id()));
     tokio::select! {
         result = &mut pending => panic!("Capture finished before gate: {result:?}"),
         signal = timeout(budget, entered) => signal.unwrap().unwrap(),
@@ -1638,13 +1735,17 @@ async fn silent_uds_fails_pending_calls_and_requires_explicit_recovery() {
         .await
         .unwrap();
     let missed = tx.commit().await.unwrap();
-    let (update, capture) = timeout(Duration::from_secs(25), async {
-        tokio::join!(stream.next_snapshot(), pending)
+    let (update, capture, adapted) = timeout(Duration::from_secs(25), async {
+        tokio::join!(stream.next_snapshot(), pending, &mut adapter)
     })
     .await
     .expect("silent transport outlasted the keepalive budget");
     assert!(matches!(update, Err(ReadError::Incomplete)));
     assert!(matches!(capture, Err(ReadError::Incomplete)));
+    assert!(matches!(adapted, Err(ReadError::Incomplete)));
+    assert!(finish.is_closed(), "the parked callback was not dropped");
+    assert!(app_checkpoint.lock().unwrap().is_none());
+    drop(adapter);
     assert!(matches!(
         timeout(budget, client.capture(&owner, root)).await.unwrap(),
         Err(ReadError::Incomplete)
