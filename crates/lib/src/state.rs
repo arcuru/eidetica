@@ -116,7 +116,17 @@ impl From<StateError> for crate::Error {
 #[non_exhaustive]
 pub enum StateOperation<'a> {
     Capture,
-    ReadDoc { store: &'a str },
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    GetEntry {
+        id: &'a ID,
+    },
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    VerifyEntrySignature {
+        id: &'a ID,
+    },
+    ReadDoc {
+        store: &'a str,
+    },
 }
 
 /// A serving engine's optional, nonblocking admission decision. A rejection can

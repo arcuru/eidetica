@@ -60,6 +60,35 @@ async fn test_backend_bounded_entry_read() {
 }
 
 #[tokio::test]
+async fn test_backend_entry_owner_without_payload() {
+    let primary = test_backend().await;
+    let root = Entry::root_builder().build().unwrap();
+    let tree = root.id();
+    let child = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .set_subtree_data("payload", vec![42; 8192])
+        .build()
+        .unwrap();
+    let child_id = child.id();
+    primary.put(root).await.unwrap();
+    primary.put(child).await.unwrap();
+    let split = SplitBackend::new(primary, Box::new(InMemory::new()));
+    let missing = ID::from_bytes("missing owner");
+
+    assert_eq!(split.entry_owner(&tree).await.unwrap(), tree);
+    assert_eq!(split.entry_owner(&child_id).await.unwrap(), tree);
+    assert!(matches!(
+        split.get_bounded(&child_id, 4096).await,
+        Err(Error::Backend(err)) if matches!(*err, BackendError::EntryTooLarge { .. })
+    ));
+    assert!(matches!(
+        split.entry_owner(&missing).await,
+        Err(Error::Backend(err))
+            if matches!(err.as_ref(), BackendError::EntryNotFound { id } if id == &missing)
+    ));
+}
+
+#[tokio::test]
 async fn test_backend_error_handling() {
     let backend = test_backend().await;
 

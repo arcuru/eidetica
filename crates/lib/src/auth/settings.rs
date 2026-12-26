@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::errors::AuthError;
+use super::{errors::AuthError, validation::ValidationWork};
 use crate::{
     Result,
     auth::{
@@ -119,32 +119,42 @@ impl AuthSettings {
     ///
     /// Returns Vec of (pubkey, AuthKey) tuples sorted by pubkey for deterministic ordering.
     pub fn find_keys_by_name(&self, name: &str) -> Vec<(String, AuthKey)> {
-        let mut matches = Vec::new();
+        self.named_keys(name, ValidationWork::default())
+            .unwrap_or_default()
+    }
 
-        // Get all keys and filter by name
-        if let Ok(all_keys) = self.get_all_keys() {
-            for (pubkey, auth_key) in all_keys {
-                if auth_key.name() == Some(name) {
-                    matches.push((pubkey, auth_key));
-                }
-            }
-        }
-
-        // Sort by pubkey for deterministic ordering
+    fn named_keys(&self, name: &str, work: ValidationWork) -> Result<Vec<(String, AuthKey)>> {
+        let mut matches: Vec<_> = self.keys_with_work(Some(name), work)?.into_iter().collect();
         matches.sort_by(|a, b| a.0.cmp(&b.0));
-        matches
+        Ok(matches)
     }
 
     /// Get all authentication keys
     pub fn get_all_keys(&self) -> Result<HashMap<String, AuthKey>> {
+        self.keys_with_work(None, ValidationWork::default())
+    }
+
+    pub(crate) fn keys_with_work(
+        &self,
+        name: Option<&str>,
+        work: ValidationWork,
+    ) -> Result<HashMap<String, AuthKey>> {
         let mut result: HashMap<String, AuthKey> = HashMap::new();
 
         // Get the "keys" sub-doc
         if let Some(Value::Doc(keys_doc)) = self.inner.get("keys") {
             for (pubkey, value) in keys_doc.iter() {
+                work.checkpoint()?;
                 if let Value::Doc(key_doc) = value
                     && let Ok(auth_key) = AuthKey::try_from(key_doc)
                 {
+                    // Enforce the candidate bound while collecting, before sorting.
+                    if let Some(name) = name {
+                        if auth_key.name() != Some(name) {
+                            continue;
+                        }
+                        work.candidates(result.len() + 1)?;
+                    }
                     result.insert(pubkey.clone(), auth_key);
                 }
             }
@@ -210,11 +220,19 @@ impl AuthSettings {
     ///
     /// Returns a map from root tree ID to the delegation reference.
     pub fn get_all_delegated_trees(&self) -> Result<HashMap<ID, DelegatedTreeRef>> {
+        self.delegated_trees_with_work(ValidationWork::default())
+    }
+
+    pub(crate) fn delegated_trees_with_work(
+        &self,
+        work: ValidationWork,
+    ) -> Result<HashMap<ID, DelegatedTreeRef>> {
         let mut result: HashMap<ID, DelegatedTreeRef> = HashMap::new();
 
         // Get the "delegations" sub-doc
         if let Some(Value::Doc(delegations_doc)) = self.inner.get("delegations") {
             for (root_id_str, value) in delegations_doc.iter() {
+                work.checkpoint()?;
                 if let Value::Doc(doc) = value
                     && let Ok(tree_ref) = DelegatedTreeRef::try_from(doc)
                 {
@@ -272,6 +290,15 @@ impl AuthSettings {
     /// When multiple keys share the same name, all matching keys are returned.
     /// The order is deterministic, but it does not identify the signer.
     pub fn resolve_hint(&self, hint: &KeyHint) -> Result<Vec<ResolvedAuth>> {
+        self.resolve_hint_with_work(hint, ValidationWork::default())
+    }
+
+    pub(crate) fn resolve_hint_with_work(
+        &self,
+        hint: &KeyHint,
+        work: ValidationWork,
+    ) -> Result<Vec<ResolvedAuth>> {
+        work.checkpoint()?;
         // Handle global permission
         if hint.is_global() {
             // Global hint - check that global permission exists
@@ -312,7 +339,7 @@ impl AuthSettings {
 
         // Name lookup - may return multiple matches
         if let Some(name) = &hint.name {
-            let matches = self.find_keys_by_name(name);
+            let matches = self.named_keys(name, work)?;
             if matches.is_empty() {
                 return Err(AuthError::KeyNotFound {
                     key_name: name.clone(),
@@ -322,6 +349,7 @@ impl AuthSettings {
             // Convert all matches to ResolvedAuth
             let mut results = Vec::with_capacity(matches.len());
             for (pubkey, auth_key) in matches {
+                work.checkpoint()?;
                 results.push(ResolvedAuth {
                     public_key: PublicKey::from_prefixed_string(&pubkey)?,
                     effective_permission: *auth_key.permissions(),

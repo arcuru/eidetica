@@ -382,6 +382,10 @@ impl BackendImpl for SplitBackend {
         self.primary.get_bounded(id, max_bytes).await
     }
 
+    async fn entry_owner(&self, id: &ID) -> Result<ID> {
+        self.primary.entry_owner(id).await
+    }
+
     async fn get_verification_status(&self, id: &ID) -> Result<VerificationStatus> {
         self.primary.get_verification_status(id).await
     }
@@ -460,6 +464,18 @@ impl BackendImpl for SplitBackend {
     ) -> Result<Option<(Snapshot, Snapshot)>> {
         self.primary
             .try_verified_store_boundary_bounded(tree, store)
+            .await
+    }
+
+    async fn try_verified_store_boundary_with_limits(
+        &self,
+        tree: &ID,
+        store: &str,
+        max_main_tips: usize,
+        max_store_tips: usize,
+    ) -> Result<Option<(Snapshot, Snapshot)>> {
+        self.primary
+            .try_verified_store_boundary_with_limits(tree, store, max_main_tips, max_store_tips)
             .await
     }
 

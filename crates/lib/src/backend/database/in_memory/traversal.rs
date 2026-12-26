@@ -350,9 +350,8 @@ pub(crate) fn snapshot(inner: &mut InMemoryInner, tree: &ID) -> Result<Vec<ID>> 
     }
 
     // Cache the result
-    let tips_set: HashSet<ID> = tips.iter().cloned().collect();
     let cache = inner.tips.entry(tree.clone()).or_default();
-    cache.tree_tips = tips_set;
+    cache.tree_tips = tips.iter().cloned().collect();
 
     Ok(tips)
 }
@@ -410,9 +409,10 @@ pub(crate) fn store_snapshot(
     let subtree_tips = compute_store_tips_from_all_entries(&*inner, tree, subtree)?;
 
     // Cache the result
-    let tips_set: HashSet<ID> = subtree_tips.iter().cloned().collect();
     let cache = inner.tips.entry(tree.clone()).or_default();
-    cache.subtree_tips.insert(subtree.to_string(), tips_set);
+    cache
+        .subtree_tips
+        .insert(subtree.to_string(), subtree_tips.iter().cloned().collect());
 
     Ok(subtree_tips)
 }
@@ -458,7 +458,7 @@ pub(crate) fn store_snapshot_at(
     }
 
     let current_tree_tips = snapshot(inner, tree)?;
-    // The cached frontier has no stable order; compare the cuts as sets.
+    // The requested cut need not use the cached frontier's ordering.
     let is_current_cut = main_entries.len() == current_tree_tips.len()
         && current_tree_tips.iter().all(|tip| requested.contains(tip));
 
@@ -487,9 +487,10 @@ pub(crate) fn store_snapshot_at(
         let computed_tips = compute_store_tips_from_all_entries(&*inner, tree, subtree)?;
 
         // Cache the result
-        let tips_set: HashSet<ID> = computed_tips.iter().cloned().collect();
         let cache = inner.tips.entry(tree.clone()).or_default();
-        cache.subtree_tips.insert(subtree.to_string(), tips_set);
+        cache
+            .subtree_tips
+            .insert(subtree.to_string(), computed_tips.iter().cloned().collect());
 
         return Ok(computed_tips);
     }
