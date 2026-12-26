@@ -1,6 +1,6 @@
 //! Core sync operations for the sync system.
 
-use std::{future::Future, time::Duration};
+use std::time::Duration;
 
 use tokio::{
     sync::oneshot,
@@ -26,6 +26,9 @@ use crate::{
 };
 
 use super::utils::collect_ancestors_to_send;
+
+#[cfg(all(unix, feature = "service-read-v1"))]
+type BlobAvailability = std::result::Result<Vec<bool>, (u32, crate::blob::BlobFetchAttempt)>;
 
 impl Sync {
     // === Core Sync Methods ===
@@ -664,7 +667,7 @@ impl Sync {
     }
 
     /// Most providers asked for one blob in one fetch round.
-    const MAX_BLOB_PROVIDERS: usize = 16;
+    pub(crate) const MAX_BLOB_PROVIDERS: usize = 16;
 
     /// Most usable addresses attempted for one provider in a blob read.
     const MAX_BLOB_ADDRESSES: usize = 16;
@@ -699,8 +702,9 @@ impl Sync {
         database: &ID,
         cid: &ID,
         range: std::ops::Range<u64>,
+        hints: &[PeerId],
     ) -> Result<Option<Vec<u8>>> {
-        let prepared = self.blob_providers(database).await?;
+        let prepared = self.blob_provider_window(database, hints).await?;
         let (bytes, attempt) = self
             .fetch_blob_from_providers(&prepared.providers, cid, range)
             .await;
@@ -713,6 +717,17 @@ impl Sync {
             }
             .into()),
         }
+    }
+
+    /// Reorder only candidates that the unhinted round could already try.
+    async fn blob_provider_window(&self, database: &ID, hints: &[PeerId]) -> Result<BlobProviders> {
+        let mut prepared = self.blob_providers(database).await?;
+        if !hints.is_empty() {
+            prepared
+                .providers
+                .sort_by_key(|provider| !hints.contains(&provider.id));
+        }
+        Ok(prepared)
     }
 
     /// Send one blob command to the background engine and await its answer.
@@ -775,10 +790,21 @@ impl Sync {
         cids: &[ID],
     ) -> Result<Vec<bool>> {
         crate::sync::handler::check_blob_availability_request(cids)?;
-        self.blob_command(address, None, |response| SyncCommand::QueryBlobs {
-            address: address.clone(),
-            cids: cids.to_vec(),
-            response,
+        self.query_blobs_from_address(address, cids, None).await
+    }
+
+    async fn query_blobs_from_address(
+        &self,
+        address: &Address,
+        cids: &[ID],
+        round_deadline: Option<Instant>,
+    ) -> Result<Vec<bool>> {
+        self.blob_command(address, round_deadline, |response| {
+            SyncCommand::QueryBlobs {
+                address: address.clone(),
+                cids: cids.to_vec(),
+                response,
+            }
         })
         .await
     }
@@ -880,6 +906,98 @@ impl Sync {
             }
         }
         (None, attempt)
+    }
+
+    /// Combine positional answers from the same bounded window as range fetch.
+    /// Unknown positions fail the whole batch; a positive needs only one answer.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) async fn database_blob_availability(
+        &self,
+        database: &ID,
+        cids: &[ID],
+        hints: &[PeerId],
+    ) -> Result<BlobAvailability> {
+        crate::sync::handler::check_blob_availability_request(cids)?;
+        let prepared = self.blob_provider_window(database, hints).await?;
+        Ok(self.blob_availability_from_providers(&prepared, cids).await)
+    }
+
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    async fn blob_availability_from_providers(
+        &self,
+        prepared: &BlobProviders,
+        cids: &[ID],
+    ) -> BlobAvailability {
+        let mut combined = vec![false; cids.len()];
+        let mut answered = 0;
+        let mut failures = crate::blob::BlobFetchAttempt::default();
+        let deadline = Instant::now() + Self::BLOB_ROUND_BUDGET;
+        for provider in &prepared.providers {
+            match self.query_blob_provider(provider, cids, deadline).await {
+                Ok(reply) => {
+                    answered += 1;
+                    for (available, peer_has) in combined.iter_mut().zip(reply) {
+                        *available |= peer_has;
+                    }
+                    if combined.iter().all(|&available| available) {
+                        return Ok(combined);
+                    }
+                }
+                Err(outcome) => {
+                    let round_expired =
+                        matches!(outcome, BlobOutcome::Stalled) && Instant::now() >= deadline;
+                    outcome.record(&mut failures);
+                    if round_expired {
+                        break;
+                    }
+                }
+            }
+        }
+        if !prepared.incomplete && answered > 0 && failures.had_no_providers() {
+            Ok(combined)
+        } else {
+            Err((answered, failures))
+        }
+    }
+
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    async fn query_blob_provider(
+        &self,
+        provider: &BlobProvider,
+        cids: &[ID],
+        deadline: Instant,
+    ) -> std::result::Result<Vec<bool>, BlobOutcome> {
+        let mut outcome = BlobOutcome::Unsupported;
+        let mut usable_attempts = 0;
+        for address in &provider.addresses {
+            if usable_attempts == Self::MAX_BLOB_ADDRESSES {
+                break;
+            }
+            match self
+                .query_blobs_from_address(address, cids, Some(deadline))
+                .await
+            {
+                Ok(reply) if reply.len() == cids.len() => return Ok(reply),
+                Ok(_) => {
+                    usable_attempts += 1;
+                    outcome = BlobOutcome::Invalid;
+                }
+                Err(e) => {
+                    debug!(peer = %provider.id, address = %address.address, error = %e, "Blob provider attempt failed");
+                    if matches!(&e, crate::Error::Sync(error) if matches!(**error, SyncError::BlobCommandTimeout { .. }))
+                        && Instant::now() >= deadline
+                    {
+                        return Err(BlobOutcome::Stalled);
+                    }
+                    if !matches!(&e, crate::Error::Sync(error) if matches!(**error, SyncError::NoTransportForAddress { .. }))
+                    {
+                        usable_attempts += 1;
+                        outcome = BlobOutcome::classify_availability(&e);
+                    }
+                }
+            }
+        }
+        Err(outcome)
     }
 
     /// Discover available trees from a peer (simplified API).
@@ -1569,6 +1687,29 @@ enum BlobOutcome {
 }
 
 impl BlobOutcome {
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    fn classify_availability(error: &crate::Error) -> Self {
+        if matches!(error, crate::Error::Sync(e) if matches!(**e, SyncError::InvalidData(_) | SyncError::SerializationError(_) | SyncError::UnexpectedResponse { .. }))
+        {
+            Self::Invalid
+        } else {
+            Self::classify(error)
+        }
+    }
+
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    fn record(self, attempt: &mut crate::blob::BlobFetchAttempt) {
+        attempt.providers += 1;
+        match self {
+            Self::Absent => attempt.absent += 1,
+            Self::Unreachable => attempt.unreachable += 1,
+            Self::Stalled => attempt.stalled += 1,
+            Self::Invalid => attempt.invalid += 1,
+            Self::Unsupported => attempt.unsupported += 1,
+            Self::Failed => attempt.failed += 1,
+        }
+    }
+
     fn classify(error: &crate::Error) -> Self {
         use crate::backend::errors::BackendError;
         match error {

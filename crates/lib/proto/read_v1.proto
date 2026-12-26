@@ -11,6 +11,8 @@ service Reads {
   // Client: Request, then proof of that exact request, then half-close.
   // Server: Challenge, then exactly one Result and OK trailers on success.
   rpc FetchBlobRange(stream FetchBlobRangeInput) returns (stream FetchBlobRangeFrame);
+  // Same proof/half-close and terminal rules as FetchBlobRange.
+  rpc DatabaseBlobAvailability(stream DatabaseBlobAvailabilityInput) returns (stream DatabaseBlobAvailabilityFrame);
 }
 
 message CapabilityRequest {}
@@ -19,6 +21,8 @@ message Capabilities {
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
   reserved 3 to 6;
   bool fetch_blob_range = 30;
+  bool fetch_blob_range_hints = 35;
+  bool database_blob_availability = 36;
 }
 
 message FetchBlobRangeRequest {
@@ -29,6 +33,7 @@ message FetchBlobRangeRequest {
   string cid = 5; // Canonical base32lower raw BLAKE3-256 CIDv1.
   uint64 start = 6;
   uint64 end = 7;
+  repeated string peer_hints = 8; // Canonical PeerId strings, not addresses.
 }
 message FetchBlobRangeInput {
   oneof frame {
@@ -58,6 +63,40 @@ message BlobFetchAttempt {
   uint32 invalid = 5;
   uint32 unsupported = 6;
   uint32 failed = 7;
+}
+
+message DatabaseBlobAvailabilityRequest {
+  uint32 revision = 1;
+  string database = 2;
+  string public_key = 3;
+  SignerIdentity identity = 4;
+  repeated string cids = 5; // Ordered canonical raw BLAKE3-256 CIDv1 strings.
+  repeated string peer_hints = 6;
+}
+message DatabaseBlobAvailabilityInput {
+  oneof frame {
+    DatabaseBlobAvailabilityRequest request = 1;
+    bytes signature = 2;
+  }
+}
+message DatabaseBlobAvailabilityFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    DatabaseBlobAvailabilityResult result = 2;
+  }
+}
+message DatabaseBlobAvailabilityResult {
+  oneof value {
+    BlobAvailabilityAnswer answer = 1;
+    BlobAvailabilityUnavailable unavailable = 2;
+  }
+}
+message BlobAvailabilityAnswer {
+  repeated bool available = 1; // Exactly one answer per request position.
+}
+message BlobAvailabilityUnavailable {
+  uint32 answered = 1;
+  BlobFetchAttempt failures = 2; // Counts only failed providers; absent is zero.
 }
 
 message ReadInput {

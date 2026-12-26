@@ -1454,6 +1454,18 @@ impl Instance {
         range: std::ops::Range<u64>,
         check: impl Fn(&[u8]) -> Result<()>,
     ) -> Result<Option<Vec<u8>>> {
+        self.fetch_blob_range_for_database_with_hints(database, cid, range, &[], check)
+            .await
+    }
+
+    pub(crate) async fn fetch_blob_range_for_database_with_hints(
+        &self,
+        database: &ID,
+        cid: &ID,
+        range: std::ops::Range<u64>,
+        hints: &[crate::sync::PeerId],
+        check: impl Fn(&[u8]) -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
         if let Some(bytes) = self
             .get_blob_range_local_checked(cid, range.clone(), &check)
             .await?
@@ -1461,7 +1473,9 @@ impl Instance {
             return Ok(Some(bytes));
         }
         let sync = self.sync().ok_or(crate::sync::SyncError::SyncNotEnabled)?;
-        let bytes = sync.fetch_blob_for_database(database, cid, range).await?;
+        let bytes = sync
+            .fetch_blob_for_database(database, cid, range, hints)
+            .await?;
         if let Some(bytes) = &bytes {
             check(bytes)?;
         }
