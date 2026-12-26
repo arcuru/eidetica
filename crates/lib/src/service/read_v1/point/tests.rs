@@ -67,7 +67,10 @@ async fn with_point_socket(instance: &Instance, test: impl AsyncFnOnce(&ReadClie
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("read.sock");
-    let server = ReadServer::bind(instance.clone(), &path).await.unwrap();
+    let server = ReadServer::bind(instance.clone(), &path)
+        .await
+        .unwrap()
+        .with_point_reads();
     let (stop, rx) = watch::channel(());
     let task = tokio::spawn(server.run(rx));
     let client = ReadClient::connect(path).await.unwrap();

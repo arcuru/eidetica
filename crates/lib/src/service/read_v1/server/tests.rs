@@ -75,6 +75,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         instance,
         producer: [1; 16],
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
+        point_reads: false,
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
             accept
@@ -263,6 +264,7 @@ async fn point_input_leases_expire_and_recover_without_admission() {
         instance,
         producer: [1; 16],
         reads: Arc::new(Semaphore::new(1)),
+        point_reads: true,
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
             false

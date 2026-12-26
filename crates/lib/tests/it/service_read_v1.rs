@@ -31,6 +31,7 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
     let blocked_root = blocked.root_id().clone();
     let server = ReadServer::bind(instance.clone(), &path)
         .await?
+        .with_point_reads()
         .with_state_admission(Arc::new(move |tree, op| {
             tree != &blocked_root || matches!(op, StateOperation::GetEntry { .. })
         }));

@@ -1044,6 +1044,69 @@ async fn capture_requires_one_clean_ok_trailer_for_terminal_outcomes() {
 }
 
 #[tokio::test]
+async fn capture_only_bind_rejects_raw_point_rpcs_without_a_challenge() {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path).await.unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut rpc = reads_client::ReadsClient::new(channel);
+    let caps = rpc
+        .get_capabilities(CapabilityRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let query = query(&key, db.root_id());
+    let request = || {
+        let mut request = Request::new(tokio_stream::iter([EntryInput {
+            frame: Some(entry_input::Frame::Query(EntryQuery {
+                revision: query.revision,
+                database: query.database.clone(),
+                public_key: query.public_key.clone(),
+                identity: query.identity.clone(),
+                id: query.database.clone(),
+            })),
+        }]));
+        request.set_timeout(Duration::from_secs(5));
+        request
+    };
+    // Bypass SDK negotiation. A disabled operation must return a gRPC error,
+    // not open a response stream or solicit a signer proof.
+    let lookup = rpc.get_entry(request()).await.err().map(|err| err.code());
+    let verify = rpc
+        .verify_entry_signature(request())
+        .await
+        .err()
+        .map(|err| err.code());
+    let disabled = Some(tonic::Code::Unimplemented);
+    assert_eq!(
+        (caps.get_entry, caps.verify_entry_signature, lookup, verify),
+        (false, false, disabled, disabled)
+    );
+    drop((rpc, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn replay_and_cross_operation_proofs_are_denied_before_admission() {
     let (instance, _) = Instance::create_backend(
         Box::new(InMemory::new()),
@@ -1064,6 +1127,7 @@ async fn replay_and_cross_operation_proofs_are_denied_before_admission() {
     let server = ReadServer::bind(instance, &path)
         .await
         .unwrap()
+        .with_point_reads()
         .with_state_admission(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
             true

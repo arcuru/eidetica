@@ -5,8 +5,12 @@
 //! identify the serving incarnation within the locally trusted socket, not an
 //! independently authenticated remote or an independently verified replica.
 //!
-//! `GetEntry` and `VerifyEntrySignature` are independently negotiated current-Read
-//! operations. Neither falls back to bulk history or the legacy service. The
+//! [`ReadServer::bind`] serves Capture only, as does `eidetica daemon --read-v1`.
+//! To offer `GetEntry` and `VerifyEntrySignature` from a library-owned server,
+//! bind a locally owned Instance and call [`ReadServer::with_point_reads`]
+//! before [`ReadServer::run`]. The client negotiates each current-Read operation
+//! separately and returns [`ReadError::Unsupported`] if it is not advertised.
+//! Neither falls back to bulk history or the legacy service. The
 //! historical verdict requires readable proof dependencies and settled local
 //! history. It limits each proof closure to 64 Entries and 1024 links, and
 //! each call to 256 evidence reads and a 32 MiB evidence budget. The target
