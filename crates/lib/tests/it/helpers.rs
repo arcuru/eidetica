@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 #[cfg(all(unix, feature = "service"))]
-use std::os::unix::fs::PermissionsExt;
+use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
 use eidetica::{
     Database, Error, FixedClock, Instance, NewAccount,
@@ -18,6 +18,28 @@ use eidetica::{
 
 #[cfg(all(unix, feature = "service"))]
 use {eidetica::service::ServiceServer, tokio::sync::watch};
+
+/// Start a fresh in-process daemon with its own socket directory for isolation.
+/// Leak the directory and shutdown sender so returning from a fixture does not
+/// remove the socket or signal shutdown.
+#[cfg(all(unix, feature = "service"))]
+async fn start_remote_test_server() -> (PathBuf, Instance, AccountSession) {
+    let dir = Box::leak(Box::new(private_tempdir()));
+    let socket_path = dir.path().join("test.sock");
+
+    let (server, _admin) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await
+            .expect("Failed to create server-side Instance");
+    let service = ServiceServer::bind(server.clone(), socket_path.clone())
+        .await
+        .expect("Failed to bind test daemon");
+    let (tx, rx) = watch::channel(());
+    let _tx = Box::leak(Box::new(tx));
+    tokio::spawn(service.run(rx));
+
+    (socket_path, server, _admin)
+}
 
 #[cfg(all(unix, feature = "service"))]
 fn private_tempdir() -> tempfile::TempDir {
@@ -232,31 +254,13 @@ pub async fn list_accounts(instance: &Instance) -> eidetica::Result<Vec<String>>
 /// Spawn an in-process daemon over an InMemory backend, then connect and
 /// authenticate as the auto-bootstrapped `admin`/`admin` user.
 ///
-/// Each test gets its own daemon + socket directory for isolation.
-/// Cleanup is handled by `Box::leak` — the server, socket dir, and
-/// shutdown channel live for the process lifetime. Acceptable for test
-/// code; memory is reclaimed at process exit.
-///
 /// Logging in as the bootstrap admin (rather than spinning up a
 /// separate `test_bootstrap` user) keeps the user count identical to
 /// `TEST_BACKEND=inmemory|sqlite`, so user-count assertions don't skew
 /// in service mode.
 #[cfg(all(unix, feature = "service"))]
 async fn test_remote_instance() -> Instance {
-    let dir = Box::leak(Box::new(private_tempdir()));
-    let socket_path = dir.path().join("test.sock");
-
-    let (server, _admin) =
-        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
-            .await
-            .expect("Failed to create server-side Instance");
-    let service = ServiceServer::bind(server.clone(), socket_path.clone())
-        .await
-        .expect("Failed to bind test daemon");
-    let (tx, rx) = watch::channel(());
-    // Keep the shutdown channel alive so the server doesn't exit.
-    let _tx = Box::leak(Box::new(tx));
-    tokio::spawn(service.run(rx));
+    let (socket_path, _server, _admin) = start_remote_test_server().await;
 
     let instance = Instance::connect(format!("unix://{}", socket_path.display()))
         .await
@@ -294,19 +298,7 @@ pub async fn test_instance_with_user(username: &str) -> (Instance, AccountSessio
 /// connects and authenticates as that user.
 #[cfg(all(unix, feature = "service"))]
 async fn test_remote_instance_with_user(username: &str) -> (Instance, AccountSession) {
-    let dir = Box::leak(Box::new(private_tempdir()));
-    let socket_path = dir.path().join("test.sock");
-
-    let (server, _admin) =
-        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
-            .await
-            .expect("Failed to create server-side Instance");
-    let service = ServiceServer::bind(server.clone(), socket_path.clone())
-        .await
-        .expect("Failed to bind test daemon");
-    let (tx, rx) = watch::channel(());
-    let _tx = Box::leak(Box::new(tx));
-    tokio::spawn(service.run(rx));
+    let (socket_path, server, _admin) = start_remote_test_server().await;
 
     // create_account is not available over the wire — create user server-side.
     create_account(&server, username, "")
@@ -367,19 +359,7 @@ async fn test_remote_instance_with_user_and_key(
     username: &str,
     key_display_name: Option<&str>,
 ) -> (Instance, AccountSession, PublicKey) {
-    let dir = Box::leak(Box::new(private_tempdir()));
-    let socket_path = dir.path().join("test.sock");
-
-    let (server, _admin) =
-        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
-            .await
-            .expect("Failed to create server-side Instance");
-    let service = ServiceServer::bind(server.clone(), socket_path.clone())
-        .await
-        .expect("Failed to bind test daemon");
-    let (tx, rx) = watch::channel(());
-    let _tx = Box::leak(Box::new(tx));
-    tokio::spawn(service.run(rx));
+    let (socket_path, server, _admin) = start_remote_test_server().await;
 
     // Create user and add key server-side.
     create_account(&server, username, "")
