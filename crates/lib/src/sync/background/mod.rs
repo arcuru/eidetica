@@ -4,10 +4,11 @@
 //! in a single background thread, removing circular dependency issues and providing
 //! automatic retry, periodic sync, and reconnection handling.
 
-use std::{sync::Arc, time::Duration};
+use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{mpsc, oneshot},
+    task::JoinSet,
     time::interval,
 };
 use tracing::{Instrument, debug, info, info_span, trace};
@@ -34,6 +35,8 @@ use crate::{
 pub(crate) mod conn;
 
 #[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
 mod periodic_tests;
 
 /// Commands that can be sent to the background sync engine
@@ -43,7 +46,7 @@ pub enum SyncCommand {
     SendEntries { peer: PeerId, entries: Vec<Entry> },
     /// Trigger immediate sync with a peer
     SyncWithPeer { peer: PeerId },
-    /// Shutdown the background engine
+    /// Exit the background engine when dequeued, discarding later commands.
     Shutdown,
 
     // Transport management
@@ -91,7 +94,7 @@ pub enum SyncCommand {
     },
 
     // Request/Response operations
-    /// Send a sync request and get response
+    /// Send a sync request and get a response, or a local error if all request slots are busy.
     SendRequest {
         /// Caller context for the engine-served request; never transmitted.
         span: tracing::Span,
@@ -191,6 +194,9 @@ pub struct BackgroundSync {
 /// periodic sync can hold open. Bounds a large peer set; well above the point
 /// where the work stops being dominated by any single unreachable peer.
 const MAX_CONCURRENT_PEER_SYNCS: usize = 16;
+
+/// Bounds off-loop SendRequest work independently of the command mailbox.
+const MAX_CONCURRENT_REQUESTS: usize = 100;
 
 impl BackgroundSync {
     /// Start the background sync engine and return a command sender.
@@ -311,7 +317,12 @@ impl BackgroundSync {
         min_interval
     }
 
-    /// Main event loop that handles all sync operations
+    /// Run until Shutdown is dequeued or the last actual command sender is
+    /// gone and the inbox is drained. Dropping one shared frontend reference
+    /// need not close the channel. Inline ticks and commands may finish before
+    /// either signal is observed; shutdown does not preempt them or flush.
+    /// Before returning, discard pending commands and cancel/join SendRequest
+    /// jobs. Dial races and explicit listener control retain their own lifecycles.
     async fn run(mut self) {
         async move {
             info!("Starting background sync engine");
@@ -334,15 +345,18 @@ impl BackgroundSync {
             connection_check.tick().await;
             settings_check.tick().await;
 
+            let mut requests = JoinSet::new();
             loop {
                 tokio::select! {
-                    // Handle commands from frontend
-                    Some(cmd) = self.command_rx.recv() => {
-                        if let Err(e) = self.handle_command(cmd).await {
-                            // Log errors but continue running - background sync should be resilient
-                            tracing::error!("Background sync command error: {e}");
+                    command = self.command_rx.recv() => {
+                        let Some(command) = command else { break };
+                        if self.handle_command(command, &mut requests).await.is_break() {
+                            break;
                         }
                     }
+
+                    // Reap finished requests even when there are no new commands.
+                    _ = requests.join_next(), if !requests.is_empty() => {}
 
                     // Drain sync queue (batched entries)
                     _ = queue_check.tick() => {
@@ -375,22 +389,24 @@ impl BackgroundSync {
                                 periodic_sync.tick().await; // Skip initial tick
                             }
                     }
-
-                    // Channel closed, shutdown
-                    else => {
-                        // Normal shutdown when channel closes
-                        info!("Background sync engine shutting down");
-                        break;
-                    }
                 }
             }
+
+            info!("Background sync engine shutting down");
+            self.command_rx.close();
+            drop(self.command_rx);
+            requests.shutdown().await;
         }
         .instrument(info_span!("background_sync"))
         .await
     }
 
     /// Handle a single command from the frontend
-    async fn handle_command(&mut self, command: SyncCommand) -> Result<()> {
+    async fn handle_command(
+        &mut self,
+        command: SyncCommand,
+        requests: &mut JoinSet<()>,
+    ) -> ControlFlow<()> {
         match command {
             SyncCommand::SendEntries { peer, entries } => {
                 if let Err(e) = self.send_to_peer(&peer, entries.clone()).await {
@@ -493,8 +509,22 @@ impl BackgroundSync {
                 span,
                 address,
                 request,
-                response,
+                mut response,
             } => {
+                if response.is_closed() {
+                    return ControlFlow::Continue(());
+                }
+                // A completion may have raced command selection. Reclaim it
+                // before deciding whether this request fits, without waiting.
+                while requests.try_join_next().is_some() {}
+                if requests.len() >= MAX_CONCURRENT_REQUESTS {
+                    let _ = response.send(Err(SyncError::CommandSendError(format!(
+                        "Background sync request capacity exhausted ({MAX_CONCURRENT_REQUESTS} in flight)"
+                    ))
+                    .into()));
+                    return ControlFlow::Continue(());
+                }
+
                 // Serve this from a task of its own rather than inline.
                 //
                 // Commands are handled one at a time, so awaiting a request
@@ -511,23 +541,27 @@ impl BackgroundSync {
                 match self.transport_manager.handle_for_address(&address) {
                     Some(transport) => {
                         let instance = self.instance.clone();
-                        tokio::spawn(
+                        requests.spawn(
                             async move {
-                                debug!(address = ?address, "Sending sync request");
-                                let result = async {
-                                    if let SyncRequest::SendEntries(entries) = request.as_ref() {
-                                        let instance =
-                                            instance.upgrade().ok_or(SyncError::InstanceDropped)?;
-                                        super::utils::require_verified_entries(
-                                            instance.require_local_engine()?.as_ref(),
-                                            entries,
-                                        )
-                                        .await?;
+                                tokio::select! {
+                                    biased;
+                                    () = response.closed() => {}
+                                    result = async {
+                                        debug!(address = ?address, "Sending sync request");
+                                        if let SyncRequest::SendEntries(entries) = request.as_ref() {
+                                            let instance =
+                                                instance.upgrade().ok_or(SyncError::InstanceDropped)?;
+                                            super::utils::require_verified_entries(
+                                                instance.require_local_engine()?.as_ref(),
+                                                entries,
+                                            )
+                                            .await?;
+                                        }
+                                        transport.send_request(&address, &request).await
+                                    } => {
+                                        let _ = response.send(result);
                                     }
-                                    transport.send_request(&address, &request).await
                                 }
-                                .await;
-                                let _ = response.send(result);
                             }
                             .instrument(span),
                         );
@@ -556,12 +590,9 @@ impl BackgroundSync {
                 let _ = response.send(result);
             }
 
-            SyncCommand::Shutdown => {
-                // Shutdown command received - exit cleanly
-                return Err(SyncError::Network("Shutdown requested".to_string()).into());
-            }
+            SyncCommand::Shutdown => return ControlFlow::Break(()),
         }
-        Ok(())
+        ControlFlow::Continue(())
     }
 
     /// Select among already-filtered outbound addresses, proving the expected identity.
