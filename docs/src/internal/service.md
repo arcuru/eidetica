@@ -54,6 +54,8 @@ The legacy `GetStoreState` JSON operation still requires live Read, resolved at 
 
 With `service-read-v1`, embedded `ReadServer::bind` serves Capture and State on the same protected Unix socket. `eidetica daemon --read-v1` serves only Capture: it does not advertise or accept State and drains admitted Capture calls on shutdown. `ReadClient::connect` pins that connection and producer. State requires `state_v1`, positive chunk and object limits, and exactly `state-v1` in the request's required extensions. Neither operation requires History.
 
+Embedded servers can explicitly enable bounded Table pages and deltas with `ReadServer::with_table_delivery`. This opt-in has no effect on Capture-only sockets: they advertise neither State nor Table and reject valid requests for either before Challenge.
+
 Call `client.read_state(&key, &source.at, store, max_bytes)` with a captured or otherwise known Verified root cut. The signer proof binds the Store, `eidetica/doc:v0` projection and normalized root tips.
 
 State v1 accepts Store selectors of 1–256 UTF-8 bytes, not characters. An otherwise valid, in-frame request outside that range returns `Unsupported` locally in the SDK or `End(UNSUPPORTED)` before Challenge on the socket. This is a wire restriction, not a native Store name limit: a registered Store can be readable through `StateReader::read_doc` but unavailable over State v1. This rejection says nothing about registration or Read authority.

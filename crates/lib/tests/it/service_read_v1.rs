@@ -1,5 +1,7 @@
 //! Exercise the opt-in socket even when the integration backend is local.
 
+mod table_reference;
+
 use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use eidetica::{
@@ -115,6 +117,140 @@ async fn capture_pins_one_verified_cut_without_granting_a_session()
     ));
     drop((client, stop));
     timeout(Duration::from_secs(5), task).await???;
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn table_delivery_is_an_explicit_socket_opt_in() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    use eidetica::{
+        backend::database::Sqlite,
+        service::read_v1::{TableBudget, TableDisposition},
+    };
+    use table_reference::fixture::{STORE, TableFixture, changes};
+
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    let (instance, _) = Instance::create_backend(
+        Box::new(Sqlite::open(dir.path().join("table.db")).await?),
+        NewAccount::passwordless("admin"),
+    )
+    .await?;
+    let key = DatabaseKey::new(PrivateKey::generate());
+    let outsider = DatabaseKey::new(PrivateKey::generate());
+    let db = Database::create(&instance, key.clone(), Doc::new()).await?;
+    let reader = StateReader::new(&instance, &key);
+    let fixture = TableFixture::seed(&db, &reader, true, true).await?;
+    let a = &fixture.before;
+    let b = fixture.add_late_sibling(&db, &reader).await?;
+    let cold_a = table_reference::cold_table::<String>(&instance, &db, a, STORE)
+        .await?
+        .search(|_| true)
+        .await?;
+    let cold_b = table_reference::cold_table::<String>(&instance, &db, &b, STORE)
+        .await?
+        .search(|_| true)
+        .await?;
+    let expected_page: Vec<_> = cold_b
+        .iter()
+        .map(|(key, value)| (key.as_str(), None, Some(value.as_str())))
+        .collect();
+    let expected_delta = changes(&cold_a, &cold_b);
+    let budget = TableBudget {
+        rows: 2,
+        bytes: 128,
+    };
+
+    for enabled in [false, true] {
+        let socket = dir.path().join(if enabled {
+            "table.sock"
+        } else {
+            "default.sock"
+        });
+        let admitted = Arc::new(AtomicBool::new(true));
+        let admission = admitted.clone();
+        let server = ReadServer::bind(instance.clone(), &socket)
+            .await?
+            .with_state_admission(Arc::new(move |_, _| admission.load(Relaxed)));
+        let server = if enabled {
+            server.with_table_delivery()
+        } else {
+            server
+        };
+        let (stop, rx) = watch::channel(());
+        let task = tokio::spawn(server.run(rx));
+        let sdk = ReadClient::connect(&socket).await?;
+        let captured = sdk.capture(&key, db.root_id()).await?;
+        assert_eq!(captured.at, b);
+        let state = sdk.read_state(&key, a, STORE, 4096).await?;
+        assert_eq!(&state.source.at, a);
+        assert_eq!(state.source.producer, captured.producer);
+        assert_eq!(state.table_rows::<String>()?, cold_a);
+
+        for (base, expected) in [(None, &expected_page), (Some(a), &expected_delta)] {
+            if !enabled {
+                assert!(matches!(
+                    sdk.read_table(&key, &b, STORE, base, budget, None).await,
+                    Err(ReadError::Unsupported)
+                ));
+                continue;
+            }
+            assert!(matches!(
+                sdk.read_table(&outsider, &b, STORE, base, budget, None)
+                    .await,
+                Err(ReadError::Denied)
+            ));
+            let mut position = None;
+            for (i, chunk) in expected.chunks(budget.rows).enumerate() {
+                instance
+                    .backend()
+                    .local_engine()
+                    .unwrap()
+                    .clear_derived_store_state()
+                    .await?;
+                let page = sdk
+                    .read_table(&key, &b, STORE, base, budget, position.as_ref())
+                    .await?;
+                assert_eq!(page.source, captured);
+                assert_eq!(page.base.as_ref(), base);
+                assert_eq!(page.store, STORE);
+                assert!(page.body_bytes <= budget.bytes);
+                assert_eq!(page.rows.len(), chunk.len());
+                for (row, &(key, old, new)) in page.rows.iter().zip(chunk) {
+                    assert_eq!(row.key, key);
+                    assert_eq!(row.old_json, old.map(|v| serde_json::to_vec(v).unwrap()));
+                    assert_eq!(row.new_json, new.map(|v| serde_json::to_vec(v).unwrap()));
+                }
+                position = match page.disposition {
+                    TableDisposition::More(next) => Some(next),
+                    TableDisposition::Exhausted => None,
+                };
+                assert_eq!(position.is_some(), (i + 1) * budget.rows < expected.len());
+            }
+        }
+
+        admitted.store(false, Relaxed);
+        assert!(matches!(
+            sdk.capture(&key, db.root_id()).await,
+            Err(ReadError::Refused)
+        ));
+        assert!(matches!(
+            sdk.read_state(&key, a, STORE, 4096).await,
+            Err(ReadError::Refused)
+        ));
+        if enabled {
+            for base in [None, Some(a)] {
+                assert!(matches!(
+                    sdk.read_table(&key, &b, STORE, base, budget, None).await,
+                    Err(ReadError::Refused)
+                ));
+            }
+        }
+        drop((sdk, stop));
+        timeout(Duration::from_secs(5), task).await???;
+    }
     Ok(())
 }
 
@@ -438,10 +574,7 @@ async fn read_state_delivers_pinned_table_rows() -> Result<(), Box<dyn std::erro
         assert!(delivered.value.encode()?.len() > 2 * CHUNK_BYTES);
 
         // Compare against a fresh native Table scan, not another Doc decoder.
-        engine.clear_derived_store_state().await?;
-        let tx = db.new_transaction_at(at.snapshot()).await?;
-        let native = tx
-            .get_store::<Table<Turn>>("transcript")
+        let native = table_reference::cold_table::<Turn>(&instance, &db, at, "transcript")
             .await?
             .search(|_| true)
             .await?;

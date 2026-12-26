@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod read;
+pub(crate) use read::{Cursor, DeltaCursor, DeltaRequest, PageRequest};
 
 #[cfg(test)]
 thread_local! {
