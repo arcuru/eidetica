@@ -114,6 +114,13 @@ impl ServerState {
         inner.address = None;
     }
 
+    /// Request shutdown without releasing the reservation before the task joins.
+    pub(super) fn signal_shutdown(&self) {
+        if let Some(tx) = self.lock().shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+
     /// Take the lock, recovering from a poisoned one.
     ///
     /// A panic while holding this lock leaves the flags describing a server
@@ -169,8 +176,7 @@ impl JsonHandler {
 
     /// Deserialize JSON bytes to a SyncResponse.
     pub fn deserialize_response(bytes: &[u8]) -> Result<SyncResponse, SyncError> {
-        serde_json::from_slice(bytes)
-            .map_err(|e| SyncError::Network(format!("Failed to deserialize response: {e}")))
+        serde_json::from_slice(bytes).map_err(SyncError::MalformedResponse)
     }
 }
 

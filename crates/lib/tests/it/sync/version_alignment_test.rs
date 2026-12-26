@@ -54,30 +54,46 @@ async fn test_http_v0_endpoint_format() {
         .bind("127.0.0.1:0")
         .build_sync()
         .unwrap();
-    let (_instance, handler) = super::helpers::setup_test_handler().await;
+    let (instance, handler) = super::helpers::setup_test_handler().await;
     transport.start_server(handler).await.unwrap();
-    let addr = transport.get_server_address().unwrap();
+    let endpoint = format!("http://{}/api/v0", transport.get_server_address().unwrap());
 
-    // Test that the v0 endpoint is accessible
     let client = reqwest::Client::new();
     let entry = Entry::root_builder()
         .set_subtree_data("data", r#"{"test": "v0_endpoint"}"#)
         .build()
         .expect("Entry should build successfully");
+    let id = entry.id();
+    assert!(!instance.has_entry(&id).await);
 
-    let request = SyncRequest::SendEntries(vec![entry]);
-
-    let response = client
-        .post(format!("http://{addr}/api/v0"))
-        .json(&request)
+    // v3 could push directly, without first asking the receiver's version.
+    let legacy = client
+        .post(&endpoint)
+        .json(&serde_json::json!({"SendEntries": [&entry]}))
         .send()
         .await
         .unwrap();
+    assert!(
+        !instance.has_entry(&id).await,
+        "legacy push reached storage"
+    );
+    assert_eq!(legacy.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let request = SyncRequest::SendEntries(vec![entry.clone()]);
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        serde_json::json!({"SendEntriesV4": [entry]}),
+    );
+    let response = client.post(endpoint).json(&request).send().await.unwrap();
 
     assert!(response.status().is_success());
 
     let json: serde_json::Value = response.json().await.unwrap();
     assert_eq!(json, "Ack");
+    assert!(
+        instance.has_entry(&id).await,
+        "v4 push did not reach storage"
+    );
 
     transport.stop_server().await.unwrap();
 }

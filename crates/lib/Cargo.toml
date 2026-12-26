@@ -52,6 +52,9 @@ yrs = { workspace = true, optional = true }
 libc = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+tower-http = { version = "0.6", features = ["timeout"] }
 reqwest = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }

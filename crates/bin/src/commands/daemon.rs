@@ -26,7 +26,7 @@ use axum::{
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::RwLock,
+    sync::{RwLock, oneshot},
     task::JoinHandle,
 };
 use tracing_subscriber::EnvFilter;
@@ -36,9 +36,9 @@ use eidetica::NewAccount;
 use eidetica::instance::InstanceError;
 use eidetica::service::ServiceServer;
 use eidetica::service::default_socket_path;
-use eidetica::sync::DatabaseTicket;
 use eidetica::sync::transports::http::HttpTransport;
 use eidetica::sync::transports::iroh::IrohTransport;
+use eidetica::sync::{DatabaseTicket, Sync};
 
 use super::serve::{http_sync_handler, web_router};
 use crate::backend::{create_backend, open_instance};
@@ -108,13 +108,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let startup: eidetica::Result<String> = async {
         sync.register_transport("iroh", IrohTransport::builder())
             .await?;
-        let mut http = HttpTransport::builder();
-        if let Some(bind) = args.http_sync_bind
-            && !shared_http_sync
-        {
-            http = http.bind(bind.to_string());
-        }
-        sync.register_transport("http", http).await?;
+        register_http_sync(&sync, args, shared_http_sync).await?;
         // Start each required listener explicitly: accept_connections() allows
         // partial success, which would hide a failed HTTP bind behind Iroh.
         sync.accept_connections_on("iroh").await?;
@@ -135,7 +129,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let address = match startup {
         Ok(address) => address,
         Err(error) => {
-            let _ = sync.stop_server().await;
+            let _ = sync.shutdown().await;
             return Err(Box::new(error));
         }
     };
@@ -145,10 +139,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let web = web_listener.map(|listener| {
         let addr = listener.local_addr().expect("bound listener");
         println!("Dashboard listening on http://{addr}");
-        let app = web_router(instance.clone()).route_layer(middleware::from_fn_with_state(
-            dashboard.clone(),
-            dashboard_admission,
-        ));
+        let app = dashboard.protect(web_router(instance.clone()));
         let app = if shared_http_sync {
             println!("HTTP sync listening on http://{addr} (shared dashboard listener)");
             app.merge(HttpTransport::create_router(http_sync_handler(&instance)))
@@ -173,22 +164,16 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut server =
         tokio::spawn(async move { server.run(shutdown_rx).await.map_err(|e| e.to_string()) });
-    let (web_shutdown_tx, web_shutdown) = tokio::sync::watch::channel(());
+    let drain = LISTENER_DRAIN;
+    let (web_shutdown_tx, web_shutdown) = oneshot::channel();
+    let mut web_shutdown_tx = Some(web_shutdown_tx);
     let mut web_server = tokio::spawn(async move {
         if let Some((listener, app)) = web {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let mut rx = web_shutdown;
-                let _ = rx.changed().await;
-            })
-            .await
-            .map_err(|e| e.to_string())
+            HttpTransport::serve_router(listener, app, web_shutdown, drain)
+                .await
+                .map_err(|e| e.to_string())
         } else {
-            let mut rx = web_shutdown;
-            let _ = rx.changed().await;
+            let _ = web_shutdown.await;
             Ok(())
         }
     });
@@ -204,12 +189,12 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         never = crate::backend::sqlite_maintenance(&instance) => match never {},
     };
     drop(shutdown_tx);
-    let drain = LISTENER_DRAIN;
-    // Stop browser writes and wait for admitted requests before flushing. The
-    // shared sync router stays served during the flush.
+    // Stop browser writes and wait for admitted requests before flushing. Keep
+    // shared peer HTTP open only if the dashboard drained and a flush can run.
     let dashboard_result = dashboard.close_and_drain(drain).await;
-    if !shared_http_sync {
-        let _ = web_shutdown_tx.send(());
+    let stop_web_before_flush = !shared_http_sync || dashboard_result.is_err();
+    if stop_web_before_flush {
+        drop(web_shutdown_tx.take());
     }
     let (service_result, web_result) = tokio::join!(
         async {
@@ -220,14 +205,14 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         async {
-            if shared_http_sync
+            if !stop_web_before_flush
                 || stopped
                     .as_ref()
                     .is_some_and(|(name, _)| *name == "dashboard")
             {
                 Ok(())
             } else {
-                drain_listener(&mut web_server, "dashboard", drain).await
+                join_web_listener(&mut web_server).await
             }
         }
     );
@@ -253,16 +238,16 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     drop(web_shutdown_tx);
-    let shared_web_result = if shared_http_sync
+    let shared_web_result = if !stop_web_before_flush
         && !stopped
             .as_ref()
             .is_some_and(|(name, _)| *name == "dashboard")
     {
-        drain_listener(&mut web_server, "dashboard", drain).await
+        join_web_listener(&mut web_server).await
     } else {
         Ok(())
     };
-    let sync_stop = sync.stop_server().await;
+    let sync_shutdown = sync.shutdown().await;
     service_result?;
     web_result?;
     shared_web_result?;
@@ -274,10 +259,24 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("{name} listener stopped unexpectedly").into());
     }
     sync_flush?;
-    sync_stop?;
+    sync_shutdown?;
 
     println!("Daemon shut down");
     Ok(())
+}
+
+pub(super) async fn register_http_sync(
+    sync: &Sync,
+    args: &DaemonArgs,
+    shared_http_sync: bool,
+) -> eidetica::Result<()> {
+    let mut http = super::http_sync_builder(&args.http_sync);
+    if let Some(bind) = args.http_sync_bind
+        && !shared_http_sync
+    {
+        http = http.bind(bind.to_string());
+    }
+    sync.register_transport("http", http).await
 }
 
 fn http_sync_shares_dashboard(
@@ -336,13 +335,20 @@ async fn run_read_v1(
 }
 
 #[derive(Default)]
-struct DashboardAdmission {
+pub(super) struct DashboardAdmission {
     closed: AtomicBool,
     active: RwLock<()>,
 }
 
 impl DashboardAdmission {
-    async fn close_and_drain(&self, drain: Duration) -> Result<(), String> {
+    pub(super) fn protect(self: &Arc<Self>, router: axum::Router) -> axum::Router {
+        router.route_layer(middleware::from_fn_with_state(
+            self.clone(),
+            dashboard_admission,
+        ))
+    }
+
+    pub(super) async fn close_and_drain(&self, drain: Duration) -> Result<(), String> {
         // Close admission independently of the cancellable wait for handlers.
         self.closed.store(true, Ordering::Release);
         let _drained = tokio::time::timeout(drain, self.active.write())
@@ -367,6 +373,12 @@ async fn dashboard_admission(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     next.run(request).await
+}
+
+async fn join_web_listener(task: &mut JoinHandle<Result<(), String>>) -> Result<(), String> {
+    // The HTTP supervisor owns the drain timeout and joins all connections.
+    task.await
+        .map_err(|e| format!("dashboard listener task failed: {e}"))?
 }
 
 async fn drain_listener(
@@ -476,6 +488,7 @@ mod tests {
             read_v1: false,
             sync_tickets: Vec::new(),
             http_sync_bind: None,
+            http_sync: Default::default(),
             socket: Some(socket.to_path_buf()),
             dashboard: false,
             dashboard_host: "127.0.0.1".into(),
@@ -627,18 +640,13 @@ mod tests {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let (shutdown, rx) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async {
-                let _ = rx.await;
-            })
-            .await
-            .unwrap();
-        });
+        let (shutdown, rx) = oneshot::channel();
+        let task = tokio::spawn(HttpTransport::serve_router(
+            listener,
+            app,
+            rx,
+            Duration::from_secs(1),
+        ));
         tokio::time::timeout(Duration::from_secs(2), async {
             let http = reqwest::Client::new();
             let browser = {
@@ -705,7 +713,7 @@ mod tests {
                 StatusCode::OK
             );
             shutdown.send(()).unwrap();
-            task.await.unwrap();
+            task.await.unwrap().unwrap();
         })
         .await
         .expect("shared listener drain must remain bounded");

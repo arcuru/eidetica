@@ -3,18 +3,40 @@
 //! This module provides HTTP-based sync communication using a single
 //! JSON endpoint (/api/v0) with axum for the server and reqwest for the client.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io::{self, IoSlice},
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use axum::{
-    Router,
-    extract::{ConnectInfo, Json as ExtractJson, State},
+    Extension, Router,
+    body::Body,
+    extract::{ConnectInfo, Json as ExtractJson, Request, State},
+    middleware,
     response::Json,
     routing::post,
+    serve::Listener,
 };
-use reqwest::{Client, ClientBuilder, Url, redirect::Policy};
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use reqwest::{Client, ClientBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, oneshot, watch},
+    task::{JoinHandle, JoinSet},
+    time::{Sleep, sleep, timeout},
+};
+use tower_http::timeout::TimeoutBody;
 
 use super::{SyncTransport, TransportBuilder, TransportConfig, shared::*};
 use crate::{
@@ -49,6 +71,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// slow link or against a large tree, while adding nothing against the peer
 /// that has stopped sending.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const MAX_CONNECTIONS: usize = 128;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn client_builder() -> ClientBuilder {
     Client::builder()
@@ -161,6 +189,7 @@ impl TransportConfig for HttpTransportConfig {}
 #[derive(Debug, Clone, Default)]
 pub struct HttpTransportBuilder {
     bind_address: Option<String>,
+    max_response_bytes: Option<usize>,
 }
 
 impl HttpTransportBuilder {
@@ -185,6 +214,16 @@ impl HttpTransportBuilder {
         self
     }
 
+    /// Limit each successful HTTP response body before JSON decoding (default: 64 MiB).
+    ///
+    /// Bootstrap and recovery can return the entire authorized history in one
+    /// response. Size this for the largest expected JSON payload and available
+    /// memory across concurrent requests. Oversize responses fail without retry.
+    pub fn max_response_bytes(mut self, limit: usize) -> Self {
+        self.max_response_bytes = Some(limit);
+        self
+    }
+
     /// Build the transport synchronously (for backwards compatibility).
     ///
     /// Note: The bind address is stored but the server is not started.
@@ -192,8 +231,12 @@ impl HttpTransportBuilder {
     pub fn build_sync(self) -> Result<HttpTransport> {
         Ok(HttpTransport {
             server_state: ServerState::new(),
+            server_task: Mutex::new(None),
             bind_address: self.bind_address,
             client: build_client()?,
+            max_response_bytes: self
+                .max_response_bytes
+                .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
         })
     }
 }
@@ -206,12 +249,7 @@ impl TransportBuilder for HttpTransportBuilder {
     ///
     /// HTTP transport doesn't require persisted state for identity.
     async fn build(self, _persisted: Doc) -> Result<(Self::Transport, Option<Doc>)> {
-        let transport = HttpTransport {
-            server_state: ServerState::new(),
-            bind_address: self.bind_address,
-            client: build_client()?,
-        };
-        Ok((transport, None))
+        Ok((self.build_sync()?, None))
     }
 }
 
@@ -219,11 +257,14 @@ impl TransportBuilder for HttpTransportBuilder {
 pub struct HttpTransport {
     /// Shared server state management.
     server_state: ServerState,
+    /// Serializes start/stop and retains the join handle if a stop waiter is cancelled.
+    server_task: Mutex<Option<JoinHandle<Result<()>>>>,
     /// Configured bind address (used when start_server is called with empty addr)
     bind_address: Option<String>,
     /// Outbound HTTP client, shared across requests so its connection pool
     /// survives between sends rather than being rebuilt per request.
     client: Client,
+    max_response_bytes: usize,
 }
 
 impl HttpTransport {
@@ -232,11 +273,7 @@ impl HttpTransport {
 
     /// Create a new HTTP transport instance.
     pub fn new() -> Result<Self> {
-        Ok(Self {
-            server_state: ServerState::new(),
-            bind_address: None,
-            client: build_client()?,
-        })
+        Self::builder().build_sync()
     }
 
     /// Create a builder for configuring the transport.
@@ -248,12 +285,193 @@ impl HttpTransport {
     ///
     /// Requests require `ConnectInfo<SocketAddr>` for the peer address. When
     /// serving this router (including after merging it into another router),
-    /// use `Router::into_make_service_with_connect_info::<SocketAddr>()`.
+    /// use [`Self::serve_router`] or `Router::into_make_service_with_connect_info::<SocketAddr>()`.
     pub fn create_router(handler: Arc<dyn SyncHandler>) -> Router {
         Router::new()
             .route("/api/v0", post(handle_sync_request))
             .with_state(handler)
     }
+
+    /// Serve a standalone or shared router with the HTTP transport's connection
+    /// and I/O limits, supplying `ConnectInfo<SocketAddr>` to each request.
+    ///
+    /// Sending or dropping `shutdown` closes admission. If `shutdown_grace`
+    /// expires, remaining connections are cancelled and joined before an error
+    /// is returned. Signal shutdown and await this future rather than aborting it.
+    pub async fn serve_router(
+        listener: TcpListener,
+        router: Router,
+        shutdown: oneshot::Receiver<()>,
+        shutdown_grace: Duration,
+    ) -> Result<()> {
+        serve_http(
+            listener,
+            router,
+            shutdown,
+            MAX_CONNECTIONS,
+            IO_IDLE_TIMEOUT,
+            shutdown_grace,
+        )
+        .await
+    }
+}
+
+/// Enforce a deadline only when TCP cannot accept response bytes. Hyper can
+/// poll reads just to detect a disconnect while a handler is still running,
+/// so request-body timeouts must be applied at the body consumer instead.
+struct WriteDeadline {
+    stream: TcpStream,
+    idle_timeout: Duration,
+    blocked: Option<Pin<Box<Sleep>>>,
+}
+
+impl WriteDeadline {
+    fn check_progress(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if result.is_ready() {
+            self.blocked = None;
+            return result;
+        }
+        let deadline = self
+            .blocked
+            .get_or_insert_with(|| Box::pin(sleep(self.idle_timeout)));
+        deadline.as_mut().poll(cx).map(|()| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP response write stalled",
+            ))
+        })
+    }
+}
+
+impl AsyncRead for WriteDeadline {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WriteDeadline {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.check_progress(cx, result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.check_progress(cx, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+async fn serve_http(
+    mut listener: TcpListener,
+    router: Router,
+    mut shutdown: oneshot::Receiver<()>,
+    max_connections: usize,
+    io_idle_timeout: Duration,
+    shutdown_grace: Duration,
+) -> Result<()> {
+    let router = router.layer(middleware::map_request(
+        move |request: Request| async move {
+            request.map(|body| Body::new(TimeoutBody::new(io_idle_timeout, body)))
+        },
+    ));
+    let (drain, _) = watch::channel(());
+    let mut connections = JoinSet::new();
+    let mut connection_failure = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            Some(result) = connections.join_next() => {
+                if let Err(error) = result {
+                    tracing::error!(%error, "HTTP connection task failed");
+                    connection_failure.get_or_insert(error);
+                }
+            }
+            // Leave excess connections in the TCP backlog, without spawning
+            // tasks to wait for capacity. Completed tasks are reaped above.
+            (stream, addr) = Listener::accept(&mut listener), if connections.len() < max_connections => {
+                let service = router.clone().layer(Extension(ConnectInfo(addr)));
+                let mut stop = drain.subscribe();
+                connections.spawn(async move {
+                    let connection = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        // This also bounds waiting for the next request on keep-alive.
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .serve_connection(
+                            TokioIo::new(WriteDeadline {
+                                stream,
+                                idle_timeout: io_idle_timeout,
+                                blocked: None,
+                            }),
+                            TowerToHyperService::new(service),
+                        );
+                    let mut connection = std::pin::pin!(connection);
+                    let result = tokio::select! {
+                        biased;
+                        _ = stop.changed() => {
+                            connection.as_mut().graceful_shutdown();
+                            connection.await
+                        }
+                        result = &mut connection => result,
+                    };
+                    if let Err(error) = result {
+                        tracing::debug!(%error, "HTTP connection closed with an error");
+                    }
+                });
+            }
+        }
+    }
+    // Stop accepting and disable keep-alive before waiting for active requests.
+    drop(listener);
+    drop(drain);
+    let drained = timeout(shutdown_grace, async {
+        while let Some(result) = connections.join_next().await {
+            if let Err(error) = result {
+                connection_failure.get_or_insert(error);
+            }
+        }
+    })
+    .await;
+    if drained.is_err() {
+        // A graceful drain alone cannot stop a request that never yields a response.
+        connections.shutdown().await;
+        return Err(SyncError::Network(format!(
+            "HTTP shutdown timed out after {shutdown_grace:?}"
+        ))
+        .into());
+    }
+    if let Some(error) = connection_failure {
+        return Err(SyncError::Network(format!("HTTP connection task failed: {error}")).into());
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -272,6 +490,7 @@ impl SyncTransport for HttpTransport {
             return Ok(());
         };
 
+        let mut task = self.server_task.lock().await;
         let start = self.server_state.begin_start(effective_addr)?;
 
         let socket_addr: SocketAddr =
@@ -280,16 +499,7 @@ impl SyncTransport for HttpTransport {
                 reason: format!("Invalid address: {e}"),
             })?;
 
-        let router = Self::create_router(handler);
-
-        // Create server coordination channels
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-
-        // Create a channel to get the actual bound address back
-        let (addr_tx, addr_rx) = oneshot::channel::<SocketAddr>();
-
-        let listener = match tokio::net::TcpListener::bind(socket_addr).await {
+        let listener = match TcpListener::bind(socket_addr).await {
             Ok(listener) => listener,
             Err(error) => {
                 return Err(SyncError::ServerBind {
@@ -310,59 +520,30 @@ impl SyncTransport for HttpTransport {
             }
         };
 
-        // Spawn server task
-        tokio::spawn(async move {
-            // Send the actual address back
-            let _ = addr_tx.send(actual_addr);
-
-            // Signal that server is ready
-            let _ = ready_tx.send(());
-
-            // Run server with graceful shutdown
-            // Convert router to service with ConnectInfo support
-            if let Err(error) = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await
-            {
-                tracing::error!(%error, "HTTP sync server failed");
-            }
-        });
-
-        // Confirm the server task published the address it bound.
-        let actual_addr = match addr_rx.await {
-            Ok(address) => address,
-            Err(_) => {
-                return Err(SyncError::ServerBind {
-                    address: effective_addr.to_string(),
-                    reason: "Failed to get actual server address".to_string(),
-                }
-                .into());
-            }
-        };
-
-        // Wait for server to be ready
-        wait_for_ready(ready_rx, effective_addr).await?;
-
-        // Start server state with address and shutdown sender
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let router = Self::create_router(handler);
+        *task = Some(tokio::spawn(Self::serve_router(
+            listener,
+            router,
+            shutdown_rx,
+            SHUTDOWN_GRACE,
+        )));
         start.complete(actual_addr.to_string(), shutdown_tx);
 
         Ok(())
     }
 
     async fn stop_server(&self) -> Result<()> {
-        if !self.server_state.is_running() {
+        let mut task = self.server_task.lock().await;
+        let Some(join) = task.as_mut() else {
             return Err(SyncError::ServerNotRunning.into());
-        }
-
-        // Stop server using combined method
+        };
+        self.server_state.signal_shutdown();
+        let result = join.await;
+        *task = None;
         self.server_state.stop_server();
-
-        Ok(())
+        result
+            .map_err(|error| SyncError::Network(format!("HTTP sync server task failed: {error}")))?
     }
 
     async fn send_request(&self, address: &Address, request: &SyncRequest) -> Result<SyncResponse> {
@@ -380,7 +561,7 @@ impl SyncTransport for HttpTransport {
             );
         }
 
-        let response = self
+        let mut response = self
             .client
             .post(url)
             .json(&request) // Send SyncRequest as JSON body
@@ -393,24 +574,50 @@ impl SyncTransport for HttpTransport {
                 })
             })?;
 
-        if !response.status().is_success() {
-            return Err(SyncError::Network(format!(
-                "Server returned error: {}",
-                response.status()
-            ))
+        let status = response.status();
+        if !status.is_success() {
+            // Most 5xx responses can be transient (including gateway failures).
+            // Retrying cannot fix an unsupported operation or HTTP version.
+            let retryable = matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            ) || (status.is_server_error()
+                && !matches!(
+                    status,
+                    StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED
+                ));
+            return Err(if retryable {
+                SyncError::Network(format!("Server returned error: {status}"))
+            } else {
+                SyncError::HttpResponseRejected {
+                    status: status.as_u16(),
+                }
+            }
             .into());
         }
 
-        // The response body is read here rather than above, so a peer that
-        // stops sending partway through one runs out of time here too. Without
-        // this the stall would be reported as a malformed response, which is a
-        // different fault with a different remedy.
-        let sync_response: SyncResponse = response.json().await.map_err(|e| {
+        // Only decode once the body has arrived in full. A truncated or stalled
+        // transfer is still a network failure, even if its prefix is invalid JSON.
+        let limit = self.max_response_bytes;
+        if response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+        {
+            return Err(SyncError::HttpResponseTooLarge { limit }.into());
+        }
+        // Content-Length is only an early rejection hint. Count the actual
+        // payload even for chunked or close-delimited responses.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
             timeout_error(&e, &address.address)
-                .unwrap_or_else(|| SyncError::Network(format!("Failed to parse response: {e}")))
-        })?;
-
-        Ok(sync_response)
+                .unwrap_or_else(|| SyncError::Network(format!("Failed to read response: {e}")))
+        })? {
+            if chunk.len() > limit - bytes.len() {
+                return Err(SyncError::HttpResponseTooLarge { limit }.into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        JsonHandler::deserialize_response(&bytes).map_err(Into::into)
     }
 
     fn is_server_running(&self) -> bool {
@@ -454,10 +661,176 @@ mod tests {
     use std::future::pending;
 
     use axum::response::Redirect;
-    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpSocket, TcpStream},
+        sync::Notify,
+        time::{sleep, timeout},
+    };
 
     use super::*;
     use crate::sync::operation_tests::Trace;
+
+    const TEST_WAIT: Duration = Duration::from_secs(5);
+    const TEST_IDLE: Duration = Duration::from_millis(500);
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    async fn standalone_listener(
+        router: Router,
+        max_connections: usize,
+    ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(serve_http(
+            listener,
+            router,
+            shutdown,
+            max_connections,
+            TEST_IDLE,
+            SHUTDOWN_GRACE,
+        ));
+        (addr, stop, server)
+    }
+
+    async fn read_to_close(mut stream: TcpStream) -> Vec<u8> {
+        let mut response = Vec::new();
+        timeout(TEST_WAIT, stream.read_to_end(&mut response))
+            .await
+            .expect("connection did not close")
+            .unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn standalone_http_reaps_and_shuts_down_at_connection_capacity() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let router = Router::new().route(
+            "/",
+            axum::routing::get({
+                let (entered, release) = (entered.clone(), release.clone());
+                move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    "finished"
+                }
+            }),
+        );
+        let (addr, stop, server) = standalone_listener(router, 1).await;
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        first.write_all(GET).await.unwrap();
+        timeout(TEST_WAIT, entered.notified()).await.unwrap();
+
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        second.write_all(GET).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(150), entered.notified())
+                .await
+                .is_err(),
+            "admitted a second handler before the first connection closed"
+        );
+        release.notify_one();
+        assert!(read_to_close(first).await.ends_with(b"finished"));
+        timeout(TEST_WAIT, entered.notified()).await.unwrap();
+
+        stop.send(()).unwrap();
+        // A saturated listener must close before the in-flight handler drains.
+        timeout(TEST_WAIT, async {
+            while TcpStream::connect(addr).await.is_ok() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        TcpListener::bind(addr).await.unwrap();
+        release.notify_one();
+        assert!(read_to_close(second).await.ends_with(b"finished"));
+        timeout(TEST_WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+
+    async fn begin_json_request(addr: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                Content-Type: application/json\r\nContent-Length: 8\r\nExpect: 100-continue\r\n\r\n")
+            .await
+            .unwrap();
+        let mut interim = [0; 25];
+        timeout(TEST_WAIT, stream.read_exact(&mut interim))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stream
+    }
+
+    #[tokio::test]
+    async fn standalone_http_expires_stalled_body_reads() {
+        let router = Router::new().route(
+            "/",
+            post(|ExtractJson(n): ExtractJson<u64>| async move { Json(n) }),
+        );
+        let (addr, stop, server) = standalone_listener(router, 1).await;
+        let mut stream = begin_json_request(addr).await;
+        stream.write_all(b"1234").await.unwrap();
+        let response = read_to_close(stream).await;
+        assert!(!response.starts_with(b"HTTP/1.1 200"));
+
+        let mut next = begin_json_request(addr).await;
+        next.write_all(b"12345678").await.unwrap();
+        assert!(read_to_close(next).await.ends_with(b"12345678"));
+        stop.send(()).unwrap();
+        timeout(TEST_WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn standalone_http_allows_progressing_body_and_slow_handler() {
+        let router = Router::new().route(
+            "/",
+            post(|ExtractJson(n): ExtractJson<u64>| async move {
+                sleep(TEST_IDLE * 2).await;
+                Json(n)
+            }),
+        );
+        let (addr, stop, server) = standalone_listener(router, 1).await;
+        let mut stream = begin_json_request(addr).await;
+        for part in [b"12", b"34", b"56", b"78"] {
+            sleep(TEST_IDLE / 3).await;
+            stream.write_all(part).await.unwrap();
+        }
+        assert!(read_to_close(stream).await.ends_with(b"12345678"));
+        stop.send(()).unwrap();
+        timeout(TEST_WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn standalone_http_expires_blocked_socket_writes() {
+        const RESPONSE_SIZE: usize = 16 * 1024 * 1024;
+        let router = Router::new().route(
+            "/",
+            axum::routing::get(|| async { vec![b'x'; RESPONSE_SIZE] }),
+        );
+        let (addr, stop, server) = standalone_listener(router, 1).await;
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut stream = socket.connect(addr).await.unwrap();
+        stream.write_all(GET).await.unwrap();
+        let mut status = [0; 12];
+        timeout(TEST_WAIT, stream.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+        sleep(TEST_IDLE * 3).await;
+        let response = read_to_close(stream).await;
+        assert!(
+            response.len() < RESPONSE_SIZE,
+            "the blocked write completed"
+        );
+        stop.send(()).unwrap();
+        timeout(TEST_WAIT, server).await.unwrap().unwrap().unwrap();
+    }
 
     #[test]
     fn sync_endpoint_accepts_only_http_origins_and_legacy_host_ports() {
@@ -501,9 +874,111 @@ mod tests {
     fn loopback_transport() -> HttpTransport {
         HttpTransport {
             server_state: ServerState::new(),
+            server_task: Mutex::new(None),
             bind_address: None,
             client: client_builder().no_proxy().build().unwrap(),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
+    }
+
+    struct HeldRequest {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        dropped: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl SyncHandler for HeldRequest {
+        async fn handle_request(&self, _: &SyncRequest, _: &RequestContext) -> SyncResponse {
+            struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+            impl Drop for NotifyOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+
+            let _active = NotifyOnDrop(&self.dropped);
+            self.entered.notify_one();
+            self.release.notified().await;
+            SyncResponse::Error("released".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn http_stop_drains_active_request_and_allows_immediate_rebind() {
+        check_http_stop(false).await;
+    }
+
+    #[tokio::test]
+    async fn http_stop_reports_stalled_request_and_joins_it_before_rebind() {
+        check_http_stop(true).await;
+    }
+
+    async fn check_http_stop(stall: bool) {
+        let handler = Arc::new(HeldRequest {
+            entered: Default::default(),
+            release: Default::default(),
+            dropped: Default::default(),
+        });
+        let server = HttpTransport::builder()
+            .bind("127.0.0.1:0")
+            .build_sync()
+            .unwrap();
+        server.start_server(handler.clone()).await.unwrap();
+        let address = Address::http(server.get_server_address().unwrap());
+        let client_address = address.clone();
+        let request = tokio::spawn(async move {
+            loopback_transport()
+                .send_request(&client_address, &SyncRequest::SendEntries(Vec::new()))
+                .await
+        });
+        timeout(Duration::from_secs(5), handler.entered.notified())
+            .await
+            .unwrap();
+
+        let stop = async {
+            let mut stop = std::pin::pin!(server.stop_server());
+            std::future::poll_fn(|cx| {
+                assert!(
+                    stop.as_mut().poll(cx).is_pending(),
+                    "request is still active"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+            if !stall {
+                handler.release.notify_one();
+            }
+            stop.await
+        };
+        let result = timeout(Duration::from_secs(6), stop).await.unwrap();
+        if stall {
+            assert!(
+                matches!(result, Err(crate::Error::Sync(e)) if matches!(*e, SyncError::Network(ref reason) if reason.contains("shutdown timed out")))
+            );
+        } else {
+            result.unwrap();
+        }
+        assert!(!server.is_server_running());
+        let rebound = TcpListener::bind(&address.address).await.unwrap();
+        std::future::poll_fn(|cx| {
+            let mut dropped = std::pin::pin!(handler.dropped.notified());
+            assert!(dropped.as_mut().poll(cx).is_ready(), "handler still alive");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(rebound);
+        let response = timeout(Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap();
+        if stall {
+            assert!(response.is_err());
+        } else {
+            assert_eq!(response.unwrap(), SyncResponse::Error("released".into()));
+        }
+        server.start_server(handler).await.unwrap();
+        server.stop_server().await.unwrap();
     }
 
     #[tokio::test]
@@ -534,7 +1009,7 @@ mod tests {
         server.abort();
         let error = result.unwrap().unwrap_err();
         assert!(
-            matches!(&error, crate::Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(reason) if reason.contains("307"))),
+            matches!(&error, crate::Error::Sync(e) if matches!(e.as_ref(), SyncError::HttpResponseRejected { status: 307 })),
             "expected the original redirect status, got {error:?}"
         );
         assert!(trace.output().lines().any(|line| {
@@ -606,6 +1081,115 @@ mod tests {
             Some(SyncError::Timeout { phase, .. }) => assert_eq!(phase, TimeoutPhase::Request),
             other => panic!("expected a request-phase timeout, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_http_body_preserves_network_errors_and_request_timeout() {
+        for stall in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = Address::http(listener.local_addr().unwrap().to_string());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{")
+                    .await
+                    .unwrap();
+                if !stall {
+                    socket.shutdown().await.unwrap();
+                }
+                // Keep the read half alive so unread request bytes cannot turn
+                // the write-side EOF into a TCP reset.
+                pending::<()>().await;
+            });
+            let mut transport = loopback_transport();
+            transport.client = client_builder()
+                .read_timeout(Duration::from_millis(200))
+                .build()
+                .unwrap();
+            let result = timeout(
+                Duration::from_secs(5),
+                transport.send_request(&address, &SyncRequest::SendEntries(Vec::new())),
+            )
+            .await
+            .unwrap();
+            server.abort();
+            let Err(crate::Error::Sync(error)) = result else {
+                panic!("expected a sync error, got {result:?}");
+            };
+            if stall {
+                assert_eq!(error.timeout_phase(), Some(TimeoutPhase::Request));
+            } else {
+                assert!(matches!(*error, SyncError::Network(_)), "{error}");
+            }
+        }
+    }
+
+    async fn send_raw_response(response: Vec<u8>, limit: usize) -> Result<SyncResponse> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Address::http(listener.local_addr().unwrap().to_string());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            socket.write_all(&response).await.unwrap();
+            // The client must finish without relying on the peer closing the socket.
+            pending::<()>().await;
+        });
+        let mut transport = HttpTransport::builder()
+            .max_response_bytes(limit)
+            .build_sync()
+            .unwrap();
+        transport.client = client_builder().no_proxy().build().unwrap();
+        let request = SyncRequest::SendEntries(Vec::new());
+        let result = timeout(TEST_WAIT, transport.send_request(&address, &request)).await;
+        server.abort();
+        result.expect("HTTP response did not finish while the peer held the socket open")
+    }
+
+    fn assert_response_too_large(result: Result<SyncResponse>, limit: usize) {
+        let Err(crate::Error::Sync(error)) = result else {
+            panic!("expected a sync error, got {result:?}");
+        };
+        assert!(
+            matches!(*error, SyncError::HttpResponseTooLarge { limit: actual } if actual == limit),
+            "expected HTTP response limit of {limit} bytes, got {error:?}"
+        );
+        assert!(!error.is_network_error());
+    }
+
+    #[tokio::test]
+    async fn http_response_limit_accepts_valid_json_at_exact_boundary() {
+        let expected = SyncResponse::Error("test".into());
+        let body = JsonHandler::serialize_response(&expected).unwrap();
+        let limit = body.len();
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {limit}\r\n\r\n").into_bytes();
+        response.extend_from_slice(&body);
+
+        assert_eq!(send_raw_response(response, limit).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn http_response_limit_rejects_declared_overflow_from_headers_alone() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        assert_response_too_large(send_raw_response(response.to_vec(), 4).await, 4);
+    }
+
+    #[tokio::test]
+    async fn http_response_limit_rejects_cumulative_chunked_overflow() {
+        // Four payload bytes reach the limit; the next chunk exceeds it by one.
+        // There is no terminating chunk and neither chunk exceeds the limit alone.
+        let response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n1\r\ne\r\n";
+        assert_response_too_large(send_raw_response(response.to_vec(), 4).await, 4);
+    }
+
+    #[tokio::test]
+    async fn http_response_limit_rejects_overflow_without_length_or_chunking() {
+        let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcde";
+        assert_response_too_large(send_raw_response(response.to_vec(), 4).await, 4);
     }
 
     /// A refusal is not a timeout: nothing is listening, so the connection is

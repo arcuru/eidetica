@@ -26,7 +26,7 @@ The same calls apply when each peer is a separate process or host.
 ## Two-Peer Walkthrough
 
 This example is compiled and executed by the book tests.
-The owner listens on an ephemeral loopback HTTP port; the joiner uses HTTP without opening a listener.
+Each peer listens on an ephemeral loopback HTTP port when the other needs to pull from it.
 Use the [Getting Started dependencies](getting_started.md#installation). Expand the hidden lines for the imports, error checks, Tokio entry point and listener shutdown.
 
 To share the [SQLite database you reopened](getting_started.md#working-with-data) instead of creating an in-memory room, continue before `Ok(())` in that program. Drop `people` and `txn`, use `instance` as `owner_instance`, `session` as `owner` and `database` as `room`. Keep the transport setup and `owner_key` lookup but skip both owner creation calls. The peer receives the database history, not just the `messages` Store. Use only disposable example data and passwordless demo accounts here.
@@ -41,7 +41,7 @@ To share the [SQLite database you reopened](getting_started.md#working-with-data
 #     backend::database::InMemory,
 #     crdt::Doc,
 #     store::DocStore,
-#     sync::{SyncError, transports::http::HttpTransport},
+#     sync::{Address, SyncError, transports::http::HttpTransport},
 # };
 #
 # fn is_pending(error: &Error) -> bool {
@@ -83,9 +83,9 @@ let (joiner_instance, mut joiner) =
         .await?;
 joiner_instance.enable_sync().await?;
 let joiner_sync = joiner_instance.sync().expect("sync enabled");
-// Outbound requests need a registered transport; no listener is required.
+// Outbound requests need only a registered transport. We'll listen later.
 joiner_sync
-    .register_transport("http", HttpTransport::builder())
+    .register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
     .await?;
 let joiner_key = joiner.get_default_key()?;
 
@@ -118,14 +118,12 @@ let welcome = joined
 assert_eq!(welcome, "hello from the owner");
 
 // The joiner's write is signed with its granted user key.
-joined
-    .with_transaction(|tx| async move {
-        tx.get_store::<DocStore>("messages")
-            .await?
-            .set_string("reply", "hello from the joiner")
-            .await
-    })
+let tx = joined.new_transaction().await?;
+tx.get_store::<DocStore>("messages")
+    .await?
+    .set_string("reply", "hello from the joiner")
     .await?;
+let reply_id = tx.commit().await?;
 
 // Approval granted the joiner's user key, not its instance device key, so a
 // sync signed by the device key (the default) is refused.
@@ -134,11 +132,19 @@ assert!(joiner_sync
     .await
     .is_err());
 
-// Sync explicitly as the granted user key. The owner verifies the received
-// entry against its own auth settings before exposing it.
+// The joiner can pull as the granted user. This does not push the reply.
 let joiner_signer = joiner.get_signing_key(&joiner_key)?;
 joiner_sync
     .sync_tree_with_peer_as(&owner_instance.id(), room.root_id(), Some(&joiner_signer))
+    .await?;
+assert!(!owner_instance.has_entry(&reply_id).await);
+
+// The join enabled sharing. Start listening so the owner can pull the reply.
+joiner_sync.accept_connections().await?;
+let joiner_addr = Address::http(joiner_sync.get_server_address_for("http").await?);
+let owner_signer = owner.get_signing_key(&owner_key)?;
+owner_sync
+    .sync_with_peer_as(&joiner_addr, Some(room.root_id()), Some(&owner_signer))
     .await?;
 let reply = room
     .get_store_viewer::<DocStore>("messages")
@@ -175,6 +181,7 @@ let rejected = other
 assert!(is_rejected(&rejected));
 assert!(!other_instance.has_database(room.root_id()).await);
 #
+# joiner_sync.stop_server().await?;
 # owner_sync.stop_server().await?;
 # Ok(())
 # }
@@ -250,6 +257,11 @@ Later exchanges happen only when they are configured:
 | Periodic sync            | A running background engine, an `Active` peer with a relationship for the database                                                |
 | Background authorization | The remote database authorizes this instance's device key (directly, by delegation or globally)                                   |
 
+A pull uses the request signer's authority. A **protected push**, including a reverse send during sync,
+requires Read for the receiving device at the sender's current Verified cut and a connection that
+proves that device's key (currently Iroh). HTTP supports authenticated pulls and public pushes,
+not protected pushes. See [adding a second laptop](identity_guide.md#add-a-second-laptops-device-key).
+
 A successful outgoing tree sync records a peer relationship. So does a successful incoming
 non-HTTP tree sync. Inbound HTTP does not register the peer, its addresses or a relationship:
 configure the serving peer separately if it should initiate future sync with the requester.
@@ -258,15 +270,21 @@ A Pending join records no new relationship on either side.
 
 Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
 
-- `enable_sync()` starts the engine; it sends nothing until a transport is registered.
+- `enable_sync()` prepares sync. Registering a transport starts the background engine.
 - Committed entries are queued for each related peer and sent in batches about every 5 seconds.
-  Queued means not acknowledged; the queue is held in memory.
+  Queued means not acknowledged. Each in-memory queue holds up to 128 peer/database groups
+  of 256 entry IDs each. A timer tick serves up to four groups in rotation, with at most 32
+  entries and 128 KiB of canonical entry data per batch. Larger entries require a pull.
 - Periodic sync runs every 300 seconds by default, or at the smallest `interval_seconds`
-  among tracked databases (checked once a minute). Each round syncs every `Active` peer's
-  related databases in both directions.
-- Failed sends enter an in-memory retry queue checked every 30 seconds, with exponential backoff
-  from 2 to 64 seconds. A batch is dropped after 10 attempts. After a restart, periodic DAG
-  comparison, not the queue, recovers unsent entries.
+  among tracked databases (checked once a minute). Each round attempts to pull each `Active` peer's
+  related databases. These rounds only receive data. To recover missed pushes or restart gaps
+  in both directions, configure both peers to serve and to make authorized pulls from each other.
+- Network failures (including retryable HTTP statuses) and local request overload can enter the
+  bounded in-memory retry queue, checked every 30 seconds with exponential backoff from 2 to 64
+  seconds. Application errors in sync replies are not network failures. After 10 attempts the
+  sender drops the entry. `flush()` reports incomplete delivery, including discarded work.
+  A refusal or an unsupported recipient proof requires a change of access or route, or an
+  authorized pull.
 - There is no connection health check or automatic reconnection beyond these rounds.
 
 These timers schedule attempts; they do not guarantee delivery, ordering or latency.
@@ -390,6 +408,8 @@ Eidetica supports multiple transports simultaneously, allowing peers to be reach
 
 Simple request/response sync. Good for development, loopback and fixed-address deployments.
 
+If an HTTP pull or bootstrap fails because the response exceeds the default 64 MiB, restarting the receiving process with a higher limit and retrying over HTTP can recover the history. For example, add `--http-sync-max-response-bytes 134217728` to `eidetica daemon` or `eidetica serve` to allow 128 MiB per response. Keep your usual options and use the smallest limit that fits the history and available memory. Concurrent responses and decoded entries can consume more memory than this limit. Remove the option at the next restart if you no longer need it. It does not enable a listener or change inbound HTTP, Iroh, or local service limits.
+
 <!-- Code block ignored: binds a fixed port; the walkthrough above binds 127.0.0.1:0 and runs -->
 
 ```rust,ignore
@@ -471,6 +491,38 @@ authentication errors and failures during transfer do not trigger HTTP fallback.
 advertising an HTTP address does not enable fallback. If you rely on an HTTP address saved by
 an older version, re-add it with `add_peer_address` or `register_sync_peer`.
 See [internal transport options](../internal/sync.md#transport-options) for details.
+
+### Recover a large history over HTTP
+
+An authorized cold pull can exceed Iroh's 1 MiB encoded response limit. The
+request fails with `SyncError::IrohResponseTooLarge`; even a configured HTTP
+alternative is not tried after a transfer starts. Periodic sync can still pull
+other databases from the peer. Retrying the same pull over Iroh with unchanged
+tips won't make the response smaller.
+
+To pull from the **same peer** without changing access grants:
+
+1. On the serving installation, keep the database shared. Register the HTTP
+   transport as shown [above](#http), start just that listener with
+   `accept_connections_on("http")`, and get its origin with
+   `get_server_address_for("http")`. Send the origin through a trusted channel.
+   Use plaintext HTTP only
+   over loopback or a trusted link that protects the traffic end to end, such
+   as an authenticated encrypted tunnel. Otherwise use a trusted HTTPS origin.
+   Request signatures do not encrypt the history or authenticate a plaintext
+   HTTP server.
+2. On the receiver, register `HttpTransport` (no listener required). Leave the
+   peer's stored routes alone.
+3. Call `sync.sync_tree_with_peer_over_http_as(&owner, origin, &database_id, signing_key).await?`,
+   where `owner` is the already-known Instance public key, `origin` is the trusted HTTP(S)
+   origin, and `signing_key` is the same authorized key as before (`None` for the enrolled
+   device key). The handshake must prove `owner` before the tree exchange. The tree and any
+   delegated proofs use only that origin for this call; no route is added, removed, or opted
+   into automatic fallback.
+4. Check the replica's Verified snapshot and read the expected data. HTTP can
+   pull protected history but does not perform protected pushes. If the
+   response exceeds HTTP's default 64 MiB budget, follow the receiver-side
+   limit instructions [above](#http). There is no history pagination.
 
 ## Troubleshooting
 

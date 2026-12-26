@@ -163,6 +163,7 @@ impl Sync {
     /// # Errors
     /// Returns [`SyncError::InvalidAddress`] if the ticket has no address hints.
     /// A handshake failure unrelated to connectivity prevents HTTP fallback.
+    /// If the local engine returns [`SyncError::RequestOverloaded`], retry with backoff.
     #[tracing::instrument(skip_all, fields(tree = %ticket.database_id()))]
     pub async fn bootstrap_with_ticket(
         &self,
@@ -179,6 +180,30 @@ impl Sync {
             requested_permission,
             metadata,
             false,
+        )
+        .await
+    }
+
+    /// Request explicit Read membership for this instance's device key on the
+    /// database named by a trusted ticket (typically an Identity).
+    ///
+    /// Uses ordinary bootstrap approval. [`SyncError::BootstrapPending`] means
+    /// an Admin on that database must decide; retry with the same ticket after
+    /// approval. `Ok(())` means the returned history verified locally and
+    /// contains an active direct grant for the device. This does not select an
+    /// Account signer, grant access on a delegating database, or share a replica.
+    /// The label is for the approver to display, not proof of the device's owner.
+    pub async fn request_device_membership(
+        &self,
+        ticket: &DatabaseTicket,
+        label: &str,
+    ) -> Result<()> {
+        self.request_membership_with_ticket(
+            ticket,
+            self.instance()?.signing_key()?,
+            label,
+            Permission::Read,
+            None,
         )
         .await
     }
@@ -545,10 +570,13 @@ impl Sync {
                 let delta: Doc = serde_json::from_slice(entry.data(SETTINGS)?)?;
                 if delta.get(&key_path).is_some()
                     || delta.is_tombstone(&key_path)
-                    || delta.get("auth.global").is_some()
-                    || delta.is_tombstone("auth.global")
-                    || delta.get("auth.delegations").is_some()
-                    || delta.is_tombstone("auth.delegations")
+                    // These routes can satisfy ordinary access, but have never
+                    // satisfied a request for explicit membership.
+                    || (!request.require_direct_key
+                        && (delta.get("auth.global").is_some()
+                            || delta.is_tombstone("auth.global")
+                            || delta.get("auth.delegations").is_some()
+                            || delta.is_tombstone("auth.delegations")))
                 {
                     seen_authority = true;
                     break;

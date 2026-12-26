@@ -6,13 +6,18 @@
 #[cfg(any(test, feature = "testing"))]
 use std::net::{Ipv4Addr, SocketAddr};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    sync::Mutex,
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
 
 use async_trait::async_trait;
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
     endpoint::{
-        Builder as EndpointBuilder, Connection, PortmapperConfig, RecvStream, SendStream, presets,
+        Builder as EndpointBuilder, Connection, PortmapperConfig, ReadToEndError, RecvStream,
+        SendStream, presets,
     },
 };
 #[cfg(any(test, feature = "testing"))]
@@ -24,9 +29,12 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
-use super::{SyncTransport, TransportBuilder, TransportConfig, shared::*};
+use super::{
+    AuthenticatedSyncConnection, SyncTransport, TransportBuilder, TransportConfig, shared::*,
+};
 use crate::{
     Result,
+    auth::crypto::{PublicKey, verify_sync_recipient},
     crdt::Doc,
     store::Registered,
     sync::{
@@ -38,6 +46,19 @@ use crate::{
 };
 
 const SYNC_ALPN: &[u8] = b"eidetica/v0";
+const MAX_CONNECTIONS: usize = 128;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+// Not a JSON application request. Older peers cannot answer this probe.
+const RECIPIENT_PROBE: &[u8] = b"eidetica:push-recipient:v1";
+
+fn recipient_binding(conn: &Connection) -> Result<[u8; 32]> {
+    let mut binding = [0; 32];
+    conn.export_keying_material(&mut binding, b"EXPORTER-eidetica-push-recipient-v1", b"")
+        .map_err(|_| {
+            SyncError::AuthenticationFailed("recipient channel binding unavailable".into())
+        })?;
+    Ok(binding)
+}
 
 /// Maximum time spent establishing a connection to a peer.
 ///
@@ -379,6 +400,7 @@ impl IrohTransportBuilder {
         Ok(IrohTransport {
             endpoint: Arc::new(Mutex::new(None)),
             server_state: ServerState::new(),
+            server_task: Mutex::new(None),
             runtime_config: IrohRuntimeConfig {
                 relay_mode: self.relay_mode,
                 secret_key: self.secret_key,
@@ -514,6 +536,8 @@ pub struct IrohTransport {
     endpoint: Arc<Mutex<Option<Endpoint>>>,
     /// Shared server state management.
     server_state: ServerState,
+    /// Owns the accept loop and serializes startup against teardown.
+    server_task: Mutex<Option<JoinHandle<()>>>,
     /// Runtime configuration (relay mode, secret key, etc.)
     runtime_config: IrohRuntimeConfig,
 }
@@ -521,6 +545,11 @@ pub struct IrohTransport {
 impl IrohTransport {
     /// Transport type identifier for Iroh
     pub const TRANSPORT_TYPE: &'static str = "iroh";
+
+    pub(in crate::sync) fn is_raw_endpoint_id(address: &Address) -> bool {
+        address.transport_type == Self::TRANSPORT_TYPE
+            && address.address.parse::<iroh::EndpointId>().is_ok()
+    }
 
     /// Create a new Iroh transport instance with production defaults.
     ///
@@ -664,48 +693,48 @@ impl IrohTransport {
         endpoint.addr()
     }
 
-    /// Start the server request handling loop.
-    async fn start_server_loop(
-        &self,
+    #[cfg(test)]
+    pub(in crate::sync) async fn loopback_endpoint_for_test() -> Result<(Endpoint, Address)> {
+        let transport = Self::builder().loopback_for_tests(0).build()?;
+        let endpoint = transport.ensure_endpoint().await?;
+        let ticket = EndpointTicket::new(transport.advertised_endpoint_addr(&endpoint));
+        Ok((endpoint, Address::iroh(ticket.encode_string())))
+    }
+
+    /// Drive inbound work until shutdown. Return whether to close the endpoint:
+    /// explicitly stopping the server closes it, but dropping the transport only
+    /// stops inbound work (an existing outbound connection may still need it).
+    async fn serve(
         endpoint: Endpoint,
-        ready_tx: oneshot::Sender<()>,
-        shutdown_rx: oneshot::Receiver<()>,
+        mut shutdown: oneshot::Receiver<()>,
         handler: Arc<dyn SyncHandler>,
-    ) -> Result<()> {
-        let mut shutdown_rx = shutdown_rx;
-
-        // Signal that we're ready
-        let _ = ready_tx.send(());
-
-        // Accept incoming connections
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    // Check for shutdown signal
-                    _ = &mut shutdown_rx => {
-                        break;
-                    }
-                    // Accept incoming connections
-                    connection_result = endpoint.accept() => {
-                        match connection_result {
-                            Some(connecting) => {
-                                let handler_clone = handler.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(conn) = connecting.await {
-                                        Self::handle_connection(conn, handler_clone).await;
-                                    }
-                                });
-                            }
-                            None => break, // Endpoint closed
-                        }
+        max_connections: usize,
+    ) -> bool {
+        let mut connections = JoinSet::new();
+        let close_endpoint = loop {
+            tokio::select! {
+                biased;
+                signal = &mut shutdown => break signal.is_ok(),
+                Some(result) = connections.join_next() => {
+                    if let Err(error) = result {
+                        tracing::error!(%error, "Iroh connection task failed");
                     }
                 }
+                // Count both pending handshakes and established connections.
+                incoming = endpoint.accept(), if connections.len() < max_connections => {
+                    let Some(incoming) = incoming else { break true };
+                    let handler = handler.clone();
+                    connections.spawn(async move {
+                        if let Ok(conn) = incoming.await {
+                            Self::handle_connection(conn, handler).await;
+                        }
+                    });
+                }
             }
-            // Server loop has exited - the shutdown was triggered by stop_server()
-            // which already marked the server as stopped, so no additional cleanup needed here
-        });
-
-        Ok(())
+        };
+        // Closing QUIC alone cannot cancel an already-running handler future.
+        connections.shutdown().await;
+        close_endpoint
     }
 
     /// Handle an incoming connection.
@@ -726,6 +755,7 @@ impl IrohTransport {
                 recv_stream,
                 handler.clone(),
                 remote_address.clone(),
+                &conn,
             )
             .await;
         }
@@ -737,6 +767,7 @@ impl IrohTransport {
         mut recv_stream: RecvStream,
         handler: Arc<dyn SyncHandler>,
         remote_address: Address,
+        conn: &Connection,
     ) {
         // Read the request with size limit (1MB)
         let buffer: Vec<u8> = match recv_stream.read_to_end(1024 * 1024).await {
@@ -746,6 +777,16 @@ impl IrohTransport {
                 return;
             }
         };
+
+        if buffer == RECIPIENT_PROBE {
+            if let Ok(binding) = recipient_binding(conn)
+                && let Some(proof) = handler.prove_recipient(&binding)
+                && send_stream.write_all(&proof).await.is_ok()
+            {
+                let _ = send_stream.finish();
+            }
+            return;
+        }
 
         // Deserialize the request using JsonHandler
         let request: SyncRequest = match JsonHandler::deserialize_request(&buffer) {
@@ -789,54 +830,13 @@ impl IrohTransport {
     }
 }
 
-#[async_trait]
-impl SyncTransport for IrohTransport {
-    fn transport_type(&self) -> &'static str {
-        Self::TRANSPORT_TYPE
-    }
+struct IrohConnection {
+    conn: Connection,
+    address: Address,
+}
 
-    fn can_handle_address(&self, address: &Address) -> bool {
-        address.transport_type == Self::TRANSPORT_TYPE
-    }
-
-    async fn start_server(&self, handler: Arc<dyn SyncHandler>) -> Result<()> {
-        let start = self.server_state.begin_start("iroh-endpoint")?;
-
-        let endpoint = self.ensure_endpoint().await?;
-        let endpoint_addr = self.advertised_endpoint_addr(&endpoint);
-        let endpoint_addr_str = EndpointTicket::new(endpoint_addr).encode_string();
-
-        // Create server coordination channels
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-
-        // Start server loop
-        self.start_server_loop(endpoint, ready_tx, shutdown_rx, handler)
-            .await?;
-
-        // Wait for server to be ready using shared utility
-        wait_for_ready(ready_rx, "iroh-endpoint").await?;
-
-        // Start server state with EndpointAddr string and shutdown sender
-        start.complete(endpoint_addr_str, shutdown_tx);
-
-        Ok(())
-    }
-
-    async fn stop_server(&self) -> Result<()> {
-        if !self.server_state.is_running() {
-            return Err(SyncError::ServerNotRunning.into());
-        }
-
-        self.server_state.stop_server();
-        if let Some(endpoint) = self.endpoint.lock().await.take() {
-            endpoint.close().await;
-        }
-
-        Ok(())
-    }
-
-    async fn send_request(&self, address: &Address, request: &SyncRequest) -> Result<SyncResponse> {
+impl IrohTransport {
+    async fn open_connection(&self, address: &Address) -> Result<IrohConnection> {
         if !self.can_handle_address(address) {
             return Err(SyncError::UnsupportedTransport {
                 transport_type: address.transport_type.clone(),
@@ -870,20 +870,32 @@ impl SyncTransport for IrohTransport {
                 reason: e.to_string(),
             })?;
 
-        // Serialize the request before starting the exchange clock.
-        let request_bytes = JsonHandler::serialize_request(request)?;
+        Ok(IrohConnection {
+            conn,
+            address: address.clone(),
+        })
+    }
+}
 
+impl IrohConnection {
+    async fn exchange(
+        &self,
+        request_bytes: &[u8],
+        response_limit: usize,
+        read_error: fn(ReadToEndError) -> SyncError,
+    ) -> Result<Vec<u8>> {
         // One deadline covers the whole exchange: a peer can otherwise stall
         // any single step of it indefinitely.
-        let response_bytes: Vec<u8> = timeout(REQUEST_TIMEOUT, async {
+        timeout(REQUEST_TIMEOUT, async {
             // Open a bidirectional stream
-            let (mut send_stream, mut recv_stream) = conn
+            let (mut send_stream, mut recv_stream) = self
+                .conn
                 .open_bi()
                 .await
                 .map_err(|e| SyncError::Network(format!("Failed to open stream: {e}")))?;
 
             send_stream
-                .write_all(&request_bytes)
+                .write_all(request_bytes)
                 .await
                 .map_err(|e| SyncError::Network(format!("Failed to write request: {e}")))?;
 
@@ -891,11 +903,10 @@ impl SyncTransport for IrohTransport {
                 .finish()
                 .map_err(|e| SyncError::Network(format!("Failed to finish send stream: {e}")))?;
 
-            // Read the response with size limit (1MB)
             recv_stream
-                .read_to_end(1024 * 1024)
+                .read_to_end(response_limit)
                 .await
-                .map_err(|e| SyncError::Network(format!("Failed to read response: {e}")))
+                .map_err(read_error)
         })
         .await
         .map_err(|_| {
@@ -903,16 +914,125 @@ impl SyncTransport for IrohTransport {
             // the phase records that, rather than the peer being reported as
             // unreachable.
             SyncError::Timeout {
-                address: address.address.clone(),
+                address: self.address.address.clone(),
                 phase: TimeoutPhase::Request,
                 elapsed: REQUEST_TIMEOUT,
             }
-        })??;
+        })?
+        .map_err(Into::into)
+    }
+}
 
-        // Deserialize the response using JsonHandler
-        let response: SyncResponse = JsonHandler::deserialize_response(&response_bytes)?;
+#[async_trait]
+impl AuthenticatedSyncConnection for IrohConnection {
+    async fn send_request(&self, request: &SyncRequest) -> Result<SyncResponse> {
+        let request_bytes = JsonHandler::serialize_request(request)?;
+        let response = self
+            .exchange(&request_bytes, MAX_RESPONSE_BYTES, |e| match e {
+                ReadToEndError::TooLong => SyncError::IrohResponseTooLarge {
+                    limit: MAX_RESPONSE_BYTES,
+                },
+                ReadToEndError::Read(_) => {
+                    SyncError::Network(format!("Failed to read response: {e}"))
+                }
+            })
+            .await?;
+        JsonHandler::deserialize_response(&response).map_err(Into::into)
+    }
+}
 
-        Ok(response)
+#[async_trait]
+impl SyncTransport for IrohTransport {
+    fn transport_type(&self) -> &'static str {
+        Self::TRANSPORT_TYPE
+    }
+
+    fn can_handle_address(&self, address: &Address) -> bool {
+        address.transport_type == Self::TRANSPORT_TYPE
+    }
+
+    async fn start_server(&self, handler: Arc<dyn SyncHandler>) -> Result<()> {
+        let mut task = self.server_task.lock().await;
+        let start = self.server_state.begin_start("iroh-endpoint")?;
+
+        let endpoint = self.ensure_endpoint().await?;
+        let endpoint_addr = self.advertised_endpoint_addr(&endpoint);
+        let endpoint_addr_str = EndpointTicket::new(endpoint_addr).encode_string();
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let endpoint_slot = self.endpoint.clone();
+        *task = Some(tokio::spawn(async move {
+            if Self::serve(endpoint, shutdown_rx, handler, MAX_CONNECTIONS).await {
+                // Retain the endpoint slot until close completes so outbound use
+                // cannot race rebinding a configured port during teardown.
+                let mut slot = endpoint_slot.lock().await;
+                if let Some(endpoint) = slot.as_ref() {
+                    endpoint.close().await;
+                }
+                *slot = None;
+            }
+        }));
+        start.complete(endpoint_addr_str, shutdown_tx);
+
+        Ok(())
+    }
+
+    async fn stop_server(&self) -> Result<()> {
+        let mut task = self.server_task.lock().await;
+        let Some(join) = task.as_mut() else {
+            return Err(SyncError::ServerNotRunning.into());
+        };
+        self.server_state.signal_shutdown();
+        let result = join.await;
+        *task = None;
+        self.server_state.stop_server();
+        result.map_err(|error| {
+            SyncError::Network(format!("Iroh sync server task failed: {error}"))
+        })?;
+        Ok(())
+    }
+
+    async fn send_request(&self, address: &Address, request: &SyncRequest) -> Result<SyncResponse> {
+        self.open_connection(address)
+            .await?
+            .send_request(request)
+            .await
+    }
+
+    async fn connect_authenticated(
+        &self,
+        address: &Address,
+        expected: &PublicKey,
+    ) -> Result<Option<Box<dyn AuthenticatedSyncConnection>>> {
+        let channel = self.open_connection(address).await?;
+        let binding = recipient_binding(&channel.conn)?;
+        let proof = channel
+            .exchange(
+                RECIPIENT_PROBE,
+                crate::auth::crypto::ED25519_SIGNATURE_SIZE,
+                |e| match e {
+                    ReadToEndError::TooLong => SyncError::AuthenticationFailed(
+                        "recipient channel proof exceeds signature size".into(),
+                    ),
+                    ReadToEndError::Read(_) => {
+                        SyncError::Network(format!("Failed to read recipient channel proof: {e}"))
+                    }
+                },
+            )
+            .await?;
+        if proof.is_empty() {
+            // A peer without proof support can finish the stream without replying.
+            return Err(SyncError::AuthenticationFailed(
+                "recipient channel proof unavailable".into(),
+            )
+            .into());
+        }
+        verify_sync_recipient(&binding, &proof, expected).map_err(|_| {
+            SyncError::AuthenticationFailed(
+                "recipient did not prove its Instance key on this connection".into(),
+            )
+        })?;
+        Ok(Some(Box::new(channel)))
     }
 
     fn is_server_running(&self) -> bool {
@@ -926,7 +1046,413 @@ impl SyncTransport for IrohTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
     use super::*;
+    use crate::{
+        Database, Error, Instance, NewAccount,
+        auth::{
+            Permission,
+            crypto::{PrivateKey, create_challenge_response, sign_sync_recipient},
+            types::AuthKey,
+        },
+        backend::database::InMemory,
+        sync::{
+            Sync,
+            background::SyncCommand,
+            outbound,
+            peer_types::PeerId,
+            protocol::{HandshakeResponse, PROTOCOL_VERSION},
+        },
+    };
+
+    #[tokio::test]
+    async fn recipient_proof_distinguishes_stream_reset_from_invalid_replies() -> Result<()> {
+        let server = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let endpoint = server.ensure_endpoint().await?;
+        let address = Address::iroh(
+            EndpointTicket::new(server.advertised_endpoint_addr(&endpoint)).encode_string(),
+        );
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let expected = PublicKey::random();
+
+        for reply in [
+            None,
+            Some(0),
+            Some(crate::auth::crypto::ED25519_SIGNATURE_SIZE + 1),
+        ] {
+            // Keep the accepted connection alive until the client reads the reply.
+            let (result, _conn) = timeout(CONNECT_TIMEOUT + REQUEST_TIMEOUT, async {
+                tokio::join!(client.connect_authenticated(&address, &expected), async {
+                    let conn = endpoint.accept().await.unwrap().await.unwrap();
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    assert_eq!(
+                        recv.read_to_end(RECIPIENT_PROBE.len()).await.unwrap(),
+                        RECIPIENT_PROBE
+                    );
+                    match reply {
+                        None => send.reset(1u32.into()).unwrap(),
+                        Some(len) => {
+                            send.write_all(&vec![0; len]).await.unwrap();
+                            send.finish().unwrap();
+                        }
+                    }
+                    conn
+                })
+            })
+            .await
+            .expect("proof exchange did not complete");
+            let Err(Error::Sync(error)) = result else {
+                panic!("expected a sync error for proof reply {reply:?}");
+            };
+            match reply {
+                None => assert!(
+                    matches!(*error, SyncError::Network(ref message)
+                    if message.starts_with("Failed to read recipient channel proof:")),
+                    "{error}"
+                ),
+                Some(_) => assert!(
+                    matches!(*error, SyncError::AuthenticationFailed(_)),
+                    "{error}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn iroh_stop_joins_stalled_handler() -> Result<()> {
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct StalledHandler {
+            entered: Notify,
+            dropped: Notify,
+        }
+
+        struct NotifyOnDrop<'a>(&'a Notify);
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        #[async_trait]
+        impl SyncHandler for StalledHandler {
+            async fn handle_request(&self, _: &SyncRequest, _: &RequestContext) -> SyncResponse {
+                let _guard = NotifyOnDrop(&self.dropped);
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let server = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let handler = Arc::new(StalledHandler::default());
+        server.start_server(handler.clone()).await?;
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let conn = client
+            .open_connection(&Address::iroh(server.get_server_address()?))
+            .await?;
+        let request = SyncRequest::SendEntries(Vec::new());
+        let exchange = conn.send_request(&request);
+        tokio::pin!(exchange);
+        tokio::select! {
+            entered = timeout(CONNECT_TIMEOUT, handler.entered.notified()) => {
+                entered.expect("request did not reach handler");
+            }
+            result = &mut exchange => panic!("stalled request completed: {result:?}"),
+        }
+
+        timeout(CONNECT_TIMEOUT, server.stop_server())
+            .await
+            .expect("stop waited on the stalled handler")?;
+        // Do not wait for cleanup after stop has returned.
+        tokio::select! {
+            biased;
+            _ = handler.dropped.notified() => {}
+            _ = std::future::ready(()) => panic!("handler outlived stop_server"),
+        }
+
+        server.start_server(handler).await?;
+        let recipient = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION),
+            delivered: AtomicUsize::new(0),
+        });
+        // Poll stop first: start must wait for teardown rather than rejecting
+        // a still-running server or borrowing the old endpoint.
+        let (stopped, restarted) = timeout(CONNECT_TIMEOUT, async {
+            tokio::join!(biased; server.stop_server(), server.start_server(recipient))
+        })
+        .await
+        .expect("restart did not complete");
+        stopped?;
+        restarted?;
+        let address = Address::iroh(server.get_server_address()?);
+        assert_eq!(
+            client.send_request(&address, &request).await?,
+            SyncResponse::Ack
+        );
+        server.stop_server().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn iroh_admission_resumes_after_connection_exits() -> Result<()> {
+        let (endpoint, address) = IrohTransport::loopback_endpoint_for_test().await?;
+        let handler = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION),
+            delivered: AtomicUsize::new(0),
+        });
+        let (stop, shutdown) = oneshot::channel();
+        let task = tokio::spawn(IrohTransport::serve(endpoint, shutdown, handler, 1));
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let first = client.open_connection(&address).await?;
+        let request = SyncRequest::SendEntries(Vec::new());
+        assert_eq!(first.send_request(&request).await?, SyncResponse::Ack);
+
+        let second = client.open_connection(&address);
+        tokio::pin!(second);
+        assert!(
+            timeout(Duration::from_millis(200), &mut second)
+                .await
+                .is_err()
+        );
+        first.conn.close(0u32.into(), b"");
+        assert_eq!(
+            second.await?.send_request(&request).await?,
+            SyncResponse::Ack
+        );
+
+        stop.send(()).unwrap();
+        timeout(CONNECT_TIMEOUT, task)
+            .await
+            .expect("supervisor did not exit")
+            .unwrap();
+        Ok(())
+    }
+
+    struct RecordingRecipient {
+        key: PrivateKey,
+        version: AtomicU32,
+        delivered: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SyncHandler for RecordingRecipient {
+        fn prove_recipient(&self, binding: &[u8; 32]) -> Option<Vec<u8>> {
+            sign_sync_recipient(binding, &self.key)
+        }
+
+        async fn handle_request(&self, request: &SyncRequest, _: &RequestContext) -> SyncResponse {
+            match request {
+                SyncRequest::Handshake(request) => SyncResponse::Handshake(HandshakeResponse {
+                    device_id: self.key.public_key(),
+                    public_key: self.key.public_key(),
+                    display_name: None,
+                    protocol_version: self.version.load(Ordering::Relaxed),
+                    challenge_response: create_challenge_response(&request.challenge, &self.key),
+                    new_challenge: Vec::new(),
+                    available_trees: Vec::new(),
+                }),
+                SyncRequest::SendEntries(entries) => {
+                    self.delivered.fetch_add(entries.len(), Ordering::Relaxed);
+                    SyncResponse::entries_ingested(entries.len())
+                }
+                _ => panic!("expected only a handshake or protected push"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_iroh_send_rejects_wrong_recipient_key_without_delivery() -> Result<()> {
+        let (sender, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let db = Database::create(&sender, sender.signing_key()?.clone(), Doc::new()).await?;
+        let expected = PublicKey::random();
+        let wrong = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION),
+            delivered: AtomicUsize::new(0),
+        });
+        // Both keys have Read: the failure must come from the channel proof,
+        // not from a denied grant or a recipient unable to sign.
+        assert_ne!(expected, wrong.key.public_key());
+        let txn = db.new_transaction().await?;
+        let settings = txn.get_settings()?;
+        for key in [&expected, &wrong.key.public_key()] {
+            settings
+                .set_auth_key(key, AuthKey::active(None, Permission::Read))
+                .await?;
+        }
+        txn.commit().await?;
+        let entries = db.get_all_entries().await?;
+        assert!(!entries.is_empty());
+
+        let receiver = IrohTransport::builder().loopback_for_tests(0).build()?;
+        receiver.start_server(wrong.clone()).await?;
+        let address = Address::iroh(receiver.get_server_address()?);
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let result = outbound::send_to_address(
+            &sender,
+            &Default::default(),
+            &client,
+            &address,
+            entries.clone(),
+            Some(&expected),
+            || Ok(Arc::clone(&budget).try_acquire_owned().unwrap()),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(Error::Sync(error))
+            if matches!(error.as_ref(), SyncError::AuthenticationFailed(message)
+                if message == "recipient did not prove its Instance key on this connection")),
+            "{result:?}"
+        );
+        assert_eq!(wrong.delivered.load(Ordering::Relaxed), 0);
+
+        // The same channel target accepts the same batch when named by its real key.
+        let count = entries.len();
+        let result = outbound::send_to_address(
+            &sender,
+            &Default::default(),
+            &client,
+            &address,
+            entries,
+            Some(&wrong.key.public_key()),
+            || Ok(Arc::clone(&budget).try_acquire_owned().unwrap()),
+        )
+        .await?;
+        assert_eq!(result, SyncResponse::Count(count));
+        assert_eq!(wrong.delivered.load(Ordering::Relaxed), count);
+        receiver.stop_server().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn iroh_rejects_bare_legacy_push_before_dispatch() -> Result<()> {
+        let recipient = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION),
+            delivered: AtomicUsize::new(0),
+        });
+        let receiver = IrohTransport::builder().loopback_for_tests(0).build()?;
+        receiver.start_server(recipient.clone()).await?;
+        let client = IrohTransport::builder().loopback_for_tests(0).build()?;
+        let connection = client
+            .open_connection(&Address::iroh(receiver.get_server_address()?))
+            .await?;
+        let entry = crate::Entry::root_builder().build()?;
+        let legacy = serde_json::to_vec(&serde_json::json!({"SendEntries": [&entry]})).unwrap();
+        // A malformed request closes the response stream without a receipt.
+        let response = connection
+            .exchange(&legacy, 1024, |e| SyncError::Network(e.to_string()))
+            .await?;
+        assert_eq!(recipient.delivered.load(Ordering::Relaxed), 0);
+        assert!(response.is_empty());
+        assert_eq!(
+            connection
+                .send_request(&SyncRequest::SendEntries(vec![entry]))
+                .await?,
+            SyncResponse::Ack,
+        );
+        assert_eq!(recipient.delivered.load(Ordering::Relaxed), 1);
+        receiver.stop_server().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn protected_iroh_send_requires_a_matching_version_for_queue_and_reverse() -> Result<()> {
+        let (sender, _) = Instance::create_backend(
+            Box::new(InMemory::new()),
+            NewAccount::passwordless("sender"),
+        )
+        .await?;
+        let db = Database::create(&sender, sender.signing_key()?.clone(), Doc::new()).await?;
+        let recipient = Arc::new(RecordingRecipient {
+            key: PrivateKey::generate(),
+            version: AtomicU32::new(PROTOCOL_VERSION - 1),
+            delivered: AtomicUsize::new(0),
+        });
+        let key = recipient.key.public_key();
+        let txn = db.new_transaction().await?;
+        txn.get_settings()?
+            .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+            .await?;
+        txn.commit().await?;
+        let entries = db.get_all_entries().await?;
+        assert!(!entries.is_empty());
+
+        let receiver = IrohTransport::builder().loopback_for_tests(0).build()?;
+        receiver.start_server(recipient.clone()).await?;
+        let address = Address::iroh(receiver.get_server_address()?);
+        let sync = Sync::new(sender.clone()).await?;
+        sync.add_transport(
+            "iroh",
+            Box::new(IrohTransport::builder().loopback_for_tests(0).build()?),
+        )
+        .await?;
+        sync.register_peer(&key, None).await?;
+        sync.add_peer_address(&key, address.clone()).await?;
+        let engine = sync.background_tx.get().expect("transport starts engine");
+
+        for (version, matches_version) in [(PROTOCOL_VERSION - 1, false), (PROTOCOL_VERSION, true)]
+        {
+            recipient.version.store(version, Ordering::Relaxed);
+            sync.send_entries_to_peer(&PeerId::new(key.clone()), entries.clone())
+                .await?;
+            let flush = sync.flush().await;
+            assert_eq!(flush.is_ok(), matches_version, "{flush:?}");
+            assert_eq!(
+                recipient.delivered.load(Ordering::Relaxed),
+                if matches_version { entries.len() } else { 0 },
+                "queued send"
+            );
+
+            // Incremental send-back uses this command on the selected address.
+            let (response, result) = oneshot::channel();
+            engine
+                .send(SyncCommand::SendRequest {
+                    span: tracing::Span::none(),
+                    address: address.clone(),
+                    request: Box::new(SyncRequest::SendEntries(entries.clone())),
+                    recipient: Some(key.clone()),
+                    response,
+                })
+                .await
+                .unwrap();
+            let result = result.await.unwrap();
+            if matches_version {
+                assert_eq!(result?, SyncResponse::Count(entries.len()));
+            } else {
+                assert!(
+                    matches!(&result, Err(Error::Sync(error)) if matches!(
+                        error.as_ref(),
+                        SyncError::ProtocolMismatch { expected: PROTOCOL_VERSION, received }
+                        if *received == version
+                    )),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(
+                recipient.delivered.load(Ordering::Relaxed),
+                if matches_version {
+                    2 * entries.len()
+                } else {
+                    0
+                },
+                "reverse send"
+            );
+        }
+        sync.shutdown().await?;
+        receiver.stop_server().await?;
+        Ok(())
+    }
 
     // Iroh exposes these settings through Builder's Debug, but has no getters.
     // Inspect only configuration markers, without binding or printing key material.
