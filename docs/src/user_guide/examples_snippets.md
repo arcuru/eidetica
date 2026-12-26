@@ -8,6 +8,8 @@ _Assumes basic setup like `use eidetica::{Instance, Database, Error, ...};` and 
 
 `Instance::connect_or_create` dispatches by URL scheme. See the [backends concepts page](concepts/backends.md) for the full URL grammar.
 
+For a file-backed SQLite Instance, `mode=rwc` lets SQLite create the file if it is missing. `connect_or_create` returns the initial AccountSession only when it initializes a new Instance. Use that session for one-time setup; on later runs, log in to the existing Account instead. This example uses a passwordless account for local demonstration.
+
 <!-- Code block ignored: Requires file system access during testing -->
 
 ```rust,ignore
@@ -15,57 +17,62 @@ use eidetica::{Instance, NewAccount};
 
 #[tokio::main]
 async fn main() -> eidetica::Result<()> {
-    // Option A: ephemeral in-memory backend (for tests / short-lived processes)
-    let (_instance, _) =
-        Instance::connect_or_create("memory://", NewAccount::passwordless("alice")).await?;
-
-    // Option B: persistent SQLite database — created on first run, loaded on
-    // subsequent runs. The URL is passed through to sqlx, so any sqlx form
-    // works.
-    let (instance, _) = Instance::connect_or_create(
-        "sqlite://./my_data.db",
+    let (instance, new_session) = Instance::connect_or_create(
+        "sqlite://./my_data.db?mode=rwc",
         NewAccount::passwordless("alice"),
-    ).await?;
+    )
+    .await?;
 
-    println!("Database opened at sqlite://./my_data.db");
+    let _session = match new_session {
+        Some(session) => {
+            println!("Initialized a new Instance");
+            session
+        }
+        None => {
+            let session = instance.login_account("alice", "").await?;
+            println!("Logged in to the existing Instance");
+            session
+        }
+    };
+
     Ok(())
 }
 ```
 
+Use `memory://` instead for ephemeral state, such as tests or throwaway processes.
+
 ## 2. Creating or Loading a Database
+
+Create the application Database during first-run setup and retain its root ID. On later runs, open that ID with the returning AccountSession. A display name is not unique: a name search is for discovery, not a reason to create a replacement when no readable match is found.
 
 ```rust
 # extern crate eidetica;
 # extern crate tokio;
-# use eidetica::{Instance, backend::database::Sqlite, crdt::Doc};
+# use eidetica::backend::database::Sqlite;
 #
 # #[tokio::main]
 # async fn main() -> eidetica::Result<()> {
-# let (instance, mut user) = eidetica::Instance::create_backend(
+# let (_instance, mut user) = eidetica::Instance::create_backend(
 #     Box::new(Sqlite::in_memory().await?),
 #     eidetica::NewAccount::passwordless("alice"),
 # ).await?;
-let tree_name = "my_app_data";
+use eidetica::crdt::Doc;
 
-let database = match user.find_database(tree_name).await {
-    Ok(mut databases) => {
-        println!("Found existing database: {}", tree_name);
-        databases.pop().unwrap() // Assume first one is correct
-    }
-    Err(e) if e.is_not_found() => {
-        println!("Creating new database: {}", tree_name);
-        let mut doc = Doc::new();
-        doc.set("name", tree_name);
-        let default_key = user.get_default_key()?;
-        user.create_database(doc, &default_key).await?
-    }
-    Err(e) => return Err(e.into()), // Propagate other errors
-};
+// First run only: create the Database and save its root ID for later runs.
+let mut settings = Doc::new();
+settings.set("name", "my_app_data");
+let default_key = user.get_default_key()?;
+let database = user.create_database(settings, &default_key).await?;
+let root_id = database.root_id().clone();
 
-println!("Using Database with root ID: {}", database.root_id());
+// Later: load the saved root ID and open that exact Database.
+let database = user.open_database(&root_id).await?;
+assert_eq!(database.root_id(), &root_id);
 # Ok(())
 # }
 ```
+
+If the saved ID is missing or the Database cannot be opened, report the problem rather than creating another Database. The [Todo tutorial](tutorial_todo_app.md#3-databases-database) shows how to save and open a reference in the Account instead of keeping the ID separately.
 
 ## 3. Writing Data (DocStore Example)
 
@@ -464,44 +471,10 @@ prefs_read_store.with_doc(|doc| {
 
 ## 9. Persistent Storage with SQLite
 
-With SQLite, data is automatically persisted to disk when using a file path:
+With file-backed SQLite, committed changes persist to disk without a separate save step. Use `mode=rwc` when file creation is allowed and `mode=rw` when the file must already exist.
 
-<!-- Code block ignored: Requires file system access during testing -->
-
-```rust,ignore
-use eidetica::{backend::database::Sqlite, Instance, crdt::Doc};
-use std::path::PathBuf;
-
-#[tokio::main]
-async fn main() -> eidetica::Result<()> {
-    // Create or open a persistent SQLite database by URL. The URL is
-    // passed through to sqlx, so any sqlx-accepted form works.
-    let (instance, _maybe_user) = Instance::connect_or_create(
-        "sqlite://./my_database.db",
-        eidetica::NewAccount::passwordless("admin"),
-    ).await?;
-
-    // Subsequent runs land on the load arm (`_maybe_user` is `None`); the
-    // operator creates and logs in additional users through the admin path.
-    let admin = instance.login_account("admin", "").await?;
-    admin.admin().await?.create_account(eidetica::NewAccount::passwordless("alice")).await?;
-    let mut user = instance.login_account("alice", "").await?;
-    let mut settings = Doc::new();
-    settings.set("name", "persistent_example");
-    let default_key = user.get_default_key()?;
-    let _database = user.create_database(settings, &default_key).await?;
-
-    println!("Database created/opened at sqlite://./my_database.db");
-    Ok(())
-}
-```
-
-**Key Points:**
-
-- SQLite automatically handles persistence — no manual save needed.
-- Use `memory://` for ephemeral state (tests, throwaway processes).
-- Use `sqlite://./path.db` (or any sqlx-accepted URL) for persistent storage.
-- Use `memory:///abs/path/snap.json` if you want in-memory speed plus an opt-in JSON snapshot.
+- [Getting Started: Working with Data](getting_started.md#working-with-data) runs once on a fresh file, commits changes, then reopens the same Database by root ID and checks the saved rows.
+- [Todo tutorial: Users](tutorial_todo_app.md#2-users-accountsession) and [Databases](tutorial_todo_app.md#3-databases-database) show first-run setup and how returning logins resolve the saved Account reference without creating a new Database.
 
 ---
 

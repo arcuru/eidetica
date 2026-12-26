@@ -10,7 +10,9 @@ The Todo example demonstrates Eidetica's key components working together in a re
 
 The `Instance` is your main entry point. It wraps a storage backend and manages users and databases.
 
-The Todo example loads or initialises an instance by URL. `connect_or_create` handles both the first-run and reopen cases:
+This alternative excerpt shows just the backend connection by URL. It is not a step to run before [section 2](#2-users-accountsession): it discards the initial AccountSession that section 2 needs for first-run setup. To initialize the Todo app, use the section 2 function instead.
+
+<!-- Code block ignored: Opens a SQLite file and shows only the connection step -->
 
 ```rust,ignore
 async fn load_or_create_instance(path: &Path) -> Result<Instance> {
@@ -26,7 +28,7 @@ async fn load_or_create_instance(path: &Path) -> Result<Instance> {
 }
 ```
 
-Data is automatically saved to the SQLite file. Authentication is managed through the AccountSession system (see below).
+Committed changes are saved to the SQLite file.
 
 ### 2. Users (`AccountSession`)
 
