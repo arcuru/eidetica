@@ -4,7 +4,10 @@ Eidetica uses a CI/build system with GitHub Actions, Forgejo CI, and Nix flakes.
 
 The philosophy for CI is that compute resources are cheap and developer resources (my time) are expensive. CI is used for comprehensive testing, status reporting, security checks, dependency updates, documentation generation, and releasing. In the current setup some of these are run multiple times on several platforms to ensure compatibility and reliability across different environments.
 
-Fuzz / simulation testing are planned for the future.
+The sync integration suite already includes [seeded delivery-order and link-fault tests](test_harness.md#simulation-fuzzers).
+They run by default in the all-feature backend test checks, including the SQLite PR check, but use in-memory peers regardless of `TEST_BACKEND`.
+Seeds replay the harness's choices, not OS scheduling.
+Continuous deterministic simulation remains future work.
 
 ## CI Systems
 
