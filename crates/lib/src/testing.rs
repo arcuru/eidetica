@@ -82,7 +82,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::{cell::Cell, future::Future};
+use std::{cell::Cell, collections::HashMap, future::Future};
 
 use async_trait::async_trait;
 
@@ -753,6 +753,19 @@ pub struct SimNetwork {
     inner: Arc<std::sync::Mutex<SimState>>,
 }
 
+/// One captured push in a [`SimNetwork::pending_in_route_order`] snapshot.
+pub struct PendingPush {
+    /// Opaque handle for delivery or duplication on this fabric.
+    pub seq: usize,
+    /// Sender's simulated address label.
+    pub from: String,
+    /// Receiver's simulated address label.
+    pub to: String,
+    /// Zero-based position among all queue appends on this directed link,
+    /// including duplicates. Does not change when other pushes leave the queue.
+    pub ordinal: usize,
+}
+
 #[derive(Default)]
 struct SimState {
     /// Peer address -> that peer's serving handler, populated when it serves.
@@ -770,6 +783,8 @@ struct SimState {
     queue: Vec<InFlight>,
     /// Monotonic id source for captured messages (delivery handles).
     next_seq: usize,
+    /// Next logical queue position on each directed link.
+    next_ordinal: HashMap<(String, String), usize>,
 }
 
 /// A `SendEntries` push captured in manual-delivery mode, awaiting an explicit
@@ -784,8 +799,37 @@ struct InFlight {
     from: String,
     /// Receiver's sim address (whose handler will process the request).
     to: String,
+    /// Logical queue position on this directed link, independent of cross-link order.
+    ordinal: usize,
     /// The captured request — always a `SyncRequest::SendEntries`.
     request: SyncRequest,
+}
+
+impl SimState {
+    fn enqueue(&mut self, from: String, to: String, request: SyncRequest) -> usize {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let ordinal = self
+            .next_ordinal
+            .entry((from.clone(), to.clone()))
+            .or_default();
+        self.queue.push(InFlight {
+            seq,
+            from,
+            to,
+            ordinal: *ordinal,
+            request,
+        });
+        *ordinal += 1;
+        seq
+    }
+}
+
+/// Order `sim-peer-N` labels by allocation, not lexicographically (2 before 10).
+/// Keep other address strings sortable too: capture doesn't require a serving receiver.
+fn sim_address_order(label: &str) -> (usize, &str) {
+    let index = label.strip_prefix("sim-peer-").and_then(|n| n.parse().ok());
+    (index.unwrap_or(usize::MAX), label)
 }
 
 impl SimNetwork {
@@ -834,14 +878,7 @@ impl SimNetwork {
         if !s.manual_delivery {
             return false;
         }
-        let seq = s.next_seq;
-        s.next_seq += 1;
-        s.queue.push(InFlight {
-            seq,
-            from: from.to_string(),
-            to: to.address.clone(),
-            request: request.clone(),
-        });
+        s.enqueue(from.to_string(), to.address.clone(), request.clone());
         true
     }
 
@@ -910,6 +947,32 @@ impl SimNetwork {
         self.lock().queue.iter().map(|m| m.seq).collect()
     }
 
+    /// Read-only choice order for seeded schedules: source and destination in
+    /// sim address allocation order, then append order within that link.
+    /// Matching logical queues yield the same choices even if different links
+    /// captured in different orders. Delivery handles need not match across runs.
+    /// This does not reorder the queue used by [`pending`](Self::pending) or FIFO delivery.
+    pub fn pending_in_route_order(&self) -> Vec<PendingPush> {
+        let s = self.lock();
+        let mut pending: Vec<_> = s.queue.iter().collect();
+        pending.sort_by_cached_key(|m| {
+            (
+                sim_address_order(&m.from),
+                sim_address_order(&m.to),
+                m.ordinal,
+            )
+        });
+        pending
+            .into_iter()
+            .map(|m| PendingPush {
+                seq: m.seq,
+                from: m.from.clone(),
+                to: m.to.clone(),
+                ordinal: m.ordinal,
+            })
+            .collect()
+    }
+
     /// Pop the captured message with handle `seq` (its request, sender, and
     /// receiver). Returns `None` if no such message is queued.
     fn take(&self, seq: usize) -> Option<InFlight> {
@@ -975,16 +1038,12 @@ impl SimNetwork {
     pub fn duplicate(&self, seq: usize) -> Option<usize> {
         let mut s = self.lock();
         let original = s.queue.iter().find(|m| m.seq == seq)?;
-        let copy = InFlight {
-            seq: s.next_seq,
-            from: original.from.clone(),
-            to: original.to.clone(),
-            request: original.request.clone(),
-        };
-        let new_seq = copy.seq;
-        s.next_seq += 1;
-        s.queue.push(copy);
-        Some(new_seq)
+        let (from, to, request) = (
+            original.from.clone(),
+            original.to.clone(),
+            original.request.clone(),
+        );
+        Some(s.enqueue(from, to, request))
     }
 
     /// Drop captured message `seq` without delivering it — a lost packet.
@@ -1277,6 +1336,54 @@ mod tests {
         assert_eq!(read(&db0, "b").await?, "from-peer-1");
         assert!(net.converged(&[0, 1], &room).await?);
         Ok(())
+    }
+
+    #[test]
+    fn sim_route_choices_ignore_cross_link_capture_order() {
+        fn picks(reverse: bool) -> Vec<(String, String, usize)> {
+            let fabric = SimNetwork::new();
+            let addrs: Vec<_> = (0..=10).map(|_| fabric.alloc_address()).collect();
+            let mut receivers = [2, 10];
+            if reverse {
+                receivers.reverse();
+            }
+            fabric.set_manual_delivery(true);
+            // Two sends on each link, with the same per-link order in both runs.
+            for _ in 0..2 {
+                for peer in receivers {
+                    let to = Address::new(SimTransport::TRANSPORT_TYPE, addrs[peer].clone());
+                    assert!(fabric.capture(&addrs[0], &to, &SyncRequest::SendEntries(vec![])));
+                }
+            }
+
+            // Select the first push to peer 2 by its capture handle and append a
+            // copy. It must follow both originals on that link, not its origin.
+            assert_eq!(fabric.duplicate(usize::from(reverse)), Some(4));
+            assert_eq!(fabric.pending(), [0, 1, 2, 3, 4]);
+
+            // Drain with the same sequence of choice indices on both fabrics.
+            [1, 2, 1, 0, 0]
+                .into_iter()
+                .map(|index| {
+                    let before = fabric.pending();
+                    let choice = fabric.pending_in_route_order().remove(index);
+                    assert_eq!(fabric.pending(), before);
+                    assert!(fabric.drop_message(choice.seq));
+                    (choice.from, choice.to, choice.ordinal)
+                })
+                .collect()
+        }
+
+        let forward = picks(false);
+        assert_eq!(forward, picks(true));
+        assert_eq!(
+            forward,
+            [(2, 1), (10, 0), (2, 2), (2, 0), (10, 1)].map(|(to, ordinal)| (
+                "sim-peer-0".to_string(),
+                format!("sim-peer-{to}"),
+                ordinal
+            ))
+        );
     }
 
     /// A partition drops traffic at the message level: with `auto_sync` wired,

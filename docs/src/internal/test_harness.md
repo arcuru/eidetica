@@ -121,14 +121,18 @@ retry path.
 ## Simulation fuzzers
 
 The controls above turn convergence into a _property_ rather than a single case.
-Each fuzzer drives a dependency-free, seeded xorshift PRNG (shared as `Rng` in
-`tests/it/sync/helpers.rs`), so a failing seed replays its exact schedule and
-nothing reads the clock or a real RNG.
+Each fuzzer uses a dependency-free, seeded xorshift PRNG (`Prng` in
+`tests/it/sync/helpers.rs`). A seed repeats its choices given matching inputs;
+it does not control OS or Tokio scheduling, clocks, or generated keys and entry IDs.
 
 - **Delivery-order fuzzing** (`sim_schedule_tests.rs`) — over captured pushes,
-  randomly interleave writes and deliveries; assert the cluster converges onto one
-  complete, signed state regardless of order, and that _redelivery is idempotent_
-  (the duplicate count is asserted non-zero so the test can't pass vacuously).
+  randomly interleave writes and deliveries. Choose from a read-only view sorted
+  by source, destination, and append order on each link (including copies), so
+  cross-link fanout order doesn't change choices from matching logical queues.
+  Failures include the seed and the logical steps leading up to the failure.
+  The tests assert convergence onto one complete, signed state regardless of
+  order and check that _redelivery is idempotent_ (the duplicate count must be
+  non-zero).
 - **Link-fault fuzzing** (`sim_fault_tests.rs`) — over the real retry path,
   randomly `partition`/`heal` links while writing; after the chaos, heal every
   link and drain via retry-queue flushes alone (no reconciling `exchange`), and
