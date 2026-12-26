@@ -437,6 +437,75 @@ async fn test_codec_non_clone_counter_multi_tip_cold_and_warm() {
     );
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct AppendTrace(Vec<u8>);
+
+impl Codec for AppendTrace {
+    fn encode(&self) -> Result<Vec<u8>> {
+        Ok(self.0.clone())
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(Self(bytes.to_vec()))
+    }
+}
+
+impl CRDT for AppendTrace {
+    fn merge(&self, other: &Self) -> Result<Self> {
+        Ok(Self([self.0.as_slice(), other.0.as_slice()].concat()))
+    }
+}
+
+#[tokio::test]
+async fn test_opaque_replay_order_and_multiplicity_at_fork_and_bypass_cuts() -> Result<()> {
+    const STORE: &str = "trace";
+
+    async fn append(tx: Transaction, marker: u8) -> Result<ID> {
+        tx.update_subtree(STORE, AppendTrace(vec![marker]).encode()?)
+            .await?;
+        tx.commit().await
+    }
+
+    let (_instance, database) = test_database().await;
+    let r = append(database.new_transaction().await?, 1).await?;
+    let root = Snapshot::from([r]);
+    let a = append(database.new_transaction_at(&root).await?, 7).await?;
+    let x = append(database.new_transaction_at(&root).await?, 9).await?;
+    let fork = Snapshot::from([a.clone(), x.clone()]);
+    let a_only = Snapshot::from([a.clone()]);
+    let b = append(database.new_transaction_at(&a_only).await?, 3).await?;
+    let c = append(database.new_transaction_at(&fork).await?, 4).await?;
+
+    // The Store layers are R, then A/X, then B/C. Only IDs break ties
+    // within a layer; neither replay implementation supplies the oracle.
+    let ordered_markers = |mut layer: [(&ID, u8); 2]| {
+        layer.sort_unstable_by_key(|(id, _)| *id);
+        layer.map(|(_, marker)| marker)
+    };
+    let mut fork_trace = vec![1];
+    fork_trace.extend(ordered_markers([(&a, 7), (&x, 9)]));
+    let mut bypass_trace = fork_trace.clone();
+    bypass_trace.extend(ordered_markers([(&b, 3), (&c, 4)]));
+    let bypass = Snapshot::from([b, c]);
+
+    let backend = database.ops();
+    for (cut, tips, expected) in [("fork", fork, fork_trace), ("bypass", bypass, bypass_trace)] {
+        let tx = database.new_transaction_at(&tips).await?;
+        let entries = backend.store_at(database.root_id(), STORE, &tips).await?;
+        let full = tx.fold_store_entries::<AppendTrace>(STORE, &entries)?;
+        assert_eq!(full.0, expected, "{cut}: full replay");
+
+        for (phase, clear) in [("cold", true), ("repeated", false), ("cleared", true)] {
+            if clear {
+                backend.clear_derived_store_state().await?;
+            }
+            let state = tx.get_full_state::<AppendTrace>(STORE).await?;
+            assert_eq!(state, full, "{cut}: {phase} replay");
+        }
+    }
+    Ok(())
+}
+
 // This encoding-only witness needs neither Clone, Serde, Default nor merging.
 struct CodecOnly(u8);
 impl Codec for CodecOnly {
