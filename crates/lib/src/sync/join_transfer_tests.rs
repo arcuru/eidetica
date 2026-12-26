@@ -43,6 +43,8 @@ enum Fault {
     AckTree,
     LocalState,
     AckLocalState,
+    FirstRead,
+    RepeatRead,
 }
 
 /// Only the named operation fails; all other operations use the real backend.
@@ -54,6 +56,20 @@ struct FaultBackend {
 #[async_trait]
 impl BackendImpl for FaultBackend {
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        {
+            let mut fault = self.fault.lock().unwrap();
+            if let Some((operation, target)) = fault.as_mut()
+                && *target == ID::from_bytes(name)
+            {
+                match operation {
+                    Fault::FirstRead => *operation = Fault::RepeatRead,
+                    Fault::RepeatRead => {
+                        return Err(std::io::Error::other("repeated inventory read").into());
+                    }
+                    _ => {}
+                }
+            }
+        }
         self.inner.local_account_record(name).await
     }
     async fn local_account_names(&self) -> Result<Vec<String>> {
@@ -88,7 +104,8 @@ impl BackendImpl for FaultBackend {
     }
 
     fn as_any(&self) -> &dyn Any {
-        self
+        // Working admission commits atomically through the concrete engine.
+        self.inner.as_any()
     }
     async fn put(&self, entry: Entry) -> Result<()> {
         if self.fault.lock().unwrap().as_ref().is_some_and(|(op, id)| {
@@ -303,6 +320,47 @@ async fn destination(
     .await?;
     let sync = Sync::new(instance.clone()).await?;
     Ok((instance, sync, fault))
+}
+
+#[tokio::test]
+async fn startup_observes_each_native_policy_once() -> Result<()> {
+    let (instance, _, fault) = destination(Arc::new(InMemory::new())).await?;
+    let mut user = instance.login_account("client", "").await?;
+    let key = user.get_default_key()?;
+    let db = user.create_database(crate::crdt::Doc::new(), &key).await?;
+    // The default direct opt-out still applies if the login is disabled.
+    let engine = instance.require_local_engine()?;
+    let original = engine.local_account_record("login:client").await?.unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&original)?;
+    record["info"]["status"] = serde_json::to_value(crate::account::AccountStatus::Disabled)?;
+    assert!(
+        engine
+            .compare_exchange_local_account_record(
+                "login:client",
+                Some(&original),
+                &serde_json::to_vec(&record)?
+            )
+            .await?
+    );
+    assert!(instance.login_account("client", "").await.is_err());
+    *fault.lock().unwrap() = Some((
+        Fault::FirstRead,
+        ID::from_bytes(format!("account-state:{}", user.login_id())),
+    ));
+    instance.enable_sync().await?;
+    assert!(matches!(
+        *fault.lock().unwrap(),
+        Some((Fault::RepeatRead, _))
+    ));
+    let sync = instance.sync().unwrap();
+    let tx = sync.sync_tree.new_transaction().await?;
+    assert_eq!(
+        super::account_sync_manager::AccountSyncManager::new(&tx)
+            .get_combined_settings(db.root_id())
+            .await?,
+        Some(crate::account::SyncSettings::disabled())
+    );
+    Ok(())
 }
 
 fn bootstrap(tree: &ID, entries: &[Entry]) -> SyncResponse {
@@ -1667,5 +1725,111 @@ async fn join_concurrent_approval_and_routing_are_idempotent() -> Result<()> {
     let after = sync.sync_tree.snapshot().await?;
     sync.add_tree_sync(&peer, db.root_id()).await?;
     assert_eq!(after, sync.sync_tree.snapshot().await?);
+    Ok(())
+}
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn pending_working_opt_out_blocks_inheritance_through_restart() -> Result<()> {
+    use super::{account_sync_manager::AccountSyncManager, peer_manager::PeerManager};
+    use crate::{
+        account::{AccountSigner, SyncSettings, local_db::fixture},
+        auth::{AuthKey, Permission},
+        backend::database::Sqlite,
+        store::Table,
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pending.sqlite");
+    let parent = ID::from_bytes("parent");
+    let child = ID::from_bytes("child");
+    async fn decision(instance: &Instance, child: &ID) -> Result<Option<SyncSettings>> {
+        let sync = instance.sync().unwrap();
+        let tx = sync.sync_tree.new_transaction().await?;
+        PeerManager::new(&tx)
+            .inherited_settings(instance, child, &AccountSyncManager::new(&tx))
+            .await
+    }
+    {
+        let (instance, _, fault) = destination(Arc::new(Sqlite::open(&path).await?)).await?;
+        instance.enable_working_fixture();
+        let login = instance.login_account("client", "").await?;
+        let account = login.account().database();
+        let signer = AccountSigner::new(account.root_id().clone(), login.default_signing_key()?);
+        let tx = account.new_transaction().await?;
+        tx.get_settings()?
+            .set_auth_key(&instance.id(), AuthKey::active(None, Permission::Read))
+            .await?;
+        tx.commit().await?;
+        let working = fixture::provision(&instance, &signer).await?;
+        let write = |id: ID, enabled: bool| {
+            let instance = &instance;
+            let signer = &signer;
+            async move {
+                let tx = fixture::transaction(instance, signer).await?;
+                tx.get_store::<Table<serde_json::Value>>("tracked_databases").await?.set(&id.to_string(), serde_json::json!({
+                    "database_id": id, "key_id": signer.key_id(),
+                    "sync_settings": {"sync_enabled": enabled, "sync_on_commit": enabled, "interval_seconds": null}
+                })).await?;
+                tx.commit().await
+            }
+        };
+        write(parent.clone(), true).await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let tx = sync.sync_tree.new_transaction().await?;
+        PeerManager::new(&tx)
+            .add_dependency(&parent, &child)
+            .await?;
+        tx.commit().await?;
+        assert_eq!(
+            decision(&instance, &child).await?,
+            Some(SyncSettings::on_commit())
+        );
+        let refresh = || sync.sync_account(login.login_id(), account.root_id());
+        let guard = sync.reconciliation.lock().await;
+        write(child.clone(), false).await?;
+        assert_eq!(
+            decision(&instance, &child).await?,
+            Some(SyncSettings::disabled())
+        );
+        drop(guard);
+        *fault.lock().unwrap() = Some((Fault::PutTree, sync.sync_tree_root_id().clone()));
+        assert!(refresh().await.is_err());
+        *fault.lock().unwrap() = None;
+        assert_eq!(
+            decision(&instance, &child).await?,
+            Some(SyncSettings::disabled())
+        );
+        let cut = working.snapshot().await?;
+        refresh().await?;
+        assert_eq!(working.snapshot().await?, cut);
+        let tx = fixture::transaction(&instance, &signer).await?;
+        tx.get_store::<Table<serde_json::Value>>("tracked_databases")
+            .await?
+            .stage_delete(&child.to_string())?;
+        tx.commit().await?;
+        refresh().await?;
+        assert_eq!(
+            decision(&instance, &child).await?,
+            Some(SyncSettings::on_commit())
+        );
+        // No cached link, and now the key set itself cannot be established.
+        *fault.lock().unwrap() = Some((Fault::GetRoot, working.root_id().clone()));
+        assert!(decision(&instance, &child).await.is_err());
+        assert!(refresh().await.is_err());
+        *fault.lock().unwrap() = None;
+        refresh().await?;
+        assert_eq!(
+            decision(&instance, &child).await?,
+            Some(SyncSettings::on_commit())
+        );
+        write(child.clone(), false).await?;
+    }
+    let instance = Instance::open_backend(Box::new(Sqlite::open(&path).await?)).await?;
+    instance.enable_working_fixture();
+    instance.enable_sync().await?;
+    assert_eq!(
+        decision(&instance, &child).await?,
+        Some(SyncSettings::disabled())
+    );
     Ok(())
 }

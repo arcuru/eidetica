@@ -162,6 +162,107 @@ async fn periodic_timer_preserves_deadline_on_failed_refresh_and_recovers_defaul
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn periodic_timer_ignores_cached_managed_cadence_after_read_revocation() -> Result<()> {
+    use crate::{
+        account::{
+            AccountSigner,
+            local_db::fixture::{provision, transaction},
+        },
+        store::Table,
+    };
+
+    let LocalPeer {
+        instance,
+        sync,
+        mut engine,
+    } = LocalPeer::new().await?;
+    let owner = instance.login_account("owner", "").await?;
+    let account = owner.account();
+    let key_id = owner.get_default_key()?;
+    let key = owner.get_signing_key(&key_id)?;
+    let target = Database::create(&instance, key.clone(), Doc::new()).await?;
+    let signer = AccountSigner::new(account.id().clone(), key);
+
+    instance.enable_working_fixture();
+    provision(&instance, &signer).await?;
+    let tx = transaction(&instance, &signer).await?;
+    tx.get_store::<Table<serde_json::Value>>("tracked_databases")
+        .await?
+        .set(
+            target.root_id().to_string(),
+            serde_json::json!({
+                "database_id": target.root_id(),
+                "key_id": key_id,
+                "sync_settings": {
+                    "sync_enabled": false,
+                    "sync_on_commit": false,
+                    "interval_seconds": 90,
+                },
+            }),
+        )
+        .await?;
+    tx.commit().await?;
+
+    let device = instance.id();
+    let grant = AuthKey::active(Some("device"), Permission::Read);
+    let tx = account.database().new_transaction().await?;
+    tx.get_settings()?
+        .set_auth_key(&device, grant.clone())
+        .await?;
+    tx.commit().await?;
+    sync.sync_account(owner.login_id(), account.id()).await?;
+
+    // As in the legacy timer test, count rounds without dialing a peer.
+    let peer = crate::auth::crypto::PrivateKey::generate().public_key();
+    sync.register_peer(&peer, None).await?;
+    let trace = Trace::default();
+    let _guard = trace.capture();
+    tokio::time::pause();
+    let (commands, rx) = mpsc::channel(1);
+    engine.command_rx = rx;
+    let task = tokio::spawn(engine.run());
+    let (response, ready) = oneshot::channel();
+    commands
+        .send(SyncCommand::GetAllServerAddresses { response })
+        .await
+        .unwrap();
+    ready.await.expect("engine started its timers")?;
+
+    expect_rounds(&trace, 89, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+
+    let tx = account.database().new_transaction().await?;
+    tx.get_settings()?.revoke_auth_key(&device).await?;
+    tx.commit().await?;
+    // Do not reconcile the standalone Sync again. The timer must reject
+    // its stale projection using the live authorization of this Account.
+    let tx = sync.sync_tree.new_transaction().await?;
+    assert_eq!(
+        AccountSyncManager::new(&tx)
+            .get_combined_settings(target.root_id())
+            .await?,
+        Some(SyncSettings::disabled().with_interval(90)),
+        "revocation must leave a stale 90s projection for this test"
+    );
+    drop(tx);
+
+    // Revoked at t=91: the t=120 refresh arms the 300s fallback for t=420.
+    expect_rounds(&trace, 328, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+
+    let tx = account.database().new_transaction().await?;
+    tx.get_settings()?.set_auth_key(&device, grant).await?;
+    tx.commit().await?;
+    // Read restored at t=421: the t=480 refresh arms 90s again for t=570.
+    expect_rounds(&trace, 148, 0).await;
+    expect_rounds(&trace, 2, 1).await;
+
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    Ok(())
+}
+
 async fn write(database: &Database, message: &str) -> Result<ID> {
     let tx = database.new_transaction().await?;
     tx.get_store::<DocStore>("messages")

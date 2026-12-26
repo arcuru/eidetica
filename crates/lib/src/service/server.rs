@@ -1002,15 +1002,14 @@ async fn dispatch_inner(
                 &value,
             )
             .await?;
-            if exchanged && instance.sync().is_some() {
+            if exchanged && let Some(sync) = instance.sync_after_startup().await {
                 let username = match state {
                     ConnectionState::Authenticated { username, .. } => username.clone(),
                     _ => unreachable!(),
                 };
                 let (_, info) =
                     lookup_account_record(&instance.users_db().await?, &username).await?;
-                crate::account::local_state::refresh_sync(instance, &login_id, &info.account_id)
-                    .await?;
+                sync.sync_account(&login_id, &info.account_id).await?;
             }
             Ok(ServiceResponse::LocalAccountStateExchanged(exchanged))
         }

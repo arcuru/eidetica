@@ -2,10 +2,7 @@
 //! session consumer. No marker, backend byte or public option enables this.
 
 use super::*;
-use crate::{
-    Database, Transaction, account::AccountSigner, backend::VerificationStatus,
-    database::DatabaseKey,
-};
+use crate::{Transaction, account::AccountSigner, database::DatabaseKey};
 
 fn identity(signer: &AccountSigner) -> SigKey {
     let mut steps = vec![DelegationStep {
@@ -89,7 +86,7 @@ pub(super) async fn publish(instance: &Instance, account: &ID, root: &ID) -> Res
         .ok_or_else(|| InvalidLocalState.into())
 }
 
-pub(super) async fn provision(instance: &Instance, signer: &AccountSigner) -> Result<Database> {
+pub(crate) async fn provision(instance: &Instance, signer: &AccountSigner) -> Result<Database> {
     if binding(instance, signer.account_id()).await?.is_none() {
         let database = candidate(instance, signer).await?;
         publish(instance, signer.account_id(), database.root_id()).await?;
@@ -103,19 +100,8 @@ async fn open(instance: &Instance, signer: &AccountSigner) -> Result<(Database, 
     let root = binding(instance, signer.account_id())
         .await?
         .ok_or(InvalidLocalState)?;
-    let engine = instance.require_local_engine()?;
     let _guard = instance.tree_lock(&root).lock_owned().await;
-    let entry = engine.get(&root).await?;
-    let (account, auth) = owner(instance, &entry)?;
-    let cut = engine.verified_snapshot(&root).await?;
-    if account != *signer.account_id()
-        || entry.id_ref() != &root
-        || cut.is_empty()
-        || engine.get_verification_status(&root).await? != VerificationStatus::Verified
-        || engine.non_failed_snapshot(&root).await? != cut
-    {
-        return Err(InvalidLocalState.into());
-    }
+    let (auth, cut) = bound_cut(instance, signer.account_id(), &root).await?;
     let identity = identity(signer);
     let _proof = lock_path(instance, path(&identity)?)?;
     let key = fresh_key(instance, signer, identity).await?;
@@ -123,7 +109,7 @@ async fn open(instance: &Instance, signer: &AccountSigner) -> Result<(Database, 
     Ok((Database::open(instance, &root).await?.with_key(key), cut))
 }
 
-pub(super) async fn transaction(
+pub(crate) async fn transaction(
     instance: &Instance,
     signer: &AccountSigner,
 ) -> Result<Transaction> {

@@ -298,6 +298,11 @@ impl SyncHandlerImpl {
                 .await?
                 .paths
         };
+        let policy = if path.is_empty() {
+            None
+        } else {
+            super::account::Inventory::current(&instance).await?
+        };
         let mut selected_path = vec![snapshot.clone()];
         let mut parent = root;
         for (index, child) in path
@@ -315,7 +320,7 @@ impl SyncHandlerImpl {
             let sync_tree = self.get_sync_tree().await?;
             let txn = sync_tree.new_transaction().await?;
             if AccountSyncManager::new(&txn)
-                .get_combined_settings(child)
+                .effective_settings(child, policy.as_ref())
                 .await?
                 .is_some_and(|settings| !settings.sync_enabled)
             {
@@ -795,7 +800,10 @@ impl SyncHandlerImpl {
         // a later direct tracking record naturally takes precedence.
         let user_mgr = AccountSyncManager::new(&transaction);
         let peer_mgr = PeerManager::new(&transaction);
-        match peer_mgr.inherited_settings(tree_id, &user_mgr).await {
+        match peer_mgr
+            .inherited_settings(&instance, tree_id, &user_mgr)
+            .await
+        {
             Ok(Some(settings)) => settings.sync_enabled,
             _ => false, // Fail closed: no settings or error
         }
