@@ -57,6 +57,8 @@ pub mod errors;
 pub mod key_manager;
 pub(crate) mod local_logins;
 pub(crate) mod local_state;
+pub(crate) mod provision;
+pub use provision::{PreparedLogin, ProvisionIntent, ProvisionKind};
 mod root;
 pub mod session;
 mod sharing;

@@ -90,6 +90,15 @@ fn validate_keys(keys: &[PrivateKey]) -> Result<()> {
 }
 
 impl CredentialBundle {
+    /// Public envelope checks only. Authentication still requires unlock.
+    pub(super) fn has_valid_shape(&self) -> bool {
+        self.version == VERSION
+            && self.nonce.len() == crypto::NONCE_LENGTH
+            && self.ciphertext.len() >= 16 // AES-GCM tag
+            && self.salt.len() == crypto::SALT_LENGTH
+            && argon2::password_hash::SaltString::from_b64(&self.salt).is_ok()
+    }
+
     /// Encrypt exactly these installation keys and this Account locator with
     /// one password. Keys must be nonempty and unique. No reference lookup,
     /// membership enrollment, or database write occurs. Every password string is

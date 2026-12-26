@@ -33,6 +33,8 @@ mod compatibility;
 mod notifications;
 mod permission_queries;
 mod private_cache;
+#[cfg(feature = "sqlite")]
+mod provision;
 mod retirement;
 
 /// Read the next server frame and unwrap it as a `ServiceResponse`. Tests
@@ -3458,14 +3460,24 @@ async fn test_local_account_state_requires_exact_login_and_preserves_conflicts()
             value: alice_bytes.clone(),
         },
         ServiceRequest::ListLocalAccounts,
-        ServiceRequest::RegisterLocalAccount {
-            login_id: uuid::Uuid::new_v4().to_string(),
-            account_info: Box::new(alice.account_info().unwrap().clone()),
-        },
+        ServiceRequest::RegisterLocalAccount(Box::new(
+            eidetica::service::protocol::LoginInstallation {
+                login_id: uuid::Uuid::new_v4().to_string(),
+                account_info: alice.account_info().unwrap().clone(),
+                admin: signer.public_key(),
+                installation_proof: Vec::new(),
+            },
+        )),
     ] {
         write_frame(&mut writer, &request).await.unwrap();
         assert!(
-            matches!(read_response(&mut reader).await, ServiceResponse::Error(_)),
+            matches!(
+                read_response(&mut reader).await,
+                ServiceResponse::Error(_)
+                    | ServiceResponse::InstallationFailed(
+                        eidetica::service::protocol::InstallFailure::Refused
+                    )
+            ),
             "foreign state or admin operation succeeded"
         );
     }

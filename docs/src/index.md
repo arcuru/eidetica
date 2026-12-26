@@ -18,7 +18,7 @@ A successful build doesn't tell you whether two installations can sync or whethe
 
 - **Rust API.** We may deliberately break APIs before 1.0. On [docs.rs](https://docs.rs/eidetica), select the `eidetica` version from your `Cargo.lock` and compare it with the target release. Update and test the calls your application uses.
 - **Peer sync.** Coordinate the upgrade across all peers that need to sync, including daemons acting as peers. The [peer handshake](internal/sync.md#peer-protocol-compatibility) requires an exact match. A v2 peer and a v3 peer fail that check even for ordinary transfers.
-- **Local service.** Upgrade clients and their daemon together. The [service handshake](internal/service.md#wire-protocol) checks its own version and revision (currently v0.1). Both ends must also support the operations you use.
+- **Local service.** Upgrade clients and their daemon together. The [service handshake](internal/service.md#wire-protocol) checks its own version and revision (currently v0.2). Both ends must also support the operations you use.
 
 Incompatible wire changes get a new protocol version or revision. Neither handshake negotiates a downgrade. If a version is rejected, install compatible builds on both ends before retrying. Don't rely on mixed-version operation.
 

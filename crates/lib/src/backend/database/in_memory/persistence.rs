@@ -6,10 +6,11 @@
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
-    sync::{Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tokio::sync::Semaphore;
 
 use super::{InMemory, InMemoryInner, NonFailedState, TreeTipsCache, VerifiedState, storage};
 use crate::{
@@ -210,7 +211,8 @@ impl<'de> Deserialize<'de> for InMemory {
         }
 
         Ok(InMemory {
-            inner: RwLock::new(inner),
+            inner: Arc::new(RwLock::new(inner)),
+            login_write_permit: Arc::new(Semaphore::new(1)),
             store_state_point_reads: std::sync::atomic::AtomicUsize::new(0),
             store_state_scan_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "testing")]

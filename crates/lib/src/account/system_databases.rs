@@ -13,7 +13,7 @@ use super::{
 use crate::{
     Database, Instance, Result,
     auth::{
-        crypto::{PrivateKey, PublicKey, generate_keypair},
+        crypto::{PrivateKey, PublicKey},
         types::{AuthKey, Permission},
     },
     constants::{DATABASES, INSTANCE, USERS},
@@ -54,7 +54,7 @@ pub(crate) async fn has_instance_admin(
 ///
 /// The Database handles passed in must already be opened with a signing key
 /// that holds `Admin` on each respective DB. The first-admin bootstrap path
-/// (`create_account` below) passes device-keyed handles — `Database::create`
+/// in `Instance` passes device-keyed handles — `Database::create`
 /// registered the device key as `Admin(0)` on each system DB. The admin
 /// promotion path (`InstanceAdmin::grant_instance_admin`) passes handles keyed by an
 /// existing admin's own key; the same write then resolves against that
@@ -145,84 +145,6 @@ pub async fn create_databases_tracking(
     settings.set("description", "Database tracking and registry");
 
     Database::create(instance, device_signing_key.clone(), settings).await
-}
-
-/// Create a new account
-///
-/// This function:
-/// 1. Generates a keypair for the account
-/// 2. Creates the portable Account database (no private keys)
-/// 3. Wraps the key with the password and registers AccountInfo in native local storage
-/// 4. **First-admin bootstrap**: if no instance admin exists yet in `_users.auth_settings`,
-///    promotes this account by adding their pubkey as `Admin(0)` to the
-///    instance-admin system DBs (`_users` and `_databases`). Subsequent
-///    accounts land as non-admins.
-///
-/// # Arguments
-/// * `users_db` - The _users system database
-/// * `instance` - The Instance handle
-/// * `username` - Unique username for login
-/// * `password` - Password string, including empty; all logins use encrypted bundles.
-///
-/// # Returns
-/// A tuple of `(login_id, AccountInfo, root_private_key)`. The private key is
-/// the one just generated for this account; callers (e.g.
-/// [`Instance::create_backend`](crate::Instance::create_backend) or
-/// [`InstanceAdmin::create_account`](crate::account::InstanceAdmin::create_account))
-/// can hand it straight to [`build_account_session`] to materialise a logged-in
-/// [`AccountSession`](crate::account::AccountSession) without re-decrypting the key from storage.
-pub async fn create_account(
-    users_db: &Database,
-    instance: &Instance,
-    username: impl AsRef<str>,
-    password: &str,
-) -> Result<(String, AccountInfo, crate::auth::crypto::PrivateKey)> {
-    let username = username.as_ref();
-    // Names are unique within this installation. The native insertion below
-    // is atomic; no credential row is ever written into _users or AccountDB.
-    if super::local_logins::list(users_db)
-        .await?
-        .iter()
-        .any(|name| name == username)
-    {
-        return Err(AccountError::LoginNameAlreadyExists {
-            username: username.to_owned(),
-        }
-        .into());
-    }
-
-    // 1. Generate default keypair for this account
-    let (user_private_key, user_public_key) = generate_keypair();
-
-    // 2. Create account database with the account's key as owner (Admin(0))
-    let mut user_db_settings = Doc::new();
-    user_db_settings.set("name", format!("_user_{username}"));
-    user_db_settings.set("type", "user");
-    user_db_settings.set("description", format!("Account database for {username}"));
-
-    let account_database =
-        Database::create(instance, user_private_key.clone(), user_db_settings).await?;
-    let (login_id, account_info) = super::local_logins::register_key(
-        instance,
-        account_database.root_id(),
-        username,
-        password,
-        user_private_key.clone(),
-    )
-    .await?;
-
-    // First-admin bootstrap: if no instance admin exists yet, promote this
-    // account. Registration and genesis are already durable if this later step
-    // fails; callers must reconcile that partial result. The write uses the device
-    // key (the only Admin on the system DBs at bootstrap time); opening
-    // `databases_db()` here mirrors the `users_db` argument passed in and
-    // keeps the device-key signing detail inside `Instance`.
-    if !has_instance_admin(users_db, &instance.id()).await? {
-        let databases_db = instance.databases_db().await?;
-        grant_admin_on_system_dbs(users_db, &databases_db, &user_public_key).await?;
-    }
-
-    Ok((login_id, account_info, user_private_key))
 }
 
 /// Login an account
@@ -426,6 +348,21 @@ mod tests {
     /// device_key, _admin)`; tests that need to drive admin operations
     /// destructure `(instance, _device_key, admin)`. Uses [`FixedClock`] for
     /// reproducible timestamps.
+    async fn create_account(
+        users_db: &Database,
+        instance: &Instance,
+        username: &str,
+        password: &str,
+    ) -> Result<(String, AccountInfo)> {
+        let admin = instance.login_account("admin", "").await?;
+        admin
+            .admin()
+            .await?
+            .create_account(crate::NewAccount::with_password(username, password))
+            .await?;
+        lookup_account_record(users_db, username).await
+    }
+
     async fn setup_instance() -> (Instance, PrivateKey, crate::account::AccountSession) {
         use crate::clock::FixedClock;
 
@@ -542,10 +479,9 @@ mod tests {
             .unwrap();
 
         // Create an account with password
-        let (login_id, account_info, _) =
-            create_account(&users_db, &instance, "alice", "password123")
-                .await
-                .unwrap();
+        let (login_id, account_info) = create_account(&users_db, &instance, "alice", "password123")
+            .await
+            .unwrap();
 
         // Verify account info
         assert_eq!(account_info.username, "alice");
@@ -573,7 +509,7 @@ mod tests {
             .unwrap();
 
         // Create a passwordless account
-        let (login_id, account_info, _) = create_account(&users_db, &instance, "bob", "")
+        let (login_id, account_info) = create_account(&users_db, &instance, "bob", "")
             .await
             .unwrap();
 

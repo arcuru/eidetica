@@ -379,7 +379,7 @@ impl ServiceServer {
                             let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                             handlers.spawn(async move {
                                 if let Err(e) = handle_connection(stream, instance, conn_id, staging_idle_ttl, published_view_idle_ttl, capabilities).await {
-                                    tracing::debug!(conn_id, "Connection handler error: {e}");
+                                    tracing::debug!(conn_id, module = e.module(), "Connection handler error");
                                 }
                             });
                         }
@@ -407,8 +407,10 @@ impl ServiceServer {
         // pulled out from under any handler that hasn't yet observed
         // the abort.
         while handlers.join_next().await.is_some() {}
-
-        result
+        // Aborting a handler drops its waiter, not an admitted owner commit.
+        // Once all submitters have stopped, drain publication before returning.
+        let drained = self.instance.drain_login_installations().await;
+        result.and(drained)
     }
 }
 
@@ -844,6 +846,26 @@ async fn gate_local_login_admin(instance: &Instance, state: &ConnectionState) ->
     .await
 }
 
+async fn install_login(
+    instance: &Instance,
+    state: &ConnectionState,
+    ctx: &ConnectionContext,
+    kind: crate::account::ProvisionKind,
+    genesis: Option<crate::Entry>,
+    login: super::protocol::LoginInstallation,
+) -> ServiceResponse {
+    // Return an explicit refusal, not Unsupported (also used for unknown frames).
+    let refused = ServiceResponse::InstallationFailed(super::protocol::InstallFailure::Refused);
+    let ConnectionState::Authenticated { login_pubkey, .. } = state else {
+        return refused;
+    };
+    if !ctx.capabilities.credentials || gate_local_login_admin(instance, state).await.is_err() {
+        return refused;
+    }
+    crate::account::PreparedLogin::install_received(instance, login_pubkey, kind, genesis, login)
+        .await
+}
+
 fn require_local_login(state: &ConnectionState, requested: &str) -> crate::Result<()> {
     match state {
         ConnectionState::Authenticated { login_id, .. }
@@ -867,7 +889,6 @@ async fn dispatch_inner(
         && matches!(
             request,
             ServiceRequest::TrustedLoginAccount { .. }
-                | ServiceRequest::RegisterLocalAccount { .. }
                 | ServiceRequest::ListLocalAccounts
                 | ServiceRequest::LocalAccountState { .. }
                 | ServiceRequest::ExchangeLocalAccountState { .. }
@@ -966,16 +987,22 @@ async fn dispatch_inner(
                 .await?;
             Ok(ServiceResponse::Ok)
         }
-        ServiceRequest::RegisterLocalAccount {
-            login_id,
-            account_info,
-        } => {
-            gate_local_login_admin(instance, state).await?;
-            if login_id.is_empty() || login_id.starts_with(SIGNER_SCOPE_PREFIX) {
-                return Err(crate::account::AccountError::InvalidLocalState.into());
-            }
-            crate::account::local_logins::register(instance, &login_id, &account_info).await?;
-            Ok(ServiceResponse::Ok)
+        ServiceRequest::RegisterLocalAccount(login) => Ok(install_login(
+            instance,
+            state,
+            ctx,
+            crate::account::ProvisionKind::Existing,
+            None,
+            *login,
+        )
+        .await),
+        ServiceRequest::ProvisionLocalAccount(provision) => {
+            let super::protocol::AccountProvision {
+                kind,
+                signed_genesis,
+                login,
+            } = *provision;
+            Ok(install_login(instance, state, ctx, kind, Some(signed_genesis), login).await)
         }
         ServiceRequest::ListLocalAccounts => {
             gate_local_login_admin(instance, state).await?;
@@ -2615,9 +2642,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_watch_v0_1_server_rejects_legacy_and_wrong_revision() {
+    async fn v0_2_server_rejects_legacy_and_wrong_revision() {
         let (socket, _shutdown, _task, _instance) = start_test_server().await;
-        for revision in [None, Some(0)] {
+        for revision in [None, Some(0), Some(1)] {
             let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let mut handshake = serde_json::json!({"protocol_version":0});
             if let Some(revision) = revision {

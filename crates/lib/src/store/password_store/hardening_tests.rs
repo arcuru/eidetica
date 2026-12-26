@@ -578,6 +578,16 @@ impl GatedBackend {
 
 #[async_trait]
 impl BackendImpl for GatedBackend {
+    async fn check_local_login(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.pass().await?;
+        self.inner.check_local_login(name, bytes).await
+    }
+
+    async fn install_local_login(&self, install: &crate::backend::ValidatedInstall) -> Result<()> {
+        self.pass().await?;
+        self.inner.install_local_login(install).await
+    }
+
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.pass().await?;
         self.inner.local_account_record(name).await

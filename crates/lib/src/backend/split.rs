@@ -256,6 +256,14 @@ impl BackendImpl for SplitBackend {
         self.cache.supports_private_cache_admission()
     }
 
+    async fn check_local_login(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.primary.check_local_login(name, bytes).await
+    }
+
+    async fn install_local_login(&self, install: &crate::backend::ValidatedInstall) -> Result<()> {
+        self.primary.install_local_login(install).await
+    }
+
     async fn local_account_record(&self, name: &str) -> Result<Option<Vec<u8>>> {
         self.primary.local_account_record(name).await
     }

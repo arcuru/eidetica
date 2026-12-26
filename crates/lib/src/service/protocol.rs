@@ -47,8 +47,8 @@ pub use crate::state::ReadScope;
 use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
 
 /// Protocol version. Version 0 indicates an unstable protocol that may change
-/// without notice between releases. The required revision below makes this
-/// breaking watch shape v0.1; clients and daemons upgrade together.
+/// without notice between releases. Breaking changes bump the required
+/// revision below; clients and daemons upgrade together.
 ///
 /// Updated peers reject unknown operations with [`ServiceResponse::Unsupported`],
 /// fail one call for unknown responses, and ignore unknown optional notification
@@ -58,9 +58,8 @@ use crate::sync::{Address, DatabaseTicket, protocol::SyncRequestAuth};
 /// `#[non_exhaustive]` protects Rust source compatibility, not the wire.
 pub const PROTOCOL_VERSION: u32 = 0;
 
-/// Breaking revision within unstable v0. Both peers must speak v0.1;
-/// no legacy watch payload or visibility fallback is supported.
-pub const PROTOCOL_REVISION: u32 = 1;
+/// Breaking revision within unstable v0. Both peers must speak v0.2.
+pub const PROTOCOL_REVISION: u32 = 2;
 
 /// Maximum frame size: 64 MiB.
 pub const MAX_FRAME_SIZE: u32 = 64 * 1024 * 1024;
@@ -341,6 +340,77 @@ pub enum TicketBootstrapOutcome {
     Rejected { request_id: String, message: String },
 }
 
+/// Client-sealed login and direct key's endorsement of this installation.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginInstallation {
+    pub login_id: String,
+    pub account_info: AccountInfo,
+    pub admin: PublicKey,
+    pub installation_proof: Vec<u8>,
+}
+
+impl std::fmt::Debug for LoginInstallation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoginInstallation(<redacted>)")
+    }
+}
+
+/// Paired installation, with a signed genesis in addition to the sealed login.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountProvision {
+    pub kind: crate::account::ProvisionKind,
+    pub signed_genesis: Entry,
+    pub login: LoginInstallation,
+}
+
+impl std::fmt::Debug for AccountProvision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountProvision(<redacted>)")
+    }
+}
+
+/// Count the actual JSON representation without buffering a second frame.
+pub(crate) fn fits_frame(value: &impl Serialize) -> bool {
+    struct Remaining(usize);
+    impl std::io::Write for Remaining {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Remaining(MAX_FRAME_SIZE as usize), value).is_ok()
+}
+
+impl LoginInstallation {
+    pub(crate) fn challenge_fits(&self) -> bool {
+        fits_frame(&ServerFrame::Response(Box::new(
+            ServiceResponse::TrustedLoginChallenge {
+                challenge: vec![255; crate::auth::crypto::CHALLENGE_SIZE],
+                login_id: self.login_id.clone(),
+                account_info: self.account_info.clone(),
+            },
+        )))
+    }
+}
+
+/// Fixed outcomes only: never relay backend details or credential bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum InstallFailure {
+    Refused,
+    NameTaken,
+    InvalidState,
+    Storage,
+    Unknown,
+}
+
 /// Top-level request from client to server.
 ///
 /// The shape is intentionally flat: pre-auth lifecycle and queries sit beside
@@ -394,12 +464,10 @@ pub enum ServiceRequest {
         signature: Vec<u8>,
     },
 
-    /// Register a new instance-local login. Requires instance-admin; contains
-    /// only already-wrapped credentials for password-protected logins.
-    RegisterLocalAccount {
-        login_id: String,
-        account_info: Box<AccountInfo>,
-    },
+    /// Existing verified root only; no genesis or authorization changes.
+    RegisterLocalAccount(Box<LoginInstallation>),
+    /// Install a signed genesis and sealed login in one owner commit.
+    ProvisionLocalAccount(Box<AccountProvision>),
     /// List login names, instance-admin only. Never returns personal bundles.
     ListLocalAccounts,
     /// Read only the authenticated login's installation-local state. An
@@ -499,6 +567,14 @@ pub enum ServerFrame {
 /// Response from server to client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServiceResponse {
+    /// A publication failure is after commit, not a reason to retry.
+    Installed {
+        root: ID,
+        login_id: String,
+        key: PublicKey,
+        publication_failed: bool,
+    },
+    InstallationFailed(InstallFailure),
     /// Single entry
     Entry(Entry),
     /// Multiple entries
@@ -598,6 +674,7 @@ pub enum ServiceResponse {
 // serde decoders; a malformed known message must never become Unsupported.
 const REQUEST_VARIANTS: &[&str] = &[
     "RegisterLocalAccount",
+    "ProvisionLocalAccount",
     "ListLocalAccounts",
     "LocalAccountState",
     "ExchangeLocalAccountState",
@@ -641,6 +718,8 @@ const DATABASE_OP_VARIANTS: &[&str] = &[
     "CreateTicket",
 ];
 const RESPONSE_VARIANTS: &[&str] = &[
+    "Installed",
+    "InstallationFailed",
     "LocalAccounts",
     "LocalAccountState",
     "LocalAccountStateExchanged",
@@ -933,14 +1012,14 @@ mod tests {
     }
 
     #[test]
-    fn v0_1_known_wire_fixtures_are_pinned() {
+    fn v0_2_known_wire_fixtures_are_pinned() {
         assert_eq!(
             serde_json::to_string(&Handshake {
                 protocol_version: 0,
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":1}"#
+            r#"{"protocol_version":0,"protocol_revision":2}"#
         );
         assert_eq!(
             serde_json::to_string(&HandshakeAck {
@@ -948,7 +1027,7 @@ mod tests {
                 protocol_revision: PROTOCOL_REVISION,
             })
             .unwrap(),
-            r#"{"protocol_version":0,"protocol_revision":1}"#
+            r#"{"protocol_version":0,"protocol_revision":2}"#
         );
         for fixture in [
             r#""GetInstanceMetadata""#,
@@ -1224,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_watch_v0_1_rejects_legacy_required_payloads() {
+    fn v0_2_snapshot_watch_rejects_legacy_required_payloads() {
         assert!(serde_json::from_str::<Handshake>(r#"{"protocol_version":0}"#).is_err());
         assert!(serde_json::from_str::<HandshakeAck>(r#"{"protocol_version":0}"#).is_err());
         assert!(serde_json::from_str::<DatabaseOp>(r#"{"SubscribeWrites":{"tips":[]}}"#).is_err());
@@ -1385,12 +1464,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_complete_then_clean_eof() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":1}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":2}"#;
         let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(payload);
         let mut reader = frame.as_slice();
         let handshake: Handshake = read_frame(&mut reader).await.unwrap().unwrap();
         assert_eq!(handshake.protocol_version, 0);
+        assert_eq!(handshake.protocol_revision, 2);
         assert!(
             read_frame::<_, Handshake>(&mut reader)
                 .await
@@ -1401,7 +1481,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_truncated_body() {
-        let payload = br#"{"protocol_version":0,"protocol_revision":1}"#;
+        let payload = br#"{"protocol_version":0,"protocol_revision":2}"#;
         for received in 0..payload.len() {
             let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
             frame.extend_from_slice(&payload[..received]);
@@ -1415,8 +1495,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_frame_max_size_rejection_on_write() {
+        // JSON quotes count too; the admission counter must agree with framing.
+        let mut huge_string = "x".repeat(MAX_FRAME_SIZE as usize - 2);
+        assert!(fits_frame(&huge_string));
+        huge_string.push('x');
+        assert!(!fits_frame(&huge_string));
         let mut written = Vec::new();
-        let huge_string = "x".repeat(MAX_FRAME_SIZE as usize + 1);
         let result = write_frame(&mut written, &huge_string).await;
         assert!(matches!(
             result,

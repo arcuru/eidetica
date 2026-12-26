@@ -4,6 +4,9 @@
 //! suitable for testing, development, or scenarios where data persistence
 //! is not strictly required or is handled externally.
 
+mod login;
+#[cfg(test)]
+mod login_tests;
 mod persistence;
 mod storage;
 mod traversal;
@@ -13,20 +16,21 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{
-        Mutex, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::{
     Result,
     backend::{
         BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, MAX_OBSERVED_MAIN_TIPS,
         MAX_OBSERVED_STORE_TIPS, RecordMutations, RecordPage, RecordRange, RecordView,
-        StagingToken, StoreStateLifecycle, StoreStateRequest, VerificationStatus,
+        StagingToken, StoreStateLifecycle, StoreStateRequest, ValidatedInstall, VerificationStatus,
         errors::BackendError, private_cache,
     },
     entry::{Entry, ID},
@@ -67,7 +71,7 @@ pub(crate) struct NonFailedState {
 /// All fields that participate in entry storage and tip tracking are grouped
 /// together to eliminate lock ordering concerns. A single `RwLock` on the
 /// outer `InMemory` struct protects all fields atomically.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct InMemoryInner {
     #[cfg(feature = "testing")]
     main_ancestry_walks: AtomicUsize,
@@ -131,7 +135,8 @@ pub struct InMemory {
     /// Core data protected by a single lock for atomic access and
     /// to eliminate lock ordering concerns between entries, verification
     /// status, and tips.
-    pub(crate) inner: RwLock<InMemoryInner>,
+    pub(crate) inner: Arc<RwLock<InMemoryInner>>,
+    login_write_permit: Arc<Semaphore>,
     store_state_point_reads: AtomicUsize,
     store_state_scan_reads: AtomicUsize,
     #[cfg(feature = "testing")]
@@ -291,20 +296,8 @@ impl InMemory {
     /// Create a backend with explicit live derived-payload and namespace bounds.
     pub fn new_with_cache_policy(policy: DerivedCachePolicy) -> Self {
         Self {
-            inner: RwLock::new(InMemoryInner {
-                #[cfg(feature = "testing")]
-                main_ancestry_walks: Default::default(),
-                entries: HashMap::new(),
-                store_state_namespaces: HashMap::new(),
-                verification_status: HashMap::new(),
-                instance_metadata: None,
-                instance_secrets: None,
-                local_accounts: BTreeMap::new(),
-                tips: HashMap::new(),
-                verified: HashMap::new(),
-                verified_index_parents: HashMap::new(),
-                non_failed: HashMap::new(),
-            }),
+            inner: Arc::new(RwLock::new(InMemoryInner::default())),
+            login_write_permit: Arc::new(Semaphore::new(1)),
             store_state_point_reads: AtomicUsize::new(0),
             store_state_scan_reads: AtomicUsize::new(0),
             #[cfg(feature = "testing")]
@@ -1169,12 +1162,26 @@ impl BackendImpl for InMemory {
         Ok(self.inner.read().unwrap().local_accounts.get(name).cloned())
     }
 
+    async fn install_local_login(&self, install: &ValidatedInstall) -> Result<()> {
+        self.install_login(install).await
+    }
+
+    async fn check_local_login(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.check_login(name, bytes).await
+    }
+
     async fn compare_exchange_local_account_record(
         &self,
         name: &str,
         expected: Option<&[u8]>,
         replacement: &[u8],
     ) -> Result<bool> {
+        if name.starts_with(crate::account::local_logins::directory::PREFIX) {
+            return self
+                .compare_exchange_login(name, expected, replacement)
+                .await;
+        }
+
         let mut inner = self.inner.write().unwrap();
         if inner.local_accounts.get(name).map(Vec::as_slice) != expected {
             return Ok(false);

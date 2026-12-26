@@ -375,8 +375,8 @@ impl AccountSession {
     /// Returns an [`InstanceAdmin`] only if this account's default key holds
     /// `Admin` on the `_users` system database. All admin-gated operations
     /// (creating accounts, listing accounts, promoting admins) live on the
-    /// returned view, so the privilege boundary is explicit at the call site
-    /// and those operations need no further permission check of their own.
+    /// returned view. Login installation also rechecks the administrator's
+    /// current grant under the storage writer fence.
     ///
     /// # Errors
     /// - [`AccountError::InsufficientPermissions`] if this account is not an
@@ -409,7 +409,7 @@ impl AccountSession {
         let settings = tx.get_settings()?;
         let auth = settings.auth_snapshot().await?;
         match auth.get_key_by_pubkey(&default_pubkey) {
-            Ok(key) => Ok(matches!(key.permissions(), Permission::Admin(_))),
+            Ok(key) => Ok(key.is_active() && key.permissions().can_admin()),
             Err(_) => Ok(false),
         }
     }

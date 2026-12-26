@@ -658,6 +658,17 @@ struct Counting {
 
 #[async_trait::async_trait]
 impl BackendImpl for Counting {
+    async fn check_local_login(&self, name: &str, bytes: &[u8]) -> eidetica::Result<()> {
+        self.inner.check_local_login(name, bytes).await
+    }
+
+    async fn install_local_login(
+        &self,
+        install: &eidetica::backend::ValidatedInstall,
+    ) -> eidetica::Result<()> {
+        self.inner.install_local_login(install).await
+    }
+
     async fn local_account_record(&self, name: &str) -> eidetica::Result<Option<Vec<u8>>> {
         self.inner.local_account_record(name).await
     }

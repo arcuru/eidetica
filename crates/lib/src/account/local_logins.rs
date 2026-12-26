@@ -3,7 +3,9 @@ use super::{AccountCredentials, AccountError, AccountInfo, AccountStatus, KeySto
 use crate::{Database, ID, Instance, Result, auth::crypto::PrivateKey};
 use serde::{Deserialize, Serialize};
 
-const PREFIX: &str = "login:";
+pub(crate) mod directory;
+
+pub(crate) const PREFIX: &str = "login:";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,43 +14,42 @@ struct LoginRecord {
     info: AccountInfo,
 }
 
-/// Wrap exactly one installation key for the ordinary login path.
-pub(crate) async fn register_key(
+pub(super) fn seal(
     instance: &Instance,
     account_id: &ID,
     username: &str,
     password: &str,
-    key: PrivateKey,
+    key: &PrivateKey,
 ) -> Result<(String, AccountInfo)> {
     let info = AccountInfo {
         username: username.to_owned(),
         account_id: account_id.clone(),
         credentials: AccountCredentials {
             root_key_id: key.public_key(),
-            bundle: KeyStorage::seal(account_id, &[key], password)?,
+            bundle: KeyStorage::seal(account_id, std::slice::from_ref(key), password)?,
         },
         created_at: instance.clock().now_secs(),
         status: AccountStatus::Active,
     };
-    let login_id = uuid::Uuid::new_v4().to_string();
-    register(instance, &login_id, &info).await?;
-    Ok((login_id, info))
+    info.credentials.unlock(account_id, password)?;
+    Ok((uuid::Uuid::new_v4().to_string(), info))
 }
 
+pub(super) fn encode(login_id: &str, info: &AccountInfo) -> Result<Vec<u8>> {
+    serde_json::to_vec(&LoginRecord {
+        login_id: login_id.to_owned(),
+        info: info.clone(),
+    })
+    .map_err(|_| AccountError::InvalidLocalState.into())
+}
+
+#[cfg(test)]
 pub(crate) async fn register(
     instance: &Instance,
     login_id: &str,
     info: &AccountInfo,
 ) -> Result<()> {
-    #[cfg(all(unix, feature = "service"))]
-    if let Some(connection) = instance.remote_connection() {
-        return connection.register_local_account(login_id, info).await;
-    }
-    let bytes = serde_json::to_vec(&LoginRecord {
-        login_id: login_id.to_owned(),
-        info: info.clone(),
-    })
-    .map_err(|_| AccountError::InvalidLocalState)?;
+    let bytes = encode(login_id, info)?;
     if !instance
         .require_local_engine()?
         .compare_exchange_local_account_record(&format!("{PREFIX}{}", info.username), None, &bytes)

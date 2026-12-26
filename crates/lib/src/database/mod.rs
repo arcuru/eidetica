@@ -336,62 +336,8 @@ impl Database {
     where
         F: AsyncFnOnce(&Transaction) -> Result<()>,
     {
-        let mut initial_settings = initial_settings;
-        let (signing_key, mut identity) = signing_key.into().into_parts();
-        let pubkey = signing_key.public_key();
-        // Pin name-only hints to the actual signer, including on connected handles
-        // whose login key may be unrelated. Never change the chosen authority path.
-        if identity.hint().pubkey.is_none() {
-            identity.hint_mut().pubkey = Some(pubkey.clone());
-        }
-        let key = DatabaseKey::with_identity(signing_key.clone(), identity.clone());
-
-        // Only absent Auth opts into the convenience default. Explicit empty,
-        // malformed or unauthorized Auth must fail native validation, not gain
-        // a fallback creator grant. A tombstone is also explicit, not absence.
-        if initial_settings.get("auth").is_none() && !initial_settings.is_tombstone("auth") {
-            let mut auth_settings = AuthSettings::new();
-            auth_settings.add_key(&pubkey, AuthKey::active(None, Permission::Admin(0)))?;
-            initial_settings.set("auth", auth_settings.as_doc().clone());
-        }
-
-        // Create the initial root entry using a temporary Database and Transaction.
-        // This placeholder ID should not exist in the backend, so snapshot will be empty.
-        let bootstrap_placeholder_id = format!(
-            "bootstrap_root_{}",
-            rand::thread_rng()
-                .sample_iter(&Alphanumeric)
-                .take(10)
-                .map(char::from)
-                .collect::<String>()
-        );
-
-        // Create temporary database for bootstrap with DatabaseKey.
-        // This allows the bootstrap transaction to use the provided key directly.
-        let temp_database_for_bootstrap = Database {
-            root: ID::from_bytes(bootstrap_placeholder_id.as_bytes()),
-            instance: instance.downgrade(),
-            ops: instance.backend().clone(),
-            key: Some(key.clone()),
-            local_account: None,
-            allow_unverified: false,
-            writer_scope: None,
-        };
-
-        // Create the transaction - it will use the provided key automatically
-        let txn = temp_database_for_bootstrap.new_transaction().await?;
-
-        // IMPORTANT: For the root entry, we need to set the database root to empty/default
-        // so that is_root() returns true and all_roots() can find it
-        txn.set_entry_root(ID::default())?;
-
-        // Populate the SETTINGS and ROOT subtrees for the very first entry
-        txn.update_subtree(SETTINGS, initial_settings.encode()?)
-            .await?;
-        txn.update_subtree(ROOT, serde_json::to_vec("")?).await?; // Standard practice for root entry's _root
-
-        // Add entropy to the entry metadata to ensure unique database IDs even with identical settings
-        txn.set_metadata_entropy(rand::thread_rng().next_u64())?;
+        let (txn, key) =
+            Self::bootstrap_transaction(instance, signing_key, initial_settings, false).await?;
 
         // Lock system subtrees (`_settings`, `_root`, `_index`) for the
         // duration of the init callback. The callback gets a `&Transaction`
@@ -405,7 +351,6 @@ impl Database {
             init(&txn).await?;
         }
 
-        // Commit the initial entry
         let new_root_id = txn.commit().await?;
 
         // Connected reads must use the same proven signer and authority path as
@@ -413,15 +358,15 @@ impl Database {
         // fallback. Registration proves possession; it does not grant tree Auth.
         #[cfg(all(unix, feature = "service"))]
         if let Some(conn) = instance.remote_connection() {
-            conn.register_session_key(&signing_key)
+            conn.register_session_key(key.signing_key())
                 .await
                 .map_err(|error| error.after_database_creation(&new_root_id))?;
             return Ok(Self {
                 root: new_root_id.clone(),
                 instance: instance.downgrade(),
                 ops: Arc::new(RemoteBackend::new(
-                    conn.with_signer(signing_key.clone()),
-                    Some(identity),
+                    conn.with_signer(key.signing_key().clone()),
+                    Some(key.identity().clone()),
                 )),
                 key: Some(key),
                 local_account: None,
@@ -439,6 +384,95 @@ impl Database {
             allow_unverified: false,
             writer_scope: None,
         })
+    }
+
+    /// Build and sign the exact genesis entry without publishing it.
+    ///
+    /// The caller must validate its authorization, including delegated proof,
+    /// before accepting it into storage.
+    pub(crate) async fn prepare_genesis(
+        instance: &Instance,
+        signing_key: impl Into<DatabaseKey>,
+        initial_settings: Doc,
+    ) -> Result<Entry> {
+        let (txn, _) =
+            Self::bootstrap_transaction(instance, signing_key, initial_settings, true).await?;
+        txn.prepare_genesis().await
+    }
+
+    async fn bootstrap_transaction(
+        instance: &Instance,
+        signing_key: impl Into<DatabaseKey>,
+        mut initial_settings: Doc,
+        detached: bool,
+    ) -> Result<(Transaction, DatabaseKey)> {
+        let (signing_key, mut identity) = signing_key.into().into_parts();
+        let pubkey = signing_key.public_key();
+        // Pin name-only hints to the actual signer, including on connected handles
+        // whose login key may be unrelated. Never change the chosen authority path.
+        if identity.hint().pubkey.is_none() {
+            identity.hint_mut().pubkey = Some(pubkey.clone());
+        }
+        let key = DatabaseKey::with_identity(signing_key, identity);
+
+        // Only absent Auth opts into the convenience default. Explicit empty,
+        // malformed or unauthorized Auth must fail native validation, not gain
+        // a fallback creator grant. A tombstone is also explicit, not absence.
+        if initial_settings.get("auth").is_none() && !initial_settings.is_tombstone("auth") {
+            let mut auth_settings = AuthSettings::new();
+            auth_settings.add_key(&pubkey, AuthKey::active(None, Permission::Admin(0)))?;
+            initial_settings.set("auth", auth_settings.as_doc().clone());
+        }
+
+        // Preserve the ordinary bootstrap's placeholder-backed transaction.
+        // Detached genesis has no history and never consults the backend for it.
+        let root = if detached {
+            ID::default()
+        } else {
+            let placeholder = format!(
+                "bootstrap_root_{}",
+                rand::thread_rng()
+                    .sample_iter(&Alphanumeric)
+                    .take(10)
+                    .map(char::from)
+                    .collect::<String>()
+            );
+            ID::from_bytes(placeholder.as_bytes())
+        };
+
+        // Create temporary database for bootstrap with DatabaseKey.
+        // This allows the bootstrap transaction to use the provided key directly.
+        let temp_database_for_bootstrap = Database {
+            root,
+            instance: instance.downgrade(),
+            ops: instance.backend().clone(),
+            key: Some(key.clone()),
+            local_account: None,
+            allow_unverified: false,
+            writer_scope: None,
+        };
+
+        let txn = if detached {
+            let mut txn = Transaction::new_detached_genesis(&temp_database_for_bootstrap);
+            txn.set_provided_key(key.signing_key().clone(), key.identity().clone());
+            txn
+        } else {
+            temp_database_for_bootstrap.new_transaction().await?
+        };
+
+        // IMPORTANT: For the root entry, we need to set the database root to empty/default
+        // so that is_root() returns true and all_roots() can find it
+        txn.set_entry_root(ID::default())?;
+
+        // Populate the SETTINGS and ROOT subtrees for the very first entry
+        txn.update_subtree(SETTINGS, initial_settings.encode()?)
+            .await?;
+        txn.update_subtree(ROOT, serde_json::to_vec("")?).await?; // Standard practice for root entry's _root
+
+        // Add entropy to the entry metadata to ensure unique database IDs even with identical settings
+        txn.set_metadata_entropy(rand::thread_rng().next_u64())?;
+
+        Ok((txn, key))
     }
 
     /// Opens an existing database by its root ID.

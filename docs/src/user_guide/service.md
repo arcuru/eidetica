@@ -59,6 +59,19 @@ Do not run direct commands against a live service's owned files; use socket clie
 
 The daemon prints its socket path on startup and runs until interrupted (SIGINT/SIGTERM).
 
+Initial setup is not one instance-wide transaction. The device key, system
+roots and instance metadata can exist before the initial Account and login
+commit. The `_users` and `_databases` administrator grants are separate writes
+after that commit, so an interruption can leave either or both grants missing.
+Opening the instance does not resume setup, and metadata alone does not prove
+that it completed. Before retrying, preserve the backend and matching device
+key store. Check the expected login binding and the current Verified Auth on
+both system roots. Only an administrator who already has authority on both may
+reassert `grant_instance_admin` for the verified expected key. If no such
+administrator is available or the expected binding cannot be confirmed, stop
+for authorized recovery; do not rerun init over the existing data or grant
+first-admin status to the next login.
+
 ### Opt-in read-only v1 endpoint
 
 Build the CLI with `cargo build -p eidetica-bin --features service-read-v1` and
@@ -557,8 +570,23 @@ instead of unwrapping.
 Watches deliver an ordered initial Snapshot and latest selected-frontier
 updates, asynchronously to commits on both local and connected Instances.
 See [Write Callbacks](transactions.md#write-callbacks).
-The service protocol is v0.1; clients and daemon must upgrade together.
-Legacy v0 connections are rejected rather than falling back to bracket events.
+
+## Upgrading or rolling back the Unix service
+
+The Unix service protocol is v0.2. Stop writers, drain outstanding operations,
+and keep a consistent backup of the primary backend and its matching device key
+store if separate. Upgrade the daemon and all socket clients together, including
+the standalone dashboard. Reconnect, authenticate again, and resubscribe to
+watches. A v0.1 client and a v0.2 daemon (or the reverse) are refused before any
+operation is dispatched; there is no downgrade or registration fallback.
+
+The upgrade does not migrate persisted history or change peer sync. If you must
+roll back the binaries, stop and drain again and roll back the daemon and clients
+together; do not run mixed-version owners against the same data. Rolling back
+binaries does not undo writes and gives up the new atomic provisioning guarantee.
+Retain matching keys with any restored backup. Reconcile any
+[interrupted provisioning](linked_accounts.md#handle-partial-setup-without-creating-duplicates)
+before retrying.
 
 ## Dashboard access requests
 

@@ -234,7 +234,15 @@ Current accepted Auth still controls access: a saved path is not an entitlement 
 
 ## Handle partial setup without creating duplicates
 
-Run first-time setup through one designated writer. An existing alias or login name is an error, not permission to replace it. After genesis, provisioning registers the local login and then writes the Account reference. These are separate writes, not one transaction. `Error::created_database_id()` reports a known committed root on later failure. When linking fails after registration, keep that root and login; after checking the alias, repair it with `set_reference`. For other errors or a lost connection, read back the login and link before retrying. If the generated app key is unavailable and no login was registered, an authorized owner can grant a fresh key on the **existing root**, then register it. Do not create a replacement simply because a lookup failed.
+Run first-time setup through one designated writer. An existing alias or login name is an error, not permission to replace it. Genesis and login commit together. The Account reference is a separate write. `Error::created_database_id()` reports a known committed root on later failure.
+
+For cancellable setup, use `prepare_owned_app` (or `prepare_account` for an ordinary new Account, `prepare_account_login` for an existing root). Save a clone of `intent()` before consuming the candidate once with `install_prepared`. The intent contains public coordinates, not the password, sealed bundle or private key. `AccountError::ProvisionOutcomeUnknown` carries that intent if an uncertain error is returned, but a dropped future returns no error. Ordinary callers should use `InstanceAdmin::create_account` instead of the former low-level `account::system_databases::create_account` helper. `create_account` returns the local login ID; `install_prepared` returns the matching intent.
+
+After cancellation or a lost reply, use `ProvisionIntent::login` with the chosen password. For service mode, reconnect to the same daemon on a fresh connection. The intent checks the login ID, name, active status, root and key before building the session. A wrong password, locked login, mismatched intent or unavailable owner does not establish absence.
+
+Before treating an absent login as definitive, stop submitters and await `Instance::drain_login_installations` successfully on the same local owner (or one of its clones). Connected Instances cannot drain the daemon, even after reconnecting. For service mode, stop submitters and wait for the daemon to shut down cleanly before restarting and checking again. Alternatively, reopen storage exclusively after the previous owner is gone. Never retry blindly or attribute a same-name login to your attempt without the expected coordinates. After a known commit with a publication or session failure, recover the existing login and refresh snapshots rather than creating another root.
+
+After confirming the login, read the alias. If it already points to the expected root, nothing remains to do. If empty, repair it with `set_reference`; if different, stop. For an older orphan whose app key is unavailable, an authorized owner can grant a fresh key on the **existing root**, then register it. Do not create a replacement simply because a lookup failed.
 
 ## Unlink, forget, or revoke
 

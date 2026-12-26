@@ -126,16 +126,13 @@ async fn test_native_login_bundle_authenticates_account_locator() {
         .unwrap();
     let mut altered: serde_json::Value = serde_json::from_slice(&old).unwrap();
     altered["info"]["user_database_id"] = serde_json::to_value(other.root_id()).unwrap();
-    assert!(
-        backend
-            .compare_exchange_local_account_record(
-                "login:local",
-                Some(&old),
-                &serde_json::to_vec(&altered).unwrap()
-            )
-            .await
-            .unwrap()
-    );
+    // Simulate corruption at rest, not a supported login rebind through CAS.
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let mut snapshot = serde_json::to_value(memory).unwrap();
+    snapshot["local_accounts"]["login:local"] =
+        serde_json::to_value(serde_json::to_vec(&altered).unwrap()).unwrap();
+    let corrupted: InMemory = serde_json::from_value(snapshot).unwrap();
+    let instance = Instance::open_backend(Box::new(corrupted)).await.unwrap();
     assert!(
         instance.login_account("local", "password").await.is_err(),
         "an unauthenticated directory locator rebound an unlocked login"

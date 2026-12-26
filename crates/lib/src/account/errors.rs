@@ -8,6 +8,13 @@ pub enum AccountError {
     #[error("Invalid installation-local account state")]
     InvalidLocalState,
 
+    /// An interrupted writer or commit may have installed the complete pair.
+    #[error("Login installation outcome unknown; reconcile before retrying")]
+    ProvisionOutcomeUnknown {
+        /// Expected public binding, not proof that a root was created.
+        intent: Box<super::ProvisionIntent>,
+    },
+
     #[error("Account not found: {username}")]
     AccountNotFound { username: String },
 

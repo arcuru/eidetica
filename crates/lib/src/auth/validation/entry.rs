@@ -63,6 +63,29 @@ impl AuthValidator {
         auth_settings: &AuthSettings,
         instance: Option<&Instance>,
     ) -> Result<bool> {
+        self.validate_inner(entry, auth_settings, instance, true)
+            .await
+    }
+
+    /// Run the same native checks without publishing derived state for a
+    /// candidate that might never enter history.
+    pub(crate) async fn validate_candidate(
+        &mut self,
+        entry: &Entry,
+        auth_settings: &AuthSettings,
+        instance: &Instance,
+    ) -> Result<bool> {
+        self.validate_inner(entry, auth_settings, Some(instance), false)
+            .await
+    }
+
+    async fn validate_inner(
+        &mut self,
+        entry: &Entry,
+        auth_settings: &AuthSettings,
+        instance: Option<&Instance>,
+        publish: bool,
+    ) -> Result<bool> {
         // Malformed entries fail validation
         if entry.auth().malformed_reason().is_some() {
             debug!("Malformed entry detected");
@@ -186,7 +209,7 @@ impl AuthValidator {
                     && required_auth.is_none_or(|r| resolved_auth.effective_permission >= r)
                 {
                     debug!("Entry valid: signature verified with sufficient permissions");
-                    if let Some(floors) = floors.as_mut() {
+                    if let Some(floors) = floors.as_mut().filter(|_| publish) {
                         floors.finish(entry).await?;
                     }
                     return Ok(true);
