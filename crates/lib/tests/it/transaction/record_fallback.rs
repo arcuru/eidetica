@@ -760,16 +760,36 @@ async fn encrypted_table_history_fallback_preserves_physical_pagination() {
     );
 
     state.phase.store(0, Ordering::SeqCst);
-    let history_then_cached = encrypted_table_with_overlays(&database).await;
+    let history_after_recovery = encrypted_table_with_overlays(&database).await;
     state.scan.store(0, Ordering::SeqCst);
     state.phase.store(2, Ordering::SeqCst);
-    let first = history_then_cached.scan_page(None, 3).await.unwrap();
+    let first = history_after_recovery.scan_page(None, 3).await.unwrap();
     assert_eq!(first, cached[0]);
-    state.phase.store(3, Ordering::SeqCst);
+    let scans_before_recovery = state.scan.load(Ordering::SeqCst);
     assert_eq!(
-        scan_pages_after(&history_then_cached, first.next, 3).await,
+        scans_before_recovery, 2,
+        "the first page must hit a stale view and an unsupported retry"
+    );
+    let cursor = first
+        .next
+        .expect("the first history page must have a continuation");
+
+    // Recover the backend without clearing this transaction's history bypass.
+    state.phase.store(3, Ordering::SeqCst);
+    let suffix = scan_pages_after(&history_after_recovery, Some(cursor), 3).await;
+    assert!(
+        !suffix[0].rows.is_empty(),
+        "the history suffix must contain rows"
+    );
+    assert_eq!(
+        suffix,
         cached[1..],
-        "a history cursor must continue through all remaining cached pages"
+        "the history cursor must preserve all remaining pages and cursors after recovery"
+    );
+    assert_eq!(
+        state.scan.load(Ordering::SeqCst),
+        scans_before_recovery,
+        "the same transaction must keep reading history without scanning cached records"
     );
 }
 
