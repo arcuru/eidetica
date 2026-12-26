@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use eidetica::{
     backend::{
-        BackendImpl, CacheScope, ProjectionDescriptor, RecordRange, StoreStateLifecycle,
-        StoreStateRequest,
+        BackendImpl, CacheScope, ProjectionDescriptor, RecordRange, StagingToken,
+        StoreStateLifecycle, StoreStateRequest,
     },
     entry::ID,
 };
@@ -74,11 +74,11 @@ fn request(database: &str, store: &str, lifecycle: StoreStateLifecycle) -> Store
     }
 }
 
-async fn publish(
+async fn stage_records(
     backend: &dyn BackendImpl,
     request: StoreStateRequest,
     records: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
-) -> eidetica::backend::RecordView {
+) -> StagingToken {
     let token = backend.begin_store_state_staging(request).await.unwrap();
     backend
         .stage_store_state_records(
@@ -90,6 +90,15 @@ async fn publish(
         )
         .await
         .unwrap();
+    token
+}
+
+async fn publish(
+    backend: &dyn BackendImpl,
+    request: StoreStateRequest,
+    records: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+) -> eidetica::backend::RecordView {
+    let token = stage_records(backend, request, records).await;
     backend.publish_store_state(token).await.unwrap()
 }
 
@@ -203,17 +212,12 @@ async fn private_cache_admission_is_shared_by_all_builds() {
 async fn point_lookup_namespace_separation_and_staging_invisibility() {
     let backend = test_backend().await;
     let derived = request("db", "store", StoreStateLifecycle::Derived);
-    let token = backend
-        .begin_store_state_staging(derived.clone())
-        .await
-        .unwrap();
-    backend
-        .stage_store_state_records(
-            &token,
-            BTreeMap::from([(b"key".to_vec(), Some(b"derived".to_vec()))]),
-        )
-        .await
-        .unwrap();
+    let token = stage_records(
+        backend.as_ref(),
+        derived.clone(),
+        [(b"key".to_vec(), b"derived".to_vec())],
+    )
+    .await;
     assert!(
         backend
             .resolve_store_state(&derived)
@@ -322,17 +326,12 @@ async fn failed_publish_is_invisible_and_ready_derived_is_immutable() {
             .is_none()
     );
 
-    let token = backend
-        .begin_store_state_staging(request.clone())
-        .await
-        .unwrap();
-    backend
-        .stage_store_state_records(
-            &token,
-            BTreeMap::from([(b"key".to_vec(), Some(b"value".to_vec()))]),
-        )
-        .await
-        .unwrap();
+    let token = stage_records(
+        backend.as_ref(),
+        request.clone(),
+        [(b"key".to_vec(), b"value".to_vec())],
+    )
+    .await;
     let published = backend.publish_store_state(token.clone()).await.unwrap();
     assert!(
         backend
@@ -462,17 +461,12 @@ async fn racing_publishers_of_one_target_agree_on_a_single_winner() {
 async fn repeat_publish_of_a_cloned_token_keeps_published_state() {
     let backend = test_backend().await;
     let request = request("repeat", "store", StoreStateLifecycle::Derived);
-    let token = backend
-        .begin_store_state_staging(request.clone())
-        .await
-        .unwrap();
-    backend
-        .stage_store_state_records(
-            &token,
-            BTreeMap::from([(b"key".to_vec(), Some(b"value".to_vec()))]),
-        )
-        .await
-        .unwrap();
+    let token = stage_records(
+        backend.as_ref(),
+        request.clone(),
+        [(b"key".to_vec(), b"value".to_vec())],
+    )
+    .await;
 
     let first = backend.publish_store_state(token.clone()).await.unwrap();
     let second = backend.publish_store_state(token).await.unwrap();
@@ -580,17 +574,12 @@ async fn barrier_started_publishers_agree_on_a_single_winner() {
 
     let mut tokens = Vec::with_capacity(PUBLISHERS);
     for _ in 0..PUBLISHERS {
-        let token = backend
-            .begin_store_state_staging(request.clone())
-            .await
-            .unwrap();
-        backend
-            .stage_store_state_records(
-                &token,
-                BTreeMap::from([(b"key".to_vec(), Some(b"value".to_vec()))]),
-            )
-            .await
-            .unwrap();
+        let token = stage_records(
+            backend.as_ref(),
+            request.clone(),
+            [(b"key".to_vec(), b"value".to_vec())],
+        )
+        .await;
         tokens.push(token);
     }
 
