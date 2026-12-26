@@ -451,7 +451,7 @@ impl Transaction {
     /// Detach staged state from cloned handles, so nothing can change between the
     /// final Type check and signing.
     pub(super) fn freeze_staging(&mut self) -> Result<bool> {
-        let (builder, literals, staged, config_writers, encryptors, record_deltas, native_writers) = {
+        let (builder, literals, staged, config_writers, encryptors, staged_records, native_writers) = {
             let mut builder = self.entry_builder.lock().unwrap();
             let literals = self.literal_registrations.lock().unwrap();
             let builder = builder
@@ -463,7 +463,7 @@ impl Transaction {
                 self.structured_staging.lock().unwrap().clone(),
                 self.structured_config_writers.lock().unwrap().clone(),
                 self.encryptors.lock().unwrap().clone(),
-                self.logical_record_mutations.lock().unwrap().clone(),
+                self.staged_records.lock().unwrap().clone(),
                 self.native_writers.lock().unwrap().clone(),
             )
         };
@@ -476,7 +476,7 @@ impl Transaction {
         self.structured_staging = Arc::new(Mutex::new(staged));
         self.structured_config_writers = Arc::new(Mutex::new(config_writers));
         self.encryptors = Arc::new(Mutex::new(encryptors));
-        self.logical_record_mutations = Arc::new(Mutex::new(record_deltas));
+        self.staged_records = Arc::new(Mutex::new(staged_records));
         Ok(structured)
     }
 
