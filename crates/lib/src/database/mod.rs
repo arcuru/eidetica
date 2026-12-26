@@ -1336,6 +1336,11 @@ impl Database {
     /// verifies it and returns success only if the entry is `Verified`. A
     /// `TransactionError::EntryValidationFailed` can mean incomplete proof or
     /// definitive rejection; it does not undo staging.
+    ///
+    /// Publication capacity is transient. An embedded `WouldBlock` occurs
+    /// before staging. A busy daemon may already have staged the entry as
+    /// `Unverified` when verification fails to start. Retry the same entry
+    /// after capacity frees up rather than assuming rollback.
     pub async fn insert_raw(&self, entry: Entry) -> Result<ID> {
         let instance = self.instance()?;
         let id = entry.id();
@@ -2059,13 +2064,14 @@ impl Database {
     /// offline backend trust reset can clear all statuses before a rule upgrade.
     /// Local-only — verification is a per-node decision
     /// and is never delegated to a peer.
+    ///
+    /// `WouldBlock` means the instance has no free publication slot. No
+    /// status changed in this pass; retry after other publications finish.
     pub async fn verify(&self) -> Result<VerifyReport> {
         self.verify_with_source(WriteSource::Remote).await
     }
 
     pub(crate) async fn verify_with_source(&self, source: WriteSource) -> Result<VerifyReport> {
-        use std::collections::{HashMap, HashSet, VecDeque};
-
         let instance = self.instance()?;
 
         // Hold the per-tree write lock through frontier publication so the
@@ -2074,6 +2080,22 @@ impl Database {
         // `put_remote_entries` and the service `SubmitSignedEntry`
         // handler, release their own lock before calling verify.)
         let guard = instance.tree_lock(self.root_id()).lock_owned().await;
+
+        let db = self.clone();
+        instance
+            .run_publication(guard, self.root_id(), move |instance, guard| async move {
+                db.verify_locked(instance, guard, source).await
+            })
+            .await
+    }
+
+    async fn verify_locked(
+        &self,
+        instance: Instance,
+        mut guard: crate::instance::Publication,
+        source: WriteSource,
+    ) -> Result<VerifyReport> {
+        use std::collections::{HashMap, HashSet, VecDeque};
 
         // Suppress the access-time auto-verify hook for the whole pass:
         // validation reads the database (delegation → settings → tips) and
@@ -2086,7 +2108,7 @@ impl Database {
                 // 1. Outer boundary of the Unverified region: raw DAG
                 //    tips. (Failed/Verified tips both terminate the walk
                 //    below; no pre-filter needed.)
-                let raw_tips = backend.snapshot(self.root_id()).await?;
+                let raw_tips = guard.read(backend.snapshot(self.root_id())).await?;
 
                 // 2. Walk parents from those tips, collecting the
                 //    Unverified region. `Verified` and `Failed` entries
@@ -2100,10 +2122,13 @@ impl Database {
                 let mut visited: HashSet<ID> = HashSet::new();
                 let mut queue: VecDeque<ID> = raw_tips.tips().iter().cloned().collect();
                 while let Some(id) = queue.pop_front() {
+                    if guard.cancelled() {
+                        return Ok(());
+                    }
                     if !visited.insert(id.clone()) {
                         continue;
                     }
-                    let status = match backend.get_verification_status(&id).await {
+                    let status = match guard.read(backend.get_verification_status(&id)).await {
                         Ok(s) => s,
                         // Tree-internal reference we don't hold yet
                         // (partial sync): skip; descendants stay
@@ -2115,7 +2140,13 @@ impl Database {
                     match status {
                         VerificationStatus::Verified | VerificationStatus::Failed => continue,
                         VerificationStatus::Unverified => {
-                            let entry = backend.get(&id).await?;
+                            let entry = guard.read(backend.get(&id)).await?;
+                            // Parent IDs resolve globally, but this pass only owns
+                            // the locked tree. Validate a foreign edge on its child
+                            // without walking or changing the foreign entry.
+                            if entry.root().as_ref().unwrap_or(&id) != self.root_id() {
+                                continue;
+                            }
                             for p in entry.parents().unwrap_or_default() {
                                 queue.push_back(p);
                             }
@@ -2164,19 +2195,30 @@ impl Database {
                 //    bounded to the Unverified region.
                 let mut dependencies: HashMap<ID, HashSet<ID>> = HashMap::new();
                 for id in &order {
+                    // Don't continue a cancelled pass, but always finish an
+                    // in-flight status change and publish the committed prefix.
+                    if guard.cancelled() {
+                        break;
+                    }
                     let entry = unverified.get(id).expect("topo id is in set");
-                    match self.get_historical_settings_for_entry(entry).await? {
+                    let update = |status| backend.update_verification_status(id, status);
+                    match guard
+                        .read(self.get_historical_settings_for_entry(entry))
+                        .await?
+                    {
                         PinnedSettings::Incomplete => report.still_unverified += 1,
                         PinnedSettings::Invalid => {
-                            backend
-                                .update_verification_status(id, VerificationStatus::Failed)
-                                .await?;
+                            guard.mutate(update(VerificationStatus::Failed)).await?;
                             report.failed += 1;
                         }
                         PinnedSettings::Complete(auth_settings) => {
                             let mut validator = AuthValidator::new();
-                            let valid = match validator
-                                .validate_entry(entry, &auth_settings, Some(&instance))
+                            let valid = match guard
+                                .read(validator.validate_entry(
+                                    entry,
+                                    &auth_settings,
+                                    Some(&instance),
+                                ))
                                 .await
                             {
                                 Ok(valid) => valid,
@@ -2195,14 +2237,10 @@ impl Database {
                                 Err(e) => return Err(e),
                             };
                             if valid {
-                                backend
-                                    .update_verification_status(id, VerificationStatus::Verified)
-                                    .await?;
+                                guard.mutate(update(VerificationStatus::Verified)).await?;
                                 report.verified += 1;
                             } else {
-                                backend
-                                    .update_verification_status(id, VerificationStatus::Failed)
-                                    .await?;
+                                guard.mutate(update(VerificationStatus::Failed)).await?;
                                 report.failed += 1;
                             }
                         }
@@ -2231,7 +2269,10 @@ impl Database {
         // Status updates commit individually. Publish any earlier promotions
         // or rejections even if the pass hit a later error. Rejections can
         // move the opt-in frontier, but only promotions trigger sync hooks.
-        let publication = if verification.is_ok() || report.verified > 0 || report.failed > 0 {
+        let publication = if (verification.is_ok() && !guard.cancelled())
+            || report.verified > 0
+            || report.failed > 0
+        {
             instance
                 .publish_write(guard, self.root_id(), source, report.verified > 0)
                 .await

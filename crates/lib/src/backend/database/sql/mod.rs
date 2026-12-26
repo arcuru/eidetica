@@ -128,6 +128,9 @@ pub enum DbKind {
 /// }
 /// ```
 pub struct SqlxBackend {
+    #[cfg(test)]
+    pub(crate) pause_put_commit:
+        std::sync::Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
     pool: Option<AnyPool>,
     derived_pool: Option<AnyPool>,
     _cache_owner: Option<StorageOwner>,
@@ -679,6 +682,8 @@ async fn sqlite_pool(normalized_url: &str, is_in_memory: bool) -> Result<AnyPool
             .min_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
+            // Cancelling an idle-connection ping would drop the only connection.
+            .test_before_acquire(false)
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
                     // In-memory databases don't need WAL mode (all in RAM)
@@ -832,6 +837,8 @@ impl SqlxBackend {
             pool: Some(pool),
             derived_pool: None,
             _cache_owner: cache_owner,
+            #[cfg(test)]
+            pause_put_commit: Default::default(),
             kind: DbKind::Sqlite,
             _owner: storage,
             #[cfg(all(feature = "postgres", feature = "testing"))]
@@ -1127,6 +1134,8 @@ impl SqlxBackend {
             pool: Some(pool),
             derived_pool: None,
             _cache_owner: None,
+            #[cfg(test)]
+            pause_put_commit: Default::default(),
             kind: DbKind::Postgres,
             _owner: None,
             #[cfg(feature = "testing")]
@@ -1403,7 +1412,11 @@ impl BackendImpl for SqlxBackend {
     }
 
     async fn non_failed_snapshot(&self, tree: &ID) -> Result<Snapshot> {
-        non_failed::snapshot(self, tree).await
+        non_failed::snapshot(self, tree, None).await
+    }
+
+    async fn non_failed_snapshot_bounded(&self, tree: &ID, max_tips: usize) -> Result<Snapshot> {
+        non_failed::snapshot(self, tree, Some(max_tips)).await
     }
 
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
@@ -1763,6 +1776,42 @@ impl Postgres {
     /// Connect to a PostgreSQL database with a fresh isolated test schema.
     pub async fn connect_isolated(url: &str) -> Result<SqlxBackend> {
         SqlxBackend::connect_postgres_isolated(url).await
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod sqlite_tests {
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
+    use std::task::Poll;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_in_memory_acquire_first_poll_preserves_history() {
+        let backend = SqlxBackend::sqlite_in_memory().await.unwrap();
+        let entry = Entry::root_builder()
+            .set_subtree_data("history", [1])
+            .build()
+            .unwrap();
+        backend.put(entry.clone()).await.unwrap();
+
+        let pool = backend.pool();
+        let mut conn = pool.acquire().await.unwrap();
+        conn.return_to_pool().await;
+        assert_eq!(pool.num_idle(), 1);
+
+        // Drop the acquisition after exactly one poll, without letting it resume.
+        poll_fn(|cx| {
+            let _ = pin!(pool.acquire()).poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+
+        assert_eq!(backend.get(&entry.id()).await.unwrap(), entry);
+        // A ping can complete on the first poll if the SQLite worker is fast.
+        // Reject the cancellation window even when that race doesn't lose history.
+        assert!(!pool.options().get_test_before_acquire());
     }
 }
 

@@ -1546,6 +1546,10 @@ impl Transaction {
     /// After commit, the transaction cannot be used again, as the internal
     /// `EntryBuilder` has been consumed.
     ///
+    /// Local publication saturation returns `WouldBlock` before storage.
+    /// A daemon may have staged the entry before verification hit capacity.
+    /// Check the resulting state before retrying with a new transaction.
+    ///
     /// # Returns
     /// A `Result<ID>` containing the ID of the committed entry.
     pub async fn commit(self) -> Result<ID> {
@@ -1964,13 +1968,11 @@ impl Transaction {
                 )
                 .await?;
         } else {
+            // Bootstrap uses a placeholder database until the signed genesis
+            // entry determines the real tree to lock and publish.
+            let tree = if is_genesis { &id } else { self.db.root_id() };
             instance
-                .put_entry(
-                    self.db.root_id(),
-                    verification_status,
-                    entry.clone(),
-                    WriteSource::Local,
-                )
+                .put_entry(tree, verification_status, entry, WriteSource::Local)
                 .await?;
         }
 

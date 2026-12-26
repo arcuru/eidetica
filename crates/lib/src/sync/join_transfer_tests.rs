@@ -7,7 +7,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{Notify, mpsc},
+    time::timeout,
+};
 
 use super::{
     Sync,
@@ -32,6 +35,7 @@ use crate::{
 enum Fault {
     Put,
     Promote,
+    StallPromotedRead,
     WatchSnapshot,
     PutTree,
     PromoteTree,
@@ -40,10 +44,11 @@ enum Fault {
     AckLocalState,
 }
 
-/// Only the named operation fails; all other operations use the real backend.
+/// Only the named operation fails or stalls; all other operations use the real backend.
 struct FaultBackend {
     inner: Arc<dyn BackendImpl>,
     fault: Arc<Mutex<Option<(Fault, ID)>>>,
+    read_stalled: Notify,
 }
 
 #[async_trait]
@@ -118,6 +123,16 @@ impl BackendImpl for FaultBackend {
         Ok(())
     }
     async fn get(&self, id: &ID) -> Result<Entry> {
+        let stall = self
+            .fault
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(op, target)| matches!(op, Fault::StallPromotedRead) && target == id);
+        if stall && self.inner.get_verification_status(id).await? == VerificationStatus::Verified {
+            self.read_stalled.notify_one();
+            return std::future::pending().await;
+        }
         self.inner.get(id).await
     }
     async fn get_verification_status(&self, id: &ID) -> Result<VerificationStatus> {
@@ -283,6 +298,7 @@ async fn destination(
         Box::new(FaultBackend {
             inner,
             fault: fault.clone(),
+            read_stalled: Notify::new(),
         }),
         NewAccount::passwordless("client"),
     )
@@ -631,6 +647,15 @@ async fn watch_snapshot_failure_still_notifies_sync_hook() -> Result<()> {
 
 #[tokio::test]
 async fn partial_verification_publishes_committed_frontier() -> Result<()> {
+    check_partial_verification(Fault::Promote).await
+}
+
+#[tokio::test]
+async fn cancelled_verification_publishes_prefix_after_stalled_read() -> Result<()> {
+    check_partial_verification(Fault::StallPromotedRead).await
+}
+
+async fn check_partial_verification(interruption: Fault) -> Result<()> {
     let (_source, tree, entries) = source().await?;
     let [root, first, last] = entries.as_slice() else {
         panic!("expected a signed chain of three entries");
@@ -668,9 +693,41 @@ async fn partial_verification_publishes_committed_frontier() -> Result<()> {
     let backend = local.require_local_engine()?;
     backend.put(first.clone()).await?;
     backend.put(last.clone()).await?;
-    *fault.lock().unwrap() = Some((Fault::Promote, last.id()));
-    let result = db.verify_with_source(WriteSource::Local).await;
-    assert!(matches!(result, Err(Error::Io(e)) if e.to_string() == "injected promotion failure"));
+    if matches!(interruption, Fault::StallPromotedRead) {
+        // Stall the child's parent read, not the scan of Unverified entries.
+        // Only cancelling the read can release the lock and publication slot.
+        let fixture = backend.as_any().downcast_ref::<FaultBackend>().unwrap();
+        *fault.lock().unwrap() = Some((interruption, first.id()));
+        let budget = Duration::from_secs(5);
+        let lock = local.tree_lock(&tree);
+        let slots = local.publication_slots();
+        let capacity = slots.available_permits();
+        let mut verify = Box::pin(db.verify_with_source(WriteSource::Local));
+        tokio::select! {
+            result = &mut verify => panic!("verification returned before the read stalled: {result:?}"),
+            result = timeout(budget, fixture.read_stalled.notified()) => result.expect("child read did not stall"),
+        }
+        assert!(lock.try_lock().is_err());
+        assert_eq!(slots.available_permits(), capacity - 1);
+        drop(verify);
+        drop(
+            timeout(budget, lock.lock())
+                .await
+                .expect("verification retained the tree lock"),
+        );
+        drop(
+            timeout(budget, slots.acquire_many(capacity as u32))
+                .await
+                .expect("verification retained publication capacity")
+                .unwrap(),
+        );
+    } else {
+        *fault.lock().unwrap() = Some((interruption, last.id()));
+        let result = db.verify_with_source(WriteSource::Local).await;
+        assert!(
+            matches!(result, Err(Error::Io(e)) if e.to_string() == "injected promotion failure")
+        );
+    }
     assert_eq!(
         backend.get_verification_status(&first.id()).await?,
         VerificationStatus::Verified

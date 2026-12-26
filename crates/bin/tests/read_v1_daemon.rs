@@ -154,6 +154,15 @@ async fn daemon_read_v1_capture_and_restart() {
         .await
         .unwrap()
         .unwrap();
+    assert!(matches!(
+        timeout(
+            RPC_TIMEOUT,
+            client.watch_snapshot(&key, &database, ReadScope::Verified)
+        )
+        .await
+        .unwrap(),
+        Err(ReadError::Unsupported)
+    ));
     let wrong_key = DatabaseKey::new(PrivateKey::generate());
     assert!(matches!(
         timeout(RPC_TIMEOUT, client.capture(&wrong_key, &database))

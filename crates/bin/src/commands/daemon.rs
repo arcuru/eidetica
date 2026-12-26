@@ -232,10 +232,9 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     );
 
-    // ServiceServer owns socket and client teardown. Once it has stopped, no
-    // new local writes can race the final flush. Keep the sync listener open
-    // through that flush, then close its endpoint even if either operation
-    // reports an error.
+    // A cancelled handler can leave a publication queuing sync work. Drain
+    // those hooks after stopping local writers, then flush with sync listeners
+    // still open. Close the endpoints even if the drain or flush fails.
     let flush_timeout = Duration::from_secs(10);
     tracing::info!("Flushing daemon sync before closing sync listeners");
     let sync_flush = if dashboard_result.is_err() {
@@ -244,13 +243,12 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into())
     } else {
-        match tokio::time::timeout(flush_timeout, instance.flush_sync()).await {
-            Ok(result) => result,
-            Err(_) => Err(eidetica::sync::SyncError::Network(
-                "Timed out flushing daemon sync during shutdown".into(),
-            )
-            .into()),
-        }
+        flush_after_publications(
+            instance.drain_publications(),
+            instance.flush_sync(),
+            flush_timeout,
+        )
+        .await
     };
     drop(web_shutdown_tx);
     let shared_web_result = if shared_http_sync
@@ -262,7 +260,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Ok(())
     };
-    let sync_stop = sync.stop_server().await;
+    let sync_stop = stop_sync(sync.stop_server(), drain).await;
     service_result?;
     web_result?;
     shared_web_result?;
@@ -367,6 +365,34 @@ async fn dashboard_admission(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     next.run(request).await
+}
+
+async fn flush_after_publications(
+    publications: impl Future<Output = ()>,
+    flush: impl Future<Output = eidetica::Result<()>>,
+    timeout: Duration,
+) -> eidetica::Result<()> {
+    tokio::time::timeout(timeout, async {
+        publications.await;
+        flush.await
+    })
+    .await
+    .map_err(|_| {
+        eidetica::sync::SyncError::Network(
+            "Timed out draining publications or flushing daemon sync during shutdown".into(),
+        )
+    })?
+}
+
+async fn stop_sync(
+    stop: impl Future<Output = eidetica::Result<()>>,
+    timeout: Duration,
+) -> eidetica::Result<()> {
+    // Flush and stop share one command loop. If it is wedged, return an
+    // error so the daemon runtime can drop the remaining listener tasks.
+    tokio::time::timeout(timeout, stop).await.map_err(|_| {
+        eidetica::sync::SyncError::Network("Timed out stopping daemon sync listeners".into())
+    })?
 }
 
 async fn drain_listener(
@@ -589,6 +615,72 @@ mod tests {
             .unwrap();
         assert!(result.is_err());
         assert!(!socket.exists());
+    }
+
+    #[test]
+    fn daemon_shutdown_stalled_sync_loop_releases_listener_at_runtime_exit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let address = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // The command loop owns the listener and cannot acknowledge stop
+            // while an earlier flush is stalled, even after its caller times out.
+            tokio::spawn(async move {
+                std::future::pending::<()>().await;
+                drop(listener);
+                let _ = tx.send(());
+            });
+            let budget = Duration::from_secs(1);
+            let stop = stop_sync(
+                async {
+                    rx.await.unwrap();
+                    Ok(())
+                },
+                budget,
+            );
+            let err = tokio::time::timeout(budget * 2, stop)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(err.to_string().contains("Timed out"));
+            address
+        });
+        drop(runtime);
+        std::net::TcpListener::bind(address).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_shutdown_drains_before_flush_or_reports_timeout() {
+        let budget = Duration::from_secs(10);
+        let result = flush_after_publications(
+            std::future::pending(),
+            async {
+                panic!("flushed before publication drain");
+            },
+            budget,
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("Timed out"));
+
+        let drained = AtomicBool::new(false);
+        flush_after_publications(
+            async {
+                tokio::task::yield_now().await;
+                drained.store(true, Ordering::Release);
+            },
+            async {
+                assert!(drained.load(Ordering::Acquire));
+                Ok(())
+            },
+            budget,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

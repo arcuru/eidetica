@@ -177,6 +177,75 @@ async fn snapshot_watch_views_and_promotion_with_unchanged_raw_tips() {
     );
 }
 
+#[tokio::test]
+async fn snapshot_watch_cross_tree_verification_leaves_other_tree_untouched() {
+    let (root, child, next) = chain().await;
+    let (instance, tree_b) = receiver(root).await;
+    let tree_a = Database::create(&instance, PrivateKey::generate(), Doc::new())
+        .await
+        .unwrap();
+    let backend = instance.backend().local_engine().unwrap();
+    let (_watch, mut updates) = watch(&tree_b.clone().allow_unverified()).await;
+    assert_eq!(
+        next_snapshot(&mut updates).await,
+        Snapshot::from([tree_b.root_id().clone()])
+    );
+
+    // Register before delivery: registration can opportunistically verify a
+    // raw tip, but this signed child must still be Unverified when A runs.
+    let child_id = child.id();
+    let foreign = Entry::builder(tree_a.root_id().clone())
+        .add_parent(child_id.clone())
+        .set_height(child.height() + 1)
+        .build()
+        .unwrap();
+    instance
+        .put_entry(
+            tree_b.root_id(),
+            VerificationStatus::Unverified,
+            child,
+            WriteSource::Remote,
+        )
+        .await
+        .unwrap();
+    let diagnostic = Snapshot::from([child_id.clone()]);
+    assert_eq!(next_snapshot(&mut updates).await, diagnostic);
+    assert_eq!(
+        backend.get_verification_status(&child_id).await.unwrap(),
+        VerificationStatus::Unverified
+    );
+
+    let foreign_id = tree_a.insert_raw(foreign).await.unwrap();
+    let report = tree_a.verify().await.unwrap();
+    assert_eq!(
+        backend.get_verification_status(&foreign_id).await.unwrap(),
+        VerificationStatus::Failed
+    );
+    assert_eq!(
+        backend.get_verification_status(&child_id).await.unwrap(),
+        VerificationStatus::Unverified,
+        "verifying A must not reject B's child"
+    );
+    // Inspect the retained cut without triggering B's access-time verification.
+    assert_eq!(
+        backend.non_failed_snapshot(tree_b.root_id()).await.unwrap(),
+        diagnostic
+    );
+    assert_eq!(report.failed, 1, "only A's entry should fail: {report:?}");
+
+    let next_cut = Snapshot::from([next.id()]);
+    instance
+        .put_entry(
+            tree_b.root_id(),
+            VerificationStatus::Unverified,
+            next,
+            WriteSource::Remote,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next_snapshot(&mut updates).await, next_cut);
+}
+
 /// Replaces the old should_panic regression. No auto-verifying snapshot read
 /// can heal this construction: the held entry has a definitively bad signature.
 #[tokio::test]
