@@ -1,4 +1,5 @@
 use std::{
+    path::Path,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -25,7 +26,7 @@ use crate::{
     auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
     backend::database::InMemory,
     crdt::Doc,
-    state::ComputedDoc,
+    state::{ComputedDoc, ReadScope, StateReader},
     store::DocStore,
 };
 
@@ -53,6 +54,23 @@ pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
         require: Vec::new(),
         operation: Some(query::Operation::Capture(Capture {})),
     }
+}
+
+// Do not allow the raw Channel to silently reconnect after a failed RPC.
+async fn connect_raw_once(path: &Path) -> reads_client::ReadsClient<tonic::transport::Channel> {
+    let mut socket = Some(tokio::net::UnixStream::connect(path).await.unwrap());
+    let channel = Endpoint::from_static("http://[::]")
+        .connect_with_connector(tower::service_fn(move |_| {
+            std::future::ready(
+                socket
+                    .take()
+                    .map(hyper_util::rt::TokioIo::new)
+                    .ok_or_else(|| std::io::Error::other("test connection closed")),
+            )
+        }))
+        .await
+        .unwrap();
+    reads_client::ReadsClient::new(channel)
 }
 
 async fn prove(
@@ -130,19 +148,7 @@ async fn capture_only_rejects_raw_state_and_drains_capture() {
     timeout(Duration::from_secs(5), async {
         // Keep the probe on the original connection: after GOAWAY a new
         // channel must not silently reconnect and admit another stream.
-        let mut socket = Some(tokio::net::UnixStream::connect(&path).await.unwrap());
-        let channel = Endpoint::from_static("http://[::]")
-            .connect_with_connector(tower::service_fn(move |_| {
-                std::future::ready(
-                    socket
-                        .take()
-                        .map(hyper_util::rt::TokioIo::new)
-                        .ok_or_else(|| std::io::Error::other("test connection closed")),
-                )
-            }))
-            .await
-            .unwrap();
-        let mut rpc = reads_client::ReadsClient::new(channel);
+        let mut rpc = connect_raw_once(&path).await;
         let caps = rpc
             .get_capabilities(CapabilityRequest {})
             .await
@@ -223,6 +229,101 @@ async fn capture_only_rejects_raw_state_and_drains_capture() {
     .await
     .expect("Capture-only protocol or shutdown stalled");
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn state_selector_utf8_byte_boundary() {
+    use prost::Message;
+
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    let boundary = "é".repeat(128);
+    let overlong = "é".repeat(129);
+    for (name, value) in [(&boundary, "boundary"), (&overlong, "overlong")] {
+        db.with_transaction(|tx| async move {
+            tx.get_store::<DocStore>(name)
+                .await?
+                .set("value", value)
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    let reader = StateReader::new(&instance, &key);
+    let at = reader
+        .capture(db.root_id(), ReadScope::Verified)
+        .await
+        .unwrap();
+    let native = reader.read_doc(&at, &overlong).await.unwrap();
+    assert_eq!(native.value.get_as::<&str>("value"), Some("overlong"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path).await.unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+    timeout(Duration::from_secs(10), async {
+        let mut rpc = connect_raw_once(&path).await;
+        let sdk = ReadClient::connect(&path).await.unwrap();
+        let capture = query(&key, db.root_id());
+        let cut = snapshot(at.snapshot());
+        for name in ["", overlong.as_str()] {
+            let mut state = capture.clone();
+            state.require.push(STATE.into());
+            state.operation = Some(query::Operation::State(State {
+                at: Some(cut.clone()),
+                store: name.into(),
+                projection: ComputedDoc::PROJECTION.into(),
+            }));
+            let input = ReadInput {
+                frame: Some(read_input::Frame::Query(state)),
+            };
+            assert!(input.encoded_len() <= MESSAGE_BYTES);
+            let result = sdk.read_state(&key, &at, name, 1024).await;
+            let mut denied = rpc
+                .read(tokio_stream::iter([input]))
+                .await
+                .unwrap()
+                .into_inner();
+            let first = denied.message().await.unwrap().unwrap().frame;
+            assert!(
+                matches!(&first, Some(read_frame::Frame::End(end))
+                    if end.outcome == i32::from(Outcome::Unsupported) && end.context.is_none())
+                    && matches!(result, Err(ReadError::Unsupported)),
+                "{}-byte selector: expected Unsupported, got raw {first:?}, SDK {result:?}",
+                name.len()
+            );
+            assert!(denied.message().await.unwrap().is_none());
+        }
+
+        let mut response = prove(&mut rpc, &key, capture).await;
+        assert!(matches!(
+            response.message().await.unwrap().unwrap().frame,
+            Some(read_frame::Frame::End(end))
+                if end.outcome == i32::from(Outcome::Complete)
+                    && end.context.as_ref().and_then(|ctx| ctx.at.as_ref()) == Some(&cut)
+        ));
+        assert!(response.message().await.unwrap().is_none());
+
+        let delivered = sdk.read_state(&key, &at, &boundary, 1024).await.unwrap();
+        assert_eq!(delivered.source.at, at);
+        assert_eq!(delivered.store, boundary);
+        assert_eq!(delivered.value.get_as::<&str>("value"), Some("boundary"));
+    })
+    .await
+    .expect("State selector boundary or channel progress stalled");
+    drop(stop);
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]

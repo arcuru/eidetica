@@ -114,6 +114,10 @@ impl ReadClient {
     /// Collect a plaintext Doc at one explicit Verified cut. `max_bytes` caps
     /// the encoded Doc locally, independently of the server work and output
     /// limits. No bytes are published before Complete and clean trailers.
+    ///
+    /// State v1 accepts `store` selectors of 1–256 UTF-8 bytes, not characters.
+    /// An otherwise valid, in-frame request outside this range returns
+    /// [`ReadError::Unsupported`] locally, even if the Store is registered.
     pub async fn read_state(
         &self,
         key: &DatabaseKey,

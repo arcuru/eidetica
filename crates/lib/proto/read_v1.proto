@@ -33,6 +33,8 @@ message Snapshot { repeated string tips = 1; }
 message Capture {}
 message State {
   Snapshot at = 1;
+  // State v1 accepts selectors of 1–256 UTF-8 bytes (not characters).
+  // Otherwise valid in-frame requests outside this range End(UNSUPPORTED) before Challenge.
   string store = 2;
   string projection = 3; // eidetica/doc:v0 (native Doc JSON).
 }
