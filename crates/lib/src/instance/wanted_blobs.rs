@@ -442,8 +442,22 @@ impl Instance {
         wanted: BTreeSet<ID>,
         access: BlobAccess<'_>,
     ) -> Result<()> {
+        self.set_wanted_blobs_local_checked(owner, database, wanted, access, async { Ok(()) })
+            .await
+    }
+
+    /// Run the caller's admission check under the lock before using the registration.
+    pub(crate) async fn set_wanted_blobs_local_checked(
+        &self,
+        owner: &BlobOwner,
+        database: &ID,
+        wanted: BTreeSet<ID>,
+        access: BlobAccess<'_>,
+        validate: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
         {
             let _guard = self.inner.blob_lock.lock().await;
+            validate.await?;
             if !wanted.is_empty() {
                 self.readable_registration(owner, database, access).await?;
             } else if self
@@ -552,7 +566,19 @@ impl Instance {
         owner: &BlobOwner,
         database: &ID,
     ) -> Result<Vec<ID>> {
+        self.wanted_blobs_local_checked(owner, database, async { Ok(()) })
+            .await
+    }
+
+    /// Run the caller's admission check under the lock before using the registration.
+    pub(crate) async fn wanted_blobs_local_checked(
+        &self,
+        owner: &BlobOwner,
+        database: &ID,
+        validate: impl Future<Output = Result<()>>,
+    ) -> Result<Vec<ID>> {
         let _guard = self.inner.blob_lock.lock().await;
+        validate.await?;
         if self
             .registration_sync_enabled(owner, database)
             .await?

@@ -187,6 +187,22 @@ impl HttpBody for FramedBody {
 
 #[tonic::async_trait]
 impl reads_server::Reads for Script {
+    type SetWantedBlobsStream = futures_util::stream::Empty<Result<WantedFrame, Status>>;
+    type WantedBlobsStream = Self::SetWantedBlobsStream;
+
+    async fn set_wanted_blobs(
+        &self,
+        _: Request<Streaming<WantedInput>>,
+    ) -> Result<Response<Self::SetWantedBlobsStream>, Status> {
+        panic!("unadvertised wanted replacement")
+    }
+
+    async fn wanted_blobs(
+        &self,
+        _: Request<Streaming<WantedInput>>,
+    ) -> Result<Response<Self::WantedBlobsStream>, Status> {
+        panic!("unadvertised wanted read")
+    }
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
     type BlobStatusStream = futures_util::stream::Empty<Result<BlobStatusFrame, Status>>;
 
@@ -198,6 +214,7 @@ impl reads_server::Reads for Script {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
             blob_status: false,
+            wanted_blobs: false,
         }))
     }
 
@@ -282,7 +299,7 @@ async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
 }
 
 #[tokio::test]
-async fn capture_only_endpoint_does_not_start_blob_status() {
+async fn capture_only_endpoint_does_not_start_blob_operations() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -295,6 +312,19 @@ async fn capture_only_endpoint_does_not_start_blob_status() {
             }),
     );
     let client = ReadClient::connect(path).await.unwrap();
+    let (_instance, login) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await
+            .unwrap();
+    let db = ID::parse(FIXTURE_DB).unwrap();
+    assert!(matches!(
+        client.wanted_blobs(&login, &db).await,
+        Err(ReadError::Unsupported)
+    ));
+    assert!(matches!(
+        client.set_wanted_blobs(&login, &db, &[]).await,
+        Err(ReadError::Unsupported)
+    ));
     assert!(matches!(
         client.blob_status(key().signing_key(), &[]).await,
         Err(ReadError::Unsupported)

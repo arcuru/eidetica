@@ -1,0 +1,10 @@
+syntax = "proto3";
+package eidetica.service.v1;
+
+// Frozen Capabilities from the status-only v1 schema.
+message Capabilities {
+  uint32 revision = 1;
+  bytes producer = 2;
+  reserved 3 to 6;
+  bool blob_status = 28;
+}

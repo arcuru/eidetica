@@ -15,7 +15,10 @@ use super::{
     reads_server::Reads,
     *,
 };
-use crate::{Database, NewAccount, backend::database::InMemory, crdt::Doc};
+use crate::{
+    Database, ID, NewAccount, PrivateKey, account::AccountStatus, backend::database::InMemory,
+    crdt::Doc,
+};
 
 // Closing the sender supplies request EOF independently of response polling.
 type InputFrame = Result<Frame<Bytes>, Status>;
@@ -44,6 +47,21 @@ fn grpc_message(input: impl Message) -> Bytes {
     data.into()
 }
 
+fn wanted_message(frame: wanted_input::Frame) -> InputFrame {
+    Ok(Frame::data(grpc_message(WantedInput {
+        frame: Some(frame),
+    })))
+}
+
+fn wanted_input(recv: mpsc::Receiver<InputFrame>) -> Streaming<WantedInput> {
+    Streaming::new_request(
+        ProstCodec::<WantedFrame, WantedInput>::default().decoder(),
+        checked_request_body(tonic::body::Body::new(Input(recv))),
+        None,
+        Some(MESSAGE_BYTES),
+    )
+}
+
 #[tokio::test(start_paused = true)]
 async fn blob_status_reclaims_shared_read_slot_without_response_polling() {
     use blob_status_input::Frame as BlobInput;
@@ -60,6 +78,7 @@ async fn blob_status_reclaims_shared_read_slot_without_response_polling() {
         reads: Arc::new(Semaphore::new(1)),
         admission: None,
         blob_status: true,
+        wanted_blobs: false,
     };
     let key = key();
     let query = BlobStatusQuery {
@@ -110,6 +129,215 @@ async fn blob_status_reclaims_shared_read_slot_without_response_polling() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn wanted_calls_reclaim_stalled_slots_and_require_clean_half_close() {
+    use wanted_frame::Frame as Output;
+    use wanted_input::Frame as WantedInputFrame;
+
+    let (instance, mut login) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await
+            .unwrap();
+    let root = login
+        .account_info()
+        .unwrap()
+        .credentials
+        .root_key_id
+        .clone();
+    let signing = login.get_signing_key(&root).unwrap();
+    let db = login.create_database(Doc::new(), &root).await.unwrap();
+    let wanted = [crate::ID::from_bytes(b"keep this pin")];
+    db.set_wanted_blobs(wanted.clone()).await.unwrap();
+    let service = ReadService {
+        instance,
+        producer: [1; 16],
+        reads: Arc::new(Semaphore::new(1)),
+        admission: None,
+        blob_status: true,
+        wanted_blobs: true,
+    };
+    let query = WantedQuery {
+        revision: REVISION,
+        username: login.username().into(),
+        login_id: login.login_id().into(),
+        database: db.root_id().to_string(),
+        // A successful replacement would clear the sentinel pin.
+        cids: vec![],
+    };
+    for method in [Method::Read, Method::Replace] {
+        for case in [
+            "query-stall",
+            "proof-stall",
+            "unknown",
+            "truncated",
+            "cancelled",
+        ] {
+            let (send, recv) = mpsc::channel(3);
+            send.try_send(wanted_message(WantedInputFrame::Query(query.clone())))
+                .unwrap();
+            let input = wanted_input(recv);
+            let mut response = match method {
+                Method::Read => service.wanted_blobs(Request::new(input)).await,
+                Method::Replace => service.set_wanted_blobs(Request::new(input)).await,
+            }
+            .unwrap()
+            .into_inner();
+
+            if case != "query-stall" {
+                let Some(Output::Challenge(challenge)) =
+                    response.next().await.unwrap().unwrap().frame
+                else {
+                    panic!("expected wanted challenge");
+                };
+                let proof = signing.sign(&query.transcript(
+                    method,
+                    &challenge,
+                    login.account().id(),
+                    &root,
+                ));
+                let proof = grpc_message(WantedInput {
+                    frame: Some(WantedInputFrame::Signature(proof)),
+                });
+                send.try_send(Ok(Frame::data(proof.clone()))).unwrap();
+                match case {
+                    "unknown" => send
+                        .try_send(Ok(Frame::data(grpc_message(WantedInput { frame: None }))))
+                        .unwrap(),
+                    "truncated" => send.try_send(Ok(Frame::data(proof.slice(..6)))).unwrap(),
+                    "cancelled" => send
+                        .try_send(Err(Status::cancelled("request cancelled")))
+                        .unwrap(),
+                    _ => (),
+                }
+            }
+            assert_eq!(service.reads.available_permits(), 0);
+            let expired = matches!(case, "query-stall" | "proof-stall");
+            if expired {
+                tokio::time::sleep(PROOF_TIMEOUT + Duration::from_millis(1)).await;
+                assert_eq!(service.reads.available_permits(), 1);
+            }
+            drop(send);
+            let expected = match case {
+                "unknown" => Code::InvalidArgument,
+                _ if expired => Code::DeadlineExceeded,
+                _ => Code::Internal,
+            };
+            assert_eq!(
+                response.next().await.unwrap().unwrap_err().code(),
+                expected,
+                "{case}"
+            );
+            drop(response);
+            assert_eq!(service.reads.available_permits(), 1);
+            assert_eq!(db.wanted_blobs().await.unwrap(), wanted, "{case}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wanted_denies_login_that_changes_while_queued_for_registration() {
+    use wanted_frame::Frame as Output;
+    use wanted_input::Frame as WantedInputFrame;
+
+    let (instance, mut login) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await
+            .unwrap();
+    let info = login.account_info().unwrap().clone();
+    let root = &info.credentials.root_key_id;
+    let signing = login.get_signing_key(root).unwrap();
+    let db = login.create_database(Doc::new(), root).await.unwrap();
+    let pin = ID::from_bytes(b"existing pin");
+    let replacement = ID::from_bytes(b"replacement pin");
+    let service = ReadService {
+        instance: instance.clone(),
+        producer: [1; 16],
+        reads: Arc::new(Semaphore::new(1)),
+        admission: None,
+        blob_status: true,
+        wanted_blobs: true,
+    };
+    let engine = instance.require_local_engine().unwrap();
+    let record = "login:owner";
+    let original = engine.local_account_record(record).await.unwrap().unwrap();
+    let mut outcomes = Vec::new();
+    for (method, cids) in [
+        (Method::Read, vec![]),
+        (Method::Replace, vec![]),
+        (Method::Replace, vec![replacement.to_string()]),
+    ] {
+        db.set_wanted_blobs([pin.clone()]).await.unwrap();
+        let mut changed = info.clone();
+        if cids.is_empty() {
+            changed.status = AccountStatus::Disabled;
+        } else {
+            // Keep the registration and its signer intact but change the
+            // login root; the old signer still has database Read.
+            changed.credentials.root_key_id = PrivateKey::generate().public_key();
+        }
+        let changed = serde_json::to_vec(&serde_json::json!({
+            "info": changed, "login_id": login.login_id(),
+        }))
+        .unwrap();
+        let query = WantedQuery {
+            revision: REVISION,
+            username: login.username().into(),
+            login_id: login.login_id().into(),
+            database: db.root_id().to_string(),
+            cids,
+        };
+        let (send, recv) = mpsc::channel(1);
+        send.try_send(wanted_message(WantedInputFrame::Query(query.clone())))
+            .unwrap();
+        let request = Request::new(wanted_input(recv));
+        let mut response = match method {
+            Method::Read => service.wanted_blobs(request).await,
+            Method::Replace => service.set_wanted_blobs(request).await,
+        }
+        .unwrap()
+        .into_inner();
+        let Some(Output::Challenge(challenge)) = response.next().await.unwrap().unwrap().frame
+        else {
+            panic!("expected wanted challenge");
+        };
+        let proof = signing.sign(&query.transcript(method, &challenge, login.account().id(), root));
+        send.try_send(wanted_message(WantedInputFrame::Signature(proof)))
+            .unwrap();
+        drop(send);
+        let guard = instance.blob_lock().lock().await;
+        let mut reply = std::pin::pin!(response.next());
+        // Proof and InMemory directory lookups finish in this poll. Only
+        // admission to the held registration lock can suspend the call.
+        assert!(futures_util::poll!(&mut reply).is_pending());
+        assert!(
+            engine
+                .compare_exchange_local_account_record(record, Some(&original), &changed)
+                .await
+                .unwrap()
+        );
+        drop(guard);
+        let frame = reply.await.unwrap().unwrap().frame.unwrap();
+        assert!(
+            engine
+                .compare_exchange_local_account_record(record, Some(&changed), &original)
+                .await
+                .unwrap()
+        );
+        outcomes.push((frame, db.wanted_blobs().await.unwrap()));
+    }
+    assert_eq!(
+        outcomes,
+        vec![
+            (
+                Output::Failure(WantedFailure::WantedDenied.into()),
+                vec![pin]
+            );
+            3
+        ],
+        "read, empty replace, nonempty replace"
+    );
+}
+
 struct Call {
     send: mpsc::Sender<InputFrame>,
     response: ReadFrames,
@@ -146,6 +374,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
             accept
         })),
         blob_status: false,
+        wanted_blobs: false,
     };
     let (send, recv) = mpsc::channel(3);
     send.try_send(Ok(Frame::data(message(read_input::Frame::Query(query)))))
