@@ -194,7 +194,8 @@ At the restart step the runner starts that step's write, sends the daemon
 SIGKILL after the delay, and starts a new daemon on the same file. It checks
 every write whose commit returned before the kill, then writes the remaining
 steps. STEPS is 2–1000, so at least one write follows the restart, and a
-final check reads back every acknowledged write.
+final check reads back every acknowledged write. The PASS summary counts
+writes that survived the restart separately from writes acknowledged afterward.
 
 A write that was in flight when the daemon died is unacknowledged. The trace
 says whether it reached storage, and either result passes. Whether that write
@@ -204,9 +205,13 @@ the OS page cache survives. Each client operation and daemon start has a
 10-second limit. The daemon exits when the runner exits, even under SIGKILL,
 but then the temporary directory remains.
 
-To see a durability failure, the test-only flag kills the daemon after setup,
-copies its storage, and restarts from that copy at the fault. The check then
-reports every acknowledged write as missing:
+To check that the runner detects lost writes, the test-only flag kills the
+daemon after setup, copies its storage, and restarts from that copy at the
+fault. The check reports the writes acknowledged at the fault as missing.
+If no writes were acknowledged at the fault, the control exits unsuccessfully
+as inconclusive rather than reporting a pass or lost writes. Choose a seed
+and step count whose logged `restart_at` is later than `step-1`: reaching
+that fault requires at least one earlier successful write.
 
 ```bash
 timeout --signal=KILL 60s ./target/debug/examples/runtime-test daemon-restart 42 12 --restart-from-setup-snapshot 2>failure.log

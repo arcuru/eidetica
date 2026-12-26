@@ -353,6 +353,7 @@ async fn daemon_restart(seed: u64, steps: usize, stale_snapshot: bool) -> Result
     }
 
     let mut acked: Vec<(usize, String)> = Vec::with_capacity(steps);
+    let mut acknowledged_at_fault = 0;
     let mut unacked = None;
     for step in 1..=steps {
         let value = format!("seed-{seed}-step-{step}");
@@ -414,7 +415,8 @@ async fn daemon_restart(seed: u64, steps: usize, stale_snapshot: bool) -> Result
         };
         let (next, instance) = Daemon::start(generation, &restart_db, &socket).await?;
         daemon = next;
-        eprintln!("check: acknowledged writes after restart ({})", acked.len());
+        acknowledged_at_fault = acked.len();
+        eprintln!("check: acknowledged writes after restart ({acknowledged_at_fault})");
         db = open_admin_database(&instance, &root).await.map_err(|e| {
             format!("invariant failed: acknowledged database unavailable after restart: {e}")
         })?;
@@ -433,12 +435,19 @@ async fn daemon_restart(seed: u64, steps: usize, stale_snapshot: bool) -> Result
         acked.len()
     );
     check_acknowledged(&db, &acked).await?;
-    let after = acked.iter().filter(|(step, _)| *step > restart_at).count();
+    if stale_snapshot && acknowledged_at_fault == 0 {
+        return Err(
+            "stale-image control inconclusive: no acknowledged writes at the fault; \
+                    choose a seed and step count with restart_at after step-1"
+                .into(),
+        );
+    }
+    let after = acked.len() - acknowledged_at_fault;
     drop(db);
     drop(client);
     drop(daemon);
     Ok(format!(
-        "{} acknowledged writes survived restart at step-{restart_at}; {after} written after it",
-        acked.len()
+        "{acknowledged_at_fault} acknowledged writes survived restart at step-{restart_at}; \
+         {after} written after it"
     ))
 }
