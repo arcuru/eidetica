@@ -102,7 +102,7 @@
         # Import package groups
         mainPkgs = import ./nix/packages/main.nix {inherit craneLib releaseArgs binDebugArgs binCiArgs;};
 
-        testPkgs = import ./nix/packages/test.nix {inherit craneLib debugArgs minimalDebugArgs baseArgs pkgs lib;};
+        testPkgs = import ./nix/packages/test.nix {inherit craneLib debugArgs binCiArgs minimalDebugArgs baseArgs pkgs lib;};
         coveragePkgs = import ./nix/packages/coverage.nix {inherit craneLibNightly baseArgsNightly fenixNightly toolChainNightly eidLib pkgs lib;};
         sanitizePkgs = import ./nix/packages/sanitize.nix {inherit craneLibNightly debugArgsNightly asanArgs lsanArgs fenixNightly pkgs lib;};
         docPkgs = import ./nix/packages/doc.nix {inherit craneLib debugArgs docApiArgs pkgs lib;};
