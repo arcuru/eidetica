@@ -25,7 +25,6 @@ impl LocalPeer {
             Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
                 .await?;
         let sync = Sync::new(instance.clone()).await?;
-        let (_, command_rx) = mpsc::channel(1);
         let mut engine = BackgroundSync {
             transport_manager: TransportManager::new(),
             instance: instance.downgrade(),
@@ -33,7 +32,6 @@ impl LocalPeer {
             queue: Arc::clone(&sync.queue),
             peer_state: Arc::clone(&sync.peer_state),
             retry_queue: Vec::new(),
-            command_rx,
         };
         engine.transport_manager.add(
             "http",
