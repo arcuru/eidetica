@@ -166,10 +166,19 @@
       TEST_BACKEND = "inmemory";
     });
 
+  # Start long cases from late binaries while there is still other work to
+  # fill the remaining slots. Priority changes order, not test selection.
+  sqliteSchedule = pkgs.writeText "sqlite-nextest.toml" ''
+    [[profile.default.overrides]]
+    filter = 'test(=cli_sqlite_repair_preserves_valid_history_and_refuses_missing_or_corrupt_targets) | test(=populated_sql_capture_has_bounded_cold_requests)'
+    priority = 1
+  '';
+
   test-check-sqlite = craneLib.cargoNextest (testCheckArgs
     // {
       pname = "test-check-sqlite";
       TEST_BACKEND = "sqlite";
+      cargoNextestExtraArgs = "${testCheckArgs.cargoNextestExtraArgs} --tool-config-file eidetica:${sqliteSchedule}";
     });
 
   test-check-minimal = craneLib.cargoNextest (minimalDebugArgs
