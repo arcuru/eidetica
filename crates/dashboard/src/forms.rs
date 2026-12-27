@@ -1,4 +1,4 @@
-//! Form fields shared by both dashboard adapters.
+//! Dashboard form fields and validation.
 use serde::Deserialize;
 
 /// Login form data

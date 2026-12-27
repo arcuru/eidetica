@@ -45,9 +45,9 @@
 //!   trusted group members the full service API.
 //!
 //! This is not hostile-client isolation. Empty-password wrapping gives a bundle
-//! holder no meaningful confidentiality. The combined web dashboard
-//! (`eidetica daemon --dashboard`) handles browser passwords and holds unlocked
-//! Account sessions in the daemon process. See the
+//! holder no meaningful confidentiality. The standalone `eidetica-dashboard`
+//! handles browser passwords and holds unlocked Account sessions in its own
+//! process as an ordinary Unix Service client. See the
 //! [service security model](https://docs.eidetica.dev/internal/service.html#security-model).
 //!
 //! ## Write Coordination

@@ -61,7 +61,7 @@ async fn idle_session_sweep_retires_connection_and_returns_admission_slot() {
     };
     assert_eq!(dashboard().await.unwrap().status(), StatusCode::OK);
     assert_eq!(sign_in().await.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let (session, connection) = {
+    let (session, connections) = {
         let mut browsers = web.browsers.lock().unwrap();
         let active = browsers.sessions.values_mut().next().unwrap();
         // Age the real session without a wall-clock delay or an HTTP lookup
@@ -69,7 +69,7 @@ async fn idle_session_sweep_retires_connection_and_returns_admission_slot() {
         active.last_seen = Instant::now() - web.idle;
         (
             Arc::downgrade(&active.session),
-            active.session.connection.clone(),
+            active.session.connections.clone(),
         )
     };
     let sweeper = web.sweep();
@@ -80,8 +80,10 @@ async fn idle_session_sweep_retires_connection_and_returns_admission_slot() {
     })
     .await
     .expect("idle session still owns its AccountSession");
-    assert!(connection.is_closed());
-    assert!(connection.get_instance_metadata().await.is_err());
+    for connection in connections {
+        assert!(connection.is_closed());
+        assert!(connection.get_instance_metadata().await.is_err());
+    }
     assert_eq!(dashboard().await.unwrap().status(), StatusCode::SEE_OTHER);
     assert_eq!(sign_in().await.status(), StatusCode::SEE_OTHER);
 

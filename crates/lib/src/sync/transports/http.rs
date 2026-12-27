@@ -3,7 +3,7 @@
 //! This module provides HTTP-based sync communication using a single
 //! JSON endpoint (/api/v0) with axum for the server and reqwest for the client.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use axum::{
@@ -14,7 +14,10 @@ use axum::{
 };
 use reqwest::{Client, ClientBuilder, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::{
+    sync::{Mutex, oneshot, watch},
+    task::JoinHandle,
+};
 
 use super::{SyncTransport, TransportBuilder, TransportConfig, shared::*};
 use crate::{
@@ -34,6 +37,9 @@ use crate::{
 /// A peer that is down or firewalled is detected within this bound rather than
 /// at the operating system's connect timeout, which can run into minutes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Limit shutdown only, never the duration of an ordinary peer transfer.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum time an outbound request may spend waiting for the peer to send
 /// something, reset by every byte that arrives.
@@ -192,6 +198,7 @@ impl HttpTransportBuilder {
     pub fn build_sync(self) -> Result<HttpTransport> {
         Ok(HttpTransport {
             server_state: ServerState::new(),
+            server_task: Mutex::new(None),
             bind_address: self.bind_address,
             client: build_client()?,
         })
@@ -206,12 +213,7 @@ impl TransportBuilder for HttpTransportBuilder {
     ///
     /// HTTP transport doesn't require persisted state for identity.
     async fn build(self, _persisted: Doc) -> Result<(Self::Transport, Option<Doc>)> {
-        let transport = HttpTransport {
-            server_state: ServerState::new(),
-            bind_address: self.bind_address,
-            client: build_client()?,
-        };
-        Ok((transport, None))
+        Ok((self.build_sync()?, None))
     }
 }
 
@@ -219,6 +221,8 @@ impl TransportBuilder for HttpTransportBuilder {
 pub struct HttpTransport {
     /// Shared server state management.
     server_state: ServerState,
+    /// Serialize listener generations through graceful shutdown.
+    server_task: Mutex<Option<JoinHandle<Result<()>>>>,
     /// Configured bind address (used when start_server is called with empty addr)
     bind_address: Option<String>,
     /// Outbound HTTP client, shared across requests so its connection pool
@@ -232,11 +236,7 @@ impl HttpTransport {
 
     /// Create a new HTTP transport instance.
     pub fn new() -> Result<Self> {
-        Ok(Self {
-            server_state: ServerState::new(),
-            bind_address: None,
-            client: build_client()?,
-        })
+        Self::builder().build_sync()
     }
 
     /// Create a builder for configuring the transport.
@@ -272,6 +272,7 @@ impl SyncTransport for HttpTransport {
             return Ok(());
         };
 
+        let mut task = self.server_task.lock().await;
         let start = self.server_state.begin_start(effective_addr)?;
 
         let socket_addr: SocketAddr =
@@ -280,14 +281,7 @@ impl SyncTransport for HttpTransport {
                 reason: format!("Invalid address: {e}"),
             })?;
 
-        let router = Self::create_router(handler);
-
-        // Create server coordination channels
-        let (ready_tx, ready_rx) = oneshot::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-
-        // Create a channel to get the actual bound address back
-        let (addr_tx, addr_rx) = oneshot::channel::<SocketAddr>();
 
         let listener = match tokio::net::TcpListener::bind(socket_addr).await {
             Ok(listener) => listener,
@@ -310,59 +304,57 @@ impl SyncTransport for HttpTransport {
             }
         };
 
-        // Spawn server task
-        tokio::spawn(async move {
-            // Send the actual address back
-            let _ = addr_tx.send(actual_addr);
-
-            // Signal that server is ready
-            let _ = ready_tx.send(());
-
-            // Run server with graceful shutdown
-            // Convert router to service with ConnectInfo support
-            if let Err(error) = axum::serve(
+        // Axum spawns per-connection tasks. Dropping the serve future alone
+        // would let a delayed body reach the handler after a drain timeout.
+        let (cancel, cancelled) = watch::channel(());
+        let router = Self::create_router(handler).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let mut cancelled = cancelled.clone();
+                async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+                        response = next.run(request) => Ok(response),
+                    }
+                }
+            },
+        ));
+        *task = Some(tokio::spawn(async move {
+            let _cancel_on_drop = cancel;
+            // Own the deadline here so even transport drop or cancellation
+            // of the stop caller cannot leave a draining server indefinitely.
+            let (close, closing) = oneshot::channel::<()>();
+            let server = axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
+                let _ = closing.await;
             })
-            .await
-            {
-                tracing::error!(%error, "HTTP sync server failed");
-            }
-        });
-
-        // Confirm the server task published the address it bound.
-        let actual_addr = match addr_rx.await {
-            Ok(address) => address,
-            Err(_) => {
-                return Err(SyncError::ServerBind {
-                    address: effective_addr.to_string(),
-                    reason: "Failed to get actual server address".to_string(),
+            .into_future();
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => result,
+                _ = shutdown_rx => {
+                    let _ = close.send(());
+                    tokio::time::timeout(DRAIN_TIMEOUT, server).await
+                        .map_err(|_| SyncError::Network("Timed out draining HTTP sync requests".into()))?
                 }
-                .into());
             }
-        };
-
-        // Wait for server to be ready
-        wait_for_ready(ready_rx, effective_addr).await?;
-
-        // Start server state with address and shutdown sender
+            .map_err(|error| SyncError::Network(format!("HTTP sync server failed: {error}")).into())
+        }));
         start.complete(actual_addr.to_string(), shutdown_tx);
 
         Ok(())
     }
 
     async fn stop_server(&self) -> Result<()> {
-        if !self.server_state.is_running() {
-            return Err(SyncError::ServerNotRunning.into());
-        }
-
-        // Stop server using combined method
+        let mut task = self.server_task.lock().await;
+        let server = task.take().ok_or(SyncError::ServerNotRunning)?;
         self.server_state.stop_server();
-
-        Ok(())
+        server
+            .await
+            .map_err(|error| SyncError::Network(format!("HTTP sync task failed: {error}")))?
     }
 
     async fn send_request(&self, address: &Address, request: &SyncRequest) -> Result<SyncResponse> {
@@ -454,7 +446,7 @@ mod tests {
     use std::future::pending;
 
     use axum::response::Redirect;
-    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+    use tokio::{io::AsyncReadExt, net::TcpListener, sync::Notify, time::timeout};
 
     use super::*;
     use crate::sync::operation_tests::Trace;
@@ -501,9 +493,88 @@ mod tests {
     fn loopback_transport() -> HttpTransport {
         HttpTransport {
             server_state: ServerState::new(),
+            server_task: Mutex::new(None),
             bind_address: None,
             client: client_builder().no_proxy().build().unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn stop_server_waits_for_an_admitted_http_request() {
+        #[derive(Default)]
+        struct GatedHandler {
+            admitted: Notify,
+            release: Notify,
+        }
+
+        #[async_trait]
+        impl SyncHandler for GatedHandler {
+            async fn handle_request(
+                &self,
+                request: &SyncRequest,
+                _: &RequestContext,
+            ) -> SyncResponse {
+                assert_eq!(request, &SyncRequest::SendEntries(Vec::new()));
+                self.admitted.notify_one();
+                self.release.notified().await;
+                SyncResponse::Ack
+            }
+        }
+
+        let bound = Duration::from_secs(5);
+        let handler = Arc::new(GatedHandler::default());
+        let transport = HttpTransport {
+            bind_address: Some("127.0.0.1:0".into()),
+            ..loopback_transport()
+        };
+        timeout(bound, transport.start_server(handler.clone()))
+            .await
+            .expect("HTTP server did not start in time")
+            .unwrap();
+        let address = Address::http(transport.get_server_address().unwrap());
+        let request = SyncRequest::SendEntries(Vec::new());
+
+        let stop = async {
+            handler.admitted.notified().await;
+            let stopping = transport.stop_server();
+            tokio::pin!(stopping);
+            assert!(
+                timeout(Duration::from_millis(100), &mut stopping)
+                    .await
+                    .is_err(),
+                "stop_server returned while the admitted HTTP request was still gated"
+            );
+            handler.release.notify_one();
+            stopping.await
+        };
+        let (response, stopped) = timeout(bound, async {
+            tokio::join!(transport.send_request(&address, &request), stop)
+        })
+        .await
+        .expect("HTTP request and shutdown did not complete in time");
+        assert_eq!(response.unwrap(), SyncResponse::Ack);
+        stopped.unwrap();
+
+        // Restart and never release this request. The deadline must fail
+        // shutdown and cancel the handler rather than leave it running.
+        transport.start_server(handler.clone()).await.unwrap();
+        let address = Address::http(transport.get_server_address().unwrap());
+        let stop = async {
+            handler.admitted.notified().await;
+            transport.stop_server().await
+        };
+        let (response, stopped) = timeout(DRAIN_TIMEOUT + bound, async {
+            tokio::join!(transport.send_request(&address, &request), stop)
+        })
+        .await
+        .expect("shutdown failed to cancel a stalled request");
+        assert!(
+            stopped
+                .unwrap_err()
+                .to_string()
+                .contains("Timed out draining")
+        );
+        assert!(response.unwrap_err().to_string().contains("503"));
     }
 
     #[tokio::test]

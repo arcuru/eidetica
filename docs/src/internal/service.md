@@ -9,7 +9,6 @@ graph LR
     C1[Client Process 1] -->|Unix Socket| S[Service Server]
     C2[Client Process 2] -->|Unix Socket| S
     G[Standalone web dashboard] -->|Unix Socket per login| S
-    D[Combined web dashboard] -->|in-process calls| I[Instance]
     S --> I[Instance]
     I --> B[Backend: SQLite/InMemory]
 ```
@@ -17,13 +16,13 @@ graph LR
 The server wraps a full `Instance` (not just a backend) so it can handle storage, sync and write notifications. `Instance::connect("unix://...")` wraps a `RemoteConnection` as a `RemoteBackend` and reads public `InstanceMetadata`. The remote Instance has no local **device** secret (`secrets: None`). After login the client's `AccountSession`, not the remote Instance, owns the unlocked Account keys.
 
 The daemon always runs Iroh and an outbound HTTP sync client on this same
-Instance. `--http-sync-bind` opts into inbound HTTP peer sync. An equal enabled
-dashboard bind shares one listener; otherwise HTTP sync has its own listener.
-Both layouts use the library HTTP router. The signed-request single-use guard
-belongs to the `Instance`, so changing listeners does not reset it. Neither
-mode exposes service RPC over HTTP. Shutdown stops socket clients and
-quiesces dashboard handlers before the final sync flush, while HTTP peer sync
-remains available until that flush finishes.
+Instance. `--http-sync-bind` opts into a separate inbound HTTP peer-sync
+listener using the library HTTP router. It serves only `POST /api/v0` and does
+not expose service RPC or dashboard routes. The signed-request single-use guard
+belongs to the `Instance`, so changing listeners does not reset it. Shutdown
+stops the Unix service before the final sync flush and keeps the HTTP sync
+listener, when enabled, open through that flush. The standalone dashboard is
+not part of the daemon's listener lifecycle.
 
 ### Module Structure
 
@@ -176,19 +175,14 @@ The Unix service socket is for filesystem-trusted local clients. A scoped app lo
 
 - **Before proof**: the hosted login challenge includes the active login's UUID and full `AccountInfo` for the supplied login name, including its Account locator and initial encrypted `AccountCredentials`. This supports client-side unlock, but also means socket access is enough to receive that encrypted record. Treat the bundle as sensitive: password guesses are checkable offline and an empty password offers no meaningful confidentiality.
 - **After proof**: the server verifies the fresh challenge signature against the record's public key. Only that authenticated login can use the native-state RPCs for its updated complete bundle and metadata. Admin-only listing returns names, not bundles. Neither the plaintext key nor the password is sent over this socket. Possession is separate from per-tree Auth and proof-history verification.
-- **Encrypted stores**: the backend can merge encrypted Store payloads as `Vec<EncryptedBlob>` without decrypting them. This storage property is not a guarantee about memory in a process also running a web session.
+- **Encrypted stores**: the backend can merge encrypted Store payloads as `Vec<EncryptedBlob>` without decrypting them. This storage property does not protect plaintext in a client process that decrypts it.
 - **Filesystem permissions**: missing directories in the socket path are created with mode `0700`, including under a permissive process umask. The socket is mode `0660`.
 
 Caller-owned signers can use [`AccountSigner`](account_credentials.md#service-execution) without a daemon-held login bundle.
 A proof-only connection carries a generated cache scope, not a registered local-login identity.
-The [combined dashboard](../user_guide/service.md#combined-web-dashboard)
-(`eidetica daemon --dashboard`) is an exception to client-side custody.
-Its web handler receives the browser password, unlocks the login on the local
-Instance, and keeps the `AccountSession` in daemon memory. Do not enable the
-combined dashboard if the daemon must not hold unlocked keys.
 
 The [standalone dashboard](../user_guide/service.md#standalone-web-dashboard)
-(`eidetica-dashboard`) instead unlocks and signs in its own process as an ordinary
+(`eidetica-dashboard`) unlocks and signs in its own process as an ordinary
 Service client. It uses the same Account, Identity, Database, and Store
 operations as other applications, with no dashboard-specific wire requests.
 It retires a login's connection on logout or idle expiry without assuming that

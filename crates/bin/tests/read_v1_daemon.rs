@@ -37,7 +37,6 @@ fn daemon(dir: &Path, socket: &Path) -> Command {
         .args(["--cache-backend", "inmemory", "--socket"])
         .arg(socket)
         .env_remove("EIDETICA_DEVICE_KEY_DIR")
-        .env_remove("EIDETICA_DASHBOARD")
         .env_remove("EIDETICA_HTTP_SYNC_BIND")
         .env_remove("EIDETICA_SYNC_TICKETS")
         .kill_on_drop(true);
@@ -215,12 +214,15 @@ async fn daemon_read_v1_rejects_other_modes() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("service.sock");
     for (args, conflict) in [
-        (&["--dashboard"][..], "--dashboard"),
-        (&["--http-sync-bind", "127.0.0.1:0"][..], "--http-sync-bind"),
-        (&["--sync-ticket", "unused"][..], "--sync-ticket"),
+        (&["--dashboard"][..], None),
+        (
+            &["--http-sync-bind", "127.0.0.1:0"][..],
+            Some("--http-sync-bind"),
+        ),
+        (&["--sync-ticket", "unused"][..], Some("--sync-ticket")),
         (
             &["init", "--username", "fixture", "--passwordless"][..],
-            "daemon init",
+            Some("daemon init"),
         ),
     ] {
         let output = timeout(
@@ -234,10 +236,18 @@ async fn daemon_read_v1_rejects_other_modes() {
         .unwrap()
         .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success() && stderr.contains("--read-v1") && stderr.contains(conflict),
-            "{stderr}"
-        );
+        assert!(!output.status.success(), "{stderr}");
+        if let Some(conflict) = conflict {
+            assert!(
+                stderr.contains("--read-v1") && stderr.contains(conflict),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                stderr.contains("unexpected argument '--dashboard'"),
+                "{stderr}"
+            );
+        }
         assert!(!socket.exists());
         assert!(!dir.path().join("eidetica.db").exists());
     }
