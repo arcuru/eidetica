@@ -1,0 +1,33 @@
+name: Apple Silicon
+
+on:
+  schedule:
+    - cron: "17 8 * * 2" # Tuesday, UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      # Keep the cold workspace build within the standard runner's disk and RAM.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check native toolchain and install nextest
+        run: |
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+          brew install cargo-nextest
+      - name: Build workspace
+        run: cargo build --locked --workspace --all-targets --all-features
+      - name: Test workspace with SQLite
+        env:
+          TEST_BACKEND: sqlite
+        run: cargo nextest run --locked --workspace --all-features --no-fail-fast --status-level fail
