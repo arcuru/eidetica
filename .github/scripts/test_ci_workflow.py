@@ -22,6 +22,7 @@ ZINC = ["self-hosted", "Linux", "ARM64", "zinc", "nix"]
 CHECKED = "/nix/store/" + "a" * 32 + "-checked"
 ARCHIVE = "/nix/store/" + "b" * 32 + "-test-check-artifacts-archive"
 TARGETS = "/nix/store/" + "f" * 32 + "-test-check-artifacts"
+DEPS = [f"/nix/store/{digit * 32}-deps" for digit in "123"]
 LEAVES = [
     ("aarch64-linux", "build", "/nix/store/" + "c" * 32 + "-build.drv"),
     ("aarch64-linux", "test.sqlite", "/nix/store/" + "d" * 32 + "-test-check-sqlite.drv"),
@@ -41,6 +42,9 @@ if args[0] in ('eval', 'build', 'log'):
     assert 'NIX_CACHE_SIGNING_KEY' not in os.environ, 'signing key during ' + args[0]
     assert not any(n.startswith('AWS_') for n in os.environ), 'credentials during ' + args[0]
 if args[0] == 'eval':
+    if '.#legacyPackages.x86_64-linux.ci-deps' in args:
+        print('\\n'.join({DEPS!r}))
+        sys.exit(code('DEPS_EXIT'))
     if 'constituents' in args[-1]:
         print(os.environ.get('NIX_LEAVES', ''), end='')
         sys.exit(code('LEAVES_EXIT'))
@@ -52,6 +56,11 @@ if args[0] == 'log':
     print('retained output of ' + args[1])
     sys.exit(code('LOG_EXIT'))
 if args[0] == 'path-info':
+    if args[1] in {DEPS!r}:
+        if args[1] in os.environ.get('MISSING', '').split():
+            sys.exit(1)
+        print(args[1])
+        sys.exit(0)
     if args[1:] == ['.#legacyPackages.x86_64-linux.test.artifacts.out']:
         print({TARGETS!r})
         sys.exit(code('TARGETS_EXIT'))
@@ -290,10 +299,21 @@ class Workflow(Stubbed):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = self.calls()
                 self.assertEqual(calls[0][:3], ["eval", "--raw", ".#checks.x86_64-linux"])
-                self.assertEqual(calls[1:], [checked, targets])
-                expected = [CHECKED, ARCHIVE] + ([] if targets_exit else [TARGETS])
+                self.assertEqual(calls[1:3], [checked, targets])
+                self.assertEqual(calls[3][:3], ["eval", "--raw", ".#legacyPackages.x86_64-linux.ci-deps"])
+                self.assertEqual(calls[4:], [["path-info", dep] for dep in DEPS])
+                expected = [CHECKED, ARCHIVE] + ([] if targets_exit else [TARGETS]) + DEPS
                 self.assertEqual(listing.read_text().split(), expected)
                 self.assertEqual("::notice::" in result.stdout, bool(targets_exit))
+        for missing in ([DEPS[1]], DEPS):
+            with self.subTest(missing=missing):
+                result = self.run_script(step["run"], MISSING=" ".join(missing))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = [CHECKED, ARCHIVE, TARGETS] + [d for d in DEPS if d not in missing]
+                self.assertEqual(listing.read_text().split(), expected)
+        # A broken allowlist is not an absent output.
+        result = self.run_script(step["run"], DEPS_EXIT="42")
+        self.assertEqual(result.returncode, 42, result.stderr)
         # An unrealized check output is fatal: nothing is built to fill the gap.
         result = self.run_script(step["run"], LOCAL_EXIT="42")
         self.assertEqual(result.returncode, 42, result.stderr)

@@ -129,6 +129,13 @@ jobs:
           else
             echo '::notice::Tests were substituted, not compiled here; their Cargo targets are not rebuilt for publication'
           fi
+          # Substituted leaves may skip any subset of their build-only inputs.
+          deps=$(nix eval --raw .#legacyPackages.x86_64-linux.ci-deps --apply 'builtins.concatStringsSep "\n"')
+          while IFS= read -r dep; do
+            if nix path-info "$dep" >/dev/null; then
+              echo "$dep" >> "$RUNNER_TEMP/eidetica-publish-paths"
+            fi
+          done <<<"$deps"
 
       - name: Publish checked outputs
         env:
