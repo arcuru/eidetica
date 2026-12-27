@@ -1278,6 +1278,8 @@ impl AccountSession {
     /// [`SyncError::BootstrapPending`] without changing Account mappings or
     /// preferences. Supply the arguments again when retrying after approval.
     /// Existing legacy mappings are preserved rather than deleted.
+    /// An explicit zero interval returns [`AccountError::InvalidSyncInterval`]
+    /// before contacting a peer or recording any Account state.
     ///
     /// # Arguments
     /// * `sync` - Reference to the Instance's Sync object
@@ -1323,6 +1325,7 @@ impl AccountSession {
         sync_settings: SyncSettings,
         metadata: Option<Doc>,
     ) -> Result<()> {
+        SyncSettings::validate_interval(sync_settings.interval_seconds)?;
         // The request is signed with this key, so the peer can tell an actual
         // key holder from someone naming a key they don't have.
         let signing_key = self
@@ -1440,6 +1443,7 @@ impl AccountSession {
     /// * `metadata` - Optional context for the approver
     ///
     /// # Errors
+    /// - [`AccountError::InvalidSyncInterval`] for an explicit zero interval, before bootstrap
     /// - [`AccountError::KeyNotFound`] if this user does not hold `key_id`
     /// - [`SyncError::SyncNotEnabled`] on an embedded instance without sync
     /// - [`SyncError::BootstrapPending`] or [`SyncError::BootstrapRejected`]
@@ -1461,6 +1465,7 @@ impl AccountSession {
         sync_settings: SyncSettings,
         metadata: Option<Doc>,
     ) -> Result<Database> {
+        SyncSettings::validate_interval(sync_settings.interval_seconds)?;
         let database_id = ticket.database_id().clone();
         let original = self.tracked_database(&database_id).await?;
         let result = self
@@ -1558,7 +1563,8 @@ impl AccountSession {
     /// to preserve a tracked row changed during the network wait.
     ///
     /// The `bootstrap_result` is consumed and its outcome re-raised unchanged so
-    /// callers can react to [`SyncError::BootstrapPending`] et al.
+    /// callers can react to [`SyncError::BootstrapPending`] et al. After success,
+    /// an explicit zero interval is rejected before recording Account state.
     pub async fn record_database_access(
         &mut self,
         database_id: &ID,
@@ -1663,6 +1669,7 @@ impl AccountSession {
     /// # Errors
     /// - Returns `NoSigKeyFound` if no SigKey can be found for the specified key
     /// - Returns `KeyNotFound` if the specified key_id doesn't exist
+    /// - Returns [`AccountError::InvalidSyncInterval`] for an explicit zero interval
     pub async fn track_database(
         &mut self,
         database_id: impl Into<ID>,
@@ -1680,6 +1687,7 @@ impl AccountSession {
         sync_settings: SyncSettings,
         original: Option<Option<TrackedDatabase>>,
     ) -> Result<()> {
+        SyncSettings::validate_interval(sync_settings.interval_seconds)?;
         let tracked = TrackedDatabase {
             database_id,
             key_id: key_id.clone(),
@@ -1793,6 +1801,7 @@ impl AccountSession {
     /// sessions' edits and triggers ordinary sync reconciliation; this is not
     /// global runtime control or distributed CAS. Caller-held sessions only
     /// update their session-local state, without enabling background sync.
+    /// An explicit interval must be greater than zero, even when sync is disabled.
     /// A failed acknowledgement is not proof of rollback; reload before retrying.
     pub async fn set_sync_preferences(
         &mut self,
@@ -1801,6 +1810,7 @@ impl AccountSession {
         on_commit: bool,
         interval_seconds: Option<u64>,
     ) -> Result<()> {
+        SyncSettings::validate_interval(interval_seconds)?;
         let tracked = self.database(database_id).await?;
         let database = self
             .open_database_with_key(database_id, &tracked.key_id)

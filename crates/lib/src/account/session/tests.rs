@@ -86,6 +86,47 @@ async fn local_mapping_edit_without_exchange_does_not_publish_cache() -> Result<
 }
 
 #[tokio::test]
+async fn zero_sync_cadence_leaves_native_tracking_unchanged() -> Result<()> {
+    use super::super::local_state;
+
+    let (instance, mut user) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("client"),
+    )
+    .await?;
+    let key = user.get_default_key()?;
+    let db = user.create_database(Doc::new(), &key).await?;
+    let target = db.root_id();
+    let settings = SyncSettings::enabled().with_interval(90);
+    user.track_database(target, &key, settings.clone()).await?;
+    let before = local_state::read_raw(&instance, user.login_id()).await?;
+    let invalid = SyncSettings::disabled().with_interval(0);
+    for result in [
+        user.set_sync_preferences(target, false, false, Some(0))
+            .await,
+        user.track_database(target, &key, invalid.clone()).await,
+        user.record_database_access(target, &key, invalid, Ok(()))
+            .await,
+    ] {
+        assert!(
+            matches!(result, Err(Error::Account(e)) if matches!(*e, AccountError::InvalidSyncInterval))
+        );
+    }
+    assert_eq!(
+        local_state::read_raw(&instance, user.login_id()).await?,
+        before
+    );
+    assert_eq!(user.database(target).await?.sync_settings, settings);
+    user.set_sync_preferences(target, false, false, None)
+        .await?;
+    assert_eq!(
+        user.database(target).await?.sync_settings,
+        SyncSettings::disabled()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn join_bookkeeping_preserves_settings_changed_during_network_wait() -> Result<()> {
     let (instance, mut user) = Instance::create_backend(
         Box::new(InMemory::new()),

@@ -6,7 +6,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use eidetica::{
@@ -115,6 +118,32 @@ impl Peer {
     fn tree(&self) -> eidetica::entry::ID {
         self.ticket.database_id().clone()
     }
+
+    async fn observe(&mut self) -> eidetica::Result<(Arc<ObservedPeer>, JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        self.ticket
+            .add_address(Address::http(listener.local_addr()?.to_string()));
+        let observer = Arc::new(ObservedPeer {
+            handler: SyncHandlerImpl::new(
+                self.instance.clone(),
+                self.sync.sync_tree_root_id().clone(),
+            ),
+            requests: AtomicUsize::default(),
+            exchanges: Mutex::default(),
+            nonces: Mutex::default(),
+            next_reply: Mutex::default(),
+        });
+        let router = HttpTransport::create_router(observer.clone());
+        let http = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        Ok((observer, http))
+    }
 }
 
 /// A daemon whose only user is `alice`.
@@ -174,6 +203,7 @@ impl Daemon {
 /// Records real HTTP exchanges and allows a test to replace a single reply.
 struct ObservedPeer {
     handler: SyncHandlerImpl,
+    requests: AtomicUsize,
     exchanges: Mutex<Vec<(SyncRequest, SyncResponse)>>,
     nonces: Mutex<BTreeSet<Vec<u8>>>,
     next_reply: Mutex<Option<SyncResponse>>,
@@ -186,6 +216,7 @@ impl SyncHandler for ObservedPeer {
         request: &SyncRequest,
         context: &RequestContext,
     ) -> SyncResponse {
+        self.requests.fetch_add(1, Ordering::Relaxed);
         let mut response = self.handler.handle_request(request, context).await;
         if !matches!(request, SyncRequest::Handshake(_)) {
             if let Some(replacement) = self.next_reply.lock().unwrap().take() {
@@ -301,27 +332,7 @@ impl PassiveFixture {
         assert!(Database::can_access(&peer.instance, &peer.tree(), &key, &Permission::Read).await?);
         assert!(!daemon.instance.has_entry(&peer.tree()).await);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        peer.ticket
-            .add_address(Address::http(listener.local_addr()?.to_string()));
-        let observer = Arc::new(ObservedPeer {
-            handler: SyncHandlerImpl::new(
-                peer.instance.clone(),
-                peer.sync.sync_tree_root_id().clone(),
-            ),
-            exchanges: Mutex::default(),
-            nonces: Mutex::default(),
-            next_reply: Mutex::default(),
-        });
-        let router = HttpTransport::create_router(observer.clone());
-        let http = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
+        let (observer, http) = peer.observe().await?;
         Ok(Self {
             peer,
             daemon,
@@ -1196,6 +1207,137 @@ async fn read_string(db: &eidetica::Database, key: &str) -> eidetica::Result<Str
         .await?
         .get_string(key)
         .await
+}
+
+enum AccessPath {
+    EmbeddedRequest,
+    EmbeddedJoin,
+    UnixJoin,
+}
+
+async fn assert_zero_sync_cadence_has_no_effects(path: AccessPath) -> eidetica::Result<()> {
+    let mut peer = Peer::prepare(false).await;
+    let (observer, http) = peer.observe().await?;
+    let tree = peer.tree();
+    let grant_before = peer.db.snapshot().await?;
+    let daemon = Daemon::start().await;
+    let client = if matches!(path, AccessPath::UnixJoin) {
+        let remote = daemon.connect().await;
+        assert!(remote.sync().is_none());
+        remote
+    } else {
+        daemon.instance.clone()
+    };
+    let mut user = client.login_account("alice", "").await?;
+    let key = user.get_default_key()?;
+    let login_record = format!("account-state:{}", user.login_id());
+    let backend = daemon.instance.backend().local_engine().unwrap();
+    let local_before = backend.local_account_record(&login_record).await?;
+    let account_before = user.account().database().snapshot().await?;
+    let sync = daemon.instance.sync().unwrap();
+    let client_routes_before = sync.sync_tree().snapshot().await?;
+    let peer_sync_before = peer.sync.sync_tree().snapshot().await?;
+    let ticket = &peer.ticket;
+    let permission = Permission::Write(5);
+    let access = async |user: &mut AccountSession, settings| match path {
+        AccessPath::EmbeddedRequest => {
+            user.request_database_access(&sync, ticket, &key, permission, settings, None)
+                .await
+        }
+        AccessPath::EmbeddedJoin | AccessPath::UnixJoin => user
+            .join(ticket, &key, permission, settings, None)
+            .await
+            .map(|_| ()),
+    };
+
+    let invalid = SyncSettings::disabled().with_interval(0);
+    let result = access(&mut user, invalid.clone()).await;
+    // Count all inbound HTTP requests, including handshake and requests that
+    // never make it as far as writing a grant or a pending record.
+    assert_eq!(observer.requests.load(Ordering::Relaxed), 0);
+    assert!(
+        matches!(result, Err(Error::Account(e)) if matches!(*e, AccountError::InvalidSyncInterval))
+    );
+    if matches!(path, AccessPath::UnixJoin) {
+        let identity = user
+            .register_identity("invalid", ticket, &key, Permission::Read, invalid)
+            .await;
+        assert!(
+            matches!(identity, Err(Error::Account(e)) if matches!(*e, AccountError::InvalidSyncInterval))
+        );
+        assert!(user.tracked_identity("invalid").await?.is_none());
+        assert_eq!(observer.requests.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(peer.sync.sync_tree().snapshot().await?, peer_sync_before);
+    assert_eq!(peer.db.snapshot().await?, grant_before);
+    assert_eq!(sync.sync_tree().snapshot().await?, client_routes_before);
+    assert!(!daemon.instance.has_entry(&tree).await);
+    assert!(user.tracked_database(&tree).await?.is_none());
+    assert_eq!(user.key_mapping(&key, &tree)?, None);
+    assert_eq!(
+        backend.local_account_record(&login_record).await?,
+        local_before
+    );
+    assert_eq!(user.account().database().snapshot().await?, account_before);
+
+    let valid = SyncSettings::disabled().with_interval(17);
+    let pending = access(&mut user, valid.clone())
+        .await
+        .expect_err("unapproved request must be pending");
+    assert!(is_pending(&pending), "valid control failed: {pending:?}");
+    assert!(observer.requests.load(Ordering::Relaxed) > 0);
+    let pending = peer.sync.pending_bootstrap_requests().await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].1.requesting_pubkey, key);
+    peer.user
+        .approve_bootstrap_request(&peer.sync, &pending[0].0, &peer.admin_key)
+        .await?;
+    access(&mut user, valid.clone()).await?;
+    assert_ne!(
+        peer.db.snapshot().await?,
+        grant_before,
+        "valid control granted access"
+    );
+    assert!(daemon.instance.has_entry(&tree).await);
+    assert!(user.key_mapping(&key, &tree)?.is_some());
+    assert_eq!(user.open_database(&tree).await?.root_id(), &tree);
+    assert_eq!(user.database(&tree).await?.sync_settings, valid);
+
+    if matches!(path, AccessPath::UnixJoin) {
+        let before_edit = backend.local_account_record(&login_record).await?;
+        let result = user
+            .set_sync_preferences(&tree, false, false, Some(0))
+            .await;
+        assert!(
+            matches!(result, Err(Error::Account(e)) if matches!(*e, AccountError::InvalidSyncInterval))
+        );
+        assert_eq!(
+            backend.local_account_record(&login_record).await?,
+            before_edit
+        );
+        user.set_sync_preferences(&tree, false, false, None).await?;
+        assert_eq!(
+            user.database(&tree).await?.sync_settings,
+            SyncSettings::disabled()
+        );
+    }
+    http.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_sync_cadence_stops_embedded_request() -> eidetica::Result<()> {
+    assert_zero_sync_cadence_has_no_effects(AccessPath::EmbeddedRequest).await
+}
+
+#[tokio::test]
+async fn zero_sync_cadence_stops_embedded_join() -> eidetica::Result<()> {
+    assert_zero_sync_cadence_has_no_effects(AccessPath::EmbeddedJoin).await
+}
+
+#[tokio::test]
+async fn zero_sync_cadence_stops_unix_join() -> eidetica::Result<()> {
+    assert_zero_sync_cadence_has_no_effects(AccessPath::UnixJoin).await
 }
 
 /// Global Write authorizes both the joining user and the daemon device; this

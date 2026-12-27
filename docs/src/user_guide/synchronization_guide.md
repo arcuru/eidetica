@@ -261,9 +261,10 @@ Background engine behavior traced in `crates/lib/src/sync/background/mod.rs`:
 - `enable_sync()` starts the engine; it sends nothing until a transport is registered.
 - Committed entries are queued for each related peer and sent in batches about every 5 seconds.
   Queued means not acknowledged; the queue is held in memory.
-- Periodic sync runs every 300 seconds by default, or at the smallest `interval_seconds`
-  among tracked databases (checked once a minute). Each round syncs every `Active` peer's
-  related databases in both directions.
+- Periodic sync uses the smallest positive `interval_seconds` among tracked preferences,
+  including rows with sync disabled. The engine checks once a minute and returns to the
+  300-second default when no positive interval remains. Each round syncs every `Active` peer's
+  related databases in both directions. A disabled row does not make a database shareable.
 - Failed sends enter an in-memory retry queue checked every 30 seconds, with exponential backoff
   from 2 to 64 seconds. A batch is dropped after 10 attempts. After a restart, periodic DAG
   comparison, not the queue, recovers unsent entries.

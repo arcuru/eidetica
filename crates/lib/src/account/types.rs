@@ -194,7 +194,7 @@ pub struct SyncSettings {
     pub sync_on_commit: bool,
 
     /// Sync interval in seconds (for periodic sync).
-    /// `None` uses the background sync default interval.
+    /// Explicit intervals must be positive. `None` leaves the interval unspecified.
     pub interval_seconds: Option<u64>,
 
     /// Additional sync configuration
@@ -235,10 +235,17 @@ impl SyncSettings {
         }
     }
 
-    /// Set periodic sync interval in seconds.
+    /// Set a positive periodic sync interval in seconds.
     pub fn with_interval(mut self, seconds: u64) -> Self {
         self.interval_seconds = Some(seconds);
         self
+    }
+
+    pub(crate) fn validate_interval(interval_seconds: Option<u64>) -> crate::Result<()> {
+        if interval_seconds == Some(0) {
+            return Err(super::AccountError::InvalidSyncInterval.into());
+        }
+        Ok(())
     }
 }
 

@@ -199,7 +199,10 @@ assert!(user.is_sync_enabled(db.root_id()).await?);
 ```
 
 `SyncSettings::disabled()` (the default), `enabled()` and `on_commit()` set `sync_enabled`/`sync_on_commit`;
-`with_interval(seconds)` sets `interval_seconds`. The engine uses the smallest interval among tracked databases, or 300 seconds when none sets one.
+`with_interval(seconds)` sets `interval_seconds`. Account session operations reject an explicit
+zero even when sync is disabled. Join and access requests reject it before contacting the peer.
+The engine ignores legacy zeros without changing the saved preferences. It uses the shortest
+positive interval (including disabled rows), or 300 seconds when none remains.
 
 ### Peers and Relationships
 
@@ -257,7 +260,7 @@ Traced in `crates/lib/src/sync/background/mod.rs`; these schedule attempts and g
 | Activity           | Interval                                                                  |
 | ------------------ | ------------------------------------------------------------------------- |
 | Commit queue drain | About 5 seconds (batches commits per peer)                                |
-| Periodic round     | 300 seconds, or the smallest tracked `interval_seconds`                   |
+| Periodic round     | 300 seconds, or the smallest positive tracked `interval_seconds`          |
 | Retry queue        | Checked every 30 seconds; backoff 2–64 seconds; dropped after 10 attempts |
 | Connection health  | Not implemented                                                           |
 
