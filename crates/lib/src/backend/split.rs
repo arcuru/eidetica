@@ -425,6 +425,16 @@ impl BackendImpl for SplitBackend {
         self.primary.verified_snapshot_bounded(tree, max_tips).await
     }
 
+    async fn verified_frontier_for_members(
+        &self,
+        tree: &ID,
+        members: &Snapshot,
+    ) -> Result<Option<Snapshot>> {
+        self.primary
+            .verified_frontier_for_members(tree, members)
+            .await
+    }
+
     async fn verified_single_tip_contains(&self, tree: &ID, tip: &ID, member: &ID) -> Result<bool> {
         self.primary
             .verified_single_tip_contains(tree, tip, member)

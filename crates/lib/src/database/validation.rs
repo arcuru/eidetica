@@ -8,7 +8,7 @@ use crate::{
         errors::AuthError,
         validation::floors::{DerivedFloors, causal_settings_frontier},
     },
-    backend::VerificationStatus,
+    backend::{BackendImpl, VerificationStatus},
     constants::SETTINGS,
     entry::ID,
 };
@@ -17,6 +17,41 @@ pub(super) enum ParentSettings {
     Complete(Snapshot),
     Incomplete(Vec<ID>),
     Invalid,
+}
+
+// In an ancestor-closed view every Verified member lies below some Verified
+// tip. Usually the main parents are exactly that frontier. A concurrent
+// append can also have replaced the whole cut with its single child: every
+// member EXCEPT that child still lies below the child's actual main parents.
+async fn verified_parent_cut(
+    backend: &dyn BackendImpl,
+    tree: &ID,
+    parents: &Snapshot,
+    store_edges: HashSet<ID>,
+) -> Result<bool> {
+    let members = Snapshot::new(
+        store_edges
+            .into_iter()
+            .chain(parents.iter().cloned())
+            .collect(),
+    );
+    let Some(frontier) = backend
+        .verified_frontier_for_members(tree, &members)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if frontier == *parents {
+        return Ok(true);
+    }
+    let [tip] = frontier.tips() else {
+        return Ok(false);
+    };
+    if members.tips().contains(tip) {
+        return Ok(false);
+    }
+    let child = backend.get(tip).await?;
+    Ok(child.in_tree(tree) && Snapshot::from(child.parents()?) == *parents)
 }
 
 impl Database {
@@ -79,30 +114,19 @@ impl Database {
             }
         }
 
-        // In an ancestor-closed view every Verified member lies below some
-        // Verified tip. With exactly one tip this proves even an older Store
-        // edge, provided membership and the frontier come from the SAME view.
-        // Raw tips may already include the Unverified submission.
-        if let [tip] = parents.as_slice()
-            && all_verified
-            && !entry.in_subtree(SETTINGS)
-        {
-            store_edges.remove(tip);
-            if store_edges.len() <= 1
-                && backend
-                    .verified_single_tip_contains(
-                        self.root_id(),
-                        tip,
-                        store_edges.iter().next().unwrap_or(tip),
-                    )
-                    .await?
-            {
-                let parent = backend.get(tip).await?;
-                if !parent.in_tree(self.root_id()) || entry.height() <= parent.height() {
-                    return Ok(ParentSettings::Invalid);
+        // The submission itself may already be a raw tip. Require one coherent
+        // Verified view for every main and Store edge before reusing projections.
+        if !parents.is_empty() && all_verified && !entry.in_subtree(SETTINGS) {
+            let cut = Snapshot::from(parents.clone());
+            if verified_parent_cut(backend.as_ref(), self.root_id(), &cut, store_edges).await? {
+                for tip in &cut {
+                    let parent = backend.get(tip).await?;
+                    if !parent.in_tree(self.root_id()) || entry.height() <= parent.height() {
+                        return Ok(ParentSettings::Invalid);
+                    }
                 }
                 let floors = DerivedFloors::for_entry(backend.clone(), entry);
-                if let Some(settings) = floors.cached_settings(tip).await? {
+                if let Some(settings) = floors.cached_settings(&cut).await? {
                     return Ok(ParentSettings::Complete(settings));
                 }
             }

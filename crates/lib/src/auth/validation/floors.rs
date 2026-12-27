@@ -185,8 +185,18 @@ impl DerivedFloors {
 
     /// The caller must establish Verified membership independently. Projection
     /// publication can precede promotion and survives loss of that status.
-    pub(crate) async fn cached_settings(&self, id: &ID) -> Result<Option<Snapshot>> {
-        Ok(self.cached(id).await?.map(|state| state.settings))
+    pub(crate) async fn cached_settings(&self, cut: &Snapshot) -> Result<Option<Snapshot>> {
+        let mut common = None;
+        for id in cut {
+            let Some(state) = self.cached(id).await? else {
+                return Ok(None);
+            };
+            if common.as_ref().is_some_and(|pin| pin != &state.settings) {
+                return Ok(None);
+            }
+            common = Some(state.settings);
+        }
+        Ok(common)
     }
 
     async fn publish(&self, id: &ID, state: &State) -> Result<()> {
@@ -563,11 +573,20 @@ impl DerivedFloors {
         for parent in entry.parents()? {
             parents.push(self.parent_state(&parent).await?);
         }
-        // Without a join or settings delta the parent's post-write frontier
-        // and active grants are unchanged. Its claims are already applied;
-        // this entry's claims still pass the normal coverage gate in finish.
-        if parents.len() == 1 && !entry.in_subtree(SETTINGS) {
-            self.state = parents.pop().expect("one parent");
+        // Equal causal settings imply equal active grants, not equal claims.
+        // Without a settings write nothing is removed, but we must still join
+        // every observation before checking this entry's own claims.
+        if !entry.in_subtree(SETTINGS)
+            && let Some((first, rest)) = parents.split_first()
+            && rest.iter().all(|p| p.settings == first.settings)
+        {
+            self.state = if rest.is_empty() {
+                parents.pop().expect("one parent")
+            } else {
+                let mut joined = self.join(parents.iter());
+                joined.settings = first.settings.clone();
+                joined
+            };
             self.removed_direct.clear();
             return Ok(());
         }
