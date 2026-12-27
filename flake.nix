@@ -235,6 +235,17 @@
               };
             };
 
+          # Build-only Cargo inputs can disappear from the checked output
+          # closures. Keep this allowlist separate from the build targets:
+          # main publishes only the paths already present after CI.
+          ci-deps = map (args: args.cargoArtifacts.outPath) [
+            debugArgs
+            binCiArgs
+            docApiArgs
+            minimalDebugArgs
+            releaseArgs
+          ];
+
           # Combined push-CI target: the full check set (including the
           # module-injected treefmt check, via config.checks) plus integration
           # tests, as a single attrset. nix-fast-build only accepts one target,
