@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use eidetica::{
     backend::{
-        BackendImpl, CacheScope, ProjectionDescriptor, RecordRange, StoreStateLifecycle,
-        StoreStateRequest,
+        BackendImpl, CacheScope, ProjectionDescriptor, RecordPage, RecordRange,
+        StoreStateLifecycle, StoreStateRequest, database::InMemory,
     },
     entry::ID,
 };
@@ -299,6 +299,90 @@ async fn ordered_half_open_scan_pages_without_duplicates_or_skips() {
         vec![&vec![0x01], &vec![0x01, 0x00]]
     );
     assert!(second.next.is_none());
+}
+
+#[tokio::test]
+async fn inmemory_record_scan_matches_filter_oracle() {
+    let backend = InMemory::new();
+    // Sorted binary keys, including a prefix pair and the empty key.
+    let rows = [vec![], vec![0x00], vec![0x00, 0xff], vec![0x80], vec![0xff]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| (key, vec![i as u8]))
+        .collect::<Vec<_>>();
+    let view = publish(
+        &backend,
+        request("scan", "seek", StoreStateLifecycle::Derived),
+        rows.iter().cloned(),
+    )
+    .await;
+
+    // Include absent bounds and keys that lie between or past stored keys.
+    let bounds: [Option<&[u8]>; 8] = [
+        None,
+        Some(b""),
+        Some(b"\x00"),
+        Some(b"\x00\xff"),
+        Some(b"\x01"),
+        Some(b"\x80"),
+        Some(b"\xff"),
+        Some(b"\xff\x00"),
+    ];
+    for start in bounds {
+        for end in bounds {
+            let range = RecordRange {
+                start: start.map(<[u8]>::to_vec),
+                end: end.map(<[u8]>::to_vec),
+            };
+            for after in bounds {
+                let matching = rows
+                    .iter()
+                    .filter(|(key, _)| {
+                        let key = key.as_slice();
+                        start.is_none_or(|start| key >= start)
+                            && end.is_none_or(|end| key < end)
+                            && after.is_none_or(|after| key > after)
+                    })
+                    .collect::<Vec<_>>();
+                for limit in [0, 1, usize::MAX] {
+                    let records = matching
+                        .iter()
+                        .copied()
+                        .take(limit)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let next = if matching.len() > limit {
+                        records.last().map(|(key, _)| key.clone())
+                    } else {
+                        None
+                    };
+                    assert_eq!(
+                        backend
+                            .store_state_record_scan(&view, &range, after, limit)
+                            .await
+                            .unwrap(),
+                        RecordPage { records, next },
+                        "start={start:?} end={end:?} after={after:?} limit={limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    // The first clear leaves resolved readers alive; the second reclaims them.
+    backend.clear_derived_store_state().await.unwrap();
+    backend.clear_derived_store_state().await.unwrap();
+    let reversed = RecordRange {
+        start: Some(vec![0xff]),
+        end: Some(vec![0x00]),
+    };
+    for limit in [0, 1] {
+        let error = backend
+            .store_state_record_scan(&view, &reversed, None, limit)
+            .await
+            .unwrap_err();
+        assert!(error.is_invalid_store_state_view(), "{error}");
+    }
 }
 
 #[tokio::test]
