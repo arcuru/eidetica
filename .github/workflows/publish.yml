@@ -120,6 +120,7 @@ jobs:
         uses: $/.github/actions/setup-nix
         id: nix
         with:
+          install-nix-fast-build: "true"
           signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
 
       # Build release artifacts from source, bypassing our own binary cache to
