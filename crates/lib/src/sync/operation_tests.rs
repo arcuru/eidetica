@@ -92,6 +92,14 @@ struct BridgeHandler {
     handshake_delay: Duration,
 }
 
+// Pause only once the real HTTP request has reached the handler. On this
+// current-thread runtime Tokio can then advance to the client's deadline
+// without racing socket I/O. The caller resumes time after the timeout.
+async fn stay_silent() {
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+}
+
 #[async_trait]
 impl SyncHandler for BridgeHandler {
     async fn handle_request(
@@ -101,18 +109,15 @@ impl SyncHandler for BridgeHandler {
     ) -> SyncResponse {
         match request {
             SyncRequest::Handshake(_) => {
-                let delay = if matches!(self.reply, Reply::SilentHandshake) {
-                    Duration::from_secs(31)
+                if matches!(self.reply, Reply::SilentHandshake) {
+                    stay_silent().await;
                 } else {
-                    self.handshake_delay
-                };
-                tokio::time::sleep(delay).await;
+                    tokio::time::sleep(self.handshake_delay).await;
+                }
             }
             SyncRequest::SyncTree(_) => match self.reply {
                 Reply::Normal | Reply::SilentHandshake => {}
-                // Long enough to hit the real HTTP read timeout, but bounded so
-                // the test leaves no permanently pending handler behind.
-                Reply::Silent => tokio::time::sleep(Duration::from_secs(31)).await,
+                Reply::Silent => stay_silent().await,
                 Reply::Refused => {
                     return SyncResponse::BootstrapRejected {
                         request_id: "refusal-fixture".to_string(),
@@ -275,6 +280,7 @@ async fn bridge_boundary_preserves_real_request_timeout_and_peer_rejection() -> 
         )
         .await
         .unwrap_err();
+    tokio::time::resume();
     assert!(
         matches!(&timed_out, Error::Sync(e) if matches!(**e, SyncError::Timeout { phase: TimeoutPhase::Request, .. }))
     );
@@ -412,6 +418,7 @@ async fn failed_route_summary_counts_a_real_handshake_timeout() -> Result<()> {
         .sync_tree_with_peer(&bridge.instance.id(), bridge.tree.root_id())
         .await
         .unwrap_err();
+    tokio::time::resume();
     // The race budget expires after TCP connected; it does not prove which
     // transport phase stalled and must not claim the peer was unreachable.
     assert!(matches!(error, Error::Sync(e) if matches!(*e, SyncError::Network(_))));
