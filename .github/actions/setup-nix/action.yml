@@ -5,6 +5,9 @@ inputs:
   signing-key:
     description: Nix store signing key for cache push
     default: ""
+  install-nix-fast-build:
+    description: Install nix-fast-build from the locked nixpkgs input
+    default: "false"
 
 outputs:
   push-args:
@@ -27,6 +30,7 @@ runs:
     # it, `nixpkgs#` comes from the installer's rolling registry and the tooling
     # changes underneath CI with no commit here.
     - name: Install nix-fast-build
+      if: inputs.install-nix-fast-build == 'true'
       shell: bash
       run: nix profile install --inputs-from . nixpkgs#nix-fast-build
 
