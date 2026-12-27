@@ -124,10 +124,15 @@
   in
     args
     // {
-      cargoArtifacts = craneLib.buildDepsOnly (args // {pname = "debug-minimal";});
+      cargoArtifacts = craneLib.buildDepsOnly (args
+        // {
+          pname = "debug-minimal";
+          # Nextest consumes compiled artifacts, not dummy check metadata.
+          cargoCheckCommand = "true";
+        });
     };
 
-  mkBinDebugArgs = profileArgs: let
+  mkBinDebugArgs = profileArgs: depOverrides: let
     args =
       profileArgs
       // {
@@ -140,7 +145,8 @@
         // {
           pname = "debug-bin";
           doCheck = false;
-        });
+        }
+        // depOverrides);
     };
 
   # The CI debug and release binaries don't run tests. Keep the Cargo
@@ -155,8 +161,13 @@
     };
 
   # Keep the developer-facing bin-debug package unchanged.
-  binDebugArgs = mkBinDebugArgs devArgs;
-  binCiArgs = mkBinDebugArgs ciDevArgs // {src = binSrc;};
+  binDebugArgs = mkBinDebugArgs devArgs {};
+  binCiArgs =
+    mkBinDebugArgs ciDevArgs {
+      # The real CI binary build only reuses compiled dependencies.
+      cargoCheckCommand = "true";
+    }
+    // {src = binSrc;};
 
   docApiArgs = let
     args =
@@ -171,6 +182,8 @@
         // {
           pname = "debug-doc-api";
           doCheck = false;
+          # Rustdoc reuses the metadata produced by the dummy check.
+          cargoBuildCommand = "true";
         });
     };
 
