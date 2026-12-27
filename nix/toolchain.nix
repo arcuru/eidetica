@@ -143,22 +143,20 @@
         });
     };
 
-  # Keep the developer-facing bin-debug package unchanged.
-  binDebugArgs = mkBinDebugArgs devArgs;
-  binCiArgs = let
-    args = mkBinDebugArgs ciDevArgs;
+  # The CI debug and release binaries don't run tests. Keep the Cargo
+  # target entry point, but don't key either binary on its test-only modules.
+  binSrc = let
     itDir = toString ../. + "/crates/lib/tests/it/";
   in
-    args
-    // {
-      # This leaf builds eidetica-bin without running tests. Keep the Cargo
-      # target entry point, but don't key the binary on its test-only modules.
-      src = lib.cleanSourceWith {
-        inherit (args) src;
-        filter = path: type:
-          !(type == "regular" && lib.hasPrefix itDir path && lib.hasSuffix ".rs" path && path != itDir + "main.rs");
-      };
+    lib.cleanSourceWith {
+      inherit (baseArgs) src;
+      filter = path: type:
+        !(type == "regular" && lib.hasPrefix itDir path && lib.hasSuffix ".rs" path && path != itDir + "main.rs");
     };
+
+  # Keep the developer-facing bin-debug package unchanged.
+  binDebugArgs = mkBinDebugArgs devArgs;
+  binCiArgs = mkBinDebugArgs ciDevArgs // {src = binSrc;};
 
   docApiArgs = let
     args =
@@ -242,6 +240,7 @@
   in
     args
     // {
+      src = binSrc;
       # Stage only compiled dependencies for the binary. Checking or compiling
       # tests against Crane's dummy sources does not check the real workspace.
       cargoArtifacts = craneLib.buildDepsOnly (args
