@@ -1,20 +1,32 @@
 syntax = "proto3";
 package eidetica.service.v1;
 
-// Local UDS Capture adapter. No credential release or server-side signing.
+// Local UDS Capture and Snapshot watch adapter. No credential release or server-side signing.
 service Reads {
   rpc GetCapabilities(CapabilityRequest) returns (Capabilities);
   // Client: Query, then signature over the RPC-local Challenge, then half-close.
   // Server: Challenge, then Start, then End and clean OK trailers.
   // A typed failure can End without Challenge or Start.
   rpc Read(stream ReadInput) returns (stream ReadFrame);
+  // Four watch slots per server across connections, reserved before Query/proof,
+  // separate from Capture. Registration uses Capture admission and current Verified Read.
+  // No reauthorization: after revocation a live watch can still disclose frontier IDs
+  // until it ends (e.g. disconnect or connection age). It grants no subsequent Read.
+  // Start pins the initial Snapshot. Latest wins only in the server's pending-update
+  // mailbox, not for frames already buffered by the transport. Never ends with COMPLETE.
+  // Drop/reset cancels only this call. Silent losses can hold slots until detected
+  // or the connection is closed (configured forced lifetime: 303 seconds).
+  // Shutdown releases registrations and slots before transport drain, even if flow
+  // control has stopped response polling. This does not force immediate disconnect.
+  rpc WatchSnapshot(stream ReadInput) returns (stream ReadFrame);
 }
 
 message CapabilityRequest {}
 message Capabilities {
   uint32 revision = 1;
   bytes producer = 2; // Opaque 16-byte serving incarnation; scoped to the UDS peer.
-  reserved 3 to 6;
+  reserved 3 to 6, 7, 8, 12;
+  bool snapshot_watches = 18;
 }
 
 message ReadInput {
@@ -28,6 +40,14 @@ message ReadInput {
 // Snapshot is a root cut; tip sets normalize to sorted (CID tuple) unique IDs.
 message Snapshot { repeated string tips = 1; }
 message Capture {}
+enum WatchScope {
+  WATCH_SCOPE_UNSPECIFIED = 0;
+  VERIFIED = 1;
+  // Retained non-Failed frontier; a Failed child can expose surviving parent tips.
+  // Unlike State Capture's filtered raw tips, this can restore parents.
+  ALLOW_UNVERIFIED = 2;
+}
+message Watch { WatchScope scope = 1; }
 message Query {
   uint32 revision = 1;
   string database = 2;
@@ -36,6 +56,7 @@ message Query {
   repeated string require = 5; // Baseline supports no required extensions.
   oneof operation {
     Capture capture = 6;
+    Watch watch = 9;
   }
   reserved 7, 8; // Unshipped operations.
 }
@@ -60,6 +81,7 @@ message Context {
   Snapshot at = 3;
   Format format = 4;
   reserved 5, 6;
+  WatchScope watch_scope = 7; // Only on WatchSnapshot.
 }
 enum Format {
   FORMAT_UNSPECIFIED = 0;
@@ -71,6 +93,7 @@ message ReadFrame {
     Challenge challenge = 1;
     Context start = 2;
     End end = 4;
+    Context update = 5; // Only on WatchSnapshot, after Start.
   }
   reserved 3; // Capture has no body.
 }
@@ -81,10 +104,14 @@ message End {
 enum Outcome {
   OUTCOME_UNSPECIFIED = 0;
   COMPLETE = 1;
-  REFUSED = 2;
+  REFUSED = 2; // Includes declined Capture admission or unsupported bounded backend reads.
+  // Also used when a registration frontier lookup fails for reasons other than
+  // unsupported bounded reads (REFUSED) or overflow (LIMIT).
   DENIED = 3;
   INVALID_BOUNDARY = 4;
   UNAVAILABLE_HISTORY = 5;
   UNSUPPORTED = 6;
+  // Slot contention, a registration cut race, or a deadline may be transient.
+  // Tip overflow or a fixed authorization work-budget limit can persist on retry.
   LIMIT = 7;
 }

@@ -10,7 +10,7 @@ mod traversal;
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{
         Mutex, RwLock,
@@ -44,10 +44,12 @@ pub(crate) struct TreeTipsCache {
 }
 
 /// Retained verified frontier. Authoritative per-entry statuses prove ancestry.
+/// Ordered sets keep bounded frontier reads proportional to live tips even
+/// after a wide fork collapses or a rebuild.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VerifiedState {
-    pub(crate) frontier: HashSet<ID>,
+    pub(crate) frontier: BTreeSet<ID>,
     /// None when a persisted frontier could not be certified on load.
     #[serde(skip)]
     store_state: Option<StoreTips>,
@@ -58,7 +60,7 @@ pub(crate) struct VerifiedState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NonFailedState {
-    pub(crate) frontier: HashSet<ID>,
+    pub(crate) frontier: BTreeSet<ID>,
     pub(crate) children: HashMap<ID, usize>,
 }
 
@@ -140,6 +142,8 @@ pub struct InMemory {
     entry_loads: AtomicUsize,
     #[cfg(test)]
     read_trace: Mutex<Option<Vec<ReadEvent>>>,
+    #[cfg(test)]
+    pub(crate) fail_verified_read: std::sync::atomic::AtomicBool,
     /// Bounds for the derived Store-state materialization cache (one policy
     /// surface; see [`DerivedCachePolicy`]).
     derived_cache_policy: RwLock<DerivedCachePolicy>,
@@ -181,7 +185,11 @@ impl InMemory {
         {
             return None;
         }
-        if verified.is_empty() || tips.is_empty() || &raw.tree_tips != verified {
+        if verified.is_empty()
+            || tips.is_empty()
+            || raw.tree_tips.len() != verified.len()
+            || !verified.iter().all(|id| raw.tree_tips.contains(id))
+        {
             return None;
         }
 
@@ -313,6 +321,8 @@ impl InMemory {
             entry_loads: Default::default(),
             #[cfg(test)]
             read_trace: Mutex::new(None),
+            #[cfg(test)]
+            fail_verified_read: Default::default(),
             derived_cache_policy: RwLock::new(policy),
             cache_recency: Mutex::new(RecencyState::default()),
         }
@@ -1017,12 +1027,18 @@ impl BackendImpl for InMemory {
     async fn non_failed_snapshot(&self, tree: &ID) -> Result<Snapshot> {
         #[cfg(test)]
         self.record_read(ReadEvent::General("non_failed_snapshot"));
+        self.non_failed_snapshot_bounded(tree, usize::MAX).await
+    }
+
+    async fn non_failed_snapshot_bounded(&self, tree: &ID, max_tips: usize) -> Result<Snapshot> {
         let inner = self.inner.read().unwrap();
-        Ok(inner
-            .non_failed
-            .get(tree)
-            .map(|state| Snapshot::new(state.frontier.iter().cloned().collect()))
-            .unwrap_or(Snapshot::EMPTY))
+        let Some(state) = inner.non_failed.get(tree) else {
+            return Ok(Snapshot::EMPTY);
+        };
+        if state.frontier.len() > max_tips {
+            return Err(BackendError::NonFailedFrontierTooLarge { max_tips }.into());
+        }
+        Ok(Snapshot::new(state.frontier.iter().cloned().collect()))
     }
 
     async fn verified_snapshot(&self, tree: &ID) -> Result<Snapshot> {
@@ -1033,6 +1049,10 @@ impl BackendImpl for InMemory {
     }
 
     async fn verified_snapshot_bounded(&self, tree: &ID, max_tips: usize) -> Result<Snapshot> {
+        #[cfg(test)]
+        if self.fail_verified_read.swap(false, Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected frontier read failure").into());
+        }
         let inner = self.inner.read().unwrap();
         if inner
             .verified

@@ -1,13 +1,16 @@
 use std::{
-    pin::Pin,
+    future::{Future, poll_fn},
+    pin::{Pin, pin},
+    sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
 
 use futures_util::Stream;
 use http_body::{Body as HttpBody, Frame};
+use prost::Message;
 use tokio::{
-    net::UnixListener,
+    net::{UnixListener, UnixStream},
     sync::{mpsc, oneshot, watch},
     time::timeout,
 };
@@ -21,10 +24,15 @@ use tonic::{
 use tower::util::MapResponseLayer;
 
 use crate::{
-    Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut,
+    Database, DatabaseKey, ID, Instance, NewAccount, PrivateKey, Snapshot as Cut, WriteSource,
     auth::{DelegationStep, KeyHint, SigKey, validation::delegation::MAX_DELEGATION_STEPS},
-    backend::database::InMemory,
+    backend::{
+        VerificationStatus,
+        database::{InMemory, ReadEvent},
+    },
     crdt::Doc,
+    entry::Entry,
+    state::ReadScope,
 };
 
 use super::{ReadClient, ReadError, ReadServer, wire::*};
@@ -66,6 +74,31 @@ enum Script {
     LimitAfterStart,
     MissingTerminal,
     LostTrailers,
+    WatchContextChanged,
+    WatchUpdateCut(Option<usize>),
+    WatchEof,
+    WatchLimit,
+    WatchLimitLostTrailers,
+    WatchComplete,
+}
+
+impl Script {
+    fn watch(self) -> bool {
+        matches!(
+            self,
+            Self::WatchContextChanged
+                | Self::WatchUpdateCut(_)
+                | Self::WatchEof
+                | Self::WatchLimit
+                | Self::WatchLimitLostTrailers
+                | Self::WatchComplete
+        )
+    }
+}
+
+struct ScriptedReads {
+    script: Script,
+    trailers: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -173,8 +206,9 @@ impl HttpBody for FramedBody {
 }
 
 #[tonic::async_trait]
-impl reads_server::Reads for Script {
+impl reads_server::Reads for ScriptedReads {
     type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
+    type WatchSnapshotStream = Self::ReadStream;
 
     async fn get_capabilities(
         &self,
@@ -183,7 +217,16 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
+            snapshot_watches: self.script.watch(),
         }))
+    }
+
+    async fn watch_snapshot(
+        &self,
+        request: Request<Streaming<ReadInput>>,
+    ) -> Result<Response<Self::WatchSnapshotStream>, Status> {
+        assert!(self.script.watch());
+        self.read(request).await
     }
 
     async fn read(
@@ -191,7 +234,8 @@ impl reads_server::Reads for Script {
         request: Request<Streaming<ReadInput>>,
     ) -> Result<Response<Self::ReadStream>, Status> {
         use read_frame::Frame;
-        let script = *self;
+        let script = self.script;
+        let trailers = self.trailers.lock().unwrap().take();
         let mut input = request.into_inner();
         let stream: Self::ReadStream = Box::pin(async_stream::try_stream! {
             let Some(read_input::Frame::Query(query)) = input.message().await?.and_then(|m| m.frame) else {
@@ -218,7 +262,11 @@ impl reads_server::Reads for Script {
                 Err(Status::invalid_argument("expected proof"))?;
                 return;
             };
-            assert_eq!(hex::encode(proof), CAPTURE_PROOF);
+            if script.watch() {
+                plan.key.verify(&plan.transcript(&challenge), &proof).unwrap();
+            } else {
+                assert_eq!(hex::encode(proof), CAPTURE_PROOF);
+            }
             let tail = input.message().await?;
             assert!(tail.is_none());
             if matches!(script, Script::DeniedAfterProof) {
@@ -235,6 +283,29 @@ impl reads_server::Reads for Script {
                 _ => {}
             }
             yield frame(Frame::Start(context.clone()));
+            match script {
+                Script::WatchContextChanged => {
+                    let mut update = context;
+                    update.producer[0] ^= 1;
+                    yield frame(Frame::Update(update));
+                    return;
+                }
+                Script::WatchUpdateCut(size) => {
+                    context.at = size.map(|n| Snapshot { tips: vec![plan.database.to_string(); n] });
+                    yield frame(Frame::Update(context));
+                    return;
+                }
+                Script::WatchEof => return,
+                Script::WatchLimit | Script::WatchLimitLostTrailers => {
+                    yield frame(Frame::End(End { outcome: Outcome::Limit.into(), context: None }));
+                    trailers.unwrap().await.unwrap();
+                    if matches!(script, Script::WatchLimitLostTrailers) {
+                        Err(Status::unavailable("injected watch loss"))?;
+                    }
+                    return;
+                }
+                _ => {}
+            }
             if matches!(script, Script::MissingTerminal) {
                 return;
             }
@@ -255,31 +326,14 @@ impl reads_server::Reads for Script {
     }
 }
 
-async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
-    scripted_capture_with(script, key()).await
-}
-
-async fn scripted_capture_with(
+async fn exercise<T>(
     script: Script,
-    key: DatabaseKey,
-) -> Result<super::Source, ReadError> {
-    scripted_capture_response(
-        script,
-        key,
-        ResponseStatus::Original,
-        ResponseStatus::Original,
-        ResponseFraming::Original,
-    )
-    .await
-}
-
-async fn scripted_capture_response(
-    script: Script,
-    key: DatabaseKey,
     initial: ResponseStatus,
     completion: ResponseStatus,
     framing: ResponseFraming,
-) -> Result<super::Source, ReadError> {
+    trailers: Option<oneshot::Receiver<()>>,
+    check: impl AsyncFnOnce(ReadClient, DatabaseKey, ID) -> T,
+) -> T {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read.sock");
     let incoming = UnixListenerStream::new(UnixListener::bind(&path).unwrap());
@@ -311,23 +365,197 @@ async fn scripted_capture_response(
                     response
                 },
             ))
-            .add_service(reads_server::ReadsServer::new(script))
+            .add_service(reads_server::ReadsServer::new(ScriptedReads {
+                script,
+                trailers: Mutex::new(trailers),
+            }))
             .serve_with_incoming_shutdown(incoming, async {
                 let _ = shutdown.await;
             }),
     );
     let client = ReadClient::connect(path).await.unwrap();
     let db = ID::parse(FIXTURE_DB).unwrap();
-    let result = timeout(Duration::from_secs(5), client.capture(&key, &db))
+    let result = timeout(Duration::from_secs(5), check(client, key(), db))
         .await
         .unwrap();
-    drop((client, stop));
+    drop(stop);
     timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     result
+}
+
+async fn scripted_capture(script: Script) -> Result<super::Source, ReadError> {
+    scripted_capture_with(script, key()).await
+}
+
+async fn scripted_capture_with(
+    script: Script,
+    key: DatabaseKey,
+) -> Result<super::Source, ReadError> {
+    scripted_capture_response(
+        script,
+        key,
+        ResponseStatus::Original,
+        ResponseStatus::Original,
+        ResponseFraming::Original,
+    )
+    .await
+}
+
+async fn scripted_capture_response(
+    script: Script,
+    key: DatabaseKey,
+    initial: ResponseStatus,
+    completion: ResponseStatus,
+    framing: ResponseFraming,
+) -> Result<super::Source, ReadError> {
+    exercise(
+        script,
+        initial,
+        completion,
+        framing,
+        None,
+        async move |client, _, db| client.capture(&key, &db).await,
+    )
+    .await
+}
+
+#[test]
+fn watch_capability_uses_its_own_wire_tag() {
+    // Retired join capability: bool field 12 set to true.
+    let retired = Capabilities::decode(&[0x60, 0x01][..]).unwrap();
+    assert!(!retired.snapshot_watches);
+
+    let watch = Capabilities {
+        snapshot_watches: true,
+        ..Default::default()
+    };
+    // bool field 18 set to true.
+    assert_eq!(watch.encode_to_vec(), [0x90, 0x01, 0x01]);
+}
+
+#[tokio::test]
+async fn watch_validates_source_and_never_completes_at_eof() {
+    use crate::state::ReadScope;
+
+    for script in [
+        Script::Complete,
+        Script::WatchContextChanged,
+        Script::WatchUpdateCut(Some(MAX_TIPS + 1)),
+        Script::WatchUpdateCut(Some(0)),
+        Script::WatchUpdateCut(None),
+        Script::WatchEof,
+        Script::WatchComplete,
+    ] {
+        exercise(
+            script,
+            ResponseStatus::Original,
+            ResponseStatus::Original,
+            ResponseFraming::Original,
+            None,
+            async |client, key, db| {
+                let opened = client.watch_snapshot(&key, &db, ReadScope::Verified).await;
+                if !script.watch() {
+                    assert!(matches!(opened, Err(ReadError::Unsupported)));
+                    return;
+                }
+                let mut stream = opened.unwrap();
+                assert_eq!(stream.initial().database(), &db);
+                assert_eq!(stream.initial().producer, PRODUCER);
+                let result = stream.next_snapshot().await;
+                match script {
+                    Script::WatchContextChanged => assert!(matches!(
+                        result,
+                        Err(ReadError::InvalidData("watch context changed"))
+                    )),
+                    Script::WatchUpdateCut(_) | Script::WatchComplete => {
+                        assert!(
+                            matches!(result, Err(ReadError::InvalidData(_))),
+                            "{result:?}"
+                        );
+                    }
+                    _ => assert!(matches!(result, Err(ReadError::Incomplete))),
+                }
+                assert!(matches!(
+                    stream.next_snapshot().await,
+                    Err(ReadError::Incomplete)
+                ));
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn watch_retains_end_when_next_snapshot_is_cancelled_before_trailers() {
+    for script in [Script::WatchLimit, Script::WatchLimitLostTrailers] {
+        let (release, trailers) = oneshot::channel();
+        exercise(
+            script,
+            ResponseStatus::Original,
+            ResponseStatus::Original,
+            ResponseFraming::Original,
+            Some(trailers),
+            async |client, key, db| {
+                let mut stream = client
+                    .watch_snapshot(&key, &db, ReadScope::Verified)
+                    .await
+                    .unwrap();
+                poll_fn(|cx| {
+                    // Drop the pending call before inspecting whether it consumed End.
+                    assert!(pin!(stream.next_snapshot()).poll(cx).is_pending());
+                    if stream.has_received_end() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                release.send(()).unwrap();
+                let result = stream.next_snapshot().await;
+                if matches!(script, Script::WatchLimit) {
+                    assert!(matches!(result, Err(ReadError::Limit)), "{result:?}");
+                } else {
+                    assert!(matches!(result, Err(ReadError::Incomplete)), "{result:?}");
+                }
+                assert!(matches!(
+                    stream.next_snapshot().await,
+                    Err(ReadError::Incomplete)
+                ));
+            },
+        )
+        .await;
+    }
+}
+
+#[test]
+fn watch_proof_binds_method_and_scope() {
+    let key = key();
+    let capture = query(&key, &ID::parse(FIXTURE_DB).unwrap());
+    let challenge = Challenge {
+        producer: PRODUCER.to_vec(),
+        nonce: (16..48).collect(),
+    };
+    let watch = |scope| {
+        let mut query = capture.clone();
+        query.operation = Some(query::Operation::Watch(Watch { scope }));
+        Plan::parse(query)
+    };
+    let verified = watch(WatchScope::Verified.into())
+        .unwrap()
+        .transcript(&challenge);
+    let diagnostic = watch(WatchScope::AllowUnverified.into())
+        .unwrap()
+        .transcript(&challenge);
+    let capture = Plan::parse(capture.clone()).unwrap().transcript(&challenge);
+    let proof = key.signing_key().sign(&verified);
+    assert!(key.public_key().verify(&verified, &proof).is_ok());
+    for other in [diagnostic, capture] {
+        assert!(key.public_key().verify(&other, &proof).is_err());
+    }
 }
 
 #[tokio::test]
@@ -545,6 +773,7 @@ async fn capture_denies_replayed_proof_before_admission() {
     let server = ReadServer::bind(instance, &path)
         .await
         .unwrap()
+        .with_snapshot_watches()
         .with_state_admission(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
             true
@@ -563,7 +792,7 @@ async fn capture_denies_replayed_proof_before_admission() {
         #[prost(bytes, tag = "1")]
         query: Vec<u8>,
     }
-    for tag in [7, 8, 9] {
+    for tag in [7, 8, 10] {
         let mut unsupported = query.clone();
         unsupported.operation = None;
         let mut bytes = prost::Message::encode_to_vec(&unsupported);
@@ -592,6 +821,28 @@ async fn capture_denies_replayed_proof_before_admission() {
         assert!(response.message().await.unwrap().is_none());
     }
     let mut client = reads_client::ReadsClient::new(channel);
+    let mut watch_query = query.clone();
+    watch_query.operation = Some(query::Operation::Watch(Watch {
+        scope: WatchScope::Verified.into(),
+    }));
+    for (watch_method, wrong_query) in [(true, query.clone()), (false, watch_query)] {
+        let request = Request::new(tokio_stream::iter([ReadInput {
+            frame: Some(read_input::Frame::Query(wrong_query)),
+        }]));
+        let mut response = if watch_method {
+            client.watch_snapshot(request).await
+        } else {
+            client.read(request).await
+        }
+        .unwrap()
+        .into_inner();
+        let Some(read_frame::Frame::End(end)) = response.message().await.unwrap().unwrap().frame
+        else {
+            panic!("method mismatch made progress");
+        };
+        assert_eq!(end.outcome, i32::from(Outcome::Unsupported));
+        assert!(response.message().await.unwrap().is_none());
+    }
     let mut proof = None;
     for replay in [false, true] {
         let (send, recv) = mpsc::channel(1);
@@ -641,4 +892,807 @@ async fn capture_denies_replayed_proof_before_admission() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn default_bind_rejects_raw_watch_without_reading_input() {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let server = ReadServer::bind(instance, &path).await.unwrap();
+    let (stop, shutdown) = watch::channel(());
+    let task = tokio::spawn(server.run(shutdown));
+
+    timeout(Duration::from_secs(5), async {
+        let channel = Endpoint::from_shared(format!("unix:{}", path.display()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = reads_client::ReadsClient::new(channel);
+        let capabilities = client
+            .get_capabilities(CapabilityRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        // Bypass SDK capability negotiation and keep input open without a query.
+        let (send, recv) = mpsc::channel(1);
+        let error = client
+            .watch_snapshot(ReceiverStream::new(recv))
+            .await
+            .expect_err("disabled RPC must return status before opening a response stream");
+        drop(send);
+        assert_eq!(error.code(), tonic::Code::Unimplemented);
+        assert!(!capabilities.snapshot_watches);
+    })
+    .await
+    .unwrap();
+
+    drop(stop);
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+struct GatedCapture {
+    instance: Instance,
+    owner: DatabaseKey,
+    watched: Database,
+    slow: Database,
+    server: ReadServer,
+    entered: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+async fn gated_capture(path: &std::path::Path) -> GatedCapture {
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-watch"),
+    )
+    .await
+    .unwrap();
+    let owner = key();
+    let watched = Database::create(&instance, owner.clone(), Doc::new())
+        .await
+        .unwrap();
+    let slow = Database::create(&instance, owner.clone(), Doc::new())
+        .await
+        .unwrap();
+    assert_ne!(watched.root_id(), slow.root_id());
+    let target = slow.root_id().clone();
+    let (signal, entered) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let gate = Mutex::new(Some((signal, wait)));
+    let server = ReadServer::bind(instance.clone(), path)
+        .await
+        .unwrap()
+        .with_snapshot_watches()
+        .with_capture_gate(Arc::new(move |root| {
+            let pause = if root == &target {
+                gate.lock().unwrap().take()
+            } else {
+                None
+            };
+            Box::pin(async move {
+                if let Some((signal, wait)) = pause {
+                    let _ = signal.send(());
+                    let _ = wait.await;
+                }
+            })
+        }));
+    GatedCapture {
+        instance,
+        owner,
+        watched,
+        slow,
+        server,
+        entered,
+        release,
+    }
+}
+
+#[tokio::test]
+async fn drop_watch_releases_registration_and_slot_while_same_channel_capture_is_parked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        slow,
+        server,
+        entered,
+        release,
+    } = gated_capture(&path).await;
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let root = watched.root_id();
+    let budget = Duration::from_secs(5);
+    let mut pending = Box::pin(client.capture(&owner, slow.root_id()));
+    tokio::select! {
+        result = &mut pending => panic!("Capture finished before gate: {result:?}"),
+        signal = timeout(budget, entered) => signal.unwrap().unwrap(),
+    }
+    let check = async {
+        let mut watches = Vec::new();
+        for _ in 0..ACTIVE_WATCHES {
+            watches.push(
+                client
+                    .watch_snapshot(&owner, root, ReadScope::Verified)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(instance.write_callback_count(root), ACTIVE_WATCHES);
+        // A separate SDK connection can still hit the server-wide limit.
+        let other = ReadClient::connect(&path).await.unwrap();
+        assert!(matches!(
+            other
+                .watch_snapshot(&owner, root, ReadScope::Verified)
+                .await,
+            Err(ReadError::Limit)
+        ));
+        drop(watches.pop());
+        while instance.write_callback_count(root) != ACTIVE_WATCHES - 1 {
+            tokio::task::yield_now().await;
+        }
+        let current = client.capture(&owner, root).await.unwrap();
+        assert_eq!(&current, watches[0].initial());
+        let replacement = client
+            .watch_snapshot(&owner, root, ReadScope::Verified)
+            .await
+            .unwrap();
+        assert_eq!(replacement.initial(), &current);
+    };
+    tokio::select! {
+        result = &mut pending => panic!("Watch drop interrupted Capture: {result:?}"),
+        checked = timeout(budget, check) => checked.unwrap(),
+    }
+    release.send(()).unwrap();
+    let result = timeout(budget, pending).await.unwrap().unwrap();
+    assert_eq!(result.database(), slow.root_id());
+    assert_eq!(
+        result,
+        client.capture(&owner, slow.root_id()).await.unwrap()
+    );
+    drop((client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(instance.write_callback_count(root), 0);
+}
+
+#[tokio::test]
+async fn revoked_reader_keeps_frontier_notifications_but_cannot_capture_or_resubscribe() {
+    use crate::auth::{AuthKey, Permission};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        watched, server, ..
+    } = gated_capture(&path).await;
+    let reader = DatabaseKey::new(PrivateKey::generate());
+    let key = reader.public_key();
+    watched
+        .with_transaction(|tx| async move {
+            tx.get_settings()?
+                .set_auth_key(&key, AuthKey::active(None, Permission::Read))
+                .await
+        })
+        .await
+        .unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let root = watched.root_id();
+    let mut stream = client
+        .watch_snapshot(&reader, root, ReadScope::Verified)
+        .await
+        .unwrap();
+    let key = reader.public_key();
+    watched
+        .with_transaction(|tx| async move { tx.get_settings()?.revoke_auth_key(&key).await })
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.capture(&reader, root).await,
+        Err(ReadError::Denied)
+    ));
+    assert!(matches!(
+        client
+            .watch_snapshot(&reader, root, ReadScope::Verified)
+            .await,
+        Err(ReadError::Denied)
+    ));
+    let update = timeout(Duration::from_secs(5), stream.next_snapshot())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.at.snapshot(), &watched.snapshot().await.unwrap());
+    drop((stream, client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn watch_refuses_cut_drift_after_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        slow,
+        server,
+        entered,
+        release,
+        ..
+    } = gated_capture(&path).await;
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let root = slow.root_id();
+    timeout(Duration::from_secs(5), async {
+        let pending = client.watch_snapshot(&owner, root, ReadScope::Verified);
+        tokio::pin!(pending);
+        tokio::select! {
+            signal = entered => signal.unwrap(),
+            _ = &mut pending => panic!("registration bypassed gate"),
+        }
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Verified,
+                watch_child(root, 1),
+                WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(pending.await, Err(ReadError::Limit)));
+        assert_eq!(instance.write_callback_count(root), 0);
+    })
+    .await
+    .unwrap();
+    drop((client, stop));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+fn watch_child(root: &ID, i: usize) -> Entry {
+    Entry::builder(root.clone())
+        .add_parent(root.clone())
+        .set_height(1)
+        .set_subtree_data("data", i.to_le_bytes())
+        .build()
+        .unwrap()
+}
+
+fn assert_no_unbounded_frontier_reads(memory: &InMemory) {
+    let trace = memory.take_read_trace();
+    for selection in ["snapshot", "non_failed_snapshot", "verified_snapshot"] {
+        assert!(
+            !trace.contains(&ReadEvent::General(selection)),
+            "unbounded frontier selection: {selection}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sdk_watch_bodies_stay_bounded_after_repeated_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        server,
+        ..
+    } = gated_capture(&path).await;
+    let root = watched.root_id();
+    let backend = instance.require_local_engine().unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let clone = client.clone();
+    let scope = ReadScope::AllowUnverified;
+    let budget = Duration::from_secs(5);
+    let mut tips = Vec::new();
+    for i in 0..MAX_TIPS {
+        let entry = watch_child(root, i);
+        tips.push(entry.id());
+        backend.put(entry).await.unwrap();
+    }
+    let initial = Cut::new(tips);
+
+    let mut unread = Vec::new();
+    for i in 0..ACTIVE_WATCHES {
+        let stream = client.watch_snapshot(&owner, root, scope).await.unwrap();
+        assert_eq!(stream.initial().at.snapshot(), &initial);
+        assert_eq!(instance.write_callback_count(root), 1);
+        let extra = watch_child(root, MAX_TIPS + i);
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Unverified,
+                extra.clone(),
+                WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+        // Eviction must release the server registration before the SDK reads End.
+        assert_eq!(instance.write_callback_count(root), 0);
+        unread.push(stream);
+        instance
+            .put_entry(root, VerificationStatus::Failed, extra, WriteSource::Remote)
+            .await
+            .unwrap();
+    }
+
+    let error = timeout(budget, clone.watch_snapshot(&owner, root, scope))
+        .await
+        .expect("SDK must reject at capacity without waiting")
+        .err();
+    assert!(matches!(error, Some(ReadError::LocalLimit)), "{error:?}");
+    let captured = timeout(budget, clone.capture(&owner, root))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured.at.snapshot(), &Cut::from([root.clone()]));
+
+    drop(unread.pop().unwrap());
+    let after_drop = clone.watch_snapshot(&owner, root, scope).await.unwrap();
+    assert_eq!(after_drop.initial().at.snapshot(), &initial);
+
+    // Consuming End and trailers releases the body even if the watch handle stays alive.
+    let error = timeout(budget, unread[0].next_snapshot()).await.unwrap();
+    assert!(matches!(error, Err(ReadError::Limit)), "{error:?}");
+    let after_error = clone.watch_snapshot(&owner, root, scope).await.unwrap();
+    assert_eq!(after_error.initial().at.snapshot(), &initial);
+    assert_eq!(instance.write_callback_count(root), 2);
+    let error = timeout(budget, client.watch_snapshot(&owner, root, scope))
+        .await
+        .unwrap()
+        .err();
+    assert!(matches!(error, Some(ReadError::LocalLimit)), "{error:?}");
+
+    drop((unread, after_drop, after_error, clone, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(instance.write_callback_count(root), 0);
+}
+
+#[tokio::test]
+async fn diagnostic_watch_bounds_initial_and_live_frontiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        server,
+        ..
+    } = gated_capture(&path).await;
+    let root = watched.root_id();
+    let backend = instance.require_local_engine().unwrap();
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let budget = Duration::from_secs(5);
+    let mut tips = Vec::new();
+    for i in 0..MAX_TIPS {
+        let entry = watch_child(root, i);
+        tips.push(entry.id());
+        backend.put(entry).await.unwrap();
+    }
+
+    memory.start_read_trace();
+    let mut exact = client
+        .watch_snapshot(&owner, root, ReadScope::AllowUnverified)
+        .await
+        .unwrap();
+    assert_eq!(exact.initial().at.snapshot(), &Cut::new(tips));
+    let mut verified = client
+        .watch_snapshot(&owner, root, ReadScope::Verified)
+        .await
+        .unwrap();
+    assert_eq!(verified.initial().at.snapshot(), &Cut::from([root.clone()]));
+    assert_eq!(instance.write_callback_count(root), 2);
+
+    instance
+        .put_entry(
+            root,
+            VerificationStatus::Unverified,
+            watch_child(root, MAX_TIPS),
+            WriteSource::Remote,
+        )
+        .await
+        .expect("diagnostic overflow must not fail the write");
+    timeout(budget, async {
+        while instance.write_callback_count(root) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("overflow must release the callback before the SDK consumes Limit");
+    assert!(matches!(
+        timeout(budget, exact.next_snapshot()).await.unwrap(),
+        Err(ReadError::Limit)
+    ));
+    assert!(matches!(
+        client
+            .watch_snapshot(&owner, root, ReadScope::AllowUnverified)
+            .await,
+        Err(ReadError::Limit)
+    ));
+    assert_eq!(instance.write_callback_count(root), 1);
+
+    let next = watch_child(root, MAX_TIPS + 1);
+    let next_cut = Cut::from([next.id()]);
+    instance
+        .put_entry(
+            root,
+            VerificationStatus::Verified,
+            next,
+            WriteSource::Remote,
+        )
+        .await
+        .unwrap();
+    let update = timeout(budget, verified.next_snapshot())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.at.snapshot(), &next_cut);
+    assert_no_unbounded_frontier_reads(memory);
+
+    drop((exact, verified, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(instance.write_callback_count(root), 0);
+}
+
+#[tokio::test]
+async fn verified_watch_bounds_live_frontier_without_failing_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        server,
+        ..
+    } = gated_capture(&path).await;
+    let root = watched.root_id();
+    let backend = instance.require_local_engine().unwrap();
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let budget = Duration::from_secs(5);
+    let mut tips = Vec::new();
+    for i in 0..MAX_TIPS {
+        let entry = watch_child(root, i);
+        tips.push(entry.id());
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Verified,
+                entry,
+                WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+    }
+
+    memory.start_read_trace();
+    let mut verified = client
+        .watch_snapshot(&owner, root, ReadScope::Verified)
+        .await
+        .unwrap();
+    assert_eq!(verified.initial().at.snapshot(), &Cut::new(tips));
+    assert_eq!(instance.write_callback_count(root), 1);
+    instance
+        .put_entry(
+            root,
+            VerificationStatus::Verified,
+            watch_child(root, MAX_TIPS),
+            WriteSource::Remote,
+        )
+        .await
+        .expect("verified overflow must not fail the write");
+    timeout(budget, async {
+        while instance.write_callback_count(root) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("overflow must release the callback before the SDK consumes Limit");
+    assert!(matches!(
+        timeout(budget, verified.next_snapshot()).await.unwrap(),
+        Err(ReadError::Limit)
+    ));
+    assert_no_unbounded_frontier_reads(memory);
+
+    drop((verified, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn diagnostic_watch_updates_on_unverified_child_and_restores_failed_children_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        server,
+        ..
+    } = gated_capture(&path).await;
+    let root = watched.root_id();
+    let backend = instance.require_local_engine().unwrap();
+    let memory = backend.as_any().downcast_ref::<InMemory>().unwrap();
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let client = ReadClient::connect(&path).await.unwrap();
+    let budget = Duration::from_secs(5);
+    memory.start_read_trace();
+    let mut diagnostic = client
+        .watch_snapshot(&owner, root, ReadScope::AllowUnverified)
+        .await
+        .unwrap();
+    let parent = diagnostic.initial().clone();
+    assert_eq!(parent.at.snapshot(), &Cut::from([root.clone()]));
+    let child = watch_child(root, 0);
+    let child_cut = Cut::from([child.id()]);
+    instance
+        .put_entry(
+            root,
+            VerificationStatus::Unverified,
+            child.clone(),
+            WriteSource::Remote,
+        )
+        .await
+        .unwrap();
+    let update = timeout(budget, diagnostic.next_snapshot())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.at.snapshot(), &child_cut);
+    assert_eq!(update.at.scope(), ReadScope::AllowUnverified);
+
+    // Settle the same stored child to isolate frontier publication from auth validation.
+    instance
+        .put_entry(root, VerificationStatus::Failed, child, WriteSource::Remote)
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(budget, diagnostic.next_snapshot())
+            .await
+            .unwrap()
+            .unwrap(),
+        parent
+    );
+    assert_no_unbounded_frontier_reads(memory);
+
+    drop((diagnostic, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(instance.write_callback_count(root), 0);
+}
+
+#[tokio::test]
+async fn shutdown_releases_quiet_watch_and_cancels_pending_registration() {
+    for signal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("read.sock");
+        let GatedCapture {
+            instance,
+            owner,
+            watched,
+            slow,
+            server,
+            entered,
+            release,
+        } = gated_capture(&path).await;
+        let root = watched.root_id();
+        let admitted = Arc::new(tokio::sync::Notify::new());
+        let observed = admitted.clone();
+        let server = server.with_state_admission(Arc::new(move |_, _| {
+            observed.notify_one();
+            true
+        }));
+        let (stop, rx) = watch::channel(());
+        let task = tokio::spawn(server.run(rx));
+        let client = ReadClient::connect(&path).await.unwrap();
+        let budget = Duration::from_secs(5);
+        let mut quiet = client
+            .watch_snapshot(&owner, root, ReadScope::Verified)
+            .await
+            .unwrap();
+        timeout(budget, admitted.notified()).await.unwrap();
+        assert_eq!(instance.write_callback_count(root), 1);
+
+        // Keep registration unable to take the tree lock throughout shutdown.
+        let lock = instance.tree_lock(root);
+        let guard = lock.lock().await;
+        let mut pending = Box::pin(client.watch_snapshot(&owner, root, ReadScope::Verified));
+        tokio::select! {
+            _ = &mut pending => panic!("registration finished before shutdown"),
+            result = timeout(budget, admitted.notified()) => result.unwrap(),
+        }
+        let mut capture = Box::pin(client.capture(&owner, slow.root_id()));
+        tokio::select! {
+            result = &mut capture => panic!("Capture finished before gate: {result:?}"),
+            signal = timeout(budget, entered) => signal.unwrap().unwrap(),
+        }
+        if signal {
+            stop.send(()).unwrap();
+        } else {
+            drop(stop);
+        }
+        // Release the watch before the same-channel Capture is allowed to drain.
+        timeout(budget, async {
+            while instance.write_callback_count(root) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+        let captured = timeout(budget, capture).await.unwrap().unwrap();
+        assert_eq!(captured.database(), slow.root_id());
+        // Don't drive or drop either watch to make server exit possible.
+        timeout(budget, task)
+            .await
+            .expect("server did not shut down")
+            .unwrap()
+            .unwrap();
+        assert_eq!(instance.write_callback_count(root), 0);
+        assert!(matches!(
+            timeout(budget, pending).await.unwrap(),
+            Err(ReadError::Incomplete)
+        ));
+        assert!(matches!(
+            timeout(budget, quiet.next_snapshot()).await.unwrap(),
+            Err(ReadError::Incomplete)
+        ));
+        drop(guard);
+    }
+}
+
+#[tokio::test]
+async fn silent_uds_fails_pending_calls_and_requires_explicit_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read.sock");
+    let proxy_path = dir.path().join("proxy.sock");
+    let GatedCapture {
+        instance,
+        owner,
+        watched,
+        slow,
+        server,
+        entered,
+        release,
+    } = gated_capture(&path).await;
+    let (stop, rx) = watch::channel(());
+    let task = tokio::spawn(server.run(rx));
+    let listener = UnixListener::bind(&proxy_path).unwrap();
+    let (blackhole, pause) = oneshot::channel::<oneshot::Sender<()>>();
+    let destination = path.clone();
+    let proxy = tokio::spawn(async move {
+        let (mut downstream, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut upstream = UnixStream::connect(destination).await.unwrap();
+        tokio::select! {
+            result = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => panic!("transport closed before silence: {result:?}"),
+            ack = pause => ack.unwrap().send(()).unwrap(),
+        }
+        // Stop all traffic without dropping either socket. No EOF or
+        // synthetic status signals the loss of this connection.
+        std::future::pending::<()>().await;
+        drop((downstream, upstream));
+    });
+    let client = ReadClient::connect(&proxy_path).await.unwrap();
+    let root = watched.root_id();
+    let mut stream = client
+        .watch_snapshot(&owner, root, ReadScope::Verified)
+        .await
+        .unwrap();
+    let checkpoint = client.capture(&owner, root).await.unwrap();
+    assert_eq!(stream.initial(), &checkpoint);
+    let mut pending = Box::pin(client.capture(&owner, slow.root_id()));
+    let budget = Duration::from_secs(5);
+    tokio::select! {
+        result = &mut pending => panic!("Capture finished before gate: {result:?}"),
+        signal = timeout(budget, entered) => signal.unwrap().unwrap(),
+    }
+
+    // Replace the listener at the client's original path before freezing the
+    // existing connection. Route to the same producer so a reconnect could
+    // really work rather than fail a producer identity check.
+    std::fs::remove_file(&proxy_path).unwrap();
+    let listener = UnixListener::bind(&proxy_path).unwrap();
+    let (accepted, mut replacement_connection) = oneshot::channel();
+    let replacement = tokio::spawn(async move {
+        let (mut downstream, _) = listener.accept().await.unwrap();
+        accepted.send(()).unwrap();
+        let mut upstream = UnixStream::connect(path).await.unwrap();
+        tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await
+    });
+    let (ack, paused) = oneshot::channel();
+    blackhole.send(ack).unwrap();
+    timeout(budget, paused).await.unwrap().unwrap();
+    let tx = watched.new_transaction().await.unwrap();
+    tx.get_store::<crate::store::DocStore>("data")
+        .await
+        .unwrap()
+        .set("key", "during silence")
+        .await
+        .unwrap();
+    let missed = tx.commit().await.unwrap();
+    let (update, capture) = timeout(Duration::from_secs(25), async {
+        tokio::join!(stream.next_snapshot(), pending)
+    })
+    .await
+    .expect("silent transport outlasted the keepalive budget");
+    assert!(matches!(update, Err(ReadError::Incomplete)));
+    assert!(matches!(capture, Err(ReadError::Incomplete)));
+    assert!(matches!(
+        timeout(budget, client.capture(&owner, root)).await.unwrap(),
+        Err(ReadError::Incomplete)
+    ));
+    assert!(matches!(
+        replacement_connection.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    let processed = timeout(budget, async {
+        let fresh = ReadClient::connect(&proxy_path).await.unwrap();
+        (&mut replacement_connection).await.unwrap();
+        let restarted = fresh
+            .watch_snapshot(&owner, root, ReadScope::Verified)
+            .await
+            .unwrap();
+        let processed = fresh.capture(&owner, root).await.unwrap();
+        assert_eq!(restarted.initial(), &processed);
+        assert_eq!(processed.producer, checkpoint.producer);
+        processed
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        watched
+            .ids_added(checkpoint.at.snapshot(), processed.at.snapshot())
+            .await
+            .unwrap(),
+        vec![missed]
+    );
+    proxy.abort();
+    assert!(
+        timeout(budget, proxy)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled()
+    );
+    // Keep the original gated response parked until its relay is gone.
+    drop(release);
+    replacement.abort();
+    match timeout(budget, replacement).await.unwrap() {
+        Ok(result) => {
+            result.unwrap();
+        }
+        Err(err) => assert!(err.is_cancelled()),
+    }
+    drop((stream, client, stop));
+    timeout(budget, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(instance.write_callback_count(root), 0);
 }

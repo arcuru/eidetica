@@ -1,20 +1,21 @@
 //! Opt-in read-only service v1 over a Unix domain socket.
 //!
-//! This adapter does not replace `Instance::connect` or expose login, writes,
-//! watches or peer operations. Every read proves a caller-held signer. Results
-//! identify the serving incarnation within the locally trusted socket, not an
-//! independently authenticated remote or an independently verified replica.
+//! This adapter does not replace `Instance::connect` or expose login, writes
+//! or peer operations. Capture and opt-in snapshot watches each prove a
+//! caller-held signer. Results identify the serving incarnation within the
+//! locally trusted socket, not an independently authenticated remote or an
+//! independently verified replica.
 
 mod client;
 mod server;
 mod wire;
 
-pub use client::ReadClient;
+pub use client::{ReadClient, WatchStream};
 pub use server::ReadServer;
 
 use crate::{ID, state::ReadContext};
 
-/// Source and exact root cut of a read. Producer identity is local to this
+/// Source and exact root cut of a read or watch. Producer identity is local to this
 /// socket peer and server incarnation; it is not a portable trust credential.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
@@ -27,7 +28,7 @@ pub struct Source {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReadError {
-    #[error("daemon refused bounded Capture")]
+    #[error("daemon refused bounded read")]
     Refused,
     #[error("read permission or signer proof denied")]
     Denied,
@@ -37,6 +38,9 @@ pub enum ReadError {
     UnavailableHistory,
     #[error("unsupported read request or service revision")]
     Unsupported,
+    /// A local request bound or watch slot limit was reached. For slot
+    /// contention, retry after releasing a watch body. Oversized requests
+    /// must be reduced before retrying.
     #[error("local read limit exceeded")]
     LocalLimit,
     #[error("read resource limit exceeded")]

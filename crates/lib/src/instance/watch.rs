@@ -9,13 +9,27 @@ use tokio::{
 };
 
 use super::{AsyncWriteCallbackFn, CallbackId};
-use crate::{Database, Snapshot};
+use crate::{
+    Database, Snapshot,
+    backend::{BackendError, BackendImpl},
+    entry::ID,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WatchFailure {
+    Limit,
+    Empty,
+    Interrupted,
+}
+
+pub(super) type Invalidate = Box<dyn Fn(WatchFailure) + Send + Sync>;
 
 pub(super) struct PerDbCallbackEntry {
     pub(super) id: CallbackId,
     pub(super) database: Database,
     state: Mutex<Mailbox>,
-    task: AbortHandle,
+    task: Option<AbortHandle>,
+    stream: Option<(usize, Invalidate)>,
 }
 
 struct Mailbox {
@@ -24,29 +38,85 @@ struct Mailbox {
     latest: watch::Sender<Snapshot>,
 }
 
+/// The consuming half of the core mailbox: one non-replaceable initial cut
+/// followed by a single latest-wins slot. A streaming adapter does not need a
+/// callback task or a second notification queue.
+pub(crate) struct SnapshotReceiver {
+    first: Option<oneshot::Receiver<Snapshot>>,
+    updates: watch::Receiver<Snapshot>,
+}
+
+impl SnapshotReceiver {
+    pub(crate) async fn next(&mut self) -> Option<Snapshot> {
+        if let Some(first) = &mut self.first {
+            let result = first.await.ok();
+            self.first = None;
+            return result;
+        }
+        self.updates.changed().await.ok()?;
+        Some(self.updates.borrow_and_update().clone())
+    }
+}
+
+impl Mailbox {
+    fn channel() -> (Self, SnapshotReceiver) {
+        let (initial, first) = oneshot::channel();
+        let (latest, updates) = watch::channel(Snapshot::EMPTY);
+        (
+            Self {
+                last: None,
+                initial: Some(initial),
+                latest,
+            },
+            SnapshotReceiver {
+                first: Some(first),
+                updates,
+            },
+        )
+    }
+}
+
 impl PerDbCallbackEntry {
     pub(super) fn new(
         id: CallbackId,
         database: Database,
         callback: AsyncWriteCallbackFn,
     ) -> Arc<Self> {
-        let (initial, first) = oneshot::channel();
-        let (latest, updates) = watch::channel(Snapshot::EMPTY);
-        let task = tokio::spawn(run(database.clone(), callback, first, updates)).abort_handle();
+        let (state, snapshots) = Mailbox::channel();
+        let task = tokio::spawn(run(database.clone(), callback, snapshots)).abort_handle();
         Arc::new(Self {
             id,
             database,
-            state: Mutex::new(Mailbox {
-                last: None,
-                initial: Some(initial),
-                latest,
-            }),
-            task,
+            state: Mutex::new(state),
+            task: Some(task),
+            stream: None,
         })
     }
 
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(super) fn for_stream(
+        id: CallbackId,
+        database: Database,
+        initial: Snapshot,
+        max_tips: usize,
+        invalidate: Invalidate,
+    ) -> (Arc<Self>, SnapshotReceiver) {
+        let (state, receiver) = Mailbox::channel();
+        let entry = Arc::new(Self {
+            id,
+            database,
+            state: Mutex::new(state),
+            task: None,
+            stream: Some((max_tips, invalidate)),
+        });
+        entry.offer(initial);
+        (entry, receiver)
+    }
+
     pub(super) fn cancel(&self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 
     /// Called in tree order (or wire order for a remote registration).
@@ -66,25 +136,140 @@ impl PerDbCallbackEntry {
     }
 }
 
+/// Own the lock from before the first possible commit until publication.
+/// An error or cancelled future can leave durable changes behind, so a
+/// stream must not survive an abandoned publication as if it were current.
+pub(crate) struct Publication {
+    pub(super) _lock: tokio::sync::OwnedMutexGuard<()>,
+    pub(super) caller: oneshot::Sender<()>,
+    pub(super) entries: super::PerDbCallbackVec,
+    pub(super) dirty: bool,
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        for entry in &self.entries {
+            if let Some((_, invalidate)) = &entry.stream {
+                invalidate(WatchFailure::Interrupted);
+            }
+        }
+    }
+}
+
+impl Publication {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.caller.is_closed()
+    }
+
+    /// A stalled verification read need not outlive the caller. Never use this
+    /// for mutations, publication of a committed prefix, or its sync hooks.
+    pub(crate) async fn read<T>(
+        &mut self,
+        read: impl Future<Output = crate::Result<T>>,
+    ) -> crate::Result<T> {
+        tokio::select! {
+            biased;
+            () = self.caller.closed() => Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into()),
+            result = read => result,
+        }
+    }
+
+    pub(crate) async fn mutate(
+        &mut self,
+        mutation: impl Future<Output = crate::Result<()>>,
+    ) -> crate::Result<()> {
+        // Validation may have yielded since the last cancellation check.
+        // Once started, though, never race a mutation against caller loss.
+        if self.cancelled() {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        self.dirty = true;
+        mutation.await
+    }
+
+    pub(super) async fn publish(
+        &mut self,
+        backend: &dyn BackendImpl,
+        tree: &ID,
+    ) -> crate::Result<()> {
+        let mut result = Ok(());
+        for diagnostic in [false, true] {
+            let limit = self
+                .entries
+                .iter()
+                .filter(|e| e.database.includes_unverified() == diagnostic)
+                .find_map(|e| e.stream.as_ref().map(|s| s.0));
+            if let Some(limit) = limit {
+                // Socket registrations share one cap. Never enlist the native
+                // unbounded read or clone its result into a socket mailbox.
+                let cut = if diagnostic {
+                    backend.non_failed_snapshot_bounded(tree, limit).await
+                } else {
+                    backend.verified_snapshot_bounded(tree, limit).await
+                };
+                for entry in self
+                    .entries
+                    .iter()
+                    .filter(|e| e.database.includes_unverified() == diagnostic)
+                {
+                    let Some((max, invalidate)) = &entry.stream else {
+                        continue;
+                    };
+                    match &cut {
+                        Ok(snapshot) if snapshot.is_empty() => invalidate(WatchFailure::Empty),
+                        Ok(snapshot) if snapshot.len() > *max => invalidate(WatchFailure::Limit),
+                        Ok(snapshot) => entry.offer(snapshot.clone()),
+                        Err(crate::Error::Backend(err))
+                            if matches!(
+                                **err,
+                                BackendError::VerifiedFrontierTooLarge { .. }
+                                    | BackendError::NonFailedFrontierTooLarge { .. }
+                            ) =>
+                        {
+                            invalidate(WatchFailure::Limit)
+                        }
+                        Err(_) => invalidate(WatchFailure::Interrupted),
+                    }
+                }
+            }
+            let native = |e: &Arc<PerDbCallbackEntry>| {
+                e.database.includes_unverified() == diagnostic && e.stream.is_none()
+            };
+            if self.entries.iter().any(native) {
+                let cut = if diagnostic {
+                    backend.non_failed_snapshot(tree).await
+                } else {
+                    backend.verified_snapshot(tree).await
+                };
+                match cut {
+                    Ok(snapshot) => self
+                        .entries
+                        .iter()
+                        .filter(|e| native(e))
+                        .for_each(|entry| entry.offer(snapshot.clone())),
+                    Err(error) => result = result.and(Err(error)),
+                }
+            }
+        }
+        self.entries.clear();
+        result
+    }
+}
+
 impl Drop for PerDbCallbackEntry {
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
-async fn run(
-    database: Database,
-    callback: AsyncWriteCallbackFn,
-    initial: oneshot::Receiver<Snapshot>,
-    mut updates: watch::Receiver<Snapshot>,
-) {
-    let Ok(mut snapshot) = initial.await else {
-        return;
-    };
+async fn run(database: Database, callback: AsyncWriteCallbackFn, mut snapshots: SnapshotReceiver) {
     // JoinSet both contains user panics and aborts an in-flight closure if
     // cancellation drops this worker. No callback tasks outlive registration.
     let mut calls = JoinSet::new();
-    loop {
+    while let Some(snapshot) = snapshots.next().await {
         let Ok(instance) = database.instance() else {
             return;
         };
@@ -102,10 +287,6 @@ async fn run(
                 tracing::error!(tree_id = %database.root_id(), ?result, "Snapshot callback failed")
             }
         }
-        if updates.changed().await.is_err() {
-            return;
-        }
-        snapshot = updates.borrow_and_update().clone();
     }
 }
 
@@ -116,6 +297,121 @@ mod tests {
         Instance, NewAccount, auth::crypto::PrivateKey, backend::database::InMemory, crdt::Doc,
         entry::ID,
     };
+
+    #[tokio::test]
+    async fn snapshot_watch_cancelled_writer_remains_bounded_through_sync_hook() {
+        use crate::{Entry, Error, WriteSource, backend::VerificationStatus};
+        use tokio::{sync::Notify, time::timeout};
+
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("watch"))
+                .await
+                .unwrap();
+        let db = Database::create(&instance, PrivateKey::generate(), Doc::new())
+            .await
+            .unwrap();
+        let root = db.root_id();
+        let slots = &instance.inner.publications;
+        let capacity = slots.available_permits();
+        let reserved = slots.try_acquire_many(capacity as u32 - 1).unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        instance.register_global_write_callback({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_, _| {
+                entered.notify_one();
+                let release = release.clone();
+                async move {
+                    release.notified().await;
+                    Ok(())
+                }
+            }
+        });
+        let child = |value| {
+            Entry::builder(root.clone())
+                .add_parent(root.clone())
+                .set_height(1)
+                .set_subtree_data("data", [value])
+                .build()
+                .unwrap()
+        };
+        let budget = std::time::Duration::from_secs(5);
+        let mut write = Box::pin(instance.put_entry(
+            root,
+            VerificationStatus::Verified,
+            child(1),
+            WriteSource::Local,
+        ));
+        tokio::select! {
+            result = &mut write => panic!("returned before hook completed: {result:?}"),
+            result = timeout(budget, entered.notified()) => result.unwrap(),
+        }
+        drop(write);
+        let next = child(2);
+        let id = next.id();
+        let result = timeout(
+            budget,
+            instance.put_entry(
+                root,
+                VerificationStatus::Unverified,
+                next.clone(),
+                WriteSource::Remote,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(
+            instance
+                .require_local_engine()
+                .unwrap()
+                .get(&id)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+        drop(reserved);
+        // The caller is gone and the tree unlocked, but the hook can still
+        // enqueue sync work. Shutdown must wait without reserving capacity
+        // that the hook may itself need.
+        let mut drain = Box::pin(instance.drain_publications());
+        assert!(
+            futures_util::poll!(&mut drain).is_pending(),
+            "drained before detached hook finished"
+        );
+        // Inbound sync is still accepting publications. A later operation
+        // must not extend this drain, even if another drain starts as well.
+        let guard = instance.tree_lock(root).lock_owned().await;
+        let late_release = Arc::new(Notify::new());
+        let gate = late_release.clone();
+        let mut late =
+            Box::pin(
+                instance.run_publication(guard, root, move |_, _guard| async move {
+                    gate.notified().await;
+                    Ok(())
+                }),
+            );
+        assert!(futures_util::poll!(&mut late).is_pending());
+        let mut second = Box::pin(instance.drain_publications());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        release.notify_one();
+        timeout(budget, drain).await.unwrap();
+        assert!(futures_util::poll!(&mut second).is_pending());
+        late_release.notify_one();
+        timeout(budget, late).await.unwrap().unwrap();
+        timeout(budget, second).await.unwrap();
+        assert_eq!(slots.available_permits(), capacity);
+        instance
+            .put_entry(
+                root,
+                VerificationStatus::Unverified,
+                next,
+                WriteSource::Remote,
+            )
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn snapshot_watch_mailbox_suppresses_unchanged_and_retains_only_latest() {

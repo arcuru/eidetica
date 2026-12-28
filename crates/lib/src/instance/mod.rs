@@ -70,6 +70,9 @@ pub(crate) struct CallbackId(pub(crate) u64);
 
 mod watch;
 use watch::PerDbCallbackEntry;
+pub(crate) use watch::Publication;
+#[cfg(all(unix, feature = "service-read-v1"))]
+pub(crate) use watch::{SnapshotReceiver, WatchFailure};
 type PerDbCallbackVec = Vec<Arc<PerDbCallbackEntry>>;
 
 // Internal write hooks are not application watches. Sync owns its checkpoints
@@ -186,6 +189,15 @@ pub(crate) struct InstanceInternal {
     /// Serialize tree mutation, selected-frontier publication and registration.
     /// No guard is held while invoking or awaiting application callbacks.
     tree_locks: Mutex<HashMap<ID, Arc<tokio::sync::Mutex<()>>>>,
+    /// Bounds owned publication tasks, including hooks after tree unlock.
+    publications: Arc<tokio::sync::Semaphore>,
+    /// One receiver per permit owner. Only the last generation admits new
+    /// publications; earlier ones remain visible to overlapping drains.
+    active_publications: Mutex<Vec<tokio::sync::watch::Sender<()>>>,
+}
+
+fn publication_budget() -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(256))
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -742,6 +754,8 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            publications: publication_budget(),
+            active_publications: Mutex::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -938,6 +952,8 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            publications: publication_budget(),
+            active_publications: Mutex::default(),
         });
         Ok(Self { inner })
     }
@@ -994,6 +1010,8 @@ impl Instance {
                 global_write_callbacks: Mutex::new(Vec::new()),
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
+                publications: publication_budget(),
+                active_publications: Mutex::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1027,6 +1045,8 @@ impl Instance {
             global_write_callbacks: Mutex::new(Vec::new()),
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
+            publications: publication_budget(),
+            active_publications: Mutex::default(),
         });
 
         let instance = Self { inner };
@@ -1450,6 +1470,29 @@ impl Instance {
         self.inner.sync.get().map(Arc::clone)
     }
 
+    /// Wait for publications active at first poll and their internal sync
+    /// hooks, even when the submitting task has gone away. This does not wait
+    /// for later admissions or application watch callbacks. At shutdown, stop
+    /// local writers first and bound the wait before calling [`Self::flush_sync`].
+    pub async fn drain_publications(&self) {
+        let pending = {
+            let mut generations = self
+                .inner
+                .active_publications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // Keep at most one generation per active permit plus the new one.
+            // Never reserve permits: hooks can themselves submit writes.
+            generations.retain(|generation| !generation.is_closed());
+            let pending = generations.clone();
+            generations.push(tokio::sync::watch::Sender::new(()));
+            pending
+        };
+        for generation in pending {
+            generation.closed().await;
+        }
+    }
+
     /// Flush all pending sync operations.
     ///
     /// This is a convenience method that processes all queued entries and
@@ -1487,16 +1530,38 @@ impl Instance {
         let id = CallbackId(self.inner.next_callback_id.fetch_add(1, Ordering::Relaxed));
         let cb: AsyncWriteCallbackFn =
             Arc::new(move |snapshot, database| Box::pin(callback(snapshot, database)));
-        let tree = database.root_id().clone();
         let entry = PerDbCallbackEntry::new(id, database, cb);
+        self.install_watch(entry);
+        id
+    }
+
+    /// Register an authorized local stream under the tree lock, using its
+    /// already selected initial cut. The caller owns the unregister guard.
+    #[cfg(all(unix, feature = "service-read-v1"))]
+    pub(crate) fn register_snapshot_watch(
+        &self,
+        database: Database,
+        initial: Snapshot,
+        max_tips: usize,
+        invalidate: watch::Invalidate,
+    ) -> (WriteCallback, SnapshotReceiver) {
+        let id = CallbackId(self.inner.next_callback_id.fetch_add(1, Ordering::Relaxed));
+        let guard =
+            WriteCallback::new_per_database(self.downgrade(), database.root_id().clone(), id);
+        let (entry, receiver) =
+            PerDbCallbackEntry::for_stream(id, database, initial, max_tips, invalidate);
+        self.install_watch(entry);
+        (guard, receiver)
+    }
+
+    fn install_watch(&self, entry: Arc<PerDbCallbackEntry>) {
         self.inner
             .write_callbacks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .entry(tree)
+            .entry(entry.database.root_id().clone())
             .or_default()
             .push(entry);
-        id
     }
 
     /// Purpose-built internal hook for sync; never an application event payload.
@@ -1575,6 +1640,11 @@ impl Instance {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn publication_slots(&self) -> &tokio::sync::Semaphore {
+        &self.inner.publications
+    }
+
     /// Write an entry to the backend and dispatch callbacks.
     ///
     /// This is the central coordination point for all entry writes in the system.
@@ -1591,6 +1661,10 @@ impl Instance {
     /// `source`: the daemon stages the entry for its own verification and
     /// acknowledges it only if `Verified`. A verification error is not a
     /// rollback. See [`crate::Database::insert_raw`].
+    ///
+    /// At publication capacity, a local write returns `WouldBlock` before
+    /// storage. Retry after other writes finish. A daemon admits staging and
+    /// verification separately, so a busy verifier can leave a staged entry.
     ///
     /// # Arguments
     /// * `tree_id` - The root ID of the database being written to
@@ -1613,6 +1687,18 @@ impl Instance {
             .await
     }
 
+    fn validate_entry_for_tree(tree_id: &ID, entry: &Entry) -> Result<()> {
+        // The backend indexes entries by their own root, not the caller's tree.
+        if entry.root().as_ref().unwrap_or_else(|| entry.id_ref()) != tree_id {
+            return Err(BackendError::EntryNotInTree {
+                entry_id: entry.id(),
+                tree_id: tree_id.clone(),
+            }
+            .into());
+        }
+        entry.validate()
+    }
+
     /// Write an entry while the caller holds this tree's write lock.
     pub(crate) async fn put_entry_under_tree_lock(
         &self,
@@ -1622,21 +1708,28 @@ impl Instance {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()> {
-        self.backend()
-            .write_entry(verification, entry, source)
-            .await?;
-        // Connected writes are published only by the daemon. Locally even
-        // Unverified/Failed insertion can change an opt-in selected frontier.
-        if self.backend().local_engine().is_some() {
-            self.publish_write(
-                guard,
-                tree_id,
-                source,
-                verification == VerificationStatus::Verified,
-            )
-            .await?;
+        Self::validate_entry_for_tree(tree_id, &entry)?;
+        let backend = self.backend().clone();
+        // Connected writes are published only by the daemon.
+        if backend.local_engine().is_none() {
+            return backend.write_entry(verification, entry, source).await;
         }
-        Ok(())
+        let tree = tree_id.clone();
+        self.run_publication(guard, tree_id, move |instance, mut guard| async move {
+            guard
+                .mutate(backend.write_entry(verification, entry, source))
+                .await?;
+            // Even Unverified/Failed insertion can change an opt-in frontier.
+            instance
+                .publish_write(
+                    guard,
+                    &tree,
+                    source,
+                    verification == VerificationStatus::Verified,
+                )
+                .await
+        })
+        .await
     }
 
     /// Store a batch as Unverified, publish any opt-in frontier change, then
@@ -1664,16 +1757,9 @@ impl Instance {
         tree_id: &ID,
         entries: Vec<Entry>,
     ) -> Result<crate::database::VerifyReport> {
-        // Validate the entire envelope before the first write. The backend files
-        // entries under their own root, not under this caller-supplied tree.
+        // Reject invalid batches before any write or publication can begin.
         for entry in &entries {
-            if entry.root().unwrap_or_else(|| entry.id()) != *tree_id {
-                return Err(BackendError::EntryNotInTree {
-                    entry_id: entry.id(),
-                    tree_id: tree_id.clone(),
-                }
-                .into());
-            }
+            Self::validate_entry_for_tree(tree_id, entry)?;
         }
         if entries.is_empty() {
             return Ok(crate::database::VerifyReport::default());
@@ -1681,26 +1767,29 @@ impl Instance {
 
         // Store the batch under the tree lock; release before calling
         // `verify`, which acquires its own lock for verification and publication.
-        {
-            let guard = self.tree_lock(tree_id).lock_owned().await;
+        let guard = self.tree_lock(tree_id).lock_owned().await;
+        let tree = tree_id.clone();
+        self.run_publication(guard, tree_id, move |instance, mut guard| async move {
             let mut count = 0;
             let mut ingestion = Ok(());
             for entry in entries {
-                if let Err(error) = self.backend().put(entry).await {
+                if let Err(error) = guard.mutate(instance.backend().put(entry)).await {
                     ingestion = Err(error);
                     break;
                 }
                 count += 1;
             }
             let publication = if count > 0 {
-                self.publish_write(guard, tree_id, WriteSource::Remote, false)
+                instance
+                    .publish_write(guard, &tree, WriteSource::Remote, false)
                     .await
             } else {
                 Ok(())
             };
             // Report the storage error even if publication also failed.
-            ingestion.and(publication)?;
-        };
+            ingestion.and(publication)
+        })
+        .await?;
 
         // Run verify inline. `Database::verify` walks the Unverified
         // region in O(K), promotes whatever can be settled, and fires
@@ -1760,16 +1849,31 @@ impl Instance {
             .await
     }
 
-    /// Publish retained selected frontiers under the tree lock, then release
-    /// it before running internal hooks. Application workers cross the lock
-    /// boundary independently before invoking user callbacks.
-    pub(crate) async fn publish_write(
+    /// A submitted COMMIT cannot be recalled. Keep one owner from mutation
+    /// through publication and hook completion, even if the waiter disappears.
+    /// Never queue a task waiting for the tree lock or wait for capacity while
+    /// holding it: a running hook may itself need this tree.
+    pub(crate) async fn run_publication<T, F>(
         &self,
         guard: tokio::sync::OwnedMutexGuard<()>,
         tree_id: &ID,
-        source: WriteSource,
-        run_hooks: bool,
-    ) -> Result<()> {
+        run: impl FnOnce(Self, watch::Publication) -> F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let permit = self
+            .inner
+            .publications
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "too many concurrent tree publications",
+                )
+            })?;
         let entries = self
             .inner
             .write_callbacks
@@ -1778,27 +1882,50 @@ impl Instance {
             .get(tree_id)
             .cloned()
             .unwrap_or_default();
-        let backend = self.require_local_engine()?;
-        let watch_result = async {
-            let mut verified = None;
-            let mut non_failed = None;
-            for entry in entries {
-                let selected = if entry.database.includes_unverified() {
-                    if non_failed.is_none() {
-                        non_failed = Some(backend.non_failed_snapshot(tree_id).await?);
-                    }
-                    non_failed.as_ref().unwrap()
-                } else {
-                    if verified.is_none() {
-                        verified = Some(backend.verified_snapshot(tree_id).await?);
-                    }
-                    verified.as_ref().unwrap()
-                };
-                entry.offer(selected.clone());
+        let (caller, _waiter) = tokio::sync::oneshot::channel();
+        let publication = watch::Publication {
+            _lock: guard,
+            caller,
+            entries,
+            dirty: false,
+        };
+        // Register before spawning: shutdown can outlive the waiter even
+        // before the runtime polls the owned operation for the first time.
+        let active = {
+            let mut generations = self
+                .inner
+                .active_publications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if generations.is_empty() {
+                generations.push(tokio::sync::watch::Sender::new(()));
             }
-            Ok(())
-        }
-        .await;
+            generations.last().unwrap().subscribe()
+        };
+        let operation = run(self.clone(), publication);
+        tokio::spawn(async move {
+            let _active = active;
+            let _permit = permit;
+            operation.await
+        })
+        .await
+        .map_err(|error| BackendError::StateInconsistency {
+            reason: format!("Tree mutation interrupted: {error}"),
+        })?
+    }
+
+    /// Publish retained selected frontiers under the tree lock, then release
+    /// it before running internal hooks. Application workers cross the lock
+    /// boundary independently before invoking user callbacks.
+    pub(crate) async fn publish_write(
+        &self,
+        mut guard: watch::Publication,
+        tree_id: &ID,
+        source: WriteSource,
+        run_hooks: bool,
+    ) -> Result<()> {
+        let backend = self.require_local_engine()?;
+        let watch_result = guard.publish(backend.as_ref(), tree_id).await;
         drop(guard);
         // Watch reads can fail after the write commits. Still notify sync of eligible writes.
         if run_hooks {

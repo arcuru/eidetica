@@ -900,6 +900,15 @@ pub async fn put(backend: &SqlxBackend, entry: Entry) -> Result<()> {
     update_tips_for_entry(backend, &mut tx, &tree_id, &entry).await?;
     super::non_failed::inserted(&mut tx, &tree_id, &entry).await?;
 
+    #[cfg(test)]
+    {
+        let pause = backend.pause_put_commit.lock().unwrap().take();
+        if let Some(ready) = pause {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let _ = ready.send(release);
+            let _ = wait.await;
+        }
+    }
     tx.commit()
         .await
         .sql_context("Failed to commit transaction")?;
