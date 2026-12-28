@@ -1,5 +1,7 @@
 //! Demonstrate concurrent offline writes and manual signed-entry exchange, not transport sync.
 
+use std::collections::HashSet;
+
 use eidetica::{
     Database, Entry, ID, Instance, NewAccount, Result, WriteSource,
     auth::crypto::generate_keypair,
@@ -12,9 +14,25 @@ const STORE: &str = "notes";
 const KEY: &str = "color";
 const LEFT: &str = "blue";
 const RIGHT: &str = "green";
+const CLAIMS: &str = "claims";
+const RESOURCE: &str = "projector";
+const LEFT_CLAIM: &str = "claim-02";
+const RIGHT_CLAIM: &str = "claim-01";
+
+type Claim = (String, String); // (command key, resource)
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Accepted,
+    Taken,
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    run_merge_lab().await
+}
+
+async fn run_merge_lab() -> Result<()> {
     let (left_instance, _) =
         Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("left"))
             .await?;
@@ -39,8 +57,8 @@ async fn main() -> Result<()> {
     verify_received(&right).await?;
 
     // Both writes build on the shared root without seeing each other.
-    let left_commit = write_color(&left, LEFT).await?;
-    let right_commit = write_color(&right, RIGHT).await?;
+    let left_commit = write_offline(&left, LEFT, LEFT_CLAIM).await?;
+    let right_commit = write_offline(&right, RIGHT, RIGHT_CLAIM).await?;
     let left_entries = left.get_tip_entries().await?;
     let right_entries = right.get_tip_entries().await?;
     let left_before = observe("before left", &left, &left_entries).await?;
@@ -52,6 +70,22 @@ async fn main() -> Result<()> {
         (vec![right_commit.clone()], Value::from(RIGHT))
     );
     assert_ne!(left_before, right_before, "offline mismatch control");
+
+    let left_claims = read_claims(&left).await?;
+    let right_claims = read_claims(&right).await?;
+    assert_eq!(left_claims, [(LEFT_CLAIM.to_owned(), RESOURCE.to_owned())]);
+    assert_eq!(
+        right_claims,
+        [(RIGHT_CLAIM.to_owned(), RESOURCE.to_owned())]
+    );
+    let left_receipts = replay_claims(&left_claims);
+    let right_receipts = replay_claims(&right_claims);
+    assert_eq!(left_receipts, [(LEFT_CLAIM, Outcome::Accepted)]);
+    assert_eq!(right_receipts, [(RIGHT_CLAIM, Outcome::Accepted)]);
+    assert_ne!(left_receipts, right_receipts, "different local winners");
+    println!("Claim replay for {RESOURCE} (ascending command key):");
+    println!("before left, provisional claims: {left_receipts:?}");
+    println!("before right, provisional claims: {right_receipts:?}");
 
     for entry in left_entries {
         right.insert_raw(entry).await?;
@@ -72,16 +106,81 @@ async fn main() -> Result<()> {
     println!(
         "PASS: offline mismatch detected; both original tips and one common value after exchange"
     );
+
+    // The explicit keys in this fixture make claim-01 the expected winner,
+    // independently of the replay implementation and the color winner.
+    let expected = [
+        (RIGHT_CLAIM, Outcome::Accepted),
+        (LEFT_CLAIM, Outcome::Taken),
+    ];
+    for (label, db) in [("left", &left), ("right", &right)] {
+        let mut claims = read_claims(db).await?;
+        assert_eq!(claims.len(), 2);
+        assert!(claims.contains(&left_claims[0]));
+        assert!(claims.contains(&right_claims[0]));
+
+        let receipts = replay_claims(&claims);
+        assert_eq!(receipts, expected);
+        println!("after {label}, provisional claims: {receipts:?}");
+
+        claims.reverse();
+        assert_eq!(replay_claims(&claims), expected, "reversed input");
+        claims.retain(|(key, _)| key != RIGHT_CLAIM);
+        assert_eq!(
+            replay_claims(&claims),
+            [(LEFT_CLAIM, Outcome::Accepted)],
+            "withholding claim-01 changes the winner"
+        );
+    }
+    println!(
+        "PASS: both claims retained; receipts agree in either input order and change without the winner"
+    );
     Ok(())
 }
 
-async fn write_color(db: &Database, color: &str) -> Result<ID> {
+async fn write_offline(db: &Database, color: &str, claim_key: &str) -> Result<ID> {
     let tx = db.new_transaction().await?;
     tx.get_store::<DocStore>(STORE)
         .await?
         .set(KEY, color)
         .await?;
+    tx.get_store::<DocStore>(CLAIMS)
+        .await?
+        .set_literal(claim_key, RESOURCE)
+        .await?;
     tx.commit().await
+}
+
+async fn read_claims(db: &Database) -> Result<Vec<Claim>> {
+    let doc = db
+        .get_store_viewer::<DocStore>(CLAIMS)
+        .await?
+        .get_all()
+        .await?;
+    Ok(doc
+        .iter()
+        .map(|(key, value)| {
+            let resource = value.as_text().expect("fixture claim must name a resource");
+            (key.clone(), resource.to_owned())
+        })
+        .collect())
+}
+
+fn replay_claims(claims: &[Claim]) -> Vec<(&str, Outcome)> {
+    let mut ordered: Vec<_> = claims.iter().collect();
+    ordered.sort_unstable_by_key(|(key, _)| key.as_str());
+    let mut claimed = HashSet::new();
+    ordered
+        .into_iter()
+        .map(|(key, resource)| {
+            let outcome = if claimed.insert(resource) {
+                Outcome::Accepted
+            } else {
+                Outcome::Taken
+            };
+            (key.as_str(), outcome)
+        })
+        .collect()
 }
 
 async fn verify_received(db: &Database) -> Result<()> {
@@ -110,4 +209,9 @@ async fn observe(label: &str, db: &Database, entries: &[Entry]) -> Result<(Vec<I
         .join(", ");
     println!("{label}: tips=[{tip_ids}] {KEY}={value:?}");
     Ok((tips, value))
+}
+
+#[tokio::test]
+async fn offline_claims_keep_both_intents() -> Result<()> {
+    run_merge_lab().await
 }
