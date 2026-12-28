@@ -80,7 +80,10 @@ pub(crate) enum Authority<'a, 'b> {
     Committed(&'a crate::Instance),
     Indexed(&'a mut IndexedAuthority<'b>),
     #[cfg(all(unix, feature = "service-read-v1"))]
-    Bounded(&'a crate::Instance, crate::state::bounded::CaptureBudget),
+    Bounded(
+        &'a crate::Instance,
+        &'a mut crate::state::bounded::CaptureBudget,
+    ),
 }
 
 pub(crate) async fn resolve_permission(
@@ -174,14 +177,8 @@ pub(crate) async fn resolve_permission(
                         .await?
                 }
                 #[cfg(all(unix, feature = "service-read-v1"))]
-                Authority::Bounded(instance, mut budget) => resolver
-                    .resolve_bounded_committed_path(
-                        path,
-                        hint,
-                        auth_settings,
-                        instance,
-                        &mut budget,
-                    )
+                Authority::Bounded(instance, budget) => resolver
+                    .resolve_bounded_committed_path(path, hint, auth_settings, instance, budget)
                     .await
                     .map_err(|e| match e {
                         Error::State(_) => e,

@@ -4,6 +4,7 @@ use crate::{
         DelegationStep, KeyHint, PublicKey, SigKey,
         validation::delegation::{MAX_DELEGATION_STEPS, MAX_DELEGATION_TIPS},
     },
+    state::{ComputedDoc, ReadContext, ReadScope},
 };
 
 use super::ReadError;
@@ -18,7 +19,10 @@ pub(super) mod pb {
 pub(super) use pb::*;
 
 pub(super) const REVISION: u32 = 1;
-pub(super) const MESSAGE_BYTES: usize = 128 * 1024;
+pub(super) const STATE: &str = "state-v1";
+pub(super) const CHUNK_BYTES: usize = 64 * 1024;
+pub(super) const MESSAGE_BYTES: usize = 2 * CHUNK_BYTES;
+pub(super) const OBJECT_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_TIPS: usize = 64;
 pub(super) const ACTIVE_READS: usize = 4;
 
@@ -97,6 +101,12 @@ pub(super) struct Plan {
     pub database: ID,
     pub key: PublicKey,
     pub identity: SigKey,
+    pub operation: Operation,
+}
+
+pub(super) enum Operation {
+    Capture,
+    State { at: Cut, store: String },
 }
 
 impl Plan {
@@ -112,12 +122,24 @@ impl Plan {
         };
 
         // Unshipped and unknown operation tags decode to an absent operation.
-        if request.revision != REVISION
-            || !request.require.is_empty()
-            || !matches!(request.operation, Some(query::Operation::Capture(_)))
-        {
+        if request.revision != REVISION {
             return Err(ReadError::Unsupported);
         }
+        let operation = match request.operation {
+            Some(query::Operation::Capture(_)) if request.require.is_empty() => Operation::Capture,
+            Some(query::Operation::State(state))
+                if request.require == [STATE]
+                    && state.projection == ComputedDoc::PROJECTION
+                    && !state.store.is_empty()
+                    && state.store.len() <= 256 =>
+            {
+                Operation::State {
+                    at: cut(state.at.as_ref())?,
+                    store: state.store,
+                }
+            }
+            _ => return Err(ReadError::Unsupported),
+        };
         let database = id(&request.database)?;
         let key =
             PublicKey::from_prefixed_string(&request.public_key).map_err(|_| ReadError::Denied)?;
@@ -154,6 +176,7 @@ impl Plan {
             database,
             key,
             identity,
+            operation,
         })
     }
 
@@ -186,16 +209,39 @@ impl Plan {
         for step in path {
             field(&mut dst, step.tree.to_string().as_bytes());
         }
-        dst.push(1); // Capture has no caller-supplied fields.
+        match &self.operation {
+            Operation::Capture => dst.push(1),
+            Operation::State { at, store } => {
+                dst.push(2);
+                field(&mut dst, store.as_bytes());
+                field(&mut dst, ComputedDoc::PROJECTION.as_bytes());
+                dst.extend_from_slice(&(at.len() as u32).to_be_bytes());
+                for tip in at {
+                    field(&mut dst, tip.to_string().as_bytes());
+                }
+            }
+        }
         dst
     }
 
-    pub fn wire_context(&self, producer: [u8; 16], at: &Cut) -> Context {
+    pub fn context(&self, at: &Cut) -> ReadContext {
+        ReadContext::at(self.database.clone(), at.clone(), ReadScope::Verified)
+    }
+
+    pub fn wire_context(&self, producer: [u8; 16], captured: &Cut) -> Context {
+        let (at, format, store, projection) = match &self.operation {
+            Operation::Capture => (captured, Format::Snapshot, "", ""),
+            Operation::State { at, store } => {
+                (at, Format::Doc, store.as_str(), ComputedDoc::PROJECTION)
+            }
+        };
         Context {
             producer: producer.to_vec(),
             database: self.database.to_string(),
             at: Some(snapshot(at)),
-            format: Format::Snapshot.into(),
+            format: format.into(),
+            store: store.to_owned(),
+            projection: projection.to_owned(),
         }
     }
 }

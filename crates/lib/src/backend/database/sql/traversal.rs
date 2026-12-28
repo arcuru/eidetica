@@ -5,7 +5,9 @@
 
 use std::collections::HashSet;
 
-use crate::backend::{MAX_OBSERVED_MAIN_TIPS, MAX_OBSERVED_STORE_TIPS, errors::BackendError};
+use crate::backend::{
+    BoundaryLimit, MAX_OBSERVED_MAIN_TIPS, MAX_OBSERVED_STORE_TIPS, errors::BackendError,
+};
 use crate::entry::{Entry, ID};
 use crate::{Result, Snapshot};
 
@@ -99,8 +101,9 @@ pub async fn try_verified_store_boundary(
     backend: &SqlxBackend,
     tree: &ID,
     store: &str,
-    bounded: bool,
+    limit: BoundaryLimit<'_>,
 ) -> Result<Option<(Snapshot, Snapshot)>> {
+    let bounded = matches!(limit, BoundaryLimit::Observation);
     // One statement snapshot covers both main frontiers and the named Store.
     // Separate reads could accept tips added while verification is behind.
     let query = if bounded {
@@ -124,15 +127,23 @@ pub async fn try_verified_store_boundary(
         .bind((MAX_OBSERVED_MAIN_TIPS + 1) as i64)
         .bind((MAX_OBSERVED_STORE_TIPS + 1) as i64)
     } else {
+        let sentinel = match &limit {
+            BoundaryLimit::Budget(left) => {
+                i64::try_from(left.saturating_add(1)).unwrap_or(i64::MAX)
+            }
+            _ => i64::MAX,
+        };
         sqlx::query_as(
             "SELECT 0, entry_id FROM tips WHERE tree_id = $1 AND store_name = ''
              UNION ALL
              SELECT 1, entry_id FROM verified_tips WHERE tree_id = $1
              UNION ALL
-             SELECT 2, entry_id FROM tips WHERE tree_id = $1 AND store_name = $2",
+             SELECT 2, entry_id FROM tips WHERE tree_id = $1 AND store_name = $2
+             LIMIT $3",
         )
         .bind(tree.to_string())
         .bind(store)
+        .bind(sentinel)
     };
     let rows: Vec<(i32, String)> = query
         .fetch_all(backend.pool())
@@ -146,6 +157,7 @@ pub async fn try_verified_store_boundary(
         }
         backend.boundary_rows.lock().unwrap().push(counts);
     }
+    limit.debit([rows.len()])?;
     let (mut raw, mut verified, mut store_tips) = (HashSet::new(), HashSet::new(), Vec::new());
     for (kind, id) in rows {
         match kind {

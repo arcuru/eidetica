@@ -11,12 +11,13 @@ use tonic::{Streaming, transport::Endpoint};
 
 use crate::{
     ID,
+    crdt::{Codec, Doc},
     database::DatabaseKey,
-    state::{ReadContext, ReadScope},
+    state::{ComputedDoc, ReadContext, ReadScope},
 };
 
 use super::{
-    ReadError, Source,
+    DeliveredDoc, ReadError, Source,
     wire::{
         self, Challenge, End, Outcome, Plan, ReadFrame, ReadInput, read_frame, read_input,
         reads_client::ReadsClient,
@@ -34,6 +35,13 @@ const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     producer: [u8; 16],
+    state: Option<StateLimits>,
+}
+
+#[derive(Clone, Copy)]
+struct StateLimits {
+    chunk: usize,
+    object: usize,
 }
 
 impl ReadClient {
@@ -76,19 +84,90 @@ impl ReadClient {
             .producer
             .try_into()
             .map_err(|_| ReadError::InvalidData("bad producer identity"))?;
-        Ok(Self { rpc, producer })
+        let state = capabilities
+            .state_v1
+            .then_some(StateLimits {
+                chunk: capabilities.chunk_bytes as usize,
+                object: capabilities.object_bytes as usize,
+            })
+            .filter(|l| (1..=wire::CHUNK_BYTES).contains(&l.chunk) && l.object > 0);
+        Ok(Self {
+            rpc,
+            producer,
+            state,
+        })
     }
 
     /// Acquire one Verified database-root cut. Current Read is required.
     pub async fn capture(&self, key: &DatabaseKey, database: &ID) -> Result<Source, ReadError> {
+        let (source, _) = self
+            .read(
+                key,
+                database,
+                wire::query::Operation::Capture(wire::Capture {}),
+                None,
+            )
+            .await?;
+        Ok(source)
+    }
+
+    /// Collect a plaintext Doc at one explicit Verified cut. `max_bytes` caps
+    /// the encoded Doc locally, independently of the server work and output
+    /// limits. No bytes are published before Complete and clean trailers.
+    ///
+    /// State v1 accepts `store` selectors of 1–256 UTF-8 bytes, not characters.
+    /// An otherwise valid, in-frame request outside this range returns
+    /// [`ReadError::Unsupported`] locally, even if the Store is registered.
+    pub async fn read_state(
+        &self,
+        key: &DatabaseKey,
+        at: &ReadContext,
+        store: &str,
+        max_bytes: usize,
+    ) -> Result<DeliveredDoc, ReadError> {
+        if at.scope() != ReadScope::Verified {
+            return Err(ReadError::Unsupported);
+        }
+        let limits = self.state.ok_or(ReadError::Unsupported)?;
+        let max_bytes = max_bytes.min(wire::OBJECT_BYTES);
+        if max_bytes == 0 || at.snapshot().len() > wire::MAX_TIPS {
+            return Err(ReadError::LocalLimit);
+        }
+        let operation = wire::query::Operation::State(wire::State {
+            at: Some(wire::snapshot(at.snapshot())),
+            store: store.to_owned(),
+            projection: ComputedDoc::PROJECTION.to_owned(),
+        });
+        let (source, data) = self
+            .read(key, at.database(), operation, Some((limits, max_bytes)))
+            .await?;
+        let value = Doc::decode(&data).map_err(|_| ReadError::InvalidData("invalid Doc body"))?;
+        Ok(DeliveredDoc {
+            source,
+            store: store.to_owned(),
+            value,
+        })
+    }
+
+    async fn read(
+        &self,
+        key: &DatabaseKey,
+        database: &ID,
+        operation: wire::query::Operation,
+        limits: Option<(StateLimits, usize)>,
+    ) -> Result<(Source, Vec<u8>), ReadError> {
         let public = key.public_key();
         let query = wire::Query {
             revision: wire::REVISION,
             database: database.to_string(),
             public_key: public.to_prefixed_string(),
             identity: Some(wire::identity(key.identity(), &public)?),
-            require: Vec::new(),
-            operation: Some(wire::query::Operation::Capture(wire::Capture {})),
+            require: if limits.is_some() {
+                vec![wire::STATE.to_owned()]
+            } else {
+                Vec::new()
+            },
+            operation: Some(operation),
         };
         let plan = Plan::parse(query.clone()).map_err(|err| match err {
             ReadError::Limit => ReadError::LocalLimit,
@@ -119,7 +198,8 @@ impl ReadClient {
                 // An early outcome asks for no proof. Close the request half
                 // before waiting for the response's final status.
                 drop(send);
-                return Err(early_end(&mut body, deadline, end).await);
+                clean_end(&mut body, deadline).await?;
+                return Err(failure(end, false));
             }
             _ => return Err(ReadError::Incomplete),
         };
@@ -141,7 +221,8 @@ impl ReadClient {
         let start = match receive(&mut body, deadline).await? {
             Some(read_frame::Frame::Start(start)) => start,
             Some(read_frame::Frame::End(end)) => {
-                return Err(early_end(&mut body, deadline, end).await);
+                clean_end(&mut body, deadline).await?;
+                return Err(failure(end, limits.is_some()));
             }
             _ => return Err(ReadError::Incomplete),
         };
@@ -150,22 +231,44 @@ impl ReadClient {
         if start != plan.wire_context(self.producer, &at) {
             return Err(ReadError::InvalidData("result does not match request"));
         }
-        let end = match receive(&mut body, deadline).await? {
-            Some(read_frame::Frame::End(end)) => end,
-            None => return Err(ReadError::Incomplete),
-            _ => return Err(ReadError::InvalidData("unexpected Capture frame")),
+        let mut data = Vec::new();
+        let end = loop {
+            match receive(&mut body, deadline).await? {
+                Some(read_frame::Frame::Data(chunk)) => {
+                    let (limits, max_bytes) =
+                        limits.ok_or(ReadError::InvalidData("unexpected Capture data"))?;
+                    if chunk.is_empty() || chunk.len() > limits.chunk {
+                        return Err(ReadError::InvalidData("invalid State chunk"));
+                    }
+                    if chunk.len() > limits.object - data.len() {
+                        return Err(ReadError::InvalidData(
+                            "State exceeds advertised object cap",
+                        ));
+                    }
+                    if chunk.len() > max_bytes - data.len() {
+                        return Err(ReadError::LocalLimit);
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                Some(read_frame::Frame::End(end)) => break end,
+                None => return Err(ReadError::Incomplete),
+                _ => return Err(ReadError::InvalidData("unexpected read frame")),
+            }
         };
         clean_end(&mut body, deadline).await?;
         if end.outcome != i32::from(Outcome::Complete) {
-            return Err(failure(end));
+            return Err(failure(end, false));
         }
         if end.context.as_ref() != Some(&start) {
             return Err(ReadError::InvalidData("terminal context mismatch"));
         }
-        Ok(Source {
-            producer: self.producer,
-            at: ReadContext::at(plan.database, at, ReadScope::Verified),
-        })
+        Ok((
+            Source {
+                producer: self.producer,
+                at: plan.context(&at),
+            },
+            data,
+        ))
     }
 }
 
@@ -189,7 +292,7 @@ async fn clean_end(body: &mut Streaming<ReadFrame>, deadline: Instant) -> Result
     }
 }
 
-fn failure(end: End) -> ReadError {
+fn failure(end: End, proven_state: bool) -> ReadError {
     if end.context.is_some() {
         return ReadError::InvalidData("failure with success context");
     }
@@ -200,13 +303,7 @@ fn failure(end: End) -> ReadError {
         Ok(Outcome::UnavailableHistory) => ReadError::UnavailableHistory,
         Ok(Outcome::Unsupported) => ReadError::Unsupported,
         Ok(Outcome::Limit) => ReadError::Limit,
+        Ok(Outcome::StoreNotFound) if proven_state => ReadError::StoreNotFound,
         _ => ReadError::InvalidData("missing Start or unknown terminal outcome"),
     }
-}
-
-async fn early_end(body: &mut Streaming<ReadFrame>, deadline: Instant, end: End) -> ReadError {
-    clean_end(body, deadline)
-        .await
-        .err()
-        .unwrap_or_else(|| failure(end))
 }

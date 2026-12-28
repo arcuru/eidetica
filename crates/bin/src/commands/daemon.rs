@@ -302,7 +302,7 @@ async fn run_read_v1(
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
-    let server = ReadServer::bind(instance.clone(), socket_path).await?;
+    let server = ReadServer::bind_capture_only(instance.clone(), socket_path).await?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
     let mut listener =
         tokio::spawn(async move { server.run(shutdown_rx).await.map_err(|e| e.to_string()) });
@@ -327,8 +327,8 @@ async fn run_read_v1(
         never = crate::backend::sqlite_maintenance(&instance) => match never {},
     }
     drop(shutdown_tx);
-    // Allow the v1 server's three 3s input waits and 30s Capture deadline
-    // to elapse, with time to send the terminal status before forcing exit.
+    // Allow the v1 server's separate 3s query and 3s proof (signature and EOF)
+    // waits and 30s Capture deadline, with time to send the terminal status.
     let drain = Duration::from_secs(45);
     drain_listener(&mut listener, "read v1", drain).await?;
     println!("Daemon shut down");
