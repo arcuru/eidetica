@@ -205,6 +205,15 @@ async fn route_preference_ticket_and_known_peer_pull() -> Result<()> {
 
     // Explicitly re-adding a mixed-list address opts it in without duplication.
     assert!(sync.remove_peer_address(&peer, &iroh).await?);
+    assert!(sync.blob_providers(tree).await?.providers.is_empty());
+    let other = crate::auth::crypto::generate_keypair().1;
+    sync.register_peer(&other, None).await?;
+    sync.add_tree_sync(&other, tree).await?;
+    sync.add_peer_address(&other, http.clone()).await?;
+    let providers = sync.blob_providers(tree).await?.providers;
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].id.public_key(), &other);
+    assert_eq!(providers[0].addresses, std::slice::from_ref(&http));
     sync.register_sync_peer(SyncPeerInfo {
         peer_pubkey: peer.clone(),
         tree_id: tree.clone(),
@@ -213,6 +222,13 @@ async fn route_preference_ticket_and_known_peer_pull() -> Result<()> {
         display_name: None,
     })
     .await?;
+    assert!(
+        sync.blob_providers(tree)
+            .await?
+            .providers
+            .iter()
+            .any(|info| { info.id.public_key() == &peer && info.addresses.contains(&http) })
+    );
     sync.sync_tree_with_peer(&peer, tree).await?;
     assert_eq!(
         log.take(),

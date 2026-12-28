@@ -3,6 +3,12 @@
 //! This module handles all peer registration, status tracking, and tree-peer
 //! sync relationships. It operates on the sync tree but doesn't own it.
 
+use std::{collections::HashSet, fmt, marker::PhantomData};
+
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, SeqAccess, Visitor},
+};
 use tracing::{debug, info};
 
 use super::{
@@ -20,6 +26,62 @@ pub(super) const PEERS_SUBTREE: &str = "peers"; // Maps peer pubkey -> PeerInfo
 pub(super) const TREES_SUBTREE: &str = "trees"; // Maps tree ID -> list of peer pubkeys
 pub(super) const DEPENDENCIES_SUBTREE: &str = "dependencies"; // Maps parent tree -> delegated database roots
 const CONFIGURED_HTTP: &str = "configured_http";
+
+pub(super) struct BlobProvider {
+    pub(super) id: PeerId,
+    pub(super) addresses: Vec<Address>,
+}
+
+#[derive(Default)]
+pub(super) struct BlobProviders {
+    pub(super) providers: Vec<BlobProvider>,
+    /// A scan limit may have hidden an otherwise eligible provider.
+    pub(super) incomplete: bool,
+    #[cfg(test)]
+    pub(super) peers_inspected: usize,
+    #[cfg(test)]
+    pub(super) routes_inspected: Vec<usize>,
+}
+
+/// Decode only the prefix of a stored JSON array. Serde still walks the tail
+/// to validate framing, but does not allocate or deserialize its candidates.
+fn stored_prefix<'de, T: Deserialize<'de>>(json: &'de str, limit: usize) -> Result<(Vec<T>, bool)> {
+    struct Prefix<T>(usize, PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Prefix<T> {
+        type Value = (Vec<T>, bool);
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a stored JSON array")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while entries.len() < self.0 {
+                let Some(entry) = seq.next_element()? else {
+                    return Ok((entries, false));
+                };
+                entries.push(entry);
+            }
+            let more = seq.next_element::<IgnoredAny>()?.is_some();
+            if more {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+            }
+            Ok((entries, more))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(json);
+    de.deserialize_seq(Prefix(limit, PhantomData))
+        .and_then(|prefix| {
+            de.end()?;
+            Ok(prefix)
+        })
+        .map_err(|error| SyncError::SerializationError(error.to_string()).into())
+}
 
 /// Internal peer manager for the sync module.
 ///
@@ -272,16 +334,7 @@ impl<'a> PeerManager<'a> {
                 )))
             })?;
 
-        let status_str = peers
-            .get_path_as::<String>(path!(pk_str, "status"))
-            .await
-            .unwrap_or_else(|_| "active".to_string());
-        let status = match status_str.as_str() {
-            "active" => PeerStatus::Active,
-            "inactive" => PeerStatus::Inactive,
-            "blocked" => PeerStatus::Blocked,
-            _ => PeerStatus::Active, // Default
-        };
+        let status = Self::peer_status(&peers, pk_str).await;
 
         // Get connection state if present
         let connection_state_str = peers
@@ -335,6 +388,18 @@ impl<'a> PeerManager<'a> {
             Ok(Some(peer_info))
         } else {
             Ok(None)
+        }
+    }
+
+    async fn peer_status(peers: &DocStore, pk_str: &str) -> PeerStatus {
+        match peers
+            .get_path_as::<String>(path!(pk_str, "status"))
+            .await
+            .as_deref()
+        {
+            Ok("inactive") => PeerStatus::Inactive,
+            Ok("blocked") => PeerStatus::Blocked,
+            _ => PeerStatus::Active,
         }
     }
 
@@ -666,12 +731,95 @@ impl<'a> PeerManager<'a> {
     /// The additive marker does not change the mixed address list older
     /// readers use. An absent marker never authorizes a legacy HTTP hint.
     async fn configured_http(peers: &DocStore, peer: &str) -> Result<Vec<String>> {
+        Self::read_configured_http(peers, peer).await
+    }
+
+    async fn read_configured_http<T: serde::de::DeserializeOwned + Default>(
+        peers: &DocStore,
+        peer: &str,
+    ) -> Result<T> {
         let Some(value) = peers.try_get_path(path!(peer, CONFIGURED_HTTP)).await? else {
-            return Ok(Vec::new());
+            return Ok(T::default());
         };
-        let json = String::try_from(&value)?;
-        serde_json::from_str(&json)
+        let json = <&str>::try_from(&value)?;
+        serde_json::from_str(json)
             .map_err(|error| SyncError::SerializationError(error.to_string()).into())
+    }
+
+    /// Prepare a bounded, ordered prefix of this Database's active sync peers.
+    /// The Doc and JSON strings still have to be read; entries past a scan cap
+    /// are skipped structurally without constructing additional keys or routes.
+    pub(super) async fn blob_providers(
+        &self,
+        database: &ID,
+        provider_limit: usize,
+        scan_limit: usize,
+    ) -> Result<BlobProviders> {
+        let trees = self.txn.get_store::<DocStore>(TREES_SUBTREE).await?;
+        let Some(value) = trees
+            .try_get_path(path!(&database.to_string(), "peer_pubkeys"))
+            .await?
+        else {
+            return Ok(BlobProviders::default());
+        };
+        let (keys, more_keys) = stored_prefix::<String>(<&str>::try_from(&value)?, scan_limit)?;
+        let peers = self.txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+        let mut prepared = BlobProviders::default();
+        for key in keys {
+            if prepared.providers.len() == provider_limit {
+                break;
+            }
+            #[cfg(test)]
+            {
+                prepared.peers_inspected += 1;
+            }
+            let Ok(pubkey) = PublicKey::from_prefixed_string(&key) else {
+                continue;
+            };
+            let key = pubkey.to_string();
+            let Some(value) = peers.try_get_path(path!(&key, "pubkey")).await? else {
+                continue;
+            };
+            let status = peers.try_get_path(path!(&key, "status")).await?;
+            match status.as_ref().map(<&str>::try_from).transpose()? {
+                // Only a genuinely missing legacy field defaults to active.
+                None | Some("active") => {}
+                Some("inactive" | "blocked") => continue,
+                Some(_) => {
+                    return Err(SyncError::SerializationError(
+                        "invalid blob provider status".into(),
+                    )
+                    .into());
+                }
+            }
+            let id = PeerId::new(PublicKey::from_prefixed_string(<&str>::try_from(&value)?)?);
+            let Some(value) = peers.try_get_path(path!(&key, "addresses")).await? else {
+                continue;
+            };
+            let (mut addresses, more_addresses) =
+                stored_prefix::<Address>(<&str>::try_from(&value)?, scan_limit)?;
+            #[cfg(test)]
+            {
+                prepared.routes_inspected.push(addresses.len());
+            }
+            if addresses.iter().any(is_http) {
+                // Read provenance once, not once per candidate. The legacy
+                // marker is an unindexed JSON list and must be decoded whole.
+                let configured: HashSet<String> = Self::read_configured_http(&peers, &key).await?;
+                addresses
+                    .retain(|address| !is_http(address) || configured.contains(&address.address));
+            }
+            if addresses.is_empty() {
+                // A skipped suffix might have made this peer eligible. For a
+                // retained peer, exhausting the prefix without an answer is
+                // already a provider failure, not an absence answer.
+                prepared.incomplete |= more_addresses;
+            } else {
+                prepared.providers.push(BlobProvider { id, addresses });
+            }
+        }
+        prepared.incomplete |= more_keys && prepared.providers.len() < provider_limit;
+        Ok(prepared)
     }
 
     /// Return addresses eligible for automatic outbound selection.
@@ -860,9 +1008,145 @@ impl<'a> PeerManager<'a> {
 mod tests {
     use super::*;
     use crate::{
-        Database, Instance, NewAccount, auth::crypto::PrivateKey, backend::database::InMemory,
-        crdt::Doc,
+        Database, Instance, NewAccount,
+        auth::crypto::PrivateKey,
+        backend::database::InMemory,
+        crdt::{Doc, doc::Value},
     };
+
+    #[tokio::test]
+    async fn blob_preparation_distinguishes_missing_and_invalid_peer_status() -> Result<()> {
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+                .await?;
+        let sync = crate::sync::Sync::new(instance.clone()).await?;
+        let database = ID::from_bytes("blob database");
+        let txn = sync.sync_tree.new_transaction().await?;
+        let trees = txn.get_store::<DocStore>(TREES_SUBTREE).await?;
+        let peer = PrivateKey::generate().public_key().to_string();
+        trees
+            .set_path(
+                path!(&database.to_string(), "peer_pubkeys"),
+                serde_json::to_string(&[&peer]).unwrap(),
+            )
+            .await?;
+        let peers = txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+        peers.set_path(path!(&peer, "pubkey"), peer.clone()).await?;
+        let address = Address::iroh("fixture");
+        peers
+            .set_path(
+                path!(&peer, "addresses"),
+                serde_json::to_string(&[&address]).unwrap(),
+            )
+            .await?;
+        txn.commit().await?;
+
+        let legacy = sync.blob_providers(&database).await?;
+        assert_eq!(legacy.providers.len(), 1);
+        assert_eq!(legacy.providers[0].addresses, [address]);
+
+        for (status, eligible) in [
+            (Value::from("active"), Some(true)),
+            (Value::from("inactive"), Some(false)),
+            (Value::from("blocked"), Some(false)),
+            (Value::from("unrecognized"), None),
+            (Value::from(17i64), None),
+        ] {
+            let txn = sync.sync_tree.new_transaction().await?;
+            let peers = txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+            peers
+                .set_path(path!(&peer, "status"), status.clone())
+                .await?;
+            txn.commit().await?;
+            let result = sync.blob_providers(&database).await;
+            match eligible {
+                Some(eligible) => assert_eq!(result?.providers.len(), usize::from(eligible)),
+                None => assert!(
+                    result.is_err(),
+                    "invalid status {status:?} must fail preparation"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blob_preparation_counts_raw_entries_and_stops_after_sixteen_providers() -> Result<()> {
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("admin"))
+                .await?;
+        let sync = crate::sync::Sync::new(instance.clone()).await?;
+        let txn = sync.sync_tree.new_transaction().await?;
+        let manager = PeerManager::new(&txn);
+        let database = ID::from_bytes("blob database");
+        let peers = txn.get_store::<DocStore>(PEERS_SUBTREE).await?;
+        let trees = txn.get_store::<DocStore>(TREES_SUBTREE).await?;
+        let mut ids = Vec::new();
+        for i in 0..18 {
+            let key = PrivateKey::generate().public_key();
+            manager.register_peer(&key, None).await?;
+            let peer = key.to_string();
+            match i {
+                0 => peers.set_path(path!(&peer, "status"), "inactive").await?,
+                1 => {
+                    let routes = vec![Address::new("unsupported", "opaque"); 257];
+                    peers
+                        .set_path(
+                            path!(&peer, "addresses"),
+                            serde_json::to_string(&routes).unwrap(),
+                        )
+                        .await?;
+                }
+                17 => {
+                    manager.add_address(&key, Address::http("unread")).await?;
+                    // If preparation reaches this peer, reading its marker errors.
+                    peers
+                        .set_path(path!(&peer, CONFIGURED_HTTP), "invalid JSON")
+                        .await?;
+                }
+                _ => {
+                    manager
+                        .add_address(&key, Address::iroh(peer.clone()))
+                        .await?;
+                }
+            }
+            ids.push(peer);
+        }
+        let db = database.to_string();
+        let peer_list = path!(&db, "peer_pubkeys");
+        trees
+            .set_path(&peer_list, serde_json::to_string(&ids).unwrap())
+            .await?;
+        txn.commit().await?;
+
+        let prepared = sync.blob_providers(&database).await?;
+        assert!(!prepared.incomplete);
+        assert_eq!(prepared.peers_inspected, 17); // 1 inactive, then 16 eligible.
+        assert_eq!(prepared.routes_inspected, [vec![256], vec![1; 15]].concat());
+        assert_eq!(
+            prepared
+                .providers
+                .iter()
+                .map(|p| p.id.public_key().to_string())
+                .collect::<Vec<_>>(),
+            ids[1..17]
+        );
+
+        let txn = sync.sync_tree.new_transaction().await?;
+        let trees = txn.get_store::<DocStore>(TREES_SUBTREE).await?;
+        let mut sparse = vec!["invalid key"; 255];
+        sparse.extend([ids[1].as_str(), ids[17].as_str()]);
+        trees
+            .set_path(&peer_list, serde_json::to_string(&sparse).unwrap())
+            .await?;
+        txn.commit().await?;
+        let prepared = sync.blob_providers(&database).await?;
+        assert!(prepared.incomplete);
+        assert_eq!(prepared.peers_inspected, 256);
+        assert_eq!(prepared.routes_inspected, [256]);
+        assert_eq!(prepared.providers.len(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn inherited_settings_merge_shared_parents_and_prefer_direct_tracking() {

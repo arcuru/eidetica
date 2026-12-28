@@ -166,3 +166,42 @@ register requesting peers, addresses or relationships, and a Pending bootstrap r
 - Joins and retries are caller-driven; nothing resumes them after restart or approval.
 
 See [Bootstrap System](bootstrap.md) for the key exchange flow when joining a database.
+
+## Named blob protocol
+
+Blob bytes do not travel in the Entry sync JSON protocol.
+HTTP uses `POST /api/v0/blob` with `BlobRangeRequest { cid, start, end }` and an octet-stream Bao response.
+A 404 with `x-eidetica-blob: 0` means absent; an unmarked 404 is an unsupported blob endpoint, not evidence about local possession.
+Other errors remain errors.
+`POST /api/v0/blob/has` accepts `BlobAvailabilityRequest { cids }` and returns `BlobAvailabilityResponse { available }` in request order.
+A batch contains at most 64 explicit raw-codec BLAKE3 CIDv1 addresses, never prefixes or an inventory query.
+Clients reject an answer with a different number of results and bound its body to 64 KiB.
+
+Serve a merged `HttpTransport::create_router` with `HttpTransport::serve` so the listener can interrupt stalled writes.
+With only `ConnectInfo<SocketAddr>`, ordinary sync still works but the blob endpoints return 503.
+The 30-second HTTP deadline covers request extraction, preparation and the lifetime of the response allocation.
+If the transport still holds the bytes at the deadline or listener shutdown, the server shuts down that TCP connection, including any other streams multiplexed on it.
+The serving slot stays with the backing bytes until the last reference drops, not until the handler returns or the timer fires.
+
+Iroh uses a separate `eidetica/blob/v0` ALPN, leaving `eidetica/v0` Entry sync unchanged.
+Each bidirectional stream carries one JSON `BlobWireRequest` (Availability or Range), capped at 64 KiB, followed by FIN.
+Responses start with one status byte: 0 absent, 1 success with payload, 2 invalid request, or 3 server failure.
+Successful availability payloads use the same JSON response as HTTP; successful ranges carry the same Bao encoding.
+Unknown status values, missing status and malformed payloads fail the read.
+A peer on an older version without the blob endpoint or ALPN reports an error, not absence through a fallback JSON fetch operation.
+
+A range payload starts with an eight-byte little-endian logical blob size, followed by the Bao proof and chunk-aligned bytes.
+The receiver validates the CID envelope, the 64 MiB logical-size cap and the proof before returning the requested window.
+Empty and past-EOF ranges of a nonempty blob carry its last leaf to authenticate the claimed EOF; a zero-size blob must match the empty-content CID.
+Each transport bounds received bytes to the capped requested length plus 1 MiB of Bao alignment/proof overhead.
+HTTP reuses its shared connect/read-timeout client; Iroh bounds connection establishment and the request exchange.
+The handler serves only local bytes under the existing blob read/GC lock and cannot induce a fetch or retention request.
+
+Explicit `Sync` commands select the transport by the supplied address.
+Database reads select active peers from the existing Database/peer relation, not the Instance peer inventory, and try bounded address fallback.
+At most four outbound blob commands execute concurrently; admission refuses excess work rather than waiting inside the engine loop or accumulating background tasks.
+They run separately from Database synchronization and create no retry service or automatic publication path.
+Dropping the caller or shutting down the sync engine cancels outstanding blob work.
+One 60-second absolute deadline covers command admission and reply, on top of the transport phase limits.
+The Database provider network round has a 120-second absolute deadline, leaving room for address fallback after a stalled command.
+If the round expires, it counts the provider cut short as stalled, keeps earlier outcomes, and leaves remaining providers unqueried.

@@ -29,6 +29,7 @@ use tokio::sync::watch;
 
 use crate::helpers::LocalBackendTestExt;
 
+mod blob_transfer;
 mod compatibility;
 mod notifications;
 mod permission_queries;

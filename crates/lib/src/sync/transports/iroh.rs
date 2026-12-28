@@ -6,7 +6,10 @@
 #[cfg(any(test, feature = "testing"))]
 use std::net::{Ipv4Addr, SocketAddr};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    sync::Mutex,
+    time::{Instant, timeout, timeout_at},
+};
 
 use async_trait::async_trait;
 use iroh::{
@@ -24,7 +27,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
-use super::{SyncTransport, TransportBuilder, TransportConfig, shared::*};
+use super::{
+    SyncTransport, TransportBuilder, TransportConfig, http::MAX_BLOB_RESPONSE_BYTES, shared::*,
+};
 use crate::{
     Result,
     crdt::Doc,
@@ -33,11 +38,38 @@ use crate::{
         error::{SyncError, TimeoutPhase},
         handler::SyncHandler,
         peer_types::Address,
-        protocol::{RequestContext, SyncRequest, SyncResponse},
+        protocol::{
+            BlobAvailabilityRequest, BlobAvailabilityResponse, BlobRangeRequest, BlobWireRequest,
+            RequestContext, SyncRequest, SyncResponse,
+        },
     },
 };
 
 const SYNC_ALPN: &[u8] = b"eidetica/v0";
+
+/// Separate protocol for blob availability and verified range transfer.
+///
+/// Blob responses are raw bao streams rather than JSON, so they ride their
+/// own ALPN instead of the JSON request/response stream.
+const BLOB_ALPN: &[u8] = b"eidetica/blob/v0";
+
+/// Largest blob-protocol request accepted: a bounded availability batch.
+const MAX_BLOB_REQUEST_BYTES: usize = 64 * 1024;
+
+/// Error message for a blob response larger than its receive budget.
+const BLOB_RESPONSE_OVER_BUDGET: &str = "blob response exceeded its receive budget";
+
+/// Status byte that prefixes every blob-protocol response.
+mod blob_status {
+    /// The payload follows.
+    pub const OK: u8 = 1;
+    /// The peer does not hold the requested blob.
+    pub const ABSENT: u8 = 0;
+    /// The request was malformed or out of bounds.
+    pub const INVALID_REQUEST: u8 = 2;
+    /// The peer failed while answering.
+    pub const FAILED: u8 = 3;
+}
 
 /// Maximum time spent establishing a connection to a peer.
 ///
@@ -603,7 +635,7 @@ impl IrohTransport {
             builder = builder.secret_key(secret_key.clone());
         }
 
-        Ok(builder.alpns(vec![SYNC_ALPN.to_vec()]))
+        Ok(builder.alpns(vec![SYNC_ALPN.to_vec(), BLOB_ALPN.to_vec()]))
     }
 
     /// Initialize the Iroh endpoint if not already done.
@@ -673,6 +705,7 @@ impl IrohTransport {
         handler: Arc<dyn SyncHandler>,
     ) -> Result<()> {
         let mut shutdown_rx = shutdown_rx;
+        let server = ServerHandler::new(handler);
 
         // Signal that we're ready
         let _ = ready_tx.send(());
@@ -689,10 +722,10 @@ impl IrohTransport {
                     connection_result = endpoint.accept() => {
                         match connection_result {
                             Some(connecting) => {
-                                let handler_clone = handler.clone();
+                                let server = server.clone();
                                 tokio::spawn(async move {
                                     if let Ok(conn) = connecting.await {
-                                        Self::handle_connection(conn, handler_clone).await;
+                                        Self::handle_connection(conn, server).await;
                                     }
                                 });
                             }
@@ -709,9 +742,15 @@ impl IrohTransport {
     }
 
     /// Handle an incoming connection.
-    async fn handle_connection(conn: Connection, handler: Arc<dyn SyncHandler>) {
+    async fn handle_connection(conn: Connection, server: ServerHandler) {
         // Get the remote peer node ID for context
         let remote_endpoint_id = conn.remote_id();
+        if conn.alpn() == BLOB_ALPN {
+            while let Ok((send_stream, recv_stream)) = conn.accept_bi().await {
+                Self::handle_blob_stream(send_stream, recv_stream, &server, REQUEST_TIMEOUT).await;
+            }
+            return;
+        }
         let remote_address = Address {
             transport_type: Self::TRANSPORT_TYPE.to_string(),
             address: remote_endpoint_id.to_string(),
@@ -724,11 +763,191 @@ impl IrohTransport {
             Self::handle_stream(
                 send_stream,
                 recv_stream,
-                handler.clone(),
+                server.handler.clone(),
                 remote_address.clone(),
             )
             .await;
         }
+    }
+
+    /// Answer one blob-protocol request from local storage only.
+    async fn handle_blob_stream(
+        mut send_stream: SendStream,
+        mut recv_stream: RecvStream,
+        server: &ServerHandler,
+        limit: Duration,
+    ) {
+        // Keep an admitted slot outside the timeout future so it remains
+        // held while a timed-out stream's queued data is reset.
+        let mut slot = None;
+        let deadline = Instant::now() + limit;
+        let exchange = timeout_at(deadline, async {
+            let request: Option<BlobWireRequest> = match recv_stream.read_to_end(MAX_BLOB_REQUEST_BYTES).await {
+                Err(e) => {
+                    tracing::debug!("Failed to read blob request: {e}");
+                    None
+                }
+                Ok(buffer) => serde_json::from_slice(&buffer).ok(),
+            };
+            let (status, payload) = match request {
+                None => (blob_status::INVALID_REQUEST, Vec::new()),
+                Some(BlobWireRequest::Availability(ref req))
+                    if crate::sync::handler::check_blob_availability_request(&req.cids).is_err() =>
+                {
+                    (blob_status::INVALID_REQUEST, Vec::new())
+                }
+                Some(request) => match server.blob_slots.clone().try_acquire_owned() {
+                    Err(_) => (blob_status::FAILED, Vec::new()),
+                    Ok(permit) => {
+                        slot = Some(permit);
+                        tokio::select! {
+                            biased;
+                            _ = send_stream.stopped() => return None,
+                            response = Self::prepare_blob_response(server.handler.as_ref(), request) => response,
+                        }
+                    }
+                },
+            };
+            let (status, payload) = if payload.len() as u64 <= MAX_BLOB_RESPONSE_BYTES {
+                (status, payload)
+            } else {
+                (blob_status::FAILED, Vec::new())
+            };
+            // Local encoding may involve synchronous work within one poll.
+            if Instant::now() >= deadline {
+                return None;
+            }
+            Self::send_blob_response(&mut send_stream, status, payload).await
+        })
+        .await;
+        if !matches!(exchange, Ok(Some(()))) {
+            let _ = send_stream.reset(0u32.into());
+            let _ = recv_stream.stop(0u32.into());
+        }
+    }
+
+    /// Resolve successfully only when QUIC has acknowledged the full response.
+    async fn send_blob_response(send: &mut SendStream, status: u8, payload: Vec<u8>) -> Option<()> {
+        send.write_all(&[status]).await.ok()?;
+        // Don't let a transport buffer retain the application allocation
+        // after reset (QUIC may still need to acknowledge that reset).
+        send.write_all(&payload).await.ok()?;
+        drop(payload);
+        send.finish().ok()?;
+        // `finish` only queues the FIN. The caller resets a stopped stream
+        // before returning the response allowance.
+        send.stopped().await.ok()?.is_none().then_some(())
+    }
+
+    async fn prepare_blob_response(
+        handler: &dyn SyncHandler,
+        request: BlobWireRequest,
+    ) -> (u8, Vec<u8>) {
+        match request {
+            BlobWireRequest::Availability(req) => {
+                match handler.blob_availability(&req.cids).await {
+                    Ok(available) => {
+                        match serde_json::to_vec(&BlobAvailabilityResponse { available }) {
+                            Ok(bytes) => (blob_status::OK, bytes),
+                            Err(_) => (blob_status::FAILED, Vec::new()),
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Failed to answer blob availability");
+                        (blob_status::FAILED, Vec::new())
+                    }
+                }
+            }
+            BlobWireRequest::Range(req) => {
+                match handler.serve_blob_range(&req.cid, req.start..req.end).await {
+                    Ok(Some(stream)) => (blob_status::OK, stream),
+                    Ok(None) => (blob_status::ABSENT, Vec::new()),
+                    Err(e) => {
+                        tracing::warn!(cid = %req.cid, error = %e, "Failed to serve blob range");
+                        (blob_status::FAILED, Vec::new())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Connect to a peer's endpoint over `alpn`, bounded by [`CONNECT_TIMEOUT`].
+    async fn connect(&self, address: &Address, alpn: &[u8]) -> Result<Connection> {
+        if !self.can_handle_address(address) {
+            return Err(SyncError::UnsupportedTransport {
+                transport_type: address.transport_type.clone(),
+            }
+            .into());
+        }
+        let endpoint = self.ensure_endpoint().await?;
+        let endpoint_ticket =
+            <EndpointTicket as Ticket>::decode_string(&address.address).map_err(|e| {
+                SyncError::SerializationError(format!(
+                    "Failed to parse EndpointTicket '{}': {e}",
+                    address.address
+                ))
+            })?;
+        let endpoint_addr = endpoint_ticket.endpoint_addr().clone();
+        Ok(
+            timeout(CONNECT_TIMEOUT, endpoint.connect(endpoint_addr, alpn))
+                .await
+                .map_err(|_| SyncError::Timeout {
+                    address: address.address.clone(),
+                    phase: TimeoutPhase::Connect,
+                    elapsed: CONNECT_TIMEOUT,
+                })?
+                .map_err(|e| SyncError::ConnectionFailed {
+                    address: address.address.clone(),
+                    reason: e.to_string(),
+                })?,
+        )
+    }
+
+    /// Send one blob-protocol request and read at most `limit` payload bytes.
+    ///
+    /// Returns the status-prefixed payload. One deadline covers the exchange,
+    /// so a peer that stalls mid-stream is reported as a request timeout.
+    async fn blob_exchange(
+        &self,
+        address: &Address,
+        request: &BlobWireRequest,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        let conn = self.connect(address, BLOB_ALPN).await?;
+        let request_bytes = serde_json::to_vec(request)
+            .map_err(|e| SyncError::SerializationError(e.to_string()))?;
+        let read_limit = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX);
+        let exchange = timeout(REQUEST_TIMEOUT, async {
+            let (mut send_stream, mut recv_stream) = conn
+                .open_bi()
+                .await
+                .map_err(|e| SyncError::Network(format!("Failed to open stream: {e}")))?;
+            send_stream
+                .write_all(&request_bytes)
+                .await
+                .map_err(|e| SyncError::Network(format!("Failed to write request: {e}")))?;
+            send_stream
+                .finish()
+                .map_err(|e| SyncError::Network(format!("Failed to finish send stream: {e}")))?;
+            recv_stream
+                .read_to_end(read_limit)
+                .await
+                .map_err(|e| match e {
+                    iroh::endpoint::ReadToEndError::TooLong => {
+                        SyncError::Network(BLOB_RESPONSE_OVER_BUDGET.to_string())
+                    }
+                    e => SyncError::Network(format!("Failed to read blob response: {e}")),
+                })
+        })
+        .await;
+        conn.close(0u32.into(), b"done");
+        exchange
+            .map_err(|_| SyncError::Timeout {
+                address: address.address.clone(),
+                phase: TimeoutPhase::Request,
+                elapsed: REQUEST_TIMEOUT,
+            })?
+            .map_err(Into::into)
     }
 
     /// Handle an incoming bidirectional stream.
@@ -837,38 +1056,7 @@ impl SyncTransport for IrohTransport {
     }
 
     async fn send_request(&self, address: &Address, request: &SyncRequest) -> Result<SyncResponse> {
-        if !self.can_handle_address(address) {
-            return Err(SyncError::UnsupportedTransport {
-                transport_type: address.transport_type.clone(),
-            }
-            .into());
-        }
-
-        // Ensure we have an endpoint (lazy initialization)
-        let endpoint = self.ensure_endpoint().await?;
-
-        // Deserialize the EndpointTicket address
-        let endpoint_ticket =
-            <EndpointTicket as Ticket>::decode_string(&address.address).map_err(|e| {
-                SyncError::SerializationError(format!(
-                    "Failed to parse EndpointTicket '{}': {e}",
-                    address.address
-                ))
-            })?;
-        let endpoint_addr = endpoint_ticket.endpoint_addr().clone();
-
-        // Connect to the peer, bounding how long an unreachable one can cost.
-        let conn = timeout(CONNECT_TIMEOUT, endpoint.connect(endpoint_addr, SYNC_ALPN))
-            .await
-            .map_err(|_| SyncError::Timeout {
-                address: address.address.clone(),
-                phase: TimeoutPhase::Connect,
-                elapsed: CONNECT_TIMEOUT,
-            })?
-            .map_err(|e| SyncError::ConnectionFailed {
-                address: address.address.clone(),
-                reason: e.to_string(),
-            })?;
+        let conn = self.connect(address, SYNC_ALPN).await?;
 
         // Serialize the request before starting the exchange clock.
         let request_bytes = JsonHandler::serialize_request(request)?;
@@ -915,6 +1103,56 @@ impl SyncTransport for IrohTransport {
         Ok(response)
     }
 
+    async fn fetch_blob_range(
+        &self,
+        address: &Address,
+        cid: &crate::entry::ID,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        crate::backend::validate_blob_cid(cid)?;
+        let budget = super::http::blob_stream_budget(&range);
+        let request = BlobWireRequest::Range(BlobRangeRequest {
+            cid: cid.clone(),
+            start: range.start,
+            end: range.end,
+        });
+        // An over-budget stream fails the bounded read, which is reported the
+        // same way as a stream that does not verify.
+        let response = match self.blob_exchange(address, &request, budget).await {
+            Err(crate::Error::Sync(e)) if matches!(*e, SyncError::Network(ref m) if *m == BLOB_RESPONSE_OVER_BUDGET) =>
+            {
+                return Err(crate::backend::errors::BackendError::BlobStreamInvalid {
+                    cid: cid.clone(),
+                }
+                .into());
+            }
+            other => other?,
+        };
+        let (status, stream) = split_blob_response(&response)?;
+        match status {
+            blob_status::OK => Ok(Some(crate::blob::bao::decode_range(cid, range, stream)?)),
+            blob_status::ABSENT => Ok(None),
+            other => Err(blob_status_error(other)),
+        }
+    }
+
+    async fn query_blobs(&self, address: &Address, cids: &[crate::entry::ID]) -> Result<Vec<bool>> {
+        crate::sync::handler::check_blob_availability_request(cids)?;
+        let request = BlobWireRequest::Availability(BlobAvailabilityRequest {
+            cids: cids.to_vec(),
+        });
+        let response = self
+            .blob_exchange(address, &request, MAX_BLOB_REQUEST_BYTES as u64)
+            .await?;
+        let (status, payload) = split_blob_response(&response)?;
+        if status != blob_status::OK {
+            return Err(blob_status_error(status));
+        }
+        let answer: BlobAvailabilityResponse = serde_json::from_slice(payload)
+            .map_err(|e| SyncError::SerializationError(e.to_string()))?;
+        super::http::check_availability_answer(cids, answer)
+    }
+
     fn is_server_running(&self) -> bool {
         self.server_state.is_running()
     }
@@ -924,16 +1162,400 @@ impl SyncTransport for IrohTransport {
     }
 }
 
+/// Borrow the payload in place rather than shifting it past the status byte.
+fn split_blob_response(response: &[u8]) -> Result<(u8, &[u8])> {
+    let (&status, payload) = response
+        .split_first()
+        .ok_or_else(|| SyncError::Network("empty blob response".to_string()))?;
+    if status == blob_status::ABSENT && !payload.is_empty() {
+        return Err(
+            SyncError::InvalidData("unexpected payload in absent blob response".into()).into(),
+        );
+    }
+    Ok((status, payload))
+}
+
+/// The error for a non-success blob-protocol status byte.
+fn blob_status_error(status: u8) -> crate::Error {
+    match status {
+        blob_status::INVALID_REQUEST => {
+            SyncError::InvalidData("peer rejected the blob request".to_string()).into()
+        }
+        _ => SyncError::Network(format!("peer failed the blob request (status {status})")).into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        Instance, NewAccount,
+        backend::database::{InMemory, ReadEvent},
+        entry::ID,
+        sync::{handler::SyncHandlerImpl, transports::http::HttpTransport},
+    };
+    use iroh::endpoint::{QuicTransportConfig, ReadError};
+
+    #[test]
+    fn blob_iroh_absence_response_has_no_payload() {
+        assert_eq!(
+            split_blob_response(&[blob_status::ABSENT]).unwrap(),
+            (blob_status::ABSENT, &[][..])
+        );
+        assert!(split_blob_response(&[blob_status::ABSENT, 0]).is_err());
+    }
+
+    async fn flow_controlled_blob_client() -> Endpoint {
+        IrohTransport::builder()
+            .loopback_for_tests(0)
+            .build()
+            .unwrap()
+            .endpoint_builder()
+            .unwrap()
+            // The server can queue the full response and its FIN, but the
+            // receiver can't acknowledge it all without reading more data.
+            .transport_config(
+                QuicTransportConfig::builder()
+                    .stream_receive_window(1024u32.into())
+                    .build(),
+            )
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    async fn start_blob_range(conn: &Connection, cid: &ID, end: u64) -> (SendStream, RecvStream) {
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        let request = BlobWireRequest::Range(BlobRangeRequest {
+            cid: cid.clone(),
+            start: 0,
+            end,
+        });
+        send.write_all(&serde_json::to_vec(&request).unwrap())
+            .await
+            .unwrap();
+        (send, recv)
+    }
+
+    #[tokio::test]
+    async fn blob_iroh_fin_is_not_stream_completion() {
+        timeout(Duration::from_secs(10), async {
+            let (peer, address) = blob_budget_peer().await;
+            let ticket = EndpointTicket::decode_string(&address.address).unwrap();
+            let client = flow_controlled_blob_client().await;
+            let acknowledged = tokio::sync::Notify::new();
+            let serve = async {
+                let conn = peer.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                recv.read_to_end(MAX_BLOB_REQUEST_BYTES).await.unwrap();
+                let mut response = std::pin::pin!(IrohTransport::send_blob_response(
+                    &mut send,
+                    blob_status::OK,
+                    vec![23],
+                ));
+                // Two bytes fit the initial window. On the current-thread
+                // runtime the peer cannot acknowledge within this first poll.
+                let first_poll =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(response.as_mut().poll(cx)))
+                        .await;
+                assert!(
+                    first_poll.is_pending(),
+                    "response completed before its FIN could be acknowledged"
+                );
+                assert_eq!(response.await, Some(()));
+                acknowledged.notify_one();
+                conn.closed().await;
+            };
+            let request = async {
+                let conn = client
+                    .connect(ticket.endpoint_addr().clone(), BLOB_ALPN)
+                    .await
+                    .unwrap();
+                let (mut send, mut recv) =
+                    start_blob_range(&conn, &ID::from_bytes(b"blob"), 1).await;
+                send.finish().unwrap();
+                assert_eq!(recv.read_to_end(2).await.unwrap(), [blob_status::OK, 23]);
+                acknowledged.notified().await;
+                conn.close(0u32.into(), b"finished");
+            };
+            tokio::join!(serve, request);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn blob_iroh_holds_shared_slot_until_completion_or_peer_stop() {
+        timeout(Duration::from_secs(10), async {
+            let (instance, _) = Instance::create_backend(
+                Box::new(InMemory::new()),
+                NewAccount::passwordless("source"),
+            )
+            .await
+            .unwrap();
+            let engine = instance.backend().local_engine().unwrap();
+            let backend = engine.as_any().downcast_ref::<InMemory>().unwrap();
+            let data = vec![17; 16 * 1024];
+            let cid = instance.put_blob(data.clone()).await.unwrap();
+            instance.enable_sync().await.unwrap();
+            let sync = instance.sync().unwrap();
+            sync.register_transport("http", HttpTransport::builder().bind("127.0.0.1:0"))
+                .await
+                .unwrap();
+            sync.register_transport("iroh", IrohTransport::builder().loopback_for_tests(0))
+                .await
+                .unwrap();
+            sync.accept_connections_on("http").await.unwrap();
+            sync.accept_connections_on("iroh").await.unwrap();
+            let http = HttpTransport::new().unwrap();
+            let http_addr = Address::http(sync.get_server_address_for("http").await.unwrap());
+            let ticket =
+                EndpointTicket::decode_string(&sync.get_server_address_for("iroh").await.unwrap())
+                    .unwrap();
+            let client = flow_controlled_blob_client().await;
+            let conn = client
+                .connect(ticket.endpoint_addr().clone(), BLOB_ALPN)
+                .await
+                .unwrap();
+            let slots = instance.inbound_blob_slots();
+            let _reserved = slots.clone().try_acquire_many_owned(3).unwrap();
+            for stop in [false, true] {
+                backend.start_read_trace();
+                let (mut send, mut recv) = start_blob_range(&conn, &cid, data.len() as u64).await;
+                send.finish().unwrap();
+                let mut status = [0];
+                recv.read_exact(&mut status).await.unwrap();
+                assert_eq!(status, [blob_status::OK]);
+                let error = http
+                    .fetch_blob_range(&http_addr, &cid, 0..4)
+                    .await
+                    .unwrap_err();
+                let crate::Error::Sync(error) = error else {
+                    panic!("{error:?}")
+                };
+                assert!(matches!(*error, SyncError::Network(ref reason) if reason.contains("503")));
+                let headers_read = backend
+                    .take_read_trace()
+                    .into_iter()
+                    .filter(|event| *event == ReadEvent::General("get_blob_header"))
+                    .count();
+                assert_eq!(
+                    headers_read, 1,
+                    "only the admitted Iroh response may prepare an outboard"
+                );
+                if stop {
+                    // Drop is QUIC STOP_SENDING; the server must release without
+                    // closing the connection or waiting for the deadline.
+                    drop(recv);
+                } else {
+                    let proof = recv
+                        .read_to_end(MAX_BLOB_RESPONSE_BYTES as usize)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        crate::blob::bao::decode_range(&cid, 0..data.len() as u64, &proof).unwrap(),
+                        data
+                    );
+                }
+                drop(slots.acquire().await.unwrap());
+                assert_eq!(
+                    http.fetch_blob_range(&http_addr, &cid, 0..4)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    data[..4]
+                );
+            }
+
+            // Bypass the client's CID validation to exercise a server handler error.
+            let (mut send, mut recv) = start_blob_range(&conn, sync.sync_tree_root_id(), 4).await;
+            send.finish().unwrap();
+            assert_eq!(recv.read_to_end(1).await.unwrap(), [blob_status::FAILED]);
+            drop(slots.acquire().await.unwrap());
+            assert_eq!(
+                http.fetch_blob_range(&http_addr, &cid, 0..4)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                data[..4]
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn blob_iroh_deadline_resets_unfinished_read_and_backpressured_response() {
+        timeout(Duration::from_secs(10), async {
+            let (instance, _) = Instance::create_backend(
+                Box::new(InMemory::new()),
+                NewAccount::passwordless("source"),
+            )
+            .await
+            .unwrap();
+            let data = vec![17; 16 * 1024];
+            let cid = instance.put_blob(data.clone()).await.unwrap();
+            let server = ServerHandler::new(Arc::new(SyncHandlerImpl::new(
+                instance.clone(),
+                ID::default(),
+            )));
+            let _reserved = server.blob_slots.clone().try_acquire_many_owned(3).unwrap();
+            let (peer, addr) = blob_budget_peer().await;
+            let ticket = EndpointTicket::decode_string(&addr.address).unwrap();
+            let client = flow_controlled_blob_client().await;
+            let serve = async {
+                let conn = peer.accept().await.unwrap().await.unwrap();
+                for _ in 0..2 {
+                    let (send, recv) = conn.accept_bi().await.unwrap();
+                    IrohTransport::handle_blob_stream(send, recv, &server, Duration::from_secs(1))
+                        .await;
+                }
+                // Keep the connection alive until the client observes the stream reset.
+                conn.closed().await;
+            };
+            let request = async {
+                let conn = client
+                    .connect(ticket.endpoint_addr().clone(), BLOB_ALPN)
+                    .await
+                    .unwrap();
+                let (send, mut recv) = start_blob_range(&conn, &cid, 4).await;
+                // Without a request FIN, preparation must never be entered.
+                assert!(matches!(
+                    recv.read(&mut [0]).await,
+                    Err(ReadError::Reset(_))
+                ));
+                assert_eq!(server.blob_slots.available_permits(), 1);
+                drop(send);
+
+                let (mut send, mut recv) = start_blob_range(&conn, &cid, data.len() as u64).await;
+                send.finish().unwrap();
+                let mut status = [0];
+                recv.read_exact(&mut status).await.unwrap();
+                assert_eq!(status, [blob_status::OK]);
+                assert_eq!(server.blob_slots.available_permits(), 0);
+                // Don't read more until the server releases. The receive
+                // window prevents the response from completing on its own.
+                drop(server.blob_slots.acquire().await.unwrap());
+                let mut buffer = [0; 1024];
+                let end = loop {
+                    match recv.read(&mut buffer).await {
+                        Ok(Some(_)) => continue,
+                        end => break end,
+                    }
+                };
+                assert!(matches!(end, Err(ReadError::Reset(_))), "{end:?}");
+                conn.close(0u32.into(), b"finished");
+            };
+            tokio::join!(serve, request);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Pair one real client exchange with a loopback reply under the blob ALPN.
+    async fn with_blob_reply<T>(
+        endpoint: &Endpoint,
+        reply: &[u8],
+        client: impl Future<Output = T>,
+    ) -> T {
+        let peer = async {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            recv.read_to_end(MAX_BLOB_REQUEST_BYTES).await.unwrap();
+            send.write_all(reply).await.unwrap();
+            send.finish().unwrap();
+            // Keep the connection alive until the client has read or refused the reply.
+            let _ = send.stopped().await;
+        };
+        let ((), result) = timeout(Duration::from_secs(10), async {
+            tokio::join!(peer, client)
+        })
+        .await
+        .unwrap();
+        result
+    }
+
+    async fn blob_budget_peer() -> (Endpoint, Address) {
+        let peer = IrohTransport::builder()
+            .loopback_for_tests(0)
+            .build()
+            .unwrap();
+        let endpoint = peer.ensure_endpoint().await.unwrap();
+        let ticket = EndpointTicket::new(peer.advertised_endpoint_addr(&endpoint));
+        (endpoint, Address::iroh(ticket.encode_string()))
+    }
+
+    #[tokio::test]
+    async fn blob_range_budget_excludes_status_and_precedes_bao() {
+        let (peer, address) = blob_budget_peer().await;
+        let client = IrohTransport::builder()
+            .loopback_for_tests(0)
+            .build()
+            .unwrap();
+        let request = BlobWireRequest::Range(BlobRangeRequest {
+            cid: ID::from_bytes(b"blob"),
+            start: 0,
+            end: 4,
+        });
+        let exchange =
+            |reply| with_blob_reply(&peer, reply, client.blob_exchange(&address, &request, 4));
+        let exact = exchange(&[blob_status::OK, 1, 2, 3, 4]).await.unwrap();
+        let (status, payload) = split_blob_response(&exact).unwrap();
+        assert_eq!(status, blob_status::OK);
+        assert_eq!(payload, [1, 2, 3, 4]);
+        assert_eq!(payload.as_ptr(), exact[1..].as_ptr());
+
+        let over = exchange(&[blob_status::OK, 1, 2, 3, 4, 5]).await;
+        assert!(
+            matches!(&over, Err(crate::Error::Sync(e)) if matches!(e.as_ref(), SyncError::Network(reason) if reason == BLOB_RESPONSE_OVER_BUDGET)),
+            "{over:?}"
+        );
+        let absent = exchange(&[blob_status::ABSENT]).await.unwrap();
+        assert_eq!(
+            split_blob_response(&absent).unwrap(),
+            (blob_status::ABSENT, &[][..])
+        );
+        let empty = exchange(&[]).await.unwrap();
+        let error = split_blob_response(&empty).unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::Sync(e) if matches!(e.as_ref(), SyncError::Network(reason) if reason == "empty blob response")),
+            "{error:?}"
+        );
+        peer.close().await;
+    }
+
+    #[tokio::test]
+    async fn blob_availability_budget_is_distinct_from_json_and_cardinality() {
+        let (peer, address) = blob_budget_peer().await;
+        let client = IrohTransport::builder()
+            .loopback_for_tests(0)
+            .build()
+            .unwrap();
+        let cids = [ID::from_bytes(b"blob")];
+        let mut reply = vec![blob_status::OK];
+        reply.extend_from_slice(br#"{"available":[true]}"#);
+        // Valid JSON with one answer in both cases; only the wire size differs.
+        reply.resize(1 + 64 * 1024, b' ');
+        let exact = with_blob_reply(&peer, &reply, client.query_blobs(&address, &cids)).await;
+        assert_eq!(exact.unwrap(), [true]);
+        reply.push(b' ');
+        let over = with_blob_reply(&peer, &reply, client.query_blobs(&address, &cids)).await;
+        assert!(
+            matches!(&over, Err(crate::Error::Sync(e)) if matches!(e.as_ref(), SyncError::Network(reason) if reason == BLOB_RESPONSE_OVER_BUDGET)),
+            "{over:?}"
+        );
+        peer.close().await;
+    }
 
     // Iroh exposes these settings through Builder's Debug, but has no getters.
     // Inspect only configuration markers, without binding or printing key material.
     fn assert_endpoint_portmapper(transport: &IrohTransport, expected: PortmapperConfig) {
         let config = format!("{:?}", transport.endpoint_builder().unwrap());
         assert!(config.contains(&format!("portmapper_config: {expected:?}")));
-        assert!(config.contains(&format!("alpn_protocols: {:?}", vec![SYNC_ALPN.to_vec()])));
+        assert!(config.contains(&format!(
+            "alpn_protocols: {:?}",
+            vec![SYNC_ALPN.to_vec(), BLOB_ALPN.to_vec()]
+        )));
     }
 
     #[tokio::test]

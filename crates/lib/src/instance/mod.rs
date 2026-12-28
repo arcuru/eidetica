@@ -24,7 +24,11 @@ use crate::{
     },
     entry::ID,
     snapshot::Snapshot,
-    sync::{Sync, handler::SpentRequestNonces},
+    sync::{
+        Sync,
+        background::MAX_CONCURRENT_BLOB_COMMANDS,
+        handler::{SpentRequestNonces, new_inbound_blob_slots},
+    },
 };
 #[cfg(all(unix, feature = "service"))]
 use crate::{auth::SigKey, service::client::RemoteConnection};
@@ -192,6 +196,10 @@ pub(crate) struct InstanceInternal {
     /// its pin/access snapshot stays valid until deletion (including unlink).
     /// coding: global lock; use per-CID locking if blob throughput warrants it.
     blob_lock: tokio::sync::Mutex<()>,
+    /// Shared by independently started peer listeners on this Instance.
+    inbound_blob_slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    /// Shared by independently started sync engines on this Instance.
+    outbound_blob_slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -784,6 +792,8 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             blob_lock: tokio::sync::Mutex::new(()),
+            inbound_blob_slots: Default::default(),
+            outbound_blob_slots: Default::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -981,6 +991,8 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             blob_lock: tokio::sync::Mutex::new(()),
+            inbound_blob_slots: Default::default(),
+            outbound_blob_slots: Default::default(),
         });
         Ok(Self { inner })
     }
@@ -1038,6 +1050,8 @@ impl Instance {
                 next_callback_id: AtomicU64::new(0),
                 tree_locks: Mutex::new(HashMap::new()),
                 blob_lock: tokio::sync::Mutex::new(()),
+                inbound_blob_slots: Default::default(),
+                outbound_blob_slots: Default::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1072,6 +1086,8 @@ impl Instance {
             next_callback_id: AtomicU64::new(0),
             tree_locks: Mutex::new(HashMap::new()),
             blob_lock: tokio::sync::Mutex::new(()),
+            inbound_blob_slots: Default::default(),
+            outbound_blob_slots: Default::default(),
         });
 
         let instance = Self { inner };
@@ -1352,6 +1368,33 @@ impl Instance {
         Ok(())
     }
 
+    pub(crate) fn inbound_blob_slots(&self) -> &Arc<tokio::sync::Semaphore> {
+        self.inner
+            .inbound_blob_slots
+            .get_or_init(new_inbound_blob_slots)
+    }
+
+    pub(crate) fn outbound_blob_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(
+            self.inner.outbound_blob_slots.get_or_init(|| {
+                Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BLOB_COMMANDS))
+            }),
+        )
+    }
+
+    /// Encode a range for a peer from local storage only, without refreshing
+    /// the blob's GC grace window.
+    pub(crate) async fn encode_blob_range_for_peer(
+        &self,
+        cid: &ID,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        crate::backend::validate_blob_cid(cid)?;
+        let _guard = self.inner.blob_lock.lock().await;
+        let engine = self.local_blob_engine()?;
+        Self::encode_blob_range_local(engine.as_ref(), cid, range).await
+    }
+
     /// Read and encode the chunk-aligned window without stamping access.
     /// The caller holds the GC lock across read, admission and stamping.
     async fn encode_blob_range_local(
@@ -1386,6 +1429,43 @@ impl Instance {
             range,
         )?;
         Ok(Some(encoded))
+    }
+
+    /// Whether local storage records a complete blob for `cid`.
+    /// Advisory: never consults peers or verifies the bytes again.
+    pub(crate) async fn has_blob_local(&self, cid: &ID) -> Result<bool> {
+        crate::backend::validate_blob_cid(cid)?;
+        let engine = self.local_blob_engine()?;
+        engine.has_blob(cid).await
+    }
+
+    /// Receive `range` of a blob for a Database: local storage first, then
+    /// that Database's peers. Check a local hit before stamping recency, or
+    /// check received bytes before returning them without storing them.
+    ///
+    /// `Ok(None)` only after complete provider preparation for the bounded
+    /// round and an absent answer from every provider asked. No providers,
+    /// incomplete preparation, or provider failures result in
+    /// [`SyncError::BlobUnavailable`](crate::sync::SyncError::BlobUnavailable).
+    pub(crate) async fn fetch_blob_range_for_database(
+        &self,
+        database: &ID,
+        cid: &ID,
+        range: std::ops::Range<u64>,
+        check: impl Fn(&[u8]) -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self
+            .get_blob_range_local_checked(cid, range.clone(), &check)
+            .await?
+        {
+            return Ok(Some(bytes));
+        }
+        let sync = self.sync().ok_or(crate::sync::SyncError::SyncNotEnabled)?;
+        let bytes = sync.fetch_blob_for_database(database, cid, range).await?;
+        if let Some(bytes) = &bytes {
+            check(bytes)?;
+        }
+        Ok(bytes)
     }
 
     // === Local blob garbage collection ===

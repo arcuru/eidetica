@@ -7,7 +7,8 @@
 use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
+    task::JoinSet,
     time::interval,
 };
 use tracing::{Instrument, debug, info, info_span, trace};
@@ -33,6 +34,8 @@ use crate::{
 
 pub(crate) mod conn;
 
+#[cfg(test)]
+mod blob_lifecycle_tests;
 #[cfg(test)]
 mod periodic_tests;
 
@@ -102,6 +105,21 @@ pub enum SyncCommand {
         response: oneshot::Sender<Result<SyncResponse>>,
     },
 
+    /// Fetch a verified blob range from a peer.
+    FetchBlobRange {
+        address: Address,
+        cid: crate::entry::ID,
+        range: std::ops::Range<u64>,
+        response: oneshot::Sender<Result<Option<Vec<u8>>>>,
+    },
+
+    /// Ask a peer which of the named blobs it holds.
+    QueryBlobs {
+        address: Address,
+        cids: Vec<crate::entry::ID>,
+        response: oneshot::Sender<Result<Vec<bool>>>,
+    },
+
     /// Flush: process all queued entries and retry queue, then respond.
     Flush {
         response: oneshot::Sender<Result<()>>,
@@ -154,6 +172,22 @@ impl std::fmt::Debug for SyncCommand {
                 .field("address", address)
                 .field("request", request)
                 .finish(),
+            Self::FetchBlobRange {
+                address,
+                cid,
+                range,
+                ..
+            } => f
+                .debug_struct("FetchBlobRange")
+                .field("address", address)
+                .field("cid", cid)
+                .field("range", range)
+                .finish(),
+            Self::QueryBlobs { address, cids, .. } => f
+                .debug_struct("QueryBlobs")
+                .field("address", address)
+                .field("cids", &cids.len())
+                .finish(),
             Self::Flush { .. } => write!(f, "Flush"),
         }
     }
@@ -187,12 +221,19 @@ pub struct BackgroundSync {
 
     // Communication
     command_rx: mpsc::Receiver<SyncCommand>,
+
+    // Blob work runs off the command loop but cannot outlive the engine.
+    blob_tasks: JoinSet<()>,
+    outbound_blob_slots: Arc<Semaphore>,
 }
 
 /// How many peers may be synced at once, and so how many outbound connections a
 /// periodic sync can hold open. Bounds a large peer set; well above the point
 /// where the work stops being dominated by any single unreachable peer.
 const MAX_CONCURRENT_PEER_SYNCS: usize = 16;
+
+/// Bound concurrent blob buffers and tasks without occupying the command loop.
+pub(crate) const MAX_CONCURRENT_BLOB_COMMANDS: usize = 4;
 
 impl BackgroundSync {
     /// Start the background sync engine and return a command sender.
@@ -215,6 +256,8 @@ impl BackgroundSync {
             peer_state,
             retry_queue: Vec::new(),
             command_rx: rx,
+            blob_tasks: JoinSet::new(),
+            outbound_blob_slots: instance.outbound_blob_slots(),
         };
 
         // Spawn background sync as a regular tokio task
@@ -346,6 +389,9 @@ impl BackgroundSync {
                         }
                     }
 
+                    // Blob results are sent directly to their callers.
+                    _ = self.blob_tasks.join_next(), if !self.blob_tasks.is_empty() => {}
+
                     // Drain sync queue (batched entries)
                     _ = queue_check.tick() => {
                         self.process_queue().await;
@@ -380,6 +426,7 @@ impl BackgroundSync {
                 }
             }
             info!("Background sync engine shutting down");
+            self.blob_tasks.shutdown().await;
         }
         .instrument(info_span!("background_sync"))
         .await
@@ -535,6 +582,23 @@ impl BackgroundSync {
                 }
             }
 
+            SyncCommand::FetchBlobRange {
+                address,
+                cid,
+                range,
+                response,
+            } => self.spawn_blob_command(address, response, |transport, address| async move {
+                transport.fetch_blob_range(&address, &cid, range).await
+            }),
+
+            SyncCommand::QueryBlobs {
+                address,
+                cids,
+                response,
+            } => self.spawn_blob_command(address, response, |transport, address| async move {
+                transport.query_blobs(&address, &cids).await
+            }),
+
             SyncCommand::Flush { response } => {
                 // Process retry queue first (old failures), then main queue (new entries)
                 // This avoids double-trying entries that fail in process_queue
@@ -559,6 +623,49 @@ impl BackgroundSync {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    fn spawn_blob_command<
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T>> + Send + 'static,
+    >(
+        &mut self,
+        address: Address,
+        mut response: oneshot::Sender<Result<T>>,
+        exchange: impl FnOnce(Arc<dyn SyncTransport>, Address) -> F,
+    ) {
+        if response.is_closed() {
+            return;
+        }
+        let Some(transport) = self.transport_manager.handle_for_address(&address) else {
+            let _ = response.send(Err(SyncError::NoTransportForAddress { address }.into()));
+            return;
+        };
+        // A ready command may win the select over completed tasks. Reap them
+        // before admission so completed task handles cannot accumulate.
+        while self.blob_tasks.try_join_next().is_some() {}
+        let Ok(permit) = Arc::clone(&self.outbound_blob_slots).try_acquire_owned() else {
+            let _ = response.send(Err(SyncError::Network(
+                "blob transfer capacity reached".into(),
+            )
+            .into()));
+            return;
+        };
+        let exchange = exchange(transport, address);
+        self.blob_tasks.spawn(async move {
+            let result = tokio::select! {
+                // If the caller is already gone, never poll the transport.
+                biased;
+                () = response.closed() => None,
+                result = exchange => Some(result),
+            };
+            // The exchange has completed or been dropped. A caller receiving
+            // the reply can immediately start another command.
+            drop(permit);
+            if let Some(result) = result {
+                let _ = response.send(result);
+            }
+        });
     }
 
     /// Select among already-filtered outbound addresses, proving the expected identity.
