@@ -205,3 +205,21 @@ Dropping the caller or shutting down the sync engine cancels outstanding blob wo
 One 60-second absolute deadline covers command admission and reply, on top of the transport phase limits.
 The Database provider network round has a 120-second absolute deadline, leaving room for address fallback after a stalled command.
 If the round expires, it counts the provider cut short as stalled, keeps earlier outcomes, and leaves remaining providers unqueried.
+
+## Wanted blob reconciliation
+
+Registration-owned wanted sets are engine retention records keyed by the registration owner (Account root and local login record) and Database.
+Only pins within the installation's randomly allocated local namespace are managed; historical engine owners are not inferred from their spelling.
+Duplicate login IDs in older directories block registration work without releasing pins. Inactive logins retain ownership but cannot fetch.
+The Instance coalesces declarations, sync preference refreshes and 30-second retry ticks into one automatic runner with at most one pending wakeup.
+Terminal peer drain prevents lazy startup and cancels and joins this runner before the final InMemory snapshot, including any local publication or cleanup after network work ends.
+A shared CID rotates its starting Database across retries so that the 16-provider round limit cannot permanently exclude a later Database.
+After getting a slot, the runner checks membership, sharing, current Read authority and local provider eligibility before releasing the blob lock for network I/O. Revocation prevents new admissions, not completion of work already admitted.
+A round releases records whose registration no longer exists, such as after an interrupted untrack, and fetches missing blobs for registrations that are sharing; paused or unreadable registrations keep their records.
+Explicit GC also prunes absent registrations even with sync disabled, and creating a registration drops abandoned pins from its previous lifetime before publishing the new registration.
+Each missing CID is fetched at most once per round from the deduplicated peers of sharing Databases that wanted it when the round was planned, with at most four wanted fetches in flight across rounds and a CID already in flight skipped.
+Each CID fetch checks that its candidate registrations are still sharing before starting; a fetch already started can finish after a pause or replacement.
+Fetches use the bounded Database-peer read above and publish only bytes that re-verify as the whole blob.
+They never add retention records, so a late completion cannot restore a released CID.
+Declaring a set and every local preference change also start a round for the affected login without waiting for the tick.
+Fetch outcomes are kept in memory only and describe observations, not ownership.

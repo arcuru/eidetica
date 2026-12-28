@@ -256,6 +256,18 @@ async fn retained_native_open(
     };
 
     let mut writer = first.login_account("retained-native", "").await?;
+    let early = second.login_account("retained-native", "").await?;
+    let direct_key = writer.get_default_key()?;
+    let direct_db = writer.create_database(Doc::new(), &direct_key).await?;
+    let direct_root = direct_db.root_id();
+    assert_eq!(early.find_key(direct_root)?, None);
+    assert_eq!(
+        early.open_database(direct_root).await?.root_id(),
+        direct_root
+    );
+    assert_eq!(early.find_key(direct_root)?, Some(direct_key));
+    writer.untrack_database(direct_root).await?;
+
     let key = writer.add_private_key(Some("target signer")).await?;
     let reader = second.login_account("retained-native", "").await?;
     assert_eq!(writer.login_id(), reader.login_id());

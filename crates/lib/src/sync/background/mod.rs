@@ -405,6 +405,9 @@ impl BackgroundSync {
                     // Process retry queue
                     _ = retry_check.tick() => {
                         self.process_retry_queue().await;
+                        if let Ok(instance) = self.instance() {
+                            instance.request_blob_reconciliation();
+                        }
                     }
 
                     // Check and reconnect disconnected peers

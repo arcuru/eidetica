@@ -10,7 +10,7 @@ mod traversal;
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{
         Mutex, RwLock,
@@ -102,10 +102,10 @@ pub(crate) struct InMemoryInner {
     /// Last-access time (epoch ms) per blob CID — drives LRU eviction.
     /// Stamped on put and on every local read hit.
     pub(crate) blob_accessed: HashMap<ID, i64>,
-    /// Trusted engine retention roots, keyed by `(owner, database, blob_cid)`.
+    /// Trusted engine retention roots, grouped by `(owner, database)`.
     /// The database string may be empty. Any root keeps its CID alive in GC;
     /// these records are not an application ownership API.
-    pub(crate) blob_pins: HashSet<(String, String, ID)>,
+    pub(crate) blob_pins: HashMap<(String, String), BTreeSet<ID>>,
 }
 
 #[derive(Debug)]
@@ -329,7 +329,7 @@ impl InMemory {
                 non_failed: HashMap::new(),
                 blobs: HashMap::new(),
                 blob_accessed: HashMap::new(),
-                blob_pins: HashSet::new(),
+                blob_pins: HashMap::new(),
             }),
             store_state_point_reads: AtomicUsize::new(0),
             store_state_scan_reads: AtomicUsize::new(0),
@@ -1212,6 +1212,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn local_account_names(&self) -> Result<Vec<String>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("local_account_names"));
         Ok(self
             .inner
             .read()
@@ -1298,7 +1300,7 @@ impl BackendImpl for InMemory {
         if observed.generation.is_some()
             || inner.blobs.get(cid).map(|bytes| bytes.len() as u64) != Some(observed.size)
             || inner.blob_accessed.get(cid).copied().unwrap_or(0) != observed.last_accessed
-            || inner.blob_pins.iter().any(|(_, _, pinned)| pinned == cid)
+            || inner.blob_pins.values().any(|pins| pins.contains(cid))
         {
             return Ok(false);
         }
@@ -1326,14 +1328,45 @@ impl BackendImpl for InMemory {
         ))
     }
 
+    async fn replace_blob_pins(
+        &self,
+        user_id: &str,
+        database_id: &str,
+        wanted: &BTreeSet<ID>,
+    ) -> Result<()> {
+        let mut inner = self.inner.write().unwrap();
+        let key = (user_id.to_owned(), database_id.to_owned());
+        if wanted.is_empty() {
+            inner.blob_pins.remove(&key);
+        } else {
+            inner.blob_pins.insert(key, wanted.clone());
+        }
+        Ok(())
+    }
+
+    async fn blob_pins_for(&self, user_id: &str, database_id: &str) -> Result<BTreeSet<ID>> {
+        let inner = self.inner.read().unwrap();
+        Ok(storage::blob_pins_for(&inner, user_id, database_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
+        let inner = self.inner.read().unwrap();
+        Ok(storage::blob_pins_for(&inner, user_id, database_id)
+            .is_some_and(|pins| pins.contains(blob_cid)))
+    }
+
     async fn pinned_cids(&self) -> Result<HashSet<ID>> {
         let inner = self.inner.read().unwrap();
         Ok(storage::pinned_cids(&inner))
     }
 
     async fn all_blob_pins(&self) -> Result<Vec<(String, String, ID)>> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::General("all_blob_pins"));
         let inner = self.inner.read().unwrap();
-        Ok(inner.blob_pins.iter().cloned().collect())
+        Ok(storage::all_blob_pins(&inner).collect())
     }
 
     async fn pinned_size_by_user(&self, user_id: &str) -> Result<u64> {

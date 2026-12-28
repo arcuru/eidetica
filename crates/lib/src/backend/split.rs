@@ -8,7 +8,11 @@
 //! budget/eviction implementation, dialect, schema and ownership; the split
 //! only routes requests and opaque handles.
 
-use std::{any::Any, collections::HashSet, ops::Range};
+use std::{
+    any::Any,
+    collections::{BTreeSet, HashSet},
+    ops::Range,
+};
 
 use async_trait::async_trait;
 
@@ -305,6 +309,27 @@ impl BackendImpl for SplitBackend {
     async fn unpin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
         self.primary
             .unpin_blob(user_id, database_id, blob_cid)
+            .await
+    }
+
+    async fn replace_blob_pins(
+        &self,
+        user_id: &str,
+        database_id: &str,
+        wanted: &BTreeSet<ID>,
+    ) -> Result<()> {
+        self.primary
+            .replace_blob_pins(user_id, database_id, wanted)
+            .await
+    }
+
+    async fn blob_pins_for(&self, user_id: &str, database_id: &str) -> Result<BTreeSet<ID>> {
+        self.primary.blob_pins_for(user_id, database_id).await
+    }
+
+    async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
+        self.primary
+            .has_blob_pin(user_id, database_id, blob_cid)
             .await
     }
 

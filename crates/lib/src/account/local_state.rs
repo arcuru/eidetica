@@ -3,7 +3,7 @@
 use super::{AccountKey, TrackedDatabase};
 use crate::{ID, Instance, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +14,27 @@ pub(crate) struct LocalAccountState {
     pub databases: BTreeMap<String, TrackedDatabase>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub identities: BTreeMap<String, super::TrackedIdentity>,
+}
+
+impl LocalAccountState {
+    pub(crate) fn tracked_identity_for_database(
+        &self,
+        tracked: &TrackedDatabase,
+        database: &ID,
+    ) -> Result<crate::auth::SigKey> {
+        let key = &tracked.key_id;
+        if &tracked.database_id != database {
+            return Err(invalid_state());
+        }
+        Ok(self
+            .keys
+            .get(&key.to_string())
+            .filter(|metadata| &metadata.key_id == key)
+            .and_then(|metadata| metadata.database_sigkeys.get(database))
+            .ok_or(super::AccountError::InsufficientPermissions)?
+            .clone()
+            .unwrap_or_else(|| crate::auth::SigKey::from_pubkey(key)))
+    }
 }
 
 fn record_name(login_id: &str) -> String {
@@ -35,25 +56,89 @@ pub(crate) async fn read_raw(instance: &Instance, login_id: &str) -> Result<Opti
         .await
 }
 
+#[cfg(all(unix, feature = "service"))]
+pub(crate) struct SessionProofs<'a> {
+    pub owner: crate::instance::wanted_blobs::BlobOwner,
+    pub login_key: &'a crate::auth::crypto::PublicKey,
+    pub proven: &'a std::collections::HashSet<crate::auth::crypto::PublicKey>,
+}
+
+/// `None` is a CAS miss. Otherwise report Database IDs removed by this
+/// local exchange; a remote exchange leaves cleanup to the daemon.
 pub(crate) async fn exchange_raw(
     instance: &Instance,
     login_id: &str,
     expected: Option<&[u8]>,
     value: &[u8],
-) -> Result<bool> {
+    #[cfg(all(unix, feature = "service"))] session: Option<SessionProofs<'_>>,
+) -> Result<Option<Vec<ID>>> {
     // Refuse malformed state before enabling a durable writer. No old DAG data
     // is imported or deleted; missing native state starts empty.
-    let _: LocalAccountState = serde_json::from_slice(value).map_err(|_| invalid_state())?;
+    let after: LocalAccountState = serde_json::from_slice(value).map_err(|_| invalid_state())?;
     #[cfg(all(unix, feature = "service"))]
     if let Some(connection) = instance.remote_connection() {
-        return connection
+        return Ok(connection
             .exchange_local_account_state(login_id, expected, value)
-            .await;
+            .await?
+            .then(Vec::new));
     }
-    instance
+    // Only authenticated session keys can supply proof. Never infer it
+    // from the client's choice of tracked key or its editable key metadata.
+    #[cfg(all(unix, feature = "service"))]
+    if let Some(session) = session
+        && session.proven.len() > 1
+    {
+        let mut seen = std::collections::HashSet::new();
+        for tracked in after.databases.values() {
+            let key = &tracked.key_id;
+            if key != session.login_key && session.proven.contains(key) && seen.insert(key) {
+                instance.remember_blob_key(&session.owner, key).await?;
+            }
+        }
+    }
+    // Persisted state is always valid, so unparsable expected bytes cannot
+    // match it: they add no registration and the exchange below reports a
+    // mismatch rather than an error.
+    let before: Option<LocalAccountState> = match expected {
+        None => Some(LocalAccountState::default()),
+        Some(bytes) => serde_json::from_slice(bytes).ok(),
+    };
+    let added: BTreeSet<&str> = match &before {
+        Some(before) => after
+            .databases
+            .keys()
+            .filter(|db| !before.databases.contains_key(*db))
+            .map(String::as_str)
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    // Even a preference-only exchange can pause sharing or replace the
+    // mapping that authorizes a wanted fetch. Serialize the local CAS with
+    // admission, never with the network round or the subsequent refresh.
+    let _blob_guard = instance.blob_lock().lock().await;
+    if !added.is_empty() {
+        // Creating a registration, setting its pins, and releasing stale
+        // pins must serialize. Before pruning, prove it is an addition to
+        // the persisted state and not to a stale CAS attempt.
+        if read_raw(instance, login_id).await?.as_deref() != expected {
+            return Ok(None);
+        }
+        instance
+            .clear_retracked_blob_pins_locked(login_id, &added)
+            .await?;
+    }
+    let exchanged = instance
         .require_local_engine()?
         .compare_exchange_local_account_record(&record_name(login_id), expected, value)
-        .await
+        .await?;
+    Ok(exchanged.then(|| {
+        before
+            .into_iter()
+            .flat_map(|state| state.databases.into_keys())
+            .filter(|key| !after.databases.contains_key(key))
+            .filter_map(|key| ID::parse(&key).ok().filter(|id| id.to_string() == key))
+            .collect()
+    }))
 }
 
 pub(crate) async fn read(instance: &Instance, login_id: &str) -> Result<LocalAccountState> {
@@ -79,7 +164,17 @@ pub(crate) async fn update(
         };
         edit(&mut state)?;
         let bytes = serde_json::to_vec(&state).map_err(|_| invalid_state())?;
-        if exchange_raw(instance, login_id, before.as_deref(), &bytes).await? {
+        if exchange_raw(
+            instance,
+            login_id,
+            before.as_deref(),
+            &bytes,
+            #[cfg(all(unix, feature = "service"))]
+            None,
+        )
+        .await?
+        .is_some()
+        {
             return Ok(state);
         }
     }
@@ -92,8 +187,42 @@ pub(crate) async fn refresh_sync(
 ) -> Result<()> {
     if let Some(sync) = instance.sync() {
         sync.sync_account(login_id, account_id).await?;
+        // Resumed or newly tracked registrations fetch their wanted blobs
+        // without waiting for periodic reconciliation.
+        instance.request_blob_reconciliation();
     }
     Ok(())
+}
+
+/// Finish a committed local exchange without letting an abandoned pin keep
+/// stale sync policy active. Pin cleanup can also run during reconciliation.
+pub(crate) async fn finish_exchange(
+    instance: &Instance,
+    login_id: &str,
+    account_id: &ID,
+    removed: &[ID],
+) -> Result<()> {
+    let cleanup: Result<()> = async {
+        if !removed.is_empty() {
+            let owner = crate::instance::wanted_blobs::BlobOwner::new(login_id, account_id)?;
+            for database in removed {
+                // A concurrent retrack keeps its new wanted set.
+                instance.release_if_unregistered(&owner, database).await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    // Release has dropped the blob lock, including on error.
+    let refresh = refresh_sync(instance, login_id, account_id).await;
+    if let Err(cleanup_error) = cleanup {
+        if let Err(refresh_error) = refresh {
+            tracing::warn!(error = %refresh_error, "Failed to refresh sync after blob cleanup failed");
+        }
+        return Err(cleanup_error);
+    }
+    refresh
 }
 
 #[cfg(all(test, unix, feature = "service"))]

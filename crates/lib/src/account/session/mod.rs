@@ -32,6 +32,7 @@
 //! - **`set_sync_preferences()`** - Update preferences without changing tracking or key mappings
 //! - **`untrack_database()`** - Remove a database from your tracked list
 //! - **`is_sync_enabled()`** - Check this account's sync preference for a database
+//! - **`set_wanted_blobs()`** / **`wanted_blobs()`** - Declare and read the blobs a tracked database's registration wants kept
 //!
 //! ## Key-Database Mappings
 //!
@@ -45,7 +46,7 @@
 //! keys have access to which databases.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, RwLock},
 };
 
@@ -588,7 +589,7 @@ impl AccountSession {
     /// Open an existing database by its root ID using this account's keys.
     ///
     /// This method automatically:
-    /// 1. Finds an appropriate key that has access to the database
+    /// 1. Selects the tracked key, or the first mapped key for an untracked database
     /// 2. Retrieves the decrypted SigningKey from the AccountKeyManager
     /// 3. Gets the SigKey mapping for this database
     /// 4. Creates a Database instance configured with the account's key
@@ -607,8 +608,45 @@ impl AccountSession {
     /// - Returns an error if no SigKey mapping exists
     /// - Returns an error if the key is not in the AccountKeyManager
     pub async fn open_database(&self, root_id: &ID) -> Result<Database> {
+        // For an already observed direct mapping, fold the live selection
+        // check into the root probe. Newly observed mappings must refresh the
+        // local key view, and a cached mapping never overrides a live switch.
+        #[cfg(all(unix, feature = "service"))]
+        if self.account_info.is_some()
+            && let Some(conn) = self.instance.remote_connection()
+            && let [only] = self.key_manager.list_key_ids().as_slice()
+            && self.key_mapping(only, root_id)? == Some(SigKey::from_pubkey(only))
+        {
+            let signer = self.get_signing_key(only)?;
+            conn.register_session_key(&signer).await?;
+            match conn
+                .probe_login_database(&self.login_id, root_id, only.clone())
+                .await
+            {
+                Ok(true) => {
+                    let db = Database::remote_handle(
+                        &self.instance,
+                        conn.with_signer(signer.clone()),
+                        root_id,
+                        SigKey::from_pubkey(only),
+                    );
+                    return Ok(self.with_local_account(db.with_key(signer)));
+                }
+                Ok(false) => (),
+                Err(e) if e.is_not_found() => {
+                    return Err(AccountError::DatabaseAccessPending {
+                        database_id: root_id.clone(),
+                    }
+                    .into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let state = self.read_local_state().await?;
-        let key = self.select_database_key(&state, root_id)?;
+        let key = match self.tracked_database_key(&state, root_id)? {
+            Some(key) => key,
+            None => self.select_database_key(&state, root_id)?,
+        };
         self.open_with_resolved_key(root_id, key).await
     }
 
@@ -625,13 +663,11 @@ impl AccountSession {
         store: &str,
     ) -> Result<Option<Vec<VerifiedStoreTip>>> {
         let state = self.read_local_state().await?;
-        if !state.databases.contains_key(&root_id.to_string()) {
-            return Err(AccountError::DatabaseNotTracked {
+        let key = self.tracked_database_key(&state, root_id)?.ok_or_else(|| {
+            AccountError::DatabaseNotTracked {
                 database_id: root_id.clone(),
             }
-            .into());
-        }
-        let key = self.select_database_key(&state, root_id)?;
+        })?;
         super::AccountSigner::new(self.account.id().clone(), key)
             .try_verified_store_tips(&self.instance, root_id, store)
             .await
@@ -640,7 +676,7 @@ impl AccountSession {
     /// Open an existing database with an explicitly chosen key.
     ///
     /// Equivalent to `open_database`, but selects the account's signing key by
-    /// public key instead of relying on `find_key`'s iteration order. Use this
+    /// public key instead of using the registration's selection. Use this
     /// when the account holds multiple authorized keys for a database and you
     /// need writes signed by a specific one (e.g. agent-as-signer scenarios
     /// where cryptographic provenance matters, not just authorization).
@@ -670,6 +706,21 @@ impl AccountSession {
         let identity = Self::resolve_sigkey(&state.keys, key_id, root_id)?;
         self.open_with_resolved_key(root_id, DatabaseKey::with_identity(signer, identity))
             .await
+    }
+
+    // Another session can change both the tracked key and its SigKey in one
+    // exchange. Use the same snapshot for both; only the signer comes from us.
+    fn tracked_database_key(
+        &self,
+        state: &LocalAccountState,
+        root_id: &ID,
+    ) -> Result<Option<DatabaseKey>> {
+        let Some(tracked) = state.databases.get(&root_id.to_string()) else {
+            return Ok(None);
+        };
+        let signer = self.get_signing_key(&tracked.key_id)?;
+        let identity = state.tracked_identity_for_database(tracked, root_id)?;
+        Ok(Some(DatabaseKey::with_identity(signer, identity)))
     }
 
     async fn open_with_resolved_key(&self, root_id: &ID, key: DatabaseKey) -> Result<Database> {
@@ -1673,6 +1724,28 @@ impl AccountSession {
             .await
     }
 
+    /// Track a database and declare its wanted blob set in one call.
+    ///
+    /// The set is validated before tracking. The registration is recorded
+    /// before its wanted set, so a later error can leave the database tracked;
+    /// retry this call or inspect the registration and its wanted set.
+    /// Caller-held sessions cannot declare wanted blobs.
+    pub async fn track_database_with_wanted_blobs(
+        &mut self,
+        database_id: impl Into<ID>,
+        key_id: &PublicKey,
+        sync_settings: SyncSettings,
+        cids: impl IntoIterator<Item = ID>,
+    ) -> Result<()> {
+        let database_id = database_id.into();
+        let owner = self.blob_owner(&database_id)?;
+        let wanted = crate::instance::wanted_blobs::normalize_wanted(cids)?;
+        self.track_database(&database_id, key_id, sync_settings)
+            .await?;
+        self.set_registration_wanted_blobs(&owner, &database_id, wanted)
+            .await
+    }
+
     async fn track_database_with_expected(
         &mut self,
         database_id: ID,
@@ -1685,12 +1758,12 @@ impl AccountSession {
             key_id: key_id.clone(),
             sync_settings,
         };
-        if self.key_manager.get_signing_key(key_id).is_none() {
-            return Err(AccountError::KeyNotFound {
-                key_id: key_id.to_string(),
-            }
-            .into());
-        }
+        let signer =
+            self.key_manager
+                .get_signing_key(key_id)
+                .ok_or_else(|| AccountError::KeyNotFound {
+                    key_id: key_id.to_string(),
+                })?;
         // Discovery can read delegated databases, so do it before holding the
         // AccountSession write lock. Even an unchanged tracked key needs a valid identity.
         let available = Database::find_sigkeys(&self.instance, &tracked.database_id, key_id).await;
@@ -1722,6 +1795,9 @@ impl AccountSession {
                 key_id: key_id.to_string(),
                 database_id: tracked.database_id.clone(),
             })?;
+        // A key switch preserves the wanted set. Establish possession before
+        // publishing the new mapping, even when discovery used the login key.
+        self.prove_tracked_key(&tracked.database_id, signer).await?;
         self.update_local_state(|state| {
             Self::map_key_in_state(state, key_id, &tracked.database_id, sigkey.clone())?;
             let key = tracked.database_id.to_string();
@@ -1735,6 +1811,27 @@ impl AccountSession {
         .await?;
         self.refresh_local_sync().await?;
         Ok(())
+    }
+
+    async fn prove_tracked_key(
+        &self,
+        database: &ID,
+        signer: &crate::auth::crypto::PrivateKey,
+    ) -> Result<()> {
+        let Some(info) = &self.account_info else {
+            return Ok(());
+        };
+        let key = signer.public_key();
+        if info.credentials.root_key_id == key {
+            return Ok(());
+        }
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.instance.remote_connection() {
+            return conn.register_session_key(signer).await;
+        }
+        self.instance
+            .remember_blob_key(&self.blob_owner(database)?, &key)
+            .await
     }
 
     /// List all tracked databases.
@@ -1830,16 +1927,105 @@ impl AccountSession {
         Ok(())
     }
 
+    /// The registration owner of this session's wanted blobs. Caller-held
+    /// sessions keep no registration on the Instance, so they own none.
+    fn blob_owner(&self, database_id: &ID) -> Result<crate::instance::wanted_blobs::BlobOwner> {
+        if self.account_info.is_none() {
+            return Err(AccountError::MissingDatabaseCapability {
+                database_id: database_id.clone(),
+            }
+            .into());
+        }
+        crate::instance::wanted_blobs::BlobOwner::new(&self.login_id, self.account.id())
+    }
+
+    /// Replace the blobs this account's registration of a tracked database
+    /// wants the Instance to keep.
+    ///
+    /// The registration-level form of
+    /// [`Database::set_wanted_blobs`](crate::Database::set_wanted_blobs), for
+    /// declaring wanted blobs without opening the database. To track and
+    /// declare in one call, use [`Self::track_database_with_wanted_blobs`].
+    /// A nonempty set requires current Read through the tracked key and
+    /// mapping. Clearing your own set remains possible after revocation.
+    /// Success records durable intent, not that the bytes are local.
+    ///
+    /// # Errors
+    /// Returns `DatabaseNotTracked` if the database is not in the account's
+    /// list, and `MissingDatabaseCapability` for a caller-held session.
+    pub async fn set_wanted_blobs(
+        &self,
+        database_id: &ID,
+        cids: impl IntoIterator<Item = ID>,
+    ) -> Result<()> {
+        let owner = self.blob_owner(database_id)?;
+        let wanted = crate::instance::wanted_blobs::normalize_wanted(cids)?;
+        self.set_registration_wanted_blobs(&owner, database_id, wanted)
+            .await
+    }
+
+    async fn set_registration_wanted_blobs(
+        &self,
+        owner: &crate::instance::wanted_blobs::BlobOwner,
+        database_id: &ID,
+        wanted: BTreeSet<ID>,
+    ) -> Result<()> {
+        let key = if wanted.is_empty() {
+            None
+        } else {
+            let tracked = self.database(database_id).await?;
+            Some(self.get_signing_key(&tracked.key_id)?)
+        };
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.instance.remote_connection() {
+            if let Some(key) = &key {
+                conn.register_session_key(key).await?;
+            }
+            return conn
+                .set_wanted_blobs_remote(
+                    &self.login_id,
+                    database_id.clone(),
+                    wanted.into_iter().collect(),
+                )
+                .await;
+        }
+        self.instance
+            .set_wanted_blobs_local(
+                owner,
+                database_id,
+                wanted,
+                crate::instance::wanted_blobs::BlobAccess::Key(key.as_ref()),
+            )
+            .await
+    }
+
+    /// The blobs this account's registration of a database wants, sorted.
+    ///
+    /// Empty when nothing is wanted, including for an untracked database.
+    pub async fn wanted_blobs(&self, database_id: &ID) -> Result<Vec<ID>> {
+        let owner = self.blob_owner(database_id)?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.instance.remote_connection() {
+            return conn
+                .wanted_blobs_remote(&self.login_id, database_id.clone())
+                .await;
+        }
+        self.instance.wanted_blobs_local(&owner, database_id).await
+    }
+
     /// Stop tracking a database.
     ///
-    /// This removes the database from the account's tracked list.
-    /// It does not delete the database itself, remove key mappings, or delete any data.
+    /// This removes the database from the account's tracked list and releases
+    /// this registration's wanted blobs. It does not delete the database
+    /// itself, remove key mappings, or delete any data: released blobs that no
+    /// other registration wants become eligible for garbage collection.
     ///
     /// # Arguments
     /// * `database_id` - The ID of the database to stop tracking
     ///
     /// # Errors
-    /// Returns `DatabaseNotTracked` if the database is not in the account's list
+    /// Returns `DatabaseNotTracked` if the database is not in the account's list.
+    /// Blob cleanup or sync refresh may fail after the removal has committed.
     pub async fn untrack_database(&mut self, database_id: &ID) -> Result<()> {
         self.update_local_state(|state| {
             state
@@ -1851,7 +2037,20 @@ impl AccountSession {
             Ok(())
         })
         .await?;
-        self.refresh_local_sync().await?;
-        Ok(())
+        if self.account_info.is_none() {
+            return Ok(());
+        }
+        // Daemons finish the committed exchange within the same RPC.
+        #[cfg(all(unix, feature = "service"))]
+        if self.instance.remote_connection().is_some() {
+            return Ok(());
+        }
+        super::local_state::finish_exchange(
+            &self.instance,
+            &self.login_id,
+            self.account.id(),
+            std::slice::from_ref(database_id),
+        )
+        .await
     }
 }

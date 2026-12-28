@@ -40,6 +40,7 @@ pub mod errors;
 pub mod new_account;
 pub mod settings_merge;
 pub mod url;
+pub(crate) mod wanted_blobs;
 
 #[cfg(test)]
 mod tests;
@@ -200,6 +201,11 @@ pub(crate) struct InstanceInternal {
     inbound_blob_slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// Shared by independently started sync engines on this Instance.
     outbound_blob_slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    /// What this running Instance observed while fetching wanted blobs.
+    blob_fetch: Arc<std::sync::Mutex<wanted_blobs::BlobFetchState>>,
+    blob_fetch_slots: Arc<tokio::sync::Semaphore>,
+    // Terminal drain can win initialization (None), or join the sole runner.
+    blob_runner: std::sync::OnceLock<Option<wanted_blobs::WantedBlobRunner>>,
 }
 
 impl std::fmt::Debug for InstanceInternal {
@@ -290,6 +296,8 @@ impl InstanceInternal {
 /// explicit caller control).
 impl Drop for InstanceInternal {
     fn drop(&mut self) {
+        // Stop automatic work before a potentially blocking snapshot write.
+        drop(self.blob_runner.take());
         // Drop runs at Arc refcount 0, so no other handle can race here —
         // any in-flight `flush()` future holds `&self` and thus an Arc
         // clone, which would have prevented Drop from firing. We still
@@ -794,6 +802,11 @@ impl Instance {
             blob_lock: tokio::sync::Mutex::new(()),
             inbound_blob_slots: Default::default(),
             outbound_blob_slots: Default::default(),
+            blob_fetch: Arc::default(),
+            blob_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
+                wanted_blobs::MAX_CONCURRENT_BLOB_FETCHES,
+            )),
+            blob_runner: Default::default(),
         });
         let instance = Self { inner };
         // Hand the reader task a Weak reference so it can dispatch
@@ -993,6 +1006,11 @@ impl Instance {
             blob_lock: tokio::sync::Mutex::new(()),
             inbound_blob_slots: Default::default(),
             outbound_blob_slots: Default::default(),
+            blob_fetch: Arc::default(),
+            blob_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
+                wanted_blobs::MAX_CONCURRENT_BLOB_FETCHES,
+            )),
+            blob_runner: Default::default(),
         });
         Ok(Self { inner })
     }
@@ -1052,6 +1070,11 @@ impl Instance {
                 blob_lock: tokio::sync::Mutex::new(()),
                 inbound_blob_slots: Default::default(),
                 outbound_blob_slots: Default::default(),
+                blob_fetch: Arc::default(),
+                blob_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
+                    wanted_blobs::MAX_CONCURRENT_BLOB_FETCHES,
+                )),
+                blob_runner: Default::default(),
             }),
         };
         let users_db = create_accounts_database(&temp_instance, &secrets.signing_key).await?;
@@ -1088,6 +1111,11 @@ impl Instance {
             blob_lock: tokio::sync::Mutex::new(()),
             inbound_blob_slots: Default::default(),
             outbound_blob_slots: Default::default(),
+            blob_fetch: Arc::default(),
+            blob_fetch_slots: Arc::new(tokio::sync::Semaphore::new(
+                wanted_blobs::MAX_CONCURRENT_BLOB_FETCHES,
+            )),
+            blob_runner: Default::default(),
         });
 
         let instance = Self { inner };
@@ -1481,7 +1509,7 @@ impl Instance {
 
     /// Garbage-collect unowned locally-held cache bytes.
     ///
-    /// Backend retention roots are never evicted, nor are
+    /// Blobs wanted by any Database registration are never evicted, nor are
     /// blobs accessed within [`GcOptions::min_age_ms`] (the grace window that
     /// protects a just-written but not-yet-pinned blob from a concurrent
     /// sweep). Among the remaining (unpinned, aged-out) blobs, eviction is
@@ -1504,6 +1532,7 @@ impl Instance {
         let engine = self.local_blob_engine()?;
         let now = self.inner.clock.now_millis() as i64;
 
+        self.prune_unregistered_blob_pins_locked().await?;
         let pinned = engine.pinned_cids().await?;
         let metas = engine.all_blob_meta().await?;
         Self::sweep_blob_candidates(engine.as_ref(), now, opts, pinned, metas).await

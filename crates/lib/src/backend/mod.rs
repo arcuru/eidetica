@@ -10,7 +10,7 @@
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ops::Range,
 };
 
@@ -1272,11 +1272,32 @@ pub trait BackendImpl: Send + Sync + Any {
 
     /// Pin a blob for `(user_id, database_id)`. Idempotent. `database_id` is the
     /// empty string for a pin not tied to a specific database. A pinned blob is
-    /// never GC'd.
+    /// never GC'd. The `eidetica:wanted:v1/` user prefix is reserved for
+    /// Instance-managed registration roots, not general engine pins.
     async fn pin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<()>;
 
     /// Remove a `(user_id, database_id, blob)` pin. Returns whether it existed.
     async fn unpin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool>;
+
+    /// Atomically replace the complete pin set for one `(user_id, database_id)`.
+    /// Other owners and databases are untouched. An empty set clears this pair.
+    async fn replace_blob_pins(
+        &self,
+        user_id: &str,
+        database_id: &str,
+        wanted: &BTreeSet<ID>,
+    ) -> Result<()>;
+
+    /// Read the pins for one `(user_id, database_id)` without enumerating other pairs.
+    async fn blob_pins_for(&self, user_id: &str, database_id: &str) -> Result<BTreeSet<ID>>;
+
+    /// Whether this exact `(user_id, database_id, blob_cid)` pin exists.
+    async fn has_blob_pin(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
+        Ok(self
+            .blob_pins_for(user_id, database_id)
+            .await?
+            .contains(blob_cid))
+    }
 
     /// The GC root set: every distinct blob CID with at least one live pin.
     async fn pinned_cids(&self) -> Result<HashSet<ID>>;

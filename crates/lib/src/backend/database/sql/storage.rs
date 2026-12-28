@@ -2,7 +2,7 @@
 //!
 //! This module implements the core CRUD operations for entries using sqlx.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use sqlx::Connection;
 use uuid::Uuid;
@@ -1814,6 +1814,96 @@ pub async fn unpin_blob(
     .await
     .sql_context("Failed to unpin blob")?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Replace one owner's Database pins without exposing a partially updated set.
+pub(super) async fn replace_blob_pins(
+    backend: &SqlxBackend,
+    user_id: &str,
+    database_id: &str,
+    wanted: &BTreeSet<ID>,
+) -> Result<()> {
+    let mut conn = backend
+        .pool()
+        .acquire()
+        .await
+        .sql_context("Failed to acquire blob pin replacement connection")?;
+    let mut tx = if backend.is_sqlite() {
+        conn.begin_with("BEGIN IMMEDIATE").await
+    } else {
+        conn.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+    }
+    .sql_context("Failed to begin blob pin replacement")?;
+    if backend.is_postgres() {
+        // Serialize the read/modify/write with other pin writers and eviction.
+        // SQLite's BEGIN IMMEDIATE already excludes concurrent writers.
+        sqlx::query("LOCK TABLE blob_pins IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .sql_context("Failed to lock blob retention roots")?;
+    }
+    let current = blob_pins_for(&mut *tx, user_id, database_id).await?;
+    for cid in wanted.difference(&current) {
+        sqlx::query("INSERT INTO blob_pins (user_id, database_id, blob_cid) VALUES ($1, $2, $3)")
+            .bind(user_id)
+            .bind(database_id)
+            .bind(cid.to_string())
+            .execute(&mut *tx)
+            .await
+            .sql_context("Failed to add replacement blob pin")?;
+    }
+    for cid in current.difference(wanted) {
+        sqlx::query(
+            "DELETE FROM blob_pins WHERE user_id = $1 AND database_id = $2 AND blob_cid = $3",
+        )
+        .bind(user_id)
+        .bind(database_id)
+        .bind(cid.to_string())
+        .execute(&mut *tx)
+        .await
+        .sql_context("Failed to remove replaced blob pin")?;
+    }
+    tx.commit()
+        .await
+        .sql_context("Failed to commit blob pin replacement")?;
+    Ok(())
+}
+
+/// Read one owner's Database pins using the `(user_id, database_id)` primary key prefix.
+pub(super) async fn blob_pins_for<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    user_id: &str,
+    database_id: &str,
+) -> Result<BTreeSet<ID>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT blob_cid FROM blob_pins WHERE user_id = $1 AND database_id = $2",
+    )
+    .bind(user_id)
+    .bind(database_id)
+    .fetch_all(executor)
+    .await
+    .sql_context("Failed to read current blob pins")?;
+    rows.into_iter().map(|cid| ID::parse(&cid)).collect()
+}
+
+/// Look up an exact pin by its primary key.
+pub async fn has_blob_pin(
+    backend: &SqlxBackend,
+    user_id: &str,
+    database_id: &str,
+    blob_cid: &ID,
+) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 FROM blob_pins WHERE user_id = $1 AND database_id = $2 AND blob_cid = $3",
+    )
+    .bind(user_id)
+    .bind(database_id)
+    .bind(blob_cid.to_string())
+    .fetch_optional(backend.pool())
+    .await
+    .sql_context("Failed to check blob pin")?;
+    Ok(row.is_some())
 }
 
 /// The GC root set: every distinct blob CID with at least one live pin.

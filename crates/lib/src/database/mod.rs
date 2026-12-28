@@ -523,17 +523,28 @@ impl Database {
         // already been proof-of-possession registered into the connection's
         // session keyset by the caller, so this is the same identity every
         // subsequent read and write on the handle travels as.
-        let ops = Arc::new(RemoteBackend::new(conn, Some(identity)));
-        ops.get(root_id).await?;
-        Ok(Self {
+        let database = Self::remote_handle(instance, conn, root_id, identity);
+        database.ops.get(root_id).await?;
+        Ok(database)
+    }
+
+    /// Construct only after a successful root probe or to perform that probe.
+    #[cfg(all(unix, feature = "service"))]
+    pub(crate) fn remote_handle(
+        instance: &Instance,
+        conn: RemoteConnection,
+        root_id: &ID,
+        identity: SigKey,
+    ) -> Self {
+        Self {
             root: root_id.clone(),
             instance: instance.downgrade(),
-            ops,
+            ops: Arc::new(RemoteBackend::new(conn, Some(identity))),
             key: None,
             local_account: None,
             allow_unverified: false,
             writer_scope: None,
-        })
+        }
     }
 
     /// Attach a signing key to this database handle.
@@ -1098,6 +1109,195 @@ impl Database {
         instance
             .fetch_blob_range_for_database(self.root_id(), cid, range, |_| Ok(()))
             .await
+    }
+
+    // === Wanted blobs ===
+    //
+    // Part of this handle owner's registration of the Database, like its
+    // sharing preference. The set is kept on the Instance that holds the
+    // registration (the daemon, for a connected handle) and does not
+    // replicate with the Account.
+
+    /// The registration owner of this handle's wanted blobs.
+    fn blob_owner(&self) -> Result<crate::instance::wanted_blobs::BlobOwner> {
+        let (login_id, account_id) = self.account()?;
+        crate::instance::wanted_blobs::BlobOwner::new(login_id, account_id)
+    }
+
+    // A connected handle's identity-bound backend gates reads on the
+    // daemon, where delegated trees are available. The daemon separately
+    // checks the registration's proven key and live mapping on admission.
+    async fn authorize_wanted(&self) -> Result<()> {
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.instance()?.remote_connection() {
+            // The daemon checks the supplied signer at admission. Also check
+            // Read through this handle's bound service identity.
+            let key = self
+                .key
+                .as_ref()
+                .ok_or(AccountError::InsufficientPermissions)?;
+            conn.register_session_key(key.signing_key()).await?;
+            self.ops.get(self.root_id()).await?;
+            return Ok(());
+        }
+        self.authorize_sharing().await
+    }
+
+    /// Replace the set of blobs this registration wants the Instance to keep.
+    ///
+    /// The Instance retains every named blob while this (or any other)
+    /// registration wants it and, while this registration is sharing,
+    /// fetches missing ones from this Database's peers. Naming blobs that are
+    /// not yet available is valid: success records durable intent, not that
+    /// the bytes are local; observe that with [`Self::wanted_blob_status`].
+    /// CIDs dropped from the set are released by this registration only.
+    /// Pausing sharing keeps the set and any held bytes. Untracking the
+    /// Database releases the whole set.
+    ///
+    /// Duplicates are ignored. Every CID must be a raw-codec blob address,
+    /// and the set holds at most [`MAX_WANTED_BLOBS`](crate::blob::MAX_WANTED_BLOBS).
+    /// Requires a handle opened through an
+    /// [`AccountSession`](crate::account::AccountSession) whose registration is
+    /// stored on the Instance.
+    pub async fn set_wanted_blobs(&self, cids: impl IntoIterator<Item = ID>) -> Result<()> {
+        let wanted = crate::instance::wanted_blobs::normalize_wanted(cids)?;
+        let owner = self.blob_owner()?;
+        if !wanted.is_empty() {
+            self.authorize_wanted().await?;
+        }
+        let instance = self.instance()?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = instance.remote_connection() {
+            let (login_id, _) = self.account()?;
+            if wanted.is_empty() {
+                return conn
+                    .set_wanted_blobs_remote(login_id, self.root_id().clone(), vec![])
+                    .await;
+            }
+            let key = self
+                .key
+                .as_ref()
+                .ok_or(AccountError::InsufficientPermissions)?;
+            return conn
+                .set_wanted_blobs_as(
+                    login_id,
+                    self.root_id().clone(),
+                    key.public_key(),
+                    wanted.into_iter().collect(),
+                )
+                .await;
+        }
+        instance
+            .set_wanted_blobs_local(
+                &owner,
+                self.root_id(),
+                wanted,
+                crate::instance::wanted_blobs::BlobAccess::Key(
+                    self.key.as_ref().map(DatabaseKey::signing_key),
+                ),
+            )
+            .await
+    }
+
+    /// The blobs this registration currently wants, sorted. Like clearing
+    /// the set, listing local intent does not require continued target Read.
+    pub async fn wanted_blobs(&self) -> Result<Vec<ID>> {
+        let owner = self.blob_owner()?;
+        let instance = self.instance()?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = instance.remote_connection() {
+            let (login_id, _) = self.account()?;
+            return conn
+                .wanted_blobs_remote(login_id, self.root_id().clone())
+                .await;
+        }
+        instance.wanted_blobs_local(&owner, self.root_id()).await
+    }
+
+    /// Local status of every blob this registration wants.
+    ///
+    /// Independent of Database synchronization: the Database is usable while
+    /// wanted blobs are pending, and its sync state says nothing about them.
+    pub async fn wanted_blob_status(&self) -> Result<Vec<crate::blob::WantedBlobStatus>> {
+        let wanted = self.wanted_blobs().await?;
+        self.blob_status(&wanted).await
+    }
+
+    /// Local status of explicitly named blobs, in the given order.
+    ///
+    /// A blob is [`Available`](crate::blob::WantedBlobState::Available) only
+    /// after verified whole publication; partial ranges never count. This
+    /// observation does not rehash stored payloads. A backing file recorded
+    /// but missing is an error, not an availability result.
+    /// Naming a blob here neither requests nor retains it.
+    pub async fn blob_status(&self, cids: &[ID]) -> Result<Vec<crate::blob::WantedBlobStatus>> {
+        crate::instance::wanted_blobs::validate_status_cids(cids)?;
+        let instance = self.instance()?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = instance.remote_connection() {
+            return conn.blob_status_remote(cids.to_vec()).await;
+        }
+        instance.blob_status_local(cids).await
+    }
+
+    /// Run one fetch round for this registration's missing wanted blobs now.
+    ///
+    /// Does nothing while this registration is not sharing. Returns when the
+    /// round ends; outcomes are reported by [`Self::wanted_blob_status`]. A
+    /// CID that another round is already fetching is skipped, not awaited. On
+    /// a connected Instance this occupies the service connection until the
+    /// round returns.
+    pub async fn fetch_wanted_blobs(&self) -> Result<()> {
+        let owner = self.blob_owner()?;
+        self.authorize_wanted().await?;
+        let instance = self.instance()?;
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = instance.remote_connection() {
+            let (login_id, _) = self.account()?;
+            let key = self
+                .key
+                .as_ref()
+                .ok_or(AccountError::InsufficientPermissions)?;
+            return conn
+                .fetch_wanted_blobs_remote(login_id, self.root_id().clone(), key.public_key())
+                .await;
+        }
+        instance
+            .fetch_registration_blobs(
+                &owner,
+                self.root_id(),
+                crate::instance::wanted_blobs::BlobAccess::Key(
+                    self.key.as_ref().map(DatabaseKey::signing_key),
+                ),
+            )
+            .await
+    }
+
+    /// Wait until every named blob is reported available as a whole blob.
+    ///
+    /// The set is fixed by the caller: changing the wanted set later does not
+    /// change what this call waits for. This polls local status with backoff
+    /// from 200ms to 5s, without driving network fetches. Automatic fetches
+    /// continue independently for wanted blobs of sharing registrations.
+    /// This waits indefinitely; wrap it in a timeout. Cancelling it releases
+    /// nothing.
+    pub async fn wait_for_blobs(&self, cids: &[ID]) -> Result<()> {
+        const FIRST_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+        const MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+        crate::instance::wanted_blobs::validate_status_cids(cids)?;
+        let mut delay = FIRST_DELAY;
+        loop {
+            if self
+                .blob_status(cids)
+                .await?
+                .iter()
+                .all(|status| status.is_available())
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(MAX_DELAY);
+        }
     }
 
     fn account(&self) -> Result<(&str, &ID)> {

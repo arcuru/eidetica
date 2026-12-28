@@ -9,7 +9,7 @@
 
 use std::{
     any::Any,
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     ops::Range,
     sync::{
         Arc,
@@ -202,6 +202,19 @@ impl<B: BackendImpl> BackendImpl for Recordless<B> {
 
     async fn unpin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
         self.0.unpin_blob(user_id, database_id, blob_cid).await
+    }
+
+    async fn replace_blob_pins(
+        &self,
+        user_id: &str,
+        database_id: &str,
+        wanted: &BTreeSet<ID>,
+    ) -> Result<()> {
+        self.0.replace_blob_pins(user_id, database_id, wanted).await
+    }
+
+    async fn blob_pins_for(&self, user_id: &str, database_id: &str) -> Result<BTreeSet<ID>> {
+        self.0.blob_pins_for(user_id, database_id).await
     }
 
     async fn pinned_cids(&self) -> Result<HashSet<ID>> {

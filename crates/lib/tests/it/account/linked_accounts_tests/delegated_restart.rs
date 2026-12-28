@@ -213,6 +213,10 @@ async fn exercise_restart(connected: bool) -> Result<()> {
             },
         )
         .await?;
+        // Closing the client socket doesn't drain installation-owned sync work.
+        let sync = second.sync().expect("sync enabled on the recipient");
+        sync.stop_server_for_shutdown().await?;
+        sync.drain_peer_work_for_shutdown().await;
         let original = second.downgrade();
         drop(second);
         assert!(original.upgrade().is_none(), "original host still running");
