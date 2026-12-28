@@ -91,7 +91,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, RwLockReadGuard, mpsc};
 
 use crate::{
     Database, Instance, Result, Snapshot, WeakInstance,
@@ -304,6 +304,9 @@ pub struct Sync {
     /// Last Verified frontier queued for each peer/tree, independent of application
     /// watches. Volatile like the queue; periodic DAG comparison recovers restart gaps.
     write_cursors: Arc<tokio::sync::Mutex<HashMap<(PeerId, ID), Snapshot>>>,
+    /// Admission for peer handlers and off-loop handshake writes. Stopping a
+    /// transport does not necessarily wait for its already admitted handlers.
+    peer_work_closed: Arc<RwLock<bool>>,
 }
 
 impl Clone for Sync {
@@ -320,6 +323,7 @@ impl Clone for Sync {
             reconciliation: Arc::clone(&self.reconciliation),
             peer_state: Arc::clone(&self.peer_state),
             write_cursors: Arc::clone(&self.write_cursors),
+            peer_work_closed: Arc::clone(&self.peer_work_closed),
         }
     }
 }
@@ -350,6 +354,7 @@ impl Sync {
             reconciliation: Arc::new(tokio::sync::Mutex::new(())),
             peer_state: Arc::new(PeerStates::default()),
             write_cursors: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            peer_work_closed: Arc::new(RwLock::new(false)),
         };
 
         // Initialize combined settings for all tracked users
@@ -381,6 +386,7 @@ impl Sync {
             reconciliation: Arc::new(tokio::sync::Mutex::new(())),
             peer_state: Arc::new(PeerStates::default()),
             write_cursors: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            peer_work_closed: Arc::new(RwLock::new(false)),
         };
 
         // Initialize combined settings for all tracked users
@@ -392,6 +398,20 @@ impl Sync {
     /// Get the root ID of the sync settings tree.
     pub fn sync_tree_root_id(&self) -> &ID {
         self.sync_tree.root_id()
+    }
+
+    /// Close peer work admission and wait for already admitted requests and
+    /// detached handshakes. Call after [`Self::stop_server_for_shutdown`],
+    /// even if stopping the listeners failed, before taking a final snapshot.
+    pub async fn drain_peer_work_for_shutdown(&self) {
+        *self.peer_work_closed.write().await = true;
+    }
+
+    fn admit_peer_work(&self) -> Result<RwLockReadGuard<'_, bool>> {
+        match self.peer_work_closed.try_read() {
+            Ok(guard) if !*guard => Ok(guard),
+            _ => Err(SyncError::Network("Sync is shutting down".into()).into()),
+        }
     }
 
     /// Store a setting in the sync_settings subtree.

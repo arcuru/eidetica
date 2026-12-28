@@ -41,6 +41,7 @@ use crate::auth::types::{Permission, SigKey};
 use crate::backend::{InstanceMetadata, RecordPage, RecordRange, StoreStateRequest};
 use crate::database::VerifiedStoreTip;
 use crate::entry::{Entry, ID};
+use crate::instance::{GcOptions, GcReport};
 use crate::service::error::ServiceError;
 use crate::snapshot::Snapshot;
 pub use crate::state::ReadScope;
@@ -67,6 +68,37 @@ pub const MAX_FRAME_SIZE: u32 = 64 * 1024 * 1024;
 
 /// Record payload budget leaving room for the JSON envelope and length prefix.
 pub const MAX_RECORD_CHUNK_BYTES: u32 = MAX_FRAME_SIZE - 1024 * 1024;
+
+/// Budget for the JSON byte array alone, in either a blob put or reply.
+/// The frame encoder still checks the complete payload (including the envelope).
+pub(super) const MAX_BLOB_ARRAY_BYTES: usize = MAX_FRAME_SIZE as usize - 1024 * 1024;
+
+/// Exact compact JSON length for a byte array, without allocating it.
+pub(super) fn blob_array_size(bytes: &[u8]) -> usize {
+    let digits: usize = bytes
+        .iter()
+        .map(|&b| match b {
+            0..=9 => 1,
+            10..=99 => 2,
+            _ => 3,
+        })
+        .sum();
+    2 + digits + bytes.len().saturating_sub(1)
+}
+
+/// Check put admission on both sides of the socket, before serializing on the
+/// client and independently before changing storage on the daemon.
+pub(super) fn validate_blob_put_frame(bytes: &[u8]) -> crate::Result<()> {
+    crate::backend::validate_blob_size(bytes.len())?;
+    let encoded = blob_array_size(bytes);
+    if encoded > MAX_BLOB_ARRAY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("blob put exceeds the service JSON array budget: {encoded} bytes (max {MAX_BLOB_ARRAY_BYTES})"),
+        ).into());
+    }
+    Ok(())
+}
 
 /// Default upper bound for an encoded record page.
 pub const MAX_RECORD_PAGE_BYTES: u32 = 4 * 1024 * 1024;
@@ -449,6 +481,33 @@ pub enum ServiceRequest {
     /// `AuthenticatedDbRequest` carries `(root_id, identity, op)` and is boxed
     /// to keep the enum's discriminated size compact.
     AuthenticatedDb(Box<AuthenticatedDbRequest>),
+
+    // === Post-auth: global content-addressed blobs ===
+    //
+    // Blobs are **global and unscoped**: reads are deliberately unauthorized,
+    // and a CID is not a secret. Unlike every `DatabaseOp`, these carry **no
+    // `root_id`** and **no acting identity** — only an authenticated connection
+    // is required, and there is *no* per-tree permission gate. There is
+    // deliberately no list/enumerate or application retention operation.
+    /// Fetch raw blob bytes by content address. `None` on miss; the daemon never
+    /// reveals anything beyond "these exact bytes for this exact CID".
+    GetBlob { cid: ID },
+    /// Fetch only when the verified byte length matches the reference, without
+    /// refreshing recency on mismatch. Peers without this op must not fall back
+    /// to a raw read, which would refresh recency before the check.
+    GetBlobRef { cid: ID, expected_size: u64 },
+    /// Store raw blob bytes under their content address. The daemon re-verifies
+    /// `cid == hash(data)` and enforces the size cap; a mismatch is rejected.
+    PutBlob { cid: ID, data: Vec<u8> },
+    /// Read a half-open byte range `[start, end)` of a blob by content address.
+    /// The daemon reads only the requested window from its store, so a
+    /// thin client gets a true windowed read instead of fetch-whole-and-slice.
+    /// `None` on miss; the range is clamped to the blob's length.
+    GetBlobRange { cid: ID, start: u64, end: u64 },
+    /// Run a GC pass on the daemon's blob store. The daemon evaluates the grace
+    /// window against *its own* clock (the blobs and their access stamps live
+    /// there), so no client timestamp crosses the wire.
+    GcBlobs { opts: GcOptions },
 }
 
 /// Server-initiated push to the client, interleaved with normal responses
@@ -532,6 +591,17 @@ pub enum ServiceResponse {
     MergeState(MergeState),
     /// Optional instance metadata
     InstanceMetadata(Option<InstanceMetadata>),
+    /// Raw blob bytes by content address (`GetBlob`, `GetBlobRef` or
+    /// `GetBlobRange`). `None` on miss. Whole-blob bytes are guaranteed to
+    /// hash to the requested CID; a range is the verified window of that blob.
+    Blob(Option<Vec<u8>>),
+    /// Verified length of a held blob that did not match `GetBlobRef`.
+    BlobRefSizeMismatch {
+        actual: u64,
+    },
+    /// Aggregate outcome of a blob GC pass (response to
+    /// `ServiceRequest::GcBlobs`). Counts only — never the swept CID list.
+    GcReport(GcReport),
     /// Error response
     Error(ServiceError),
     /// Point-in-time locator for one authorized database.
@@ -602,6 +672,11 @@ const REQUEST_VARIANTS: &[&str] = &[
     "LocalAccountState",
     "ExchangeLocalAccountState",
     "SignerChallenge",
+    "GetBlob",
+    "GetBlobRef",
+    "PutBlob",
+    "GetBlobRange",
+    "GcBlobs",
     "TrustedLoginUser",
     "TrustedLoginProve",
     "GetInstanceMetadata",
@@ -645,6 +720,9 @@ const RESPONSE_VARIANTS: &[&str] = &[
     "LocalAccountState",
     "LocalAccountStateExchanged",
     "SignerChallenge",
+    "Blob",
+    "BlobRefSizeMismatch",
+    "GcReport",
     "Entry",
     "Entries",
     "Ids",
@@ -795,26 +873,36 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
 ) -> crate::Result<()> {
-    let payload = serde_json::to_vec(value)?;
-    write_frame_payload(writer, &payload).await
+    EncodedFrame::new(value)?.write(writer).await
 }
 
-/// Write an already serialized JSON payload, checking the cap before any I/O.
-pub(super) async fn write_frame_payload(
-    writer: &mut (impl AsyncWrite + Unpin),
-    payload: &[u8],
-) -> crate::Result<()> {
-    let len = payload.len();
-    if len > MAX_FRAME_SIZE as usize {
-        return Err(crate::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("frame too large: {len} bytes (max {MAX_FRAME_SIZE})"),
-        )));
+/// A serialized frame whose size has been checked before any socket I/O.
+pub(super) struct EncodedFrame(Vec<u8>);
+
+impl EncodedFrame {
+    pub(super) fn new(value: &impl Serialize) -> crate::Result<Self> {
+        Self::from_payload(serde_json::to_vec(value)?)
     }
-    writer.write_all(&(len as u32).to_be_bytes()).await?;
-    writer.write_all(payload).await?;
-    writer.flush().await?;
-    Ok(())
+
+    pub(super) fn from_payload(payload: Vec<u8>) -> crate::Result<Self> {
+        let len = payload.len();
+        if len > MAX_FRAME_SIZE as usize {
+            return Err(crate::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("frame too large: {len} bytes (max {MAX_FRAME_SIZE})"),
+            )));
+        }
+        Ok(Self(payload))
+    }
+
+    pub(super) async fn write(self, writer: &mut (impl AsyncWrite + Unpin)) -> crate::Result<()> {
+        writer
+            .write_all(&(self.0.len() as u32).to_be_bytes())
+            .await?;
+        writer.write_all(&self.0).await?;
+        writer.flush().await?;
+        Ok(())
+    }
 }
 
 /// Read a length-prefixed JSON frame from an async reader.
@@ -1413,6 +1501,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_blob_array_budget_counts_json_bytes() {
+        for bytes in [vec![], vec![0, 9, 10, 99, 100, 255]] {
+            assert_eq!(
+                blob_array_size(&bytes),
+                serde_json::to_vec(&bytes).unwrap().len()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_frame_max_size_rejection_on_write() {
         let mut written = Vec::new();
@@ -1442,5 +1540,67 @@ mod tests {
 
         let result: crate::Result<Option<ServiceRequest>> = read_frame(&mut client_read).await;
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod blob_compatibility_tests {
+    use super::*;
+    #[test]
+    fn blob_extensions_are_known_but_application_pins_stay_unsupported() {
+        let cid = ID::from_bytes(b"wire blob");
+        for request in [
+            ServiceRequest::GetBlob { cid: cid.clone() },
+            ServiceRequest::GetBlobRef {
+                cid: cid.clone(),
+                expected_size: 9,
+            },
+            ServiceRequest::PutBlob {
+                cid: cid.clone(),
+                data: b"wire blob".to_vec(),
+            },
+            ServiceRequest::GetBlobRange {
+                cid,
+                start: 0,
+                end: 4,
+            },
+            ServiceRequest::GcBlobs {
+                opts: GcOptions::default(),
+            },
+        ] {
+            let json = serde_json::to_string(&request).unwrap();
+            assert!(matches!(
+                serde_json::from_str::<IncomingRequest>(&json).unwrap(),
+                IncomingRequest::Known(_)
+            ));
+        }
+        for response in [
+            ServiceResponse::Blob(Some(vec![1, 2, 3])),
+            ServiceResponse::BlobRefSizeMismatch { actual: 9 },
+            ServiceResponse::GcReport(GcReport {
+                evicted_count: 1,
+                reclaimed_bytes: 3,
+                retained_bytes: 0,
+                pinned_bytes: 0,
+            }),
+        ] {
+            let json = serde_json::to_string(&ServerFrame::Response(Box::new(response))).unwrap();
+            assert!(
+                !matches!(serde_json::from_str::<IncomingServerFrame>(&json).unwrap(), IncomingServerFrame::Response(r) if matches!(*r, ServiceResponse::Unsupported))
+            );
+        }
+        for json in [r#"{"PinBlob":{}}"#, r#"{"UnpinBlob":{}}"#] {
+            assert!(matches!(
+                serde_json::from_str::<IncomingRequest>(json).unwrap(),
+                IncomingRequest::Unsupported
+            ));
+        }
+        assert!(
+            serde_json::from_str::<IncomingRequest>(r#"{"GetBlobRange":{"cid":""}}"#).is_err(),
+            "malformed known op is not Unsupported"
+        );
+        let cid = ID::from_bytes(b"wire blob");
+        let missing_size = format!(r#"{{"GetBlobRef":{{"cid":"{cid}"}}}}"#);
+        assert!(serde_json::from_str::<IncomingRequest>(&missing_size).is_err());
     }
 }

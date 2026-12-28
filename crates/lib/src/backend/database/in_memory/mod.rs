@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Result,
+    Clock, Result,
     backend::{
         BackendImpl, DerivedCachePolicy, InstanceMetadata, InstanceSecrets, MAX_OBSERVED_MAIN_TIPS,
         MAX_OBSERVED_STORE_TIPS, RecordMutations, RecordPage, RecordRange, RecordView,
@@ -94,6 +94,18 @@ pub(crate) struct InMemoryInner {
     /// Nearest INDEX ancestors (excluding self). Presence proves verified main closure.
     verified_index_parents: HashMap<ID, Vec<ID>>,
     pub(crate) non_failed: HashMap<ID, NonFailedState>,
+    /// Content-addressed blob storage, keyed by raw-codec (`0x55`) BLAKE3 CID.
+    ///
+    /// Stored outside the Entry DAG and persisted by snapshots. Only explicit
+    /// GC removes unpinned bytes; derived-cache clearing leaves them intact.
+    pub(crate) blobs: HashMap<ID, Vec<u8>>,
+    /// Last-access time (epoch ms) per blob CID — drives LRU eviction.
+    /// Stamped on put and on every local read hit.
+    pub(crate) blob_accessed: HashMap<ID, i64>,
+    /// Trusted engine retention roots, keyed by `(owner, database, blob_cid)`.
+    /// The database string may be empty. Any root keeps its CID alive in GC;
+    /// these records are not an application ownership API.
+    pub(crate) blob_pins: HashSet<(String, String, ID)>,
 }
 
 #[derive(Debug)]
@@ -283,6 +295,17 @@ impl InMemory {
 }
 
 impl InMemory {
+    fn publish_blob(&self, cid: &ID, data: Vec<u8>, clock: Option<&dyn Clock>) -> Result<()> {
+        crate::backend::validate_blob_size(data.len())?;
+        crate::backend::verify_blob_cid(cid, &data)?;
+        let mut inner = self.inner.write().unwrap();
+        storage::put_blob(&mut inner, cid, data);
+        if let Some(clock) = clock {
+            storage::stamp_blob_accessed(&mut inner, cid, clock.now_millis() as i64);
+        }
+        Ok(())
+    }
+
     /// Creates a new, empty `InMemory` database.
     pub fn new() -> Self {
         Self::new_with_cache_policy(DerivedCachePolicy::default())
@@ -304,6 +327,9 @@ impl InMemory {
                 verified: HashMap::new(),
                 verified_index_parents: HashMap::new(),
                 non_failed: HashMap::new(),
+                blobs: HashMap::new(),
+                blob_accessed: HashMap::new(),
+                blob_pins: HashSet::new(),
             }),
             store_state_point_reads: AtomicUsize::new(0),
             store_state_scan_reads: AtomicUsize::new(0),
@@ -1216,6 +1242,101 @@ impl BackendImpl for InMemory {
         let mut inner = self.inner.write().unwrap();
         inner.instance_secrets = Some(secrets.clone());
         Ok(())
+    }
+
+    async fn put_blob(&self, cid: &ID, data: Vec<u8>) -> Result<()> {
+        self.publish_blob(cid, data, None)
+    }
+
+    async fn put_blob_accessed(&self, cid: &ID, data: Vec<u8>, clock: &dyn Clock) -> Result<()> {
+        self.publish_blob(cid, data, Some(clock))
+    }
+
+    async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>> {
+        let inner = self.inner.read().unwrap();
+        let blob = storage::get_blob(&inner, cid);
+        if let Some(bytes) = &blob {
+            crate::backend::verify_blob_cid(cid, bytes)?;
+        }
+        Ok(blob)
+    }
+
+    async fn get_blob_range(
+        &self,
+        cid: &ID,
+        range: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>> {
+        let inner = self.inner.read().unwrap();
+        Ok(storage::get_blob_range(&inner, cid, range))
+    }
+
+    async fn get_blob_header(&self, cid: &ID) -> Result<Option<(u64, Vec<u8>)>> {
+        let inner = self.inner.read().unwrap();
+        Ok(storage::get_blob_header(&inner, cid))
+    }
+
+    async fn has_blob(&self, cid: &ID) -> Result<bool> {
+        let inner = self.inner.read().unwrap();
+        Ok(storage::has_blob(&inner, cid))
+    }
+
+    async fn stamp_blob_accessed(&self, cid: &ID, now_ms: i64) -> Result<bool> {
+        let mut inner = self.inner.write().unwrap();
+        Ok(storage::stamp_blob_accessed(&mut inner, cid, now_ms))
+    }
+
+    async fn delete_blob(&self, cid: &ID) -> Result<bool> {
+        let mut inner = self.inner.write().unwrap();
+        Ok(storage::delete_blob(&mut inner, cid))
+    }
+
+    async fn evict_blob(&self, observed: &crate::backend::BlobMeta) -> Result<bool> {
+        let mut inner = self.inner.write().unwrap();
+        let cid = &observed.cid;
+        if observed.generation.is_some()
+            || inner.blobs.get(cid).map(|bytes| bytes.len() as u64) != Some(observed.size)
+            || inner.blob_accessed.get(cid).copied().unwrap_or(0) != observed.last_accessed
+            || inner.blob_pins.iter().any(|(_, _, pinned)| pinned == cid)
+        {
+            return Ok(false);
+        }
+        Ok(storage::delete_blob(&mut inner, cid))
+    }
+
+    async fn all_blob_meta(&self) -> Result<Vec<crate::backend::BlobMeta>> {
+        let inner = self.inner.read().unwrap();
+        Ok(storage::all_blob_meta(&inner))
+    }
+
+    async fn pin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<()> {
+        let mut inner = self.inner.write().unwrap();
+        storage::pin_blob(&mut inner, user_id, database_id, blob_cid);
+        Ok(())
+    }
+
+    async fn unpin_blob(&self, user_id: &str, database_id: &str, blob_cid: &ID) -> Result<bool> {
+        let mut inner = self.inner.write().unwrap();
+        Ok(storage::unpin_blob(
+            &mut inner,
+            user_id,
+            database_id,
+            blob_cid,
+        ))
+    }
+
+    async fn pinned_cids(&self) -> Result<HashSet<ID>> {
+        let inner = self.inner.read().unwrap();
+        Ok(storage::pinned_cids(&inner))
+    }
+
+    async fn all_blob_pins(&self) -> Result<Vec<(String, String, ID)>> {
+        let inner = self.inner.read().unwrap();
+        Ok(inner.blob_pins.iter().cloned().collect())
+    }
+
+    async fn pinned_size_by_user(&self, user_id: &str) -> Result<u64> {
+        let inner = self.inner.read().unwrap();
+        Ok(storage::pinned_size_by_user(&inner, user_id))
     }
 
     async fn get_sorted_store_parents(

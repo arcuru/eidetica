@@ -24,17 +24,18 @@ use crate::auth::types::{Permission, SigKey};
 use crate::auth::validation::permissions::resolve_identity_permission;
 use crate::backend::{
     BackendError, CacheScope, StagingToken, StoreStateLifecycle, StoreStateRequest,
-    VerificationStatus, private_cache::SIGNER_SCOPE_PREFIX,
+    VerificationStatus, private_cache::SIGNER_SCOPE_PREFIX, validate_blob_size, verify_blob_size,
 };
 use crate::database::{Database, store_tips::StoreTipObservation};
 use crate::entry::ID;
 use crate::instance::{WriteCallback, WriteSource};
 use crate::service::error::ServiceError;
 use crate::service::protocol::{
-    AuthenticatedDbRequest, DatabaseOp, HandshakeAck, IncomingRequest, MAX_FRAME_SIZE, MergeState,
-    Notification, PROTOCOL_REVISION, PROTOCOL_VERSION, ReadScope, ServerFrame, ServiceRequest,
-    ServiceResponse, TicketBootstrapOutcome, TicketBootstrapRequest, read_frame, write_frame,
-    write_frame_payload,
+    AuthenticatedDbRequest, DatabaseOp, EncodedFrame, HandshakeAck, IncomingRequest,
+    MAX_BLOB_ARRAY_BYTES, MAX_FRAME_SIZE, MergeState, Notification, PROTOCOL_REVISION,
+    PROTOCOL_VERSION, ReadScope, ServerFrame, ServiceRequest, ServiceResponse,
+    TicketBootstrapOutcome, TicketBootstrapRequest, blob_array_size, read_frame,
+    validate_blob_put_frame, write_frame,
 };
 use crate::state::{StateAdmission, StateError, StateReader};
 use crate::sync::{SyncError, protocol::SyncTreeRequest};
@@ -812,7 +813,7 @@ async fn write_server_frame(
         let response = ServiceResponse::Error(ServiceError::from(&error));
         return write_frame(writer, &ServerFrame::Response(Box::new(response))).await;
     }
-    write_frame_payload(writer, &payload).await
+    EncodedFrame::from_payload(payload)?.write(writer).await
 }
 
 /// Dispatch a service request to the appropriate Instance/Backend method.
@@ -1013,6 +1014,63 @@ async fn dispatch_inner(
                     .await?;
             }
             Ok(ServiceResponse::LocalAccountStateExchanged(exchanged))
+        }
+
+        // === Post-auth: global content-addressed blobs ===
+        //
+        // Gate: an authenticated connection, nothing more. Blobs are global and
+        // unscoped — no per-tree permission gate, no acting identity — and
+        // strictly by-CID. Blob reads are deliberately unauthorized: the daemon
+        // serves any blob the caller names and never enumerates what it holds.
+        ServiceRequest::GetBlob { cid } => {
+            require_authenticated(state, "GetBlob")?;
+            let blob = instance
+                .get_blob_local_checked(&cid, ensure_blob_fits)
+                .await?;
+            Ok(ServiceResponse::Blob(blob))
+        }
+        ServiceRequest::GetBlobRef { cid, expected_size } => {
+            require_authenticated(state, "GetBlobRef")?;
+            validate_blob_size(usize::try_from(expected_size).unwrap_or(usize::MAX))?;
+            let mut mismatch = None;
+            let result = instance
+                .get_blob_local_checked(&cid, |bytes| {
+                    let actual = bytes.len() as u64;
+                    // Only translate a verified reference mismatch, not a
+                    // storage error that prevented verification in the first place.
+                    verify_blob_size(&cid, expected_size, actual)
+                        .inspect_err(|_| mismatch = Some(actual))?;
+                    ensure_blob_fits(bytes)
+                })
+                .await;
+            if let Some(actual) = mismatch {
+                return Ok(ServiceResponse::BlobRefSizeMismatch { actual });
+            }
+            result.map(ServiceResponse::Blob)
+        }
+        ServiceRequest::PutBlob { cid, data } => {
+            require_authenticated(state, "PutBlob")?;
+            validate_blob_put_frame(&data)?;
+            // `persist_blob` re-verifies `cid == hash(data)` (a client that lies
+            // about the address is rejected, never trusted) and stamps
+            // `last_accessed` so the daemon's LRU/GC sees a fresh blob.
+            instance.persist_blob(&cid, data).await?;
+            Ok(ServiceResponse::Ok)
+        }
+        ServiceRequest::GetBlobRange { cid, start, end } => {
+            require_authenticated(state, "GetBlobRange")?;
+            // Local windowed serve: read only `[start, end)` from the daemon's
+            // store (codec-gated, no peer fetch — same local-only semantics as
+            // `GetBlob`), never whole-loading a large blob.
+            let blob = instance
+                .get_blob_range_local_checked(&cid, start..end, ensure_blob_fits)
+                .await?;
+            Ok(ServiceResponse::Blob(blob))
+        }
+        ServiceRequest::GcBlobs { opts } => {
+            require_authenticated(state, "GcBlobs")?;
+            let report = instance.gc_blobs(opts).await?;
+            Ok(ServiceResponse::GcReport(report))
         }
 
         // === Authenticated storage operations ===
@@ -1661,6 +1719,24 @@ async fn dispatch_database_op(
 
 fn random_token() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// Refuse blob bytes the wire cannot carry, before they are framed.
+///
+/// A response the writer cannot frame would otherwise end the connection and
+/// leave the client waiting on a reply that never arrives. Blob bytes encode as
+/// a JSON number array, so the encoded length is computed from the bytes
+/// without serializing them.
+fn ensure_blob_fits(bytes: &[u8]) -> crate::Result<()> {
+    let encoded = blob_array_size(bytes);
+    if encoded > MAX_BLOB_ARRAY_BYTES {
+        return Err(crate::backend::BackendError::BlobResponseTooLarge {
+            size: bytes.len(),
+            encoded_bytes: encoded,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// Refuse a record the wire cannot carry, before it is framed.

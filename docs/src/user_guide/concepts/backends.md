@@ -46,7 +46,7 @@ SQLite uses a cooperative advisory lock on a stable `.eidetica-owner` sidecar ne
 
 PostgreSQL stores an ownership token in the active schema: every pooled session holds a shared namespace lock and validates that token, while takeover requires the exclusive namespace lock. A surviving old session therefore blocks takeover, and a stale pool cannot reconnect after ownership changes. The operating system or database server releases the locks when their sessions exit or crash. Dropping a PostgreSQL backend closes its sessions without waiting for the server, so an immediate reopen of the same namespace can still briefly fail with `BackendError::StorageAlreadyOwned`.
 
-Both SQL backends use an internal integer schema counter, independent of releases and the InMemory file counter. Mainline schema `0` migrates directly to current `9`; current opens reuse persisted frontiers and local-account records. The v6 upgrade rebuilds raw main and Store tips; v7 backfills verified index ancestry; v9 adds Verified Store tips. These derived indexes do not change verification decisions. Experimental formats `1` and `8` are unsupported. See the [migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
+Both SQL backends use an internal integer schema counter, independent of releases and the InMemory file counter. Mainline schema `0` migrates directly to current `10`; current opens reuse persisted frontiers, index ancestry, local accounts and blob storage. The v6 upgrade rebuilds raw main and Store tips; v7 backfills verified index ancestry; v9 adds Verified Store tips. These derived indexes do not change verification decisions. The v10 upgrade adds empty blob storage without rebuilding the v9 indexes. Experimental formats `1` and `8` are unsupported. See the [migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
 Both SQL backends reject a stored schema version newer than the supported version before creating schema tables or indexes or running migrations.
 Refusal leaves the version marker, Entries, instance metadata and Store-state records unchanged.
 The error names both versions.
@@ -136,8 +136,8 @@ Online `clear_derived_store_state` instead preserves a generation for live reade
 its byte limit is live payload, not a physical filesystem quota. WAL/NORMAL
 synchronous defaults are unchanged for both files.
 
-The history file uses schema **6**, including `local_accounts` and the non-Failed
-frontier. Upgrading to v6 preserves local records and trust decisions; SQLite discards
+The history file uses schema **10**, including `local_accounts`, retained
+frontiers and blob storage. Supported upgrades preserve local records and trust decisions; SQLite discards
 legacy single-file Derived rows on open while retaining Authoritative records.
 Cache separation does not require another history revision. The unreleased `history_identity` H layout
 and `cache_binding` C format from an earlier candidate are unsupported and refused,
@@ -215,7 +215,7 @@ The in-process backend is intended for tests, examples, and embedded apps that d
 
 **Not for production.** Prefer `sqlite://` (file-backed) or `postgres://` for any deployed workload. Specifically:
 
-- JSON snapshots use internal integer format counter `_v` (currently `4`), not a release version or stability promise. Mainline unversioned/`0` files reconstruct both frontiers on load; versions `2` and `3` reconstruct only the non-Failed frontier and child counts. Experimental `1` and future formats are refused. See the [supported migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
+- JSON snapshots use internal integer format counter `_v` (currently `5`), not a release version or stability promise. Mainline unversioned/`0` files reconstruct both frontiers on load; versions `2` and `3` reconstruct only the non-Failed frontier and child counts. Mainline `4` keeps both persisted frontiers and gains empty blob storage. Experimental and future formats are refused. See the [supported migration matrix](../../design/verification.md#persistence-restart-and-forward-migration).
 - The snapshot serializes the device signing key **in plaintext**. For `memory:///path.json`, that key ends up on disk in cleartext — fine for tests, unsafe for production.
 - Every `flush()` rewrites the full backend state; there's no incremental persistence, MVCC, or multi-process access.
 
@@ -253,7 +253,7 @@ let (instance, _) = Instance::connect_or_create(
 instance.flush()?; // checkpoint the snapshot to disk atomically; instance keeps running
 ```
 
-`Instance::flush()` is the canonical way to checkpoint an in-memory snapshot. It's reentrant, sync, and takes `&self`, so call it as often as you like — the snapshot path stays armed and the instance keeps working after every flush. The signature is sync because the write itself is sync (`std::fs::write` + atomic rename); from a tokio task it briefly blocks the worker, negligible for small snapshots. The `Drop` impl falls back to a best-effort save on the last handle (errors are logged via `tracing::error!`, not surfaced) — apps that care about snapshot durability should call `flush()` at checkpoints and inspect the `Result`.
+`Instance::flush()` checkpoints an in-memory snapshot. It takes `&self` and leaves the snapshot path armed, so the instance keeps working after each flush. The save streams compact JSON to a buffered file while holding a backend read lock, then syncs the file, replaces the snapshot atomically, and syncs the parent directory on POSIX. Saving blocks the calling thread; for large snapshots, call it from a blocking task rather than an async worker. The last handle's `Drop` attempts a best-effort save and logs errors. Apps that need durable checkpoints should call `flush()` and inspect the `Result`.
 
 ### Remote (Service Daemon)
 

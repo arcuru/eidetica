@@ -1045,3 +1045,171 @@ async fn remote_ingest_propagates_operational_storage_failure() -> Result<()> {
     assert!(matches!(error, Error::Backend(ref error) if error.is_sql_error()));
     Ok(())
 }
+
+/// GC must exclude pin/access changes and disk publication until its snapshot
+/// has been consumed. Polling under the sweep's guard makes each boundary
+/// deterministic without timing a backend's I/O.
+#[tokio::test]
+async fn test_blob_gc_guard_serializes_retention_operations() {
+    let (instance, _admin) = instance_with_admin().await.unwrap();
+    let cid = instance.put_blob(b"retained".to_vec()).await.unwrap();
+    let guard = instance.inner.blob_lock.lock().await;
+    macro_rules! waits_for_gc {
+        ($operation:expr) => {{
+            let mut operation = Box::pin($operation);
+            assert!(
+                std::future::Future::poll(
+                    operation.as_mut(),
+                    &mut std::task::Context::from_waker(std::task::Waker::noop())
+                )
+                .is_pending(),
+                "{} must wait for GC",
+                stringify!($operation)
+            );
+        }};
+    }
+    waits_for_gc!(instance.put_blob(b"retained".to_vec()));
+    waits_for_gc!(instance.get_blob_local(&cid));
+    waits_for_gc!(instance.get_blob_range(&cid, 1..3));
+    waits_for_gc!(instance.gc_blobs(GcOptions {
+        min_age_ms: 0,
+        ..Default::default()
+    }));
+    drop(guard);
+    instance.put_blob(b"retained".to_vec()).await.unwrap();
+    assert_eq!(
+        instance.get_blob_local(&cid).await.unwrap(),
+        Some(b"retained".to_vec())
+    );
+    assert_eq!(
+        instance.get_blob_range(&cid, 1..3).await.unwrap(),
+        Some(b"et".to_vec())
+    );
+    assert_eq!(
+        instance
+            .gc_blobs(GcOptions {
+                min_age_ms: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .evicted_count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_blob_gc_skips_backend_refresh_after_selection() {
+    check_blob_gc_stale_selection(Box::new(InMemory::new()), false).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "sqlite")]
+async fn test_blob_gc_skips_disk_republication_after_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = crate::backend::database::Sqlite::open(dir.path().join("blob.db"))
+        .await
+        .unwrap();
+    let split = crate::backend::SplitBackend::new(Box::new(primary), Box::new(InMemory::new()));
+    check_blob_gc_stale_selection(Box::new(split), true).await;
+}
+
+async fn check_blob_gc_stale_selection(backend: Box<dyn BackendImpl>, disk: bool) {
+    let (instance, _admin) = Instance::create_backend(backend, NewAccount::passwordless("admin"))
+        .await
+        .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let bytes = vec![7; if disk { 40_000 } else { 64 }];
+    let replaced = ID::from_bytes(&bytes);
+    let control = ID::from_bytes(b"aged control");
+    engine.put_blob(&replaced, bytes.clone()).await.unwrap();
+    engine
+        .put_blob(&control, b"aged control".to_vec())
+        .await
+        .unwrap();
+    let pinned = engine.pinned_cids().await.unwrap();
+    let metas = engine.all_blob_meta().await.unwrap();
+    if disk {
+        // A raw disk re-put replaces the physical generation without changing recency.
+        engine.put_blob(&replaced, bytes.clone()).await.unwrap();
+        assert_eq!(
+            engine
+                .all_blob_meta()
+                .await
+                .unwrap()
+                .iter()
+                .find(|m| m.cid == replaced)
+                .unwrap()
+                .last_accessed,
+            0
+        );
+    } else {
+        engine.touch_blob_accessed(&replaced, 10_000).await.unwrap();
+    }
+    let report = Instance::sweep_blob_candidates(
+        engine.as_ref(),
+        10_000,
+        GcOptions {
+            min_age_ms: 1_000,
+            max_total_bytes: Some(0),
+        },
+        pinned,
+        metas,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        engine.get_blob(&replaced).await.unwrap(),
+        Some(bytes.clone())
+    );
+    assert!(!engine.has_blob(&control).await.unwrap());
+    assert_eq!(
+        (
+            report.evicted_count,
+            report.reclaimed_bytes,
+            report.retained_bytes
+        ),
+        (1, 12, bytes.len() as u64)
+    );
+}
+
+#[tokio::test]
+async fn test_blob_gc_retention_union_at_engine_level() {
+    let (instance, _admin) = instance_with_admin().await.unwrap();
+    let cid = instance
+        .put_blob(b"two local roots".to_vec())
+        .await
+        .unwrap();
+    let engine = instance.local_blob_engine().unwrap();
+    engine
+        .pin_blob("owner-a", "database-a", &cid)
+        .await
+        .unwrap();
+    engine
+        .pin_blob("owner-b", "database-b", &cid)
+        .await
+        .unwrap();
+    engine
+        .pin_blob("owner-a", "database-a", &cid)
+        .await
+        .unwrap();
+    let collect = || {
+        instance.gc_blobs(GcOptions {
+            min_age_ms: 0,
+            ..Default::default()
+        })
+    };
+    assert_eq!(collect().await.unwrap().pinned_bytes, 15);
+    engine
+        .unpin_blob("owner-a", "database-a", &cid)
+        .await
+        .unwrap();
+    assert_eq!(collect().await.unwrap().evicted_count, 0);
+    assert_eq!(engine.pinned_size_by_user("owner-b").await.unwrap(), 15);
+    engine
+        .unpin_blob("owner-b", "database-b", &cid)
+        .await
+        .unwrap();
+    assert_eq!(collect().await.unwrap().evicted_count, 1);
+    assert!(instance.get_blob(&cid).await.unwrap().is_none());
+}

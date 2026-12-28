@@ -27,7 +27,7 @@ use async_trait::async_trait;
 #[cfg(all(unix, feature = "service"))]
 use crate::service::client::RemoteConnection;
 use crate::{
-    Result,
+    Clock, Result,
     backend::{
         BackendError, BackendImpl, InstanceMetadata, RecordMutations, RecordPage, RecordRange,
         RecordView, StagingToken, StoreStateRequest, VerificationStatus,
@@ -169,6 +169,21 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
         entry: Entry,
         source: WriteSource,
     ) -> Result<()>;
+
+    /// Store raw blob bytes under their content address `cid`.
+    ///
+    /// Content-addressed and **global/unscoped** — blobs carry no tree or tenant
+    /// scope. A CID identifies content; it is not a confidentiality boundary.
+    /// Local stores the bytes directly, re-verifying `cid == hash(data)`; remote
+    /// submits over the service wire, where the daemon re-verifies. Idempotent.
+    async fn put_blob(&self, cid: &ID, data: Vec<u8>, clock: &dyn Clock) -> Result<()>;
+
+    /// Resolve raw blob bytes by content address from *this backend's* store
+    /// (the in-process engine, or the daemon for a remote backend).
+    ///
+    /// `Ok(None)` if absent. Does not consult sync peers. Returned bytes are
+    /// guaranteed to hash to `cid`.
+    async fn get_blob(&self, cid: &ID) -> Result<Option<Vec<u8>>>;
 
     /// Public instance metadata (device identity, system database IDs).
     async fn get_instance_metadata(&self) -> Result<Option<InstanceMetadata>>;

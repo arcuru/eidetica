@@ -130,6 +130,12 @@ pub(super) async fn run_handshake(ctx: HandshakeCtx, address: Address) -> Result
             })?;
 
             // Add peer to sync tree
+            // A detached dial can finish after the background loop stops.
+            let sync = instance.sync();
+            let _admission = sync
+                .as_ref()
+                .map(|sync| sync.admit_peer_work())
+                .transpose()?;
             let signing_key = instance.signing_key()?.clone();
             let sync_tree = crate::Database::open(&instance, &sync_tree_id)
                 .await?

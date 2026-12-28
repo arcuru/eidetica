@@ -114,15 +114,28 @@ impl TestDatabase {
     }
 
     async fn cleanup(self) {
+        let pool = self.pool;
         #[cfg(feature = "postgres")]
-        if let Some(schema) = &self.schema {
+        let pool = if let Some(schema) = &self.schema {
+            // Some fixtures close raw access early; dropping a named schema
+            // only needs a fresh connection, not its original search_path.
+            let pool = if pool.is_closed() {
+                AnyPoolOptions::new()
+                    .max_connections(1)
+                    .connect_lazy(&self.url)
+                    .unwrap()
+            } else {
+                pool
+            };
             // SAFETY: the schema identifier is generated solely from a UUID.
-            self.pool
-                .execute(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            pool.execute(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
                 .await
                 .unwrap();
-        }
-        self.pool.close().await;
+            pool
+        } else {
+            pool
+        };
+        pool.close().await;
     }
 
     async fn cache_pool(&self) -> AnyPool {
@@ -1075,6 +1088,8 @@ async fn v6_backfills_verified_index_parents_for_the_verified_prefix_only() {
     }
     db.close_backend(backend).await;
 
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
     db.pool
         .execute("DROP TABLE verified_index_parents")
         .await
@@ -1162,6 +1177,8 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
         .execute("UPDATE schema_version SET version = 7")
         .await
         .unwrap();
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
     // A pre-existing cache is not a source of truth. Include stale rows for a
     // current tree and for a tree migration will never visit.
     db.pool
@@ -1203,7 +1220,7 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
     expected.sort();
     for _ in 0..2 {
         let backend = db.open().await.unwrap();
-        assert_eq!(db.versions().await, [(9,)]);
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
         assert_eq!(db.verified_store_tip_rows().await, expected);
         assert_eq!(db.content().await, before);
         assert_eq!(db.verified_index_rows().await, index_before);
@@ -1213,7 +1230,7 @@ async fn v7_backfills_verified_store_tips_and_preserves_history_on_reopen() {
         );
         db.close_backend(backend).await;
     }
-    // At v9, ordinary reopen must not scan/rebuild the retained frontier.
+    // At the current version, reopen must not scan/rebuild the retained frontier.
     db.pool
         .execute("DELETE FROM verified_store_tips")
         .await
@@ -1252,6 +1269,8 @@ async fn v7_inconsistent_verified_prefix_rolls_back_v9_migration() {
         .execute("UPDATE schema_version SET version = 7")
         .await
         .unwrap();
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
     // A Verified child with an Unverified root cannot be backfilled and must
     // not be demoted as a side effect of upgrading the schema.
     sqlx::query("UPDATE entries SET verification_status = $1 WHERE is_root = 1")
@@ -1280,7 +1299,7 @@ async fn v7_inconsistent_verified_prefix_rolls_back_v9_migration() {
         .await
         .unwrap();
     let backend = db.open().await.unwrap();
-    assert_eq!(db.versions().await, [(9,)]);
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
     assert_eq!(db.verified_store_tip_rows().await.len(), 2); // _root and data
     db.close_backend(backend).await;
     db.cleanup().await;
@@ -1291,14 +1310,17 @@ include!("parent_v2.rs");
 /// Literal verification-only DDL and rows, never a cache database downgraded
 /// by dropping columns or editing its version marker.
 async fn parent_v2_fixture(db: &TestDatabase) -> StoreStateRequest {
-    use crate::backend::VerificationStatus;
-
     for statement in PARENT_V2 {
         db.pool
             .execute(sqlx::AssertSqlSafe(statement.replace("BLOB", "BYTEA")))
             .await
             .unwrap();
     }
+    verification_fixture_rows(db).await
+}
+
+async fn verification_fixture_rows(db: &TestDatabase) -> StoreStateRequest {
+    use crate::backend::VerificationStatus;
     let root = Entry::root_builder().build().unwrap();
     let child = Entry::builder(root.id())
         .add_parent(root.id())
@@ -1797,6 +1819,9 @@ async fn local_accounts_upgrade_adds_empty_storage_without_rewriting_v3_data() {
     db.populate(&backend).await;
     db.close_backend(backend).await;
     // Synthetic previous mainline layout. This is not a migration of live keys.
+    db.pool.execute("DROP TABLE non_failed_tips").await.unwrap();
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
     db.pool.execute("DROP TABLE local_accounts").await.unwrap();
     db.pool
         .execute("UPDATE schema_version SET version = 3")
@@ -1957,7 +1982,13 @@ async fn sql_v5_rebuilds_raw_tips_without_changing_trust_or_content() {
     assert_eq!(backend.verified_snapshot(&tree).await.unwrap(), frontier);
     db.close_backend(backend).await;
 
-    // v5 retained exactly this layout but could omit derived raw tips.
+    // v5 lacked blob storage and could omit derived raw tips.
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
+    db.pool
+        .execute("DROP TABLE verified_index_parents")
+        .await
+        .unwrap();
     db.pool
         .execute("UPDATE schema_version SET version = 5")
         .await
@@ -2216,5 +2247,1791 @@ async fn non_failed_hot_path_uses_retained_and_direct_edge_indexes() {
     );
     eprintln!("non-Failed mutation query plan:\n{plan}");
     db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+/// The v10 upgrade adds only blob storage to the already-indexed v9 layout.
+#[tokio::test]
+async fn blob_tables_upgrade_mainline_v9_and_persist_on_reopen() {
+    use crate::{backend::VerificationStatus, constants::INDEX};
+
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    let root = Entry::root_builder()
+        .set_subtree_data(INDEX, b"root index")
+        .build()
+        .unwrap();
+    let tree = root.id();
+    let child = Entry::builder(tree.clone())
+        .add_parent(tree.clone())
+        .build()
+        .unwrap();
+    let child_id = child.id();
+    for entry in [root, child] {
+        let id = entry.id();
+        backend.put(entry).await.unwrap();
+        backend
+            .update_verification_status(&id, VerificationStatus::Verified)
+            .await
+            .unwrap();
+    }
+    let verified = backend.verified_snapshot(&tree).await.unwrap();
+    let non_failed = backend.non_failed_snapshot(&tree).await.unwrap();
+    let index_rows = db.verified_index_rows().await;
+    assert_eq!(index_rows.len(), 2);
+    db.close_backend(backend).await;
+    let store_tips = db.verified_store_tip_rows().await;
+    assert!(!store_tips.is_empty());
+    // The v10 DDL is additive. Dropping the blob tables also drops their
+    // index, leaving the v9 history layout and retained rows.
+    db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
+    db.pool
+        .execute("UPDATE schema_version SET version = 9")
+        .await
+        .unwrap();
+    let before = db.content().await;
+    let backend = db.open().await.expect("mainline v9 must migrate to v10");
+    assert_eq!(db.verified_store_tip_rows().await, store_tips);
+    assert_eq!(db.versions().await, vec![(SCHEMA_VERSION,)]);
+    assert!(backend.all_blob_meta().await.unwrap().is_empty());
+    assert!(backend.pinned_cids().await.unwrap().is_empty());
+    assert_eq!(db.content().await, before);
+    assert_eq!(db.verified_index_rows().await, index_rows);
+    let data = b"new bytes after supported reopen".to_vec();
+    let cid = crate::ID::from_bytes(&data);
+    backend.put_blob(&cid, data.clone()).await.unwrap();
+    backend.pin_blob("local-owner", "db", &cid).await.unwrap();
+    backend.touch_blob_accessed(&cid, 1234).await.unwrap();
+    db.close_backend(backend).await;
+    let backend = db.open().await.unwrap();
+    assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+    assert_eq!(db.verified_store_tip_rows().await, store_tips);
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(data));
+    assert!(backend.pinned_cids().await.unwrap().contains(&cid));
+    assert_eq!(
+        backend.all_blob_meta().await.unwrap()[0].last_accessed,
+        1234
+    );
+    assert_eq!(db.content().await, before);
+    assert_eq!(db.verified_index_rows().await, index_rows);
+    assert_eq!(backend.verified_snapshot(&tree).await.unwrap(), verified);
+    assert_eq!(
+        backend.non_failed_snapshot(&tree).await.unwrap(),
+        non_failed
+    );
+    assert_eq!(
+        backend
+            .verified_index_parents(&tree, &child_id)
+            .await
+            .unwrap(),
+        Some(vec![tree.clone()])
+    );
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_current_missing_table_refuses_without_recreating_content() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.close_backend(backend).await;
+    db.pool.execute("DROP TABLE blobs").await.unwrap();
+    let before = db.catalog().await;
+    assert!(db.open().await.is_err());
+    assert_eq!(db.catalog().await, before);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn disk_blob_reads_enforce_size_bounds() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let cap = crate::backend::DEFAULT_MAX_BLOB_BYTES;
+    let mut bytes = vec![8; 40_000];
+    bytes.resize(cap, 0);
+    let cid = crate::ID::from_bytes(&bytes);
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), None);
+    backend.put_blob(&cid, bytes).await.unwrap();
+    let path = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let set_size = async |size: usize| {
+        sqlx::query("UPDATE blobs SET size = $1 WHERE cid = $2")
+            .bind(size as i64)
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    for (declared, actual) in [(cap + 1, cap), (cap, cap + 1), (cap + 1, cap + 1)] {
+        set_size(declared).await;
+        file.set_len(actual as u64).unwrap(); // sparse extension, no oversized write
+        for result in [
+            backend.get_blob(&cid).await,
+            backend.get_blob_range(&cid, 0..1).await,
+        ] {
+            assert!(
+                matches!(result, Err(crate::Error::Backend(e)) if matches!(*e,
+                    BackendError::BlobTooLarge { size, max } if size == cap + 1 && max == cap
+                )),
+                "declared {declared}, actual {actual}"
+            );
+        }
+    }
+
+    set_size(cap).await;
+    file.set_len(cap as u64).unwrap();
+    assert_eq!(backend.get_blob(&cid).await.unwrap().unwrap().len(), cap);
+    let end = cap as u64;
+    assert_eq!(
+        backend
+            .get_blob_range(&cid, end - 1..end + 1)
+            .await
+            .unwrap(),
+        Some(vec![0])
+    );
+    let reversed = std::ops::Range { start: end, end: 0 };
+    assert_eq!(
+        backend.get_blob_range(&cid, reversed).await.unwrap(),
+        Some(Vec::new())
+    );
+    file.set_len(end - 1).unwrap();
+    assert!(
+        matches!(backend.get_blob(&cid).await, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::BlobSizeMismatch { declared, actual, .. }
+                if declared == end && actual == end - 1
+        ))
+    );
+    drop(file);
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        matches!(backend.get_blob(&cid).await, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::BlobFileMissing { .. }
+        ))
+    );
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_inline_blob_reads_enforce_size_bounds() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    let cap = crate::backend::DEFAULT_MAX_BLOB_BYTES;
+    let mut bytes = vec![0; cap + 1];
+    bytes[cap - 1] = 7;
+    let cid = crate::ID::from_bytes(&bytes[..cap]);
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), None);
+    assert_eq!(backend.get_blob_range(&cid, 0..1).await.unwrap(), None);
+    backend.put_blob(&cid, bytes[..cap].to_vec()).await.unwrap();
+    assert_eq!(
+        backend.get_blob(&cid).await.unwrap().unwrap(),
+        &bytes[..cap]
+    );
+    let end = cap as u64;
+    for (range, expected) in [
+        (end - 1..u64::MAX, vec![7]),
+        (u64::MAX - 1..u64::MAX, vec![]),
+        (std::ops::Range { start: end, end: 0 }, vec![]),
+        (0..0, vec![]),
+    ] {
+        assert_eq!(
+            backend.get_blob_range(&cid, range).await.unwrap(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        backend
+            .get_blob_range(&cid, 0..u64::MAX)
+            .await
+            .unwrap()
+            .unwrap(),
+        &bytes[..cap]
+    );
+
+    let set_size = async |size: i64| {
+        sqlx::query("UPDATE blobs SET size = $1 WHERE cid = $2")
+            .bind(size)
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    let reads = async || {
+        [
+            backend.get_blob(&cid).await,
+            backend.get_blob_range(&cid, 0..1).await,
+            backend.get_blob_range(&cid, 0..0).await,
+            backend.get_blob_range(&cid, 0..u64::MAX).await,
+        ]
+    };
+    set_size(0).await;
+    for result in reads().await {
+        assert!(
+            matches!(result, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::BlobSizeMismatch { declared: 0, actual, .. } if actual == end))
+        );
+    }
+    set_size(-1).await;
+    for result in reads().await {
+        assert!(
+            matches!(result, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::StateInconsistency { .. }))
+        );
+    }
+    let assert_too_large = |result| {
+        assert!(
+            matches!(result, Err(crate::Error::Backend(e)) if matches!(*e,
+            BackendError::BlobTooLarge { size, max } if size == cap + 1 && max == cap))
+        );
+    };
+    set_size(end as i64 + 1).await;
+    for result in reads().await {
+        assert_too_large(result);
+    }
+    set_size(end as i64).await;
+    sqlx::query("UPDATE blobs SET data = $1 WHERE cid = $2")
+        .bind(bytes)
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for result in reads().await {
+        assert_too_large(result);
+    }
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_header_enforces_outboard_size() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    let bytes = vec![7; 16_385];
+    let cid = crate::ID::from_bytes(&bytes);
+    let outboard = crate::blob::bao::compute_outboard(&bytes);
+    assert_eq!(backend.get_blob_header(&cid).await.unwrap(), None);
+    backend.put_blob(&cid, bytes.clone()).await.unwrap();
+    assert_eq!(
+        backend.get_blob_header(&cid).await.unwrap(),
+        Some((bytes.len() as u64, outboard.clone()))
+    );
+    let cap = crate::backend::DEFAULT_MAX_BLOB_BYTES;
+    for actual in [outboard.len() + 1, outboard.len() - 1, cap / 256] {
+        sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+            .bind(vec![0u8; actual])
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            matches!(backend.get_blob_header(&cid).await, Err(crate::Error::Backend(e))
+            if matches!(*e, BackendError::BlobStreamInvalid { .. })),
+            "outboard length {actual}"
+        );
+    }
+    for size in [i64::MIN, cap as i64 + 1] {
+        sqlx::query("UPDATE blobs SET size = $1, outboard = $2 WHERE cid = $3")
+            .bind(size)
+            .bind(Vec::<u8>::new())
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(backend.get_blob_header(&cid).await.is_err());
+    }
+    let empty = crate::ID::from_bytes([]);
+    backend.put_blob(&empty, Vec::new()).await.unwrap();
+    assert_eq!(
+        backend.get_blob_header(&empty).await.unwrap(),
+        Some((0, Vec::new()))
+    );
+    assert_eq!(
+        backend.get_blob_range(&empty, 0..u64::MAX).await.unwrap(),
+        Some(Vec::new())
+    );
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sqlite_blob_reads_reject_non_blob_values() {
+    if std::env::var("TEST_BACKEND").as_deref() != Ok("sqlite") {
+        return;
+    }
+    let db = TestDatabase::new().await.expect("SQLite fixture");
+    let backend = db.open().await.expect("open SQLite backend");
+    assert!(backend.is_sqlite());
+    let bytes = b"a\0b".to_vec();
+    let size = bytes.len() as i64;
+    let cid = crate::ID::from_bytes(&bytes);
+    let outboard = crate::blob::bao::compute_outboard(&bytes);
+    assert!(outboard.is_empty());
+    backend.put_blob(&cid, bytes.clone()).await.unwrap();
+    assert_eq!(
+        backend.get_blob_range(&cid, 0..1).await.unwrap(),
+        Some(vec![b'a'])
+    );
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(bytes.clone()));
+    assert_eq!(
+        backend.get_blob_header(&cid).await.unwrap(),
+        Some((size as u64, outboard))
+    );
+
+    let row_shape = async || {
+        sqlx::query_as::<_, (i64, String, i64, i64, String, i64)>(
+            "SELECT size, typeof(data), length(data), length(CAST(data AS BLOB)), \
+             typeof(outboard), length(outboard) FROM blobs WHERE cid = $1",
+        )
+        .bind(cid.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        row_shape().await,
+        (size, "blob".into(), size, size, "blob".into(), 0)
+    );
+
+    // SQLite length(TEXT) ignores the bytes from the NUL onward, so a character
+    // count can match the declared size even though the value is not a BLOB.
+    let updated =
+        sqlx::query("UPDATE blobs SET size = 1, data = CAST(data AS TEXT) WHERE cid = $1")
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    assert_eq!(
+        row_shape().await,
+        (1, "text".into(), 1, size, "blob".into(), 0)
+    );
+    let range = backend.get_blob_range(&cid, 0..1).await;
+    let full = backend.get_blob(&cid).await;
+
+    let updated = sqlx::query("UPDATE blobs SET size = $1, data = $2 WHERE cid = $3")
+        .bind(size)
+        .bind(bytes)
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    let updated = sqlx::query("UPDATE blobs SET outboard = '' WHERE cid = $1")
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    assert_eq!(
+        row_shape().await,
+        (size, "blob".into(), size, size, "text".into(), 0)
+    );
+    let header = backend.get_blob_header(&cid).await;
+
+    db.close_backend(backend).await;
+    db.cleanup().await;
+
+    let outcomes = [
+        ("range", range.map(|value| value.is_some())),
+        ("full", full.map(|value| value.is_some())),
+        ("header", header.map(|value| value.is_some())),
+    ]
+    .map(|(read, result)| {
+        let variant = match result {
+            Err(crate::Error::Backend(err)) => match *err {
+                BackendError::BlobStreamInvalid { cid: rejected } if rejected == cid => {
+                    "BlobStreamInvalid (matching CID)"
+                }
+                BackendError::BlobStreamInvalid { .. } => "BlobStreamInvalid (wrong CID)",
+                BackendError::SqlxError { .. } => "SqlxError",
+                BackendError::BlobSizeMismatch { .. } => "BlobSizeMismatch",
+                BackendError::StateInconsistency { .. } => "StateInconsistency",
+                _ => "other BackendError",
+            },
+            Err(_) => "non-backend error",
+            Ok(true) => "Ok(Some)",
+            Ok(false) => "Ok(None)",
+        };
+        (read, variant)
+    });
+    assert_eq!(
+        outcomes,
+        ["range", "full", "header"].map(|read| (read, "BlobStreamInvalid (matching CID)"))
+    );
+}
+
+#[tokio::test]
+async fn blob_retry_repairs_existing_tier_after_reopen() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap();
+    let inline = vec![7u8; 40_000];
+    let disk = vec![8u8; 40_000];
+    let inline_id = crate::ID::from_bytes(&inline);
+    let disk_id = crate::ID::from_bytes(&disk);
+    // Enabling the file tier must not move an existing large inline row.
+    backend.put_blob(&inline_id, inline.clone()).await.unwrap();
+    let backend = backend.with_blob_dir(dir.path());
+    backend.put_blob(&disk_id, disk.clone()).await.unwrap();
+    let file = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for cid in [&inline_id, &disk_id] {
+        backend.pin_blob("a", "db", cid).await.unwrap();
+    }
+    let damaged = vec![0u8; inline.len()];
+    std::fs::write(&file, &damaged).unwrap();
+    sqlx::query("UPDATE blobs SET data = $1 WHERE file_id IS NULL")
+        .bind(&damaged)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for cid in [&inline_id, &disk_id] {
+        assert!(backend.get_blob(cid).await.is_err());
+    }
+    sqlx::query("UPDATE blobs SET size = 1, outboard = $1")
+        .bind(Vec::<u8>::new())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (cid, bytes) in [(&inline_id, &inline), (&disk_id, &disk)] {
+        backend.put_blob(cid, bytes.clone()).await.unwrap();
+    }
+    db.close_backend(backend).await;
+
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let current: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+        .bind(disk_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_ne!(dir.path().join(&current), file);
+    assert!(
+        !file.exists(),
+        "successful retry must retire the old generation"
+    );
+    assert_eq!(std::fs::read(dir.path().join(current)).unwrap(), disk);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    for (cid, bytes) in [(inline_id, inline), (disk_id, disk)] {
+        assert!(backend.pinned_cids().await.unwrap().contains(&cid));
+        assert_eq!(
+            backend.get_blob_header(&cid).await.unwrap(),
+            Some((
+                bytes.len() as u64,
+                crate::blob::bao::compute_outboard(&bytes)
+            ))
+        );
+        assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(bytes));
+    }
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_corrupt_range_metadata_returns_error() {
+    check_blob_range_metadata(false).await;
+    check_blob_range_metadata(true).await;
+}
+
+async fn check_blob_range_metadata(disk: bool) {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap();
+    let backend = if disk {
+        backend.with_blob_dir(dir.path())
+    } else {
+        backend
+    };
+    let (instance, admin) = crate::Instance::create_backend(
+        Box::new(backend),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let bytes = vec![7u8; 100_000];
+    let cid = instance.put_blob(bytes.clone()).await.unwrap();
+    assert_eq!(
+        instance.get_blob_range(&cid, 40_000..40_123).await.unwrap(),
+        Some(bytes[40_000..40_123].to_vec())
+    );
+    let empty_ranges = [
+        40_000..40_000,
+        std::ops::Range {
+            start: 40_000,
+            end: 10,
+        },
+        100_001..100_002,
+    ];
+    for range in empty_ranges.clone() {
+        assert_eq!(
+            instance.get_blob_range(&cid, range).await.unwrap(),
+            Some(Vec::new())
+        );
+    }
+    let empty = instance.put_blob(Vec::new()).await.unwrap();
+    assert_eq!(
+        instance.get_blob_range(&empty, 0..1).await.unwrap(),
+        Some(Vec::new())
+    );
+    sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+        .bind(vec![0u8])
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        matches!(instance.get_blob_range(&cid, 40_000..40_123).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobStreamInvalid { .. }))
+    );
+
+    // A failed verification must not make a blob younger. Also test a window
+    // that fits the real data but would look past-EOF with the recorded size.
+    let access_time = || async {
+        sqlx::query_scalar::<_, i64>("SELECT last_accessed FROM blobs WHERE cid = $1")
+            .bind(cid.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    sqlx::query("UPDATE blobs SET last_accessed = 1 WHERE cid = $1")
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(instance.get_blob_range(&cid, 40_000..40_123).await.is_err());
+    assert_eq!(access_time().await, 1);
+
+    // Keep the expected outboard length so only proof verification catches it.
+    sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+        .bind(vec![
+            0u8;
+            crate::blob::bao::outboard_size(bytes.len() as u64)
+                as usize
+        ])
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for range in empty_ranges {
+        assert!(matches!(instance.get_blob_range(&cid, range).await,
+            Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobStreamInvalid { .. })));
+        assert_eq!(access_time().await, 1);
+    }
+
+    // Give the claimed three-byte blob a correctly sized (empty) outboard
+    // so the read reaches the declared-versus-actual data length check.
+    sqlx::query("UPDATE blobs SET size = 3, outboard = $1 WHERE cid = $2")
+        .bind(Vec::<u8>::new())
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        matches!(instance.get_blob_range(&cid, 40_000..40_123).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobSizeMismatch { declared: 3, actual: 100_000, .. }))
+    );
+    assert_eq!(access_time().await, 1);
+
+    // Invalid persisted sizes are rejected before they select a byte window.
+    // Mark the file ID invalid so that touching backing storage first would
+    // give the wrong error instead of triggering the up-front size guard.
+    sqlx::query("UPDATE blobs SET size = $1, file_id = 'invalid', data = NULL WHERE cid = $2")
+        .bind(crate::backend::DEFAULT_MAX_BLOB_BYTES as i64 + 1)
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(instance.get_blob_range(&cid, 0..u64::MAX).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobTooLarge { .. })));
+    sqlx::query("UPDATE blobs SET size = -1 WHERE cid = $1")
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(instance.get_blob_range(&cid, 0..1).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::StateInconsistency { .. })));
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_blob_unlink_requires_durable_commit() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    if !db.url.starts_with("sqlite:") {
+        db.cleanup().await;
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let bytes = vec![73u8; 40_000];
+    let cid = crate::ID::from_bytes(&bytes);
+    backend.put_blob(&cid, bytes.clone()).await.unwrap();
+    let file = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let (sync,): (i64,) = sqlx::query_as("PRAGMA synchronous")
+        .fetch_one(backend.pool())
+        .await
+        .unwrap();
+    assert_eq!(sync, 1, "ordinary history connection uses WAL/NORMAL");
+    db.pool
+        .execute(
+            "CREATE TRIGGER require_durable_blob_delete BEFORE DELETE ON blobs
+         WHEN (SELECT synchronous FROM pragma_synchronous) < 2
+         BEGIN SELECT RAISE(ABORT, 'blob deletion is not durable'); END",
+        )
+        .await
+        .unwrap();
+    let normal_error = sqlx::query("DELETE FROM blobs WHERE cid = $1")
+        .bind(cid.to_string())
+        .execute(backend.pool())
+        .await
+        .unwrap_err();
+    assert!(
+        normal_error
+            .to_string()
+            .contains("blob deletion is not durable")
+    );
+    // Make the DELETE itself succeed but the final COMMIT fail.
+    db.pool.execute(
+        "CREATE TABLE blob_commit_guard (cid TEXT REFERENCES blobs(cid) DEFERRABLE INITIALLY DEFERRED)"
+    ).await.unwrap();
+    sqlx::query("INSERT INTO blob_commit_guard VALUES ($1)")
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let observed = backend.all_blob_meta().await.unwrap().pop().unwrap();
+    let error = backend.evict_blob(&observed).await.unwrap_err().to_string();
+    assert!(
+        error.contains("Failed to commit blob delete") && error.contains("FOREIGN KEY"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), Some(bytes));
+
+    db.pool
+        .execute("DELETE FROM blob_commit_guard")
+        .await
+        .unwrap();
+    assert!(backend.evict_blob(&observed).await.unwrap());
+    assert!(!file.exists());
+    assert_eq!(backend.get_blob(&cid).await.unwrap(), None);
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_gc_rechecks_disk_generation_and_inline_recency() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let disk = vec![67; 40_000];
+    let disk_cid = crate::ID::from_bytes(&disk);
+    let inline = b"inline GC recheck".to_vec();
+    let inline_cid = crate::ID::from_bytes(&inline);
+    backend.put_blob(&disk_cid, disk.clone()).await.unwrap();
+    backend.put_blob(&inline_cid, inline.clone()).await.unwrap();
+    let observed = backend.all_blob_meta().await.unwrap();
+    backend.put_blob(&disk_cid, disk.clone()).await.unwrap();
+    backend
+        .touch_blob_accessed(&inline_cid, 1_000)
+        .await
+        .unwrap();
+    for meta in observed {
+        assert!(!backend.evict_blob(&meta).await.unwrap());
+    }
+    assert_eq!(backend.get_blob(&disk_cid).await.unwrap(), Some(disk));
+    assert_eq!(backend.get_blob(&inline_cid).await.unwrap(), Some(inline));
+    for meta in backend.all_blob_meta().await.unwrap() {
+        assert!(backend.evict_blob(&meta).await.unwrap());
+    }
+    assert!(backend.all_blob_meta().await.unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    db.close_backend(backend).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_gc_rejects_invalid_sizes_before_eviction() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let (instance, admin) = crate::Instance::create_backend(
+        Box::new(backend),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let good = vec![5u8; 40_000];
+    instance.put_blob(good.clone()).await.unwrap();
+    let cids = [
+        instance.put_blob(vec![1u8]).await.unwrap(),
+        instance.put_blob(vec![2u8]).await.unwrap(),
+        instance.put_blob(vec![3u8]).await.unwrap(),
+    ];
+    db.pool
+        .execute("UPDATE blobs SET last_accessed = 1")
+        .await
+        .unwrap();
+    let blob_rows = async || {
+        sqlx::query_as::<_, (String, i64, Option<String>, i64)>(
+            "SELECT cid, size, file_id, last_accessed FROM blobs ORDER BY cid",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    };
+    let baseline = blob_rows().await;
+    let path = dir.path().join(
+        baseline
+            .iter()
+            .find_map(|(_, _, file, _)| file.as_ref())
+            .unwrap(),
+    );
+    for (sizes, negative) in [
+        ([-1, 1, 1], true),
+        (
+            [crate::backend::DEFAULT_MAX_BLOB_BYTES as i64 + 1, 1, 1],
+            false,
+        ),
+        // Unchecked addition would overflow if these rows reached GC.
+        ([i64::MAX, i64::MAX, 2], false),
+    ] {
+        for (cid, size) in cids.iter().zip(sizes) {
+            sqlx::query("UPDATE blobs SET size = $1 WHERE cid = $2")
+                .bind(size)
+                .bind(cid.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let before = blob_rows().await;
+        let result = instance
+            .gc_blobs(crate::GcOptions {
+                max_total_bytes: Some(0),
+                min_age_ms: 0,
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(crate::Error::Backend(e)) if matches!(e.as_ref(),
+            BackendError::StateInconsistency { .. } if negative
+        ) || matches!(e.as_ref(), BackendError::BlobTooLarge { .. } if !negative)),
+            "malformed sizes {sizes:?} must fail GC, got {result:?}"
+        );
+        assert_eq!(blob_rows().await, before);
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+    }
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_put_commit_failure_preserves_existing_and_hides_new() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let blob_dir = dir.path().join("blobs");
+    let backend = db.open().await.unwrap().with_blob_dir(&blob_dir);
+    let fresh = vec![73u8; 40_000];
+    let fresh_cid = crate::ID::from_bytes(&fresh);
+    let pinned = vec![74u8; 40_000];
+    let pinned_cid = crate::ID::from_bytes(&pinned);
+    backend.put_blob(&pinned_cid, pinned.clone()).await.unwrap();
+    backend.pin_blob("owner", "db", &pinned_cid).await.unwrap();
+    backend.touch_blob_accessed(&pinned_cid, 123).await.unwrap();
+    let pinned_row = async || {
+        sqlx::query_as::<_, (String, i64, Option<Vec<u8>>, Vec<u8>, i64)>(
+            "SELECT file_id, size, data, outboard, last_accessed FROM blobs WHERE cid = $1",
+        )
+        .bind(pinned_cid.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let intact = pinned_row().await;
+    assert_eq!(intact.1, pinned.len() as i64);
+    let intact_id = uuid::Uuid::parse_str(&intact.0).unwrap();
+    assert_eq!(intact.2.as_deref(), Some(intact_id.as_bytes().as_slice()));
+    assert!(!intact.3.is_empty());
+    assert_eq!(intact.3, crate::blob::bao::compute_outboard(&pinned));
+    assert_eq!(intact.4, 123);
+    // Give the retry distinguishable metadata AND bytes to preserve on rollback.
+    sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+        .bind(Vec::<u8>::new())
+        .bind(pinned_cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let before = pinned_row().await;
+    let pinned_path = blob_dir.join(&before.0);
+    let damaged = vec![75u8; pinned.len()];
+    std::fs::write(&pinned_path, &damaged).unwrap();
+
+    // Both write statements and the file publication finish, but the guard's
+    // foreign key is checked only at COMMIT.
+    db.pool
+        .execute("CREATE TABLE blob_put_parent (cid TEXT PRIMARY KEY)")
+        .await
+        .unwrap();
+    db.pool
+        .execute(
+            "CREATE TABLE blob_put_guard (
+                 cid TEXT REFERENCES blob_put_parent(cid) DEFERRABLE INITIALLY DEFERRED
+             )",
+        )
+        .await
+        .unwrap();
+    if backend.is_sqlite() {
+        db.pool
+            .execute(
+                "CREATE TRIGGER reject_blob_insert AFTER INSERT ON blobs
+            BEGIN INSERT INTO blob_put_guard VALUES (NEW.cid); END",
+            )
+            .await
+            .unwrap();
+        db.pool
+            .execute(
+                "CREATE TRIGGER reject_blob_update AFTER UPDATE ON blobs
+            BEGIN INSERT INTO blob_put_guard VALUES (NEW.cid); END",
+            )
+            .await
+            .unwrap();
+    } else {
+        db.pool
+            .execute(
+                "CREATE FUNCTION guard_blob_put() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO blob_put_guard VALUES (NEW.cid); RETURN NEW; END $$",
+            )
+            .await
+            .unwrap();
+        db.pool
+            .execute(
+                "CREATE TRIGGER reject_blob_put AFTER INSERT OR UPDATE ON blobs
+            FOR EACH ROW EXECUTE FUNCTION guard_blob_put()",
+            )
+            .await
+            .unwrap();
+    }
+    for (cid, bytes) in [(&fresh_cid, &fresh), (&pinned_cid, &pinned)] {
+        let error = backend.put_blob(cid, bytes.clone()).await.unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::Backend(e) if matches!(e.as_ref(),
+                BackendError::SqlxError { reason, source: Some(source) }
+                if reason.starts_with("Failed to commit blob put:")
+                    && source.as_database_error().is_some_and(|e| e.is_foreign_key_violation()))),
+            "{cid}: {error}"
+        );
+    }
+
+    db.close_backend(backend).await;
+    let reopened = db.open().await.unwrap().with_blob_dir(&blob_dir);
+    assert!(!reopened.has_blob(&fresh_cid).await.unwrap());
+    assert_eq!(reopened.get_blob(&fresh_cid).await.unwrap(), None);
+    assert_eq!(std::fs::read(&pinned_path).unwrap(), damaged);
+    assert!(matches!(reopened.get_blob(&pinned_cid).await,
+        Err(crate::Error::Backend(e)) if matches!(*e, BackendError::BlobHashMismatch { .. })));
+    assert_eq!(pinned_row().await, before);
+    let guard_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob_put_guard")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(guard_rows, 0);
+    assert_eq!(
+        reopened.pinned_cids().await.unwrap(),
+        [pinned_cid.clone()].into_iter().collect()
+    );
+    assert_eq!(
+        reopened.pinned_size_by_user("owner").await.unwrap(),
+        pinned.len() as u64
+    );
+
+    // The old generation remains; any orphan belongs to a failed publication.
+    let files: Vec<_> = std::fs::read_dir(&blob_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let mut orphan_bytes = Vec::new();
+    for path in files.iter().filter(|path| **path != pinned_path) {
+        assert!(uuid::Uuid::parse_str(path.file_name().unwrap().to_str().unwrap()).is_ok());
+        orphan_bytes.push(std::fs::read(path).unwrap());
+    }
+    assert!(orphan_bytes.len() <= 2);
+    assert!(
+        orphan_bytes
+            .iter()
+            .all(|bytes| bytes == &fresh || bytes == &pinned)
+    );
+
+    for (cid, bytes) in [(&fresh_cid, &fresh), (&pinned_cid, &pinned)] {
+        sqlx::query("INSERT INTO blob_put_parent VALUES ($1)")
+            .bind(cid.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        reopened.put_blob(cid, bytes.clone()).await.unwrap();
+        assert_eq!(
+            reopened.get_blob(cid).await.unwrap().as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+    let repaired = pinned_row().await;
+    assert_ne!(repaired.0, intact.0);
+    assert_eq!(
+        (&repaired.1, &repaired.3, &repaired.4),
+        (&intact.1, &intact.3, &intact.4)
+    );
+    let repaired_id = uuid::Uuid::parse_str(&repaired.0).unwrap();
+    assert_eq!(
+        repaired.2.as_deref(),
+        Some(repaired_id.as_bytes().as_slice())
+    );
+    assert!(!pinned_path.exists());
+    assert_eq!(std::fs::read(blob_dir.join(repaired.0)).unwrap(), pinned);
+    assert_eq!(
+        reopened.pinned_cids().await.unwrap(),
+        [pinned_cid].into_iter().collect()
+    );
+    db.close_backend(reopened).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_ambiguous_file_owner_refuses_repair_delete_and_gc() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let peer_bytes = vec![81; 40_000];
+    let peer = instance.put_blob(peer_bytes.clone()).await.unwrap();
+    let retry_bytes = vec![82; 40_000];
+    let target = instance.put_blob(retry_bytes.clone()).await.unwrap();
+    engine.pin_blob("owner", "db", &peer).await.unwrap();
+    let peer_file: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+        .bind(peer.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    // Copy both fields so the canonical duplicate passes the local witness
+    // check but still fails the same-database duplicate check.
+    for target_file in [peer_file.clone(), format!("{{{peer_file}}}")] {
+        sqlx::query("UPDATE blobs SET file_id = $1, data = (SELECT data FROM blobs WHERE cid = $3) WHERE cid = $2")
+            .bind(&target_file)
+            .bind(target.to_string())
+            .bind(peer.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        for operation in ["retry", "delete", "gc"] {
+            let result = match operation {
+                "retry" => instance.put_blob(retry_bytes.clone()).await.map(|_| ()),
+                "delete" => engine.delete_blob(&target).await.map(|_| ()),
+                _ => instance
+                    .gc_blobs(crate::GcOptions {
+                        max_total_bytes: Some(0),
+                        min_age_ms: 0,
+                    })
+                    .await
+                    .map(|_| ()),
+            };
+            assert!(
+                matches!(result, Err(crate::Error::Backend(e))
+                if matches!(*e, BackendError::StateInconsistency { .. })),
+                "{operation}"
+            );
+            assert_eq!(
+                engine.get_blob(&peer).await.unwrap().as_deref(),
+                Some(peer_bytes.as_slice())
+            );
+            assert!(engine.pinned_cids().await.unwrap().contains(&peer));
+        }
+        let actual: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+            .bind(target.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(actual, target_file);
+    }
+    // A canonical target can also be ambiguous when the other row uses an alias.
+    sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+        .bind(format!("urn:uuid:{peer_file}"))
+        .bind(peer.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+        .bind(&peer_file)
+        .bind(target.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(engine.delete_blob(&target).await.is_err());
+    assert_eq!(
+        std::fs::read(dir.path().join(peer_file)).unwrap(),
+        peer_bytes
+    );
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_generation_switch_keeps_readers_and_independent_database_live() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let other_db = TestDatabase::new().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = db.open().await.unwrap().with_blob_dir(dir.path());
+    let other = other_db.open().await.unwrap().with_blob_dir(dir.path());
+    let bytes = vec![87; 40_000];
+    let cid = crate::ID::from_bytes(&bytes);
+    backend.put_blob(&cid, bytes.clone()).await.unwrap();
+    other.put_blob(&cid, bytes.clone()).await.unwrap();
+
+    let read = async {
+        for _ in 0..8 {
+            assert_eq!(
+                backend.get_blob(&cid).await.unwrap().as_deref(),
+                Some(bytes.as_slice())
+            );
+        }
+    };
+    let retry = async {
+        for _ in 0..4 {
+            backend.put_blob(&cid, bytes.clone()).await.unwrap();
+        }
+    };
+    tokio::join!(read, retry);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert!(backend.delete_blob(&cid).await.unwrap());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(other.get_blob(&cid).await.unwrap(), Some(bytes));
+    db.close_backend(backend).await;
+    db.cleanup().await;
+    other_db.close_backend(other).await;
+    other_db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_cross_database_owner_refuses_repair() {
+    check_cross_database_file_owner("repair").await;
+}
+
+#[tokio::test]
+async fn sql_blob_cross_database_owner_refuses_delete() {
+    check_cross_database_file_owner("delete").await;
+}
+
+#[tokio::test]
+async fn sql_blob_cross_database_owner_refuses_gc() {
+    check_cross_database_file_owner("gc").await;
+}
+
+async fn check_cross_database_file_owner(operation: &str) {
+    let Some(peer_db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let bytes = vec![88; 40_000];
+    let cid = crate::ID::from_bytes(&bytes);
+    peer.put_blob(&cid, bytes.clone()).await.unwrap();
+    peer.pin_blob("owner", "db", &cid).await.unwrap();
+    peer_db.close_backend(peer).await;
+    let peer_file: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+        .bind(cid.to_string())
+        .fetch_one(&peer_db.pool)
+        .await
+        .unwrap();
+    // Keep the peer on disk, not connected, while exercising the target.
+    peer_db.pool.close().await;
+
+    let db = TestDatabase::new().await.unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    engine.put_blob(&cid, bytes.clone()).await.unwrap();
+    db.close_backend(engine).await;
+    sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+        .bind(&peer_file)
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let result = match operation {
+        "repair" => instance.put_blob(bytes.clone()).await.map(|_| ()),
+        "delete" => engine.delete_blob(&cid).await.map(|_| ()),
+        "gc" => instance
+            .gc_blobs(crate::GcOptions {
+                max_total_bytes: Some(0),
+                min_age_ms: 0,
+            })
+            .await
+            .map(|_| ()),
+        _ => unreachable!(),
+    };
+    let target_file: Option<String> =
+        sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+            .bind(cid.to_string())
+            .fetch_optional(&db.pool)
+            .await
+            .unwrap();
+    drop(engine);
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let peer_bytes = peer.get_blob(&cid).await;
+    let pinned = peer.pinned_cids().await.unwrap();
+    peer_db.close_backend(peer).await;
+    peer_db.cleanup().await;
+    assert_eq!(peer_bytes.unwrap(), Some(bytes));
+    assert!(pinned.contains(&cid));
+    assert_eq!(target_file, Some(peer_file));
+    assert!(matches!(result, Err(crate::Error::Backend(e))
+        if matches!(*e, BackendError::StateInconsistency { .. })));
+}
+
+#[tokio::test]
+async fn sql_blob_inline_uuid_is_not_file_owner_for_repair() {
+    check_inline_uuid_file_owner("repair").await;
+}
+
+#[tokio::test]
+async fn sql_blob_inline_uuid_is_not_file_owner_for_delete() {
+    check_inline_uuid_file_owner("delete").await;
+}
+
+#[tokio::test]
+async fn sql_blob_inline_uuid_is_not_file_owner_for_gc() {
+    check_inline_uuid_file_owner("gc").await;
+}
+
+async fn check_inline_uuid_file_owner(operation: &str) {
+    let Some(peer_db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let peer_bytes = vec![90; 40_000];
+    let peer_cid = crate::ID::from_bytes(&peer_bytes);
+    peer.put_blob(&peer_cid, peer_bytes.clone()).await.unwrap();
+    peer.pin_blob("owner", "db", &peer_cid).await.unwrap();
+    peer_db.close_backend(peer).await;
+    let peer_file: String = sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+        .bind(peer_cid.to_string())
+        .fetch_one(&peer_db.pool)
+        .await
+        .unwrap();
+    peer_db.pool.close().await;
+
+    let db = TestDatabase::new().await.unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let inline = uuid::Uuid::parse_str(&peer_file)
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let target = instance.put_blob(inline.clone()).await.unwrap();
+    assert_ne!(target, peer_cid);
+    let inline_file: Option<String> =
+        sqlx::query_scalar("SELECT file_id FROM blobs WHERE cid = $1")
+            .bind(target.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(inline_file, None);
+    sqlx::query("UPDATE blobs SET file_id = $1 WHERE cid = $2")
+        .bind(&peer_file)
+        .bind(target.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let read_target = || {
+        sqlx::query_as::<_, (String, i64, Vec<u8>, Vec<u8>, i64)>(
+            "SELECT file_id, size, data, outboard, last_accessed FROM blobs WHERE cid = $1",
+        )
+        .bind(target.to_string())
+        .fetch_optional(&db.pool)
+    };
+    let before = read_target().await.unwrap().unwrap();
+    assert_eq!(before.2, inline);
+    let result = match operation {
+        "repair" => instance.put_blob(inline).await.map(|_| ()),
+        "delete" => engine.delete_blob(&target).await.map(|_| ()),
+        "gc" => instance
+            .gc_blobs(crate::GcOptions {
+                max_total_bytes: Some(0),
+                min_age_ms: 0,
+            })
+            .await
+            .map(|_| ()),
+        _ => unreachable!(),
+    };
+    let after = read_target().await.unwrap();
+    drop(engine);
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+
+    let peer = peer_db.open().await.unwrap().with_blob_dir(dir.path());
+    let actual = peer.get_blob(&peer_cid).await;
+    let pinned = peer.pinned_cids().await.unwrap();
+    peer_db.close_backend(peer).await;
+    peer_db.cleanup().await;
+
+    assert!(
+        matches!(&result, Err(crate::Error::Backend(e))
+            if matches!(**e, BackendError::StateInconsistency { .. })),
+        "{operation} accepted inline bytes as a file ownership witness: {result:?}"
+    );
+    assert_eq!(after, Some(before));
+    assert_eq!(actual.unwrap(), Some(peer_bytes));
+    assert!(pinned.contains(&peer_cid));
+}
+
+#[tokio::test]
+async fn sql_blob_delayed_publication_gets_fresh_gc_grace() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let sqlite = engine.is_sqlite();
+    let clock = std::sync::Arc::new(crate::FixedClock::new(1_000));
+    let (instance, admin) = crate::Instance::create_backend_with_clock(
+        Box::new(engine),
+        clock.clone(),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let _hold = clock.hold();
+    let blocker = if sqlite {
+        db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap()
+    } else {
+        let mut tx = db.pool.begin().await.unwrap();
+        tx.execute("LOCK TABLE blobs IN SHARE MODE").await.unwrap();
+        tx
+    };
+    let bytes = vec![89; 40_000];
+    let mut put = Box::pin(instance.put_blob(bytes.clone()));
+    // Enter the put while SQL cannot write. Advance time before allowing it
+    // to make the file durable and commit its row.
+    assert!(futures_util::poll!(&mut put).is_pending());
+    clock.advance(10_000);
+    blocker.rollback().await.unwrap();
+    let cid = put.await.unwrap();
+    let report = instance
+        .gc_blobs(crate::GcOptions {
+            max_total_bytes: Some(0),
+            min_age_ms: 1_000,
+        })
+        .await
+        .unwrap();
+    let actual = instance.get_blob_local(&cid).await.unwrap();
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+    assert_eq!(report.evicted_count, 0, "fresh put lost its grace window");
+    assert_eq!(actual, Some(bytes));
+}
+
+#[tokio::test]
+async fn sql_blob_instance_stamp_failure_rolls_back_publication() {
+    check_blob_instance_stamp_failure(false).await;
+}
+
+#[tokio::test]
+async fn sql_blob_instance_suppressed_stamp_rolls_back_publication() {
+    check_blob_instance_stamp_failure(true).await;
+}
+
+async fn check_blob_instance_stamp_failure(suppress: bool) {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let sqlite = engine.is_sqlite();
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    let bytes = vec![91; 40_000];
+    let cid = instance.put_blob(bytes.clone()).await.unwrap();
+    engine.pin_blob("owner", "db", &cid).await.unwrap();
+    engine.touch_blob_accessed(&cid, 123).await.unwrap();
+    let row = async || {
+        sqlx::query_as::<_, (String, i64, Vec<u8>)>(
+            "SELECT file_id, last_accessed, outboard FROM blobs WHERE cid = $1",
+        )
+        .bind(cid.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let (file, _, _) = row().await;
+    let path = dir.path().join(file);
+    let damaged = vec![92; bytes.len()];
+    std::fs::write(&path, &damaged).unwrap();
+    sqlx::query("UPDATE blobs SET outboard = $1 WHERE cid = $2")
+        .bind(Vec::<u8>::new())
+        .bind(cid.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let before = row().await;
+    install_blob_stamp_fault(&db, sqlite, suppress).await;
+    let fresh = vec![93; 40_000];
+    let fresh_id = crate::ID::from_bytes(&fresh);
+    for input in [fresh, bytes.clone()] {
+        let error = instance.put_blob(input).await.unwrap_err();
+        let expected = if suppress {
+            "blob publication stamp"
+        } else {
+            "refused blob stamp"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    assert!(!engine.has_blob(&fresh_id).await.unwrap());
+    engine.touch_blob_accessed(&fresh_id, 456).await.unwrap();
+    assert_eq!(row().await, before);
+    assert_eq!(std::fs::read(path).unwrap(), damaged);
+    assert!(engine.pinned_cids().await.unwrap().contains(&cid));
+    engine.put_blob(&cid, bytes.clone()).await.unwrap();
+    assert_eq!(row().await.1, 123, "raw puts do not stamp recency");
+    assert_eq!(engine.get_blob(&cid).await.unwrap(), Some(bytes));
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn sql_blob_verified_reads_reject_suppressed_stamp() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = db.open().await.unwrap().with_blob_dir(dir.path());
+    let sqlite = engine.is_sqlite();
+    let (instance, admin) =
+        crate::Instance::create_backend(Box::new(engine), crate::NewAccount::passwordless("admin"))
+            .await
+            .unwrap();
+    let bytes = vec![94; 40_000];
+    let cid = instance.put_blob(bytes.clone()).await.unwrap();
+    let engine = instance.backend().local_engine().unwrap();
+    engine.touch_blob_accessed(&cid, 123).await.unwrap();
+    assert_eq!(
+        instance.get_blob_local(&cid).await.unwrap(),
+        Some(bytes.clone())
+    );
+    assert_eq!(
+        instance.get_blob_range(&cid, 30..45).await.unwrap(),
+        Some(bytes[30..45].to_vec())
+    );
+    engine.touch_blob_accessed(&cid, 123).await.unwrap();
+    install_blob_stamp_fault(&db, sqlite, true).await;
+    let whole = instance.get_blob_local(&cid).await;
+    let range = instance.get_blob_range(&cid, 30..45).await;
+    let stamp = engine.all_blob_meta().await.unwrap()[0].last_accessed;
+    drop(engine);
+    drop(admin);
+    drop(instance);
+    db.cleanup().await;
+    for (path, result) in [("whole", whole), ("range", range)] {
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("blob read stamp")),
+            "{path} verified read did not fail with a stamp error (success: {})",
+            result.is_ok()
+        );
+    }
+    assert_eq!(stamp, 123);
+}
+
+async fn install_blob_stamp_fault(db: &TestDatabase, sqlite: bool, suppress: bool) {
+    // Fault only the timestamp mutation, not raw backend publication.
+    if sqlite {
+        db.pool
+            .execute(if suppress {
+                "CREATE TRIGGER forbid_stamp BEFORE UPDATE OF last_accessed ON blobs
+            BEGIN SELECT RAISE(IGNORE); END"
+            } else {
+                "CREATE TRIGGER forbid_stamp BEFORE UPDATE OF last_accessed ON blobs
+            BEGIN SELECT RAISE(ABORT, 'refused blob stamp'); END"
+            })
+            .await
+            .unwrap();
+    } else {
+        db.pool
+            .execute(if suppress {
+                "CREATE FUNCTION forbid_stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN NULL; END $$"
+            } else {
+                "CREATE FUNCTION forbid_stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'refused blob stamp'; END $$"
+            })
+            .await
+            .unwrap();
+        db.pool
+            .execute(
+                "CREATE TRIGGER forbid_stamp BEFORE UPDATE OF last_accessed ON blobs
+            FOR EACH ROW EXECUTE FUNCTION forbid_stamp()",
+            )
+            .await
+            .unwrap();
+    }
+}
+
+include!("mainline_v4.rs");
+
+/// Literal mainline SQL4 (not a renamed blob candidate) retains native opaque
+/// credentials, verified frontiers, Entries and authoritative Store records.
+#[tokio::test]
+async fn blob_mainline_v4_migration_preserves_authority_and_credentials() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let blob_type = if db.url.starts_with("sqlite:") {
+        "BLOB"
+    } else {
+        "BYTEA"
+    };
+    for statement in MAINLINE_V4_CREATE_TABLES
+        .iter()
+        .chain(MAINLINE_V4_CREATE_STORE_STATE_TABLES)
+    {
+        db.pool
+            .execute(sqlx::AssertSqlSafe(
+                statement
+                    .replace("BYTEA", blob_type)
+                    .replace("BLOB", blob_type),
+            ))
+            .await
+            .unwrap();
+    }
+    db.pool
+        .execute("INSERT INTO schema_version VALUES (4)")
+        .await
+        .unwrap();
+    let request = verification_fixture_rows(&db).await;
+    // Credential bytes belong to the native backend, not the Entry DAG.
+    let credentials = b"opaque mainline encrypted account bundle".to_vec();
+    sqlx::query("INSERT INTO local_accounts (name, data) VALUES ($1, $2)")
+        .bind("account-state:mainline")
+        .bind(&credentials)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.pool
+        .execute("UPDATE store_state_namespaces SET size_bytes = 13, last_access_tick = 9000")
+        .await
+        .unwrap();
+    // SQLite's separate cache intentionally discards old Derived rows on open;
+    // authoritative namespaces and their accounting must remain byte-verbatim.
+    let mut before = db.content().await;
+    before.namespaces.retain(|row| row.0 != "unlinked-parent");
+    before.records.retain(|row| row.0 != "unlinked-parent");
+    if db.url.starts_with("sqlite:") {
+        before.namespaces.retain(|row| row.0 == "authority-parent");
+        before.records.retain(|row| row.0 == "authority-parent");
+        db.pool.execute("CREATE TRIGGER forbid_blob_repair BEFORE DELETE ON verified_tips BEGIN SELECT RAISE(ABORT, 'unexpected blob migration repair'); END").await.unwrap();
+    } else {
+        db.pool.execute("CREATE FUNCTION forbid_blob_repair() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'unexpected blob migration repair'; END $$").await.unwrap();
+        db.pool.execute("CREATE TRIGGER forbid_blob_repair BEFORE DELETE ON verified_tips FOR EACH ROW EXECUTE FUNCTION forbid_blob_repair()").await.unwrap();
+    }
+    for _ in 0..2 {
+        let backend = db.open().await.unwrap();
+        assert_eq!(db.versions().await, [(SCHEMA_VERSION,)]);
+        assert_eq!(db.content().await, before);
+        assert_eq!(
+            backend
+                .local_account_record("account-state:mainline")
+                .await
+                .unwrap(),
+            Some(credentials.clone())
+        );
+        let counters: Vec<(i64, i64)> = sqlx::query_as("SELECT size_bytes, last_access_tick FROM store_state_namespaces WHERE namespace_id = 'authority-parent'")
+            .fetch_all(&db.pool).await.unwrap();
+        assert_eq!(
+            counters,
+            [(13, 9000)],
+            "SQL4 migration must not backfill counters"
+        );
+        assert!(
+            !backend
+                .verified_snapshot(&request.database)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let cid = crate::ID::from_bytes(b"new mainline blob");
+        backend
+            .put_blob(&cid, b"new mainline blob".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.get_blob(&cid).await.unwrap(),
+            Some(b"new mainline blob".to_vec())
+        );
+        db.close_backend(backend).await;
+    }
+    db.cleanup().await;
+}
+
+type BlobRow = (
+    String,
+    i64,
+    Option<String>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    i64,
+);
+
+#[tokio::test]
+async fn blob_experimental_sql5_refused_without_mutation() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    let data = b"unsupported experimental candidate bytes".to_vec();
+    let cid = crate::ID::from_bytes(&data);
+    backend.put_blob(&cid, data.clone()).await.unwrap();
+    backend
+        .pin_blob("candidate", "database", &cid)
+        .await
+        .unwrap();
+    db.close_backend(backend).await;
+    // The unmerged blob SQL5 layout stores blobs and native accounts, but
+    // has no non-Failed frontier. The number alone does not identify it.
+    db.pool.execute("DROP TABLE non_failed_tips").await.unwrap();
+    db.pool
+        .execute("UPDATE schema_version SET version = 5")
+        .await
+        .unwrap();
+    let catalog = db.catalog().await;
+    let content = db.content().await;
+    let blobs: Vec<BlobRow> = sqlx::query_as(
+        "SELECT cid, size, file_id, data, outboard, last_accessed FROM blobs ORDER BY cid",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let pins: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT user_id, database_id, blob_cid FROM blob_pins ORDER BY 1, 2, 3")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    let file = db
+        ._directory
+        .as_ref()
+        .map(|dir| dir.path().join("schema.db"));
+    let file_before = file.as_ref().map(|path| std::fs::read(path).unwrap());
+    let error = match db.open().await {
+        Ok(backend) => {
+            db.close_backend(backend).await;
+            panic!("experimental blob SQL5 was accepted");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported experimental blob layout"),
+        "{error}"
+    );
+    assert_eq!(db.catalog().await, catalog);
+    assert_eq!(db.content().await, content);
+    assert_eq!(db.versions().await, [(5,)]);
+    let after: Vec<BlobRow> = sqlx::query_as(
+        "SELECT cid, size, file_id, data, outboard, last_accessed FROM blobs ORDER BY cid",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, blobs);
+    let after: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT user_id, database_id, blob_cid FROM blob_pins ORDER BY 1, 2, 3")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(after, pins);
+    if let Some(file) = file {
+        assert_eq!(std::fs::read(file).unwrap(), file_before.unwrap());
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_experimental_sql6_through_sql8_refused_before_layout_changes() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    // Unlike mainline v6, the candidate already has blob tables, even if empty.
+    let backend = db.open().await.unwrap();
+    db.close_backend(backend).await;
+    let before = db.catalog().await;
+    for (version, expected_error) in [
+        (6_i64, "unsupported experimental blob layout"),
+        (7, "unsupported experimental blob layout"),
+        (8, "Unsupported SQL schema version 8"),
+    ] {
+        sqlx::query("UPDATE schema_version SET version = $1")
+            .bind(version)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let error = match db.open().await {
+            Ok(backend) => {
+                db.close_backend(backend).await;
+                panic!("experimental blob SQL v{version} was accepted");
+            }
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(expected_error), "{error}");
+        assert_eq!(db.versions().await, [(version,)]);
+        assert_eq!(db.catalog().await, before);
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_missing_required_index_ancestry_refuses_without_writes() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    db.close_backend(backend).await;
+    db.pool
+        .execute("DROP TABLE verified_index_parents")
+        .await
+        .unwrap();
+    let content = db.content().await;
+    for version in [SCHEMA_VERSION, 9, 7] {
+        if version == 9 {
+            db.pool.execute("DROP TABLE blob_pins").await.unwrap();
+            db.pool.execute("DROP TABLE blobs").await.unwrap();
+        }
+        sqlx::query("UPDATE schema_version SET version = $1")
+            .bind(version)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let catalog = db.catalog().await;
+        let error = match db.open().await {
+            Ok(backend) => {
+                db.close_backend(backend).await;
+                panic!("SQL v{version} opened without required ancestry");
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("missing columns in verified_index_parents"),
+            "{error}"
+        );
+        assert_eq!(db.versions().await, [(version,)]);
+        assert_eq!(db.catalog().await, catalog);
+        assert_eq!(db.content().await, content);
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn blob_upgrade_refuses_v9_missing_verified_store_frontier() {
+    let Some(db) = TestDatabase::new().await else {
+        return;
+    };
+    let backend = db.open().await.unwrap();
+    db.populate(&backend).await;
+    db.close_backend(backend).await;
+    for statement in [
+        "DROP TABLE blob_pins",
+        "DROP TABLE blobs",
+        "DROP TABLE verified_store_tips",
+        "UPDATE schema_version SET version = 9",
+    ] {
+        db.pool.execute(statement).await.unwrap();
+    }
+    let catalog = db.catalog().await;
+    let content = db.content().await;
+    let error = match db.open().await {
+        Ok(backend) => {
+            db.close_backend(backend).await;
+            panic!("SQL v9 opened without its retained Store frontier");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("missing columns in verified_store_tips"),
+        "{error}"
+    );
+    assert_eq!(db.versions().await, [(9,)]);
+    assert_eq!(db.catalog().await, catalog);
+    assert_eq!(db.content().await, content);
     db.cleanup().await;
 }
