@@ -23,6 +23,8 @@
 
 mod cache;
 mod index_parents;
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) mod join_staging;
 #[cfg(feature = "sqlite")]
 mod maintenance;
 mod non_failed;

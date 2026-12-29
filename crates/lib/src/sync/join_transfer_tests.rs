@@ -692,6 +692,9 @@ async fn partial_verification_publishes_committed_frontier() -> Result<()> {
 }
 
 #[cfg(feature = "sqlite")]
+mod staging;
+
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn join_transfer_reuses_partial_entries_after_sqlite_reopen() -> Result<()> {
     use crate::backend::database::Sqlite;
