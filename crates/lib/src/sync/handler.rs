@@ -279,28 +279,16 @@ impl SyncHandlerImpl {
         }
         let instance = self.instance()?;
         let backend = instance.require_local_engine()?;
-        self.check_history_policy(tree).await?;
-        super::history::serve_main(backend.as_ref(), tree, &key, limits, sink).await
-    }
-
-    // Direct tracking takes precedence in inherited_settings. Refuse an
-    // absent record rather than scanning the dependency graph for a grant.
-    async fn check_history_policy(&self, tree: &ID) -> Result<()> {
-        let backend = self.instance()?.require_local_engine()?;
-        let policy = super::history::policy_cut(backend.as_ref(), &self.sync_tree_id).await?;
-        let tx = self
-            .get_sync_tree()
-            .await?
-            .new_transaction_at(&policy)
-            .await?;
-        if !AccountSyncManager::new(&tx)
-            .get_combined_settings(tree)
+        // Keep _sync policy admission local to an instance with a device key.
+        instance.signing_key()?;
+        // An absent direct record isn't a grant; don't scan dependencies.
+        if !super::history::direct_policy_settings(backend.as_ref(), &self.sync_tree_id, tree)
             .await?
             .is_some_and(|settings| settings.sync_enabled)
         {
             return Err(SyncError::PermissionDenied("history unavailable".into()).into());
         }
-        Ok(())
+        super::history::serve_main(backend.as_ref(), tree, &key, limits, sink).await
     }
 
     async fn handle_bounded_sync(&self, request: &SyncTreeRequest) -> Result<SyncResponse> {

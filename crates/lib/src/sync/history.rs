@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod producer;
-pub(super) use producer::{WalkLimits, policy_cut, serve_main};
+pub(super) use producer::{WalkLimits, direct_policy_settings, serve_main};
 
 use crate::{
     Entry, Error, Instance, Result, Snapshot,

@@ -217,6 +217,20 @@ pub struct Transaction {
 
 type NativeWriters = HashMap<String, Vec<fn(&str) -> bool>>;
 
+/// Apply one contribution in the caller's Store fold order.
+pub(crate) fn merge_store_entry<T: CRDT + Default>(
+    state: &T,
+    entry: &Entry,
+    store: &str,
+    decode: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    let delta = match entry.data(store) {
+        Ok(data) => decode(data)?,
+        Err(_) => T::default(),
+    };
+    state.merge(&delta)
+}
+
 /// RAII guard returned by [`Transaction::lock_system_subtrees`]. Releases the
 /// lock on drop, covering early-return-via-`?` and panic-unwind alike.
 pub(crate) struct SystemSubtreeLockGuard {
@@ -1473,7 +1487,7 @@ impl Transaction {
 
     /// Folds already-fetched entries into a CRDT state from the default.
     ///
-    /// The entries must be in fold order (height then ID, root first), as
+    /// The entries must be in fold order (Store height then ID, root first), as
     /// `store_at` returns them.
     fn fold_store_entries<T>(&self, subtree_name: &str, entries: &[Entry]) -> Result<T>
     where
@@ -1481,14 +1495,7 @@ impl Transaction {
     {
         let mut result = T::default();
         for entry in entries {
-            let local_data = if let Ok(data) = entry.data(subtree_name) {
-                // Decrypt before deserializing
-                let plaintext = self.decrypt_if_needed(subtree_name, data)?;
-                T::decode(&plaintext)?
-            } else {
-                T::default()
-            };
-            result = result.merge(&local_data)?;
+            result = self.merge_store_entry(subtree_name, &result, entry)?;
         }
         Ok(result)
     }
@@ -1513,20 +1520,21 @@ impl Transaction {
     {
         for entry_id in entry_ids {
             let entry = self.db.ops().get(entry_id).await?;
-
-            // Get local data for this entry in the subtree
-            let local_data = if let Ok(data) = entry.data(subtree_name) {
-                // Decrypt before deserializing
-                let plaintext = self.decrypt_if_needed(subtree_name, data)?;
-                T::decode(&plaintext)?
-            } else {
-                T::default()
-            };
-
-            state = state.merge(&local_data)?;
+            state = self.merge_store_entry(subtree_name, &state, &entry)?;
         }
 
         Ok(state)
+    }
+
+    fn merge_store_entry<T: CRDT + Codec + Default>(
+        &self,
+        subtree_name: &str,
+        state: &T,
+        entry: &Entry,
+    ) -> Result<T> {
+        merge_store_entry(state, entry, subtree_name, |data| {
+            T::decode(&self.decrypt_if_needed(subtree_name, data)?)
+        })
     }
 
     /// Commits the transaction, finalizing and persisting the entry to the backend.
