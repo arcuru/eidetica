@@ -114,7 +114,8 @@ async fn daemon_read_v1_capture_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
     let socket = data.join("run/service.sock");
-    let (id, key, database, expected) = {
+    let local_key = DatabaseKey::new(PrivateKey::generate());
+    let (id, key, database, expected, local_only) = {
         let backend = SqlxBackend::open_sqlite_with_memory_cache(
             &data.join("eidetica.db"),
             Default::default(),
@@ -146,8 +147,17 @@ async fn daemon_read_v1_capture_and_restart() {
             .capture(&database, ReadScope::Verified)
             .await
             .unwrap();
+        let local = Database::create(&instance, local_key.clone(), Doc::new())
+            .await
+            .unwrap();
         instance.flush_sync().await.unwrap();
-        (instance.id(), key, database, expected)
+        (
+            instance.id(),
+            key,
+            database,
+            expected,
+            local.root_id().clone(),
+        )
     };
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bind = occupied.local_addr().unwrap();
@@ -184,9 +194,8 @@ async fn daemon_read_v1_capture_and_restart() {
         .await
         .unwrap()
         .unwrap();
-    let wrong_key = DatabaseKey::new(PrivateKey::generate());
     assert!(matches!(
-        timeout(RPC_TIMEOUT, client.capture(&wrong_key, &database))
+        timeout(RPC_TIMEOUT, client.capture(&local_key, &database))
             .await
             .unwrap(),
         Err(ReadError::Denied)
@@ -209,7 +218,7 @@ async fn daemon_read_v1_capture_and_restart() {
 
     timeout(
         RPC_TIMEOUT,
-        check_peer(bind, &id, &client, &source, &key, &wrong_key),
+        check_peer(bind, &id, &client, &source, &key, &local_key, &local_only),
     )
     .await
     .unwrap();
@@ -264,7 +273,8 @@ async fn check_peer(
     client: &ReadClient,
     source: &Source,
     key: &DatabaseKey,
-    wrong_key: &DatabaseKey,
+    local_key: &DatabaseKey,
+    local_only: &eidetica::ID,
 ) {
     let database = source.database();
     let (replica, _) = Instance::create_backend(
@@ -282,9 +292,22 @@ async fn check_peer(
     sync.add_peer_address(id, Address::http(bind.to_string()))
         .await
         .unwrap();
+    // Even a valid Capture signer cannot pull an untracked database.
+    let local = client.capture(local_key, local_only).await.unwrap();
+    let untracked = sync
+        .sync_tree_snapshot_with_peer_as(
+            id,
+            local_only,
+            local.at.snapshot(),
+            Some(local_key.signing_key()),
+        )
+        .await;
+    assert!(untracked.is_err());
+    assert!(Database::open(&replica, local_only).await.is_err());
+
     let snapshot = source.at.snapshot();
     let denied = sync
-        .sync_tree_snapshot_with_peer_as(id, database, snapshot, Some(wrong_key.signing_key()))
+        .sync_tree_snapshot_with_peer_as(id, database, snapshot, Some(local_key.signing_key()))
         .await;
     assert!(denied.is_err());
     assert!(Database::open(&replica, database).await.is_err());
