@@ -172,6 +172,7 @@ impl HttpBody for FramedBody {
                         revision: REVISION,
                         producer: PRODUCER.to_vec(),
                         instance_metadata: false,
+                        list_local_accounts: false,
                     },
                 );
             }
@@ -237,6 +238,7 @@ impl reads_server::Reads for Script {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
             instance_metadata: matches!(self, Self::Metadata(_)),
+            list_local_accounts: false,
         });
         response.extensions_mut().insert(ScriptedCapabilities);
         Ok(response)
