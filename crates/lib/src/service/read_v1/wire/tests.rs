@@ -19,7 +19,7 @@ use crate::{
     state::{ReadScope, StateError, StateReader},
 };
 
-async fn with_capture<F>(check: impl FnOnce(Instance, Database, ReadClient) -> F)
+async fn with_server<F>(point_reads: bool, check: impl FnOnce(Instance, Database, ReadClient) -> F)
 where
     F: Future<Output = crate::Result<()>>,
 {
@@ -34,6 +34,11 @@ where
         .await
         .unwrap();
     let server = ReadServer::bind(instance.clone(), &path).await.unwrap();
+    let server = if point_reads {
+        server.with_point_reads()
+    } else {
+        server
+    };
     let (stop, shutdown) = watch::channel(());
     let task = tokio::spawn(server.run(shutdown));
     let client = ReadClient::connect(&path).await.unwrap();
@@ -49,7 +54,7 @@ where
 
 #[tokio::test]
 async fn capture_preserves_native_name_only_hints() {
-    with_capture(|instance, db, client| async move {
+    with_server(false, |instance, db, client| async move {
         let signing_key = PrivateKey::generate();
         let mut mismatches = Vec::new();
         for name in [String::new(), "*".into(), "é".repeat(129)] {
@@ -76,8 +81,37 @@ async fn capture_preserves_native_name_only_hints() {
 }
 
 #[tokio::test]
+async fn point_reads_preserve_native_name_only_hints() {
+    with_server(true, |instance, db, client| async move {
+        for name in [String::new(), "*".into(), "é".repeat(129)] {
+            let key = DatabaseKey::with_identity(PrivateKey::generate(), SigKey::from_name(&name));
+            let public = key.public_key();
+            let grant = AuthKey::active(Some(&name), Permission::Read);
+            db.with_transaction(|tx| async move {
+                tx.get_settings()?.set_auth_key(&public, grant).await
+            })
+            .await?;
+            let root = db.root_id();
+            StateReader::new(&instance, &key)
+                .capture(root, ReadScope::Verified)
+                .await?;
+            let expected = db.get_entry(root).await?.canonical_bytes()?;
+            let lookup = client.get_entry(&key, root, root).await;
+            assert!(
+                matches!(&lookup, Ok(Some(entry)) if entry.canonical_bytes().unwrap() == expected),
+                "name {name:?}: {lookup:?}"
+            );
+            let verify = client.verify_entry_signature(&key, root, root).await;
+            assert!(matches!(verify, Ok(true)), "name {name:?}: {verify:?}");
+        }
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn capture_preserves_native_global_hint_precedence() {
-    with_capture(|instance, db, client| async move {
+    with_server(false, |instance, db, client| async move {
         db.with_transaction(|tx| async move {
             tx.get_settings()?
                 .set_global_auth_key(AuthKey::active(None, Permission::Read))
@@ -126,7 +160,7 @@ async fn capture_preserves_native_global_hint_precedence() {
 
 #[tokio::test]
 async fn capture_preserves_native_delegation_validation() {
-    with_capture(|instance, db, client| async move {
+    with_server(false, |instance, db, client| async move {
         let owner = DatabaseKey::new(PrivateKey::generate());
         let child = Database::create(&instance, owner, Doc::new()).await?;
         let signer = DatabaseKey::new(PrivateKey::generate());
@@ -223,7 +257,7 @@ fn capture_bounds_identity_before_query_serialization() {
 
 #[tokio::test]
 async fn capture_bounds_the_full_query_envelope() {
-    with_capture(|instance, db, client| async move {
+    with_server(false, |instance, db, client| async move {
         let signing_key = PrivateKey::generate();
         let public = signing_key.public_key();
         let root = db.root_id();

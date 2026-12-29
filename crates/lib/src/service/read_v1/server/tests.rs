@@ -34,7 +34,10 @@ impl Body for Input {
 }
 
 fn message(frame: read_input::Frame) -> Bytes {
-    let input = ReadInput { frame: Some(frame) };
+    grpc_message(ReadInput { frame: Some(frame) })
+}
+
+fn grpc_message(input: impl Message) -> Bytes {
     let mut data = vec![0];
     data.extend(u32::try_from(input.encoded_len()).unwrap().to_be_bytes());
     input.encode(&mut data).unwrap();
@@ -72,6 +75,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         instance,
         producer: [1; 16],
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
+        point_reads: false,
         admission: Some(Arc::new(move |_, _| {
             count.fetch_add(1, Ordering::Relaxed);
             accept
@@ -230,6 +234,136 @@ async fn proof_and_half_close_share_deadline() {
     assert_eq!(error.code(), Code::DeadlineExceeded);
     assert_eq!(resumed.elapsed(), Duration::ZERO);
     assert_eq!(call.admitted.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn point_input_leases_expire_and_recover_without_admission() {
+    use entry_input::Frame as RequestFrame;
+
+    let (instance, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("v1-admin"),
+    )
+    .await
+    .unwrap();
+    let key = key();
+    let db = Database::create(&instance, key.clone(), Doc::new())
+        .await
+        .unwrap();
+    let query = EntryQuery {
+        revision: REVISION,
+        database: db.root_id().to_string(),
+        public_key: key.public_key().to_prefixed_string(),
+        identity: Some(identity(key.identity(), &key.public_key()).unwrap()),
+        id: db.root_id().to_string(),
+    };
+    let (plan, id) = Plan::entry(query.clone()).unwrap();
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&admitted);
+    let service = ReadService {
+        instance,
+        producer: [1; 16],
+        reads: Arc::new(Semaphore::new(1)),
+        point_reads: true,
+        admission: Some(Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            false
+        })),
+    };
+    let open = async |op| {
+        let (send, recv) = mpsc::channel(2);
+        let request = Request::new(Streaming::new_request(
+            ProstCodec::<EntryFrame, EntryInput>::default().decoder(),
+            checked_request_body(tonic::body::Body::new(Input(recv))),
+            None,
+            Some(MESSAGE_BYTES),
+        ));
+        let response = match op {
+            EntryOp::GetEntry => service.get_entry(request).await,
+            EntryOp::VerifyEntrySignature => service.verify_entry_signature(request).await,
+        };
+        (send, response.unwrap().into_inner())
+    };
+    let send = |tx: &mpsc::Sender<InputFrame>, frame| {
+        tx.try_send(Ok(Frame::data(grpc_message(EntryInput { frame }))))
+            .unwrap();
+    };
+    let challenge =
+        async |response: &mut EntryFrames| match response.next().await.unwrap().unwrap().frame {
+            Some(entry_frame::Frame::Challenge(challenge)) => challenge,
+            other => panic!("expected point challenge, got {other:?}"),
+        };
+    let proof = |challenge: &Challenge, op| {
+        Some(RequestFrame::Signature(
+            key.signing_key()
+                .sign(&plan.entry_transcript(challenge, op, &id)),
+        ))
+    };
+    let expect_failure = |frame: EntryFrame, outcome: Outcome| {
+        assert!(
+            matches!(
+                frame.frame,
+                Some(entry_frame::Frame::Result(EntryResult {
+                    outcome: Some(entry_result::Outcome::Failure(code)),
+                })) if code == i32::from(outcome)
+            ),
+            "{frame:?}"
+        );
+    };
+    let expired = async |response: &mut EntryFrames| {
+        assert_eq!(
+            response.next().await.unwrap().unwrap_err().code(),
+            Code::DeadlineExceeded
+        );
+    };
+    let tick = Duration::from_millis(1);
+    let ops = [EntryOp::GetEntry, EntryOp::VerifyEntrySignature];
+    // Query expiry does not depend on polling the response. The other point
+    // operation observes the same pool and reports a typed saturation outcome.
+    for (op, other) in [(ops[0], ops[1]), (ops[1], ops[0])] {
+        let (tx, mut response) = open(op).await;
+        let (_blocked, mut saturated) = open(other).await;
+        expect_failure(saturated.next().await.unwrap().unwrap(), Outcome::Limit);
+        tokio::time::sleep(PROOF_TIMEOUT + tick).await;
+        assert_eq!(service.reads.available_permits(), 1);
+        send(&tx, Some(RequestFrame::Query(query.clone())));
+        expired(&mut response).await;
+
+        let (tx, mut response) = open(other).await;
+        send(&tx, Some(RequestFrame::Query(query.clone())));
+        let challenge_frame = challenge(&mut response).await;
+        tokio::time::sleep(PROOF_TIMEOUT / 2).await;
+        send(&tx, proof(&challenge_frame, other));
+        assert!(response.next().now_or_never().is_none());
+        tokio::time::sleep(PROOF_TIMEOUT / 2 + tick).await;
+        assert_eq!(service.reads.available_permits(), 1);
+        drop(tx);
+        expired(&mut response).await;
+
+        let (tx, mut response) = open(other).await;
+        send(&tx, Some(RequestFrame::Query(query.clone())));
+        let challenge_frame = challenge(&mut response).await;
+        send(&tx, proof(&challenge_frame, other));
+        send(&tx, None); // An unrecognized message is not clean EOF.
+        drop(tx);
+        assert_eq!(
+            response.next().await.unwrap().unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        drop(response);
+        assert_eq!(service.reads.available_permits(), 1);
+    }
+    assert_eq!(admitted.load(Ordering::Relaxed), 0);
+
+    let (tx, mut response) = open(EntryOp::GetEntry).await;
+    send(&tx, Some(RequestFrame::Query(query)));
+    let challenge_frame = challenge(&mut response).await;
+    send(&tx, proof(&challenge_frame, EntryOp::GetEntry));
+    drop(tx);
+    expect_failure(response.next().await.unwrap().unwrap(), Outcome::Refused);
+    assert_eq!(admitted.load(Ordering::Relaxed), 1);
+    assert_eq!(service.reads.available_permits(), 1);
+    assert!(response.next().await.is_none());
 }
 
 #[cfg(feature = "sqlite")]

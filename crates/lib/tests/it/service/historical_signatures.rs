@@ -11,7 +11,8 @@ use eidetica::{
         validation::AuthValidator,
     },
     backend::VerificationStatus,
-    crdt::Doc,
+    constants::SETTINGS,
+    crdt::{Codec, Doc},
     database::DatabaseKey,
     entry::ID,
     store::{DocStore, SettingsStore},
@@ -225,6 +226,39 @@ async fn with_timeout(
     tokio::time::timeout(std::time::Duration::from_secs(30), test)
         .await
         .expect("historical signature test timed out")
+}
+
+#[tokio::test]
+async fn connected_entry_lookup_preserves_genesis_and_tip_membership() -> eidetica::Result<()> {
+    with_timeout(async {
+        let f = Fixture::new().await?;
+        let db = &f.remote;
+        let root = db.get_entry(db.root_id()).await?;
+        assert_eq!(&root.id(), db.root_id());
+        let genesis = Doc::decode(root.data(SETTINGS)?)?;
+        let local = f.local.get_entry(f.local.root_id()).await?;
+        assert_eq!(genesis, Doc::decode(local.data(SETTINGS)?)?);
+
+        let id = publish(&f.local, f.direct.clone()).await?;
+        let at = db.snapshot().await?;
+        assert!(at.tips().contains(&id));
+        for tip in at.tips() {
+            let entry = db.get_entry(tip.clone()).await?;
+            assert_eq!(&entry.id(), tip);
+            assert_eq!(
+                entry.canonical_bytes()?,
+                f.local.get_entry(tip).await?.canonical_bytes()?
+            );
+        }
+        // Both trees grant Read. Possession does not imply target membership.
+        assert!(matches!(
+            db.get_entry(f.authority.root_id()).await,
+            Err(eidetica::Error::Instance(error))
+                if matches!(*error, eidetica::instance::InstanceError::EntryNotInDatabase { .. })
+        ));
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
