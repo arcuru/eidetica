@@ -77,8 +77,16 @@ eidetica daemon --read-v1 --read-v1-peer-bind 127.0.0.1:5943
 ```
 
 This starts the existing HTTP sync protocol (`POST /api/v0`), not a read-only
-API. Peers can submit Entries. Database access rules still apply; a captured
-cut is not permission to pull it. The HTTP listener serves neither the SDK nor
+API. Peers can submit Entries. Starting sync can initialize persistent sync
+metadata and starts the background engine, but registers no outbound transport.
+
+Before starting this mode, enable sync for the tracked database in an Account's
+[dashboard sync preferences](#dashboard-sync-preferences) on the regular daemon,
+then stop that daemon. The new listener does not opt databases into sync.
+Without an effective sync preference, local Capture can succeed while a peer
+pull with the same key fails. Peers still need database access.
+
+The HTTP listener serves neither the SDK nor
 the dashboard. It uses plaintext HTTP, so bind only on a trusted network.
 No Iroh listener starts. If either bind fails, the daemon exits without
 announcing readiness.
