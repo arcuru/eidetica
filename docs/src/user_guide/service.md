@@ -66,9 +66,22 @@ start it with `eidetica daemon --read-v1` against an initialized backend. This
 serves only authenticated Capture through `eidetica::service::read_v1::ReadClient`
 on the protected Unix socket selected by `--socket` or the usual default.
 Capture requires a caller-held database key with Read permission and returns a
-Verified cut, not Store contents. There is no login, write API, dashboard, peer
-sync, or network listener in this mode. `--read-v1` cannot be combined with
+Verified cut, not Store contents. The socket offers no login or writes.
+`--read-v1` alone starts no network listener. It cannot be combined with
 `--dashboard`, `--http-sync-bind`, or `--sync-ticket`.
+
+To accept peer sync on the same Instance, explicitly add a separate bind:
+
+```bash
+eidetica daemon --read-v1 --read-v1-peer-bind 127.0.0.1:5943
+```
+
+This starts the existing HTTP sync protocol (`POST /api/v0`), not a read-only
+API. Peers can submit Entries. Database access rules still apply; a captured
+cut is not permission to pull it. The HTTP listener serves neither the SDK nor
+the dashboard. It uses plaintext HTTP, so bind only on a trusted network.
+No Iroh listener starts. If either bind fails, the daemon exits without
+announcing readiness.
 
 Omit `--read-v1` to keep the regular service used by `Instance::connect`. The
 two protocols do not share a listener or fall back to one another.

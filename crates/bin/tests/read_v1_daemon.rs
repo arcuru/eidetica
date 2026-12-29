@@ -3,6 +3,7 @@
 use std::{
     fs,
     future::{Future, poll_fn},
+    net::SocketAddr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
@@ -11,14 +12,17 @@ use std::{
 };
 
 use eidetica::{
-    Database, DatabaseKey, Instance, NewAccount, PrivateKey,
-    backend::database::SqlxBackend,
+    Database, DatabaseKey, Instance, NewAccount, PrivateKey, PublicKey,
+    backend::database::{InMemory, SqlxBackend},
     crdt::Doc,
-    service::read_v1::{ReadClient, ReadError},
+    service::read_v1::{ReadClient, ReadError, Source},
     state::{ReadScope, StateReader},
     store::DocStore,
+    sync::{Address, transports::http::HttpTransport},
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional},
+    net::{UnixListener, UnixStream},
     process::{Child, Command},
     time::{sleep, timeout},
 };
@@ -50,12 +54,15 @@ struct Daemon {
 }
 
 impl Daemon {
-    async fn start(dir: &Path, socket: &Path, read_v1: bool) -> Self {
+    async fn start(dir: &Path, socket: &Path, read_v1: bool, peer: Option<SocketAddr>) -> Self {
         let log = dir.join("daemon.log");
         let output = fs::File::create(&log).unwrap();
         let mut command = daemon(dir, socket);
         if read_v1 {
             command.arg("--read-v1");
+        }
+        if let Some(bind) = peer {
+            command.arg("--read-v1-peer-bind").arg(bind.to_string());
         }
         let mut child = command
             .stdout(output.try_clone().unwrap())
@@ -107,19 +114,23 @@ async fn daemon_read_v1_capture_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
     let socket = data.join("run/service.sock");
-    let key = DatabaseKey::new(PrivateKey::generate());
-    let (id, database, expected) = {
+    let (id, key, database, expected) = {
         let backend = SqlxBackend::open_sqlite_with_memory_cache(
             &data.join("eidetica.db"),
             Default::default(),
         )
         .await
         .unwrap();
-        let (instance, _) =
+        let (instance, mut admin) =
             Instance::create_backend(Box::new(backend), NewAccount::passwordless("fixture-admin"))
                 .await
                 .unwrap();
-        let db = Database::create(&instance, key.clone(), Doc::new())
+        instance.enable_sync().await.unwrap();
+        let signer = admin.get_default_key().unwrap();
+        let key = DatabaseKey::new(admin.get_signing_key(&signer).unwrap());
+        let db = admin.create_database(Doc::new(), &signer).await.unwrap();
+        admin
+            .set_sync_preferences(db.root_id(), true, false, None)
             .await
             .unwrap();
         let tx = db.new_transaction().await.unwrap();
@@ -135,9 +146,28 @@ async fn daemon_read_v1_capture_and_restart() {
             .capture(&database, ReadScope::Verified)
             .await
             .unwrap();
-        (instance.id(), database, expected)
+        instance.flush_sync().await.unwrap();
+        (instance.id(), key, database, expected)
     };
-    let daemon = Daemon::start(data, &socket, true).await;
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind = occupied.local_addr().unwrap();
+    let failed = timeout(
+        RPC_TIMEOUT,
+        daemon(data, &socket)
+            .args(["--read-v1", "--read-v1-peer-bind"])
+            .arg(bind.to_string())
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains(&bind.to_string()));
+    assert!(!String::from_utf8_lossy(&failed.stdout).contains("daemon listening"));
+    assert!(!socket.exists());
+    drop(occupied);
+
+    let daemon = Daemon::start(data, &socket, true, Some(bind)).await;
     assert_eq!(
         fs::metadata(socket.parent().unwrap())
             .unwrap()
@@ -176,9 +206,16 @@ async fn daemon_read_v1_capture_and_restart() {
         .unwrap()
         .unwrap();
     assert_eq!(source.at, expected);
-    daemon.terminate(&socket).await;
 
-    let daemon = Daemon::start(data, &socket, true).await;
+    timeout(
+        RPC_TIMEOUT,
+        check_peer(bind, &id, &client, &source, &key, &wrong_key),
+    )
+    .await
+    .unwrap();
+    shutdown_with_stalled_capture(daemon, &socket, &key, &source).await;
+
+    let daemon = Daemon::start(data, &socket, true, Some(bind)).await;
     assert!(matches!(
         timeout(RPC_TIMEOUT, client.capture(&key, &database))
             .await
@@ -197,7 +234,17 @@ async fn daemon_read_v1_capture_and_restart() {
     assert_ne!(restarted.producer, source.producer);
     daemon.terminate(&socket).await;
 
-    let daemon = Daemon::start(data, &socket, false).await;
+    let daemon = Daemon::start(data, &socket, true, None).await;
+    let _unused = tokio::net::TcpListener::bind(bind).await.unwrap();
+    timeout(RPC_TIMEOUT, async {
+        let plain = ReadClient::connect(&socket).await.unwrap();
+        assert_eq!(plain.capture(&key, &database).await.unwrap().at, expected);
+    })
+    .await
+    .unwrap();
+    daemon.terminate(&socket).await;
+
+    let daemon = Daemon::start(data, &socket, false, None).await;
     let legacy = timeout(
         RPC_TIMEOUT,
         Instance::connect(format!("unix://{}", socket.display())),
@@ -210,10 +257,141 @@ async fn daemon_read_v1_capture_and_restart() {
     daemon.terminate(&socket).await;
 }
 
+// Pull exactly the cut returned over the Unix socket from the pinned device.
+async fn check_peer(
+    bind: SocketAddr,
+    id: &PublicKey,
+    client: &ReadClient,
+    source: &Source,
+    key: &DatabaseKey,
+    wrong_key: &DatabaseKey,
+) {
+    let database = source.database();
+    let (replica, _) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("fixture-peer"),
+    )
+    .await
+    .unwrap();
+    replica.enable_sync().await.unwrap();
+    let sync = replica.sync().unwrap();
+    sync.register_transport("http", HttpTransport::builder())
+        .await
+        .unwrap();
+    sync.register_peer(id, None).await.unwrap();
+    sync.add_peer_address(id, Address::http(bind.to_string()))
+        .await
+        .unwrap();
+    let snapshot = source.at.snapshot();
+    let denied = sync
+        .sync_tree_snapshot_with_peer_as(id, database, snapshot, Some(wrong_key.signing_key()))
+        .await;
+    assert!(denied.is_err());
+    assert!(Database::open(&replica, database).await.is_err());
+    let (pull, capture) = tokio::join!(
+        sync.sync_tree_snapshot_with_peer_as(id, database, snapshot, Some(key.signing_key())),
+        client.capture(key, database),
+    );
+    pull.unwrap();
+    assert_eq!(&capture.unwrap(), source);
+    let db = Database::open(&replica, database).await.unwrap();
+    assert_eq!(&db.snapshot().await.unwrap(), source.at.snapshot());
+    assert_eq!(
+        db.get_store_viewer::<DocStore>("fixture")
+            .await
+            .unwrap()
+            .get_string("message")
+            .await
+            .unwrap(),
+        "persistent synthetic data"
+    );
+    let http = reqwest::Client::new();
+    for path in ["login", "eidetica.service.v1.Reads/Read"] {
+        let response = http
+            .post(format!("http://{bind}/{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+}
+
+async fn shutdown_with_stalled_capture(
+    daemon: Daemon,
+    socket: &Path,
+    key: &DatabaseKey,
+    source: &Source,
+) {
+    // Relay the capability exchange, then hold the response to Capture until
+    // we see this daemon's producer in the challenge. The SDK cannot sign yet.
+    let path = socket.with_file_name("relay.sock");
+    let relay = UnixListener::bind(&path).unwrap();
+    let (reader, mut downstream, mut upstream) = timeout(RPC_TIMEOUT, async {
+        let mut connect = std::pin::pin!(ReadClient::connect(&path));
+        let (mut downstream, _) = tokio::select! {
+            incoming = relay.accept() => incoming.unwrap(),
+            result = &mut connect => panic!("unexpected connect result: {:?}", result.err()),
+        };
+        let mut upstream = UnixStream::connect(socket).await.unwrap();
+        let reader = tokio::select! {
+            result = &mut connect => result.unwrap(),
+            _ = copy_bidirectional(&mut downstream, &mut upstream) => panic!("relay closed"),
+        };
+        (reader, downstream, upstream)
+    })
+    .await
+    .unwrap();
+    let mut stalled = std::pin::pin!(reader.capture(key, source.database()));
+    let mut response = Vec::new();
+    timeout(RPC_TIMEOUT, async {
+        let (mut input, _) = downstream.split();
+        let (mut output, mut send) = upstream.split();
+        tokio::select! {
+            result = &mut stalled => panic!("unexpected Capture result: {result:?}"),
+            _ = copy(&mut input, &mut send) => panic!("reader disconnected"),
+            _ = async {
+                while !response.windows(16).any(|bytes| bytes == source.producer) {
+                    assert_ne!(output.read_buf(&mut response).await.unwrap(), 0);
+                }
+            } => {}
+        }
+    })
+    .await
+    .unwrap();
+    // Let HTTP/2 drain, but leave the SDK future unpolled through SIGTERM.
+    downstream.write_all(&response).await.unwrap();
+    let drain = async {
+        let _ = copy_bidirectional(&mut downstream, &mut upstream).await;
+    };
+    timeout(Duration::from_secs(20), async {
+        tokio::join!(daemon.terminate(socket), drain)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        timeout(RPC_TIMEOUT, stalled).await.unwrap(),
+        Err(ReadError::Incomplete)
+    ));
+}
+
 #[tokio::test]
 async fn daemon_read_v1_rejects_other_modes() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("service.sock");
+    let missing_mode = timeout(
+        RPC_TIMEOUT,
+        daemon(dir.path(), &socket)
+            .args(["--read-v1-peer-bind", "127.0.0.1:0"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        missing_mode.status.code(),
+        Some(2),
+        "expected CLI rejection"
+    );
     for (args, conflict) in [
         (&["--dashboard"][..], "--dashboard"),
         (&["--http-sync-bind", "127.0.0.1:0"][..], "--http-sync-bind"),
