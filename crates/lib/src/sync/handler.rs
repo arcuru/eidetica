@@ -245,6 +245,64 @@ impl SyncHandlerImpl {
         })
     }
 
+    /// Internal, single-purpose read. No route updates, enrollment, historical
+    /// selection or dependency disclosure. Only a successful return completes
+    /// the stream; the sink must discard partial results on error or cancellation.
+    #[allow(dead_code)] // Not dispatched on the existing wire protocol.
+    pub(super) async fn serve_main_history(
+        &self,
+        request: &SyncTreeRequest,
+        limits: super::history::WalkLimits,
+        sink: impl AsyncFnMut(&Snapshot, &ID, Vec<u8>) -> Result<()>,
+    ) -> Result<Snapshot> {
+        if !request.our_tips.is_empty()
+            || !request.dependency_path.is_empty()
+            || request.bounds.is_some()
+            || request.requested_permission.is_some()
+            || request.requesting_key_name.is_some()
+            || request
+                .auth
+                .as_ref()
+                .is_some_and(SyncRequestAuth::requires_direct_key)
+        {
+            return Err(SyncError::PermissionDenied("unsupported history selection".into()).into());
+        }
+        let tree = &request.tree_id;
+        let key = self.authenticate_request(request)?;
+        if request
+            .requesting_key
+            .as_ref()
+            .is_some_and(|claimed| *claimed != key)
+            || tree == &self.sync_tree_id
+        {
+            return Err(SyncError::PermissionDenied("history unavailable".into()).into());
+        }
+        let instance = self.instance()?;
+        let backend = instance.require_local_engine()?;
+        self.check_history_policy(tree).await?;
+        super::history::serve_main(backend.as_ref(), tree, &key, limits, sink).await
+    }
+
+    // Direct tracking takes precedence in inherited_settings. Refuse an
+    // absent record rather than scanning the dependency graph for a grant.
+    async fn check_history_policy(&self, tree: &ID) -> Result<()> {
+        let backend = self.instance()?.require_local_engine()?;
+        let policy = super::history::policy_cut(backend.as_ref(), &self.sync_tree_id).await?;
+        let tx = self
+            .get_sync_tree()
+            .await?
+            .new_transaction_at(&policy)
+            .await?;
+        if !AccountSyncManager::new(&tx)
+            .get_combined_settings(tree)
+            .await?
+            .is_some_and(|settings| settings.sync_enabled)
+        {
+            return Err(SyncError::PermissionDenied("history unavailable".into()).into());
+        }
+        Ok(())
+    }
+
     async fn handle_bounded_sync(&self, request: &SyncTreeRequest) -> Result<SyncResponse> {
         use crate::{Snapshot, backend::Reachability};
         let path = &request.dependency_path;
@@ -1456,6 +1514,9 @@ impl SyncHandlerImpl {
         })
     }
 }
+
+#[cfg(test)]
+mod history_tests;
 
 #[cfg(test)]
 mod tests {

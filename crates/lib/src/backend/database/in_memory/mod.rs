@@ -917,6 +917,8 @@ impl BackendImpl for InMemory {
     }
 
     async fn get_bounded(&self, id: &ID, max_bytes: usize) -> Result<(Entry, usize)> {
+        #[cfg(test)]
+        self.record_read(ReadEvent::Entry(id.clone()));
         let inner = self.inner.read().unwrap();
         let entry = inner
             .entries
