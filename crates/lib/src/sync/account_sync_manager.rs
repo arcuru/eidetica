@@ -8,13 +8,29 @@ use tracing::debug;
 
 use super::error::SyncError;
 use crate::{
-    Error, Result, Transaction, account::types::SyncSettings, crdt::doc::path, entry::ID,
+    Error, Result, Transaction,
+    account::types::SyncSettings,
+    crdt::doc::{PathBuf, Value, path},
+    entry::ID,
     store::DocStore,
 };
 
 /// AccountSession-aware sync subtree constants
 pub(super) const DATABASE_USERS_SUBTREE: &str = "database_users"; // Maps database_id -> {users, combined_settings}
 pub(super) const USER_TRACKING_SUBTREE: &str = "user_tracking"; // Maps login_id -> {preferences_db_id, preferences_tips}
+
+pub(super) fn combined_settings_path(database_id: &ID) -> PathBuf {
+    path!(database_id.to_string(), "combined_settings")
+}
+
+pub(super) fn decode_combined_settings(value: &Value) -> Result<SyncSettings> {
+    let settings_json = String::try_from(value)?;
+    serde_json::from_str(&settings_json).map_err(|e| {
+        Error::Sync(Box::new(SyncError::SerializationError(format!(
+            "Failed to parse combined settings: {e}"
+        ))))
+    })
+}
 
 /// Internal user sync manager for the sync module.
 ///
@@ -359,13 +375,11 @@ impl<'a> AccountSyncManager<'a> {
             .txn
             .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
             .await?;
-        let db_id_str = database_id.to_string();
-
         let settings_json = serde_json::to_string(settings)
             .map_err(|e| Error::Sync(Box::new(SyncError::SerializationError(e.to_string()))))?;
 
         database_users
-            .set_path(path!(&db_id_str, "combined_settings"), settings_json)
+            .set_path(combined_settings_path(database_id), settings_json)
             .await?;
 
         debug!(database_id = %database_id, "Updated combined sync settings");
@@ -390,18 +404,11 @@ impl<'a> AccountSyncManager<'a> {
             .txn
             .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
             .await?;
-        let db_id_str = database_id.to_string();
-
-        let settings_path = path!(&db_id_str, "combined_settings");
-        match database_users.get_path_as::<String>(&settings_path).await {
-            Ok(settings_json) => {
-                let settings = serde_json::from_str(&settings_json).map_err(|e| {
-                    Error::Sync(Box::new(SyncError::SerializationError(format!(
-                        "Failed to parse combined settings: {e}"
-                    ))))
-                })?;
-                Ok(Some(settings))
-            }
+        match database_users
+            .get_path(combined_settings_path(database_id))
+            .await
+        {
+            Ok(value) => decode_combined_settings(&value).map(Some),
             // Only an absent policy permits dependency inheritance. A read
             // or type error must not restore an enabled ancestor's policy.
             Err(Error::Store(error)) if error.is_not_found() => Ok(None),

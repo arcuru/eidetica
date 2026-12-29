@@ -5,18 +5,32 @@
 use std::collections::HashMap;
 
 use crate::{
-    Entry, ID, Result, Snapshot,
+    Entry, ID, Registered, Result, Snapshot,
+    account::SyncSettings,
     auth::{Permission, crypto::PublicKey},
-    backend::{BackendImpl, VerificationStatus, database::sorting::sort_ids_by_height},
-    constants::SETTINGS,
+    backend::{
+        BackendImpl, VerificationStatus,
+        database::sorting::{sort_entries_by_store_height, sort_ids_by_height},
+    },
+    constants::{INDEX, SETTINGS},
+    crdt::{Codec, Doc},
     database::fold_settings_entries,
-    sync::error::SyncError,
+    store::{DocStore, Registry},
+    sync::{
+        account_sync_manager::{
+            DATABASE_USERS_SUBTREE, combined_settings_path, decode_combined_settings,
+        },
+        error::SyncError,
+    },
+    transaction::merge_store_entry,
 };
 
-/// Trusted caller's work allowance, not peer input. Charge the proof and both
-/// traversal and output reads. One decoded block plus its encoding can be live;
-/// `index_ids` caps logical ID slots across the height map and pending stack
-/// (apart from the backend's width-limited frontier and current block).
+/// Work allowance, not peer input. The caller sets the target allowance;
+/// the two local policy Stores share a separate fixed allowance.
+/// The main walk holds one decoded block plus its encoding; the policy fold
+/// retains decoded blocks and merged state bounded by the aggregate encoded
+/// bytes. `index_ids` caps logical ID slots across the visited map and pending
+/// stack (apart from the backend's width-limited frontiers and current block).
 #[derive(Clone, Copy)]
 pub(in crate::sync) struct WalkLimits {
     pub reads: usize,
@@ -48,6 +62,24 @@ impl WalkLimits {
             return Err(unavailable().into());
         }
         Ok(entry)
+    }
+
+    fn queue_parents(
+        &mut self,
+        pending: &mut Vec<(ID, Option<u64>)>,
+        visited: usize,
+        parents: Vec<ID>,
+        height: u64,
+    ) -> Result<()> {
+        self.edges = self
+            .edges
+            .checked_sub(parents.len())
+            .ok_or_else(exhausted)?;
+        if visited + pending.len() + 1 + parents.len() > self.index_ids {
+            return Err(exhausted().into());
+        }
+        pending.extend(parents.into_iter().map(|parent| (parent, Some(height))));
+        Ok(())
     }
 }
 
@@ -102,35 +134,102 @@ pub(in crate::sync) async fn serve_main(
     Ok(cut)
 }
 
-/// Bound the separate local policy input *before* opening its ordinary typed
-/// transaction. The policy database isn't the peer's archive, but its history
-/// and dependency records aren't free. Refuse larger or pending policy cuts.
-pub(in crate::sync) async fn policy_cut(
+/// Open only the direct policy Store and its type declaration at one complete
+/// Verified main cut. Never reopen a transaction or walk _sync main ancestry.
+pub(in crate::sync) async fn direct_policy_settings(
     backend: &dyn BackendImpl,
     sync_tree: &ID,
-) -> Result<Snapshot> {
-    let (cut, _) = backend
-        .try_verified_store_boundary_bounded(
-            sync_tree,
-            crate::sync::account_sync_manager::DATABASE_USERS_SUBTREE,
-        )
+    tree: &ID,
+) -> Result<Option<SyncSettings>> {
+    let (cut, policy_tips) = backend
+        .try_verified_store_boundary_bounded(sync_tree, DATABASE_USERS_SUBTREE)
         .await?
         .ok_or_else(unavailable)?;
-    let mut policy = WalkLimits {
+    let (index_cut, index_tips) = backend
+        .try_verified_store_boundary_bounded(sync_tree, INDEX)
+        .await?
+        .ok_or_else(unavailable)?;
+    if cut.is_empty() || cut != index_cut || policy_tips.is_empty() || index_tips.is_empty() {
+        return Err(unavailable().into());
+    }
+
+    let mut limits = WalkLimits {
         reads: 256,
         edges: 1024,
         index_ids: 1024,
         bytes: 4 * 1024 * 1024,
         block_bytes: 1024 * 1024,
     };
-    let root = policy.read(backend, sync_tree, sync_tree).await?;
-    if !root.is_root() || cut.is_empty() {
-        return Err(unavailable().into());
+    // A Doc payload is not sufficient: the native typed read rejects a
+    // malformed or incompatible registration, even with readable old data.
+    {
+        let index = fold_store(backend, sync_tree, INDEX, index_tips, &mut limits).await?;
+        let declaration = index.get(DATABASE_USERS_SUBTREE).ok_or_else(unavailable)?;
+        let registration = Registry::decode_entry(INDEX, DATABASE_USERS_SUBTREE, declaration)?;
+        if !DocStore::supports_type_id(&registration.type_id) {
+            return Err(unavailable().into());
+        }
     }
-    let height = root.height();
-    drop(root);
-    discover(backend, sync_tree, &cut, height, &mut policy).await?;
-    Ok(cut)
+
+    let policy = fold_store(
+        backend,
+        sync_tree,
+        DATABASE_USERS_SUBTREE,
+        policy_tips,
+        &mut limits,
+    )
+    .await?;
+    policy
+        .get(combined_settings_path(tree))
+        .map(decode_combined_settings)
+        .transpose()
+}
+
+async fn fold_store(
+    backend: &dyn BackendImpl,
+    tree: &ID,
+    store: &str,
+    tips: Snapshot,
+    limits: &mut WalkLimits,
+) -> Result<Doc> {
+    if tips.len() > limits.index_ids {
+        return Err(exhausted().into());
+    }
+    let mut pending: Vec<_> = tips.into_tips().into_iter().map(|id| (id, None)).collect();
+    let mut visited: HashMap<ID, Entry> = HashMap::new();
+    while let Some((id, child_height)) = pending.pop() {
+        tokio::task::consume_budget().await;
+        let height = if let Some(entry) = visited.get(&id) {
+            entry.subtree_height(store)?
+        } else {
+            let entry = limits.read(backend, tree, &id).await?;
+            // Both accessors require membership in the named Store.
+            let height = entry.subtree_height(store)?;
+            limits.queue_parents(
+                &mut pending,
+                visited.len(),
+                entry.subtree_parents(store)?,
+                height,
+            )?;
+            visited.insert(id, entry);
+            height
+        };
+        if child_height.is_some_and(|child| height >= child) {
+            return Err(unavailable().into());
+        }
+    }
+
+    // Native Store folds are ordered by (Store height, CID). If native
+    // multi-tip replay splits at a common dominator, strict Store heights
+    // put its entire closure before the remaining entries in this order.
+    let mut entries: Vec<_> = visited.into_values().collect();
+    sort_entries_by_store_height(store, &mut entries);
+    let mut state = Doc::default();
+    for entry in entries {
+        tokio::task::consume_budget().await;
+        state = merge_store_entry(&state, &entry, store, Doc::decode)?;
+    }
+    Ok(state)
 }
 
 async fn discover(
@@ -159,15 +258,8 @@ async fn discover(
             if parents.is_empty() || entry.in_subtree(SETTINGS) {
                 return Err(unavailable().into());
             }
-            limits.edges = limits
-                .edges
-                .checked_sub(parents.len())
-                .ok_or_else(exhausted)?;
-            if heights.len() + pending.len() + 1 + parents.len() > limits.index_ids {
-                return Err(exhausted().into());
-            }
             let height = entry.height();
-            pending.extend(parents.into_iter().map(|parent| (parent, Some(height))));
+            limits.queue_parents(&mut pending, heights.len(), parents, height)?;
             heights.insert(id, height);
             height
         };
