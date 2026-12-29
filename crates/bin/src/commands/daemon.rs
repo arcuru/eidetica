@@ -81,7 +81,7 @@ pub async fn run(args: &DaemonArgs) -> Result<(), Box<dyn std::error::Error>> {
     let socket_path = args.socket.clone().unwrap_or_else(default_socket_path);
     #[cfg(feature = "service-read-v1")]
     if args.read_v1 {
-        return run_read_v1(instance, &socket_path, &args.backend_config).await;
+        return run_read_v1(instance, &socket_path, args).await;
     }
     let server = ServiceServer::bind(instance.clone(), &socket_path).await?;
 
@@ -296,16 +296,45 @@ const LISTENER_DRAIN: Duration = Duration::from_secs(10);
 async fn run_read_v1(
     instance: Instance,
     socket_path: &std::path::Path,
-    backend_config: &BackendConfig,
+    args: &DaemonArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use eidetica::service::read_v1::ReadServer;
+    use tokio::task::JoinSet;
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
     let server = ReadServer::bind(instance.clone(), socket_path).await?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
-    let mut listener =
-        tokio::spawn(async move { server.run(shutdown_rx).await.map_err(|e| e.to_string()) });
+    let mut listeners = JoinSet::new();
+    if let Some(bind) = args.read_v1_peer_bind {
+        // Reserve both endpoints before enabling sync or serving either one.
+        // Mount only inbound sync, without the dashboard or outbound transports.
+        let peer = tokio::net::TcpListener::bind(bind)
+            .await
+            .map_err(|e| format!("Cannot bind HTTP sync on {bind}: {e}"))?;
+        let address = peer.local_addr()?;
+        instance.enable_sync().await?;
+        let router = HttpTransport::create_router(http_sync_handler(&instance));
+        let mut shutdown = shutdown_rx.clone();
+        listeners.spawn(async move {
+            axum::serve(
+                peer,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .await
+            .map_err(|e| format!("HTTP sync listener failed: {e}"))
+        });
+        println!("HTTP sync listening on http://{address}");
+    }
+    listeners.spawn(async move {
+        server
+            .run(shutdown_rx)
+            .await
+            .map_err(|e| format!("read v1 listener failed: {e}"))
+    });
 
     println!(
         "Eidetica read v1 daemon listening on {}",
@@ -313,24 +342,31 @@ async fn run_read_v1(
     );
     println!(
         "  Backend: {}",
-        crate::backend::backend_label(backend_config)
+        crate::backend::backend_label(&args.backend_config)
     );
 
-    tokio::select! {
-        result = &mut listener => {
-            result.map_err(|e| format!("read v1 listener task failed: {e}"))?
-                .map_err(|e| format!("read v1 listener failed: {e}"))?;
-            return Err("read v1 listener stopped unexpectedly".into());
-        }
-        _ = sigterm.recv() => {}
-        _ = sigint.recv() => {}
+    let stopped = tokio::select! {
+        result = listeners.join_next() => result,
+        _ = sigterm.recv() => None,
+        _ = sigint.recv() => None,
         never = crate::backend::sqlite_maintenance(&instance) => match never {},
-    }
+    };
     drop(shutdown_tx);
     // Allow the v1 server's three 3s input waits and 30s Capture deadline
     // to elapse, with time to send the terminal status before forcing exit.
     let drain = Duration::from_secs(45);
-    drain_listener(&mut listener, "read v1", drain).await?;
+    tokio::time::timeout(drain, async {
+        while let Some(result) = listeners.join_next().await {
+            result??;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await
+    .map_err(|_| "read v1 daemon shutdown timed out")??;
+    if let Some(result) = stopped {
+        result??;
+        return Err("read v1 daemon listener stopped unexpectedly".into());
+    }
     println!("Daemon shut down");
     Ok(())
 }
@@ -474,6 +510,8 @@ mod tests {
             command: None,
             #[cfg(feature = "service-read-v1")]
             read_v1: false,
+            #[cfg(feature = "service-read-v1")]
+            read_v1_peer_bind: None,
             sync_tickets: Vec::new(),
             http_sync_bind: None,
             socket: Some(socket.to_path_buf()),
