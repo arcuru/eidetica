@@ -84,8 +84,11 @@ impl SyncTransport for Fixture {
         if kind == "tree" && address.address == "tree-refused" {
             return Ok(SyncResponse::Error("tree refused".into()));
         }
-        // Push only needs an acknowledgement for these empty fixture batches.
+        // Script the push outcome without storing entries on the recipient.
         if kind == "push" {
+            if address.address == "push-refused" {
+                return Ok(SyncResponse::Error("push refused".into()));
+            }
             return Ok(SyncResponse::Ack);
         }
         Ok(self

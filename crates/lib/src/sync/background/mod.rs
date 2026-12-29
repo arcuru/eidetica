@@ -36,6 +36,9 @@ pub(crate) mod conn;
 #[cfg(test)]
 mod periodic_tests;
 
+#[cfg(all(test, feature = "sqlite"))]
+mod flush_tests;
+
 /// Commands that can be sent to the background sync engine
 #[allow(clippy::large_enum_variant)]
 pub enum SyncCommand {
@@ -748,8 +751,9 @@ impl BackgroundSync {
     }
 
     /// Flush retry queue immediately, ignoring backoff timers.
-    /// Returns the number of entries that still failed after retry.
+    /// Returns the number of batches whose retry failed, including discarded batches.
     async fn flush_retry_queue(&mut self) -> usize {
+        let mut failures = 0;
         let mut still_failed = Vec::new();
         let now_ms = self.instance().map(|i| i.clock().now_millis()).unwrap_or(0);
 
@@ -762,6 +766,7 @@ impl BackgroundSync {
                 .send_to_peer(&retry_entry.peer, retry_entry.entries.clone())
                 .await
             {
+                failures += 1;
                 retry_entry.attempts += 1;
                 retry_entry.last_attempt_ms = now_ms;
 
@@ -776,9 +781,8 @@ impl BackgroundSync {
             }
         }
 
-        let failed_count = still_failed.len();
         self.retry_queue = still_failed;
-        failed_count
+        failures
     }
 
     /// Perform periodic sync with all active peers
