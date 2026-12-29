@@ -284,7 +284,7 @@ async fn dependency_inherits_serving_policy() {
     );
 }
 
-async fn delegate(parent: &Database, child: &Database) -> DelegationStep {
+pub(super) async fn delegate(parent: &Database, child: &Database) -> DelegationStep {
     let step = DelegationStep {
         tree: child.root_id().clone(),
         tips: child.snapshot().await.unwrap().into_tips(),
@@ -308,7 +308,7 @@ async fn delegate(parent: &Database, child: &Database) -> DelegationStep {
     step
 }
 
-async fn delegated_write(
+pub(super) async fn delegated_write(
     database: &Database,
     key: &PrivateKey,
     path: Vec<DelegationStep>,
