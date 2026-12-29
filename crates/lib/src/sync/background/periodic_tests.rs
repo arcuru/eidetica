@@ -1,7 +1,7 @@
-//! Exercise the private periodic round against local engines and real HTTP
-//! transports. No event loops or write callbacks run, so only an explicit
-//! periodic round can move data or update liveness.
+//! Exercise the background round against local engines and real transports,
+//! and the automatic event loop against a controllable in-process transport.
 
+use super::schedule::Periods;
 use super::*;
 use crate::{
     NewAccount,
@@ -9,7 +9,9 @@ use crate::{
     auth::{AuthKey, Permission},
     backend::database::InMemory,
     crdt::Doc,
-    sync::{Sync, transports::http::HttpTransport},
+    store::DocStore,
+    sync::{Sync, handler::SyncHandler, transports::http::HttpTransport},
+    testing::{SimLoopback, SimNetwork, TestTransport},
 };
 
 struct LocalPeer {
@@ -27,15 +29,17 @@ impl LocalPeer {
         let sync = Sync::new(instance.clone()).await?;
         let (_, command_rx) = mpsc::channel(1);
         let mut engine = BackgroundSync {
-            transport_manager: TransportManager::new(),
-            instance: instance.downgrade(),
-            sync_tree_id: sync.sync_tree_root_id().clone(),
+            round: RoundContext {
+                transport_manager: TransportManager::new(),
+                instance: instance.downgrade(),
+                sync_tree_id: sync.sync_tree_root_id().clone(),
+                peer_state: Arc::clone(&sync.peer_state),
+            },
             queue: Arc::clone(&sync.queue),
-            peer_state: Arc::clone(&sync.peer_state),
             retry_queue: Vec::new(),
             command_rx,
         };
-        engine.transport_manager.add(
+        engine.round.transport_manager.add(
             "http",
             Arc::new(HttpTransport::builder().bind("127.0.0.1:0").build_sync()?),
         );
@@ -64,20 +68,784 @@ impl LocalPeer {
         Ok(database)
     }
 
-    async fn follow(&self, source: &Self, trees: &[&Database]) -> Result<()> {
-        let peer = source.instance.id();
-        self.sync.register_peer(&peer, None).await?;
-        self.sync
-            .add_peer_address(
-                &peer,
-                Address::http(source.engine.transport_manager.get_server_address("http")?),
-            )
+    async fn set_local_settings(&self, tree: &ID, settings: &SyncSettings) -> Result<()> {
+        use crate::sync::account_sync_manager::AccountSyncManager;
+
+        let txn = self
+            .engine
+            .round
+            .get_sync_tree()
+            .await?
+            .new_transaction()
             .await?;
+        AccountSyncManager::new(&txn)
+            .set_combined_settings(tree, settings)
+            .await?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    async fn follow(&self, source: &Self, trees: &[&Database]) -> Result<()> {
+        let address = Address::http(
+            source
+                .engine
+                .round
+                .transport_manager
+                .get_server_address("http")?,
+        );
+        self.follow_at(&source.instance.id(), address, trees).await
+    }
+
+    async fn follow_at(
+        &self,
+        peer: &PublicKey,
+        address: Address,
+        trees: &[&Database],
+    ) -> Result<()> {
+        self.sync.register_peer(peer, None).await?;
+        self.sync.add_peer_address(peer, address).await?;
         for tree in trees {
-            self.sync.add_tree_sync(&peer, tree.root_id()).await?;
+            self.sync.add_tree_sync(peer, tree.root_id()).await?;
         }
         Ok(())
     }
+}
+
+struct StalledPulls {
+    peers: HashMap<String, crate::auth::crypto::PrivateKey>,
+    started: mpsc::UnboundedSender<(String, oneshot::Receiver<()>)>,
+}
+
+#[async_trait::async_trait]
+impl SyncTransport for StalledPulls {
+    fn transport_type(&self) -> &'static str {
+        "stalled-pulls"
+    }
+
+    fn can_handle_address(&self, address: &Address) -> bool {
+        address.transport_type == self.transport_type()
+    }
+
+    async fn send_request(&self, address: &Address, request: &SyncRequest) -> Result<SyncResponse> {
+        use crate::{
+            auth::crypto::create_challenge_response,
+            sync::protocol::{HandshakeResponse, PROTOCOL_VERSION},
+        };
+
+        match request {
+            SyncRequest::Handshake(request) => {
+                let key = &self.peers[&address.address];
+                let public_key = key.public_key();
+                Ok(SyncResponse::Handshake(HandshakeResponse {
+                    device_id: public_key.clone(),
+                    public_key,
+                    display_name: None,
+                    protocol_version: PROTOCOL_VERSION,
+                    challenge_response: create_challenge_response(&request.challenge, key),
+                    new_challenge: vec![],
+                    available_trees: vec![],
+                }))
+            }
+            SyncRequest::SyncTree(_) | SyncRequest::SendEntries(_) => {
+                let (_in_flight, dropped) = oneshot::channel();
+                self.started
+                    .send((address.address.clone(), dropped))
+                    .unwrap();
+                pending().await
+            }
+            _ => unreachable!("unexpected request: {request:?}"),
+        }
+    }
+
+    async fn start_server(&self, _: Arc<dyn crate::sync::handler::SyncHandler>) -> Result<()> {
+        unreachable!()
+    }
+
+    async fn stop_server(&self) -> Result<()> {
+        unreachable!()
+    }
+
+    fn is_server_running(&self) -> bool {
+        false
+    }
+
+    fn get_server_address(&self) -> Result<String> {
+        Err(SyncError::ServerNotRunning.into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_instance_owner_cancels_overlapping_periodic_rounds() -> Result<()> {
+    use crate::{auth::crypto::PrivateKey, sync::account_sync_manager::AccountSyncManager};
+    use tokio::time::timeout;
+
+    let (instance, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await?;
+    instance.enable_sync().await?;
+    let sync = instance.sync().unwrap();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let mut transport = StalledPulls {
+        peers: HashMap::new(),
+        started,
+    };
+    let tree = ID::from_bytes("enabled for both peers");
+    let txn = sync.sync_tree.new_transaction().await?;
+    let manager = PeerManager::new(&txn);
+    AccountSyncManager::new(&txn)
+        .set_combined_settings(&tree, &SyncSettings::enabled())
+        .await?;
+    for name in ["a", "b"] {
+        let key = PrivateKey::generate();
+        let peer = key.public_key();
+        manager.register_peer(&peer, None).await?;
+        manager
+            .add_address(&peer, Address::new(transport.transport_type(), name))
+            .await?;
+        manager.add_tree_sync(&peer, &tree).await?;
+        transport.peers.insert(name.to_owned(), key);
+    }
+    txn.commit().await?;
+    let name = transport.transport_type();
+    sync.add_transport(name, Box::new(transport)).await?;
+
+    let (first, mut first_done) = timeout(Duration::from_secs(70), starts.recv())
+        .await
+        .expect("first startup round must reach its pull")
+        .unwrap();
+    let (second, mut second_done) = timeout(Duration::from_secs(70), starts.recv())
+        .await
+        .expect("a stalled pull must not block the second round")
+        .unwrap();
+    assert_ne!(first, second);
+    assert!(matches!(
+        first_done.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        second_done.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    // Keep the frontend (and its sender) alive. Shutdown must depend on the
+    // last owning Instance, not the last sender or the internal round handles.
+    let sender = sync.background_tx.get().unwrap();
+    let weak = instance.downgrade();
+    let owner = weak.upgrade().unwrap();
+    drop(instance);
+    let (response, reply) = oneshot::channel();
+    sender
+        .send(SyncCommand::SendRequest {
+            span: tracing::Span::none(),
+            address: Address::new(name, "command"),
+            request: Box::new(SyncRequest::SendEntries(vec![])),
+            response,
+        })
+        .await
+        .unwrap();
+    let (command, command_done) = timeout(Duration::from_secs(1), starts.recv())
+        .await
+        .expect("the remaining owner must keep the engine running")
+        .unwrap();
+    assert_eq!(command, "command");
+
+    drop(owner);
+    assert!(weak.upgrade().is_none());
+    timeout(Duration::from_secs(1), async {
+        sender.closed().await;
+        assert!(first_done.await.is_err());
+        assert!(second_done.await.is_err());
+        assert!(command_done.await.is_err());
+        assert!(reply.await.is_err());
+        assert!(
+            starts.recv().await.is_none(),
+            "transport must be released without more admissions"
+        );
+    })
+    .await
+    .expect("shutdown must cancel and release all in-flight work");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_rounds_use_current_scope_without_waking_unrelated_peers() -> Result<()> {
+    use crate::sync::operation_tests::{Trace, operation_id};
+
+    let trace = Trace::default();
+    let _capture = trace.capture();
+    let transport = SimLoopback::new(SimNetwork::new());
+    let (a, b, recipient) = (
+        LocalPeer::new().await?,
+        LocalPeer::new().await?,
+        LocalPeer::new().await?,
+    );
+    let (a_id, b_id) = (a.instance.id(), b.instance.id());
+    let fast = a.shared_tree().await?;
+    let shared = a.shared_tree().await?;
+    let disabled = a.shared_tree().await?;
+    let absent = a.shared_tree().await?;
+    let unrelated = b.shared_tree().await?;
+    recipient
+        .follow_at(
+            &a_id,
+            transport.serve(&a.sync).await?,
+            &[&fast, &shared, &disabled, &absent],
+        )
+        .await?;
+    recipient
+        .follow_at(&b_id, transport.serve(&b.sync).await?, &[&unrelated])
+        .await?;
+    recipient
+        .set_local_settings(fast.root_id(), &SyncSettings::enabled().with_interval(5))
+        .await?;
+    for db in [&shared, &disabled, &unrelated] {
+        recipient
+            .set_local_settings(db.root_id(), &SyncSettings::enabled().with_interval(3600))
+            .await?;
+    }
+    transport.serve(&recipient.sync).await?;
+    // Only the recipient initiates tree exchange; no remote pulls can restore
+    // the relationship removed below. Stopping the server leaves outbound on.
+    recipient.sync.stop_server().await?;
+
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    for db in [&fast, &shared, &disabled, &unrelated] {
+        assert!(
+            recipient.instance.has_entry(db.root_id()).await,
+            "startup is the positive control for every enabled route"
+        );
+    }
+    assert!(!recipient.instance.has_entry(absent.root_id()).await);
+    recipient
+        .set_local_settings(
+            disabled.root_id(),
+            &SyncSettings::disabled().with_interval(10),
+        )
+        .await?;
+
+    trace.clear();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let events = trace.output();
+    let peer_rounds = |id: &PublicKey| {
+        events
+            .lines()
+            .filter(|line| {
+                line.contains("Starting peer synchronization") && line.contains(&id.to_string())
+            })
+            .count()
+    };
+    let requests = |db: &Database| pull_count(&events, db);
+    let fast_rounds = peer_rounds(&a_id);
+    assert!(
+        (9..=16).contains(&fast_rounds),
+        "observed {fast_rounds} rounds to the short-interval peer"
+    );
+    assert_eq!(
+        peer_rounds(&b_id),
+        0,
+        "the fast database must not dial the unrelated peer"
+    );
+    assert_eq!(
+        requests(&disabled),
+        0,
+        "a disabled database must not ride along with an enabled one"
+    );
+    // Ignore a round straddling either edge of the observation window.
+    let mut coalesced = 0;
+    for round in events.lines().filter(|line| {
+        line.contains("Starting peer synchronization") && line.contains(&a_id.to_string())
+    }) {
+        let id = operation_id(round);
+        let round: Vec<_> = events
+            .lines()
+            .filter(|line| line.contains("operation_id=") && operation_id(line) == id)
+            .collect();
+        if round.iter().any(|line| line.contains("Sync route outcome")) {
+            let round = round.join("\n");
+            assert_eq!(pull_count(&round, &fast), 1);
+            assert_eq!(
+                pull_count(&round, &shared),
+                1,
+                "the slow database belongs to the same round"
+            );
+            coalesced += 1;
+        }
+    }
+    assert!(coalesced >= 8);
+    assert_eq!(
+        requests(&absent),
+        0,
+        "no combined settings is not an opt-in"
+    );
+
+    recipient
+        .sync
+        .remove_tree_sync(&a_id, shared.root_id())
+        .await?;
+    trace.clear();
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let events = trace.output();
+    assert!(pull_count(&events, &fast) > 0);
+    assert_eq!(
+        pull_count(&events, &shared),
+        0,
+        "registration revoked before the next round"
+    );
+
+    // Lengthening the remaining enabled interval may leave one pending fast
+    // deadline. After it completes, the disabled 10s database must not wake A.
+    recipient
+        .set_local_settings(fast.root_id(), &SyncSettings::enabled().with_interval(3600))
+        .await?;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    trace.clear();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        pull_count(&trace.output(), &fast),
+        0,
+        "the disabled database cannot drive the peer's cadence"
+    );
+    Ok(())
+}
+
+async fn poll_at(
+    engine: &RoundContext,
+    schedule: &mut Schedule,
+    peer: &PeerId,
+    now: Instant,
+) -> Result<()> {
+    let (addresses, periods) = engine.periodic_plan(peer).await?;
+    if let Some(trees) = schedule.admit(peer, periods, now) {
+        let mut report = RoundReport::default();
+        engine
+            .reconcile(peer, Some((addresses, trees)), &mut report)
+            .await?;
+        assert!(!report.network_failure, "the fixture must reach the peer");
+        schedule.finish(peer, now, report);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_refusal_waits_for_normal_deadline_without_holding_up_sibling() -> Result<()> {
+    use crate::{auth::KeyStatus, sync::operation_tests::Trace};
+
+    let trace = Trace::default();
+    let _capture = trace.capture();
+    let mut source = LocalPeer::new().await?;
+    let recipient = LocalPeer::new().await?;
+    let healthy = source.shared_tree().await?;
+    let denied = source.shared_tree().await?;
+    source.engine.start_server(None).await?;
+    let peer = PeerId::from(source.instance.id());
+    recipient.follow(&source, &[&healthy, &denied]).await?;
+    for (db, seconds) in [(&healthy, 5), (&denied, 40)] {
+        recipient
+            .set_local_settings(
+                db.root_id(),
+                &SyncSettings::enabled().with_interval(seconds),
+            )
+            .await?;
+    }
+    // Drive the real admission and exchange at exact scheduler instants so
+    // executor load cannot move the observation across a round boundary.
+    let starts = |events: &str| events.matches("Starting peer synchronization").count();
+    let engine = &recipient.engine.round;
+    let now = Instant::now();
+    let mut schedule = Schedule::new(now, StdRng::seed_from_u64(42));
+    engine.refresh_schedule(&mut schedule).await;
+    let initial = schedule.wake_at(now, false).unwrap();
+    poll_at(engine, &mut schedule, &peer, initial).await?;
+    assert!(recipient.instance.has_entry(denied.root_id()).await);
+    assert!(recipient.instance.has_entry(healthy.root_id()).await);
+
+    // Revoke the source's read grant after a successful exchange, without
+    // changing the recipient's route or local enrollment.
+    let tx = denied.new_transaction().await?;
+    tx.get_settings()?
+        .set_global_auth_key(AuthKey::new(None, Permission::Read, KeyStatus::Revoked))
+        .await?;
+    let revocation = tx.commit().await?;
+    let withheld = write(&denied, "after revocation").await?;
+    trace.clear();
+    let start = schedule.wake_at(initial, false).unwrap();
+    poll_at(engine, &mut schedule, &peer, start).await?;
+    let first = trace.output();
+    assert_eq!(starts(&first), 1);
+    assert_eq!(pull_count(&first, &denied), 1);
+    assert!(
+        first.lines().any(|line| {
+            line.contains(&format!("Failed to sync tree {}", denied.root_id()))
+                && line.contains("not authorized to read this database")
+        }),
+        "expected the revoked database's remote refusal: {first}"
+    );
+    assert!(!recipient.instance.has_entry(&revocation).await);
+    assert!(!recipient.instance.has_entry(&withheld).await);
+
+    trace.clear();
+    poll_at(engine, &mut schedule, &peer, start + Duration::from_secs(1)).await?;
+    assert_eq!(
+        starts(&trace.output()),
+        0,
+        "refusal must not trigger a retry dial"
+    );
+
+    let change = write(&healthy, "still syncing").await?;
+    assert!(!recipient.instance.has_entry(&change).await);
+    let mut healthy_polls = 0;
+    let mut now = start;
+    let retried = loop {
+        let due = schedule
+            .wake_at(now, false)
+            .filter(|due| *due <= start + Duration::from_secs(50))
+            .expect("refused database must become eligible at its normal deadline");
+        assert!(due > now, "each completed poll must advance the schedule");
+        trace.clear();
+        poll_at(engine, &mut schedule, &peer, due).await?;
+        let events = trace.output();
+        assert_eq!(starts(&events), 1);
+        if pull_count(&events, &denied) != 0 {
+            // The normal 40s interval with jitter is 30–50s from completion.
+            assert!(
+                due >= start + Duration::from_secs(30),
+                "no early ride-along"
+            );
+            assert!(healthy_polls >= 4);
+            assert!(recipient.instance.has_entry(&change).await);
+            assert!(!recipient.instance.has_entry(&withheld).await);
+            break due;
+        }
+        assert_eq!(pull_count(&events, &healthy), 1);
+        healthy_polls += 1;
+        now = due;
+    };
+
+    // Once the local policy changes too, the pair stops polling altogether
+    // even though the route remains registered and the sibling keeps pulling.
+    recipient
+        .set_local_settings(denied.root_id(), &SyncSettings::disabled())
+        .await?;
+    assert!(
+        recipient
+            .sync
+            .get_peer_trees(peer.public_key())
+            .await?
+            .contains(denied.root_id())
+    );
+    let change = write(&healthy, "after local opt-out").await?;
+    trace.clear();
+    let after_deadline = retried + Duration::from_secs(51);
+    poll_at(engine, &mut schedule, &peer, after_deadline).await?;
+    let events = trace.output();
+    assert_eq!(starts(&events), 1);
+    assert_eq!(pull_count(&events, &healthy), 1);
+    assert_eq!(pull_count(&events, &denied), 0);
+    assert!(recipient.instance.has_entry(&change).await);
+    source.engine.stop_server(None).await
+}
+
+#[tokio::test]
+async fn interrupted_dependency_transfer_ends_the_walk_and_retries_due_pairs() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{
+        auth::crypto::PrivateKey, backend::VerificationStatus, sync::protocol::RequestContext,
+    };
+    use axum::{
+        Json, Router,
+        body::{Body, Bytes},
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+
+    let source = LocalPeer::new().await?;
+    let recipient = LocalPeer::new().await?;
+    let fast = source.shared_tree().await?;
+    let parent = source.shared_tree().await?;
+    let sibling = source.shared_tree().await?;
+    let key = PrivateKey::generate();
+    let dependency = Database::create(&source.instance, key.clone(), Doc::new()).await?;
+    let step = add_delegation(&parent, &dependency).await?;
+    let pending = write(&delegated_writer(&parent, &key, vec![step]), "needs proof").await?;
+
+    let handler = Arc::new(SyncHandlerImpl::new(
+        source.instance.clone(),
+        source.sync.sync_tree_root_id().clone(),
+    ));
+    let interrupt = Arc::new(AtomicBool::new(true));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let respond = {
+        let interrupt = Arc::clone(&interrupt);
+        let interrupted = Arc::clone(&interrupted);
+        let parent = parent.root_id().clone();
+        let dependency = dependency.root_id().clone();
+        move |Json(request): Json<SyncRequest>| {
+            let handler = Arc::clone(&handler);
+            let interrupt = Arc::clone(&interrupt);
+            let interrupted = Arc::clone(&interrupted);
+            let parent = parent.clone();
+            let dependency = dependency.clone();
+            async move {
+                let reply = handler
+                    .handle_request(&request, &RequestContext::default())
+                    .await;
+                if interrupt.load(Ordering::Relaxed)
+                    && matches!(&request, SyncRequest::SyncTree(pull)
+                        if pull.tree_id == dependency
+                            && pull.dependency_path.as_slice() == std::slice::from_ref(&parent)
+                            && pull.bounds.is_some())
+                    && matches!(
+                        &reply,
+                        SyncResponse::Bootstrap(_) | SyncResponse::Incremental(_)
+                    )
+                {
+                    interrupted.store(true, Ordering::Relaxed);
+                    // The server authorized and built the real dependency reply.
+                    // Break the HTTP body instead of sending a protocol error.
+                    let mut body = serde_json::to_vec(&reply).expect("serialize dependency reply");
+                    body.truncate(body.len() / 2);
+                    return Response::new(Body::from_stream(futures_util::stream::iter([
+                        Ok(Bytes::from(body)),
+                        Err(std::io::Error::other("interrupted dependency response")),
+                    ])));
+                }
+                Json(reply).into_response()
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = Address::http(listener.local_addr().unwrap().to_string());
+    let server = axum::serve(listener, Router::new().route("/api/v0", post(respond)));
+    let exercise = async {
+        let peer = PeerId::from(source.instance.id());
+        recipient
+            .follow_at(peer.public_key(), address, &[&fast, &parent, &sibling])
+            .await?;
+        for (db, seconds) in [(&fast, 5), (&parent, 40), (&sibling, 40)] {
+            recipient
+                .set_local_settings(
+                    db.root_id(),
+                    &SyncSettings::enabled().with_interval(seconds),
+                )
+                .await?;
+        }
+        let engine = &recipient.engine.round;
+        let now = Instant::now();
+        let mut schedule = Schedule::new(now, StdRng::seed_from_u64(42));
+        engine.refresh_schedule(&mut schedule).await;
+        let start = schedule.wake_at(now, false).unwrap();
+        let (addresses, periods) = engine.periodic_plan(&peer).await?;
+        let mut trees = schedule
+            .admit(&peer, periods, start)
+            .expect("first poll due");
+        // The scheduler does not promise a walk order. Put the interruption
+        // between a successful pull and one that must not be attempted.
+        let order = [fast.root_id(), parent.root_id(), sibling.root_id()];
+        trees
+            .pulls
+            .sort_by_key(|tree| order.iter().position(|id| *id == tree).unwrap());
+        assert_eq!(trees.pulls.iter().collect::<Vec<_>>(), order);
+        let mut report = RoundReport::default();
+        engine
+            .reconcile(&peer, Some((addresses, trees)), &mut report)
+            .await?;
+        assert!(
+            interrupted.load(Ordering::Relaxed),
+            "the bounded pull must reach the server"
+        );
+        assert!(
+            report.network_failure,
+            "a dropped dependency reply must interrupt the round"
+        );
+        assert!(report.reached_peer);
+        assert_eq!(
+            report.trees.len(),
+            2,
+            "no attempts after the interrupted pull"
+        );
+        assert_eq!(&report.trees[0].tree, fast.root_id());
+        assert!(report.trees[0].success_ms.is_some());
+        assert_eq!(&report.trees[1].tree, parent.root_id());
+        assert!(!report.trees[1].poll_completed);
+        let backend = recipient.instance.require_local_engine()?;
+        assert_eq!(
+            backend.get_verification_status(&pending).await?,
+            VerificationStatus::Unverified
+        );
+        for db in [&dependency, &sibling] {
+            assert!(!recipient.instance.has_entry(db.root_id()).await);
+        }
+        schedule.finish(&peer, start, report);
+
+        // The 5s pair sets the first backoff to 10s with jitter. Remove it
+        // and the newly enrolled dependency so only the unfinished 40s pairs
+        // can drive the retry, which must fetch the proof through the parent.
+        for db in [&fast, &dependency] {
+            recipient
+                .sync
+                .remove_tree_sync(peer.public_key(), db.root_id())
+                .await?;
+        }
+        let (_, periods) = engine.periodic_plan(&peer).await?;
+        assert_eq!(periods.len(), 2);
+        assert!(
+            schedule
+                .admit(&peer, periods, start + Duration::from_secs(1))
+                .is_none()
+        );
+        let retry = schedule
+            .wake_at(start, false)
+            .expect("unfinished pairs remain scheduled");
+        assert!(
+            (Duration::from_millis(7500)..=Duration::from_millis(12500)).contains(&(retry - start))
+        );
+        interrupt.store(false, Ordering::Relaxed);
+        poll_at(engine, &mut schedule, &peer, retry).await?;
+        assert_eq!(
+            backend.get_verification_status(&pending).await?,
+            VerificationStatus::Verified
+        );
+        assert!(recipient.instance.has_entry(sibling.root_id()).await);
+        Ok(())
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(15), exercise) => {
+            result.expect("periodic rounds did not finish")
+        }
+        result = server => panic!("fixture server stopped: {result:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_settings_at_startup_exclude_only_the_bad_tree() -> Result<()> {
+    use crate::sync::{account_sync_manager::DATABASE_USERS_SUBTREE, operation_tests::Trace};
+
+    let trace = Trace::default();
+    let _capture = trace.capture();
+    let transport = SimLoopback::new(SimNetwork::new());
+    let source = LocalPeer::new().await?;
+    let recipient = LocalPeer::new().await?;
+    let healthy = source.shared_tree().await?;
+    let malformed = source.shared_tree().await?;
+    let peer = source.instance.id();
+    recipient
+        .follow_at(
+            &peer,
+            transport.serve(&source.sync).await?,
+            &[&healthy, &malformed],
+        )
+        .await?;
+    recipient
+        .set_local_settings(healthy.root_id(), &SyncSettings::enabled().with_interval(5))
+        .await?;
+    let txn = recipient
+        .engine
+        .round
+        .get_sync_tree()
+        .await?
+        .new_transaction()
+        .await?;
+    txn.get_store::<DocStore>(DATABASE_USERS_SUBTREE)
+        .await?
+        .set_path(
+            crate::crdt::doc::path!(malformed.root_id().to_string(), "combined_settings"),
+            "{not json",
+        )
+        .await?;
+    txn.commit().await?;
+
+    // Both rows exist before starting the recipient's engine. They also share
+    // a peer, so revalidating live settings must still let the good tree poll.
+    trace.clear();
+    transport.serve(&recipient.sync).await?;
+    assert!(
+        trace.output().lines().any(|line| line
+            .contains("Ignoring malformed automatic sync policy")
+            && line.contains(&malformed.root_id().to_string())),
+        "the initial snapshot must report the bad row"
+    );
+    recipient.sync.stop_server().await?;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let events = trace.output();
+    assert!(recipient.instance.has_entry(healthy.root_id()).await);
+    assert!(
+        pull_count(&events, &healthy) >= 2,
+        "healthy tree must keep polling"
+    );
+    assert!(!recipient.instance.has_entry(malformed.root_id()).await);
+    assert_eq!(pull_count(&events, &malformed), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_enrollment_pulls_before_enabling_tracking() -> Result<()> {
+    use crate::sync::{SyncPeerInfo, operation_tests::Trace};
+
+    let trace = Trace::default();
+    let _capture = trace.capture();
+    let transport = SimLoopback::new(SimNetwork::new());
+    let source = LocalPeer::new().await?;
+    let public_db = source.shared_tree().await?;
+    let address = transport.serve(&source.sync).await?;
+    let (recipient, mut account) = Instance::create_backend(
+        Box::new(InMemory::new()),
+        NewAccount::passwordless("reader"),
+    )
+    .await?;
+    recipient.enable_sync().await?;
+    let sync = recipient.sync().unwrap();
+    transport.serve(&sync).await?;
+    sync.stop_server().await?;
+    let tree_id = public_db.root_id().clone();
+    let peer_pubkey = source.instance.id();
+
+    let handle = sync
+        .register_sync_peer(SyncPeerInfo {
+            peer_pubkey,
+            tree_id,
+            addresses: vec![address],
+            auth: None,
+            display_name: None,
+        })
+        .await?;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(!handle.status().await?.has_local_data);
+    assert_eq!(
+        pull_count(&trace.output(), &public_db),
+        0,
+        "registration is not enrollment"
+    );
+
+    sync.sync_tree_with_peer(handle.peer_pubkey(), handle.tree_id())
+        .await?;
+    assert!(
+        handle.status().await?.has_local_data,
+        "the foreground pull bootstrapped the tree"
+    );
+    account
+        .track_database(
+            handle.tree_id().clone(),
+            &account.get_default_key()?,
+            SyncSettings::enabled().with_interval(5),
+        )
+        .await?;
+
+    trace.clear();
+    let entry = write(&public_db, "pulled after enrollment").await?;
+    assert!(!recipient.has_entry(&entry).await);
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert!(recipient.has_entry(&entry).await);
+    assert!(pull_count(&trace.output(), &public_db) > 0);
+    Ok(())
+}
+
+fn pull_count(events: &str, db: &Database) -> usize {
+    let id = db.root_id().to_string();
+    events
+        .lines()
+        .filter(|line| line.contains("Sending sync tree request") && line.contains(&id))
+        .count()
 }
 
 async fn write(database: &Database, message: &str) -> Result<ID> {
@@ -90,7 +858,7 @@ async fn write(database: &Database, message: &str) -> Result<ID> {
 }
 
 #[tokio::test]
-async fn periodic_round_walks_registered_trees_and_stamps_liveness() -> Result<()> {
+async fn explicit_engine_round_walks_registered_trees_and_stamps_liveness() -> Result<()> {
     let mut source = LocalPeer::new().await?;
     let recipient = LocalPeer::new().await?;
     let trees = [source.shared_tree().await?, source.shared_tree().await?];
@@ -110,7 +878,11 @@ async fn periodic_round_walks_registered_trees_and_stamps_liveness() -> Result<(
         );
     }
 
-    recipient.engine.periodic_sync_all_peers().await;
+    recipient
+        .engine
+        .round
+        .sync_with_peer(&PeerId::from(&peer))
+        .await?;
     for tree in &trees {
         assert!(
             recipient.instance.has_entry(tree.root_id()).await,
@@ -135,7 +907,11 @@ async fn periodic_round_walks_registered_trees_and_stamps_liveness() -> Result<(
     for entry in &entries {
         assert!(!recipient.instance.has_entry(entry).await);
     }
-    recipient.engine.periodic_sync_all_peers().await;
+    recipient
+        .engine
+        .round
+        .sync_with_peer(&PeerId::from(&peer))
+        .await?;
     for entry in &entries {
         assert!(
             recipient.instance.has_entry(entry).await,
@@ -147,7 +923,7 @@ async fn periodic_round_walks_registered_trees_and_stamps_liveness() -> Result<(
 }
 
 #[tokio::test]
-async fn periodic_round_does_not_stamp_a_dead_peer_or_skip_a_healthy_peer() -> Result<()> {
+async fn automatic_round_distinguishes_route_failure_from_success() -> Result<()> {
     let mut dead = LocalPeer::new().await?;
     let mut healthy = LocalPeer::new().await?;
     let recipient = LocalPeer::new().await?;
@@ -159,11 +935,47 @@ async fn periodic_round_does_not_stamp_a_dead_peer_or_skip_a_healthy_peer() -> R
     healthy.engine.start_server(None).await?;
     recipient.follow(&dead, &[&dead_tree]).await?;
     recipient.follow(&healthy, &[&healthy_tree]).await?;
+    for tree in [&dead_tree, &healthy_tree] {
+        recipient
+            .set_local_settings(tree.root_id(), &SyncSettings::enabled())
+            .await?;
+    }
     dead.engine.stop_server(None).await?;
 
     assert!(!recipient.instance.has_entry(&dead_entry).await);
     assert!(!recipient.instance.has_entry(&healthy_entry).await);
-    recipient.engine.periodic_sync_all_peers().await;
+    let engine = &recipient.engine.round;
+    let run = |peer: PeerId| async move {
+        let mut report = RoundReport::default();
+        let plan = engine.periodic_plan(&peer).await?;
+        assert_eq!(plan.1.len(), 1);
+        let (addresses, periods) = plan;
+        let result = engine
+            .reconcile(
+                &peer,
+                Some((
+                    addresses,
+                    schedule::RoundTrees {
+                        pulls: periods.into_keys().collect(),
+                        cooling: Default::default(),
+                    },
+                )),
+                &mut report,
+            )
+            .await;
+        Ok::<_, Error>((result, report))
+    };
+    let (dead_round, healthy_round) = tokio::join!(
+        run(PeerId::from(dead.instance.id())),
+        run(PeerId::from(healthy.instance.id()))
+    );
+    let (result, dead_report) = dead_round?;
+    assert!(result.is_err());
+    assert!(dead_report.network_failure);
+    let (result, healthy_report) = healthy_round?;
+    result?;
+    assert!(healthy_report.reached_peer);
+    assert!(!healthy_report.network_failure);
 
     assert!(!recipient.instance.has_entry(&dead_entry).await);
     assert_eq!(
@@ -214,6 +1026,7 @@ async fn background_round_correlates_routes_and_reports_partial_tree_outcome() -
 
     recipient
         .engine
+        .round
         .sync_with_peer(&PeerId::from(peer.clone()))
         .await?;
     let output = trace.output();
@@ -251,7 +1064,11 @@ async fn background_round_correlates_routes_and_reports_partial_tree_outcome() -
         .remove_tree_sync(&peer, tree.root_id())
         .await?;
     trace.clear();
-    recipient.engine.sync_with_peer(&PeerId::from(peer)).await?;
+    recipient
+        .engine
+        .round
+        .sync_with_peer(&PeerId::from(peer))
+        .await?;
     let output = trace.output();
     assert_fields(
         summary(&output),
@@ -309,7 +1126,7 @@ async fn route_preference_background_periodic_and_push() -> Result<()> {
     let down = Arc::new(AtomicBool::new(false));
     for kind in ["http", "iroh"] {
         // Use in-process transports for deterministic dial and exchange counts.
-        recipient.engine.transport_manager.add(
+        recipient.engine.round.transport_manager.add(
             kind,
             Arc::new(Fixture {
                 kind,
@@ -342,7 +1159,29 @@ async fn route_preference_background_periodic_and_push() -> Result<()> {
         .add_tree_sync(peer.public_key(), tree.root_id())
         .await?;
 
-    recipient.engine.periodic_sync_all_peers().await;
+    recipient
+        .set_local_settings(tree.root_id(), &SyncSettings::enabled())
+        .await?;
+    let engine = &recipient.engine.round;
+    let now = Instant::now();
+    let mut schedule = Schedule::new(now, StdRng::seed_from_u64(42));
+    engine.refresh_schedule(&mut schedule).await;
+    let poll = async |schedule: &mut Schedule| -> Result<bool> {
+        let due = schedule
+            .wake_at(now, false)
+            .expect("tree poll is scheduled");
+        let (addresses, periods) = engine.periodic_plan(&peer).await?;
+        let trees = schedule.admit(&peer, periods, due).expect("tree is due");
+        let mut report = RoundReport::default();
+        let result = engine
+            .reconcile(&peer, Some((addresses, trees)), &mut report)
+            .await;
+        assert_eq!(report.network_failure, result.is_err());
+        schedule.finish(&peer, due, report);
+        Ok(result.is_ok())
+    };
+
+    assert!(poll(&mut schedule).await?);
     assert!(recipient.instance.has_entry(tree.root_id()).await);
     assert_eq!(log.take(), [("iroh", "handshake"), ("iroh", "tree")]);
     recipient.engine.send_to_peer(&peer, vec![]).await?;
@@ -361,7 +1200,7 @@ async fn route_preference_background_periodic_and_push() -> Result<()> {
         .await?;
     txn.commit().await?;
     let next = write(&tree, "next").await?;
-    recipient.engine.periodic_sync_all_peers().await;
+    assert!(!poll(&mut schedule).await?);
     assert!(!recipient.instance.has_entry(&next).await);
     assert_eq!(log.take(), [("iroh", "handshake")]);
     assert!(recipient.engine.send_to_peer(&peer, vec![]).await.is_err());
@@ -371,7 +1210,7 @@ async fn route_preference_background_periodic_and_push() -> Result<()> {
         .sync
         .add_peer_address(peer.public_key(), http)
         .await?;
-    recipient.engine.periodic_sync_all_peers().await;
+    assert!(poll(&mut schedule).await?);
     assert!(recipient.instance.has_entry(&next).await);
     assert_eq!(
         log.take(),
@@ -393,7 +1232,7 @@ async fn route_preference_background_periodic_and_push() -> Result<()> {
 
     // Reachable Iroh endpoint serving a different device must not downgrade.
     let stranger = LocalPeer::new().await?;
-    recipient.engine.transport_manager.add(
+    recipient.engine.round.transport_manager.add(
         "iroh",
         Arc::new(Fixture {
             kind: "iroh",
@@ -405,6 +1244,12 @@ async fn route_preference_background_periodic_and_push() -> Result<()> {
             down: Arc::default(),
         }),
     );
+    let due = schedule.wake_at(now, false).expect("next scheduled pull");
+    let err = poll_at(&recipient.engine.round, &mut schedule, &peer, due)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Sync(e) if matches!(*e, SyncError::HandshakeFailed(_))));
+    assert_eq!(log.take(), [("iroh", "handshake")]);
     let err = recipient
         .engine
         .send_to_peer(&peer, vec![])
@@ -417,7 +1262,7 @@ async fn route_preference_background_periodic_and_push() -> Result<()> {
 
 struct RecordVerifiedPull {
     inner: SyncHandlerImpl,
-    tips: Arc<std::sync::Mutex<Vec<crate::Snapshot>>>,
+    requests: Arc<std::sync::Mutex<Vec<SyncTreeRequest>>>,
 }
 
 #[async_trait::async_trait]
@@ -428,7 +1273,7 @@ impl crate::sync::handler::SyncHandler for RecordVerifiedPull {
         context: &crate::sync::protocol::RequestContext,
     ) -> SyncResponse {
         if let SyncRequest::SyncTree(request) = request {
-            self.tips.lock().unwrap().push(request.our_tips.clone());
+            self.requests.lock().unwrap().push(request.clone());
         }
         self.inner.handle_request(request, context).await
     }
@@ -444,7 +1289,7 @@ fn withheld(tree: &ID, tag: &[u8]) -> Entry {
 }
 
 #[tokio::test]
-async fn verified_sync_periodic_round_advertises_and_transfers_only_verified_state() -> Result<()> {
+async fn verified_sync_round_advertises_and_transfers_only_verified_state() -> Result<()> {
     use crate::backend::VerificationStatus;
     let mut source = LocalPeer::new().await?;
     let recipient = LocalPeer::new().await?;
@@ -457,9 +1302,18 @@ async fn verified_sync_periodic_round_advertises_and_transfers_only_verified_sta
     source_engine
         .update_verification_status(&failed.id(), VerificationStatus::Failed)
         .await?;
-    let tips = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<SyncTreeRequest>::new()));
+    let tips = || {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.our_tips.clone())
+            .collect::<Vec<_>>()
+    };
     source
         .engine
+        .round
         .transport_manager
         .start_server(
             "http",
@@ -468,7 +1322,7 @@ async fn verified_sync_periodic_round_advertises_and_transfers_only_verified_sta
                     source.instance.clone(),
                     source.sync.sync_tree_root_id().clone(),
                 ),
-                tips: Arc::clone(&tips),
+                requests: Arc::clone(&requests),
             }),
         )
         .await?;
@@ -477,15 +1331,23 @@ async fn verified_sync_periodic_round_advertises_and_transfers_only_verified_sta
     let recipient_engine = recipient.instance.require_local_engine()?;
     let local_pending = withheld(tree.root_id(), b"recipient pending");
     recipient_engine.put(local_pending.clone()).await?;
-    recipient.engine.periodic_sync_all_peers().await;
-    assert_eq!(*tips.lock().unwrap(), vec![crate::Snapshot::EMPTY]);
+    recipient
+        .engine
+        .round
+        .sync_with_peer(&PeerId::from(source.instance.id()))
+        .await?;
+    assert_eq!(tips(), vec![crate::Snapshot::EMPTY]);
     assert!(recipient.instance.has_entry(tree.root_id()).await);
     assert!(!recipient.instance.has_entry(&unverified.id()).await);
     assert!(!recipient.instance.has_entry(&failed.id()).await);
     let before = recipient_engine.verified_snapshot(tree.root_id()).await?;
     let next = write(&tree, "next Verified update").await?;
-    recipient.engine.periodic_sync_all_peers().await;
-    assert_eq!(*tips.lock().unwrap(), vec![crate::Snapshot::EMPTY, before]);
+    recipient
+        .engine
+        .round
+        .sync_with_peer(&PeerId::from(source.instance.id()))
+        .await?;
+    assert_eq!(tips(), vec![crate::Snapshot::EMPTY, before]);
     assert!(recipient.instance.has_entry(&next).await);
     assert!(!source.instance.has_entry(&local_pending.id()).await);
     source.engine.stop_server(None).await?;
@@ -527,49 +1389,76 @@ async fn verified_sync_queue_and_retry_reject_nonverified_payloads_at_actual_sen
 }
 
 #[tokio::test]
-async fn periodic_round_settles_chained_and_present_unverified_dependencies() -> Result<()> {
-    use crate::{
-        auth::{
-            DelegatedTreeRef, DelegationStep, KeyHint, PermissionBounds, SigKey, TreeReference,
-            crypto::PrivateKey,
-        },
-        backend::VerificationStatus,
-        database::DatabaseKey,
-    };
-    let mut source = LocalPeer::new().await?;
-    let parent = source.shared_tree().await?;
-    let leaf_key = PrivateKey::generate();
-    let leaf = Database::create(&source.instance, leaf_key.clone(), Doc::new()).await?;
-    let middle = Database::create(&source.instance, PrivateKey::generate(), Doc::new()).await?;
-    let leaf_step = DelegationStep {
-        tree: leaf.root_id().clone(),
-        tips: leaf.snapshot().await?.into_tips(),
-    };
-    let tx = middle.new_transaction().await?;
-    tx.get_settings()?
-        .add_delegated_tree(DelegatedTreeRef {
-            permission_bounds: PermissionBounds {
-                max: Permission::Write(0),
-                min: None,
-            },
-            tree: TreeReference {
-                root: leaf_step.tree.clone(),
-                tips: leaf_step.tips.clone(),
-            },
-        })
+async fn periodic_dependency_policy_merges_parents_and_revalidates_direct_override() -> Result<()> {
+    let recipient = LocalPeer::new().await?;
+    let engine = &recipient.engine.round;
+    let peer = PeerId::from(crate::auth::crypto::PrivateKey::generate().public_key());
+    let parent_a = ID::from_bytes("parent-a");
+    let parent_b = ID::from_bytes("parent-b");
+    let dependency = ID::from_bytes("dependency");
+
+    // Only the dependency is registered. A cycle must not hide the second
+    // parent's policy or require the two parents to share this peer.
+    let txn = engine.get_sync_tree().await?.new_transaction().await?;
+    let peers = PeerManager::new(&txn);
+    peers.add_dependency(&parent_a, &dependency).await?;
+    peers.add_dependency(&parent_b, &dependency).await?;
+    peers.add_dependency(&dependency, &parent_a).await?;
+    peers.register_peer(peer.public_key(), None).await?;
+    peers.add_tree_sync(peer.public_key(), &dependency).await?;
+    txn.commit().await?;
+    recipient
+        .set_local_settings(&parent_a, &SyncSettings::enabled().with_interval(300))
         .await?;
-    tx.commit().await?;
-    let via_leaf = middle.clone().with_key(DatabaseKey::with_identity(
-        leaf_key.clone(),
-        SigKey::Delegation {
-            path: vec![leaf_step.clone()],
-            hint: KeyHint::from_pubkey(&leaf_key.public_key()),
-        },
-    ));
-    let middle_write = write(&via_leaf, "nested").await?;
-    let middle_step = DelegationStep {
-        tree: middle.root_id().clone(),
-        tips: middle.snapshot().await?.into_tips(),
+    recipient
+        .set_local_settings(&parent_b, &SyncSettings::enabled().with_interval(17))
+        .await?;
+
+    let now = Instant::now();
+    let mut schedule = Schedule::new(now, StdRng::seed_from_u64(42));
+    engine.refresh_schedule(&mut schedule).await;
+    let due = schedule
+        .wake_at(now, false)
+        .expect("inherited poll scheduled");
+    assert_eq!(schedule.due_peer(due), Some(&peer));
+    assert_eq!(
+        engine.periodic_plan(&peer).await?.1,
+        Periods::from([(dependency.clone(), 17)])
+    );
+
+    // Corrupt the direct row after the refresh, before admission. It is not
+    // absence, and an inherited enabled policy must not resurrect the dial.
+    recipient
+        .set_local_settings(&dependency, &SyncSettings::enabled().with_interval(120))
+        .await?;
+    assert_eq!(
+        engine.periodic_plan(&peer).await?.1,
+        Periods::from([(dependency.clone(), 120)])
+    );
+    let txn = engine.get_sync_tree().await?.new_transaction().await?;
+    txn.get_store::<DocStore>(crate::sync::account_sync_manager::DATABASE_USERS_SUBTREE)
+        .await?
+        .set_path(
+            crate::crdt::doc::path!(dependency.to_string(), "combined_settings"),
+            false,
+        )
+        .await?;
+    txn.commit().await?;
+    let (_, malformed) = engine.periodic_plan(&peer).await?;
+    assert!(malformed.is_empty());
+    assert!(schedule.admit(&peer, malformed, due).is_none());
+    Ok(())
+}
+
+async fn add_delegation(
+    parent: &Database,
+    child: &Database,
+) -> Result<crate::auth::DelegationStep> {
+    use crate::auth::{DelegatedTreeRef, DelegationStep, PermissionBounds, TreeReference};
+
+    let step = DelegationStep {
+        tree: child.root_id().clone(),
+        tips: child.snapshot().await?.into_tips(),
     };
     let tx = parent.new_transaction().await?;
     tx.get_settings()?
@@ -579,21 +1468,158 @@ async fn periodic_round_settles_chained_and_present_unverified_dependencies() ->
                 min: None,
             },
             tree: TreeReference {
-                root: middle_step.tree.clone(),
-                tips: middle_step.tips.clone(),
+                root: step.tree.clone(),
+                tips: step.tips.clone(),
             },
         })
         .await?;
     tx.commit().await?;
-    let via_middle = parent.clone().with_key(DatabaseKey::with_identity(
-        leaf_key.clone(),
+    Ok(step)
+}
+
+fn delegated_writer(
+    db: &Database,
+    key: &crate::auth::crypto::PrivateKey,
+    path: Vec<crate::auth::DelegationStep>,
+) -> Database {
+    use crate::{
+        auth::{KeyHint, SigKey},
+        database::DatabaseKey,
+    };
+
+    db.clone().with_key(DatabaseKey::with_identity(
+        key.clone(),
         SigKey::Delegation {
-            path: vec![middle_step, leaf_step],
-            hint: KeyHint::from_pubkey(&leaf_key.public_key()),
+            path,
+            hint: KeyHint::from_pubkey(&key.public_key()),
         },
-    ));
+    ))
+}
+
+#[tokio::test]
+async fn periodic_round_settles_chained_and_present_unverified_dependencies() -> Result<()> {
+    use crate::{auth::crypto::PrivateKey, backend::VerificationStatus};
+
+    let mut source = LocalPeer::new().await?;
+    let parent = source.shared_tree().await?;
+    let leaf_key = PrivateKey::generate();
+    let leaf = Database::create(&source.instance, leaf_key.clone(), Doc::new()).await?;
+    let middle = Database::create(&source.instance, PrivateKey::generate(), Doc::new()).await?;
+    let tx = leaf.new_transaction().await?;
+    tx.get_settings()?
+        .set_global_auth_key(AuthKey::active(None, Permission::Read))
+        .await?;
+    tx.commit().await?;
+    let leaf_step = add_delegation(&middle, &leaf).await?;
+    let via_leaf = delegated_writer(&middle, &leaf_key, vec![leaf_step.clone()]);
+    let middle_write = write(&via_leaf, "nested").await?;
+    let middle_step = add_delegation(&parent, &middle).await?;
+    let via_middle = delegated_writer(&parent, &leaf_key, vec![middle_step, leaf_step]);
     let parent_write = write(&via_middle, "parent").await?;
-    source.engine.start_server(None).await?;
+    let parent_tips = parent.snapshot().await?;
+    // Serving a standalone leaf poll requires local policy in addition to
+    // read authorization. Only the recipient relies on inherited policy.
+    source
+        .set_local_settings(leaf.root_id(), &SyncSettings::enabled())
+        .await?;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    source
+        .engine
+        .round
+        .transport_manager
+        .start_server(
+            "http",
+            Arc::new(RecordVerifiedPull {
+                inner: SyncHandlerImpl::new(
+                    source.instance.clone(),
+                    source.sync.sync_tree_root_id().clone(),
+                ),
+                requests: requests.clone(),
+            }),
+        )
+        .await?;
+    let peer = PeerId::from(source.instance.id());
+    let historical = leaf.snapshot().await?;
+    let later = write(&leaf, "outside parent proof").await?;
+    for refused in [false, true] {
+        let recipient = LocalPeer::new().await?;
+        recipient.follow(&source, &[&parent, &leaf]).await?;
+        let engine = &recipient.engine.round;
+        let mut now = Instant::now();
+        let mut schedule = Schedule::new(now, StdRng::seed_from_u64(42));
+        recipient
+            .set_local_settings(middle.root_id(), &SyncSettings::disabled())
+            .await?;
+        if refused {
+            // Refuse an unbounded poll before enabling the parent. The remote
+            // would still authorize bounded proof through that parent.
+            source
+                .set_local_settings(leaf.root_id(), &SyncSettings::disabled())
+                .await?;
+            recipient
+                .set_local_settings(leaf.root_id(), &SyncSettings::enabled())
+                .await?;
+            engine.refresh_schedule(&mut schedule).await;
+            now = schedule.wake_at(now, false).unwrap();
+            requests.lock().unwrap().clear();
+            poll_at(engine, &mut schedule, &peer, now).await?;
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert!(!recipient.instance.has_entry(leaf.root_id()).await);
+            source
+                .set_local_settings(leaf.root_id(), &SyncSettings::enabled())
+                .await?;
+        } else {
+            recipient
+                .set_local_settings(leaf.root_id(), &SyncSettings::disabled())
+                .await?;
+        }
+        recipient
+            .set_local_settings(parent.root_id(), &SyncSettings::enabled())
+            .await?;
+        engine.refresh_schedule(&mut schedule).await;
+        now = schedule.wake_at(now, false).unwrap();
+        requests.lock().unwrap().clear();
+        poll_at(engine, &mut schedule, &peer, now).await?;
+        let seen = requests.lock().unwrap().clone();
+        assert!(seen.iter().any(|r| &r.tree_id == parent.root_id()));
+        let proofs: Vec<_> = seen
+            .iter()
+            .filter(|r| &r.tree_id == leaf.root_id())
+            .collect();
+        if refused {
+            assert!(proofs.is_empty(), "cooldown also blocks indirect requests");
+        } else {
+            assert!(!proofs.is_empty());
+            for proof in proofs {
+                let bounds = proof.bounds.as_ref().expect("historical proof only");
+                assert_eq!(proof.dependency_path.first(), Some(parent.root_id()));
+                assert_eq!(bounds.path_snapshots.len(), proof.dependency_path.len());
+                assert_eq!(bounds.snapshot, historical);
+            }
+            assert_eq!(
+                recipient
+                    .instance
+                    .require_local_engine()?
+                    .get_verification_status(&parent_write)
+                    .await?,
+                VerificationStatus::Verified
+            );
+            let (_, periods) = engine.periodic_plan(&peer).await?;
+            assert_eq!(
+                periods.into_keys().collect::<Vec<_>>(),
+                vec![parent.root_id().clone()]
+            );
+        }
+        assert!(!recipient.instance.has_entry(&later).await);
+        assert!(
+            !recipient
+                .sync
+                .get_peer_trees(peer.public_key())
+                .await?
+                .contains(middle.root_id()),
+            "bounded proof must not enroll the disabled intermediate database"
+        );
+    }
     for preload in [false, true] {
         let recipient = LocalPeer::new().await?;
         let backend = recipient.instance.require_local_engine()?;
@@ -615,7 +1641,23 @@ async fn periodic_round_settles_chained_and_present_unverified_dependencies() ->
             }
         }
         recipient.follow(&source, &[&parent]).await?;
-        recipient.engine.periodic_sync_all_peers().await;
+        recipient
+            .set_local_settings(parent.root_id(), &SyncSettings::enabled())
+            .await?;
+        let engine = &recipient.engine.round;
+        let now = Instant::now();
+        let mut schedule = Schedule::new(now, StdRng::seed_from_u64(42));
+        engine.refresh_schedule(&mut schedule).await;
+        let due = schedule
+            .wake_at(now, false)
+            .expect("parent poll is scheduled");
+        poll_at(
+            engine,
+            &mut schedule,
+            &PeerId::from(source.instance.id()),
+            due,
+        )
+        .await?;
         for id in [&middle_write, &parent_write] {
             assert_eq!(
                 backend.get_verification_status(id).await?,
@@ -629,6 +1671,34 @@ async fn periodic_round_settles_chained_and_present_unverified_dependencies() ->
                 .database_dependencies(middle.root_id())
                 .await?,
             vec![leaf.root_id().clone()]
+        );
+
+        // Historical acquisition alone does not pull new leaf tips. No parent
+        // change points to this update, and the recipient tracks only the parent.
+        let leaf_update =
+            write(&leaf, &format!("dependency-only update, preload={preload}")).await?;
+        assert_eq!(parent.snapshot().await?, parent_tips);
+        assert!(!recipient.instance.has_entry(&leaf_update).await);
+        engine.refresh_schedule(&mut schedule).await;
+        let next = schedule.wake_at(due, false).expect("next poll");
+        assert!(
+            next <= due + Duration::from_secs(1),
+            "newly enrolled dependency must be due before its parent"
+        );
+        poll_at(
+            engine,
+            &mut schedule,
+            &PeerId::from(source.instance.id()),
+            next,
+        )
+        .await?;
+        assert!(
+            recipient.instance.has_entry(&leaf_update).await,
+            "the scheduled pull must recover the new dependency entry (preload={preload})"
+        );
+        assert_eq!(
+            backend.get_verification_status(&leaf_update).await?,
+            VerificationStatus::Verified
         );
     }
     source.engine.stop_server(None).await?;

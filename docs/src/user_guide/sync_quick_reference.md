@@ -199,7 +199,7 @@ assert!(user.is_sync_enabled(db.root_id()).await?);
 ```
 
 `SyncSettings::disabled()` (the default), `enabled()` and `on_commit()` set `sync_enabled`/`sync_on_commit`;
-`with_interval(seconds)` sets `interval_seconds`. The engine uses the smallest interval among tracked databases, or 300 seconds when none sets one.
+`with_interval(seconds)` sets `interval_seconds` for this database. The scheduler clamps it to 5–3,600 seconds before ±25% jitter.
 
 ### Peers and Relationships
 
@@ -247,7 +247,7 @@ println!("{} known peers", sync.list_peers().await?.len());
 ```
 
 Lower-level equivalents are `register_peer(&pubkey, name)` and `add_tree_sync(&pubkey, &tree_id)`.
-Registration performs no network exchange.
+Registration neither fetches data nor enables replication. For [cold enrollment](synchronization_guide.md#cold-enrollment), pull first, then track with sync enabled.
 `SyncHandle::wait_for_initial_sync` polls until any local data exists and has no timeout.
 
 ### Background Engine Timing
@@ -257,7 +257,7 @@ Traced in `crates/lib/src/sync/background/mod.rs`; these schedule attempts and g
 | Activity           | Interval                                                                  |
 | ------------------ | ------------------------------------------------------------------------- |
 | Commit queue drain | About 5 seconds (batches commits per peer)                                |
-| Periodic round     | 300 seconds, or the smallest tracked `interval_seconds`                   |
+| Periodic round     | Per database and peer, 300 seconds by default                             |
 | Retry queue        | Checked every 30 seconds; backoff 2–64 seconds; dropped after 10 attempts |
 | Connection health  | Not implemented                                                           |
 

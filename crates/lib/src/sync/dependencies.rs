@@ -15,13 +15,29 @@ struct Scope {
 }
 
 /// Acquire each immutable proof scope once. Independent scopes continue after
-/// refusal or failure; parents retry only when local proof makes progress.
+/// tree-specific failures, but a transport failure ends acquisition from this
+/// peer. Parents retry only when local proof makes progress.
 /// Raw client metadata is only a hint: the server proves every history bound.
 pub(super) async fn acquire<F, Fut>(
     instance: &Instance,
     sync_tree: &Database,
     root: &ID,
     root_snapshot: Option<crate::Snapshot>,
+    fetch: F,
+) -> Result<()>
+where
+    F: FnMut(ID, Vec<ID>, Option<super::protocol::SyncBounds>) -> Fut,
+    Fut: Future<Output = Result<VerifyReport>>,
+{
+    acquire_with_policy(instance, sync_tree, root, root_snapshot, None, fetch).await
+}
+
+pub(super) async fn acquire_with_policy<F, Fut>(
+    instance: &Instance,
+    sync_tree: &Database,
+    root: &ID,
+    root_snapshot: Option<crate::Snapshot>,
+    cooling: Option<&HashSet<ID>>,
     mut fetch: F,
 ) -> Result<()>
 where
@@ -62,7 +78,21 @@ where
                     snapshot,
                     path_snapshots: path_snapshots.clone(),
                 });
-            fetch(scope.tree.clone(), path.clone(), bounds).await
+            // Historical proof must never bypass a refusal through another
+            // parent or an intermediate step of the signed path.
+            if !path.is_empty()
+                && (bounds.is_none()
+                    || cooling.is_some_and(|blocked| {
+                        blocked.contains(&scope.tree) || path.iter().any(|id| blocked.contains(id))
+                    }))
+            {
+                Err(SyncError::SyncProtocolError(
+                    "Dependency proof unavailable under current poll policy".into(),
+                )
+                .into())
+            } else {
+                fetch(scope.tree.clone(), path.clone(), bounds).await
+            }
         } else {
             Database::open(instance, &scope.tree).await?.verify().await
         };
@@ -74,7 +104,11 @@ where
                 if path.is_empty() && reports.is_empty() {
                     return Err(error);
                 }
+                let interrupted = error.is_network_error();
                 failures.push((scope.tree.clone(), error));
+                if interrupted {
+                    break;
+                }
                 seen.remove(&scope);
                 continue;
             }
@@ -109,19 +143,46 @@ where
                     )]
                 });
         }
-        if !required.is_empty() {
+        if !discovered.direct.is_empty() {
             let txn = sync_tree.new_transaction().await?;
             let peers = PeerManager::new(&txn);
+            let settings = if cooling.is_some() {
+                Some(
+                    super::account_sync_manager::AccountSyncManager::new(&txn)
+                        .combined_settings_snapshot()
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let mut changed = false;
             for dependency in &discovered.direct {
-                peers.add_dependency(&scope.tree, dependency).await?;
+                // Record the actual edge for verification, but don't add peer
+                // registrations for an opted-out or cooling dependency.
+                let excluded = cooling.is_some_and(|blocked| blocked.contains(dependency))
+                    || settings.as_ref().is_some_and(|rows| match rows.get(dependency) {
+                        Ok(Some(policy)) => !policy.sync_enabled,
+                        Ok(None) => false,
+                        Err(error) => {
+                            tracing::warn!(%dependency, %error, "Ignoring malformed dependency policy");
+                            true
+                        }
+                    });
+                changed |= if excluded {
+                    peers.record_dependency(&scope.tree, dependency).await?
+                } else {
+                    peers.add_dependency(&scope.tree, dependency).await?
+                };
             }
-            for dependency in required.keys() {
-                waiting
-                    .entry(dependency.clone())
-                    .or_default()
-                    .insert(scope.clone());
+            if changed {
+                txn.commit().await?;
             }
-            txn.commit().await?;
+        }
+        for dependency in required.keys() {
+            waiting
+                .entry(dependency.clone())
+                .or_default()
+                .insert(scope.clone());
         }
         let mut scopes = Vec::new();
         for (tree, snapshots) in discovered.required.into_iter().rev() {
@@ -242,6 +303,56 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn reacquiring_dependencies_only_commits_new_edges_or_registrations() -> Result<()> {
+        use crate::auth::{DelegatedTreeRef, Permission, PermissionBounds, TreeReference};
+
+        let (instance, sync, roots) = graph(1).await?;
+        let child = Database::open(&instance, &roots[0]).await?;
+        let parent = Database::create(&instance, PrivateKey::generate(), Doc::new()).await?;
+        let txn = parent.new_transaction().await?;
+        txn.get_settings()?
+            .add_delegated_tree(DelegatedTreeRef {
+                permission_bounds: PermissionBounds {
+                    max: Permission::Read,
+                    min: None,
+                },
+                tree: TreeReference {
+                    root: child.root_id().clone(),
+                    tips: child.snapshot().await?.into_tips(),
+                },
+            })
+            .await?;
+        txn.commit().await?;
+
+        let settle = || {
+            acquire(
+                &instance,
+                &sync.sync_tree,
+                parent.root_id(),
+                None,
+                |_, _, _| std::future::ready(Ok(VerifyReport::default())),
+            )
+        };
+        let initial = sync.sync_tree.snapshot().await?;
+        settle().await?;
+        assert_ne!(initial, sync.sync_tree.snapshot().await?);
+        assert_eq!(sync.database_dependencies(parent.root_id()).await?, roots);
+
+        let peer = crate::auth::crypto::PublicKey::random();
+        sync.register_peer(&peer, None).await?;
+        sync.add_tree_sync(&peer, parent.root_id()).await?;
+        let before_backfill = sync.sync_tree.snapshot().await?;
+        settle().await?;
+        let settled = sync.sync_tree.snapshot().await?;
+        assert_ne!(before_backfill, settled);
+        assert!(sync.get_peer_trees(&peer).await?.contains(child.root_id()));
+
+        settle().await?;
+        assert_eq!(settled, sync.sync_tree.snapshot().await?);
+        Ok(())
     }
 
     #[tokio::test]

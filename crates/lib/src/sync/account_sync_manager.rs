@@ -4,11 +4,18 @@
 //! and combined sync settings computation. It operates on the sync tree but
 //! doesn't own it.
 
+use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::error::SyncError;
 use crate::{
-    Error, Result, Transaction, account::types::SyncSettings, crdt::doc::path, entry::ID,
+    Error, Result, Transaction,
+    account::types::SyncSettings,
+    crdt::{
+        Doc,
+        doc::{Value, path},
+    },
+    entry::ID,
     store::DocStore,
 };
 
@@ -22,6 +29,62 @@ pub(super) const USER_TRACKING_SUBTREE: &str = "user_tracking"; // Maps login_id
 /// operating on a Transaction to stage changes.
 pub(super) struct AccountSyncManager<'a> {
     txn: &'a Transaction,
+}
+
+pub(super) struct CombinedSettingsSnapshot(Doc);
+
+impl CombinedSettingsSnapshot {
+    pub(super) fn get(&self, database_id: &ID) -> Result<Option<SyncSettings>> {
+        let Some(row) = self.0.get(path!(database_id.to_string())) else {
+            return Ok(None);
+        };
+        let Value::Doc(row) = row else {
+            return Err(SyncError::SerializationError(
+                "Expected a database settings record".into(),
+            )
+            .into());
+        };
+        match row.get("combined_settings") {
+            Some(Value::Text(json)) => decode_combined_settings(json).map(Some),
+            Some(_) => Err(SyncError::SerializationError(
+                "Expected combined settings JSON text".into(),
+            )
+            .into()),
+            None => Ok(None),
+        }
+    }
+}
+
+fn decode_combined_settings(json: &str) -> Result<SyncSettings> {
+    serde_json::from_str(json).map_err(|error| {
+        SyncError::SerializationError(format!("Failed to parse combined settings: {error}")).into()
+    })
+}
+
+#[derive(Deserialize, Serialize)]
+struct LinkedAccount {
+    user_uuid: String,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn decode_linked_accounts(row: Option<&Value>) -> Result<Vec<LinkedAccount>> {
+    let Some(row) = row else {
+        return Ok(Vec::new());
+    };
+    let Value::Doc(row) = row else {
+        return Err(
+            SyncError::SerializationError("Expected a database users record".into()).into(),
+        );
+    };
+    match row.get("users") {
+        Some(Value::Text(json)) => serde_json::from_str(json).map_err(|error| {
+            SyncError::SerializationError(format!("Failed to parse linked accounts: {error}"))
+                .into()
+        }),
+        Some(_) => Err(SyncError::SerializationError("Expected users JSON text".into()).into()),
+        None => Ok(Vec::new()),
+    }
 }
 
 impl<'a> AccountSyncManager<'a> {
@@ -53,9 +116,9 @@ impl<'a> AccountSyncManager<'a> {
 
         // Check if the user is already registered
         if user_tracking
-            .get_path(path!(login_id.as_ref(), "preferences_db_id"))
-            .await
-            .is_ok()
+            .try_get_path(path!(login_id.as_ref(), "preferences_db_id"))
+            .await?
+            .is_some()
         {
             return Ok(());
         }
@@ -100,27 +163,28 @@ impl<'a> AccountSyncManager<'a> {
             .await?;
 
         // Check if user exists
-        if !user_tracking.contains_path_str(login_id.as_ref()).await {
+        let Some(row) = user_tracking.try_get(login_id.as_ref()).await? else {
             return Ok(None);
-        }
+        };
 
         // Get preferences DB ID
-        let prefs_db_id_str = user_tracking
-            .get_path_as::<String>(path!(login_id.as_ref(), "preferences_db_id"))
-            .await
-            .map_err(|_| {
-                Error::Sync(Box::new(SyncError::SerializationError(
-                    "Missing preferences_db_id field".to_string(),
-                )))
-            })?;
-        let prefs_db_id = ID::parse(&prefs_db_id_str)?;
+        let Value::Doc(row) = row else {
+            return Err(
+                SyncError::SerializationError("Expected a user tracking record".into()).into(),
+            );
+        };
+        let Some(Value::Text(prefs_db_id_str)) = row.get("preferences_db_id") else {
+            return Err(
+                SyncError::SerializationError("Expected preferences_db_id text".into()).into(),
+            );
+        };
+        let prefs_db_id = ID::parse(prefs_db_id_str)?;
 
         // Get preferences tips
-        let tips_json = user_tracking
-            .get_path_as::<String>(path!(login_id.as_ref(), "preferences_tips"))
-            .await
-            .unwrap_or_else(|_| "[]".to_string());
-        let tips_strings: Vec<String> = serde_json::from_str(&tips_json).unwrap_or_default();
+        let tips_strings: Vec<String> = match row.get("preferences_tips") {
+            Some(Value::Text(json)) => serde_json::from_str(json).unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let tips: Vec<ID> = tips_strings
             .into_iter()
             .map(|s| ID::parse(&s))
@@ -184,31 +248,17 @@ impl<'a> AccountSyncManager<'a> {
             .await?;
         let db_id_str = database_id.to_string();
 
-        // Get existing users list for this database
-        let users_path = path!(&db_id_str, "users");
-        let users_result = database_users.get_path_as::<String>(&users_path).await;
-        let mut users: Vec<serde_json::Value> = users_result
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_else(Vec::new);
-
-        // Check if user already exists
-        let user_exists = users.iter().any(|u| {
-            u.get("user_uuid")
-                .and_then(|v| v.as_str())
-                .map(|uuid| uuid == login_id.as_ref())
-                .unwrap_or(false)
-        });
-
-        if !user_exists {
-            // Add new user
-            users.push(serde_json::json!({
-                "user_uuid": login_id.as_ref()
-            }));
-
-            // Store updated users list
+        let row = database_users.try_get(&db_id_str).await?;
+        let mut users = decode_linked_accounts(row.as_ref())?;
+        if !users.iter().any(|user| user.user_uuid == login_id.as_ref()) {
+            users.push(LinkedAccount {
+                user_uuid: login_id.as_ref().to_owned(),
+                extra: Default::default(),
+            });
             let users_json = serde_json::to_string(&users).unwrap();
-            database_users.set_path(&users_path, users_json).await?;
+            database_users
+                .set_path(path!(&db_id_str, "users"), users_json)
+                .await?;
 
             debug!(database_id = %database_id, login_id = %login_id.as_ref(), "Linked user to database for sync tracking");
         }
@@ -235,33 +285,21 @@ impl<'a> AccountSyncManager<'a> {
             .await?;
         let db_id_str = database_id.to_string();
 
-        // Get existing users list
-        let users_path = path!(&db_id_str, "users");
-        if let Ok(users_json) = database_users.get_path_as::<String>(&users_path).await
-            && let Ok(mut users) = serde_json::from_str::<Vec<serde_json::Value>>(&users_json)
-        {
-            let initial_len = users.len();
-
-            // Remove the user
-            users.retain(|u| {
-                u.get("user_uuid")
-                    .and_then(|v| v.as_str())
-                    .map(|uuid| uuid != login_id.as_ref())
-                    .unwrap_or(true)
-            });
-
-            if users.len() != initial_len {
-                if users.is_empty() {
-                    // Remove entire database record if no users left
-                    database_users.delete(&db_id_str).await?;
-                } else {
-                    // Update users list
-                    let updated_json = serde_json::to_string(&users).unwrap();
-                    database_users.set_path(&users_path, updated_json).await?;
-                }
-
-                debug!(database_id = %database_id, login_id = %login_id.as_ref(), "Unlinked user from database sync tracking");
+        let row = database_users.try_get(&db_id_str).await?;
+        let mut users = decode_linked_accounts(row.as_ref())?;
+        let initial_len = users.len();
+        users.retain(|user| user.user_uuid != login_id.as_ref());
+        if users.len() != initial_len {
+            if users.is_empty() {
+                database_users.delete(&db_id_str).await?;
+            } else {
+                let updated_json = serde_json::to_string(&users).unwrap();
+                database_users
+                    .set_path(path!(&db_id_str, "users"), updated_json)
+                    .await?;
             }
+
+            debug!(database_id = %database_id, login_id = %login_id.as_ref(), "Unlinked user from database sync tracking");
         }
 
         Ok(())
@@ -282,23 +320,11 @@ impl<'a> AccountSyncManager<'a> {
             .txn
             .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
             .await?;
-        let db_id_str = database_id.to_string();
-
-        let users_path = path!(&db_id_str, "users");
-        let users_result = database_users.get_path_as::<String>(&users_path).await;
-        let users: Vec<serde_json::Value> = users_result
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_else(Vec::new);
-
-        let mut result = Vec::new();
-        for user in users {
-            if let Some(login_id) = user.get("user_uuid").and_then(|v| v.as_str()) {
-                result.push(login_id.to_string());
-            }
-        }
-
-        Ok(result)
+        let row = database_users.try_get(database_id.to_string()).await?;
+        Ok(decode_linked_accounts(row.as_ref())?
+            .into_iter()
+            .map(|user| user.user_uuid)
+            .collect())
     }
 
     /// Get all databases linked to a user.
@@ -316,22 +342,12 @@ impl<'a> AccountSyncManager<'a> {
         let all_databases = database_users.get_all().await?;
         let mut result = Vec::new();
 
-        for db_id_str in all_databases.keys() {
-            let users_path = path!(db_id_str, "users");
-            if let Ok(users_json) = database_users.get_path_as::<String>(&users_path).await
-                && let Ok(users) = serde_json::from_str::<Vec<serde_json::Value>>(&users_json)
+        for (db_id_str, row) in all_databases.iter() {
+            if decode_linked_accounts(Some(row))?
+                .iter()
+                .any(|user| user.user_uuid == login_id.as_ref())
             {
-                // Check if this user is in the list
-                let has_user = users.iter().any(|u| {
-                    u.get("user_uuid")
-                        .and_then(|v| v.as_str())
-                        .map(|uuid| uuid == login_id.as_ref())
-                        .unwrap_or(false)
-                });
-
-                if has_user {
-                    result.push(ID::parse(db_id_str)?);
-                }
+                result.push(ID::parse(db_id_str)?);
             }
         }
 
@@ -372,6 +388,17 @@ impl<'a> AccountSyncManager<'a> {
         Ok(())
     }
 
+    pub(super) async fn clear_combined_settings(&self, database_id: &ID) -> Result<()> {
+        let store = self
+            .txn
+            .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
+            .await?;
+        store
+            .delete(path!(database_id.to_string(), "combined_settings").as_str())
+            .await?;
+        Ok(())
+    }
+
     /// Get the combined sync settings for a database.
     ///
     /// Returns the merged settings that should be used for syncing this database,
@@ -394,18 +421,82 @@ impl<'a> AccountSyncManager<'a> {
 
         let settings_path = path!(&db_id_str, "combined_settings");
         match database_users.get_path_as::<String>(&settings_path).await {
-            Ok(settings_json) => {
-                let settings = serde_json::from_str(&settings_json).map_err(|e| {
-                    Error::Sync(Box::new(SyncError::SerializationError(format!(
-                        "Failed to parse combined settings: {e}"
-                    ))))
-                })?;
-                Ok(Some(settings))
-            }
+            Ok(settings_json) => decode_combined_settings(&settings_json).map(Some),
             // Only an absent policy permits dependency inheritance. A read
             // or type error must not restore an enabled ancestor's policy.
             Err(Error::Store(error)) if error.is_not_found() => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Read the Store once; snapshot I/O and decoding individual rows have
+    /// independent failure modes so one malformed row needn't hide siblings.
+    pub(super) async fn combined_settings_snapshot(&self) -> Result<CombinedSettingsSnapshot> {
+        let store = self
+            .txn
+            .get_store::<DocStore>(DATABASE_USERS_SUBTREE)
+            .await?;
+        Ok(CombinedSettingsSnapshot(store.get_all().await?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Instance, NewAccount, backend::database::InMemory};
+
+    #[tokio::test]
+    async fn linked_accounts_propagate_malformed_lists_and_store_read_errors() -> Result<()> {
+        let (instance, _) =
+            Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+                .await?;
+        instance.enable_sync().await?;
+        let sync = instance.sync().unwrap();
+        let tx = sync.sync_tree.new_transaction().await?;
+        let store = tx.get_store::<DocStore>(DATABASE_USERS_SUBTREE).await?;
+        let manager = AccountSyncManager::new(&tx);
+        let database = ID::from_bytes(b"linked accounts test");
+        let users_path = path!(database.to_string(), "users");
+        assert!(manager.get_linked_accounts(&database).await?.is_empty());
+
+        for malformed in [
+            Value::Int(1),
+            Value::Text("[".into()),
+            Value::Text("[{}]".into()),
+            Value::Text(r#"[["owner"]]"#.into()),
+        ] {
+            store.set_path(&users_path, malformed.clone()).await?;
+            assert!(
+                manager
+                    .link_account_to_database(&database, "owner")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                manager
+                    .unlink_account_from_database(&database, "owner")
+                    .await
+                    .is_err()
+            );
+            assert!(manager.get_linked_accounts(&database).await.is_err());
+            assert!(manager.get_linked_databases("owner").await.is_err());
+            assert_eq!(store.try_get_path(&users_path).await?, Some(malformed));
+        }
+
+        // A Store read failure is not an absent users field.
+        tx.update_subtree(DATABASE_USERS_SUBTREE, vec![0xff])
+            .await?;
+        let error = store.get_all().await.unwrap_err().to_string();
+        for result in [
+            manager.link_account_to_database(&database, "owner").await,
+            manager
+                .unlink_account_from_database(&database, "owner")
+                .await,
+            manager.get_linked_accounts(&database).await.map(drop),
+            manager.get_linked_databases("owner").await.map(drop),
+        ] {
+            assert_eq!(result.unwrap_err().to_string(), error);
+        }
+        Ok(())
     }
 }
