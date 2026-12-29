@@ -67,6 +67,7 @@ enum Script {
     MissingTerminal,
     LostTrailers,
     Metadata(MetadataScript),
+    PendingAccess(bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +174,7 @@ impl HttpBody for FramedBody {
                         producer: PRODUCER.to_vec(),
                         instance_metadata: false,
                         list_local_accounts: false,
+                        list_pending_access_requests: false,
                     },
                 );
             }
@@ -218,6 +220,23 @@ impl HttpBody for FramedBody {
     }
 }
 
+pub(super) fn duplicate_ok_trailers(response: http::Response<Body>) -> http::Response<Body> {
+    response.map(|inner| {
+        Body::new(FramedBody {
+            inner,
+            queued: None,
+            framing: ResponseFraming::Original,
+            completion: ResponseStatus::DuplicateOk,
+        })
+    })
+}
+
+pub(super) fn pending_capabilities(
+    enabled: bool,
+) -> reads_server::ReadsServer<impl reads_server::Reads> {
+    reads_server::ReadsServer::new(Script::PendingAccess(enabled))
+}
+
 fn append_reply(data: &mut Bytes, reply: impl prost::Message) {
     let mut joined = data.to_vec();
     joined.push(0);
@@ -239,6 +258,7 @@ impl reads_server::Reads for Script {
             producer: PRODUCER.to_vec(),
             instance_metadata: matches!(self, Self::Metadata(_)),
             list_local_accounts: false,
+            list_pending_access_requests: matches!(self, Self::PendingAccess(true)),
         });
         response.extensions_mut().insert(ScriptedCapabilities);
         Ok(response)

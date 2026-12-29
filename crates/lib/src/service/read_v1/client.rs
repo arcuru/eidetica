@@ -14,6 +14,7 @@ use crate::{
     backend::InstanceMetadata,
     database::DatabaseKey,
     state::{ReadContext, ReadScope},
+    sync::BootstrapRequest,
 };
 
 use super::{
@@ -30,15 +31,17 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(35);
 const STREAM_WINDOW: u32 = wire::MESSAGE_BYTES as u32;
 
 /// Client of a v1 Unix endpoint. No login, credential bundle or signer is
-/// stored in the connection. Capture and account listing prove their supplied keys.
+/// stored in the connection. Capture and local admin calls prove their supplied keys.
 #[derive(Clone)]
 pub struct ReadClient {
     rpc: ReadsClient<framing::CheckedChannel>,
     unary_rpc: ReadsClient<framing::CheckedChannel>,
     admin: wire::local_admin_client::LocalAdminClient<framing::CheckedChannel>,
+    access: wire::access_requests_client::AccessRequestsClient<framing::CheckedChannel>,
     producer: [u8; 16],
     instance_metadata: bool,
     list_local_accounts: bool,
+    list_pending_access_requests: bool,
 }
 
 impl ReadClient {
@@ -87,10 +90,12 @@ impl ReadClient {
         Ok(Self {
             rpc: rpc_for(framing::checked),
             unary_rpc,
+            access: super::access_requests::client(channel.clone()),
             admin: super::local_admin::client(channel),
             producer,
             instance_metadata: capabilities.instance_metadata,
             list_local_accounts: capabilities.list_local_accounts,
+            list_pending_access_requests: capabilities.list_pending_access_requests,
         })
     }
 
@@ -102,6 +107,20 @@ impl ReadClient {
             return Err(ReadError::Unsupported);
         }
         super::local_admin::list(self.admin.clone(), self.producer, key).await
+    }
+
+    /// List one target's pending access requests with a caller-held current Admin key.
+    /// Requires daemon-side Sync. No login, grant, decision or legacy fallback.
+    /// Returns the full native result only after clean completion.
+    pub async fn list_pending_access_requests(
+        &self,
+        target: &ID,
+        key: &PrivateKey,
+    ) -> Result<Vec<(String, BootstrapRequest)>, ReadError> {
+        if !self.list_pending_access_requests {
+            return Err(ReadError::Unsupported);
+        }
+        super::access_requests::list(self.access.clone(), self.producer, target, key).await
     }
 
     /// Read public metadata from the pinned serving incarnation without login.

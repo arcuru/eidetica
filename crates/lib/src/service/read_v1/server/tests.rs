@@ -234,6 +234,7 @@ async fn challenge(instance: Instance, accept: bool) -> Call {
         producer: [1; 16],
         metadata_calls: None,
         list_local_accounts: false,
+        list_pending_access_requests: false,
         metadata_lookups: Default::default(),
         reads: Arc::new(Semaphore::new(ACTIVE_READS)),
         admission: Some(Arc::new(move |_, _| {
