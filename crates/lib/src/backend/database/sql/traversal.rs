@@ -813,6 +813,8 @@ pub async fn get_tree_from_tips(
             }
             .into());
         };
+        #[cfg(all(test, unix, feature = "sqlite", feature = "service-read-v1"))]
+        super::test_loads::body(bytes.len());
         let entry: Entry =
             serde_ipld_dagcbor::from_slice(&bytes).map_err(|e| BackendError::SqlxError {
                 reason: format!("CBOR deserialization failed: {e}"),
@@ -904,6 +906,8 @@ pub async fn store_at(
         let id = ID::parse(&id)?;
         validate_store_height(&id, tree, store, in_tree, height)?;
         let bytes = bytes.ok_or(BackendError::EntryNotFound { id })?;
+        #[cfg(all(test, unix, feature = "sqlite", feature = "service-read-v1"))]
+        super::test_loads::body(bytes.len());
         let entry: Entry =
             serde_ipld_dagcbor::from_slice(&bytes).map_err(|e| BackendError::SqlxError {
                 reason: format!("CBOR deserialization failed: {e}"),

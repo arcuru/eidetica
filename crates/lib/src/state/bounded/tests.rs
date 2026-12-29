@@ -13,6 +13,9 @@ use crate::{
     store::DocStore,
 };
 
+#[cfg(feature = "sqlite")]
+pub(super) mod cold;
+
 fn limits() -> CaptureLimits {
     CaptureLimits {
         max_tips: 8,
