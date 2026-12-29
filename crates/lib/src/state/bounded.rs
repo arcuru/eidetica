@@ -126,6 +126,10 @@ impl CaptureBudget {
         let mut heights = HashMap::new();
         while let Some(id) = pending.pop() {
             self.checkpoint()?;
+            #[cfg(all(test, feature = "sqlite"))]
+            if self.0.max_entries == 0 {
+                tests::cold::ENTRY_LIMIT.set(true);
+            }
             charge(&mut self.0.max_entries, 1)?;
             let (entry, size) = backend
                 .get_bounded(&id, self.0.max_bytes)

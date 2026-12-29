@@ -670,6 +670,10 @@ pub(super) async fn get_bounded(
 ) -> Result<(Entry, usize)> {
     let row = fetch_bounded_entry_bytes(backend, id, max_bytes).await?;
     let (bytes,) = row.ok_or_else(|| BackendError::EntryNotFound { id: id.clone() })?;
+    #[cfg(all(test, unix, feature = "sqlite", feature = "service-read-v1"))]
+    if bytes.is_none() {
+        super::test_loads::rejected(max_bytes);
+    }
     let bytes = bytes.ok_or(BackendError::EntryTooLarge { max_bytes })?;
     Ok((decode_entry(&bytes)?, bytes.len()))
 }
@@ -693,6 +697,8 @@ async fn fetch_bounded_entry_bytes(
 }
 
 fn decode_entry(bytes: &[u8]) -> Result<Entry> {
+    #[cfg(all(test, unix, feature = "sqlite", feature = "service-read-v1"))]
+    super::test_loads::body(bytes.len());
     serde_ipld_dagcbor::from_slice(bytes).map_err(|e| {
         BackendError::SqlxError {
             reason: format!("CBOR deserialization failed: {e}"),

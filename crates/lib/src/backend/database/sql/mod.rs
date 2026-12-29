@@ -31,6 +31,8 @@ mod sqlite_cache;
 #[cfg(all(test, feature = "sqlite", unix))]
 mod sqlite_ownership_tests;
 mod storage;
+#[cfg(all(test, unix, feature = "sqlite", feature = "service-read-v1"))]
+pub(crate) mod test_loads;
 mod traversal;
 mod verified;
 
