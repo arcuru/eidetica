@@ -138,6 +138,74 @@ async fn pending_child_keeps_verified_store_selection_off_history() -> Result<()
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct DropOwnerClock {
+    clock: crate::FixedClock,
+    owner: Mutex<Option<Instance>>,
+}
+
+impl crate::Clock for DropOwnerClock {
+    fn now_millis(&self) -> u64 {
+        drop(self.owner.lock().unwrap().take());
+        self.clock.now_millis()
+    }
+
+    fn now_rfc3339(&self) -> String {
+        self.clock.now_rfc3339()
+    }
+}
+
+#[tokio::test]
+async fn test_commit_retains_instance_acquired_during_construction() {
+    let clock = Arc::new(DropOwnerClock::default());
+    let (instance, _) = Instance::create_backend_with_clock(
+        Box::new(InMemory::new()),
+        clock.clone(),
+        crate::NewAccount::passwordless("admin"),
+    )
+    .await
+    .unwrap();
+    let (key, _) = generate_keypair();
+    let db = Database::create(&instance, key, Doc::new()).await.unwrap();
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_settings()
+        .unwrap()
+        .set_entry_timestamps(true)
+        .await
+        .unwrap();
+    // Timestamping reads the clock after build_entry has upgraded the weak
+    // handle. Surrender the only external owner at that exact point.
+    *clock.owner.lock().unwrap() = Some(instance);
+    let result = tx.commit().await;
+    assert!(clock.owner.lock().unwrap().is_none());
+    let id = result.unwrap();
+    assert_eq!(db.ops().get(&id).await.unwrap().id(), id);
+    assert!(db.instance().is_err());
+}
+
+#[tokio::test]
+async fn test_prepare_entry_does_not_persist() {
+    let (_instance, db) = test_database().await;
+    let before = db.snapshot().await.unwrap();
+    let tx = db.new_transaction().await.unwrap();
+    tx.get_store::<DocStore>("notes")
+        .await
+        .unwrap()
+        .set("key", "value")
+        .await
+        .unwrap();
+    let entry = tx.prepare_entry().await.unwrap();
+    assert!(entry.auth().signature.is_some());
+    assert!(
+        db.ops()
+            .get(entry.id_ref())
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert_eq!(db.snapshot().await.unwrap(), before);
+}
+
 /// Test that corrupted auth configuration prevents commit
 ///
 /// Validates that transactions reject changes that would corrupt the auth configuration,

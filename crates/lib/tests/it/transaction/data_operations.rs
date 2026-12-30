@@ -4,9 +4,11 @@
 //! deletes, nested values, and staging isolation.
 
 use eidetica::{
-    Snapshot,
+    Error, Snapshot,
+    auth::crypto::verify_entry_signature,
+    backend::BackendError,
     constants::SETTINGS,
-    crdt::{Doc, doc::Value},
+    crdt::{Codec, Doc, doc::Value},
     store::DocStore,
 };
 
@@ -149,6 +151,47 @@ async fn test_transaction_staged_data_isolation() {
 
     assert_dict_value(&store4, "key1", "staged_value").await;
     assert_dict_value(&store4, "key2", "new_staged").await;
+}
+
+#[tokio::test]
+async fn test_prepare_entry_signs_staged_changes_without_persisting() -> eidetica::Result<()> {
+    let (_instance, tree, key) = setup_tree_with_user_key_local().await;
+    let before = tree.snapshot().await?;
+    let tx = tree.new_transaction_at(&before).await?;
+    tx.get_store::<DocStore>("data")
+        .await?
+        .set("prepared", "staged value")
+        .await?;
+
+    let entry = tx.prepare_entry().await?;
+    verify_entry_signature(&entry, &key)?;
+    assert_eq!(entry.parents()?, before.tips());
+    let delta = Doc::decode(entry.data("data")?)?;
+    assert_eq!(
+        delta.get("prepared").and_then(Value::as_text),
+        Some("staged value")
+    );
+    let prepared_id = entry.id();
+    assert!(matches!(
+        tree.get_entry(&prepared_id).await,
+        Err(Error::Backend(err))
+            if matches!(err.as_ref(), BackendError::EntryNotFound { id } if id == &prepared_id)
+    ));
+    assert_eq!(tree.snapshot().await?, before);
+
+    let tx = tree.new_transaction().await?;
+    tx.get_store::<DocStore>("data")
+        .await?
+        .set("committed", "persisted value")
+        .await?;
+    let committed_id = tx.commit().await?;
+    verify_entry_signature(&tree.get_entry(&committed_id).await?, &key)?;
+    assert_eq!(tree.snapshot().await?.tips(), &[committed_id]);
+    let reader = tree.new_transaction().await?;
+    let store = reader.get_store::<DocStore>("data").await?;
+    assert_dict_value(&store, "committed", "persisted value").await;
+    assert_key_not_found(store.get("prepared").await);
+    Ok(())
 }
 
 #[tokio::test]

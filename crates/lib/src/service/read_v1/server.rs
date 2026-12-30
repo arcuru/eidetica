@@ -1,17 +1,27 @@
 use std::{
+    future::Future,
+    io::{self, IoSlice},
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
 use futures_util::Stream;
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::UnixStream,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout_at},
+    time::{Instant, Sleep, sleep, sleep_until, timeout_at},
 };
-use tonic::{Request, Response, Status, Streaming, body::Body, codegen::http, transport::Server};
+use tonic::{
+    Request, Response, Status, Streaming,
+    body::Body,
+    codegen::http,
+    transport::{Server, server::Connected},
+};
 use tower::util::MapRequestLayer;
 
 use crate::{
@@ -21,24 +31,34 @@ use crate::{
     state::{StateAdmission, StateError, StateReader, bounded::CaptureLimits},
 };
 
-use super::{ReadError, client::framing::CheckedBody, wire::*};
+use super::{
+    CALL_SLACK, PROOF_TIMEOUT, ReadError,
+    client::framing::CheckedBody,
+    submit::{self, SubmitService},
+    wire::*,
+};
 
 #[cfg(test)]
 mod tests;
 
-const PROOF_TIMEOUT: Duration = Duration::from_secs(3);
 const WORK_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(303);
+// Query, signature and half-close each have their own input wait.
+pub(super) const READ_CALL_TIMEOUT: Duration = Duration::from_secs(
+    3 * PROOF_TIMEOUT.as_secs() + WORK_TIMEOUT.as_secs() + CALL_SLACK.as_secs(),
+);
 const CAPTURE_ENTRIES: usize = 2048;
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const CAPTURE_DISCOVERED: usize = 8192;
 // Counts main and Settings edges, including across committed delegation hops.
 const CAPTURE_EDGES: usize = 8192;
 
-/// Owner of a distinct, read-only Unix socket. Uses the same path, locking and
+/// Owner of a distinct Unix socket, read-only by default. Uses the same path, locking and
 /// permission rules as the existing local service; does not open another backend.
 pub struct ReadServer {
     socket: BoundSocket,
     service: ReadService,
+    pub(super) submissions: Option<SubmitService>,
 }
 
 impl ReadServer {
@@ -47,12 +67,8 @@ impl ReadServer {
         instance.require_local_engine()?;
         Ok(Self {
             socket: BoundSocket::bind(path.into()).await?,
-            service: ReadService {
-                instance,
-                producer: *uuid::Uuid::new_v4().as_bytes(),
-                reads: Arc::new(Semaphore::new(ACTIVE_READS)),
-                admission: None,
-            },
+            service: ReadService::new(instance, *uuid::Uuid::new_v4().as_bytes(), false),
+            submissions: None,
         })
     }
 
@@ -62,32 +78,55 @@ impl ReadServer {
         self
     }
 
-    /// Serve until the shutdown watch changes or is dropped.
+    /// Enable transport of signed Entries. The daemon verifies the Entry's
+    /// own authority independently of the transport signer and Capture policy.
+    pub fn with_signed_submission(mut self) -> Self {
+        self.submissions = Some(SubmitService::new(
+            self.service.instance.clone(),
+            self.service.producer,
+        ));
+        self
+    }
+
+    /// Serve until the shutdown watch changes or is dropped. After a graceful
+    /// transport shutdown, wait for any started Submit admissions and their hooks.
     pub async fn run(
-        self,
+        mut self,
         mut shutdown: watch::Receiver<()>,
     ) -> Result<(), tonic::transport::Error> {
+        let slots = self.submissions.as_ref().map(SubmitService::slots);
+        self.service.submissions = slots.is_some();
+        let drain = if self.service.submissions {
+            submit::CALL_TIMEOUT
+        } else {
+            READ_CALL_TIMEOUT
+        };
         let incoming = async_stream::stream! {
             loop {
-                yield self.socket.listener.accept().await.map(|(socket, _)| socket);
+                yield self.socket.listener.accept().await.map(|(socket, _)| Connection {
+                    socket,
+                    hard_stop: Box::pin(sleep(CONNECTION_LIFETIME)),
+                });
             }
         };
         Server::builder()
             .max_concurrent_streams(16)
-            .max_connection_age(Duration::from_secs(300))
-            .max_connection_age_grace(PROOF_TIMEOUT)
+            // Tonic 0.14.9 skips GOAWAY if max_connection_age_grace is set.
+            // Start draining one call budget before the independent socket cap.
+            .max_connection_age(CONNECTION_LIFETIME - drain)
             .layer(MapRequestLayer::new(|request: http::Request<Body>| {
                 request.map(checked_request_body)
             }))
-            .add_service(
-                reads_server::ReadsServer::new(self.service)
-                    .max_decoding_message_size(MESSAGE_BYTES)
-                    .max_encoding_message_size(MESSAGE_BYTES),
-            )
+            .add_optional_service(self.submissions.map(SubmitService::rpc))
+            .add_service(self.service.rpc())
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = shutdown.changed().await;
             })
-            .await
+            .await?;
+        if let Some(slots) = slots {
+            SubmitService::drain(slots).await;
+        }
+        Ok(())
     }
 }
 
@@ -95,13 +134,119 @@ fn checked_request_body(body: Body) -> Body {
     Body::new(CheckedBody::request(body))
 }
 
+struct Connection {
+    socket: UnixStream,
+    hard_stop: Pin<Box<Sleep>>,
+}
+
+impl Connection {
+    fn check_deadline(&mut self, cx: &mut TaskContext<'_>) -> io::Result<()> {
+        if self.hard_stop.as_mut().poll(cx).is_ready() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "v1 connection drain expired",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Connected for Connection {
+    type ConnectInfo = <UnixStream as Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.socket.connect_info()
+    }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check_deadline(cx)?;
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check_deadline(cx)?;
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.check_deadline(cx)?;
+        Pin::new(&mut self.socket).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.check_deadline(cx)?;
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn v1_connection_hard_stop_interrupts_pending_io() {
+    use tokio::io::AsyncReadExt;
+
+    let (socket, _open_peer) = UnixStream::pair().unwrap();
+    let lifetime = Duration::from_secs(1);
+    let mut connection = Connection {
+        socket,
+        hard_stop: Box::pin(sleep(lifetime)),
+    };
+    let error = tokio::time::timeout(lifetime * 2, connection.read_u8())
+        .await
+        .expect("connection must wake pending IO at the hard stop")
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
 type ReadFrames = Pin<Box<dyn Stream<Item = Result<ReadFrame, Status>> + Send>>;
 
-struct ReadService {
+pub(super) struct ReadService {
     instance: Instance,
     producer: [u8; 16],
     reads: Arc<Semaphore>,
     admission: Option<Arc<StateAdmission>>,
+    submissions: bool,
+}
+
+impl ReadService {
+    pub(super) fn new(instance: Instance, producer: [u8; 16], submissions: bool) -> Self {
+        Self {
+            instance,
+            producer,
+            reads: Arc::new(Semaphore::new(ACTIVE_READS)),
+            admission: None,
+            submissions,
+        }
+    }
+
+    pub(super) fn rpc(self) -> reads_server::ReadsServer<Self> {
+        reads_server::ReadsServer::new(self)
+            .max_decoding_message_size(MESSAGE_BYTES)
+            .max_encoding_message_size(MESSAGE_BYTES)
+    }
 }
 
 #[tonic::async_trait]
@@ -115,6 +260,16 @@ impl reads_server::Reads for ReadService {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: self.producer.to_vec(),
+            submit_entry_bytes: if self.submissions {
+                SUBMIT_ENTRY_BYTES as u32
+            } else {
+                0
+            },
+            submit_chunk_bytes: if self.submissions {
+                SUBMIT_CHUNK_BYTES as u32
+            } else {
+                0
+            },
         }))
     }
 
@@ -136,7 +291,7 @@ impl reads_server::Reads for ReadService {
         let producer = self.producer;
         let query_lease = InputLease::new(permit);
         let response = async_stream::try_stream! {
-            let query = match query_lease.next_input(&mut input).await? {
+            let query = match next_read_input(&query_lease, &mut input).await? {
                 Some(read_input::Frame::Query(q)) => q,
                 _ => Err(Status::invalid_argument("expected read query"))?,
             };
@@ -147,7 +302,7 @@ impl reads_server::Reads for ReadService {
             let challenge = Challenge { producer: producer.to_vec(), nonce: generate_challenge() };
             let proof_lease = InputLease::new(query_lease.take()?);
             yield frame(read_frame::Frame::Challenge(challenge.clone()));
-            let signature = match proof_lease.next_input(&mut input).await? {
+            let signature = match next_read_input(&proof_lease, &mut input).await? {
                 Some(read_input::Frame::Signature(signature)) => signature,
                 _ => Err(Status::invalid_argument("expected proof"))?,
             };
@@ -157,7 +312,7 @@ impl reads_server::Reads for ReadService {
                 yield failure(ReadError::Denied)?;
                 return;
             }
-            if proof_lease.next_input(&mut input).await?.is_some() {
+            if next_read_input(&proof_lease, &mut input).await?.is_some() {
                 Err(Status::invalid_argument("request must end after proof"))?;
             }
             drop(input);
@@ -182,14 +337,14 @@ impl reads_server::Reads for ReadService {
 
 // Output flow control can stop polling the response while it owns a slot.
 // Only permit expiry runs separately; request and backend work stay in the stream.
-struct InputLease {
+pub(super) struct InputLease {
     permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     deadline: Instant,
     timer: JoinHandle<()>,
 }
 
 impl InputLease {
-    fn new(permit: OwnedSemaphorePermit) -> Self {
+    pub(super) fn new(permit: OwnedSemaphorePermit) -> Self {
         let permit = Arc::new(Mutex::new(Some(permit)));
         let deadline = Instant::now() + PROOF_TIMEOUT;
         let weak = Arc::downgrade(&permit);
@@ -213,23 +368,17 @@ impl InputLease {
         Ok(())
     }
 
-    async fn next_input(
+    pub(super) async fn next_message<M>(
         &self,
-        input: &mut Streaming<ReadInput>,
-    ) -> Result<Option<read_input::Frame>, Status> {
+        input: &mut Streaming<M>,
+    ) -> Result<Option<M>, Status> {
         self.check_deadline()?;
         let message = timeout_at(self.deadline, input.message()).await;
         self.check_deadline()?;
-        message
-            .map_err(|_| proof_timed_out())??
-            .map(|m| {
-                m.frame
-                    .ok_or_else(|| Status::invalid_argument("unknown input frame"))
-            })
-            .transpose()
+        message.map_err(|_| proof_timed_out())?
     }
 
-    fn take(self) -> Result<OwnedSemaphorePermit, Status> {
+    pub(super) fn take(self) -> Result<OwnedSemaphorePermit, Status> {
         let mut permit = self.permit.lock().unwrap();
         self.check_deadline()?;
         permit.take().ok_or_else(proof_timed_out)
@@ -244,7 +393,21 @@ impl Drop for InputLease {
 }
 
 fn proof_timed_out() -> Status {
-    Status::deadline_exceeded("read proof timed out")
+    Status::deadline_exceeded("request proof timed out")
+}
+
+async fn next_read_input(
+    lease: &InputLease,
+    input: &mut Streaming<ReadInput>,
+) -> Result<Option<read_input::Frame>, Status> {
+    lease
+        .next_message(input)
+        .await?
+        .map(|m| {
+            m.frame
+                .ok_or_else(|| Status::invalid_argument("unknown input frame"))
+        })
+        .transpose()
 }
 
 fn frame(frame: read_frame::Frame) -> ReadFrame {

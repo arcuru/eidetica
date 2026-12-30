@@ -53,6 +53,35 @@ pub(super) fn query(key: &DatabaseKey, database: &ID) -> Query {
     }
 }
 
+// Closing the sender supplies request end independently of response polling.
+pub(super) type InputFrame = Result<Frame<Bytes>, Status>;
+pub(super) struct RequestBody(pub(super) mpsc::Receiver<InputFrame>);
+
+impl HttpBody for RequestBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        self.0.poll_recv(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_closed() && self.0.is_empty()
+    }
+}
+
+pub(super) fn grpc_data(message: impl prost::Message) -> Bytes {
+    let len = message.encoded_len();
+    let mut bytes = Vec::with_capacity(5 + len);
+    bytes.push(0);
+    bytes.extend_from_slice(&(len as u32).to_be_bytes());
+    message.encode(&mut bytes).unwrap();
+    bytes.into()
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Script {
     Complete,
@@ -183,6 +212,7 @@ impl reads_server::Reads for Script {
         Ok(Response::new(Capabilities {
             revision: REVISION,
             producer: PRODUCER.to_vec(),
+            ..Default::default()
         }))
     }
 

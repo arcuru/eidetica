@@ -117,6 +117,8 @@ mod service;
 mod service_daemon_sync;
 #[cfg(all(unix, feature = "service-read-v1"))]
 mod service_read_v1;
+#[cfg(all(unix, feature = "service-read-v1"))]
+mod service_submit_v1;
 #[cfg(all(unix, feature = "service"))]
 mod service_ticket_join;
 mod state;
