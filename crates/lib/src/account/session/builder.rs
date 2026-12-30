@@ -66,6 +66,7 @@ pub struct DatabaseBuilder<'u> {
     settings: Doc,
     key_policy: KeyPolicy,
     store_inits: Vec<(String, StoreInit)>,
+    reference: Option<(String, String)>,
 }
 
 impl<'u> DatabaseBuilder<'u> {
@@ -75,6 +76,7 @@ impl<'u> DatabaseBuilder<'u> {
             settings: Doc::new(),
             key_policy: KeyPolicy::AutoGenerate { label: None },
             store_inits: Vec::new(),
+            reference: None,
         }
     }
 
@@ -111,6 +113,18 @@ impl<'u> DatabaseBuilder<'u> {
         self
     }
 
+    /// Link the new database from this session's Account after creation.
+    ///
+    /// [`Self::build`] validates the alias and checks current accepted Account
+    /// Auth before generating a key or writing genesis. After creation and
+    /// local tracking, it sets the reference as an ordinary CRDT overwrite.
+    /// This is not a reservation, create-if-absent, or atomic operation across
+    /// databases. Calling this again replaces the builder's pending link.
+    pub fn with_reference(mut self, namespace: impl Into<String>, name: impl Into<String>) -> Self {
+        self.reference = Some((namespace.into(), name.into()));
+        self
+    }
+
     /// Register a store named `name` and run `init` against it inside the
     /// genesis transaction. The closure body uses the Store's normal write
     /// API. Pass a no-op closure to register an empty store.
@@ -138,9 +152,13 @@ impl<'u> DatabaseBuilder<'u> {
 
     /// Resolve the key, run every store initializer inside a single genesis
     /// transaction, commit, then perform the account-side tracking write.
+    /// If [`Self::with_reference`] was set, write the reference after tracking.
+    /// Otherwise the new database is unlinked.
     /// Returns the new database and the public key it was created with.
-    /// If setup fails after genesis, [`crate::Error::DatabaseCreation`] retains
-    /// the committed root and underlying failure. See
+    /// If setup or linking fails after genesis is acknowledged,
+    /// [`crate::Error::DatabaseCreation`] retains the known committed root and
+    /// underlying failure. A lost genesis acknowledgment does not provide a
+    /// known ID through this error. See
     /// [`AccountSession::create_database_with_init`] for the creation contract.
     pub async fn build(self) -> Result<(Database, PublicKey)> {
         let DatabaseBuilder {
@@ -148,6 +166,7 @@ impl<'u> DatabaseBuilder<'u> {
             settings,
             key_policy,
             store_inits,
+            reference,
         } = self;
 
         // Reject duplicate store names before doing any work.
@@ -156,6 +175,10 @@ impl<'u> DatabaseBuilder<'u> {
             if !seen.insert(name.as_str()) {
                 return Err(AccountError::DuplicateBuilderStore { name: name.clone() }.into());
             }
+        }
+
+        if let Some((namespace, name)) = &reference {
+            user.check_reference_write(namespace, name).await?;
         }
 
         // Resolve the signing key.
@@ -174,6 +197,12 @@ impl<'u> DatabaseBuilder<'u> {
                 Ok(())
             })
             .await?;
+
+        if let Some((namespace, name)) = reference {
+            user.set_reference(&namespace, &name, database.root_id())
+                .await
+                .map_err(|error| error.after_database_creation(database.root_id()))?;
+        }
 
         Ok((database, key_id))
     }

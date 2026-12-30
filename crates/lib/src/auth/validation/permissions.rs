@@ -5,9 +5,9 @@
 
 use std::collections::BTreeSet;
 
-use super::{delegation::DelegationResolver, indexed::IndexedAuthority};
+use super::{delegation::DelegationResolver, floors::DerivedFloors, indexed::IndexedAuthority};
 use crate::{
-    Error, Result,
+    Error, ID, Result, Snapshot,
     auth::{
         crypto::PublicKey,
         errors::AuthError,
@@ -40,11 +40,30 @@ pub async fn resolve_identity_permission(
     auth_settings: &AuthSettings,
     instance: Option<&crate::Instance>,
 ) -> Result<Permission> {
+    resolve_live_permission(pubkey, identity, auth_settings, instance, LiveMode::Live).await
+}
+
+pub(crate) enum LiveMode<'a> {
+    Live,
+    /// Require a valid signing identity at the same cut as the live Auth read.
+    WriteCheck {
+        tree: &'a ID,
+        cut: &'a Snapshot,
+    },
+}
+
+pub(crate) async fn resolve_live_permission(
+    pubkey: &PublicKey,
+    identity: &SigKey,
+    auth_settings: &AuthSettings,
+    instance: Option<&crate::Instance>,
+    mode: LiveMode<'_>,
+) -> Result<Permission> {
     resolve_permission(
         pubkey,
         identity,
         auth_settings,
-        Authority::Current(instance),
+        Authority::Current(instance, mode),
     )
     .await
 }
@@ -76,7 +95,7 @@ pub(crate) async fn resolve_indexed_identity_permission(
 }
 
 pub(crate) enum Authority<'a, 'b> {
-    Current(Option<&'a crate::Instance>),
+    Current(Option<&'a crate::Instance>, LiveMode<'a>),
     Committed(&'a crate::Instance),
     Indexed(&'a mut IndexedAuthority<'b>),
     #[cfg(all(unix, feature = "service-read-v1"))]
@@ -90,6 +109,22 @@ pub(crate) async fn resolve_permission(
     authority: Authority<'_, '_>,
 ) -> Result<Permission> {
     match identity {
+        SigKey::Direct { hint }
+            if matches!(
+                authority,
+                Authority::Current(_, LiveMode::WriteCheck { .. })
+            ) =>
+        {
+            // The reference Entry will use this exact hint. Unlike a live
+            // read, an unlisted direct signer cannot inherit the global grant.
+            let candidates = auth_settings.resolve_hint(hint)?;
+            select_effective_permission(&candidates, pubkey).ok_or_else(|| {
+                AuthError::PermissionDenied {
+                    reason: "no active grant for the configured signing key and hint".to_string(),
+                }
+                .into()
+            })
+        }
         SigKey::Direct { hint } if hint.is_global() => {
             if let Some(embedded_pubkey) = &hint.pubkey
                 && *embedded_pubkey != *pubkey
@@ -152,22 +187,61 @@ pub(crate) async fn resolve_permission(
             let legacy_error = |e| AuthError::InvalidAuthConfiguration {
                 reason: format!("Delegation resolution failed: {e}"),
             };
+            let no_signer = || AuthError::SigningKeyMismatch {
+                reason: format!("no active resolved delegation key matches pubkey '{pubkey}'"),
+            };
             let resolved_auths = match authority {
                 Authority::Committed(instance) => resolver
                     .resolve_committed_delegation_path(path, hint, auth_settings, instance)
                     .await
                     .map_err(legacy_error)?,
-                Authority::Current(instance) => resolver
-                    .resolve_live_delegation_path(
-                        path,
-                        hint,
-                        auth_settings,
-                        instance.ok_or_else(|| AuthError::DatabaseRequired {
-                            operation: "live delegated access".to_string(),
-                        })?,
-                    )
-                    .await
-                    .map_err(legacy_error)?,
+                Authority::Current(instance, mode) => {
+                    let instance = instance.ok_or_else(|| AuthError::DatabaseRequired {
+                        operation: "live delegated access".to_string(),
+                    })?;
+                    let map_error = |error: Error| {
+                        // Missing history and invalid proofs keep the legacy mapping.
+                        if matches!(mode, LiveMode::WriteCheck { .. }) && error.is_io_error() {
+                            error
+                        } else {
+                            legacy_error(error).into()
+                        }
+                    };
+                    let live = resolver
+                        .resolve_live_delegation_path(path, hint, auth_settings, instance)
+                        .await
+                        .map_err(map_error)?;
+                    if let LiveMode::WriteCheck { tree, cut } = mode {
+                        let permission =
+                            select_effective_permission(&live, pubkey).ok_or_else(no_signer)?;
+                        if !permission.can_write() {
+                            return Ok(permission);
+                        }
+                        // Live authority ignores claimed tips. The reference Entry
+                        // will use them verbatim and inherit the cut's floors.
+                        let mut floors = DerivedFloors::at_verified_cut(
+                            instance.require_local_engine()?,
+                            tree,
+                            cut,
+                        )
+                        .await
+                        .map_err(map_error)?;
+                        let proof = resolver
+                            .resolve_delegation_path_for_entry(
+                                path,
+                                hint,
+                                auth_settings,
+                                instance,
+                                &mut floors,
+                            )
+                            .await
+                            .map_err(map_error)?;
+                        let proof_permission =
+                            select_effective_permission(&proof, pubkey).ok_or_else(no_signer)?;
+                        return Ok(permission.min(proof_permission));
+                    }
+                    live
+                }
                 Authority::Indexed(indexed) => {
                     resolver
                         .resolve_indexed_delegation_path(path, hint, auth_settings, indexed)
@@ -189,11 +263,7 @@ pub(crate) async fn resolve_permission(
                     })?,
             };
 
-            select_effective_permission(&resolved_auths, pubkey).ok_or_else(|| {
-                Error::Auth(Box::new(AuthError::SigningKeyMismatch {
-                    reason: format!("no active resolved delegation key matches pubkey '{pubkey}'"),
-                }))
-            })
+            Ok(select_effective_permission(&resolved_auths, pubkey).ok_or_else(no_signer)?)
         }
     }
 }

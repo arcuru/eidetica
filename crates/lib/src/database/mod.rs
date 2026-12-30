@@ -22,7 +22,10 @@ use crate::{
         errors::AuthError,
         settings::AuthSettings,
         types::{AuthKey, Permission, SigKey},
-        validation::AuthValidator,
+        validation::{
+            AuthValidator,
+            permissions::{LiveMode, resolve_live_permission},
+        },
     },
     backend::VerificationStatus,
     constants::{ROOT, SETTINGS},
@@ -622,8 +625,13 @@ impl Database {
     /// Returns the effective permission for the validated key. Callers wanting
     /// to fail fast on an invalid key should call
     /// [`current_permission`](Self::current_permission), which wraps this.
-    async fn validate_key(&self, key: &DatabaseKey) -> Result<Permission> {
-        let auth_settings = self.live_auth_settings().await?;
+    async fn validate_key(
+        &self,
+        key: &DatabaseKey,
+        snapshot: &Snapshot,
+        mode: LiveMode<'_>,
+    ) -> Result<Permission> {
+        let auth_settings = self.auth_settings_at(snapshot).await?;
         let actual_pubkey = key.public_key();
         let instance = match key.identity() {
             // Delegation resolution needs an Instance for cross-tree lookups;
@@ -631,11 +639,12 @@ impl Database {
             SigKey::Delegation { .. } => Some(self.instance()?),
             _ => None,
         };
-        crate::auth::validation::permissions::resolve_identity_permission(
+        resolve_live_permission(
             &actual_pubkey,
             key.identity(),
             &auth_settings,
             instance.as_ref(),
+            mode,
         )
         .await
     }
@@ -643,9 +652,9 @@ impl Database {
     /// Live authority ignores diagnostic read scopes and verification's raw view.
     /// Pin the accepted frontier before reading settings; never cache a permission
     /// verdict or recursively verify another database under the caller's lock.
-    pub(crate) async fn live_auth_settings(&self) -> Result<AuthSettings> {
+    pub(crate) async fn live_auth_snapshot(&self) -> Result<Snapshot> {
         let instance = self.instance()?;
-        let snapshot = match instance.backend().local_engine() {
+        match instance.backend().local_engine() {
             Some(backend) => {
                 // Preserve access-time verification of completed local writes
                 // (including retries after interrupted status publication), but
@@ -653,10 +662,14 @@ impl Database {
                 if !auto_verify_suppressed() {
                     self.snapshot().await?;
                 }
-                backend.verified_snapshot(self.root_id()).await?
+                backend.verified_snapshot(self.root_id()).await
             }
-            None => self.snapshot().await?, // The service returns its Verified frontier.
-        };
+            None => self.snapshot().await, // The service returns its Verified frontier.
+        }
+    }
+
+    pub(crate) async fn live_auth_settings(&self) -> Result<AuthSettings> {
+        let snapshot = self.live_auth_snapshot().await?;
         self.auth_settings_at(&snapshot).await
     }
 
@@ -1759,13 +1772,52 @@ impl Database {
     /// # }
     /// ```
     pub async fn current_permission(&self) -> Result<Permission> {
-        let key = self
-            .key
-            .as_ref()
-            .ok_or(AuthError::InvalidAuthConfiguration {
+        let key = self.configured_key()?;
+        let snapshot = self.live_auth_snapshot().await?;
+        self.validate_key(key, &snapshot, LiveMode::Live).await
+    }
+
+    fn configured_key(&self) -> Result<&DatabaseKey> {
+        self.key.as_ref().ok_or_else(|| {
+            AuthError::InvalidAuthConfiguration {
                 reason: "No signing key configured for this database".to_string(),
-            })?;
-        self.validate_key(key).await
+            }
+            .into()
+        })
+    }
+
+    /// Check current Write authority and the exact signing identity on this handle.
+    pub(crate) async fn check_write_permission(&self) -> Result<()> {
+        let key = self.configured_key()?;
+        // On a service, resolve live delegation on the daemon, not by reading
+        // other trees under the client's connection-wide login identity.
+        #[cfg(all(unix, feature = "service"))]
+        if let Some(conn) = self.ops().remote_connection() {
+            return conn.check_write_permission(self.root.clone(), key).await;
+        }
+
+        let cut = self.live_auth_snapshot().await?;
+        if !self
+            .validate_key(
+                key,
+                &cut,
+                LiveMode::WriteCheck {
+                    tree: &self.root,
+                    cut: &cut,
+                },
+            )
+            .await?
+            .can_write()
+        {
+            return Err(AuthError::PermissionDenied {
+                reason: format!(
+                    "tree {}: configured signer not permitted for Write",
+                    self.root
+                ),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Reconstruct the `_settings` auth config an entry's signature is pinned

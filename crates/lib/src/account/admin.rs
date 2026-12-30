@@ -127,9 +127,10 @@ impl<'a> InstanceAdmin<'a> {
     /// ordinary CRDT writes, not distributed create-if-absent. Reuse this root
     /// on later installations rather than calling this method again.
     ///
-    /// Genesis, local login registration and linking are separate writes. If a
-    /// later step fails, [`crate::Error::created_database_id`] identifies the
-    /// known created root. A link error means login registration succeeded;
+    /// The Account Write preflight runs before creating the app key, genesis or
+    /// login. Genesis, login registration and linking are separate writes. If a
+    /// step fails after genesis is acknowledged, [`crate::Error::created_database_id`]
+    /// identifies the known created root. A late link error means login registration succeeded;
     /// after a transport error, read back login/reference state before retrying.
     pub async fn provision_owned_app(
         &self,
@@ -171,6 +172,9 @@ impl<'a> InstanceAdmin<'a> {
         {
             return Err(AccountError::InsufficientPermissions.into());
         }
+        self.user
+            .check_reference_write(ACCOUNT_REFERENCES, alias)
+            .await?;
         let tips = snapshot.into_tips();
         let signer = DatabaseKey::with_identity(
             owner.signing_key().clone(),

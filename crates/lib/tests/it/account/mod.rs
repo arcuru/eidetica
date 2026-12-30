@@ -12,6 +12,7 @@ mod key_management_tests;
 mod multi_account_tests;
 mod security_tests;
 
+mod reference_write_tests;
 mod root_reference_tests;
 
 mod credential_bundle_tests;

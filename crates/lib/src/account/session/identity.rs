@@ -18,6 +18,7 @@ impl AccountSession {
     /// Create an ordinary globally readable Identity with the chosen initial Admin.
     /// Stores its named Account reference separately from installation-local choices.
     /// Serialize first-time initialization: reference writes are ordinary CRDT writes.
+    /// Checks Account Write before genesis and again before linking.
     /// A later reference/tracking failure does not delete an already-created root.
     pub async fn create_identity(&mut self, name: &str, key_id: &PublicKey) -> Result<Identity> {
         Account::validate_reference_name(IDENTITY_REFERENCES, name)?;
@@ -28,6 +29,8 @@ impl AccountSession {
             .into());
         }
         let signer = self.acting_as(key_id, None)?;
+        self.check_reference_write(IDENTITY_REFERENCES, name)
+            .await?;
         let database = self
             .create_database_with_init(Doc::new(), key_id, async |tx| {
                 tx.get_settings()?
