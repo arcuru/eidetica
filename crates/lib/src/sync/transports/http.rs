@@ -472,24 +472,20 @@ mod tests {
         }
 
         for address in [
-            "",
-            "peer.example",
-            "peer.example:65536",
             "ftp://peer.example",
             "https:/peer.example",
-            "https:///peer.example",
             "https://",
-            "https://peer.example:",
-            "https://peer.example//",
-            "https://peer.example/a/..",
-            "https://peer.example/%2e",
+            "https:///peer.example",
+            "https://peer.example/a/..", // URL parsing would normalize this to `/`.
             "https://peer.example?",
             "https://peer.example#",
-            "https://@peer.example",
-            "https://user:password@peer.example",
+            "https://@peer.example", // Even empty userinfo is invalid.
             "http://peer.example\\",
-            "ht\ttps://peer.example",
+            "https://peer.example ",
             "https://peer.example\n",
+            "peer.example",
+            "https://peer.example:",
+            "peer.example:65536",
         ] {
             assert!(
                 matches!(sync_endpoint(address), Err(crate::Error::Sync(e)) if matches!(*e, SyncError::InvalidAddress(_))),

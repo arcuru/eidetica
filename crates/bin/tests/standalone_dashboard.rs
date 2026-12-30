@@ -1,14 +1,14 @@
 //! Process-boundary coverage. The same test can use the Nix-installed pair.
 #![cfg(unix)]
 
+#[path = "support/daemon.rs"]
+mod daemon;
+
 use std::{
-    ffi::OsString,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
+    ffi::OsString, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration,
 };
 
+use daemon::Installation;
 use eidetica::{
     Database, ID, Instance, NewAccount,
     auth::{AuthKey, AuthSettings, Permission, types::PermissionBounds},
@@ -37,33 +37,7 @@ fn dashboard_binary() -> OsString {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_eidetica-dashboard").into())
 }
 
-struct Installation {
-    directory: tempfile::TempDir,
-    native: PathBuf,
-}
-
 impl Installation {
-    async fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let this = Self {
-            native: directory.path().join("service.sock"),
-            directory,
-        };
-        let completed = this
-            .command()
-            .args(["daemon", "init", "--username", "alice", "--password", ALICE])
-            .output()
-            .await
-            .unwrap();
-        assert!(
-            completed.status.success(),
-            "daemon init failed: {}",
-            String::from_utf8_lossy(&completed.stderr)
-        );
-        this
-    }
-
     async fn seed_disabled_login(&self) {
         let path = self.directory.path().join("data/eidetica.db");
         let instance = Instance::connect(format!("sqlite://{}", path.display()))
@@ -92,37 +66,6 @@ impl Installation {
                 .await
                 .unwrap()
         );
-    }
-
-    fn command(&self) -> Command {
-        let mut cmd = Command::new(daemon_binary());
-        cmd.env("EIDETICA_BACKEND", "sqlite")
-            .env("EIDETICA_DATA_DIR", self.directory.path().join("data"))
-            .env("EIDETICA_CACHE_BACKEND", "inmemory")
-            .env("EIDETICA_CACHE_DIR", self.directory.path().join("cache"))
-            .env("EIDETICA_SOCKET", &self.native)
-            .env_remove("EIDETICA_DEVICE_KEY_DIR")
-            .env_remove("EIDETICA_DASHBOARD")
-            .env_remove("EIDETICA_SYNC_TICKETS")
-            .kill_on_drop(true);
-        cmd
-    }
-
-    async fn start(&self) -> Child {
-        let mut child = self
-            .command()
-            .arg("daemon")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        ready(&mut child, "Eidetica daemon listening on ").await;
-        child
-    }
-
-    async fn connect(&self) -> Instance {
-        Instance::connect(format!("unix://{}", self.native.display()))
-            .await
-            .unwrap()
     }
 
     async fn headless_write(&self, value: &str) -> ID {
@@ -261,9 +204,13 @@ fn generation(page: &str) -> &str {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standalone_packaged_login_browsing_and_restarts() {
-    let installation = Installation::new().await;
+    let installation = Installation::new(
+        daemon_binary(),
+        &["--username", "alice", "--password", ALICE],
+    )
+    .await;
     installation.seed_disabled_login().await;
-    let mut daemon = installation.start().await;
+    let mut daemon = installation.start(&[]).await;
     let alice_db = installation.headless_write("Alice only database").await;
     let instance = installation.connect().await;
     let mut alice = instance.login_account("alice", ALICE).await.unwrap();
@@ -535,7 +482,7 @@ async fn standalone_packaged_login_browsing_and_restarts() {
         browser.get("/health", "").await.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let mut daemon = installation.start().await;
+    let mut daemon = installation.start(&[]).await;
     assert_eq!(
         browser.get(&detail, &a2).await.status(),
         StatusCode::SEE_OTHER
