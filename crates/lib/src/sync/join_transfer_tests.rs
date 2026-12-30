@@ -1354,18 +1354,17 @@ async fn join_approval_refuses_removed_key_and_rejection_is_idempotent() -> Resu
     Ok(())
 }
 
-#[tokio::test]
-async fn join_transfer_missing_delegated_history_is_not_complete() -> Result<()> {
+async fn delegated_target(
+    source: &Instance,
+    identity: &Database,
+    delegate: crate::auth::crypto::PrivateKey,
+) -> Result<(Database, ID)> {
     use crate::auth::{
         DelegatedTreeRef, DelegationStep, KeyHint, PermissionBounds, SigKey, TreeReference,
     };
     use crate::database::DatabaseKey;
-    let (source, _) =
-        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
-            .await?;
-    let (delegate, delegate_pub) = generate_keypair();
-    let identity = Database::create(&source, delegate.clone(), Doc::new()).await?;
-    let target = Database::create(&source, generate_keypair().0, Doc::new()).await?;
+    let delegate_pub = delegate.public_key();
+    let target = Database::create(source, generate_keypair().0, Doc::new()).await?;
     let delegated_tips = identity.snapshot().await?.into_tips();
     target
         .with_transaction(|tx| {
@@ -1402,11 +1401,21 @@ async fn join_transfer_missing_delegated_history_is_not_complete() -> Result<()>
                 .await
         })
         .await?;
+    Ok((target, delegated.snapshot().await?.tips()[0].clone()))
+}
+
+#[tokio::test]
+async fn join_transfer_missing_delegated_history_is_not_complete() -> Result<()> {
+    let (source, _) =
+        Instance::create_backend(Box::new(InMemory::new()), NewAccount::passwordless("owner"))
+            .await?;
+    let delegate = generate_keypair().0;
+    let identity = Database::create(&source, delegate.clone(), Doc::new()).await?;
+    let (target, delegated_id) = delegated_target(&source, &identity, delegate).await?;
     let entries = source
         .require_local_engine()?
         .get_tree(target.root_id())
         .await?;
-    let delegated_id = delegated.snapshot().await?.tips()[0].clone();
     let history = source
         .require_local_engine()?
         .get_tree(identity.root_id())
